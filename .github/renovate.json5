@@ -15,7 +15,7 @@
   // Renovate stops touching a branch someone pushed to; keep its own branches current instead
   rebaseWhen: 'behind-base-branch',
   // Every update here is whole: nothing beside it needs a checksum or another file changed by
-  // hand, and CI builds with it. .github/workflows/dependabot-auto-merge.yml approves and merges
+  // hand, and CI builds with it. .github/workflows/renovate-approve.yml approves and merges
   // the pull requests that carry this label once the checks pass.
   labels: ['dependencies', 'automerge'],
   customManagers: [
