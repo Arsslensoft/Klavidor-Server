@@ -2,7 +2,7 @@
 // from a `navigator.credentials.create` answer, delete one. A passkey with PRF also keeps a wrap
 // of the root key (`prf` at registration, or `PUT .../{id}/prf` later), which opens the vault at
 // sign-in. Signing in with one is `createPasskeySignInApi`.
-import type { Api } from './client';
+import { type Api, KEYED_CALL_MS } from './client';
 import type { Proof } from './twoStep';
 import type { DeviceDto, TokenResponse } from './types';
 
@@ -11,6 +11,11 @@ export interface PrfWrapDto {
   /** base64url, 92 bytes. */
   wrappedKey: string;
   keyVersion: number;
+  /**
+   * How the key that wraps it is made: 2 takes the Secret Key beside the passkey's output. Absent
+   * is 1, which is opened and no longer stored.
+   */
+  wrapVersion?: number;
 }
 
 export interface PasskeyDto {
@@ -19,6 +24,8 @@ export interface PasskeyDto {
   /** Whether the passkey holds a PRF copy of the root key. */
   prf: boolean;
   prfKeyVersion: number | null;
+  /** The version of the copy, from a server that names it. */
+  wrapVersion?: number | null;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -41,6 +48,7 @@ export function createPasskeysApi(http: Http) {
         method: 'POST',
         path: base,
         body: { name, credential, ...(prf ? { prf } : {}), ...(proof === undefined ? {} : { proof }) },
+        timeoutMs: KEYED_CALL_MS,
       }),
     /**
      * Stores the PRF wrap of a passkey. It takes a fresh `proof` whenever the account has a master
@@ -52,6 +60,7 @@ export function createPasskeysApi(http: Http) {
         method: 'PUT',
         path: `${base}/${id}/prf`,
         body: proof === undefined ? prf : { ...prf, proof },
+        timeoutMs: KEYED_CALL_MS,
       }),
     /** Removing a passkey always takes a fresh proof: the server refuses a request without one. */
     remove: (id: string, proof: Proof) => http.send({ method: 'DELETE', path: `${base}/${id}`, body: { proof } }),

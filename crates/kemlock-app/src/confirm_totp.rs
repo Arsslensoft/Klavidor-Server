@@ -42,6 +42,10 @@ impl<F: TwoFactorRepo, S: SecretSeal, O: Totp, E: Platform> ConfirmTotp<F, S, O,
         }
         let from = enrolment.sealed_secret.clone();
         let needs_write = !enrolment.enabled || opened.legacy;
+        // The method is on from when it is confirmed, not from when setting it up began.
+        if !enrolment.enabled {
+            enrolment.created_at = self.env.now();
+        }
         if opened.legacy {
             enrolment.sealed_secret = seal_bound(&self.seal, PURPOSE_TOTP, user, &opened.value);
         }

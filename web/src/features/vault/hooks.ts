@@ -2,6 +2,7 @@
 import { queryOptions, useMutation, useQuery } from '@tanstack/react-query';
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { api, queryClient, session } from '@/app/services';
+import type { ItemDto } from '@/api/types';
 import { vaultCrypto } from '@/crypto-port';
 import { floorStore, spaceDeps, vaultHooks } from '@/features/spaces/deps';
 import { createVaultChainedSpaceStore, createVaultSyncCoordinator } from '@/spaces/chainedSync';
@@ -12,11 +13,13 @@ import { createSpaceKeyLoader } from '@/features/spaces/keys';
 import { duplicatesViewStore } from '@/features/duplicates/viewState';
 import { isListed, isPasswordHidden } from '@/features/reports/hidden';
 import { requestsAfterSave, requestsAfterSync } from '@/features/reports/requestsAfterSave';
-import { manifestKeeper, spaceHeld, writeChecker } from '@/manifest/instance';
+import { listVouches, manifestKeeper, spaceHeld, writeChecker } from '@/manifest/instance';
 import { checkSpaceChain } from '@/features/spaces/chain';
 import { onForget } from '@/app/forget';
 import { repairImportedItems, vaultAsSigned, withoutRepairs } from '@/import/repairImported';
 import { createOwnerSigningApi } from '@/api/ownerSigning';
+import type { UnsignedItems } from '@/features/account/signedWritesModel';
+import type { ItemCheck } from '@/features/account/rotationModel';
 import { signedApi } from '@/api/signedWrites';
 import { trackedApi } from '@/manifest/tracked';
 import { forgetKeyFacts } from './keyFacts';
@@ -24,6 +27,7 @@ import { findShownItem, isHiddenKind } from './kinds';
 import { type KindCounts, countByKind } from './listFilters';
 import { vaultFilterStore } from './vaultFilter';
 import { canWriteItem } from './writeAccess';
+import { signedOnlyOf } from './signedOnly';
 import { type AdminFieldDef, type CustomFieldDefinitions, NO_DEFINITIONS, createCustomFieldsApi } from '@/api/customFields';
 import { createItemFilesApi } from '@/api/itemFiles';
 import { inBatches, writeBytes } from '@/import/batches';
@@ -41,6 +45,7 @@ import {
   keepOldCopy,
   keepHeld,
   keepUnlisted,
+  signedBefore,
 } from './repair';
 import {
   type RestoreEnv,
@@ -70,9 +75,12 @@ import {
   deleteForGood,
   emptyTrash,
   isTrashed,
+  itemName,
   newestOf,
+  notTaken,
   restoreItem,
   saveItem,
+  spaceOf,
   syncVault,
   trashItem,
   vaultStore,
@@ -99,6 +107,7 @@ export const deps: VaultDeps = {
     ),
   isUnsignedKey: (spaceId, collectionId) =>
     spaceKeys.isUnsignedKey(spaceId, collectionId) || isOpenedUnsigned(spaceId, collectionId),
+  checking: (owner, id) => manifestKeeper.checking(owner, id),
   readOnlyKey: (spaceId, collectionId) => {
     const reason = openedReadOnlyReason(spaceId, collectionId);
     return reason === 'untrusted' || reason === 'former' ? reason : undefined;
@@ -111,6 +120,8 @@ export const deps: VaultDeps = {
     return found && { keyVersion: found.keyVersion, marked: found.marked || view.space.marked };
   },
   writes: writeChecker,
+  vouches: listVouches,
+  ownKeyVersion: () => vaultCrypto.ownKeyVersion(),
   spaceHeld,
   // Before the page lets go of what it holds (410), it is sealed into this browser.
   putBy: (items) => {
@@ -131,11 +142,11 @@ export const deps: VaultDeps = {
       if (account) await floorStore.save(account, owner, floor);
     },
   },
-  served: (dto, opened, verdict) => manifestKeeper.served(dto, opened, verdict),
+  served: (dto, opened, verdict, former, from) => manifestKeeper.served(dto, opened, verdict, former, from),
   rejected: (dto, verdict) => manifestKeeper.rejected(dto, verdict),
   taken: (dto) => manifestKeeper.taken(dto),
   deletionsSeen: (owner) => manifestKeeper.deletionsSeen(owner),
-  signedOnly: (owner) => ownerSigning.required(owner),
+  signedOnly: (owner) => signedOnlyOf(owner, ownerSigning.required),
 };
 
 /** The files of items on this server: what a move or a copy sends again under another item, and what a download reads. */
@@ -236,6 +247,64 @@ export const vaultQuery = queryOptions({
   staleTime: 15_000,
   refetchInterval: 30_000,
 });
+
+/**
+ * The served items of the account's own vault as a sync judges them, against the signed list: what
+ * a key replacement asks before it writes them again.
+ */
+export async function checkItems(owner: string, served: ItemDto[]): Promise<ItemCheck> {
+  // What the page holds before it reads again: a copy damaged on the server since doesn't open.
+  const before = new Map(vaultStore.items);
+  await queryClient.fetchQuery({ ...vaultQuery, staleTime: 0 });
+  const accepted = await manifestKeeper.acceptedList(owner);
+  const revisions = new Map(served.map((item) => [item.id, item.revision]));
+  const name = (id: string) => {
+    const item = vaultStore.items.get(id);
+    return item ? itemName(item) : id;
+  };
+  // Listed live and served lower or not at all, unless deleted since by a write taken as one.
+  const behind = accepted.vouched
+    .filter(
+      (entry) =>
+        !entry.deleted &&
+        (revisions.get(entry.id) ?? 0) < entry.revision &&
+        (vaultStore.deletedServed.get(`${owner}|${entry.id}`) ?? 0) < entry.revision &&
+        (accepted.deleted[entry.id]?.revision ?? 0) < entry.revision,
+    )
+    .map((entry) => ({ id: entry.id, name: name(entry.id) }));
+  const dry = await notTaken(deps, vaultStore, served);
+  return {
+    list: !accepted.problem,
+    behind,
+    held: dry.filter((item) => !item.unreadable).map((item) => item.id),
+    unreadable: dry.filter((item) => item.unreadable).map((item) => item.id),
+    name,
+    content: (id, revision) => {
+      const held = [vaultStore.items.get(id), before.get(id)].find(
+        (item) => item?.owner === owner && item.revision === revision && item.data !== null,
+      );
+      return held?.data ? JSON.stringify(held.data) : undefined;
+    },
+  };
+}
+
+/** The items of an owner taken in without a signature, for turning signed writes only on. */
+export const unsignedItems: UnsignedItems = {
+  async list(owner) {
+    await queryClient.fetchQuery({ ...vaultQuery, staleTime: 0 });
+    return [...vaultStore.items.values()]
+      .filter((item) => item.owner === owner && (item.unsigned || item.unverified))
+      .map((item) => ({
+        name: itemName(item),
+        write: async () => {
+          // One that doesn't open can't be sealed again.
+          if (item.data === null) throw new Error('unreadable');
+          await saveItem(deps, vaultStore, { existing: item, kind: item.kind, owner: item.owner, fields: {} });
+          publish();
+        },
+      }));
+  },
+};
 
 // Synced chained-space IDs ride in the account's own sealed `settings` item, so a fresh browser
 // refuses `/chain: []` for any space previously seen chained on another device or browser.
@@ -674,7 +743,14 @@ export function useUnlisted() {
     onSuccess: publish,
     onError: afterFailure,
   });
-  return { items: query.data ?? [], keep };
+  const own = (query.data ?? []).flatMap((item) => (spaceOf(item.owner) === null ? [item.owner] : []));
+  const before = useQuery({
+    queryKey: [...unlistedKey, 'signed', ...new Set(own), vault.dataUpdatedAt],
+    queryFn: () => signedBefore(deps, vaultStore, own),
+    enabled: own.length > 0,
+    retry: false,
+  });
+  return { items: query.data ?? [], keep, signedBefore: before.data === true };
 }
 
 /** The deletions that came without a signature, and the person's say over each. */

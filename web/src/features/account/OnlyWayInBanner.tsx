@@ -7,6 +7,7 @@ import { Link, useRouterState } from '@tanstack/react-router';
 import { api } from '@/app/services';
 import { PROFILE_KEY } from '@/app/useAccountName';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { buttonClass } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import '@/styles/tools.css';

@@ -46,6 +46,9 @@ pub const MAX_CHAIN_PAGE_RECORDS: u32 = 500;
 /// About the most one page weighs as the route answers it: past this it holds one record only.
 pub const MAX_CHAIN_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// How many records are read from the store at a time.
+pub const CHAIN_READ_BATCH: u32 = 32;
+
 /// One page of a chain, and whether records follow its last one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainPage {
@@ -106,15 +109,50 @@ impl<R: SpaceRepo + SpaceChainRepo> GetChain<R> {
     ) -> Result<ChainPage, ChainReadError> {
         member_row(&self.spaces, actor, space).await?;
         let limit = limit.clamp(1, MAX_CHAIN_PAGE_RECORDS);
-        // One more than the page holds, to know whether any follow.
+        // Read a batch at a time until the page is full and it is known whether any follow.
+        let mut records: Vec<StoredRecord> = Vec::new();
+        let mut from = from;
+        loop {
+            let batch = self
+                .spaces
+                .chain_records_up_to(space, from, CHAIN_READ_BATCH)
+                .await?;
+            let last_batch = batch.len() < CHAIN_READ_BATCH as usize;
+            if let Some(last) = batch.last() {
+                from = last.seq.saturating_add(1);
+            }
+            records.extend(batch);
+            let keep = page_len(&records, limit as usize);
+            if keep < records.len() {
+                records.truncate(keep);
+                return Ok(ChainPage {
+                    records,
+                    more: true,
+                });
+            }
+            if last_batch {
+                return Ok(ChainPage {
+                    records,
+                    more: false,
+                });
+            }
+        }
+    }
+
+    /// The next [`CHAIN_READ_BATCH`] records from `from` up to `until`, for writing the whole
+    /// chain piece by piece after [`head`](GetChain::head) has checked the caller.
+    pub async fn batch_after_head(
+        &self,
+        space: SpaceId,
+        from: u64,
+        until: u64,
+    ) -> Result<Vec<StoredRecord>, ChainReadError> {
         let mut records = self
             .spaces
-            .chain_records_up_to(space, from, limit + 1)
+            .chain_records_up_to(space, from, CHAIN_READ_BATCH)
             .await?;
-        let keep = page_len(&records, limit as usize);
-        let more = records.len() > keep;
-        records.truncate(keep);
-        Ok(ChainPage { records, more })
+        records.retain(|record| record.seq <= until);
+        Ok(records)
     }
 
     /// The head, for a caller who is a member.

@@ -12,10 +12,14 @@
 import { isApiError } from '@/api/errors';
 import {
   SETTINGS_KIND,
+  type ChainHead,
+  type ReportSettings,
   addChainedSpaces,
+  defaultSettings,
   readSettings,
   settingsBody,
   settingsItemId,
+  withChainHead,
 } from '@/features/reports/settings';
 import type { SaveInput, VaultItem } from '@/features/vault/vault';
 
@@ -27,11 +31,17 @@ export interface ChainedSpaceStore {
   load(account: string): Promise<ReadonlySet<string>>;
   /** Records `spaceId` in the synced set for `account` (idempotent). */
   remember(account: string, spaceId: string): Promise<void>;
+  /** The head a device of this account last saved for the space's chain. */
+  head(account: string, spaceId: string): Promise<ChainHead | undefined>;
+  /** Saves it where it is further on than the one held; `replace` puts it in its place whatever it is. */
+  rememberHead(account: string, spaceId: string, head: ChainHead, replace?: boolean): Promise<void>;
 }
 
 /** In-memory `ChainedSpaceStore`, for tests. */
 export function memoryChainedSpaceStore(initial?: Record<string, readonly string[]>): ChainedSpaceStore {
   const byAccount = new Map<string, Set<string>>();
+  const heads = new Map<string, ReportSettings>();
+  const settingsOf = (account: string) => heads.get(account) ?? defaultSettings('');
   for (const [account, spaces] of Object.entries(initial ?? {})) {
     byAccount.set(account, new Set(spaces));
   }
@@ -46,6 +56,12 @@ export function memoryChainedSpaceStore(initial?: Record<string, readonly string
         byAccount.set(account, set);
       }
       set.add(spaceId);
+    },
+    async head(account, spaceId) {
+      return settingsOf(account).chainHeads[spaceId];
+    },
+    async rememberHead(account, spaceId, head, replace) {
+      heads.set(account, withChainHead(settingsOf(account), spaceId, head, replace));
     },
   };
 }
@@ -234,6 +250,39 @@ export function createVaultChainedSpaceStore(deps: VaultChainedSpaceDeps): Chain
     return run;
   }
 
+  /** Writes what `edit` makes of the settings, unless it is what they say already. */
+  async function change(account: string, edit: (current: ReportSettings) => ReportSettings): Promise<void> {
+    await deps.ensureSynced(false);
+    const id = await settingsItemId(account);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let retryError: unknown;
+      const done = await enqueue(async (): Promise<boolean> => {
+        const existing = checkedSettingsItem(account, deps.getItem(id));
+        const current = readSettings(existing?.data, id);
+        const next = edit(current);
+        if (next === current) return true;
+        try {
+          await deps.save({
+            id,
+            existing,
+            kind: SETTINGS_KIND,
+            owner: `user:${account}`,
+            fields: settingsBody(next),
+          });
+          return true;
+        } catch (error) {
+          retryError = error;
+          return false;
+        }
+      });
+      if (done) return;
+      // Only a write another device got in ahead of is worth another try.
+      const conflict = isApiError(retryError) && (retryError.status === 409 || retryError.status === 412);
+      if (!conflict || attempt >= 1) throw retryError;
+      await deps.ensureSynced(true);
+    }
+  }
+
   return {
     async load(account: string): Promise<ReadonlySet<string>> {
       await deps.ensureSynced(false);
@@ -243,36 +292,21 @@ export function createVaultChainedSpaceStore(deps: VaultChainedSpaceDeps): Chain
       return new Set(readSettings(item.data, id).chainedSpaces);
     },
 
-    async remember(account: string, spaceId: string): Promise<void> {
+    remember(account: string, spaceId: string): Promise<void> {
+      return change(account, (current) =>
+        current.chainedSpaces.includes(spaceId) ? current : addChainedSpaces(current, [spaceId]),
+      );
+    },
+
+    async head(account: string, spaceId: string): Promise<ChainHead | undefined> {
       await deps.ensureSynced(false);
       const id = await settingsItemId(account);
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        let retryError: unknown;
-        const done = await enqueue(async (): Promise<boolean> => {
-          const existing = checkedSettingsItem(account, deps.getItem(id));
-          const current = readSettings(existing?.data, id);
-          if (current.chainedSpaces.includes(spaceId)) return true;
-          const next = addChainedSpaces(current, [spaceId]);
-          try {
-            await deps.save({
-              id,
-              existing,
-              kind: SETTINGS_KIND,
-              owner: `user:${account}`,
-              fields: settingsBody(next),
-            });
-            return true;
-          } catch (error) {
-            retryError = error;
-            return false;
-          }
-        });
-        if (done) return;
-        // Only a write another device got in ahead of is worth another try.
-        const conflict = isApiError(retryError) && (retryError.status === 409 || retryError.status === 412);
-        if (!conflict || attempt >= 1) throw retryError;
-        await deps.ensureSynced(true);
-      }
+      const item = checkedSettingsItem(account, deps.getItem(id));
+      return item ? readSettings(item.data, id).chainHeads[spaceId] : undefined;
+    },
+
+    rememberHead(account: string, spaceId: string, head: ChainHead, replace = false): Promise<void> {
+      return change(account, (current) => withChainHead(current, spaceId, head, replace));
     },
   };
 }

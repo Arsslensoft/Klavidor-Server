@@ -31,17 +31,17 @@ export interface VaultServersDto {
   epoch: number;
   servers: Array<{ serverId: string; address: string; identityKey: string; role: 'home' | 'replica' }>;
   /** The signed promotion record that made this epoch, base64url; null at epoch 1. */
-  promotion: string | null;
+  promotion?: string | null;
   /**
    * For a space: the key that verifies `promotion`, which is the home's unless the home has rotated
    * its key since it signed. Left out by a server that holds none, and by an older one.
    */
-  promotionKey?: string;
+  promotionKey?: string | null;
   /**
    * For a space that moved more than once: the records before `promotion`, oldest first, each with
    * the server it made the home and that server's key, when the server still holds it.
    */
-  earlierPromotions?: Array<{ promotion: string; serverId: string; identityKey?: string }>;
+  earlierPromotions?: Array<{ promotion: string; serverId: string; identityKey?: string | null }>;
 }
 
 export interface SetupVerifyRequest {
@@ -101,6 +101,8 @@ export interface RegisterFinishRequest {
   setupGrant?: string | null;
   secretKeyVersion?: number;
   opaqueEpoch?: number;
+  /** The Secret Key's copy for the person's other devices (`secret-key`). */
+  sealedSecretKey?: string;
   /** The invitation token sent with the start; the server consumes it. */
   inviteToken?: string;
 }
@@ -233,6 +235,21 @@ export interface SyncResponse {
    * vault and its spaces (absent from older servers).
    */
   siblings?: Array<{ itemId: string; versions: ItemDto[] }>;
+  /** On the last page, the changes other servers made that could not be kept; left out when none. */
+  notKept?: NotKeptDto[];
+}
+
+/**
+ * Changes a server made under keys that had been replaced: they open for nobody, and are listed for
+ * 90 days.
+ */
+export interface NotKeptDto {
+  serverId: string;
+  address?: string | null;
+  count: number;
+  latest: string;
+  /** Latest first, at most 100. */
+  items: string[];
 }
 
 /**
@@ -250,6 +267,8 @@ export interface AccountKeysResponse {
   bundleSignature: string;
   /** The exchange and signing private keys sealed under the user key. */
   sealedPrivateKeys: string;
+  /** The account's Secret Key sealed under the user key, when the server holds a copy. */
+  sealedSecretKey?: string;
 }
 
 /** An RFC 9457 problem. `type` is `urn:kemlock:problem:<slug>`. */

@@ -6,11 +6,14 @@
 //   2. the person confirms they kept one by typing it back;
 //   3. only then is the record sent to the server (the wrap, the kit id, the key version), so a
 //      kit that was never confirmed is never kept. Replacing it takes a fresh proof.
+import { KeyWriteUnknownError, keysMayHaveChanged } from '@/api/errors';
 import type { RecoveryKitApi, RecoveryKitDto } from '@/api/recoveryKit';
 import type { Proof } from '@/api/twoStep';
 import type { CryptoPort } from '@/crypto-port';
 import { encodeB64 } from '@/lib/b64url';
 import { isOneOf } from '@/lib/kitPiece';
+import { type UnsureNotes, unsureNotes } from '@/lib/unsureNotes';
+import { withKeys } from '@/local/gate';
 
 /** A kit the worker made and the server does not hold yet. */
 export interface PendingKit {
@@ -22,8 +25,9 @@ export interface PendingKit {
   wrappedKey: string;
 }
 
-export async function makeKit(crypto: Pick<CryptoPort, 'kitMake'>): Promise<PendingKit> {
-  const made = await crypto.kitMake();
+export async function makeKit(crypto: Pick<CryptoPort, 'kitMake'>, account?: string): Promise<PendingKit> {
+  // A kit wraps the root key: of the account's current keys only, here and where it is kept.
+  const made = await withKeys(account, () => crypto.kitMake());
   return {
     kitId: made.kitId,
     pieces: made.pieces,
@@ -39,13 +43,41 @@ export function confirmsPiece(kit: PendingKit, typed: string): boolean {
 
 /**
  * Keeps the kit on the server: the first one, or, with a `proof`, in place of the old one (whose
- * pieces then stop working).
+ * pieces then stop working). `first` with a `proof` is the first kit at a server that asks one for
+ * it too.
  */
 export function keepKit(
-  api: Pick<RecoveryKitApi, 'create' | 'replace'>,
+  api: Pick<RecoveryKitApi, 'create' | 'replace' | 'show'>,
   kit: PendingKit,
   proof?: Proof,
+  first = false,
+  account?: string,
+  noted?: { email: string; notes?: UnsureNotes },
 ): Promise<RecoveryKitDto> {
   const record = { kitId: kit.kitId, keyVersion: kit.keyVersion, wrappedKey: kit.wrappedKey };
-  return proof === undefined ? api.create(record) : api.replace(record, proof);
+  return withKeys(account, async () => {
+    const notes = noted?.notes ?? unsureNotes;
+    const putNoteBack = noted ? notes.raise(noted.email, 'kit') : undefined;
+    try {
+      const kept = await (proof === undefined
+        ? api.create(record)
+        : first
+          ? api.create({ ...record, proof })
+          : api.replace(record, proof));
+      if (noted) notes.clear(noted.email);
+      return kept;
+    } catch (error) {
+      // Whatever the answer, the server may hold this kit, from this request or a first copy of it:
+      // its record says.
+      const held = await api.show().catch(() => undefined);
+      if (held?.kitId === kit.kitId) {
+        if (noted) notes.clear(noted.email);
+        return held;
+      }
+      // No answer to the request: it may still arrive, and then the old kit opens nothing.
+      if (keysMayHaveChanged(error)) throw new KeyWriteUnknownError(error);
+      putNoteBack?.();
+      throw error;
+    }
+  });
 }

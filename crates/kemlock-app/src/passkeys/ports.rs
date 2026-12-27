@@ -106,6 +106,9 @@ pub enum ChallengeKind {
     /// An assertion by a security key or passkey, waiting to be answered as a fresh proof
     /// (`passkeys::AssertionProof`).
     Proof,
+    /// Not a ceremony: a passkey sign-in whose copy of the vault key may still be replaced by the
+    /// session it began.
+    PrfRewrap,
 }
 
 impl ChallengeKind {
@@ -119,6 +122,7 @@ impl ChallengeKind {
             ChallengeKind::ProtectedAction => "protected-action",
             ChallengeKind::ReportsEmail => "reports-email",
             ChallengeKind::Proof => "proof",
+            ChallengeKind::PrfRewrap => "prf-rewrap",
         }
     }
 }

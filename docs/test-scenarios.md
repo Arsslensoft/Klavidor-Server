@@ -30,6 +30,13 @@ endpoint on a loopback address, so ntfy listens on the LAN address and
 requests a minute: a script that lets three people act at once has to pause, or the server refuses
 the next change.
 
+### Secret Keys
+
+Every new account has a Secret Key, shown on an emergency sheet at sign-up. A browser, phone or
+extension that has never seen the account asks for it beside the master password. The scripts keep
+each person's key in their state file and type it where it is asked. A person added to a state file by
+hand needs it there too, as `secretKey`. Accounts made before Secret Keys sign in without one.
+
 ### A whole round
 
 `tools/full-test/drive/round.sh` runs every script of `drive/round.list` and ends with one table.
@@ -51,7 +58,9 @@ within 10 seconds. Check the values, not only the title.
 
 | Id | Steps | Expected | Runs in CI today | Result |
 |---|---|---|---|---|
-| X-01 | Make the account on W, sign in on P, then on E | All three are listed under Devices, and each opens the vault | Partly: extension `kemlock-server.spec.ts` | pass |
+| X-01 | Make the account on W: the sign-up shows its Secret Key on an emergency sheet. Sign in on P, then on E, with the email, the master password and the Secret Key | The sign-up goes on only once the last group of the key is typed. All three are listed under Devices, and each opens the vault | Partly: `f-secret-key.spec.ts` (W), extension `kemlock-server.spec.ts` | - with these steps. Before they changed: pass |
+| X-01b | In a browser that has never seen the account, sign in with the email and the master password only, then with the Secret Key of another account, then with the right one | The first is refused and says that the account may have a Secret Key. The second is refused. The third opens the vault | `f-secret-key.spec.ts` | - |
+| X-01c | Open a new device another way: approve it from W, or use a passkey or the Recovery Kit | It takes the account's sealed copy of the Secret Key and does not ask for the key at the next sign-in. A browser marked as a shared computer keeps none | web unit tests | - |
 | X-02 | On each device in turn, add one item of every kind in the table below | It arrives on the other two with every field the same | No | pass: W to E 8 to 46 ms, W to P 0.3 to 1.3 s, E to W 1.3 s, E to P 0.6 to 1.5 s, P to W 2.3 s, P to E 2.4 s |
 | X-02b | On W, save a contact with a key another contact has, and a code with the issuer and secret of another one | W names the one that is there and saves nothing: P and E keep one of the two, so the second would vanish at the next sync | web unit test | pass since 0.5.2 |
 | X-03 | Edit one field of each of those items on another device than the one that made it | The new value arrives; fields that were not edited stay as they were | No (`x-core-client.spec.ts` covers W with kemlock-core) | pass |
@@ -63,14 +72,20 @@ within 10 seconds. Check the values, not only the title.
 | X-09 | Add 200 items at once by importing on W | P and E show all 200; none twice | No | pass: all 200 once on each; E about 1 s after an unlock, P about 10 s |
 | X-10 | Mark a favourite, set a tag, add a custom field on W | Same on P and E | No | pass |
 | X-11 | Attach a file on W, open it on P and E; attach one on P, open it on W | The bytes are the same (compare SHA-256) | Partly: extension only | pass: 3 MB from W and 2.2 MB from P, the same SHA-256 everywhere. W saves the item first and its file half a second later, so another device may show 0 B for a moment |
-| X-12 | Change the master password on W | P and E ask for the new one; the old one is refused | No | pass after a fix: the old password is refused on W and P, and P and E are asked to sign in again. P went on asking for a while after the new sign-in; since app #101 it syncs again and stops asking, 14 s after it. E says that its session ended |
-| X-13 | Rotate the account's keys on W | P and E still read and write every item | No | pass on W: every item opens after a new sign-in, and a new one goes both ways. Someone in a shared space is told to leave it first: no app can move the space's keys yet. P: the rotation signs it out, it says so, and after a new sign-in what was added meanwhile on either side arrives in 1 s. Its own password still opens the vault. E says at once that its session is over, keeps its items, and after a new sign-in changes go both ways in 0.1 to 1.1 s |
+| X-12 | Change the master password on W. With two-step login on, give its code | P and E ask for the new one; the old one is refused. The Secret Key stays the same | No | - with these steps. Before they changed: pass after a fix: the old password is refused on W and P, and P and E are asked to sign in again. P went on asking for a while after the new sign-in; since app #101 it syncs again and stops asking, 14 s after it. E says that its session ended |
+| X-13 | On W, replace the vault key from Account security, with a new Secret Key (the default) and a new Recovery Kit | The new emergency sheet comes first, and nothing changes until its last group is typed. P and E then ask for the new Secret Key, and after that read and write every item. The new sheet opens a clean browser; the old one is refused | Partly: `f-replace-vault-key.spec.ts` (W) | - |
+| X-13b | Replace the vault key, ticking that somebody may have a copy, on an account that is in a shared space | A new Secret Key can't be left out. The space moves to the new vault key, and the keys of the spaces the account runs are replaced. The other members read on | No | - |
+| X-13c | Replace the vault key and leave out the new Secret Key | W says in one sentence what that means. Other devices go on with the Secret Key they have | web unit tests | - |
+| X-13d | Stop the network once the server took the new vault key, so that a shared space is not moved. Then finish from this device or from another one | W shows the new fingerprint, kit and Secret Key, and says what is left. Account security offers "Finish shared spaces", and after it the space opens everywhere | web unit tests | - |
 | X-14 | Sign P out from Devices on W; the same with E, and with "Sign out everyone else" | They get no more changes and say so, with a way to sign in again. What they hold stays behind their own lock, and W says that before it signs them out | No | pass after a fix: P is told in under 0.1 s and shows "Sync has stopped"; back in 5 s after a new sign-in. "Sign out everyone else" ended 12 devices in 0.3 s. W didn't say that apps keep their items: it does from 0.5.2 |
-| X-15 | Two people share a space; one adds an item on W | It arrives on the other person's P and E, in that space | Partly: `x-core-client.spec.ts` | pass on all three after fixes: W 0.8 s, E 1.5 s, P 14 s on a busy machine. One saved login made every device read every space; with twelve spaces a few changes in a row were refused |
+| X-15 | Two people share a space. The one invited compares the owner's fingerprint before accepting, and the owner compares theirs before confirming. Then one adds an item on W | Each types four groups of the other's fingerprint. The item arrives on the other person's P and E, in that space | Partly: `x-core-client.spec.ts` | - with these steps. Before they changed: pass on all three after fixes: W 0.8 s, E 1.5 s, P 14 s on a busy machine. One saved login made every device read every space; with twelve spaces a few changes in a row were refused |
 | X-16 | Remove that person from the space | The items leave their P and E | No | pass: gone from W and E in 1.5 to 2 s; E takes at most three items a day off on the server's word alone, then it asks. P says that the person is no longer in the space and removes the items when they agree: it does not take the server's word alone |
 | X-17 | Save a login from a web page with E | It arrives on W and P with the page's address | No | pass: saved in 69 ms, then on W and P with the address |
 | X-18 | Make a passkey on a site with E, sign in there again; look at it on W and P | The site accepts it, and W and P list it | Partly: extension only | pass: made with E on a test site, which checked the second sign-in; W counts it and P lists it |
-| X-19 | Approve a new browser's sign-in from P, and one from W | The words match on both sides, and the new browser opens the vault | Partly: two web browsers | pass |
+| X-19 | Sign in a new browser by approving it from P, and another from W: type all five words of the new screen into the device that approves, then give the proof it asks | The approving device never shows the words. With two-step login the new browser passes it too. It opens the vault once the hidden groups of the fingerprint are typed as the other device shows them | Partly: `8-device-approval.spec.ts`, two web browsers | - with these steps. Before they changed: pass |
+| X-19b | Type a wrong word, then the right ones. For a second request, type wrong words three times | A wrong word is one of three tries. After the third the request is denied, and the new device says so | `f-approval.spec.ts` | - |
+| X-19c | Turn sign-in requests off under Devices, ask from a new browser, then turn them on again | While off, the request looks like one for an address with no account. Turning them on asks a proof | No | - |
+| X-19d | After an approval, look at Devices on W and choose "Sign out both" on the approved device | The list says which device approved it, and both are signed out | No | - |
 | X-20 | Behind a proxy that closes idle connections after 5 seconds, hold P back like a slow phone, invite the person to one more space while they are in a dozen, and open "Shared spaces" on P | The list shows every space, the invitation first. When a read does fail, the list has a "Try again" button | Partly: `pinned_http_test.dart` and `space_sheet_test.dart` in the app | pass after a fix: the list said that the spaces couldn't be read, because the proxy had closed the connection while P was busy with the signatures |
 | X-21 | Decline an invitation to a space on P | It leaves the list on P at once, and W shows the person as gone from the space | No | pass on P: the row is gone at once |
 
@@ -118,7 +133,7 @@ each other.
 |---|---|---|---|---|
 | P-01 | Install ntfy on the phone, turn on push in Klavidor | The phone registers an endpoint, and the server lists push for that device | No | pass |
 | P-02 | Close the app, add an item on W, unlock the app | ntfy gets one message. The app wakes with its vault locked, so it syncs as soon as it is unlocked, and the item is there | No | pass |
-| P-03 | Close the app, start a sign-in that needs approval | A notification asks to approve, and approving works | No | pass |
+| P-03 | Close the app, start a sign-in that needs approval, and approve it from the notification | A notification asks to approve. Approving works once the five words of the new device are typed | No | - with these steps. Before they changed: pass |
 | P-04 | Read the message at ntfy | It is encrypted, and a sync and a sign-in request have the same length | Partly: Rust tests | pass |
 | P-05 | Turn push off in the app | The server forgets the endpoint and sends nothing more | No | pass: the server forgot the endpoint at once |
 | P-06 | Stop ntfy, change an item, start it again | The change on W is not slowed down, and the next push arrives | No | pass |
@@ -131,12 +146,13 @@ each other.
 | Id | Steps | Expected | Runs in CI today | Result |
 |---|---|---|---|---|
 | I-01 | Set the provider up in the admin console; once with a provider whose certificate comes from a private authority (`SSL_CERT_FILE`) | Its button shows on the sign-in page, and a sign-in goes through | Fake answers only | pass after a fix: only public authorities were trusted |
-| I-02 | Sign in on W as a new person | The account is made without a master password, the Recovery Kit is offered, and W says that there is only one way in until a kit or a passkey is there | No | pass after a fix: the warning was missing |
-| I-03 | The same person on E (address of the provider filled in, and left blank) and on P | Both come back from the provider's page and open the vault | No | pass. E after two fixes: Firefox never opened the page, and a blank address was refused. P: the browser comes back to the app, the web page shows the same five words, and the vault opens once the groups of the fingerprint are typed. A wrong group ends the sign-in and keeps nothing |
+| I-02 | Sign in on W as a new person | The account is made without a master password and without a Secret Key, the Recovery Kit is offered, and W says that there is only one way in until a kit or a passkey is there | No | - with these steps. Before they changed: pass after a fix: the warning was missing |
+| I-03 | The same person on E (address of the provider filled in, and left blank) and on P | Both come back from the provider's page and open the vault. A new device that asks another one for approval shows five words, which are typed on the approving device | No | - with these steps. Before they changed: pass. E after two fixes: Firefox never opened the page, and a blank address was refused. P: the browser comes back to the app, the web page shows the same five words, and the vault opens once the groups of the fingerprint are typed. A wrong group ends the sign-in and keeps nothing |
 | I-04 | Press Cancel at the provider | Klavidor says the sign-in was cancelled; trying again works | No | pass |
 | I-05 | A provider account whose address is not verified | It is refused, with the reason | No | pass |
 | I-06 | "Only SSO" is on | A password sign-in is refused; the admins' way in still works | No | pass after a fix: no app could turn the rule on for a space (S-20). The password of a member is refused on a new browser and on a locked page, each time with the reason and the other ways in; the owner's still works, and the member's does again once the rule is off |
 | I-07 | The same person on a new browser, with nothing but the Recovery Kit | The kit opens the vault at once; no other device is needed | No | pass after a fix: only another device was offered |
+| I-08 | With an account that has a master password and no second step, sign in with the provider, remove the link under Account security, sign in with the provider again, then allow the link and sign in once more. Admins can list and remove a person's links in the console | Removing and allowing ask a proof. While removed, the sign-in is refused and no link is made by email. Once allowed, it works again. The only way into an account stays. An account with a second step is never linked and shows no links | No: `e2e-sso/sso.spec.ts` is run by hand | - |
 
 ## F: two servers
 
@@ -159,21 +175,21 @@ each other.
 
 | Id | Steps | Expected | Runs in CI today | Result |
 |---|---|---|---|---|
-| S-01 | First start: setup code, first admin, two-step login, server basics | The server is ready, and setup is closed for good | `1-setup.spec.ts` | pass |
-| S-02 | Invite four people by mail, open the link, make the account | The mail arrives and the link works once; resend and revoke work | `9-join.spec.ts`, without mail | pass |
+| S-01 | First start: setup code, first admin with its Secret Key and emergency sheet, two-step login, server basics | The server is ready, and setup is closed for good | `1-setup.spec.ts` | - with these steps. Before they changed: pass |
+| S-02 | Invite four people by mail, open the link, make the account and save its emergency sheet | The mail arrives and the link works once; resend and revoke work. Each account has a Secret Key | `e-invite.spec.ts`, without mail | - with these steps. Before they changed: pass |
 | S-03 | Change the account's address: the mail to the new address | The link confirms it, the old address no longer signs in, and codes mailed for two-step login follow the address | No | pass after a fix: the codes went to the old address |
 | S-04 | A code by mail as second step, and proof by mail | The mailed code works once | No | pass |
-| S-05 | Emergency access: ask, refuse, ask again, approve, open the vault | Each step mails the right person; the contact reads the vault only at the end. Confirming the contact's key asks for the last group of digits. Removing the contact takes it back | No | pass after four fixes |
+| S-05 | Emergency access: ask, refuse, ask again, approve, open the vault | Each step mails the right person; the contact reads the vault only at the end. Confirming the contact's key asks for four groups of its fingerprint, picked at random. Removing the contact takes it back | No | - with these steps. Before they changed: pass after four fixes |
 | S-06 | Users: disable, enable, reset two-step, sign out everywhere, erase | Each takes effect at once on an open session | Fake answers only | pass |
 | S-07 | Events: filter, and download as CSV | The file holds the same rows | Fake answers only | pass |
 | S-08 | Each group of settings: change, save, reload | The value stays, and it has the effect it names | Partly | pass |
 | S-09 | Custom fields: add, change, delete | The field is offered in W, P and E, then gone | Partly | pass |
-| S-10 | Spaces: roles, collections, groups, revoke, restore, remove, leave | Each person sees what their role allows, and nothing else | `7-spaces.spec.ts`, one person | pass after fixes |
+| S-10 | Spaces: roles, collections, groups, revoke, restore, remove, leave | Each person sees what their role allows, and nothing else. A new space has a signed list of who may do what, and takes signed changes only | `9-space-items.spec.ts`, one person | - with these steps. Before they changed: pass after fixes |
 | S-11 | Take one of three people out of a space, replace its keys, and save an item again | Everyone left reads the new save within seconds. The removed person finds neither the item nor the space, also by their addresses | Rust tests only | pass (`s11-removed-member.js`) |
 | S-12 | Two-step login: an authenticator app turned on, used and turned off, a recovery code, a security key, the Recovery Kit | Each signs in, and a used recovery code is refused | Partly | pass, with a passkey that opens the vault, a security key, a used recovery code and the Recovery Kit |
 | S-13 | Item history, favourites, tags, trash, delete forever | Each survives a new sign-in | Partly | pass |
 | S-14 | Import each supported format, export, import the export again | The same number of items, with the same values | Partly | pass |
-| S-15 | Sends: a note, a file, a password, an expiry, a limit of views | It opens as often as allowed, then no longer | `6-send.spec.ts` | pass on W and P: a note, a file, a password (a wrong one costs no open), a limit of opens, switched off; the page that opens a link needs no account |
+| S-15 | Sends: a note, a file, one with a password, an expiry, a limit of views. Open the one with a password once with its last part cut off the link | It opens as often as allowed, then no longer. The link of a Send with a password ends in `/2`; cut, it says that the link is incomplete and asks for no password | `7-send-recipient.spec.ts` | - with these steps. Before they changed: pass on W and P: a note, a file, a password (a wrong one costs no open), a limit of opens, switched off; the page that opens a link needs no account |
 | S-16 | Back up, restore into an empty server, sign in | Every item and file is there | Rust tests only | pass: 59 items and their files |
 | S-17 | Update from the last release with a full data folder | It starts, and every device keeps working without signing in again | No | pass: 0.5.0 to the new build, 94 tables with 243 rows the same, and every device went on without a new sign-in |
 | S-18 | Delete the account | The sessions end, and the address can be used again | No | pass after a fix: it could take seconds; now 0.1 to 0.6 s |
@@ -181,6 +197,12 @@ each other.
 | S-20 | Set the rules of a space: no Sends, no export, only single sign-on, a timeout, two-step login to join | Members see the rules that are on. A Send is refused with the reason, an open web vault locks after the time, someone without two-step login is told why they can't join, and requiring single sign-on asks first and names who it binds | No | pass on W and P after four fixes: no app could set a rule, an open page went on with the old timeout, and who was turned away read "Something went wrong" on W and "The change couldn't be made" on P. E lists spaces but joins none |
 | S-21 | Update the server while a tab with a locked vault is open, then unlock in that tab | The tab says that Klavidor was updated and offers to reload; it does not say that something went wrong | web unit tests | pass |
 | S-22 | Lock the vault, use up the browser's requests for the minute, and unlock with the right password; then try again a minute later | The page keeps the account's address, and the second try opens the vault | web unit test | pass since 0.5.2 |
+| S-23 | Update a server with an account that has no Secret Key, sign in, then add one from Account security | The account signs in as before until it adds one. Adding shows the emergency sheet and warns to update the other devices first; they ask for the key afterwards. W then offers to replace the vault key | web unit tests | - |
+| S-24 | Show the emergency sheet again from Account security, and paste its text into the sign-in form of a clean browser | The sheet shows after the master password or the account's usual proof, and the pasted text signs in | web unit tests | - |
+| S-25 | Change how somebody signs in: a second step, a passkey, the email, the master password, the Recovery Kit, a sign-in link, sign-in requests or the web vault back on. Give a wrong or used proof once | Each asks for the master password, a second-step code or a passkey. A refused proof says so, changes nothing and can be given again | Partly: `a-passkey.spec.ts`, `c-shell-profile.spec.ts`, `d-no-mail-security.spec.ts` | - |
+| S-26 | Look at a new account and a new space, then try to write to them with an unsigned change | Signed changes only is on for both, and the change is refused | Rust tests | - |
+| S-27 | Open a space for the first time on a new browser: as a member, and as its only owner | The page asks to compare an owner's fingerprint before the space is trusted. Where there is nobody to compare with, it says why. A member who can't compare may choose to open it without | web unit tests | - |
+| S-28 | Sign in with a passkey that opens the vault in a browser that does not hold the Secret Key | The passkey signs in, and the vault opens once the Secret Key is typed | web unit tests | - |
 
 ## U: how it looks and answers
 

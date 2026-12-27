@@ -4,6 +4,7 @@
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { type ReactNode, useMemo, useState } from 'react';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { describeError } from '@/lib/errors';
 import { Button, buttonClass } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';

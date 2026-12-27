@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { type Page, expect, test } from '@playwright/test';
 import { expectAccessible, freshCode, watchForCspProblems } from './helpers';
-import { choosePassword, chooseFromAccountMenu } from './signin';
+import { choosePassword, chooseFromAccountMenu, fillSecretKey } from './signin';
 import { ADMIN, readState, saveState } from './state';
 
 // The canvas's account screens (Account security, Spaces, Devices & apps) after sign-in. The
@@ -16,6 +16,7 @@ async function signIn(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Continue' }).click();
   await choosePassword(page);
   await page.getByLabel('Master password', { exact: true }).fill(ADMIN.password);
+  await fillSecretKey(page, ADMIN.email);
   await page.getByRole('button', { name: 'Open the vault' }).click();
   const { totpSecret, totpStep } = readState();
   if (!totpSecret) throw new Error('the setup journey has not run');
@@ -49,8 +50,8 @@ test('account security, spaces and devices & apps', async ({ page }) => {
   const problems = watchForCspProblems(page);
 
   // Devices: a request the server lists with its one-time key (stubbed: a real request needs a
-  // second device to ask) and a device list (stubbed: a second app can't be run here). The
-  // words shown are the ones this test works out from the key, never the server's.
+  // second device to ask) and a device list (stubbed: a second app can't be run here). The words
+  // are the ones this test works out from the key; the card never shows them, nor the server's.
   const key = Buffer.alloc(1600, 9);
   await page.route('**/kem/v1/devices/approvals', (route) =>
     route.fulfill({
@@ -131,11 +132,13 @@ test('account security, spaces and devices & apps', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Devices & apps', level: 1 })).toBeVisible();
   await expect(page.getByText('This browser', { exact: true })).toBeVisible();
   await expect(page.getByText('Amethystora Vault on a laptop')).toBeVisible();
-  await expect(page.getByText('Firefox on Linux is asking to sign in as you')).toBeVisible();
-  await expect(page.getByText(phraseOf(key), { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign-in request: App' })).toBeVisible();
+  await expect(page.getByText('It calls itself Firefox on Linux.')).toBeVisible();
   await expect(page.getByText('words from the server that must never show')).toHaveCount(0);
-  // The worker is there, and the words are shown, so approving is offered.
-  await expect(page.getByRole('button', { name: 'Approve Firefox on Linux' })).toBeEnabled();
+  // The words are read on the new device only: the card asks for all five and shows none.
+  await expect(page.getByText(phraseOf(key), { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: /^Word \d$/ })).toHaveCount(5);
+  await expect(page.getByRole('button', { name: 'Approve Firefox on Linux' })).toBeDisabled();
   await expectAccessible(page);
 
   expect(problems).toEqual([]);

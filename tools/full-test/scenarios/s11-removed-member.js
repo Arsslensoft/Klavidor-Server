@@ -15,8 +15,7 @@ const join = async (who, p) => {
   await click(r, 'Send the invitation');
   await until(who + ' is invited', async () => /Invited/.test(await rm.innerText()));
   await go(p, space, 2500);
-  const last = m.getByRole('textbox', { name: /last group/i });
-  if (await last.isVisible().catch(() => false)) await last.fill(digits.robin.at(-1));
+  await compare(m, digits.robin);
   for (let i = 0; i < 2; i++) {
     const b = m.getByRole('button', { name: /^(It matches|Accept the invitation)$/ });
     if (await b.first().isVisible().catch(() => false)) await b.first().click();
@@ -25,8 +24,7 @@ const join = async (who, p) => {
   await go(r, space, 1500);
   await rm.getByRole('button', { name: /^Confirm / }).first().click();
   await sleep(800);
-  const theirs = r.getByRole('textbox', { name: /last group/i });
-  if (await theirs.isVisible().catch(() => false)) await theirs.fill(digits[who].at(-1));
+  await compare(rm, digits[who]);
   await r.getByRole('button', { name: /^(It matches|Confirm)$/ }).last().click();
   await until(who + ' reads the name of the space', async () => (await m.innerText()).includes(name), 20000);
 };

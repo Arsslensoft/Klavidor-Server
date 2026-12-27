@@ -15,21 +15,25 @@ use kemlock_app::ports::{DeviceRepo, ItemStore, StoreError, UserRepo};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::rotation::{
-    Install, InstallRequest, ResetGrant, RotationError, RotationStore, StagedItem,
+    Install, InstallRequest, NewRecords, ResetGrant, RotationError, RotationStore, StagedItem,
 };
 use kemlock_app::sends::SendRepo;
-use kemlock_app::spaces::{RecoveryBox, SpaceRecoveryRepo};
+use kemlock_app::spaces::{RecoveryBox, SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
 use kemlock_domain::DeviceKind;
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::sends::{SendId, SendKind, SendRecord};
+use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, Space, SpaceRole};
 use kemlock_domain::unlock::{
     ApprovalId, ApprovalState, AuthRequest, DeviceKeyCopy, EmergencyGrant, EmergencyKind,
     EmergencyState, GrantId, KeyProtection, SEALED_BOX_OVERHEAD,
 };
 use kemlock_domain::{
     DeviceId, Email, EmailChange, ItemDraft, ItemId, KdfParams, Owner, Passkey, PasskeyId, PrfWrap,
-    RecoveryKit, Revision, SpaceId, User,
+    RecoveryKit, Revision, ServerId, SpaceId, User, VersionVector,
 };
+use kemlock_federation::change::ChangeRecord;
+use kemlock_federation::home::{Policy, VaultFederation};
+use kemlock_federation::ports::{ReplicaStore, VaultRepo};
 use kemlock_store_sql::SqlStore;
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -40,6 +44,8 @@ const ROTATION: [u8; 16] = [7; 16];
 
 fn request() -> InstallRequest {
     InstallRequest {
+        sealed_secret_key: None,
+        new_records: None,
         rotation: ROTATION,
         from_version: 1,
         to_version: 2,
@@ -59,6 +65,8 @@ fn request() -> InstallRequest {
         drop_recovery: Vec::new(),
         sends: Vec::new(),
         spaces_handled: false,
+        drop_conflicts: false,
+        drop_conflicts_seen: None,
         manifest: None,
     }
 }
@@ -341,6 +349,7 @@ async fn wraps_written_through_the_repos_are_all_seen_and_replaced(store: &SqlSt
         prf_wrap: Some(PrfWrap {
             wrapped_key: vec![2; 92],
             key_version: 1,
+            version: 2,
         }),
         created_at: T0,
         last_used_at: None,
@@ -420,6 +429,230 @@ async fn an_approval_that_holds_the_old_root_key_does_not_survive_the_install(st
             .expect("read")
             .is_some()
     );
+}
+
+async fn a_space_without_a_chain_says_who_can_confirm_again(store: &SqlStore) {
+    let sam = account(store).await;
+    let ana = account(store).await;
+    let member = |space, user, role| Member {
+        state: MemberState::Confirmed,
+        ..Member::invited(space, user, role, CustomPermissions::NONE, user, T0)
+    };
+    // Ana owns the first with Sam as a member; Sam owns the second alone, Ana being a member.
+    let (shared, alone) = (SpaceId::random(), SpaceId::random());
+    for (id, members) in [
+        (
+            shared,
+            vec![
+                member(shared, ana.id, SpaceRole::Owner),
+                member(shared, sam.id, SpaceRole::Member),
+            ],
+        ),
+        (
+            alone,
+            vec![
+                member(alone, sam.id, SpaceRole::Owner),
+                member(alone, ana.id, SpaceRole::Member),
+            ],
+        ),
+    ] {
+        let space = Space {
+            id,
+            name: vec![1; 40],
+            key_version: 1,
+            keys_pending_since: None,
+            created_at: T0,
+            updated_at: T0,
+        };
+        SpaceRepo::create(
+            store,
+            SpaceChanges {
+                space: Some(space),
+                members,
+                ..SpaceChanges::new(id)
+            },
+        )
+        .await
+        .expect("create");
+    }
+
+    let held = RotationStore::holdings(store, sam.id)
+        .await
+        .expect("holdings");
+    let mut expected = vec![(shared, true), (alone, false)];
+    expected.sort_by_key(|(space, _)| space.0);
+    assert_eq!(held.unchained_spaces, expected);
+}
+
+async fn a_conflict_version_is_dropped_only_when_the_request_says_so(store: &SqlStore) {
+    let sam = account(store).await;
+    let owner = Owner::User(sam.id);
+    let id = ItemId::random();
+    put(store, draft(id, owner, None, 1)).await;
+    // The same item, changed on another server at the same time.
+    let other = memory().await;
+    UserRepo::insert(&other, &sam).await.expect("insert user");
+    for record in exported(store, owner).await {
+        ReplicaStore::apply(&other, &record, b"signature")
+            .await
+            .expect("apply");
+    }
+    put(&other, draft(id, owner, Some(1), 2)).await;
+    put(store, draft(id, owner, Some(1), 2)).await;
+    for record in exported(&other, owner).await {
+        ReplicaStore::apply(store, &record, b"signature")
+            .await
+            .expect("apply");
+    }
+    assert_eq!(
+        ReplicaStore::siblings(store, owner, id)
+            .await
+            .expect("siblings")
+            .len(),
+        1
+    );
+    let holdings = RotationStore::holdings(store, sam.id)
+        .await
+        .expect("holdings");
+    assert_eq!(holdings.conflicts, 1);
+    let held = ReplicaStore::siblings(store, owner, id)
+        .await
+        .expect("siblings");
+    let mut version = held[0].change.origin.0.as_bytes().to_vec();
+    version.extend_from_slice(&held[0].change.seq.to_be_bytes());
+    let mut name = [0u8; 8];
+    name.copy_from_slice(&kemlock_crypto::hash::sha256(&version)[..8]);
+    assert_eq!(holdings.conflict_versions, vec![name]);
+
+    let head = ItemStore::get(store, id)
+        .await
+        .expect("read")
+        .expect("item");
+    RotationStore::stage(
+        store,
+        sam.id,
+        ROTATION,
+        vec![staged(id, head.revision.0)],
+        T0,
+        T0 - time::Duration::hours(2),
+    )
+    .await
+    .expect("stage");
+    assert_eq!(
+        RotationStore::install(store, install_of(&sam, request())).await,
+        Err(RotationError::Conflicts)
+    );
+    // Agreed to for other versions than the ones held.
+    let told_of_others = InstallRequest {
+        drop_conflicts: true,
+        drop_conflicts_seen: Some(vec![[9; 8]]),
+        ..request()
+    };
+    assert_eq!(
+        RotationStore::install(store, install_of(&sam, told_of_others)).await,
+        Err(RotationError::Conflicts)
+    );
+    // A version that was shown and is gone meanwhile doesn't matter.
+    let told = InstallRequest {
+        drop_conflicts: true,
+        drop_conflicts_seen: Some(vec![name, [9; 8]]),
+        ..request()
+    };
+    RotationStore::install(store, install_of(&sam, told))
+        .await
+        .expect("the install");
+    assert!(
+        ReplicaStore::siblings(store, owner, id)
+            .await
+            .expect("siblings")
+            .is_empty()
+    );
+}
+
+/// Two servers deleted the same item: the install writes nothing for it, and what is held beside
+/// the deletion stays, as the other server holds it.
+async fn a_deletion_held_beside_a_deleted_item_survives_the_install(store: &SqlStore) {
+    let sam = account(store).await;
+    let owner = Owner::User(sam.id);
+    let id = ItemId::random();
+    put(store, draft(id, owner, None, 1)).await;
+    let other = memory().await;
+    UserRepo::insert(&other, &sam).await.expect("insert user");
+    for record in exported(store, owner).await {
+        ReplicaStore::apply(&other, &record, b"signature")
+            .await
+            .expect("apply");
+    }
+    for server in [&other, store] {
+        let mut deletion = draft(id, owner, Some(1), 2);
+        deletion.ciphertext = None;
+        deletion.item_key = None;
+        deletion.deleted_at = Some(deletion.updated_at);
+        put(server, deletion).await;
+    }
+    for record in exported(&other, owner).await {
+        ReplicaStore::apply(store, &record, b"signature")
+            .await
+            .expect("apply");
+    }
+    let beside = ReplicaStore::siblings(store, owner, id)
+        .await
+        .expect("siblings");
+    assert_eq!(beside.len(), 1);
+
+    let told = InstallRequest {
+        drop_conflicts: true,
+        ..request()
+    };
+    RotationStore::install(store, install_of(&sam, told))
+        .await
+        .expect("the install");
+    assert_eq!(
+        ReplicaStore::siblings(store, owner, id)
+            .await
+            .expect("siblings"),
+        beside
+    );
+}
+
+/// What replication would send for the items of `owner`.
+async fn exported(from: &SqlStore, owner: Owner) -> Vec<ChangeRecord> {
+    ReplicaStore::export_since(from, owner, &VersionVector::new(), 100)
+        .await
+        .expect("export")
+        .entries
+        .into_iter()
+        .map(|e| ChangeRecord::from_item(&e.item, e.lineage))
+        .collect()
+}
+
+async fn a_server_that_is_no_longer_home_installs_nothing(store: &SqlStore) {
+    let sam = account(store).await;
+    // The home moved after the request was checked.
+    VaultRepo::put_vault(
+        store,
+        &VaultFederation {
+            owner: Owner::User(sam.id),
+            policy: Policy::Federated,
+            home: ServerId(Uuid::new_v4()),
+            epoch: 2,
+            replicas: Vec::new(),
+            promotion: None,
+            held_demotion: Default::default(),
+            home_history: Vec::new(),
+        },
+    )
+    .await
+    .expect("moved");
+    assert!(matches!(
+        RotationStore::install(store, install_of(&sam, request())).await,
+        Err(RotationError::Federated)
+    ));
+    let kept = UserRepo::by_id(store, sam.id)
+        .await
+        .expect("read")
+        .expect("there");
+    assert_eq!(kept.key_version, 1);
 }
 
 async fn a_grant_that_names_the_account_as_contact_goes_back_to_waiting(store: &SqlStore) {
@@ -534,6 +767,7 @@ fn racing_passkey(user: &User, label: &str) -> Passkey {
         prf_wrap: Some(PrfWrap {
             wrapped_key: vec![2; 92],
             key_version: 1,
+            version: 2,
         }),
         created_at: T0,
         last_used_at: None,
@@ -571,6 +805,7 @@ async fn a_writer_that_waited_for_the_install_is_refused(store: &SqlStore) {
         prf_wrap: Some(PrfWrap {
             wrapped_key: vec![2; 92],
             key_version: 2,
+            version: 2,
         }),
         ..racing_passkey(&sam, "after")
     };
@@ -715,6 +950,7 @@ async fn a_wrap_for_the_old_key_version_is_refused_after_the_install(store: &Sql
         prf_wrap: Some(PrfWrap {
             wrapped_key: vec![2; 92],
             key_version: version,
+            version: 2,
         }),
         created_at: T0,
         last_used_at: None,
@@ -730,6 +966,7 @@ async fn a_wrap_for_the_old_key_version_is_refused_after_the_install(store: &Sql
     let old = PrfWrap {
         wrapped_key: vec![5; 92],
         key_version: 1,
+        version: 2,
     };
     assert_eq!(
         PasskeyRepo::set_passkey_wrap(store, sam.id, current.id, Some(&old)).await,
@@ -924,6 +1161,7 @@ async fn a_pending_change_of_address_does_not_survive_the_install(store: &SqlSto
         opaque_epoch: Some(1),
         auth_protocol_version: Some(1),
         secret_key_version: Some(0),
+        sealed_secret_key: None,
         requested_at: T0 - time::Duration::hours(1),
         expires_at: T0 + time::Duration::hours(23),
     };
@@ -937,6 +1175,42 @@ async fn a_pending_change_of_address_does_not_survive_the_install(store: &SqlSto
     // Its wrap was of the old root key: it is gone, and its link opens nothing.
     assert_eq!(store.email_change_of(sam.id).await, Ok(None));
     assert_eq!(store.email_change_by_token(token_hash).await, Ok(None));
+}
+
+async fn a_new_secret_key_installs_its_records_and_copy(store: &SqlStore) {
+    let sam = account(store).await;
+    let records = NewRecords {
+        opaque_record: vec![0x44; 192],
+        kdf: KdfParams::new_account([6; 16]),
+        opaque_epoch: 1,
+    };
+    let mut install = install_of(
+        &sam,
+        InstallRequest {
+            sealed_secret_key: Some(vec![5; 60]),
+            new_records: Some(records.clone()),
+            ..request()
+        },
+    );
+    install.after.opaque_record = Some(records.opaque_record.clone());
+    install.after.kdf = records.kdf.clone();
+    RotationStore::install(store, install)
+        .await
+        .expect("installs");
+
+    let after = UserRepo::by_id(store, sam.id)
+        .await
+        .expect("read")
+        .expect("account");
+    assert_eq!(after.opaque_record, Some(records.opaque_record));
+    assert_eq!(after.kdf, records.kdf);
+    let resilience = UserRepo::resilience(store, sam.id).await.expect("read");
+    assert_eq!(resilience.secret_key_version, 2);
+    let copy = store.sealed_secret_key(sam.id).await.expect("read");
+    assert_eq!(
+        copy.map(|copy| (copy.sealed, copy.key_version)),
+        Some((vec![5; 60], 2))
+    );
 }
 
 async fn all(store: &SqlStore) {
@@ -954,6 +1228,11 @@ async fn all(store: &SqlStore) {
     a_wrap_for_the_old_key_version_is_refused_after_the_install(store).await;
     an_install_keeps_both_bundles_and_when_the_old_one_was_retired(store).await;
     a_pending_change_of_address_does_not_survive_the_install(store).await;
+    a_new_secret_key_installs_its_records_and_copy(store).await;
+    a_space_without_a_chain_says_who_can_confirm_again(store).await;
+    a_server_that_is_no_longer_home_installs_nothing(store).await;
+    a_conflict_version_is_dropped_only_when_the_request_says_so(store).await;
+    a_deletion_held_beside_a_deleted_item_survives_the_install(store).await;
 }
 
 #[tokio::test]

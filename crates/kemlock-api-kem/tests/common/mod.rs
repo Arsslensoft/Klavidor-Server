@@ -238,6 +238,7 @@ impl App {
         let secrets = ApiSecrets {
             prelogin: [9u8; 32],
             dpop_nonce: [8u8; 32],
+            connector: [7u8; 32],
         };
         let signer = JwsTokenSigner::new(ed25519::SigningKey::from_seed(&[1u8; 32]));
         let api = Api::new(
@@ -253,6 +254,7 @@ impl App {
         api.limits
             .finish_gate
             .set_interval(std::time::Duration::ZERO);
+        api.limits.set_start_wait(std::time::Duration::ZERO);
         App {
             router: router(api.clone(), fakes::NoSpaceStore),
             api,
@@ -295,6 +297,7 @@ impl App {
             ApiSecrets {
                 prelogin: [9u8; 32],
                 dpop_nonce: [8u8; 32],
+                connector: [7u8; 32],
             },
         )
         .expect("the test domain is valid");
@@ -302,6 +305,7 @@ impl App {
         api.limits
             .finish_gate
             .set_interval(std::time::Duration::ZERO);
+        api.limits.set_start_wait(std::time::Duration::ZERO);
         Client::new(
             router(api, fakes::NoSpaceStore),
             self.clock.clone(),
@@ -373,6 +377,9 @@ pub(crate) struct Client {
     pub(crate) key: DpopSigner,
     /// The peer address requests come from when a request names none.
     pub(crate) peer: Option<std::net::SocketAddr>,
+    /// A client released before the answers [`kemlock_api_kem::extract::ANSWERS_HEADER`] names:
+    /// it sends none of them.
+    pub(crate) released: bool,
     nonce: Mutex<Option<String>>,
     jti: AtomicU64,
 }
@@ -384,6 +391,7 @@ impl Client {
             clock,
             key,
             peer: None,
+            released: false,
             nonce: Mutex::new(None),
             jti: AtomicU64::new(1),
         }
@@ -421,6 +429,9 @@ impl Client {
                 .clone()
                 .unwrap_or_else(|| self.proof_for(method, path, req.access_token));
             builder = builder.header("dpop", proof);
+        }
+        if !self.released {
+            builder = builder.header("x-kemlock-answers", "proof-refused");
         }
         for (name, value) in &req.headers {
             builder = builder.header(*name, value);

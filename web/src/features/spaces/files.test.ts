@@ -53,6 +53,9 @@ describe('unnamedFiles', () => {
     expect(left(ONE, copy())).toEqual(['left']);
     expect(left(ONE, { ...copy(), synced: false })).toEqual([]);
     expect(left(ONE, { ...copy(), writesHeld: true })).toEqual([]);
+    // Found against its list and not borne out yet: still not a whole copy.
+    const unconfirmed = [{ owner: 'space:s', id: 'note', verdict: 'missing' as const }];
+    expect(left(ONE, { ...copy(), warning: { manifests: [], items: [], unconfirmed } })).toEqual([]);
     expect(left(ONE, { ...copy(), unsent: [{ owner: 'space:s' }] })).toEqual([]);
 
     const held = copy();

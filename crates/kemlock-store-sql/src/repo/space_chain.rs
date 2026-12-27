@@ -7,7 +7,7 @@
 //! `apply_in` every other space change goes through). Of two racing appends one wins; the other
 //! finds the head moved, or loses the unique key of `(space, seq)`, and is `Stale`.
 
-use super::items::{lock_meta, release_written, write_in};
+use super::items::{lock_meta, mark_signed_only, release_written, write_in};
 use super::spaces::{apply_in, ensure_collections_empty, ensure_items_of, finish, link_item};
 use crate::error::StoreResult;
 use crate::store::SqlStore;
@@ -385,6 +385,11 @@ impl SpaceChainRepo for SqlStore {
             }
             ensure_collections_empty(&txn, space.0, &append.changes.collections_removed).await?;
             apply_in(&txn, append.changes, append.creating).await?;
+            // A space made now takes signed writes only from the start (docs/crypto.md, "The
+            // signed-only flag"): every client that can make or join a chained space signs.
+            if append.creating {
+                mark_signed_only(&txn, Owner::Space(space), OffsetDateTime::now_utc()).await?;
+            }
             // The items a key replacement re-wrote, stored with the records as a replacement's are.
             if !append.writes.is_empty() {
                 let (drafts, collections): (Vec<ItemDraft>, Vec<CollectionId>) =

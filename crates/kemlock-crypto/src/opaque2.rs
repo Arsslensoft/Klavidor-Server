@@ -461,15 +461,15 @@ impl Opaque2ServerSetup {
         }
         let evaluated = self.oprf_evaluate::<B>(credential_id, &blinded_bytes)?;
 
+        // The stand-in record is made for every login, used or not: it costs a key derivation, and
+        // the answer's timing must not say whether the account has a record.
+        let fake = core::hint::black_box(self.fake_record::<B>(credential_id)?);
         let (exists, client_kx1_pk, masking_key, envelope) = match record {
             Some(rec) => {
                 let parsed = parse_record(rec)?;
                 (1u8, parsed.0, parsed.1, parsed.2)
             }
-            None => {
-                let fake = self.fake_record::<B>(credential_id)?;
-                (0u8, fake.0, fake.1, fake.2)
-            }
+            None => (0u8, fake.0, fake.1, fake.2),
         };
 
         let masking_nonce = rand::try_bytes::<B, 32>()?;
@@ -800,7 +800,7 @@ pub fn client_registration_finish(
     state: ClientRegistration2,
     auth_secret: &[u8],
     response: &[u8],
-) -> Result<(Vec<u8>, [u8; EXPORT_KEY_LEN]), Error> {
+) -> Result<(Vec<u8>, Zeroizing<[u8; EXPORT_KEY_LEN]>), Error> {
     client_registration_finish_in::<Active>(state, auth_secret, response)
 }
 
@@ -808,7 +808,7 @@ pub(crate) fn client_registration_finish_in<B: Backend>(
     state: ClientRegistration2,
     auth_secret: &[u8],
     response: &[u8],
-) -> Result<(Vec<u8>, [u8; EXPORT_KEY_LEN]), Error> {
+) -> Result<(Vec<u8>, Zeroizing<[u8; EXPORT_KEY_LEN]>), Error> {
     if response.len() != REGISTRATION_RESPONSE_LEN {
         return Err(Error::invalid());
     }
@@ -850,7 +850,7 @@ pub(crate) fn client_registration_finish_in<B: Backend>(
     record.extend_from_slice(&*masking_key);
     record.extend_from_slice(&envelope);
 
-    Ok((record, *export_key))
+    Ok((record, export_key))
 }
 
 /// Starts an `opaque2` login (`POST /kem/v2/auth/login/start`).
@@ -906,7 +906,11 @@ pub(crate) fn client_login_start_in<B: Backend>(
 }
 
 /// Output of `client_login_finish`: `(client_mac(64), session_key(64), export_key(64))`.
-pub type LoginFinished2 = ([u8; MAC_LEN], [u8; SESSION_KEY_LEN], [u8; EXPORT_KEY_LEN]);
+pub type LoginFinished2 = (
+    [u8; MAC_LEN],
+    Zeroizing<[u8; SESSION_KEY_LEN]>,
+    Zeroizing<[u8; EXPORT_KEY_LEN]>,
+);
 
 /// Finishes an `opaque2` login (`POST /kem/v2/auth/login/finish`).
 /// Fails if the password/`sk2` is wrong, the account was unknown, `server_kx1_pk` does not match
@@ -1007,8 +1011,8 @@ pub(crate) fn client_login_finish_in<B: Backend>(
 
     Ok((
         *derived.expected_client_mac,
-        *derived.session_key,
-        *export_key,
+        derived.session_key,
+        export_key,
     ))
 }
 
@@ -1259,7 +1263,7 @@ mod tests {
         server: &Opaque2ServerSetup,
         cred: &[u8],
         auth_secret: &[u8],
-    ) -> (Vec<u8>, [u8; EXPORT_KEY_LEN]) {
+    ) -> (Vec<u8>, Zeroizing<[u8; EXPORT_KEY_LEN]>) {
         let (state, req) = client_registration_start_in::<B>(
             auth_secret,
             cred,
@@ -1335,7 +1339,7 @@ mod tests {
             let cred = credential_id("Ada@Example.org ");
             let sk2 = ClientSecretKeyV2::from_bytes(&[0x55; 32]);
             let salt = crate::rand::try_bytes::<B, 16>().expect("salt");
-            let auth = password_wrap::auth_secret_v3_in::<B>(&AUTH_SECRET, sk2.as_bytes(), &salt)
+            let auth: [u8; 32] = *password_wrap::auth_secret_v3_in::<B>(&AUTH_SECRET, sk2.as_bytes(), &salt)
                 .expect("v3 auth");
 
             let (record, reg_export) = register_with::<B>(&server, &cred, &auth);
@@ -1358,7 +1362,7 @@ mod tests {
             let server_session =
                 Opaque2ServerSetup::login_finish(&s_state, &client_mac).expect("server finish");
 
-            assert_eq!(client_session, server_session, "{}", B::NAME);
+            assert_eq!(*client_session, server_session, "{}", B::NAME);
             assert_eq!(login_export, reg_export, "{}", B::NAME);
         });
     }
@@ -1394,7 +1398,7 @@ mod tests {
             client_login_finish_in::<RustCrypto>(c_login, &AUTH_SECRET, &lresp)
                 .expect("client finish");
         let s_sess = Opaque2ServerSetup::login_finish(&s_state, &cmac).expect("server finish");
-        assert_eq!(c_sess, s_sess);
+        assert_eq!(*c_sess, s_sess);
         assert_eq!(reg_export, l_export);
     }
 

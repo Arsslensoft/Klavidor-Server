@@ -518,6 +518,6 @@ mod tests {
         let server_key = c
             .login_finish(&server_state, &finalization)
             .expect("finished");
-        assert_eq!(server_key, client_key);
+        assert_eq!(server_key, *client_key);
     }
 }

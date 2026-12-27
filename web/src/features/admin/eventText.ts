@@ -2,6 +2,8 @@
 // message, and a code this build doesn't know yet is read out from its parts.
 import type { AdminEvent } from '@/api/admin';
 import { type MessageId, type Values, messages } from '@/i18n';
+import '@/i18n/account';
+import '@/i18n/tools';
 
 // Every action code the server writes to the event log. The keys are written as template literals
 // so the message-id check in i18n.test.ts, which reads quoted strings, doesn't take an action code
@@ -94,9 +96,11 @@ const ACTIONS: Record<string, MessageId> = {
   [`emergency.reject`]: 'admin.events.action.emergencyReject',
   [`emergency.revoke`]: 'admin.events.action.emergencyRevoke',
   [`emergency.release`]: 'admin.events.action.emergencyRelease',
+  [`emergency.confirm_again`]: 'admin.events.action.emergencyConfirmAgain',
   [`emergency.read_items`]: 'admin.events.action.emergencyReadItems',
   [`emergency.read_file`]: 'admin.events.action.emergencyReadFile',
   // Federation
+  [`federation.account_keys_differ`]: 'admin.events.action.federationKeysDiffer',
   [`federation.erasure_forwarded`]: 'admin.events.action.federationErasureForwarded',
   [`federation.vault_erased`]: 'admin.events.action.federationVaultErased',
   [`federation.waiting_resumed`]: 'admin.events.action.federationResumed',
@@ -130,6 +134,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`admin.push-relay.enable`]: 'admin.events.action.pushRelayOn',
   [`admin.push-relay.disable`]: 'admin.events.action.pushRelayOff',
   [`admin.events.export`]: 'admin.events.action.eventsExport',
+  [`vault.change_not_kept`]: 'admin.events.action.changeNotKept',
   [`account.keys_rotated`]: 'admin.events.action.keysRotated',
   [`account.opaque_epoch_rekeyed`]: 'admin.events.action.signInRekeyed',
   [`account.passkey_added`]: 'admin.events.action.stepKeyAdded',

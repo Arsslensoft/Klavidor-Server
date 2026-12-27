@@ -275,7 +275,7 @@ impl Session {
             return Err(Error::Invalid);
         }
         root.copy_from_slice(&plain);
-        self.insert(Slot::Root(root))
+        self.insert(Slot::Root(root, None))
     }
 
     /// Opens one of the grantor's own items with an emergency key. The owner must be a user's own

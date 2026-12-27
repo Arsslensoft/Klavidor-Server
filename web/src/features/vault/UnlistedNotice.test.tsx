@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   items: [] as unknown[],
   held: [] as unknown[],
   canWrite: true,
+  signedBefore: false,
   keep: vi.fn(),
   keepHeld: vi.fn(),
   removeHeld: vi.fn(),
@@ -17,7 +18,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./hooks', () => {
   const none = { items: [], keep: { mutate: vi.fn() }, remove: { mutate: vi.fn() } };
   return {
-    useUnlisted: () => ({ items: mocks.items, keep: { mutate: mocks.keep, reset: vi.fn(), isPending: false } }),
+    useUnlisted: () => ({
+      items: mocks.items,
+      keep: { mutate: mocks.keep, reset: vi.fn(), isPending: false },
+      signedBefore: mocks.signedBefore,
+    }),
     useUnsignedDeletions: () => none,
     useOldCopies: () => none,
     useHeldItems: () => ({ items: mocks.held, keep: { mutate: mocks.keepHeld }, remove: { mutate: mocks.removeHeld } }),
@@ -49,6 +54,31 @@ describe('what is set aside', () => {
     expect(keep).toBeDisabled();
     await user.click(within(dialog).getByRole('button', { name: 'Show hidden values' }));
     expect(keep).toBeEnabled();
+  });
+
+  it.each([false, true])('asks once about all of the own vault, and keeps them all (signed before: %s)', async (signed) => {
+    const own = Array.from({ length: 25 }, (_, i) => ({
+      ...item,
+      id: `${String(i).padStart(8, '0')}-1111-4111-8111-111111111111`,
+      owner: 'user:99999999-9999-4999-8999-999999999999',
+      data: { name: `Login ${i}`, password: 'hunter2' },
+    }));
+    mocks.items = own;
+    mocks.canWrite = true;
+    mocks.signedBefore = signed;
+    mocks.keep.mockClear();
+    renderWithIntl(<UnlistedNotice />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(/These 25 items of your vault aren't signed/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/open Klavidor once on a device that already has your vault/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/not expected here/) !== null).toBe(signed);
+    // Every one is listed, by its name: the content below it says the name again.
+    expect(within(dialog).getByText('Login 24', { selector: 'summary' })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Keep and sign' }));
+    expect(mocks.keep).toHaveBeenCalledWith(own, expect.anything());
+    mocks.signedBefore = false;
   });
 
   it('can be read by who may only view, and not signed', () => {

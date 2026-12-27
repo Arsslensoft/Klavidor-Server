@@ -10,7 +10,8 @@ use kemlock_app::ports::{
 };
 use kemlock_app::sso::{
     CallbackInput, FinishInput, GroupRule, LogoutOutcome, SpaceRole, SsoCallback, SsoConfig,
-    SsoError, SsoFinish, SsoLogout, SsoOpen, SsoSettings, SsoSignedIn, SsoStart, StartInput,
+    SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
+    SsoSignedIn, SsoStart, StartInput,
 };
 use kemlock_app::two_step::{StepFilter, TwoStepSettings};
 use kemlock_app::{AppError, DeviceInfo, SecondStepInput, SignedIn, b64url};
@@ -861,16 +862,16 @@ async fn the_sign_in_that_links_by_email_never_takes_the_providers_word_for_the_
 }
 
 #[tokio::test]
-async fn an_account_with_no_second_step_links_at_once_and_keeps_the_amr_skip_after_it_turns_one_on()
-{
+async fn a_linked_account_s_second_step_is_asked_once_it_is_turned_on() {
     let sso = Sso::new();
     let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.world.env.clock.advance(time::Duration::seconds(1));
     let first = sso.sign_in("provider-code-1").await.expect("links");
     assert!(matches!(first.outcome, SignedIn::Tokens(_)));
     assert!(sso.repos.identities()[0].confirmed);
 
-    // The owner turns a second step on later: the provider's multi-factor answer is taken, as for
-    // any identity linked before.
+    // The owner turns a second step on later: the provider's multi-factor answer no longer
+    // stands in for it.
     enable_totp(&sso.world, existing).await;
     sso.provider.say({
         let mut c = claims("sub-1", "ada@example.org");
@@ -878,8 +879,8 @@ async fn an_account_with_no_second_step_links_at_once_and_keeps_the_amr_skip_aft
         c
     });
     let again = sso.sign_in("provider-code-2").await.expect("signs in");
-    assert!(matches!(again.outcome, SignedIn::Tokens(_)));
-    assert!(again.mfa_via_sso);
+    assert!(matches!(again.outcome, SignedIn::SecondStep(_)));
+    assert!(!again.mfa_via_sso);
 }
 
 #[tokio::test]
@@ -1054,6 +1055,86 @@ async fn linking_by_email_can_be_turned_off() {
         Err(SsoError::LinkingNotAllowed)
     );
     assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
+async fn allowing_one_removed_link_lets_that_identity_through_and_no_other() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    for subject in ["sub-1", "sub-2"] {
+        let identity = SsoIdentity {
+            issuer: ISSUER.to_owned(),
+            subject: subject.to_owned(),
+            user: existing,
+            email: "ada@example.org".to_owned(),
+            linked_at: sso.world.env.now(),
+            last_login_at: sso.world.env.now(),
+            confirmed: true,
+        };
+        sso.repos.insert_identity(&identity).await.expect("links");
+        sso.repos
+            .remove_identity(existing, ISSUER, subject, sso.world.env.now())
+            .await
+            .expect("removes");
+    }
+    assert_eq!(
+        sso.repos
+            .allow_identity_again(existing, ISSUER, "sub-1")
+            .await,
+        Ok(true)
+    );
+
+    sso.provider.say(claims("sub-2", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-2").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert_eq!(signed_in.user, existing);
+    assert_eq!(sso.repos.identities().len(), 1);
+}
+
+#[tokio::test]
+async fn an_identity_allowed_again_is_the_only_one_linked_until_it_has_signed_in() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    let identity = SsoIdentity {
+        issuer: ISSUER.to_owned(),
+        subject: "sub-1".to_owned(),
+        user: existing,
+        email: "ada@example.org".to_owned(),
+        linked_at: sso.world.env.now(),
+        last_login_at: sso.world.env.now(),
+        confirmed: true,
+    };
+    sso.repos.insert_identity(&identity).await.expect("links");
+    sso.repos
+        .remove_identity(existing, ISSUER, "sub-1", sso.world.env.now())
+        .await
+        .expect("removes");
+    assert_eq!(
+        sso.repos
+            .allow_identity_again(existing, ISSUER, "sub-1")
+            .await,
+        Ok(true)
+    );
+
+    // The provider has since given the address to another identity.
+    sso.provider.say(claims("sub-2", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-2").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    sso.sign_in("provider-code-1").await.expect("signs in");
+
+    // The removal is settled: an ordinary link by email is what it was before.
+    sso.provider.say(claims("sub-2", "ada@example.org"));
+    sso.sign_in("provider-code-3").await.expect("links");
+    assert_eq!(sso.repos.identities().len(), 2);
 }
 
 #[tokio::test]

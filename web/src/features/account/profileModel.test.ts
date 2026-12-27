@@ -1,14 +1,17 @@
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError } from '@/api/errors';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { ApiError, KeyWriteUnknownError } from '@/api/errors';
 import { createProfileApi } from '@/api/profile';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
-import { SecretKeyRequiredError } from '@/lib/errors';
-import { crypto as fakeCrypto, fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
+import { loadEstimator } from '@/features/reports/strength';
+import { createSecretKeyStore, memoryBackend } from '@/features/secretKey/store';
+import { CredentialsError, SecretKeyReplaceError, SecretKeyRequiredError } from '@/lib/errors';
+import { crypto as fakeCrypto, fakeCalls, fakeSecretKey, resetFakeCrypto } from '@/test/fake-crypto';
 import { describeAccountError } from './errors';
 import { describeProfileError } from './profileErrors';
 import {
   type ProfileDeps,
   WrongPasswordError,
+  addSecretKey,
   changePassword,
   isEmail,
   makeCredential,
@@ -18,6 +21,11 @@ import {
 } from './profileModel';
 
 const EMAIL = 'sam@example.org';
+
+// The strength rule reads the estimator, which the forms load before they ask it.
+beforeAll(async () => {
+  await loadEstimator();
+});
 const SALT = new Uint8Array(16).fill(7);
 
 function deps(over: { crypto?: Record<string, unknown>; api?: Record<string, unknown> } = {}) {
@@ -82,14 +90,16 @@ function deps(over: { crypto?: Record<string, unknown>; api?: Record<string, unk
 describe('what a new master password must be', () => {
   it('is at least 12 characters, typed twice, and not the current one', () => {
     expect(passwordProblem('old', 'short', 'short')).toBe('short');
-    expect(passwordProblem('old', 'a long enough phrase', 'a long enough phrasX')).toBe('mismatch');
-    expect(passwordProblem('a long enough phrase', 'a long enough phrase', 'a long enough phrase')).toBe('same');
-    expect(passwordProblem('old password', 'a long enough phrase', 'a long enough phrase')).toBeUndefined();
+    expect(passwordProblem('old', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbiX')).toBe('mismatch');
+    expect(passwordProblem('tarmac lantern pickle orbit', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit')).toBe('same');
+    expect(passwordProblem('old password', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit')).toBeUndefined();
   });
 
   it('wants 12 characters, and says so before it says the two differ', () => {
     expect(passwordProblem('x', '12345678901', '1')).toBe('short');
-    expect(passwordProblem('x', '123456789012', '123456789012')).toBeUndefined();
+    // Twelve characters is not enough on its own: the estimator must call it hard to guess.
+    expect(passwordProblem('x', '123456789012', '123456789012')).toBe('weak');
+    expect(passwordProblem('x', 'passwordpassword', 'passwordpassword')).toBe('weak');
   });
 });
 
@@ -196,7 +206,8 @@ describe('changing the master password', () => {
 
     const wrong = deps({ crypto: { opaqueLoginFinish: vi.fn().mockRejectedValue(new Error('bad')) } });
     await expect(changePassword(wrong.wiring, input)).rejects.toBeInstanceOf(WrongPasswordError);
-    expect(wrong.crypto.release).toHaveBeenCalledOnce();
+    // The master key, and the state of the login that did not finish.
+    expect(wrong.crypto.release).toHaveBeenCalledTimes(2);
   });
 
   it('sends the second step\'s proof when it is given, and none when it is not', async () => {
@@ -234,9 +245,9 @@ describe('changing the master password', () => {
     expect(api.changePassword).not.toHaveBeenCalled();
   });
 
-  it('says the same when the server refuses the proof', async () => {
+  it('does not call a 401 a wrong password once the change was sent: it is not known whether it was made', async () => {
     const { wiring } = deps({ api: { changePassword: vi.fn().mockRejectedValue(new ApiError(401, undefined)) } });
-    await expect(changePassword(wiring, input)).rejects.toBeInstanceOf(WrongPasswordError);
+    await expect(changePassword(wiring, input)).rejects.toBeInstanceOf(KeyWriteUnknownError);
   });
 
   it('lets the server\'s other refusals through', async () => {
@@ -365,6 +376,9 @@ describe('the profile client', () => {
     expect(describeAccountError(problem('mail-off', 409)).id).toBe('profile.error.mailOff');
     expect(describeAccountError(problem('mail-failed', 502)).id).toBe('profile.error.mailFailed');
     expect(describeAccountError(new WrongPasswordError()).id).toBe('profile.error.wrong');
+    expect(describeAccountError(new WrongPasswordError(new CredentialsError('held'))).id).toBe(
+      'profile.error.wrongOrReplaced',
+    );
   });
 
   it('words a malformed request and a lost race on the Profile page only', () => {
@@ -384,8 +398,7 @@ describe('the profile client', () => {
   });
 });
 
-describe('2SKD account password and email changes', () => {
-  const VALID_SK = 'KL1-000000-000000-000000-000000-00000';
+describe('an account with a Secret Key', () => {
   const KDF = {
     salt: encodeB64(new Uint8Array(16).fill(1)),
     memoryKib: 65536,
@@ -395,10 +408,9 @@ describe('2SKD account password and email changes', () => {
 
   async function setup2skd() {
     resetFakeCrypto();
-    await fakeCrypto.unlockV2('user-1', utf8('wrapped-v2:user-1'), utf8('mk'), utf8('sk'), utf8('ek'));
+    await fakeCrypto.unlockV3('user-1', utf8('wrapped-v3:user-1'), utf8('mk'), utf8('sk'), utf8('ek'));
     const api = {
       prelogin: vi.fn(async () => KDF),
-      preloginInfo: vi.fn(async () => ({ kdf: KDF, secretKeyVersion: 1, opaqueEpoch: 1 })),
       opaqueStart: vi.fn(async () => ({
         response: encodeB64(utf8('login-response')),
         loginState: 'state-v2',
@@ -413,56 +425,113 @@ describe('2SKD account password and email changes', () => {
         expiresAt: '2026-11-26T10:00:00Z',
       })),
     };
-    const wiring: ProfileDeps = { api, crypto: fakeCrypto, randomBytes: () => SALT };
-    return { api, wiring };
+    const secretKeys = createSecretKeyStore(memoryBackend());
+    const wiring: ProfileDeps = {
+      api,
+      crypto: fakeCrypto,
+      secretKeys,
+      features: async () => ['secret-key'],
+      randomBytes: () => SALT,
+    };
+    return { api, wiring, secretKeys };
   }
 
-  it('requires the Secret Key before changing password on a 2SKD account', async () => {
-    const { api, wiring } = await setup2skd();
-    await expect(
-      changePassword(wiring, {
-        email: EMAIL,
-        current: 'old master password',
-        next: 'new master password',
-        signOutOthers: true,
-      }),
-    ).rejects.toBeInstanceOf(SecretKeyRequiredError);
-    expect(api.changePassword).not.toHaveBeenCalled();
-  });
+  const change = { email: EMAIL, current: 'old master password', next: 'new master password', signOutOthers: true };
 
-  it('proves the 2SKD password, registers a 2SKD OPAQUE record, and wraps with rewrapRootV2 on password change', async () => {
-    const { api, wiring } = await setup2skd();
+  it('keeps the key this browser holds, without asking for it', async () => {
+    const { api, wiring, secretKeys } = await setup2skd();
+    await secretKeys.confirm(EMAIL, fakeSecretKey());
     fakeCalls.length = 0;
-    await changePassword(wiring, {
-      email: EMAIL,
-      current: 'old master password',
-      next: 'new master password',
-      secretKey: VALID_SK,
-      signOutOthers: true,
-    });
-    expect(api.changePassword).toHaveBeenCalledOnce();
-    const [sent] = api.changePassword.mock.calls[0] as unknown as [{ wrappedRootKey: string; ticket: string }];
+    await changePassword(wiring, change);
+    const [sent] = api.changePassword.mock.calls[0] as unknown as [
+      { wrappedRootKey: string; ticket: string; secretKeyVersion: number; sealedSecretKey: string },
+    ];
     expect(sent.ticket).toBe('ticket-v2');
-    expect(fromUtf8(decodeB64(sent.wrappedRootKey))).toContain('rewrapped-v2:');
-    expect(fakeCalls.filter((c) => c === 'derive2skdAuthSecret')).toHaveLength(2);
-    expect(fakeCalls).toContain('rewrapRootV2');
+    expect(sent.secretKeyVersion).toBe(2);
+    expect(sent.sealedSecretKey).toBeTruthy();
+    expect(fromUtf8(decodeB64(sent.wrappedRootKey))).toContain('rewrapped-v3:');
+    expect(fakeCalls.filter((c) => c === 'derive2skdAuthSecretV3')).toHaveLength(2);
+    expect(fakeCalls).toContain('rewrapRootV3');
     expect(fakeCalls).not.toContain('rewrapRoot');
   });
 
-  it('registers a 2SKD OPAQUE record and wraps with rewrapRootV2 on email change', async () => {
+  it('asks for the key, and sends nothing, where it was used here and is not kept', async () => {
     const { api, wiring } = await setup2skd();
+    const gone = createSecretKeyStore({
+      get: async (name) => (name.startsWith('account:') ? { used: true, shared: true } : undefined),
+      put: async () => undefined,
+      add: async (_name, value) => value,
+    });
+    await expect(changePassword({ ...wiring, secretKeys: gone }, change)).rejects.toBeInstanceOf(
+      SecretKeyRequiredError,
+    );
+    expect(api.changePassword).not.toHaveBeenCalled();
+  });
+
+  it('keeps the key on a change of address, under the new one too', async () => {
+    const { api, wiring, secretKeys } = await setup2skd();
     fakeCalls.length = 0;
     const asked = await requestEmailChange(wiring, {
       email: EMAIL,
       newEmail: 'new@example.org',
       current: 'old master password',
-      secretKey: VALID_SK,
+      secretKey: fakeSecretKey(),
     });
     expect(asked.pendingEmail).toBe('new@example.org');
-    const sent = api.requestEmailChange.mock.calls[0]?.[0] as { wrappedRootKey: string; email: string };
+    const sent = api.requestEmailChange.mock.calls[0]?.[0] as unknown as {
+      wrappedRootKey: string;
+      email: string;
+      secretKeyVersion: number;
+    };
     expect(sent.email).toBe('new@example.org');
-    expect(fromUtf8(decodeB64(sent.wrappedRootKey))).toContain('rewrapped-v2:');
-    expect(fakeCalls.filter((c) => c === 'derive2skdAuthSecret')).toHaveLength(2);
-    expect(fakeCalls).toContain('rewrapRootV2');
+    expect(sent.secretKeyVersion).toBe(2);
+    expect(fromUtf8(decodeB64(sent.wrappedRootKey))).toContain('rewrapped-v3:');
+    expect((await secretKeys.find('new@example.org')).carried).toBe(fakeSecretKey());
+  });
+
+  it('never gives an account another Secret Key than the one it has', async () => {
+    const { api, wiring, secretKeys } = await setup2skd();
+    await secretKeys.confirm(EMAIL, fakeSecretKey(1));
+    await expect(
+      addSecretKey(wiring, { email: EMAIL, password: 'old master password', secretKey: fakeSecretKey(2) }),
+    ).rejects.toBeInstanceOf(SecretKeyReplaceError);
+    await expect(makeCredential(wiring, 'a long enough password', undefined, fakeSecretKey(2), fakeSecretKey(1))).rejects.toBeInstanceOf(
+      SecretKeyReplaceError,
+    );
+    // Nor does it lose the one it has.
+    await expect(makeCredential(wiring, 'a long enough password', undefined, undefined, fakeSecretKey(1))).rejects.toBeInstanceOf(
+      SecretKeyReplaceError,
+    );
+    expect(api.changePassword).not.toHaveBeenCalled();
+    expect(api.credentialsStart).not.toHaveBeenCalled();
+    expect((await secretKeys.find(EMAIL)).current).toBe(fakeSecretKey(1));
+  });
+
+  it.each([
+    ['keeps', 401, 'invalid-dpop-proof', fakeSecretKey()],
+    ['drops', 403, 'proof-refused', undefined],
+  ])('%s the new key when adding it is answered %i %s', async (_, status, slug, pending) => {
+    const { api, wiring, secretKeys } = await setup2skd();
+    api.changePassword.mockRejectedValueOnce(
+      new ApiError(status, { type: `urn:kemlock:problem:${slug}`, title: slug } as never),
+    );
+    await expect(
+      addSecretKey(wiring, { email: EMAIL, password: 'old master password', secretKey: fakeSecretKey() }),
+    ).rejects.toThrow();
+    expect((await secretKeys.find(EMAIL)).pending).toBe(pending);
+  });
+
+  it('adds a key to an account that had the password alone, kept before it is sent', async () => {
+    const { api, wiring, secretKeys } = await setup2skd();
+    api.changePassword.mockRejectedValueOnce(new Error('connection lost'));
+    const input = { email: EMAIL, password: 'old master password', secretKey: fakeSecretKey() };
+    await expect(addSecretKey(wiring, input)).rejects.toBeInstanceOf(KeyWriteUnknownError);
+    // It may or may not have been taken: the password goes alone only if the person says so.
+    expect(await secretKeys.find(EMAIL)).toMatchObject({ pending: fakeSecretKey(), used: true, mayBeWithout: true });
+    await addSecretKey(wiring, input);
+    expect(api.changePassword).toHaveBeenLastCalledWith(
+      expect.objectContaining({ secretKeyVersion: 2, signOutOthers: false }),
+    );
+    expect(await secretKeys.find(EMAIL)).toMatchObject({ current: fakeSecretKey(), used: true });
   });
 });

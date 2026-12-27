@@ -8,7 +8,7 @@ await step('X-01 the extension makes its vault', async () => {
   await X.call('allSitesGranted').catch(() => undefined);
 });
 await step('X-01 the extension signs in', async () => {
-  let s = await X.call('signInKemlock', { server: A, email: 'kai@example.co', password: pass });
+  let s = await X.call('signInKemlock', { server: A, email: 'kai@example.co', password: pass, ...(st.people.kai.secretKey ? { secretKey: st.people.kai.secretKey } : {}) });
   for (let i = 0; i < 6 && s.step !== 'done'; i++) {
     if (s.step === 'masterPassword') s = await X.call('answerStep', { answer: { step: 'masterPassword', password: pass } });
     else if (s.step === 'firstSync') s = await X.call('answerStep', { answer: { step: 'firstSync', go: true } });

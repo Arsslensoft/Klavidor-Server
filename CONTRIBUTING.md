@@ -79,6 +79,24 @@ npm run e2e                               # Playwright journeys and axe checks
   newer ones it failed. A crate new to the tree, or a release by someone else, still fails: read it,
   then add an exemption, an audit or `cargo vet trust <crate> <publisher> --criteria
   safe-to-deploy`. Trust lasts a year; renew it with `scripts/vet-renew-trust.sh` when CI warns.
+- Dependabot's and Renovate's updates merge by themselves once CI and the dependency guard pass. The
+  guard (`.github/scripts/dependency-guard.mjs`, the copy on `main`) reads what the pull request
+  changes and runs none of it. It holds the pull request, with a comment that says why, when a
+  package, an Action, an image or a toolchain version it brings in, the indirect ones included, is
+  younger than 14 days (7 for a test or lint tool, 3 for the fix a GitHub advisory names), is
+  reported as malware or has an advisory the version in use does not have, brings a new install
+  script or build script, or does not match what the registry serves, and when the guard cannot
+  check it. An npm or pub package also has to come from the publisher of the version in use
+  (Gradle's libraries have no publisher to compare, and crates are cargo-vet's to judge), and an
+  Action's commit has to be on the tag it names and on a release branch. Where a registry gives no
+  date, the wait counts from the day the guard first sees a version, which it notes in the locked
+  issue "Dependency guard: first sightings". Every day it looks at every open bot pull request
+  again: it tries what was only too young, and takes back the approval of one that it now holds. The
+  rest waits for the maintainer. A release runs the guard again over the lockfiles before it builds
+  anything: malware anywhere stops it, and so does a known vulnerability in what ships, unless
+  `osv-scanner.toml` sets it aside. One in a build or test tool, an Action or an older Gradle entry
+  is a warning in the log. Test it with `node --test
+  .github/scripts/dependency-guard/guard.test.mjs`.
 
 ## Write good changes
 

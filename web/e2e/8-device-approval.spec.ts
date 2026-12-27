@@ -1,14 +1,15 @@
 import { expect, test } from '@playwright/test';
 import { expectAccessible, watchForCspProblems } from './helpers';
-import { chooseFromAccountMenu, choosePassword, signInAsAdmin } from './signin';
+import { chooseFromAccountMenu, choosePassword, enterCode, nextCode, signInAsAdmin } from './signin';
 import { ADMIN } from './state';
 
 // Signing in on a new device with another device (docs/crypto.md, "Device-approval phrase"). Two
 // browser contexts play the two devices against the real server: the admin's open vault approves,
-// and a fresh browser with no session asks. The phrase on each screen is worked out client-side
-// from the request's one-time key, so the two must show the same five words.
+// and a fresh browser with no session asks. The new one shows five words worked out from the
+// request's one-time key; the other never shows them and asks for all five, then for a fresh proof.
+// The new one then passes the account's second step.
 
-test('a new browser signs in through an open device, with the phrase matching on both', async ({
+test('a new browser signs in through an open device, by the five words of its phrase', async ({
   page,
   browser,
 }) => {
@@ -38,12 +39,23 @@ test('a new browser signs in through an open device, with the phrase matching on
   const words = ((await phrase.textContent()) ?? '').trim();
   await expectAccessible(fresh);
 
-  // The open device lists the request, shows the phrase it worked out itself, and approves.
+  // The open device lists the request, asks for the five words, and approves.
   await chooseFromAccountMenu(page, 'Devices & apps');
   await expect(page.getByRole('heading', { name: 'Devices & apps', level: 1 })).toBeVisible();
-  const approver = page.getByLabel("The phrase worked out from the request's key");
-  await expect(approver.first()).toHaveText(words, { timeout: 60_000 });
-  await page.getByRole('button', { name: /^Approve / }).first().click();
+  const asked = page.getByRole('textbox', { name: /^Word \d$/ });
+  await expect(asked).toHaveCount(5, { timeout: 60_000 });
+  await expect(page.getByText(words)).toHaveCount(0);
+  for (const input of await asked.all()) {
+    const label = await input.evaluate((element) => (element as HTMLInputElement).labels?.[0]?.textContent ?? '');
+    await input.fill(words.split(' ')[Number(label.replace('Word ', '')) - 1] ?? '');
+  }
+  const approve = page.getByRole('button', { name: /^Approve / }).first();
+  await approve.click();
+  await page.getByRole('textbox', { name: /code/i }).fill(await nextCode());
+  await approve.click();
+
+  // The account has a second step: the new device passes it before it is given anything.
+  await enterCode(fresh);
 
   // The new device hides four groups of the account's key fingerprint and opens only when they are
   // typed as the approving device shows them.

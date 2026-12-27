@@ -7,6 +7,7 @@ import { useState } from 'react';
 import type { AccountBreachDto, ReportsApi } from '@/api/reports';
 import { isApiError } from '@/api/errors';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { Checkbox } from 'react-aria-components';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';

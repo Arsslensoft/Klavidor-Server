@@ -3,7 +3,7 @@
 
 use crate::error::AppError;
 use crate::ports::StoreError;
-use kemlock_domain::SpaceId;
+use kemlock_domain::{SpaceId, UserId};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SsoError {
@@ -32,6 +32,14 @@ pub enum SsoError {
     /// An account with this email exists and linking by email is off.
     #[error("an account with this email exists; linking by email is off")]
     LinkingNotAllowed,
+    /// The account removed a link of this provider and hasn't allowed it again. `tell` says the
+    /// owner is to be told of the try.
+    #[error("the account removed this sign-in")]
+    LinkRemoved {
+        user: UserId,
+        provider: String,
+        tell: bool,
+    },
     /// No account matches and the admin turned automatic sign-up off.
     #[error("no account matches and new accounts aren't created")]
     NoAccount,
@@ -72,6 +80,7 @@ impl From<SsoError> for AppError {
             SsoError::EmailNotVerified
             | SsoError::DomainNotVerified
             | SsoError::LinkingNotAllowed
+            | SsoError::LinkRemoved { .. }
             | SsoError::NoAccount => AppError::Forbidden,
             SsoError::SsoRequired { space } => AppError::SsoRequired { space },
             SsoError::DomainProofMissing => AppError::Invalid("the DNS record isn't there yet"),

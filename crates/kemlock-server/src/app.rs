@@ -21,7 +21,7 @@ use crate::two_step;
 use axum::Router;
 use axum::http::StatusCode;
 use kemlock_api_fed::AdminGate;
-use kemlock_api_kem::{Api, ApiConfig, ApiSecrets, JwsTokenSigner};
+use kemlock_api_kem::{Api, ApiConfig, ApiSecrets, JwsTokenSigner, Problem};
 use kemlock_app::AuthConfig;
 use kemlock_app::admin::AcceptInvite;
 use kemlock_app::ports::Zeroizing;
@@ -31,7 +31,6 @@ use kemlock_federation::{Connector, PairingLink, Replica};
 use kemlock_store_sql::SqlStore;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{MakeSpan, TraceLayer};
 
 /// The span of a request: the method and the path, never the query. Several routes carry a secret
@@ -51,7 +50,7 @@ impl<B> MakeSpan<B> for PathOnlySpan {
     }
 }
 
-/// How long a request may take before it is answered 408. WebSockets are upgraded long before.
+/// How long a request may take before it is answered 504. WebSockets are upgraded long before.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an unpairing may take: what only the other server holds is taken back first.
@@ -61,22 +60,40 @@ const UNPAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 fn time_limit(path: &str) -> Duration {
     if path.starts_with("/admin/v1/federation/peers/") && path.ends_with("/unpair") {
         UNPAIR_TIMEOUT
+    } else if path == "/kem/v1/account/rotation" {
+        // The install of new keys rewrites everything the account holds.
+        CHAIN_TIMEOUT
     } else {
         REQUEST_TIMEOUT
     }
 }
 
-/// Answers 408 to a request that takes longer than its [`time_limit`].
-async fn request_timeout(
+/// Answers `request`, or 504 `request-timeout` once it has taken `limit`. Never 408: a browser
+/// sends a request answered that way again by itself, and this one may have been carried out.
+async fn within(
+    limit: Duration,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let limit = time_limit(request.uri().path());
     match tokio::time::timeout(limit, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+        Err(_) => Problem::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "request-timeout",
+            "The request took too long",
+        )
+        .detail("It may still be carried out: look before asking again")
+        .into_response(),
     }
+}
+
+/// Holds a request to its [`time_limit`].
+async fn request_timeout(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    within(time_limit(request.uri().path()), request, next).await
 }
 
 /// How long a POST to the space chain may take. A key replacement is one request of up to 32 MiB,
@@ -85,19 +102,27 @@ async fn request_timeout(
 /// other chain routes keep [`REQUEST_TIMEOUT`].
 const CHAIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How long a request to the file or Send routes may take before it is answered 408. These routes
+/// How long a request to the file or Send routes may take before it is answered 504. These routes
 /// are merged after [`REQUEST_TIMEOUT`] so large uploads and on-demand federated blob fetches have
 /// more than 30 seconds, while slow-drip uploads remain bounded by a 30-minute request deadline.
 /// A 100 MiB file on a slow link takes well over 5 minutes, so a shorter deadline fails it.
 pub const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Wraps a file or Send router with an upload request deadline, answering `408 Request Timeout`
-/// when a request exceeds `timeout`.
+/// Wraps a file or Send router with an upload request deadline: a request that exceeds `timeout`
+/// is answered as [`within`] says.
 fn with_upload_timeout(router: Router, timeout: Duration) -> Router {
-    router.layer(TimeoutLayer::with_status_code(
-        StatusCode::REQUEST_TIMEOUT,
+    router.layer(axum::middleware::from_fn_with_state(
         timeout,
+        upload_timeout,
     ))
+}
+
+async fn upload_timeout(
+    axum::extract::State(limit): axum::extract::State<Duration>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    within(limit, request, next).await
 }
 
 /// The timeout of the chain routes: [`CHAIN_TIMEOUT`] for a POST (an append, or the answer to a
@@ -106,16 +131,12 @@ async fn chain_timeout(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
     let limit = if request.method() == axum::http::Method::POST {
         CHAIN_TIMEOUT
     } else {
         REQUEST_TIMEOUT
     };
-    match tokio::time::timeout(limit, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
-    }
+    within(limit, request, next).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -168,6 +189,8 @@ pub struct Built {
     pub admin_mail: kemlock_notify::mail::AdminMail,
     /// Makes the push relays follow the saved settings.
     pub push: crate::notify::PushFollower,
+    /// Says in the database that this server runs, for as long as it is kept.
+    pub alive: crate::alive::Alive,
 }
 
 impl std::fmt::Debug for Built {
@@ -177,10 +200,11 @@ impl std::fmt::Debug for Built {
 }
 
 /// Secrets for the API, derived from `server.key` so one file backs them all.
-fn derive_secrets(server_key: &[u8; 32]) -> ApiSecrets {
+pub(crate) fn derive_secrets(server_key: &[u8; 32]) -> ApiSecrets {
     ApiSecrets {
         prelogin: hash::hmac_sha256(server_key, b"kemlock/v1/prelogin-secret"),
         dpop_nonce: hash::hmac_sha256(server_key, b"kemlock/v1/dpop-nonce-key"),
+        connector: hash::hmac_sha256(server_key, b"kemlock/v1/connector-signing-key"),
     }
 }
 
@@ -208,6 +232,27 @@ pub async fn build(config: &Config) -> Result<Built, RunError> {
 /// [`build`] with the connector and the pairing link federation uses to reach its peers chosen by
 /// the caller: the gate test runs three servers in one process over channels.
 pub async fn build_with<C, F>(config: &Config, make: F) -> Result<Built, RunError>
+where
+    C: Connector + 'static,
+    F: FnOnce(&Arc<Replica<SqlStore>>) -> Result<(C, Arc<dyn PairingLink>), RunError>,
+{
+    // What this start has said in the database, to take back if it fails.
+    let mut said = None;
+    let built = assemble(config, make, &mut said).await;
+    if built.is_err()
+        && let Some((store, process)) = said
+        && let Err(error) = store.say_stopped(&process).await
+    {
+        tracing::warn!(%error, "couldn't record that this server stopped");
+    }
+    built
+}
+
+async fn assemble<C, F>(
+    config: &Config,
+    make: F,
+    said: &mut Option<(SqlStore, String)>,
+) -> Result<Built, RunError>
 where
     C: Connector + 'static,
     F: FnOnce(&Arc<Replica<SqlStore>>) -> Result<(C, Arc<dyn PairingLink>), RunError>,
@@ -245,12 +290,27 @@ where
     if let Some(why) = crate::restore::unfinished_restore(&config.data_folder) {
         return Err(RunError::Config(why));
     }
+    if let Some(why) = crate::rotate::unfinished_rotation(&config.data_folder) {
+        return Err(RunError::Config(why));
+    }
     // Wiped when `build` returns: the seal keeps its own copy, which it wipes on drop.
     let server_key = Zeroizing::new(keys::load_or_create_server_key(
         &config.data_folder,
         config.server_key.as_deref(),
     )?);
     let seal = ServerSeal::new(&server_key);
+    if config.server_key.is_none() {
+        tracing::warn!(
+            "server.key is in the data folder, beside the database: a backup or a snapshot of that \
+             folder holds both. Point KEMLOCK_SERVER_KEY_FILE at a copy kept elsewhere (see \
+             \"Keep server.key apart\" in docs/self-hosting.md)"
+        );
+    } else if config.data_folder.join(keys::SERVER_KEY_FILE).exists() {
+        tracing::warn!(
+            "a server.key is still in the data folder though the key is given to the server: \
+             move that file off this machine"
+        );
+    }
 
     // A backup, restore or drill that was killed leaves the database in plain behind.
     kemlock_backup::remove_abandoned_work(&config.data_folder, std::time::SystemTime::now());
@@ -262,6 +322,8 @@ where
     let store = SqlStore::connect(&config.database_url)
         .await
         .map_err(|e| RunError::Store(e.to_string()))?;
+    // Before anything reads or writes an account.
+    store.set_column_seal(seal.clone());
     // A server with a data folder of its own has no note of a restore that did not finish: the
     // database says so too.
     if store
@@ -275,6 +337,52 @@ where
                 .to_owned(),
         ));
     }
+    // A key that isn't the database's must write nothing, not even that this server runs: a
+    // server started again and again with an old key would hold a rotation off.
+    if !crate::backups::key_opens_store(&store, &server_key)
+        .await
+        .map_err(RunError::Store)?
+    {
+        return Err(RunError::Config(
+            "server.key doesn't open what the database holds: was it replaced? Every server on \
+             the database needs the same key (server.key, KEMLOCK_SERVER_KEY or \
+             KEMLOCK_SERVER_KEY_FILE)"
+                .to_owned(),
+        ));
+    }
+    // This server says it runs before it looks for a key rotation, which claims the database
+    // before it looks for servers: of the two, one sees the other.
+    let alive = crate::alive::Alive::start(&store, server_key.clone())
+        .await
+        .map_err(|e| RunError::Store(e.to_string()))?;
+    *said = Some((store.clone(), alive.process().to_owned()));
+    if let Some(claim) = store
+        .rotation_claim()
+        .await
+        .map_err(|e| RunError::Store(e.to_string()))?
+    {
+        // A rotation to this server's key that left nothing behind is over: its claim is only
+        // what it could not take back. (One that left its new key's file was refused above.)
+        if claim != crate::rotate::claim_of(&server_key) {
+            return Err(RunError::Config(
+                "a server key rotation is under way on this database: let it finish, then start \
+                 the server. If it stopped, run `kemlock-cli server-key rotate --yes` again (with \
+                 --force if it says another one holds the database)"
+                    .to_owned(),
+            ));
+        }
+        store
+            .release_rotation(&claim)
+            .await
+            .map_err(|e| RunError::Store(e.to_string()))?;
+        tracing::warn!("dropped the claim a finished server key rotation left on the database");
+    }
+    // A copy that came through a shared space holds no address here, those an older version
+    // stored included: before any request is answered.
+    store
+        .set_aside_space_copy_addresses()
+        .await
+        .map_err(|e| RunError::Store(e.to_string()))?;
     // Each key file has a copy in the database, which every replica takes (see `shared_keys`).
     let folder = &config.data_folder;
     let opaque = shared_keys::shared(&store, folder, keys::OPAQUE_SETUP_FILE, || {
@@ -415,6 +523,20 @@ where
             "couldn't seal the stored secrets to their accounts; the old form stays readable"
         ),
     }
+    // Password records and wrapped keys written before they were sealed under `server.key`
+    // (an upgrade, or a restore of an older backup). Each row is readable either way, so a
+    // failure part way leaves every account working and the next start goes on.
+    match store.seal_columns().await {
+        Ok(0) => {}
+        Ok(values) => tracing::info!(
+            values,
+            "stored password records are sealed under server.key"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "couldn't seal the stored password records under server.key; the next start tries again"
+        ),
+    }
     // A space chained before the chain's policies were enforced keeps the settings its route had
     // set: once, the policies each chain signs are written to the table the server enforces.
     match store.project_chain_policies().await {
@@ -447,6 +569,8 @@ where
         source_url: source::source_url(config.source_url.as_deref(), commit.as_deref()),
         commit,
         auth: AuthConfig {
+            // New accounts and first passwords always have a Secret Key: there is no setting.
+            require_2skd: true,
             signups_allowed: config.signups_allowed,
             max_devices: config.max_devices_per_account,
             ..AuthConfig::default()
@@ -455,15 +579,25 @@ where
         ip_header: config.ip_header.clone(),
         browser_extension_ids: config.browser_extension_ids.clone(),
     };
+    let mut secrets = derive_secrets(&server_key);
+    // A replaced server.key keeps the salts shown for addresses that have no account: salts that
+    // all changed at once would tell those addresses from the real ones.
+    if let Some(kept) = crate::rotate::kept_prelogin(&store, &ServerSeal::new(&server_key))
+        .await
+        .map_err(|e| RunError::Store(e.to_string()))?
+    {
+        secrets.prelogin = kept;
+    }
     let api = Api::new(
         store.clone(),
         crypto.clone(),
         JwsTokenSigner::new(signing_key),
         notifications.hub.clone(),
         api_config,
-        derive_secrets(&server_key),
+        secrets,
     )
     .map_err(|e| RunError::Config(format!("KEMLOCK_DOMAIN: {e}")))?;
+    api.background.carry(client_addr::carry_request_ip);
     // The second steps a sign-in lists are the ones this server can answer.
     api.set_two_step_settings(two_step.settings.clone());
 
@@ -528,6 +662,14 @@ where
         let (live, built) = (api.live.clone(), blob_settings.max_size);
         move || live.max_file_size().unwrap_or(built)
     };
+    // Files a peer lists count against the same attachment limits as uploads.
+    let attachment_quota = {
+        let live = api.live.clone();
+        move |owner: kemlock_domain::Owner| match owner {
+            kemlock_domain::Owner::User(_) => live.user_attachment_limit(),
+            kemlock_domain::Owner::Space(_) => live.space_attachment_limit(),
+        }
+    };
     // A change from another server wakes the devices connected here, as one saved here does.
     let on_arrival = {
         let hub = api.hub.clone();
@@ -539,7 +681,9 @@ where
         &store,
         federation::files_of(blobs.clone()),
         federation::Server {
+            live: api.live.clone(),
             largest_file,
+            attachment_quota,
             on_arrival,
         },
         gate,
@@ -657,6 +801,10 @@ where
         .merge(with_upload_timeout(files_router, UPLOAD_REQUEST_TIMEOUT))
         .merge(with_upload_timeout(sends_router, UPLOAD_REQUEST_TIMEOUT))
         .layer(axum::Extension(federated.view))
+        // No answer of any route above carries the address a copy was given here.
+        .layer(axum::middleware::from_fn(
+            crate::set_aside::hide_set_aside_addresses,
+        ))
         .layer(TraceLayer::new_for_http().make_span_with(PathOnlySpan))
         // Outermost, so every route (both APIs, the admin console, federation) has its client
         // address settled and every event a request writes carries it.
@@ -682,6 +830,7 @@ where
         notices: notifications.notices,
         admin_mail: notifications.admin_mail,
         push: notifications.push_follower,
+        alive,
     })
 }
 
@@ -759,8 +908,15 @@ fn is_remote_plain_http(domain: &str) -> bool {
     }
 }
 
-/// How long a stopping server waits for the mail it still has to send.
-const MAIL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long after it is asked to stop the server may still be at work: under the 70 seconds every
+/// deployment gives it (`tests/stop_time.rs`), with room to close the database. The requests in
+/// flight get up to 30 of them (`listener.rs`), and the background work what is left.
+const STOP_WORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(65);
+
+/// How long the background work is still waited for, `stopping` after the stop was asked.
+fn background_wait(stopping: std::time::Duration) -> std::time::Duration {
+    STOP_WORK_LIMIT.saturating_sub(stopping)
+}
 
 /// Runs the server until it is asked to stop.
 pub async fn run(config: Config) -> Result<(), RunError> {
@@ -807,8 +963,27 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         mailer,
         admin_mail,
         push,
+        alive,
         ..
     } = build(&config).await?;
+    let ready = async {
+        let server_files =
+            crate::privacy::server_files(&config.data_folder).map_err(RunError::Config)?;
+        // A bad backup setting in the environment stops the start; the schedule itself follows
+        // the saved settings from here on.
+        crate::backups::settings(&config).map_err(RunError::Config)?;
+        let layout = crate::backups::layout(&config).map_err(RunError::Config)?;
+        let listener = bind(&config).await?;
+        Ok::<_, RunError>((server_files, layout, listener))
+    }
+    .await;
+    let (server_files, layout, listener) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            alive.stop().await;
+            return Err(error);
+        }
+    };
     send_jobs.spawn_purge();
     // Peers are visited, nudged and pulled from, and the descriptor refreshed, in the background.
     let replication_tasks = replication.spawn();
@@ -821,7 +996,6 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         }
     });
     let settings_poll = settings.spawn_poll();
-    let listener = bind(&config).await?;
     let local = listener
         .local_addr()
         .map_or_else(|_| config.address.clone(), |a| a.to_string());
@@ -843,37 +1017,41 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     // The background jobs (old tombstones, emergency-access timer, expired device approvals,
     // orphaned files) each run on one replica at a time, under a lease.
     let background = jobs::spawn_all(&store, &api.crypto, files, &api.hub.notices(), &admin_mail);
+    let disk_watch =
+        crate::disk::watch(&config.data_folder, &config.database_url, api.live.clone());
     // Retention, backups and accounts whose deletion grace period ended.
     let retention = crate::privacy::spawn_retention(
         store.clone(),
         api.crypto.clone(),
-        crate::privacy::server_files(&config.data_folder).map_err(RunError::Config)?,
+        server_files,
         api.hub.notices(),
     );
-    // A bad backup setting in the environment stops the start; the schedule itself follows the
-    // saved settings from here on.
-    crate::backups::settings(&config).map_err(RunError::Config)?;
-    let layout = crate::backups::layout(&config).map_err(RunError::Config)?;
     let backups = crate::backups::spawn_backups(store.clone(), settings.clone(), layout);
-    serve(
-        listener,
-        router,
-        ServeLimits::from_config(&config),
-        shutdown_signal(),
-    )
+    let lost = alive.lost();
+    let mut asked_to_stop = None;
+    serve(listener, router, ServeLimits::from_config(&config), async {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = lost => {}
+        }
+        asked_to_stop = Some(std::time::Instant::now());
+    })
     .await;
-    // Mail still on its way goes out, and an account erasure under way finishes, before the
-    // process ends.
-    if tokio::time::timeout(MAIL_DRAIN_TIMEOUT, api.background.drain())
+    // Running writes to accounts' keys end, mail still on its way goes out, and an account
+    // erasure under way finishes, before the process ends.
+    let stopping = asked_to_stop.map_or_else(Default::default, |at| at.elapsed());
+    if tokio::time::timeout(background_wait(stopping), api.background.drain())
         .await
         .is_err()
     {
         tracing::warn!(
             "the server stopped before its background work was done: some mail may not have been \
-             sent, and an account erasure may not have finished"
+             sent, an account erasure may not have finished, and a change of an account's keys \
+             may have been left undone or its owner not told"
         );
     }
     background.abort();
+    disk_watch.abort();
     retention.abort();
     settings_poll.abort();
     settings_apply.abort();
@@ -881,9 +1059,17 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     for task in replication_tasks {
         task.abort();
     }
+    alive.stop().await;
     // Let SQLite checkpoint its write-ahead log before the process ends.
     if let Err(e) = store.close().await {
         tracing::warn!(error = %e, "couldn't close the database cleanly");
+    }
+    if alive.is_lost() {
+        return Err(RunError::Config(
+            "the server key was replaced while this server ran: give it the new key and start it \
+             again"
+                .to_owned(),
+        ));
     }
     Ok(())
 }
@@ -979,6 +1165,61 @@ mod tests {
         refuse_unless_fips(kemlock_crypto::fips::verify()).expect("the module is in FIPS mode");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_slower_than_the_limit_answers_504_and_never_408() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::{get, post};
+        use tower::ServiceExt as _;
+
+        async fn stall() -> StatusCode {
+            std::future::pending::<StatusCode>().await
+        }
+
+        let api = Router::new()
+            .route("/kem/v1/sync", get(stall))
+            .route("/kem/v1/account/rotation", post(stall))
+            .layer(axum::middleware::from_fn(request_timeout));
+        let chain = Router::new()
+            .route("/kem/v1/spaces/s/chain", post(stall).get(stall))
+            .layer(axum::middleware::from_fn(chain_timeout));
+        let app = api.merge(chain);
+
+        for (method, uri, limit) in [
+            ("GET", "/kem/v1/sync", REQUEST_TIMEOUT),
+            ("POST", "/kem/v1/account/rotation", CHAIN_TIMEOUT),
+            ("GET", "/kem/v1/spaces/s/chain", REQUEST_TIMEOUT),
+            ("POST", "/kem/v1/spaces/s/chain", CHAIN_TIMEOUT),
+        ] {
+            let began = tokio::time::Instant::now();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request");
+            let reply = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT, "{uri}");
+            assert!(began.elapsed() >= limit, "{method} {uri}");
+            assert!(reply.headers().get("connection").is_none(), "{uri}");
+            let bytes = axum::body::to_bytes(reply.into_body(), 4096)
+                .await
+                .expect("body");
+            let problem: serde_json::Value = serde_json::from_slice(&bytes).expect("a problem");
+            assert_eq!(problem["type"], "urn:kemlock:problem:request-timeout");
+        }
+    }
+
+    #[test]
+    fn a_stop_waits_for_background_work_inside_the_time_deployments_give() {
+        // Nothing in flight: a running write gets all of it.
+        assert_eq!(background_wait(Duration::ZERO), STOP_WORK_LIMIT);
+        // The requests in flight took all of theirs: more than a request's time limit is left.
+        assert!(background_wait(Duration::from_secs(30)) > Duration::from_secs(30));
+        assert_eq!(background_wait(Duration::from_secs(90)), Duration::ZERO);
+        // `tests/stop_time.rs` holds every deployment to 70 seconds.
+        assert!(STOP_WORK_LIMIT < Duration::from_secs(70));
+    }
+
     #[tokio::test]
     async fn file_and_send_routes_enforce_the_upload_timeout_independently_of_api_timeout() {
         use axum::body::Body;
@@ -1001,9 +1242,9 @@ mod tests {
                     StatusCode::OK
                 }),
             )
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
+            .layer(axum::middleware::from_fn_with_state(
                 api_timeout,
+                super::upload_timeout,
             ));
 
         async fn stall() -> StatusCode {
@@ -1046,7 +1287,7 @@ mod tests {
             )
             .await
             .expect("response");
-        assert_eq!(api_slow.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(api_slow.status(), StatusCode::GATEWAY_TIMEOUT);
 
         // File and Send uploads that exceed the short API timeout still succeed within the
         // upload timeout.
@@ -1065,7 +1306,7 @@ mod tests {
             assert_eq!(reply.status(), StatusCode::OK, "{uri}");
         }
 
-        // Slow-drip or stalled file and Send requests are cut off with 408 Request Timeout.
+        // Slow-drip or stalled file and Send requests are cut off with 504.
         for uri in ["/kem/v1/items/slow/files/1", "/kem/v1/sends/slow/file"] {
             let reply = app
                 .clone()
@@ -1078,7 +1319,7 @@ mod tests {
                 )
                 .await
                 .expect("response");
-            assert_eq!(reply.status(), StatusCode::REQUEST_TIMEOUT, "{uri}");
+            assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT, "{uri}");
         }
     }
 }

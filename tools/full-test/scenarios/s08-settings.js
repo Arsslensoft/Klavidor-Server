@@ -7,8 +7,9 @@ const set = async (group, values) => {
   for (const [l, v] of Object.entries(values)) { const f = s.locator('main').getByLabel(l, { exact: true }); const now = typeof v === 'boolean' ? await f.isChecked() : await f.inputValue(); if (now !== v) throw new Error(`${l} is ${now}, not ${v}. ${bad}`); } return bad;
 };
 const up = async (who, email, name) => {
-  st.people[who] = { email, name, password: 'a long pass phrase for ' + who }; save(); const p = await person(who, { fresh: true }); await p.goto(A + '/sign-up'); await fill(p, 'Email', email); await fill(p, 'Name (optional)', name); await fill(p, 'Master password', st.people[who].password); await fill(p, 'Type it again', st.people[who].password); await click(p, 'Make my account');
-  for (let i = 0; i < 80; i++) { await sleep(250); if (!/^\/sign-up/.test(new URL(p.url()).pathname) || (await p.getByRole('alert').count())) break; } await sleep(500); return p;
+  st.people[who] = { email, name, password: 'a long pass phrase for ' + who }; save(); const p = await person(who, { fresh: true }); await signUp(p, A, st.people[who]);
+  // Then the account is made, or the form says why not
+  for (let i = 0; i < 80; i++) { await sleep(250); if (!/^\/sign-up/.test(new URL(p.url()).pathname) || (await p.getByRole('alert').count()) || (await p.getByRole('heading', { name: 'Your account is ready' }).count()) || (await p.getByText(/^Your account is made\./).count())) break; } await sleep(500); return p;
 };
 await step('S-08 sign-up only from the listed domains', async () => { await set('Who can make an account', { 'Anyone may make an account': true, 'Verify the email of a new account': true, 'Only these email domains may make an account': 'example.dev' }); const p = await up('una', 'una@example.co', 'Una Lind'); await shot(p, 's08-domain'); const t = await p.getByRole('alert').allInnerTexts(); if (!t.length) throw new Error('let in: ' + (await text(p, 300, 'body'))); return t.join(' | '); });
 await step('S-08 a new account waits for its address to be confirmed', async () => {

@@ -3,7 +3,9 @@
 
 use crate::convert::{corrupt, from_i64, from_i64_u32, to_i64, utc};
 use kemlock_app::ports::StoreError;
-use kemlock_domain::sends::{SendFile, SendFileFormat, SendId, SendKind, SendPassword, SendRecord};
+use kemlock_domain::sends::{
+    SendFile, SendFileFormat, SendFormat, SendId, SendKind, SendPassword, SendRecord,
+};
 use kemlock_domain::{BlobId, UserId};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::entity::prelude::*;
@@ -29,6 +31,8 @@ pub struct Model {
     pub file_ready: bool,
     pub password_salt: Option<Vec<u8>>,
     pub password_hash: Option<Vec<u8>>,
+    /// The format of a Send with a password; null is 1.
+    pub password_format: Option<i64>,
     pub max_access: Option<i64>,
     pub access_count: i64,
     pub hide_email: bool,
@@ -58,7 +62,17 @@ impl Model {
             _ => return Err(corrupt("send file")),
         };
         let password = match (self.password_salt, self.password_hash) {
-            (Some(salt), Some(hash)) => Some(SendPassword { salt, hash }),
+            (Some(salt), Some(hash)) => Some(SendPassword {
+                salt,
+                hash,
+                format: match self.password_format {
+                    None => SendFormat::V1,
+                    Some(number) => u8::try_from(number)
+                        .ok()
+                        .and_then(SendFormat::from_number)
+                        .ok_or_else(|| corrupt("send format"))?,
+                },
+            }),
             (None, None) => None,
             _ => return Err(corrupt("send password")),
         };
@@ -101,6 +115,7 @@ pub(crate) fn untouched() -> ActiveModel {
         file_ready: NotSet,
         password_salt: NotSet,
         password_hash: NotSet,
+        password_format: NotSet,
         max_access: NotSet,
         access_count: NotSet,
         hide_email: NotSet,
@@ -130,6 +145,7 @@ pub(crate) fn active(send: &SendRecord) -> Result<ActiveModel, StoreError> {
         file_ready: Set(send.file.is_some_and(|f| f.ready)),
         password_salt: Set(send.password.as_ref().map(|p| p.salt.clone())),
         password_hash: Set(send.password.as_ref().map(|p| p.hash.clone())),
+        password_format: Set(send.password.as_ref().map(|p| i64::from(p.format.number()))),
         max_access: Set(send.max_access.map(i64::from)),
         access_count: Set(i64::from(send.access_count)),
         hide_email: Set(send.hide_email),
@@ -185,6 +201,7 @@ mod tests {
             file_ready: send.file.is_some_and(|f| f.ready),
             password_salt: send.password.as_ref().map(|p| p.salt.clone()),
             password_hash: send.password.as_ref().map(|p| p.hash.clone()),
+            password_format: send.password.as_ref().map(|p| i64::from(p.format.number())),
             max_access: send.max_access.map(i64::from),
             access_count: i64::from(send.access_count),
             hide_email: send.hide_email,
@@ -210,6 +227,7 @@ mod tests {
         let password = SendPassword {
             salt: vec![4; 32],
             hash: vec![5; 32],
+            format: SendFormat::V2,
         };
         for send in [
             sample(None, None),

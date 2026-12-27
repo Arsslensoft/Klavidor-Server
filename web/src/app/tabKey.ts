@@ -8,12 +8,11 @@
 // open vault page does the same on each heartbeat, so a closed tab's key also dies while another
 // tab is open.
 //
-// What this does not stop: someone with the browser's developer tools on this origin. They can keep
-// stamping a closed tab's key from any page of the origin (the stamp is not a secret), then open the
-// tab's storage with the app script blocked and use the key. The tab key is a defence against a
-// later user of the profile who only has the files or the browser's session restore, not against a
-// script running on the origin. A closed tab leaves that window open for as long as the attacker
-// keeps stamping, and no longer than a reload takes (plus one heartbeat) if they do not.
+// What this does not stop: someone with the browser's developer tools on this origin, who can keep
+// stamping a closed tab's key from any page of the origin (the stamp is not a secret), or someone
+// with the profile's files, where browsers may write key material unencrypted. Neither opens the
+// vault for long: its copy also needs the server's share (reloadShare.ts), which the server drops
+// three minutes after the page stops asking for it.
 import { purgeTabKeys, touchTabKey } from '@/crypto/keystore';
 import { RELOAD_WINDOW_MS, type Session } from './session';
 

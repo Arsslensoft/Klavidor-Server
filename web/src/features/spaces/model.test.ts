@@ -1,15 +1,16 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, NetworkError } from '@/api/errors';
-import { writeFields } from '@/api/signedWrites';
+import { signedItem, writeFields } from '@/api/signedWrites';
 import type { MemberViewDto, ServedItemDto } from '@/api/spaces';
 import type { ChainView } from '@/crypto/types';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
 import { type Manifest, ciphertextHash } from '@/manifest/format';
+import { createWriteChecker, writeVerdicts } from '@/manifest/writes';
 import { checkedFingerprint, fingerprintText, fingerprintBytes, uuidBytes } from '@/sharing/bundle';
 import { memoryAnchorStore, memoryPinStore } from '@/spaces/anchors';
 import { makeBundleB64 } from '@/test/bundles';
-import { writeSignatureText } from '@/test/fake-crypto';
+import { crypto as writeCrypto, fakeBundleOf, resetFakeCrypto, writeSignatureText } from '@/test/fake-crypto';
 import { NO_CHAIN, fakeBoxSignature, fakeSpaceCrypto } from '@/test/fake-space-crypto';
 import {
   FINANCE,
@@ -176,6 +177,12 @@ describe('reading one space', () => {
     expect(loaded.readable).toBe(false);
     // Their row has no name or address: never an empty one where they are named.
     expect(memberLabel(loaded.members, view.me.user)).toBe(view.me.user);
+  });
+
+  it('calls a member with neither a name nor an address by the words given for that', () => {
+    const members = [{ user: 'u1', name: '', email: '' }] as unknown as MemberViewDto[];
+    expect(memberLabel(members, 'u1', 'Unknown address')).toBe('Unknown address');
+    expect(memberLabel(members, 'u2', 'Unknown address')).toBe('u2');
   });
 
   it('awaits confirmation for unsigned keys on a fresh browser, then opens them read-only', async () => {
@@ -521,7 +528,6 @@ describe('making a space', () => {
     await createSpace(spaceDeps, { name: 'Example Co', firstCollection: 'Infrastructure' });
     expect(crypto.calls).toContain('newChainedSpace:1700000000');
     // Nothing is made the old way, where the server would hold an unchained space.
-    expect(api.create).not.toHaveBeenCalled();
     expect(crypto.calls).not.toContain('newSpace');
     const [space, body] = api.appendChain.mock.calls[0] ?? [];
     expect(space).toBe(NEW_SPACE);
@@ -917,7 +923,13 @@ function served(id: string, collection: string, over: Partial<ServedItemDto> = {
 
 /** The keeper's answer for a space whose list is a current writer's. */
 const listOf = (manifest: Manifest | null) => () =>
-  Promise.resolve({ manifest, byFormer: false, vouched: manifest?.entries ?? [], deleted: {} });
+  Promise.resolve({
+    manifest,
+    byFormer: false,
+    vouched: manifest?.entries ?? [],
+    vouches: async () => true,
+    deleted: {},
+  });
 
 describe('replacing the keys of a space that has a chain', () => {
   const MARKED = chained({
@@ -1218,7 +1230,11 @@ describe('replacing the keys of a space that has a chain', () => {
     const listed = served(ITEM, INFRA);
     const { spaceDeps, crypto, loaded } = await waiting([listed, held]);
     const manifest = await manifestOf([listed, held]);
-    const acceptedList = async () => ({ manifest, byFormer: true, vouched: manifest.entries.slice(0, 1), deleted: {} });
+    const acceptedList = async () => ({
+      ...(await listOf(manifest)()),
+      byFormer: true,
+      vouched: manifest.entries.slice(0, 1),
+    });
     const confirmed = vi.fn(async (_ids: string[]) => false);
     await expect(
       replaceKeys({ ...spaceDeps, acceptedList }, loaded, () => undefined, confirmed),
@@ -1232,6 +1248,81 @@ describe('replacing the keys of a space that has a chain', () => {
     const floorOf = async () => ({ [UNLISTED]: { revision: 3, hash, deleted: false } });
     await replaceKeys({ ...spaceDeps, acceptedList, floorOf }, loaded);
     expect(crypto.replacements[0]?.items.map((i) => i.id).sort()).toEqual([ITEM, UNLISTED].sort());
+  });
+
+  it('carries nothing on the word of a list whose signer may not edit there', async () => {
+    const listed = served(ITEM, INFRA);
+    const { spaceDeps, api, crypto, loaded } = await waiting([listed]);
+    const list = await listOf(await manifestOf([listed]))();
+    const viewers: SpaceDeps = { ...spaceDeps, acceptedList: async () => ({ ...list, vouches: async () => false }) };
+    const ask = vi.fn(async (_ids: string[]) => true);
+    // The worker names every key it replaced, those with no item to carry too.
+    crypto.replaced = {
+      ok: true,
+      records: [{ entry: 'ZW50cnk', signature: 'c2ln' }],
+      seals: [],
+      names: [],
+      rotated: [`collection:${INFRA}`],
+      writes: [],
+    };
+    await expect(replaceKeys(viewers, loaded, () => undefined, ask)).resolves.toEqual({ rewritten: 0, held: 1 });
+    expect(ask).toHaveBeenCalledWith([ITEM]);
+    expect(crypto.replacements[0]?.items).toEqual([]);
+    expect(api.appendChain.mock.calls[0]?.[1].held).toEqual([ITEM]);
+
+    // A write a current editor signed goes along all the same, listed just so.
+    crypto.replaced = null;
+    crypto.replacements.length = 0;
+    const signed = async (items: unknown[]) => items.map(() => 'signed' as const);
+    await replaceKeys({ ...viewers, writeVerdicts: signed }, loaded);
+    expect(crypto.replacements[0]?.items.map((i) => i.id)).toEqual([ITEM]);
+  });
+
+  it('takes a write under a replaced key for no proof, and still moves what the list names', async () => {
+    const signedBy = async (dto: ServedItemDto) => {
+      resetFakeCrypto();
+      await writeCrypto.unlock(THEO, utf8(`wrapped:${THEO}`), new Uint8Array(), new Uint8Array());
+      return (await signedItem(writeCrypto, dto)) as ServedItemDto;
+    };
+    const listed = await signedBy(served(ITEM, INFRA));
+    const unlisted = await signedBy(served(UNLISTED, INFRA, { revision: 2 }));
+    resetFakeCrypto();
+    await writeCrypto.unlock(ME, utf8(`wrapped:${ME}`), new Uint8Array(), new Uint8Array());
+    /** The real verdicts, with the writer at key version `now`; they signed at version 1. */
+    const verdicts = (now: number): SpaceDeps['writeVerdicts'] => {
+      const signer = Object.assign(
+        async (_space: string, who: string) => (who === THEO ? fakeBundleOf(THEO, now) : null),
+        { pastBundle: (_space: string, _who: string, version: number) => fakeBundleOf(THEO, version) },
+      );
+      const checker = createWriteChecker({ crypto: writeCrypto, accountId: () => ME, spaceSigner: signer });
+      return (items, from) => writeVerdicts(checker, items, from);
+    };
+    const { spaceDeps, loaded } = await waiting([listed], [unlisted]);
+    const ask = vi.fn(async (_ids: string[]) => true);
+
+    const replaced = { ...spaceDeps, writeVerdicts: verdicts(2) };
+    await expect(replaceKeys(replaced, loaded, () => undefined, ask)).resolves.toEqual({ rewritten: 1, held: 1 });
+    expect(ask).toHaveBeenCalledWith([UNLISTED]);
+
+    // Under the key they have now it is proof enough, for what a list only names too.
+    const list = await listOf(await manifestOf([listed]))();
+    const viewers = { ...spaceDeps, acceptedList: async () => ({ ...list, vouches: async () => false }) };
+    ask.mockClear();
+    const current = { ...viewers, writeVerdicts: verdicts(1) };
+    await expect(replaceKeys(current, loaded, () => undefined, ask)).resolves.toEqual({ rewritten: 2, held: 0 });
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('carries the copy accepted here without a question, though a later list names an older one', async () => {
+    const accepted = served(ITEM, INFRA, { revision: 4 });
+    const { spaceDeps, crypto, loaded } = await waiting([accepted]);
+    const older = await manifestOf([served(ITEM, INFRA, { revision: 3 })]);
+    const hash = await ciphertextHash(decodeB64(accepted.ciphertext ?? ''));
+    const floorOf = async () => ({ [ITEM]: { revision: 4, hash, deleted: false } });
+    const ask = vi.fn(async (_ids: string[]) => true);
+    await replaceKeys({ ...spaceDeps, acceptedList: listOf(older), floorOf }, loaded, () => undefined, ask);
+    expect(crypto.replacements[0]?.items.map((i) => i.id)).toEqual([ITEM]);
+    expect(ask).not.toHaveBeenCalled();
   });
 
   it('sends nothing when the space’s list is a former signer’s that can not be taken', async () => {

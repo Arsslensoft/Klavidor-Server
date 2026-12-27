@@ -77,13 +77,18 @@ async fn a_right_code_enables_the_method() {
         .await
         .expect("enrolment works");
 
+    let started = world.store.two_factor_of(user)[0].created_at;
+    world.env.clock.advance(time::Duration::hours(1));
     let code = totp_code(&world, user);
     world
         .confirm_totp()
         .execute(user, &code)
         .await
         .expect("a right code confirms");
-    assert!(world.store.two_factor_of(user)[0].enabled);
+    let row = world.store.two_factor_of(user)[0].clone();
+    assert!(row.enabled);
+    // It is on from the confirmation, whenever its setup began.
+    assert_eq!(row.created_at, started + time::Duration::hours(1));
 }
 
 #[tokio::test]

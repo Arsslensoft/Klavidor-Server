@@ -71,6 +71,14 @@ export const spaceDeps: SpaceDeps = {
       vaultHooks.chainedSpaces
         ? vaultHooks.chainedSpaces.remember(account, spaceId)
         : Promise.reject(new Error('chained space sync not ready')),
+    head: (account, spaceId) =>
+      vaultHooks.chainedSpaces
+        ? vaultHooks.chainedSpaces.head(account, spaceId)
+        : Promise.reject(new Error('chained space sync not ready')),
+    rememberHead: (account, spaceId, head, replace) =>
+      vaultHooks.chainedSpaces
+        ? vaultHooks.chainedSpaces.rememberHead(account, spaceId, head, replace)
+        : Promise.reject(new Error('chained space sync not ready')),
   },
   pins: stores.pins,
   // The key boxes it accepted, which is how a box sealed before keys were signed is flagged once.
@@ -79,7 +87,8 @@ export const spaceDeps: SpaceDeps = {
   account: () => session.getState().userId,
   wrote: (items) => manifestHooks.wrote?.(items) ?? Promise.resolve(),
   acceptedList: (spaceId) =>
-    manifestHooks.list?.(spaceId) ?? Promise.resolve({ manifest: null, byFormer: false, vouched: [], deleted: {} }),
+    manifestHooks.list?.(spaceId) ??
+    Promise.resolve({ manifest: null, byFormer: false, vouched: [], vouches: async () => false, deleted: {} }),
   heldOldCopy: (id) => vaultStore.held.get(id)?.oldCopy === true,
   floorOf: async (spaceId) => {
     const account = session.getState().userId;

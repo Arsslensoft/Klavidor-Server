@@ -413,8 +413,17 @@ describe('the master password in the step-up', () => {
   const api = { stepUpTotp: vi.fn(), stepUpPasswordStart: vi.fn(), stepUpPasswordFinish: vi.fn() };
   const grant = { token: 'G-PASSWORD', expiresAt: Math.floor(Date.now() / 1000) + 300 };
 
-  function Harness({ totp, prove }: { totp: boolean; prove: Parameters<typeof useReauth>[3] }) {
-    const { guard, dialog } = useReauth(api, undefined, async () => ({ totp, passkey: false }), prove);
+  function Harness({
+    totp,
+    prove,
+    password,
+  }: {
+    totp: boolean;
+    prove: Parameters<typeof useReauth>[3];
+    password?: boolean;
+  }) {
+    const ways = { totp, passkey: false, ...(password === undefined ? {} : { password }) };
+    const { guard, dialog } = useReauth(api, undefined, async () => ways, prove);
     const [result, setResult] = useState('');
     return (
       <>
@@ -448,6 +457,32 @@ describe('the master password in the step-up', () => {
     expect(prove).toHaveBeenCalledWith(expect.anything(), 'correct horse', undefined);
   });
 
+  it('is not offered to an administrator whose second step confirms', async () => {
+    renderWithIntl(<Harness totp password={false} prove={vi.fn(async () => grant)} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'run' }));
+    expect(await screen.findByLabelText('Code from your authenticator app')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Use your master password' })).not.toBeInTheDocument();
+  });
+
+  it('is taken back, with words for it, when the server says the second step is needed', async () => {
+    const prove = vi.fn(async (): Promise<typeof grant> => {
+      throw new ApiError(403, {
+        type: 'urn:kemlock:problem:step-up-needs-second-step',
+        title: 'x',
+        status: 403,
+      });
+    });
+    renderWithIntl(<Harness totp prove={prove} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'run' }));
+    await user.click(await screen.findByRole('button', { name: 'Use your master password' }));
+    await user.type(screen.getByLabelText('Master password'), 'correct horse');
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText(/master password alone doesn't confirm/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Master password')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Code from your authenticator app')).toBeInTheDocument();
+  });
+
   it('is a choice beside the authenticator code', async () => {
     renderWithIntl(<Harness totp prove={vi.fn(async () => grant)} />);
     const user = userEvent.setup();
@@ -471,5 +506,18 @@ describe('the master password in the step-up', () => {
     await user.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(await screen.findByText(/password didn't match/)).toBeInTheDocument();
     expect(prove).toHaveBeenLastCalledWith(expect.anything(), 'wrong', 'KL1-TEST');
+  });
+
+  it('offers a Secret Key box, which may stay empty, when the one kept here was refused', async () => {
+    const prove = vi.fn().mockRejectedValueOnce(new CredentialsError('held')).mockResolvedValueOnce(grant);
+    renderWithIntl(<Harness totp={false} prove={prove} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'run' }));
+    await user.type(await screen.findByLabelText('Master password'), 'correct horse');
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText(/replaced on another device/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Secret Key')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(prove).toHaveBeenLastCalledWith(expect.anything(), 'correct horse', undefined);
   });
 });

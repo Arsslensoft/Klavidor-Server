@@ -24,6 +24,10 @@
 //                  PublicKeyCredentialCreationOptions, every binary value base64url, and its
 //                  rp.id, when it has one, must be this page's own host; with prf left out the
 //                  page makes a passkey that can open the vault, with `prf=0` a security key)
+//   &sig=<base64url>  (with mode=create only, and required there: the server's signature of the
+//                  `options` bytes, which the server hands out beside them as `connector`. The
+//                  page makes a credential only from options this server signed, and only until
+//                  their `expiresAt`)
 //
 // The answer is a base64url JSON in `#result=...&state=...` of the extension's redirect address, or
 // in a message to the opener. The app's callback gets it in the query instead, sealed (below):
@@ -56,6 +60,9 @@
   var APP_REDIRECT = 'kemlock://sso';
   var PRF_SALT = 'kemlock/v1/prf-salt';
   var SEAL_INFO = 'kemlock-webauthn-result-v1';
+  var OPTIONS_CONTEXT = 'kemlock/v1/webauthn-create-options\n';
+  // How far fast this device's clock may run before options that just came look run out.
+  var CLOCK_ALLOWANCE_SECONDS = 600;
   var STATE_PATTERN = /^[A-Za-z0-9._~-]{0,256}$/;
   var ID_PATTERN = /^[a-z0-9]{1,64}$/;
 
@@ -180,6 +187,33 @@
     return null;
   }
 
+  // The options of a new credential are taken only as this server signed them, so no other page
+  // chooses what is made here. The server's public key is in a <meta> tag of this page. Answers
+  // the parsed options; anything unsigned, changed or run out is `invalid`.
+  async function signedOptions(bytes, signature) {
+    var holder = document.querySelector('meta[name="kemlock-options-key"]');
+    if (!holder || signature === null) throw new Error('invalid');
+    var good = false;
+    try {
+      var algorithm = { name: 'ECDSA', namedCurve: 'P-256' };
+      var key = await crypto.subtle.importKey('raw', decode(holder.getAttribute('content') || ''), algorithm, false, ['verify']);
+      good = await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        key,
+        decode(signature),
+        join(new TextEncoder().encode(OPTIONS_CONTEXT), bytes),
+      );
+    } catch (e) {
+      good = false;
+    }
+    if (!good) throw new Error('invalid');
+    var options = JSON.parse(new TextDecoder().decode(bytes));
+    if (!options || typeof options.expiresAt !== 'number') throw new Error('invalid');
+    if (Date.now() / 1000 > options.expiresAt + CLOCK_ALLOWANCE_SECONDS) throw new Error('invalid');
+    delete options.expiresAt;
+    return options;
+  }
+
   // The server sends options as `{ publicKey: {...} }` or bare, with every binary value base64url;
   // credentials.get wants buffers.
   function requestOptions(options) {
@@ -194,6 +228,17 @@
     return result;
   }
 
+  // The extension results as they may leave the page: of PRF, only whether it is on. The output
+  // itself goes in `prf`, which the client keeps to itself; the server refuses a credential that
+  // still carries it.
+  function withoutPrfResults(results) {
+    var out = Object.assign({}, results);
+    if (out.prf && typeof out.prf === 'object') {
+      out.prf = out.prf.enabled === undefined ? {} : { enabled: out.prf.enabled === true };
+    }
+    return out;
+  }
+
   function encodeCredential(credential) {
     var response = credential.response;
     var out = {
@@ -205,7 +250,7 @@
         clientDataJSON: encode(new Uint8Array(response.clientDataJSON)),
         signature: encode(new Uint8Array(response.signature)),
       },
-      clientExtensionResults: credential.getClientExtensionResults(),
+      clientExtensionResults: withoutPrfResults(credential.getClientExtensionResults()),
     };
     if (credential.authenticatorAttachment) out.authenticatorAttachment = credential.authenticatorAttachment;
     if (response.userHandle) out.response.userHandle = encode(new Uint8Array(response.userHandle));
@@ -261,9 +306,7 @@
       if (credential.authenticatorAttachment) out.authenticatorAttachment = credential.authenticatorAttachment;
     }
     var results = out.clientExtensionResults;
-    if (results && typeof results === 'object' && results.prf && typeof results.prf === 'object') {
-      results.prf = { enabled: results.prf.enabled === true };
-    }
+    if (results && typeof results === 'object') out.clientExtensionResults = withoutPrfResults(results);
     return out;
   }
 
@@ -413,7 +456,8 @@
       if (mode !== null && mode !== 'get' && !creating) throw new Error('invalid');
       // The app's callback gets a new credential and never an assertion or a PRF evaluation of one
       if (delivery.redirect === APP_REDIRECT && !creating) throw new Error('invalid');
-      var options = JSON.parse(new TextDecoder().decode(decode(params.get('options') || '')));
+      var bytes = decode(params.get('options') || '');
+      var options = creating ? await signedOptions(bytes, params.get('sig')) : JSON.parse(new TextDecoder().decode(bytes));
       payload = creating ? await make(options, withPrf) : await ask(options, withPrf);
     } catch (error) {
       payload = { error: reason(error) };

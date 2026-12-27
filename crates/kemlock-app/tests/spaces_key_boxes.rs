@@ -370,3 +370,37 @@ async fn only_an_owner_or_admin_seals_keys_again_and_only_what_is_held() {
         sealed_key(5)
     );
 }
+
+#[tokio::test]
+async fn an_admin_does_not_seal_an_owners_keys_again() {
+    let w = SpaceWorld::new();
+    let sam = w.user("sam@example.org").await;
+    let ana = w.user("ana@example.org").await;
+    let (space, everyone) = w.make_space(sam).await;
+    w.join(
+        space,
+        sam,
+        sam,
+        ana,
+        SpaceRole::Admin,
+        vec![(everyone, CollectionPermission::Edit)],
+    )
+    .await;
+
+    assert!(matches!(
+        w.reseal()
+            .execute(&actor(ana), space, vec![resealed(sam, everyone, 30)])
+            .await
+            .err(),
+        Some(SpacesError::Rule(SpaceError::Forbidden(_)))
+    ));
+    let owner = w.spaces.member(space, sam).expect("Sam");
+    assert_ne!(owner.sealed_space_key, Some(sealed_key(30)));
+
+    let done = w
+        .reseal()
+        .execute(&actor(ana), space, vec![resealed(ana, everyone, 40)])
+        .await
+        .expect("an admin seals their own keys again");
+    assert_eq!(done, 1);
+}

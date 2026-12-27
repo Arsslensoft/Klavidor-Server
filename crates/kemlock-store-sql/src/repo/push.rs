@@ -23,10 +23,10 @@ use sea_orm::{
 use time::OffsetDateTime;
 
 const INSTALLATION_ID: &str = "push.installation.id";
-const INSTALLATION_KEY: &str = "push.installation.key";
+pub(crate) const INSTALLATION_KEY: &str = "push.installation.key";
 const INSTALLATION_RELAY: &str = "push.installation.relay";
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -36,7 +36,7 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }

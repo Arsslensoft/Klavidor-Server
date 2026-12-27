@@ -7,16 +7,74 @@
 //! allows no inline script and no inline style. The request travels in the URL fragment, which no server sees, and the answer goes
 //! only to an extension redirect address (or opener) whose id `KEMLOCK_BROWSER_EXTENSION_IDS`
 //! names; the page reads that list from a `<meta>` tag.
+//!
+//! The page makes a credential only from options this server signed ([`sign_options`]): the
+//! signing key comes from `server.key`, the same on every replica, and its public half is in a
+//! `<meta>` tag too.
 
+use crate::problem::Problem;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use kemlock_app::b64url;
 use kemlock_app::ports::TokenSigner;
+use kemlock_crypto::p256::SigningKey;
+use serde::Serialize;
+use serde_json::{Value, json};
+use utoipa::ToSchema;
 
 const PAGE: &str = include_str!("../../assets/webauthn.html");
 const SCRIPT: &str = include_str!("../../assets/webauthn.js");
 const STYLE: &str = include_str!("../../assets/webauthn.css");
+
+/// Says what a signature of this key is for.
+const OPTIONS_CONTEXT: &[u8] = b"kemlock/v1/webauthn-create-options\n";
+/// How long signed options can be used.
+const OPTIONS_LIFETIME_SECS: i64 = 300;
+
+/// What the page's HTML carries where the key that checks signed options goes.
+const KEY_PLACEHOLDER: &str = "{{options-key}}";
+
+/// Creation options as the page takes them: its `options` and `sig` parameters.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnectorOptions {
+    /// The creation options, bare, with `timeout` and `expiresAt`, base64url of their JSON.
+    pub(crate) options: String,
+    /// The server's signature of those bytes.
+    pub(crate) signature: String,
+}
+
+/// Signs `options` (as `navigator.credentials.create` takes them, bare or under `publicKey`) for
+/// the connector page.
+pub(crate) fn sign_options(
+    key: &SigningKey,
+    options: &Value,
+    now: i64,
+) -> Result<ConnectorOptions, Problem> {
+    let bare = options.get("publicKey").unwrap_or(options);
+    let mut bare = bare
+        .as_object()
+        .cloned()
+        .ok_or_else(|| Problem::bad_request("the creation options aren't an object"))?;
+    bare.entry("timeout")
+        .or_insert_with(|| json!(OPTIONS_LIFETIME_SECS * 1000));
+    bare.insert("expiresAt".to_owned(), json!(now + OPTIONS_LIFETIME_SECS));
+    let bytes = serde_json::to_vec(&bare)
+        .map_err(|_| Problem::bad_request("the creation options can't be written"))?;
+    let signature = key.sign(&[OPTIONS_CONTEXT, &bytes].concat());
+    Ok(ConnectorOptions {
+        options: b64url::encode(&bytes),
+        signature: b64url::encode(&signature),
+    })
+}
+
+/// The public half of `key`, as the page imports it: an uncompressed point, base64url.
+fn public_point(key: &SigningKey) -> String {
+    let (x, y) = key.public_xy();
+    b64url::encode(&[&[0x04u8][..], &x, &y].concat())
+}
 
 /// What the page's HTML carries where the allowlist goes.
 const IDS_PLACEHOLDER: &str = "{{extension-ids}}";
@@ -29,7 +87,7 @@ pub(crate) const CONNECTOR_CSP: &str = "default-src 'none'; script-src 'self'; s
 
 /// The page with the allowlist in it. The ids are letters and digits only (the config refuses
 /// anything else), and are escaped again here so no value can leave the attribute.
-pub(crate) fn render(ids: &[String]) -> String {
+pub(crate) fn render(ids: &[String], options_key: &str) -> String {
     let list = ids
         .iter()
         .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -37,6 +95,7 @@ pub(crate) fn render(ids: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     PAGE.replace(IDS_PLACEHOLDER, &list)
+        .replace(KEY_PLACEHOLDER, options_key)
 }
 
 fn respond(content_type: &'static str, cache: &'static str, body: String) -> Response {
@@ -72,7 +131,10 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         respond(
             "text/html; charset=utf-8",
             "no-store",
-            render(&api.config.browser_extension_ids),
+            render(
+                &api.config.browser_extension_ids,
+                &public_point(&api.options_key),
+            ),
         )
     }
 
@@ -97,31 +159,35 @@ mod tests {
 
     #[test]
     fn the_page_carries_the_allowlist() {
-        let page = render(&[
-            "abcdefghijklmnopabcdefghijklmnop".to_owned(),
-            "0a1b".to_owned(),
-        ]);
+        let page = render(
+            &[
+                "abcdefghijklmnopabcdefghijklmnop".to_owned(),
+                "0a1b".to_owned(),
+            ],
+            "BPoint",
+        );
         assert!(page.contains(
             "<meta name=\"kemlock-extension-ids\" content=\"abcdefghijklmnopabcdefghijklmnop,0a1b\">"
         ));
         assert!(!page.contains(IDS_PLACEHOLDER));
+        assert!(page.contains("<meta name=\"kemlock-options-key\" content=\"BPoint\">"));
     }
 
     #[test]
     fn an_empty_allowlist_is_an_empty_attribute() {
-        assert!(render(&[]).contains("name=\"kemlock-extension-ids\" content=\"\""));
+        assert!(render(&[], "").contains("name=\"kemlock-extension-ids\" content=\"\""));
     }
 
     #[test]
     fn a_value_that_could_leave_the_attribute_is_dropped() {
-        let page = render(&["\"><script>x</script>".to_owned(), "ok1".to_owned()]);
+        let page = render(&["\"><script>x</script>".to_owned(), "ok1".to_owned()], "");
         assert!(page.contains("content=\"ok1\""));
         assert!(!page.contains("<script>x"));
     }
 
     #[test]
     fn the_page_has_no_inline_script_or_style() {
-        let page = render(&[]);
+        let page = render(&[], "");
         assert_eq!(page.matches("<script").count(), 1);
         assert!(page.contains("<script src=\"/kem/v1/webauthn/connector.js\"></script>"));
         assert!(!page.contains("<style"));
@@ -167,10 +233,14 @@ mod tests {
             at < ceremony.expect("the ceremony"),
             "refused before the ceremony"
         );
-        let options_read = SCRIPT
-            .find("JSON.parse(new TextDecoder()")
-            .expect("options are read");
-        assert!(at < options_read, "refused before the options are read");
+        // The request's options are taken from the address in one place, after the refusal. The
+        // function that parses signed ones stands higher up in the file and is called from there.
+        let read = "params.get('options')";
+        assert_eq!(SCRIPT.matches(read).count(), 1);
+        assert!(
+            at < SCRIPT.find(read).expect("options are read"),
+            "refused before the options are read"
+        );
         // The last line of defence: an assertion never leaves the page for that address.
         assert!(SCRIPT.contains("if (delivery.redirect === APP_REDIRECT && carriesAssertion(payload)) payload = { error: 'invalid' };"));
         assert!(SCRIPT.contains(
@@ -230,5 +300,22 @@ mod tests {
         // The style can fetch nothing either: no import, no font, no picture.
         assert!(!STYLE.contains("@import"));
         assert!(!STYLE.contains("url("));
+    }
+
+    #[test]
+    fn signed_options_are_bare_and_run_out() {
+        let key = SigningKey::generate();
+        let signed =
+            sign_options(&key, &json!({"publicKey": {"challenge": "Yw"}}), 1000).expect("signed");
+        let bytes = b64url::decode(&signed.options).expect("base64url");
+        let options: Value = serde_json::from_slice(&bytes).expect("JSON");
+        assert_eq!(options["challenge"], "Yw");
+        assert_eq!(options["expiresAt"], 1300);
+        assert_eq!(options["timeout"], 300_000);
+        let (x, y) = key.public_xy();
+        let signature = b64url::decode(&signed.signature).expect("base64url");
+        kemlock_crypto::p256::verify_es256(&x, &y, &[OPTIONS_CONTEXT, &bytes].concat(), &signature)
+            .expect("the signature is the key's");
+        assert!(SCRIPT.contains("kemlock/v1/webauthn-create-options\\n"));
     }
 }

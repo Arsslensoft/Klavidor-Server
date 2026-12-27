@@ -58,7 +58,7 @@ use zeroize::Zeroizing;
 use crate::{
     chain::HeldChain,
     error::Error,
-    session::{SealedItem, SealedItemRef, Session},
+    session::{SealedItem, SealedItemRef, Session, Unlocked},
 };
 
 /// The label of the space key's child that encrypts names.
@@ -436,6 +436,25 @@ fn key_from(plain: &[u8]) -> Result<SecretKey, Error> {
     Ok(SecretKey::from_bytes(bytes))
 }
 
+/// Opens a box sealed to this account: with its current pair, or with the one from before a
+/// rotation while the space's boxes are still sealed to that one.
+fn open_own_box(
+    unlocked: &Unlocked,
+    context: &str,
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let (kx_private, _) = unlocked.private.as_ref().ok_or(Error::Locked)?;
+    let opened = match (
+        sealed_box::open(kx_private, context, aad, sealed),
+        unlocked.previous.as_ref(),
+    ) {
+        (Err(_), Some(previous)) => sealed_box::open(&previous.kx, context, aad, sealed),
+        (result, _) => result,
+    };
+    Ok(opened?)
+}
+
 impl Session {
     /// A fresh space key and first collection key (both version 1), the names of both under the
     /// space key, and each key sealed to the unlocked account's own `kx1` key. Both keys are kept
@@ -534,9 +553,8 @@ impl Session {
         let unlocked = self.unlocked_mut()?;
         // A space with a chain opens its keys through the chain (`open_chain_key`) only.
         unlocked.spaces.require_unchained(space)?;
-        let (kx_private, _) = unlocked.private.as_ref().ok_or(Error::Locked)?;
-        let plain = sealed_box::open(
-            kx_private,
+        let plain = open_own_box(
+            unlocked,
             context::SPACE_KEY,
             &space_key_aad(space, key_version, &unlocked.account_id),
             sealed,
@@ -560,9 +578,8 @@ impl Session {
     ) -> Result<(), Error> {
         let unlocked = self.unlocked_mut()?;
         unlocked.spaces.require_unchained(space)?;
-        let (kx_private, _) = unlocked.private.as_ref().ok_or(Error::Locked)?;
-        let plain = sealed_box::open(
-            kx_private,
+        let plain = open_own_box(
+            unlocked,
             context::COLLECTION_KEY,
             &collection_key_aad(space, collection, key_version, &unlocked.account_id),
             sealed,

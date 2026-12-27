@@ -234,6 +234,38 @@ pub struct AccountDeletedNotice {
     pub at: OffsetDateTime,
 }
 
+/// What changed, or happened, to how an account can be reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecurityChange {
+    /// Many password sign-ins were started for the account and not finished.
+    SignInGuesses,
+    /// The web vault was switched back on.
+    WebVaultAllowed,
+    /// A first Recovery Kit was made.
+    RecoveryKitMade,
+    /// A signed-in device saved a locked copy of the Secret Key where there was none.
+    SecretKeyCopied,
+    /// The account confirmed this address as an emergency contact.
+    EmergencyContactConfirmed { contact: String },
+    /// A single sign-on identity of this provider now signs in to the account.
+    SignInLinked { provider: String },
+    /// An administrator allowed this provider's removed sign-in again.
+    SignInAllowed { provider: String },
+    /// An administrator removed this provider's sign-in from the account.
+    SignInRemoved { provider: String },
+    /// A sign-in the account had removed was tried, and refused.
+    SignInRefused { provider: String },
+}
+
+/// A change to how the account can be reached, mailed to its address so that one the owner didn't
+/// make doesn't go unnoticed. It carries no code and no secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityChangeNotice {
+    pub to: Email,
+    pub at: OffsetDateTime,
+    pub change: SecurityChange,
+}
+
 /// Everything the server emails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -271,6 +303,8 @@ pub enum Notice {
     SignupVerify(SignupVerifyNotice),
     /// The account and its data were deleted, mailed to the address it had.
     AccountDeleted(AccountDeletedNotice),
+    /// How the account can be reached changed, or many guesses were made at it.
+    SecurityChange(SecurityChangeNotice),
 }
 
 impl Notice {
@@ -296,6 +330,7 @@ impl Notice {
             Notice::EmergencyContactRekeyed(_) => "emergency-contact-rekeyed",
             Notice::SignupVerify(_) => "signup-verify",
             Notice::AccountDeleted(_) => "account-deleted",
+            Notice::SecurityChange(_) => "security-change",
         }
     }
 }

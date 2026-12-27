@@ -1,5 +1,6 @@
 import { type FormEvent, useState } from 'react';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import '@/styles/account.css';

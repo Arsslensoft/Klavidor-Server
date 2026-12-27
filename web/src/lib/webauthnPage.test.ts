@@ -27,11 +27,34 @@ const credential = (response: Record<string, string>) => ({
   toJSON: () => ({ id: 'cred', rawId: 'cred', type: 'public-key', response, clientExtensionResults: {} }),
 });
 
+const SIGNER = { name: 'ECDSA', namedCurve: 'P-256' };
+
+/** The options signed as the server signs them, and the public key its page carries. */
+async function signed(options: object) {
+  const server = await crypto.subtle.generateKey(SIGNER, false, ['sign', 'verify']);
+  const bytes = utf8(JSON.stringify({ expiresAt: Math.floor(Date.now() / 1000) + 300, ...options }));
+  const signature = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    server.privateKey,
+    new Uint8Array([...utf8('kemlock/v1/webauthn-create-options\n'), ...bytes]),
+  );
+  return {
+    key: toB64(new Uint8Array(await crypto.subtle.exportKey('raw', server.publicKey))),
+    options: toB64(bytes),
+    sig: toB64(new Uint8Array(signature)),
+  };
+}
+
 /** Runs the page for the app's callback and opens what it sent there. */
-async function visit(mode: 'create' | 'get', answered: ReturnType<typeof credential>) {
+async function visit(
+  mode: 'create' | 'get',
+  answered: ReturnType<typeof credential>,
+  request?: { key: string; options: string; sig: string },
+) {
+  const server = request ?? (await signed(OPTIONS));
   const app = await crypto.subtle.generateKey(CURVE, false, ['deriveBits']);
   const rk = new Uint8Array(await crypto.subtle.exportKey('raw', app.publicKey));
-  const hash = `#mode=${mode}&prf=0&state=s1&redirect=${encodeURIComponent('kemlock://sso')}&rk=${toB64(rk)}&options=${toB64(utf8(JSON.stringify(OPTIONS)))}`;
+  const hash = `#mode=${mode}&prf=0&state=s1&redirect=${encodeURIComponent('kemlock://sso')}&rk=${toB64(rk)}&options=${server.options}&sig=${server.sig}`;
 
   let sent: (address: string) => void = () => undefined;
   const address = new Promise<string>((resolve) => {
@@ -47,7 +70,8 @@ async function visit(mode: 'create' | 'get', answered: ReturnType<typeof credent
   };
   const document = {
     getElementById: (id: 'status' | 'retry') => elements[id],
-    querySelector: () => null,
+    querySelector: (selector: string) =>
+      selector.includes('kemlock-options-key') ? { getAttribute: () => server.key } : null,
     createElement: () => ({ removeAttribute: () => undefined }),
     body: { appendChild: () => undefined },
   };
@@ -98,6 +122,24 @@ describe("the connector page's answer to the app", () => {
     const { body, said } = await visit('create', credential(assertion));
     expect(body).toEqual({ state: 's1', error: 'invalid' });
     expect(said).toMatch(/^That did not work\./);
+  });
+
+  it('makes nothing from options the server did not sign', async () => {
+    const genuine = await signed(OPTIONS);
+    const other = await signed({ ...OPTIONS, user: { id: 'bWU', name: 'eve@example.com' } });
+    const { body, credentials } = await visit('create', credential(created), { ...genuine, options: other.options });
+    expect(body).toEqual({ state: 's1', error: 'invalid' });
+    expect(credentials.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    // Past the five minutes and the ten allowed for clocks that differ.
+    ['that have expired', { ...OPTIONS, expiresAt: Math.floor(Date.now() / 1000) - 700 }],
+    ['for another host', { ...OPTIONS, rp: { ...OPTIONS.rp, id: 'other.example.com' } }],
+  ])('makes nothing from signed options %s', async (_, options) => {
+    const { body, credentials } = await visit('create', credential(created), await signed(options));
+    expect(body).toEqual({ state: 's1', error: 'invalid' });
+    expect(credentials.create).not.toHaveBeenCalled();
   });
 
   it('refuses to ask for an assertion at all', async () => {

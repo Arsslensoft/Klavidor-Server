@@ -249,6 +249,7 @@ impl PasskeyRepo for SqlStore {
     ) -> Result<(), StoreError> {
         let wrapped_key: Option<Vec<u8>> = wrap.map(|w| w.wrapped_key.clone());
         let key_version: Option<i64> = wrap.map(|w| i64::from(w.key_version));
+        let wrap_version: Option<i64> = wrap.map(|w| i64::from(w.version));
         let txn = begin_locked_at(self, user, wrap.map(|w| w.key_version)).await?;
         if wrap.is_none()
             && let Some(account) = users::Entity::find_by_id(user.0).one(&txn).await.store()?
@@ -258,6 +259,7 @@ impl PasskeyRepo for SqlStore {
         let result = passkeys::Entity::update_many()
             .col_expr(passkeys::Column::PrfWrappedKey, Expr::value(wrapped_key))
             .col_expr(passkeys::Column::PrfKeyVersion, Expr::value(key_version))
+            .col_expr(passkeys::Column::PrfWrapVersion, Expr::value(wrap_version))
             .filter(passkeys::Column::UserId.eq(user.0))
             .filter(passkeys::Column::Id.eq(id.0))
             .exec(&txn)
@@ -294,6 +296,10 @@ impl PasskeyRepo for SqlStore {
             .col_expr(
                 passkeys::Column::PrfKeyVersion,
                 Expr::value(Some(i64::from(wrap.key_version))),
+            )
+            .col_expr(
+                passkeys::Column::PrfWrapVersion,
+                Expr::value(Some(i64::from(wrap.version))),
             )
             .filter(passkeys::Column::UserId.eq(user.0))
             .filter(passkeys::Column::Id.eq(id.0))

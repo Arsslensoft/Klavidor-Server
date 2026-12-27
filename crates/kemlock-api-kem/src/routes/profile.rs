@@ -29,11 +29,14 @@
 //! [`profile_router`].
 
 use super::attempts;
+use super::auth::opaque2_not_offered;
 use super::devices::token_response;
 use super::failover::may_use_device_key;
 use super::guard;
-use super::reauth::reauthenticate;
-use super::two_step::{can_prove, methods_on, nonce_header, require_proof_via_api};
+use super::reauth::{owner_proof, reauthenticate};
+use super::two_step::{
+    can_prove, methods_on, nonce_header, proof_required, require_fresh_proof, require_proof_via_api,
+};
 use super::view::MaybeView;
 use crate::dto::{FreshProof, KdfDto, TokenResponse, decode};
 use crate::extract::{Authed, Body, ClientIp};
@@ -46,8 +49,10 @@ use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router, middleware};
 use kemlock_app::AppError;
+use kemlock_app::account_keys::AccountKeys;
 use kemlock_app::devices::{KeyCopyRepo, SignOutDevice};
-use kemlock_app::ports::{Event, EventLog, TokenSigner, TwoFactorRepo, UserRepo};
+use kemlock_app::notices::{Notice, SecurityChange, SecurityChangeNotice};
+use kemlock_app::ports::{Event, EventLog, FirstCopy, TokenSigner, TwoFactorRepo, UserRepo};
 use kemlock_app::profile::{
     ConfirmEmailChange, Credentials, EmailChanges, NewCredentials, OtherDevices, Profile,
     ProfileError, ProfileRepo, ProfileView,
@@ -166,6 +171,8 @@ pub(crate) struct ProfileDto {
     allow_web_vault: bool,
     /// `1` = `opaque1`, `2` = `opaque2`.
     auth_protocol_version: u8,
+    /// Whether a new device may ask this account to approve its sign-in.
+    allow_device_requests: bool,
 }
 
 impl ProfileDto {
@@ -191,6 +198,7 @@ impl ProfileDto {
             opaque_epoch: view.opaque_epoch,
             allow_web_vault: view.allow_web_vault,
             auth_protocol_version: view.auth_protocol_version,
+            allow_device_requests: view.allow_device_requests,
         }
     }
 }
@@ -204,6 +212,33 @@ pub(crate) struct RenameProfileRequest {
     /// Optional High-Security toggle restricting browser web-vault access (`KemlockWeb`).
     #[serde(default)]
     allow_web_vault: Option<bool>,
+    /// Whether new devices may ask this account to approve their sign-in. Off is free and looks
+    /// to them exactly like an email with no account; turning it on takes a fresh proof.
+    #[serde(default)]
+    allow_device_requests: Option<bool>,
+    /// The proof a change that needs one takes.
+    #[serde(default)]
+    proof: Option<FreshProof>,
+}
+
+/// `PUT /account/secret-key`.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SecretKeyRequest {
+    /// The Secret Key sealed under the user key, 60 bytes, base64url.
+    sealed_secret_key: String,
+    /// The account's key version the copy was sealed for.
+    key_version: u32,
+    /// With a password, to replace a copy: the password again, as `POST /auth/opaque/start` and
+    /// the client's finalization.
+    #[serde(default)]
+    login_state: Option<String>,
+    #[serde(default)]
+    finalization: Option<String>,
+    /// To replace a copy: the proof of the second step beside the password, or a passkey's or
+    /// security key's answer for an account with no password.
+    #[serde(default)]
+    proof: Option<FreshProof>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -261,6 +296,9 @@ pub(crate) struct ChangePasswordRequest {
     /// Optional `authProtocolVersion` (`1` = `opaque1`, `2` = `opaque2`); `2 -> 1` downgrade is refused.
     #[serde(default)]
     auth_protocol_version: Option<u8>,
+    /// The Secret Key sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    sealed_secret_key: Option<String>,
 }
 
 /// What `signOutOthers` is when the request leaves it out.
@@ -301,6 +339,9 @@ pub(crate) struct FirstPasswordRequest {
     secret_key_version: Option<u8>,
     #[serde(default)]
     auth_protocol_version: Option<u8>,
+    /// The Secret Key sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    sealed_secret_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -338,6 +379,9 @@ pub(crate) struct ChangeEmailRequest {
     /// Optional `authProtocolVersion` (`1` = `opaque1`, `2` = `opaque2`).
     #[serde(default)]
     auth_protocol_version: Option<u8>,
+    /// The Secret Key sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    sealed_secret_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -392,7 +436,8 @@ where
         auth: api.crypto.clone(),
         seal: api.crypto.clone(),
         env: api.crypto.clone(),
-        notices: api.hub.notices(),
+        // Nothing waits for the mail server: what the mails tell of is done.
+        notices: api.background_notices(),
         config: api.auth_config(),
     }
 }
@@ -457,6 +502,7 @@ fn new_credentials(
     wrapped_root_key: &str,
     secret_key_version: Option<u8>,
     auth_protocol_version: Option<u8>,
+    sealed_secret_key: Option<&str>,
 ) -> Result<NewCredentials, Problem> {
     Ok(NewCredentials {
         upload: decode("upload", upload)?,
@@ -464,7 +510,31 @@ fn new_credentials(
         wrapped_root_key: decode("wrappedRootKey", wrapped_root_key)?,
         secret_key_version,
         auth_protocol_version,
+        sealed_secret_key: sealed_secret_key
+            .map(|sealed| decode("sealedSecretKey", sealed))
+            .transpose()?,
     })
+}
+
+/// Refuses to move an account to `opaque2`. One that is on it already keeps it: it can't go back.
+async fn refuse_opaque2<S, P, K>(
+    api: &Api<S, P, K>,
+    user: UserId,
+    asked: Option<u8>,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    if asked != Some(2) || api.live.allow_opaque2() {
+        return Ok(());
+    }
+    let resilience = api.store.resilience(user).await.map_err(AppError::from)?;
+    if resilience.auth_protocol_version == 2 {
+        return Ok(());
+    }
+    Err(opaque2_not_offered())
 }
 
 /// Writes an event; what it describes has happened, so a failure is logged and not raised. Events
@@ -528,6 +598,7 @@ where
 /// has been; with none on, whatever was sent is not needed and nothing is asked.
 pub(super) async fn proof_needed<'a, S, P, K>(
     api: &Api<S, P, K>,
+    authed: &Authed,
     user: UserId,
     given: Option<&'a FreshProof>,
 ) -> Result<Option<&'a FreshProof>, Problem>
@@ -541,7 +612,7 @@ where
     }
     match given.filter(|proof| !proof.is_blank()) {
         Some(proof) => {
-            super::two_step::refuse_password_proof(proof)?;
+            super::two_step::refuse_password_proof(authed, proof)?;
             Ok(Some(proof))
         }
         None => Err(AppError::Invalid(
@@ -598,15 +669,31 @@ where
 {
     guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
     let request: RenameProfileRequest = body.json()?;
-    if request.name.is_none() && request.allow_web_vault.is_none() {
+    if request.name.is_none()
+        && request.allow_web_vault.is_none()
+        && request.allow_device_requests.is_none()
+    {
         return Err(Problem::bad_request(
-            "at least one of name or allowWebVault must be provided",
+            "at least one of name, allowWebVault or allowDeviceRequests must be provided",
         ));
     }
     let prof = profile(&api, &repos);
-    let mut view = None;
+    // Widening how the account can be reached takes a fresh proof, asked before anything of the
+    // request is changed. A switch is written only where it holds the other value, so the only
+    // request that turns one on is one that was asked for that proof.
+    let current = prof.show(authed.actor.user).await?;
+    let requests =
+        (request.allow_device_requests).filter(|allow| *allow != current.allow_device_requests);
+    let web_vault = (request.allow_web_vault).filter(|allow| *allow != current.allow_web_vault);
+    // A name that would be refused is refused before the proof is spent.
     if let Some(name) = &request.name {
-        view = Some(prof.rename(authed.actor.user, name).await?);
+        prof.check_rename(authed.actor.user, name).await?;
+    }
+    if requests == Some(true) || web_vault == Some(true) {
+        require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
+    }
+    if let Some(name) = &request.name {
+        prof.rename(authed.actor.user, name).await?;
         record(
             &api,
             authed.actor.user,
@@ -616,8 +703,9 @@ where
         )
         .await;
     }
-    if let Some(allow) = request.allow_web_vault {
-        view = Some(prof.set_allow_web_vault(authed.actor.user, allow).await?);
+    if let Some(allow) = web_vault
+        && prof.set_allow_web_vault(authed.actor.user, allow).await?
+    {
         record(
             &api,
             authed.actor.user,
@@ -626,11 +714,32 @@ where
             Some(if allow { "allowed" } else { "disabled" }.to_owned()),
         )
         .await;
+        if allow {
+            api.hub
+                .notices()
+                .send(Notice::SecurityChange(SecurityChangeNotice {
+                    to: current.email.clone(),
+                    at: api.crypto.now(),
+                    change: SecurityChange::WebVaultAllowed,
+                }))
+                .await;
+        }
     }
-    let view = match view {
-        Some(v) => v,
-        None => prof.show(authed.actor.user).await?,
-    };
+    if let Some(allow) = requests
+        && prof
+            .set_allow_device_requests(authed.actor.user, allow)
+            .await?
+    {
+        record(
+            &api,
+            authed.actor.user,
+            Some(authed.actor.device),
+            "account.sign_in_requests_changed",
+            Some(if allow { "allowed" } else { "disabled" }.to_owned()),
+        )
+        .await;
+    }
+    let view = prof.show(authed.actor.user).await?;
     let two_step = second_step_on(&api, authed.actor.user).await?;
     let first_password = !view.has_password && adopted(&adoption, authed.actor.user).await?;
     let waits = api
@@ -661,6 +770,7 @@ where
 {
     guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
     let request: CredentialsStartRequest = body.json()?;
+    refuse_opaque2(&api, authed.actor.user, request.auth_protocol_version).await?;
     let message = decode("request", &request.request)?;
     // For the address the account has, the answer tests one password of it, as a sign-in's does:
     // whoever holds a stolen session would guess here instead. The finish asks for the password
@@ -671,6 +781,7 @@ where
         .ok_or(AppError::Unauthorized)?;
     let credential = credential_id(user.email.as_str());
     attempts::begin_guess(&api, &credential, authed.ip)?;
+    attempts::count_start(&api, &credential, authed.ip).await?;
     let started = credentials(&api, &repos)
         .start_with_protocol(
             authed.actor.user,
@@ -772,7 +883,102 @@ where
                 .sig_public
                 .verify(sig1::context::FIRST_PASSWORD, &message, &signature)
         })
-        .map_err(|_| AppError::Invalid("the key proof does not verify").into())
+        .map_err(|_| {
+            let detail = "the key proof does not verify";
+            super::two_step::proof_refused(authed, detail, AppError::Invalid(detail))
+        })
+}
+
+/// Mails the owner that a copy of the Secret Key was saved.
+async fn tell_of_copy<S, P, K>(api: &Api<S, P, K>, authed: &Authed) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let account = account_of(api, authed).await?;
+    api.background_notices()
+        .send(Notice::SecurityChange(SecurityChangeNotice {
+            to: account.email,
+            at: api.crypto.now(),
+            change: SecurityChange::SecretKeyCopied,
+        }))
+        .await;
+    Ok(())
+}
+
+/// `PUT /kem/v1/account/secret-key`: the sealed copy of the Secret Key for the person's other
+/// devices. The first copy takes nothing; replacing one takes the owner's proof, as erasing the
+/// account does, so a session alone can't swap it.
+async fn handle_secret_key<S, P, K>(
+    State(api): State<Api<S, P, K>>,
+    authed: Authed,
+    body: Body,
+) -> Result<StatusCode, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+    let request: SecretKeyRequest = body.json()?;
+    let sealed = decode("sealedSecretKey", &request.sealed_secret_key)?;
+    let keys = AccountKeys {
+        users: api.store.clone(),
+    };
+    let user = authed.actor.user;
+    let replaces = keys
+        .check_secret_key(user, &sealed, request.key_version)
+        .await?;
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(user, "Secret Key copy", async move {
+            if replaces {
+                let account = account_of(&api, &authed).await?;
+                let nothing_sent = request.login_state.is_none()
+                    && request.finalization.is_none()
+                    && request.proof.is_none();
+                let on = methods_on(&api, user).await?;
+                if nothing_sent && can_prove(&api, user, &on).await? {
+                    return Err(proof_required());
+                }
+                owner_proof(
+                    &api,
+                    &authed,
+                    &account,
+                    request.login_state.as_deref(),
+                    request.finalization.as_deref(),
+                    request.proof.as_ref(),
+                    "a proof of the second step is needed beside the password",
+                )
+                .await?
+                .spend(&api, &authed, &account)
+                .await?;
+                keys.put_secret_key(user, sealed, request.key_version)
+                    .await?;
+            } else {
+                match keys
+                    .put_first_secret_key(user, sealed, request.key_version)
+                    .await?
+                {
+                    // The session alone was enough, so the owner is told.
+                    FirstCopy::Stored => tell_of_copy(&api, &authed).await?,
+                    FirstCopy::Held => {}
+                    // Stored by another request since the check: replacing it takes a proof.
+                    FirstCopy::Other => return Err(proof_required()),
+                }
+            }
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.secret_key_stored",
+                None,
+            )
+            .await;
+            Ok::<_, Problem>(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn handle_first_password_start<S, P, K, R>(
@@ -793,6 +999,7 @@ where
     require_allowed(&api.store, user).await?;
     require_adopted(&view, user).await?;
     let request: FirstPasswordStartRequest = body.json()?;
+    refuse_opaque2(&api, user, request.auth_protocol_version).await?;
     let started = credentials(&api, &repos)
         .start_first_password(
             user,
@@ -825,6 +1032,7 @@ where
     require_allowed(&api.store, user).await?;
     require_adopted(&view, user).await?;
     let request: FirstPasswordRequest = body.json()?;
+    refuse_opaque2(&api, user, request.auth_protocol_version).await?;
     // There is no password to ask for, so only a key in the person's hand will do, or the
     // account's own keys where it has no such key.
     let proof = request.proof.as_ref().filter(|p| !p.is_blank());
@@ -843,25 +1051,32 @@ where
         &request.wrapped_root_key,
         request.secret_key_version,
         request.auth_protocol_version,
+        request.sealed_secret_key.as_deref(),
     )?;
     let ticket = decode("ticket", &request.ticket)?;
-    if let Some(proof) = proof {
-        require_proof_via_api(&api, &authed, user, proof, false).await?;
-    } else if let Some(signature) = &request.key_proof {
-        require_key_proof(&api, &authed, &view, &ticket, &new, signature).await?;
-    }
-    credentials(&api, &repos)
-        .set_first_password(user, new, &ticket, &authed.jkt)
-        .await?;
-    record(
-        &api,
-        user,
-        Some(authed.actor.device),
-        "account.password_changed",
-        None,
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
+    let proof = proof.cloned();
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(user, "first password", async move {
+            if let Some(proof) = &proof {
+                require_proof_via_api(&api, &authed, user, proof, false).await?;
+            } else if let Some(signature) = &request.key_proof {
+                require_key_proof(&api, &authed, &view, &ticket, &new, signature).await?;
+            }
+            credentials(&api, &repos)
+                .set_first_password(user, new, &ticket, &authed.jkt)
+                .await?;
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.password_changed",
+                None,
+            )
+            .await;
+            Ok::<_, Problem>(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn handle_change_password<S, P, K, R>(
@@ -877,61 +1092,72 @@ where
     R: ProfileRepo + Clone + 'static,
 {
     let request: ChangePasswordRequest = body.json()?;
+    refuse_opaque2(&api, authed.actor.user, request.auth_protocol_version).await?;
     let new = new_credentials(
         &request.upload,
         &request.kdf,
         &request.wrapped_root_key,
         request.secret_key_version,
         request.auth_protocol_version,
+        request.sealed_secret_key.as_deref(),
     )?;
     let ticket = decode("ticket", &request.ticket)?;
     let user = authed.actor.user;
     let credentials = credentials(&api, &repos);
     // What can be known to be wrong is said before the password is spent.
     credentials.check(user, &ticket, &authed.jkt).await?;
-    let proof = proof_needed(&api, user, request.proof.as_ref()).await?;
+    let proof = proof_needed(&api, &authed, user, request.proof.as_ref())
+        .await?
+        .cloned();
     let account = account_of(&api, &authed).await?;
-    reauthenticate(
-        &api,
-        &authed,
-        &account,
-        &request.login_state,
-        &request.finalization,
-    )
-    .await?;
-    // With a second step on, the password alone is not enough: a stolen session and a guessed
-    // password must not change it.
-    if let Some(proof) = proof {
-        require_proof_via_api(&api, &authed, user, proof, true).await?;
-    }
-    let changed = credentials
-        .change_password(user, new, &ticket, &authed.jkt, request.sign_out_others)
-        .await?;
-    // The password is changed: nothing from here on can say it was not. With the other devices
-    // signed out the stamp is new, so this device's own tokens ended with the write too, and the
-    // answer carries new ones; if they can't be made it signs in again with the new password.
-    let tokens = if changed.others_signed_out {
-        // They ask for changes at once, and learn that their session is over
-        api.hub.wake(Owner::User(user));
-        other_devices(&api)
-            .renew(&authed.actor, &changed.account, &authed.jkt)
-            .await
-    } else {
-        None
-    };
-    record(
-        &api,
-        user,
-        Some(authed.actor.device),
-        "account.password_changed",
-        request
-            .sign_out_others
-            .then(|| "other devices signed out".to_owned()),
-    )
-    .await;
-    Ok(Json(ChangedPasswordDto {
-        tokens: tokens.map(|tokens| token_response(&tokens, api.now())),
-    }))
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(user, "password change", async move {
+            reauthenticate(
+                &api,
+                &authed,
+                &account,
+                &request.login_state,
+                &request.finalization,
+            )
+            .await?;
+            // With a second step on, the password alone is not enough: a stolen session and a
+            // guessed password must not change it.
+            if let Some(proof) = &proof {
+                require_proof_via_api(&api, &authed, user, proof, true).await?;
+            }
+            let changed = credentials
+                .change_password(user, new, &ticket, &authed.jkt, request.sign_out_others)
+                .await?;
+            attempts::give_start_back(&api, &credential_id(account.email.as_str())).await;
+            // The password is changed: nothing from here on can say it was not. With the other
+            // devices signed out the stamp is new, so this device's own tokens ended with the write
+            // too, and the answer carries new ones; if they can't be made it signs in again with
+            // the new password.
+            let tokens = if changed.others_signed_out {
+                // They ask for changes at once, and learn that their session is over
+                api.hub.wake(Owner::User(user));
+                other_devices(&api)
+                    .renew(&authed.actor, &changed.account, &authed.jkt)
+                    .await
+            } else {
+                None
+            };
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.password_changed",
+                request
+                    .sign_out_others
+                    .then(|| "other devices signed out".to_owned()),
+            )
+            .await;
+            Ok::<_, Problem>(Json(ChangedPasswordDto {
+                tokens: tokens.map(|tokens| token_response(&tokens, api.now())),
+            }))
+        })
+        .await
 }
 
 async fn handle_request_email<S, P, K, R>(
@@ -947,12 +1173,14 @@ where
     R: ProfileRepo + Clone + 'static,
 {
     let request: ChangeEmailRequest = body.json()?;
+    refuse_opaque2(&api, authed.actor.user, request.auth_protocol_version).await?;
     let new = new_credentials(
         &request.upload,
         &request.kdf,
         &request.wrapped_root_key,
         request.secret_key_version,
         request.auth_protocol_version,
+        request.sealed_secret_key.as_deref(),
     )?;
     let ticket = decode("ticket", &request.ticket)?;
     let user = authed.actor.user;
@@ -961,7 +1189,7 @@ where
     changes
         .check(user, &request.email, &ticket, &authed.jkt)
         .await?;
-    let proof = proof_needed(&api, user, request.proof.as_ref()).await?;
+    let proof = proof_needed(&api, &authed, user, request.proof.as_ref()).await?;
     // Three asks an hour per account, whether the address is free or not: asking is how a person
     // would try addresses, and each ask mails someone.
     guard(&api.limits.email_change, &user.to_string(), api.now())?;
@@ -980,6 +1208,7 @@ where
     let asked = changes
         .request(user, &request.email, new, &ticket, &authed.jkt)
         .await?;
+    attempts::give_start_back(&api, &credential_id(account.email.as_str())).await;
     record(
         &api,
         user,
@@ -1034,25 +1263,38 @@ where
         api.now(),
     )?;
     let request: ConfirmEmailRequest = body.json()?;
-    let done = confirm(&api, &repos).confirm(&request.token).await?;
-    // Every session is over: open pages ask for changes at once, and learn it.
-    api.hub.wake(Owner::User(done.user));
-    record(&api, done.user, None, "account.email_changed", None).await;
-    // The change is made: codes that can't follow it still have the recovery code beside them.
-    if let Err(error) = email_follows(
-        &api.store,
-        &api.crypto,
-        done.user,
-        &done.previous,
-        &done.email,
-    )
-    .await
-    {
-        tracing::warn!(%error, "couldn't move the address of the mailed codes after a change of address");
+    // Whose sign-in this changes, when the token is one that was mailed.
+    let asked_by = confirm(&api, &repos).asked_by(&request.token).await?;
+    // From the first write on this runs to its end, whatever becomes of the request.
+    let change = {
+        let api = api.clone();
+        async move {
+            let done = confirm(&api, &repos).confirm(&request.token).await?;
+            // Every session is over: open pages ask for changes at once, and learn it.
+            api.hub.wake(Owner::User(done.user));
+            record(&api, done.user, None, "account.email_changed", None).await;
+            // The change is made: codes that can't follow it still have the recovery code beside
+            // them.
+            if let Err(error) = email_follows(
+                &api.store,
+                &api.crypto,
+                done.user,
+                &done.previous,
+                &done.email,
+            )
+            .await
+            {
+                tracing::warn!(%error, "couldn't move the address of the mailed codes after a change of address");
+            }
+            Ok::<_, Problem>(Json(ConfirmedEmailDto {
+                email: done.email.as_str().to_owned(),
+            }))
+        }
+    };
+    match asked_by {
+        Some(user) => api.writing_keys(user, "change of address", change).await,
+        None => api.to_its_end("change of address", change).await,
     }
-    Ok(Json(ConfirmedEmailDto {
-        email: done.email.as_str().to_owned(),
-    }))
 }
 
 /// The profile routes. Merge the result into the main router, with the store of pending changes:
@@ -1079,6 +1321,10 @@ where
         .route(
             "/kem/v1/account/password",
             put(handle_change_password::<S, P, K, R>),
+        )
+        .route(
+            "/kem/v1/account/secret-key",
+            put(handle_secret_key::<S, P, K>),
         )
         .route(
             "/kem/v1/account/password/first/start",
@@ -1117,13 +1363,27 @@ where
 fn doc_profile_show() {}
 
 #[utoipa::path(
+    put, path = "/kem/v1/account/secret-key", tag = "account",
+    security(("dpop" = [])),
+    request_body = SecretKeyRequest,
+    responses(
+        (status = 204, description = "The copy is stored"),
+        (status = 400, description = "Not 60 bytes, or an account with a password and no Secret Key", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "`proof-required`: replacing a copy takes the owner's proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "The key version is not the account's", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_secret_key() {}
+
+#[utoipa::path(
     patch, path = "/kem/v1/account/profile", tag = "account",
     security(("dpop" = [])),
     request_body = RenameProfileRequest,
     responses(
         (status = 200, description = "The profile, with the new name", body = ProfileDto),
         (status = 400, description = "The name is longer than 100 characters or holds control characters", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 403, description = "`sso-managed`: the name comes from the identity provider", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "`sso-managed`: the name comes from the identity provider; or, turning `allowDeviceRequests` or `allowWebVault` on, `proof-required` (no proof came) or `proof-refused` (a wrong or used one)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1148,7 +1408,7 @@ fn doc_credentials_start() {}
     request_body = ChangePasswordRequest,
     responses(
         (status = 200, description = "The password's records are replaced; the root key and its version stay. With `signOutOthers` (the default) the security stamp is replaced in the same write, every other session ends at once, and `tokens` are the device's new ones; without it the stamp stays and `tokens` is null", body = ChangedPasswordDto),
-        (status = 400, description = "The login state was used before, or isn't well formed; the ticket is missing, unreadable, run out, or for another account, key or address (or `sign-in-again` if its epoch or protocol no longer matches); a second step is on and the proof is missing, wrong or spent; the settings, the wrap or the upload are malformed", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The login state was used before, or isn't well formed; the ticket is missing, unreadable, run out, or for another account, key or address (or `sign-in-again` if its epoch or protocol no longer matches); a second step is on and the proof is missing (a wrong or used one, like a used login state, answers `403 proof-refused`); the settings, the wrap or the upload are malformed", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "`no-password`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`account-changed`: the account was written meanwhile and nothing was; ask again", body = ProblemDoc, content_type = "application/problem+json"),
@@ -1163,7 +1423,7 @@ fn doc_change_password() {}
     request_body = ChangeEmailRequest,
     responses(
         (status = 202, description = "The link is mailed to the new address; nothing changes until it is opened. The same answer whether or not another account has the address: that address is mailed a notice that says so instead of the link", body = EmailChangeAskedDto),
-        (status = 400, description = "The login state was used before, or isn't well formed; the ticket is missing, unreadable, run out, or for another account, key or address (or `sign-in-again` if its epoch or protocol no longer matches); a second step is on and the proof is missing, wrong or spent; the address, the settings, the wrap or the upload are malformed, or the address is the account's own", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The login state was used before, or isn't well formed; the ticket is missing, unreadable, run out, or for another account, key or address (or `sign-in-again` if its epoch or protocol no longer matches); a second step is on and the proof is missing (a wrong or used one, like a used login state, answers `403 proof-refused`); the address, the settings, the wrap or the upload are malformed, or the address is the account's own", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "`sso-managed` or `no-password`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`mail-off`: the server sends no mail", body = ProblemDoc, content_type = "application/problem+json"),
@@ -1216,7 +1476,7 @@ fn doc_first_password_start() {}
     request_body = FirstPasswordRequest,
     responses(
         (status = 204, description = "The account has a password on this server from now on; its root key stays"),
-        (status = 400, description = "Neither or both of `proof` and `keyProof`; the proof is not a passkey's or security key's answer, or is wrong or spent; `keyProof` does not verify, or the account has a passkey, security key or second step to use instead; the ticket or the records are not valid", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "Neither or both of `proof` and `keyProof`; the proof is not a passkey's or security key's answer (that, a wrong or used one, or a `keyProof` that does not verify answers `403 proof-refused`); the account has a passkey, security key or second step to use instead; the ticket or the records are not valid", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "`no-password`: not an account this server became the home of, or, with `keyProof`, a device that may not sign in by its key", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`account-changed`: the account has a password, or was written meanwhile", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1229,6 +1489,7 @@ fn doc_first_password() {}
 #[openapi(
     paths(
         doc_profile_show,
+        doc_secret_key,
         doc_profile_rename,
         doc_credentials_start,
         doc_change_password,
@@ -1240,6 +1501,7 @@ fn doc_first_password() {}
     ),
     components(schemas(
         ProfileDto,
+        SecretKeyRequest,
         RenameProfileRequest,
         CredentialsStartRequest,
         CredentialsStartResponse,

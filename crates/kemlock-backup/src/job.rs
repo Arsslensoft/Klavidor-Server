@@ -3,11 +3,12 @@
 //!
 //! Backups run nightly at 03:00 (UTC) or every 6 hours (03:00, 09:00, 15:00 and 21:00 UTC), set in
 //! the admin console or by `KEMLOCK_BACKUP_SCHEDULE`, and `kemlock-cli backup` runs one now. The
-//! server holds only the public age recipient.
+//! server holds only the public recipient.
 
-use crate::archive::{ArchiveSpec, parse_recipient, write_archive};
+use crate::archive::{ArchiveSpec, write_archive};
 use crate::destination::{ArchiveInfo, Destination, DestinationConfig};
 use crate::error::BackupError;
+use crate::keys::parse_backup_recipient;
 use crate::manifest::{MacKey, Manifest};
 use crate::work::{BACKUP_WORK, work_folder};
 use kemlock_store_sql::{Snapshot, SqlStore};
@@ -238,7 +239,7 @@ pub async fn create_backup(
     retention_days: u32,
     now: OffsetDateTime,
 ) -> Result<BackupReport, BackupError> {
-    let recipient = parse_recipient(&settings.recipient)?;
+    let recipient = parse_backup_recipient(&settings.recipient)?;
     let destination = Destination::open(&settings.destination)?;
     crate::archive::create_private_dir(&layout.data_folder)
         .map_err(|e| BackupError::io(format!("can't make {}", layout.data_folder.display()), e))?;

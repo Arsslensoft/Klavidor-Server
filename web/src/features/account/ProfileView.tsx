@@ -2,13 +2,17 @@
 // calls nothing itself; the container (Profile.tsx) gives it the account and the actions.
 import { type FormEvent, useEffect, useId, useState } from 'react';
 import type { ProfileDto } from '@/api/profile';
+import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
 import { type MessageId, useT } from '@/i18n';
+import { strengthReady } from '@/lib/passwordRule';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import { PasswordInput } from '@/ui/PasswordInput';
+import { StrengthMeter } from '@/ui/StrengthMeter';
 import '@/styles/profile.css';
 import type { Described } from './errors';
 import { useProofMail } from './proofMail';
+import { ReplaceKeyPrompt } from './ReplaceKeyPrompt';
 import { type KeyProof, ProofInput, type StepProof, proofBlank, proofValue } from './ProofInput';
 import { type PasswordProblem, isEmail, passwordProblem, sameEmail } from './profileModel';
 
@@ -18,6 +22,8 @@ export type PasswordNotice = 'changed' | 'changedOthers';
 
 export interface ProfileViewProps {
   profile: ProfileDto;
+  /** Whether a password proof also asks for the Secret Key: not where this browser holds it. */
+  asksSecretKey?: boolean | undefined;
   busy: boolean;
   identityNotice?: IdentityNotice | undefined;
   identityError?: Described | undefined;
@@ -48,6 +54,8 @@ export interface ProfileViewProps {
     }) => Promise<boolean>;
     /** Mails the one-time code that proves the owner. */
     askProof: () => Promise<boolean>;
+    /** Goes to replacing the vault key, offered once the password is changed. */
+    replaceKey?: () => void;
   };
 }
 
@@ -88,6 +96,8 @@ function SecondStepProof({
 
 const PROBLEMS: Record<PasswordProblem, MessageId> = {
   short: 'error.passwordShort',
+  weak: 'error.passwordWeak',
+  unchecked: 'error.passwordUnchecked',
   mismatch: 'error.passwordMismatch',
   same: 'profile.pw.same',
 };
@@ -108,7 +118,19 @@ export function ProfileView(props: ProfileViewProps) {
   );
 }
 
-function IdentityCard({ profile, busy, identityNotice, identityError, identityKeyProof, actions }: ProfileViewProps) {
+/**
+ * True once a save was refused with the Secret Key kept here, which may have been replaced on
+ * another device: its box is then offered, and may stay empty.
+ */
+function useReplacedKey(error: Described | undefined): boolean {
+  const [replaced, setReplaced] = useState(false);
+  useEffect(() => {
+    if (error?.id === 'profile.error.wrongOrReplaced') setReplaced(true);
+  }, [error]);
+  return replaced;
+}
+
+function IdentityCard({ profile, asksSecretKey, busy, identityNotice, identityError, identityKeyProof, actions }: ProfileViewProps) {
   const t = useT();
   const ids = { name: useId(), email: useId(), password: useId(), secretKey: useId() };
   const [name, setName] = useState(profile.name ?? '');
@@ -134,7 +156,9 @@ function IdentityCard({ profile, busy, identityNotice, identityError, identityKe
   const nameChanged = !nameLocked && name.trim() !== (profile.name ?? '');
   const emailChanged = !emailLocked && !sameEmail(email, profile.email);
   const emailInvalid = emailChanged && !isEmail(email);
-  const usesSecretKey = (profile.secretKeyVersion ?? 0) >= 1;
+  const usesSecretKey = asksSecretKey ?? (profile.secretKeyVersion ?? 0) >= 1;
+  const replaced = useReplacedKey(identityError);
+  const asksKey = emailChanged && (usesSecretKey || replaced);
   const needsSecretKey = emailChanged && usesSecretKey;
   // A new address asks the second step's proof too, when the account has one on.
   const needsProof = emailChanged && profile.twoStep;
@@ -159,7 +183,7 @@ function IdentityCard({ profile, busy, identityNotice, identityError, identityKe
     await actions.saveIdentity({
       ...(nameChanged ? { name: name.trim() } : {}),
       ...(emailChanged ? { email: email.trim() } : {}),
-      ...(needsSecretKey ? { secretKey } : {}),
+      ...(asksKey && secretKey.trim() !== '' ? { secretKey } : {}),
       ...(needsProof ? { proof: proofValue(proof) } : {}),
       password,
     });
@@ -232,7 +256,7 @@ function IdentityCard({ profile, busy, identityNotice, identityError, identityKe
             </span>
           </div>
         ) : null}
-        {needsSecretKey ? (
+        {asksKey ? (
           <div className="field">
             <label htmlFor={ids.secretKey}>{t('password.secretKeyLabel')}</label>
             <input
@@ -249,6 +273,7 @@ function IdentityCard({ profile, busy, identityNotice, identityError, identityKe
             <span className="hint" id={`${ids.secretKey}-hint`}>
               {t('password.secretKeyHint')}
             </span>
+            <SharedComputerCheck email={profile.email} />
           </div>
         ) : null}
         {needsProof ? (
@@ -299,7 +324,7 @@ function IdentityCard({ profile, busy, identityNotice, identityError, identityKe
   );
 }
 
-function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKeyProof, actions }: ProfileViewProps) {
+function PasswordCard({ profile, asksSecretKey, busy, passwordNotice, passwordError, passwordKeyProof, actions }: ProfileViewProps) {
   const t = useT();
   const ids = { current: useId(), secretKey: useId(), next: useId(), again: useId(), out: useId() };
   const [current, setCurrent] = useState('');
@@ -307,12 +332,12 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
   const [signOutOthers, setSignOutOthers] = useState(true);
-  const [attempted, setAttempted] = useState(false);
   const [proof, setProof] = useState<StepProof>('');
-  const usesSecretKey = (profile.secretKeyVersion ?? 0) >= 1;
+  const usesSecretKey = asksSecretKey ?? (profile.secretKeyVersion ?? 0) >= 1;
+  const replaced = useReplacedKey(passwordError);
+  const asksKey = usesSecretKey || replaced;
 
-  const problem = passwordProblem(current, next, again);
-  const shown = attempted ? problem : undefined;
+  const [shown, setShown] = useState<PasswordProblem>();
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -324,12 +349,14 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
     ) {
       return;
     }
-    setAttempted(true);
+    await strengthReady();
+    const problem = passwordProblem(current, next, again, [profile.email, profile.name ?? '']);
+    setShown(problem);
     if (problem) return;
     const done = await actions.changePassword({
       current,
       next,
-      ...(usesSecretKey ? { secretKey } : {}),
+      ...(asksKey && secretKey.trim() !== '' ? { secretKey } : {}),
       signOutOthers,
       ...(profile.twoStep ? { proof: proofValue(proof) } : {}),
     });
@@ -340,7 +367,7 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
       setSecretKey('');
       setNext('');
       setAgain('');
-      setAttempted(false);
+      setShown(undefined);
     }
   }
 
@@ -366,7 +393,7 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
               placeholder={t('ph.masterPassword')}
             />
           </div>
-          {usesSecretKey ? (
+          {asksKey ? (
             <div className="field">
               <label htmlFor={ids.secretKey}>{t('password.secretKeyLabel')}</label>
               <input
@@ -383,6 +410,7 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
               <span className="hint" id={`${ids.secretKey}-hint`}>
                 {t('password.secretKeyHint')}
               </span>
+              <SharedComputerCheck email={profile.email} />
             </div>
           ) : null}
           <div className="profile-grid">
@@ -392,13 +420,14 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
                 id={ids.next}
                 autoComplete="new-password"
                 value={next}
-                aria-invalid={shown === 'short' || shown === 'same' || undefined}
+                aria-invalid={shown === 'short' || shown === 'weak' || shown === 'same' || undefined}
                 aria-describedby={`${ids.next}-hint`}
                 onChange={(event) => setNext(event.target.value)}
                 placeholder={t('ph.newPassword')}
               />
+              <StrengthMeter password={next} about={[profile.email, profile.name ?? '']} />
               <span className="hint" id={`${ids.next}-hint`}>
-                {shown === 'short' || shown === 'same' ? (
+                {shown === 'short' || shown === 'weak' || shown === 'same' ? (
                   <span className="field-error" role="alert">
                     {t(PROBLEMS[shown])}
                   </span>
@@ -456,6 +485,7 @@ function PasswordCard({ profile, busy, passwordNotice, passwordError, passwordKe
               <p>{t(passwordNotice === 'changedOthers' ? 'profile.pw.changedOthers' : 'profile.pw.changed')}</p>
             </Notice>
           ) : null}
+          {passwordNotice && actions.replaceKey ? <ReplaceKeyPrompt onReplace={actions.replaceKey} /> : null}
           {passwordError ? (
             <Notice tone="error" live>
               <p>{t(passwordError.id, passwordError.values)}</p>

@@ -20,6 +20,10 @@ User=kemlock
 Group=kemlock
 EnvironmentFile=-/etc/kemlock/kemlock.env
 Environment=KEMLOCK_DATA_FOLDER=/var/lib/kemlock
+# Keep server.key out of the data folder: move /var/lib/kemlock/server.key to
+# /etc/kemlock/server.key (owned by root, mode 0600), then uncomment these two lines.
+#LoadCredential=server.key:/etc/kemlock/server.key
+#Environment=KEMLOCK_SERVER_KEY_FILE=%d/server.key
 ExecStart=/usr/local/bin/kemlock-server
 Restart=on-failure
 RestartSec=5

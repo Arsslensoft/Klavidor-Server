@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createSession } from '@/app/session';
-import { decodeB64 } from '@/lib/b64url';
+import { decodeB64, encodeB64, utf8 } from '@/lib/b64url';
 import { crypto as fake, fakeCalls } from '@/test/fake-crypto';
 import { enrolNewAccountKeys } from './enrolKeys';
 import { unlockWithTrustedDevice } from './trustedDevice';
@@ -31,7 +31,9 @@ function devices(held: string | null = null) {
   };
 }
 
-const api = { accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s' })) } as never;
+const api = {
+  accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s', publicBundle: encodeB64(utf8(`bundle:${USER}`)) })),
+} as never;
 
 describe('the trusted-device copy', () => {
   it('opens the vault after a sign-in with no password', async () => {
@@ -54,6 +56,26 @@ describe('the trusted-device copy', () => {
     expect(await unlockWithTrustedDevice({ devices: devices(held), api, crypto: fake, session: next })).toBe(true);
     expect(next.getState().status).toBe('unlocked');
     expect(fakeCalls).toEqual(expect.arrayContaining(['deviceCopyOpen', 'unlockWithRoot']));
+  });
+
+  it('stays shut where the server gives no public bundle to hold the keys to', async () => {
+    let held = '';
+    await enrolNewAccountKeys({
+      keys: {
+        enrol: vi.fn(async (body: { deviceCopy: { wrappedKey: string } }) => {
+          held = body.deviceCopy.wrappedKey;
+          return { keyVersion: 1 };
+        }),
+      },
+      crypto: fake,
+      session: signedInSession(),
+    });
+    const bare = { accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s' })) } as never;
+    const next = signedInSession();
+    fakeCalls.length = 0;
+    expect(await unlockWithTrustedDevice({ devices: devices(held), api: bare, crypto: fake, session: next })).toBe(false);
+    expect(fakeCalls).not.toContain('unlockWithRoot');
+    expect(next.getState().status).toBe('locked');
   });
 
   it('is false for a browser the server holds no copy for', async () => {

@@ -2,18 +2,19 @@
 // the same failure points (a name opens only under the id, kind and key version it was sealed
 // with; a sealed key says who it is for), so the account screens' logic is tested without
 // WebAssembly.
-import type {
-  ChainBuilt,
-  ChainChange,
-  ChainPolicies,
-  ChainReplacement,
-  ChainView,
-  ChainWrite,
-} from '@/crypto/types';
-import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
-import type { SharingCrypto } from '@/sharing/crypto';
-import type { SpaceCrypto } from '@/spaces/crypto';
-import { writeSignatureText } from './fake-crypto';
+import {
+  CryptoError,
+  type ChainBuilt,
+  type ChainChange,
+  type ChainPolicies,
+  type ChainReplacement,
+  type ChainView,
+  type ChainWrite,
+} from "@/crypto/types";
+import { decodeB64, encodeB64, fromUtf8, utf8 } from "@/lib/b64url";
+import type { SharingCrypto } from "@/sharing/crypto";
+import type { SpaceCrypto } from "@/spaces/crypto";
+import { writeSignatureText } from "./fake-crypto";
 
 export interface FakeSharing extends SharingCrypto {
   calls: string[];
@@ -29,11 +30,11 @@ export function fakeSharingCrypto(): FakeSharing {
       return utf8(`root>${context}>${recipientKx1.length}>${aad.length}`);
     },
     async sealEmergencyKey(bundle, _signature, granteeId) {
-      calls.push('sealEmergencyKey');
+      calls.push("sealEmergencyKey");
       return utf8(`root>emergency-access>${granteeId}>${bundle.length}`);
     },
     async wrapForThisDevice({ keyVersion }) {
-      calls.push('wrapForThisDevice');
+      calls.push("wrapForThisDevice");
       return utf8(`wrapped>${keyVersion}`);
     },
     async signStatement(statement, context) {
@@ -65,7 +66,7 @@ export const NO_RULES: ChainPolicies = {
   noPasskeyUse: false,
   noPinUnlock: false,
   requireSso: false,
-  sessionTimeout: { action: 'none', minutes: 0 },
+  sessionTimeout: { action: "none", minutes: 0 },
   singleSpace: false,
   twoStep: false,
 };
@@ -78,7 +79,7 @@ export const NO_CHAIN: ChainView = {
   links: [],
   trusted: true,
   members: [],
-  space: { keyVersion: 0, marked: false, nameHash: '', nameVersion: 0 },
+  space: { keyVersion: 0, marked: false, nameHash: "", nameVersion: 0 },
   collections: [],
   groups: [],
   grants: [],
@@ -112,7 +113,7 @@ export interface FakeSpaces extends SpaceCrypto {
   /** What `buildReseal` answers instead of every item sealed again. */
   resealed: ChainBuilt | null;
   /** The items `buildReseal` was given, a list for each call. */
-  resealings: ChainReplacement['items'][];
+  resealings: ChainReplacement["items"][];
 }
 
 /**
@@ -130,10 +131,10 @@ export function fakeBoxSignature(facts: {
 }): Uint8Array {
   return utf8(
     JSON.stringify([
-      'key-box',
+      "key-box",
       encodeB64(facts.sealerBundle),
       facts.spaceId,
-      facts.collectionId ?? '',
+      facts.collectionId ?? "",
       facts.keyVersion,
       encodeB64(facts.recipientId),
       encodeB64(facts.sealed),
@@ -145,7 +146,13 @@ function utf8Text(text: string): string {
   return encodeB64(utf8(text));
 }
 
-function nameBytes(spaceId: string, keyVersion: number, kind: string, id: string, name: string) {
+function nameBytes(
+  spaceId: string,
+  keyVersion: number,
+  kind: string,
+  id: string,
+  name: string,
+) {
   return utf8(JSON.stringify([spaceId, keyVersion, kind, id, name]));
 }
 
@@ -154,7 +161,11 @@ function nameBytes(spaceId: string, keyVersion: number, kind: string, id: string
  * it: by `writer`, with the collection bound (the same fake signature `itemWriteSign` gives, over
  * the same fields).
  */
-function rewritten(writer: string, spaceId: string, item: ChainReplacement['items'][number]): ChainWrite {
+function rewritten(
+  writer: string,
+  spaceId: string,
+  item: ChainReplacement["items"][number],
+): ChainWrite {
   const fields = {
     owner: `space:${spaceId}`,
     id: item.id,
@@ -171,7 +182,7 @@ function rewritten(writer: string, spaceId: string, item: ChainReplacement['item
     expectedRevision: item.revision,
     item: {
       ...fields,
-      format: 'kem1' as const,
+      format: "kem1" as const,
       deleted: false as const,
       writer,
       writerKeyVersion: 1,
@@ -186,10 +197,10 @@ export function fakeSpaceCrypto(): FakeSpaces {
   let held: ChainView | null = null;
   const fake: FakeSpaces = {
     ...base,
-    ownFingerprintText: '',
-    ownBundle: utf8('own-bundle'),
+    ownFingerprintText: "",
+    ownBundle: utf8("own-bundle"),
     keyVersion: 1,
-    writer: '00000000-0000-4000-8000-0000000000a1',
+    writer: "00000000-0000-4000-8000-0000000000a1",
     chain: NO_CHAIN,
     built: null,
     changes: [],
@@ -199,7 +210,7 @@ export function fakeSpaceCrypto(): FakeSpaces {
     resealings: [],
     async buildReseal({ spaceId, items }) {
       fake.resealings.push(items);
-      calls.push('buildReseal');
+      calls.push("buildReseal");
       if (fake.resealed) return fake.resealed;
       return {
         ok: true,
@@ -211,30 +222,71 @@ export function fakeSpaceCrypto(): FakeSpaces {
     },
     async buildKeyReplacement({ spaceId, replacement }) {
       fake.replacements.push(replacement);
-      calls.push('buildKeyReplacement');
+      calls.push("buildKeyReplacement");
       if (fake.replaced) return fake.replaced;
       // A keys record, and every item given sealed again as the next revision, one version up.
       return {
         ok: true,
-        records: [{ entry: utf8Text('keys-record'), signature: utf8Text('signature') }],
+        records: [
+          { entry: utf8Text("keys-record"), signature: utf8Text("signature") },
+        ],
         seals: [],
         names: [],
-        rotated: [...new Set(replacement.items.map((item) => `collection:${item.collection}`))],
-        writes: replacement.items.map((item) => rewritten(fake.writer, spaceId, item)),
+        rotated: [
+          ...new Set(
+            replacement.items.map((item) => `collection:${item.collection}`),
+          ),
+        ],
+        writes: replacement.items.map((item) =>
+          rewritten(fake.writer, spaceId, item),
+        ),
       };
     },
-    async newChainedSpace({ spaceId, collectionId, spaceName, collectionName, at }) {
+    async newChainedSpace({
+      spaceId,
+      collectionId,
+      spaceName,
+      collectionName,
+      at,
+    }) {
       calls.push(`newChainedSpace:${at}`);
       return {
         ok: true,
-        records: [{ entry: utf8Text('create-record'), signature: utf8Text('create-signature') }],
+        records: [
+          {
+            entry: utf8Text("create-record"),
+            signature: utf8Text("create-signature"),
+          },
+        ],
         seals: [
-          { box: utf8Text(`collection-key:${collectionId}`), key: `collection:${collectionId}`, member: 'me', seq: 0, version: 1 },
-          { box: utf8Text(`space-key:${spaceId}`), key: 'space', member: 'me', seq: 0, version: 1 },
+          {
+            box: utf8Text(`collection-key:${collectionId}`),
+            key: `collection:${collectionId}`,
+            member: "me",
+            seq: 0,
+            version: 1,
+          },
+          {
+            box: utf8Text(`space-key:${spaceId}`),
+            key: "space",
+            member: "me",
+            seq: 0,
+            version: 1,
+          },
         ],
         names: [
-          { name: encodeB64(nameBytes(spaceId, 1, 'collection', collectionId, collectionName)), seq: 0, target: `collection:${collectionId}` },
-          { name: encodeB64(nameBytes(spaceId, 1, 'space', spaceId, spaceName)), seq: 0, target: 'space' },
+          {
+            name: encodeB64(
+              nameBytes(spaceId, 1, "collection", collectionId, collectionName),
+            ),
+            seq: 0,
+            target: `collection:${collectionId}`,
+          },
+          {
+            name: encodeB64(nameBytes(spaceId, 1, "space", spaceId, spaceName)),
+            seq: 0,
+            target: "space",
+          },
         ],
       };
     },
@@ -246,9 +298,14 @@ export function fakeSpaceCrypto(): FakeSpaces {
       return {
         ok: true,
         records:
-          change.action === 'seal'
+          change.action === "seal"
             ? []
-            : [{ entry: utf8Text(JSON.stringify(change)), signature: utf8Text('signature') }],
+            : [
+                {
+                  entry: utf8Text(JSON.stringify(change)),
+                  signature: utf8Text("signature"),
+                },
+              ],
         seals: [],
         names: [],
       };
@@ -257,7 +314,7 @@ export function fakeSpaceCrypto(): FakeSpaces {
       calls.push(`verifySpaceChain:${spaceId}`);
       if (knownChained && fake.chain.ok && !fake.chain.chained) {
         held = null;
-        return { ok: false, reason: 'rolled back', seq: null };
+        return { ok: false, reason: "rolled back", seq: null };
       }
       held = fake.chain.ok && fake.chain.chained ? fake.chain : null;
       return fake.chain;
@@ -269,11 +326,22 @@ export function fakeSpaceCrypto(): FakeSpaces {
       return encodeB64(utf8(JSON.stringify([label, text])));
     },
     async openLocal(label, sealed) {
-      const [kept, text] = JSON.parse(fromUtf8(decodeB64(sealed))) as [string, string];
-      if (kept !== label) throw new Error('invalid');
+      const [kept, text] = JSON.parse(fromUtf8(decodeB64(sealed))) as [
+        string,
+        string,
+      ];
+      if (kept !== label) throw new Error("invalid");
       return text;
     },
-    async acceptFirstContact(spaceId) {
+    async acceptFirstContact(spaceId, on) {
+      if ("fingerprint" in on) {
+        const ask = held?.firstContact;
+        const offered =
+          ask?.kind === "pick"
+            ? ask.owners.map((owner) => owner.fingerprint)
+            : [ask?.fingerprint];
+        if (!offered.includes(on.fingerprint)) throw new CryptoError("invalid");
+      }
       calls.push(`acceptFirstContact:${spaceId}`);
       if (held) held = { ...held, trusted: true };
     },
@@ -285,23 +353,35 @@ export function fakeSpaceCrypto(): FakeSpaces {
       calls.push(`openChainKey:${key}:${servedVersion}`);
     },
     async newSpace({ spaceId, collectionId, spaceName, collectionName }) {
-      calls.push('newSpace');
+      calls.push("newSpace");
       return {
-        name: nameBytes(spaceId, 1, 'space', spaceId, spaceName),
+        name: nameBytes(spaceId, 1, "space", spaceId, spaceName),
         sealedSpaceKey: utf8(`space-key:${spaceId}`),
         sealedSpaceKeySignature: utf8(`space-key-signature:${spaceId}`),
         collection: {
-          name: nameBytes(spaceId, 1, 'collection', collectionId, collectionName),
+          name: nameBytes(
+            spaceId,
+            1,
+            "collection",
+            collectionId,
+            collectionName,
+          ),
           sealedKey: utf8(`collection-key:${collectionId}`),
           sealedKeySignature: utf8(`collection-key-signature:${collectionId}`),
         },
       };
     },
     async openSpace({ spaceId, unsigned }) {
-      calls.push(unsigned ? `openSpace:${spaceId}:unsigned` : `openSpace:${spaceId}`);
+      calls.push(
+        unsigned ? `openSpace:${spaceId}:unsigned` : `openSpace:${spaceId}`,
+      );
     },
     async openCollection({ collectionId, unsigned }) {
-      calls.push(unsigned ? `openCollection:${collectionId}:unsigned` : `openCollection:${collectionId}`);
+      calls.push(
+        unsigned
+          ? `openCollection:${collectionId}:unsigned`
+          : `openCollection:${collectionId}`,
+      );
     },
     async openName({ spaceId, keyVersion, kind, id, ciphertext }) {
       const [s, v, k, i, name] = JSON.parse(fromUtf8(ciphertext)) as [
@@ -312,7 +392,7 @@ export function fakeSpaceCrypto(): FakeSpaces {
         string,
       ];
       if (s !== spaceId || v !== keyVersion || k !== kind || i !== id) {
-        throw new Error('the name does not open under these details');
+        throw new Error("the name does not open under these details");
       }
       return name;
     },
@@ -322,19 +402,24 @@ export function fakeSpaceCrypto(): FakeSpaces {
     // The report data opens only under the space and key version it was sealed with, as the real
     // envelope's additional data binds it; the key itself is not modelled.
     async sealSpaceReport({ spaceId, keyVersion, text }) {
-      return utf8(JSON.stringify(['space-report', spaceId, keyVersion, text]));
+      return utf8(JSON.stringify(["space-report", spaceId, keyVersion, text]));
     },
     async openSpaceReport({ spaceId, keyVersion, sealed }) {
-      const [kind, s, v, text] = JSON.parse(fromUtf8(sealed)) as [string, string, number, string];
-      if (kind !== 'space-report' || s !== spaceId || v !== keyVersion) {
-        throw new Error('the report data does not open under these details');
+      const [kind, s, v, text] = JSON.parse(fromUtf8(sealed)) as [
+        string,
+        string,
+        number,
+        string,
+      ];
+      if (kind !== "space-report" || s !== spaceId || v !== keyVersion) {
+        throw new Error("the report data does not open under these details");
       }
       return text;
     },
     async newCollection({ spaceId, collectionId, name }) {
       calls.push(`newCollection:${collectionId}`);
       return {
-        name: nameBytes(spaceId, 1, 'collection', collectionId, name),
+        name: nameBytes(spaceId, 1, "collection", collectionId, name),
         sealedKey: utf8(`collection-key:${collectionId}`),
         sealedKeySignature: utf8(`collection-key-signature:${collectionId}`),
       };
@@ -365,27 +450,35 @@ export function fakeSpaceCrypto(): FakeSpaces {
       return { sealed, signature };
     },
     async verifyKeyBox({ signature, ...facts }) {
-      calls.push(`verifyKeyBox:${facts.collectionId ?? 'space'}`);
+      calls.push(`verifyKeyBox:${facts.collectionId ?? "space"}`);
       return fromUtf8(signature) === fromUtf8(fakeBoxSignature({ ...facts }));
     },
     async confirmationStatement({ space, member, memberKeyVersion }) {
-      calls.push('confirmationStatement');
-      return utf8(JSON.stringify(['confirm', space, member, memberKeyVersion]));
+      calls.push("confirmationStatement");
+      return utf8(JSON.stringify(["confirm", space, member, memberKeyVersion]));
     },
     async verifyBundle(_bundle, signature) {
-      calls.push('verifyBundle');
-      return fromUtf8(signature) !== 'bad-bundle-signature';
+      calls.push("verifyBundle");
+      return fromUtf8(signature) !== "bad-bundle-signature";
     },
     async ownFingerprint() {
       return fake.ownFingerprintText;
     },
-    async verifyConfirmation({ space, member, memberKeyVersion, statement, signature, context }) {
-      calls.push('verifyConfirmation');
-      const expectedContext = context ?? 'confirm';
+    async verifyConfirmation({
+      space,
+      member,
+      memberKeyVersion,
+      statement,
+      signature,
+      context,
+    }) {
+      calls.push("verifyConfirmation");
+      const expectedContext = context ?? "confirm";
       // Like the worker: the statement must be the one these facts give, and the signature theirs
       // under the requested signing context.
       return (
-        fromUtf8(statement) === JSON.stringify(['confirm', space, member, memberKeyVersion]) &&
+        fromUtf8(statement) ===
+          JSON.stringify(["confirm", space, member, memberKeyVersion]) &&
         fromUtf8(signature) === `sig>${expectedContext}>${fromUtf8(statement)}`
       );
     },

@@ -62,6 +62,10 @@ impl<U: UserRepo, D: DeviceRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
         if user.security_stamp != claims.security_stamp {
             return Err(AppError::SessionEnded("security-stamp-changed"));
         }
+        // Looked at by itself: disabling also changes the stamp, but in a second write.
+        if self.users.account_disabled(user.id).await? {
+            return Err(AppError::SessionEnded("account-disabled"));
+        }
         // An account made on a sign-up that asks for a confirmed address is not used until the link
         // mailed to it is opened, whatever tokens it holds.
         if self.verify_email && self.users.email_unconfirmed(user.id).await? {

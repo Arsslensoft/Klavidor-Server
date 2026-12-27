@@ -677,6 +677,17 @@ async fn erasing_an_account_removes_what_is_its_and_leaves_everyone_else() {
     )
     .await
     .expect("event");
+    PrivacyLog::record_event(
+        &store,
+        event(
+            Some(bob.user.id),
+            Some("opened the Ada Lovelace collection"),
+            MADE_AT,
+        ),
+        None,
+    )
+    .await
+    .expect("event");
     PrivacyLog::record_sign_in(
         &store,
         sign_in(Some(ada_id), MADE_AT, Some(ip("203.0.113.9"))),
@@ -836,6 +847,11 @@ async fn erasing_an_account_removes_what_is_its_and_leaves_everyone_else() {
     assert!(
         bobs.iter()
             .any(|e| e.target.as_deref() == Some("unrelated"))
+    );
+    // A name is free text: Bob's event that only has the same words keeps them.
+    assert!(
+        bobs.iter()
+            .any(|e| e.target.as_deref() == Some("opened the Ada Lovelace collection"))
     );
 
     // Bob, his item, his sign-in and his space are untouched, minus Ada's place in it.

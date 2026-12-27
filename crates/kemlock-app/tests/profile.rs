@@ -250,6 +250,7 @@ impl Scene {
                 wrapped_root_key: vec![0x44; WRAPPED_ROOT_KEY_LEN],
                 secret_key_version: None,
                 auth_protocol_version: None,
+                sealed_secret_key: None,
             },
             ticket: started.ticket,
         }
@@ -380,6 +381,7 @@ async fn the_profile_says_what_the_account_is() {
             opaque_epoch: 1,
             allow_web_vault: true,
             auth_protocol_version: 1,
+            allow_device_requests: true,
         }
     );
 }
@@ -540,6 +542,7 @@ async fn an_account_with_no_password_is_refused() {
             wrapped_root_key: vec![0x44; WRAPPED_ROOT_KEY_LEN],
             secret_key_version: None,
             auth_protocol_version: None,
+            sealed_secret_key: None,
         },
         ticket: ticket.clone(),
     };
@@ -1546,6 +1549,7 @@ async fn email_change_with_opaque2_upgrades_protocol_and_opaque2_sign_in_works()
             wrapped_root_key: vec![0x44; WRAPPED_ROOT_KEY_LEN],
             secret_key_version: Some(2),
             auth_protocol_version: Some(2),
+            sealed_secret_key: None,
         },
         ticket: started.ticket,
     };
@@ -1801,6 +1805,7 @@ async fn a_ticket_from_an_older_epoch_or_other_protocol_is_refused_with_sign_in_
             wrapped_root_key: vec![0x44; WRAPPED_ROOT_KEY_LEN],
             secret_key_version: None,
             auth_protocol_version: Some(2),
+            sealed_secret_key: None,
         },
         ticket: v1_ticket,
     };

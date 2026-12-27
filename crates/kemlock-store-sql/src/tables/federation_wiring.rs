@@ -187,6 +187,7 @@ pub(crate) mod replicated_accounts {
         #[sea_orm(primary_key, auto_increment = false)]
         pub user_id: Uuid,
         pub home: Uuid,
+        /// When a record of `home` was last applied; 0 while it has not spoken for the copy.
         pub synced_at: i64,
         /// The server a space's new home said this copy came from, when it published it in that
         /// server's place (`home` then names the new home).

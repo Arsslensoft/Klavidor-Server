@@ -2,11 +2,15 @@
 // server, whose password didn't come with it. The server says which accounts may.
 import { type FormEvent, useId, useState } from 'react';
 import type { WebauthnProof } from '@/api/twoStep';
+import { EmergencySheet } from '@/features/secretKey/EmergencySheet';
 import { useT } from '@/i18n';
-import { MASTER_PASSWORD_MIN } from '@/lib/schemas';
+import '@/i18n/account';
+import { NEW_PASSWORD_MESSAGES, type NewPasswordProblem, newPasswordProblem, strengthReady } from '@/lib/passwordRule';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import { PasswordInput } from '@/ui/PasswordInput';
+import { StrengthMeter } from '@/ui/StrengthMeter';
+import { focusStep } from '@/ui/reveal';
 import { type KeyProof, ProofInput, type StepProof } from './ProofInput';
 
 export interface FirstPasswordCardProps {
@@ -14,48 +18,60 @@ export interface FirstPasswordCardProps {
   done: boolean;
   /** The account has a passkey or security key to prove itself with. */
   hasKey: boolean;
-  usesSecretKey: boolean;
-  /** The account's address: the Secret Key asked for is the one of its Emergency Kit. */
   email: string;
+  /** The person's name, which counts against a password built on it. */
+  name?: string | undefined;
   /** Undefined where this browser can't use a key. */
   keyProof: KeyProof | undefined;
   busy: boolean;
-  set: (password: string, proof: WebauthnProof, secretKey?: string) => Promise<boolean>;
+  /**
+   * The Secret Key the password goes with: the one the account has, or a new one (`made`), whose
+   * sheet is saved before anything else. Undefined when that failed, which the page says.
+   */
+  secretKey: () => Promise<{ key: string; made: boolean } | undefined>;
+  set: (password: string, proof: WebauthnProof, secretKey: string) => Promise<boolean>;
 }
 
-export function FirstPasswordCard({ done, hasKey, usesSecretKey, email, keyProof, busy, set }: FirstPasswordCardProps) {
+export function FirstPasswordCard({ done, hasKey, email, name, keyProof, busy, secretKey, set }: FirstPasswordCardProps) {
   const t = useT();
-  const ids = { next: useId(), again: useId(), secretKey: useId() };
-  const [open, setOpen] = useState(false);
+  const ids = { next: useId(), again: useId() };
+  // The key the password goes with, and whether its sheet still has to be saved.
+  const [open, setOpen] = useState<{ key: string; sheet: boolean }>();
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
-  const [secretKey, setSecretKey] = useState('');
-  // Nothing anywhere can say whose a well-formed Secret Key is (this account brought no password
-  // record to try it on), and the one given here is what the root key is wrapped under.
-  const [mine, setMine] = useState(false);
   const [proof, setProof] = useState<StepProof>('');
-  const [attempted, setAttempted] = useState(false);
-  const problem =
-    next.length < MASTER_PASSWORD_MIN ? 'error.passwordShort' : next !== again ? 'error.passwordMismatch' : undefined;
-  const ready =
-    next !== '' && again !== '' && typeof proof === 'object' && (!usesSecretKey || (secretKey.trim() !== '' && mine));
+  const [problem, setProblem] = useState<'error.passwordShort' | 'error.passwordWeak' | 'error.passwordUnchecked' | 'error.passwordMismatch'>();
+  const ready = next !== '' && again !== '' && typeof proof === 'object';
+
+  async function start() {
+    const found = await secretKey();
+    if (found) setOpen({ key: found.key, sheet: found.made });
+  }
 
   function close() {
-    setOpen(false);
+    setOpen(undefined);
     setNext('');
     setAgain('');
-    setSecretKey('');
-    setMine(false);
     setProof('');
-    setAttempted(false);
+    setProblem(undefined);
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy || !ready || typeof proof !== 'object') return;
-    setAttempted(true);
-    if (problem) return;
-    const ok = await set(next, proof, usesSecretKey ? secretKey : undefined);
+    if (busy || !open || !ready || typeof proof !== 'object') return;
+    await strengthReady();
+    const rule: NewPasswordProblem | undefined = newPasswordProblem(next, [email, name ?? '']);
+    const found =
+      rule === 'short'
+        ? 'error.passwordShort'
+        : next !== again
+          ? 'error.passwordMismatch'
+          : rule
+            ? NEW_PASSWORD_MESSAGES[rule]
+            : undefined;
+    setProblem(found);
+    if (found) return;
+    const ok = await set(next, proof, open.key);
     // A key's answer works once, whether the call went through or not.
     setProof('');
     if (ok) close();
@@ -65,9 +81,11 @@ export function FirstPasswordCard({ done, hasKey, usesSecretKey, email, keyProof
     <section className="card pad" aria-labelledby="h-first-pw">
       <h2 id="h-first-pw">{t('security.firstPassword.title')}</h2>
       {done ? (
-        <Notice live>
-          <p>{t('security.firstPassword.done')}</p>
-        </Notice>
+        <div ref={focusStep} tabIndex={-1}>
+          <Notice live>
+            <p>{t('security.firstPassword.done')}</p>
+          </Notice>
+        </div>
       ) : (
         <>
           <p className="hint">{t('security.firstPassword.hint')}</p>
@@ -77,13 +95,22 @@ export function FirstPasswordCard({ done, hasKey, usesSecretKey, email, keyProof
             <Notice tone="warn">{t('security.noPassword.keyUnavailable')}</Notice>
           ) : !open ? (
             <div className="actions">
-              <Button isDisabled={busy} onPress={() => setOpen(true)}>
+              <Button isDisabled={busy} onPress={() => void start()}>
                 {t('security.firstPassword.open')}
               </Button>
             </div>
+          ) : open.sheet ? (
+            <EmergencySheet
+              email={email}
+              secretKey={open.key}
+              busy={busy}
+              doneLabel={t('secretKey.sheet.continue')}
+              onDone={() => setOpen({ key: open.key, sheet: false })}
+              onCancel={close}
+            />
           ) : (
             <form className="stack" onSubmit={(event) => void submit(event)} noValidate>
-              <div className="field">
+              <div className="field" ref={focusStep}>
                 <label htmlFor={ids.next}>{t('profile.pw.new')}</label>
                 <PasswordInput
                   id={ids.next}
@@ -92,6 +119,7 @@ export function FirstPasswordCard({ done, hasKey, usesSecretKey, email, keyProof
                   onChange={(event) => setNext(event.target.value)}
                   placeholder={t('ph.newPassword')}
                 />
+                <StrengthMeter password={next} about={[email, name ?? '']} />
                 <span className="hint">{t('profile.pw.new.hint')}</span>
               </div>
               <div className="field">
@@ -104,28 +132,7 @@ export function FirstPasswordCard({ done, hasKey, usesSecretKey, email, keyProof
                   placeholder={t('ph.again')}
                 />
               </div>
-              {usesSecretKey ? (
-                <div className="field">
-                  <label htmlFor={ids.secretKey}>{t('password.secretKeyLabel')}</label>
-                  <input
-                    id={ids.secretKey}
-                    type="text"
-                    className="mono"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={secretKey}
-                    onChange={(event) => setSecretKey(event.target.value)}
-                    placeholder={t('ph.secretKey')}
-                  />
-                  <span className="hint">{t('password.secretKeyHint')}</span>
-                  <p className="hint">{t('security.firstPassword.secretKeyWhose', { email })}</p>
-                  <label className="check">
-                    <input type="checkbox" checked={mine} onChange={(event) => setMine(event.target.checked)} />{' '}
-                    {t('security.firstPassword.secretKeyMine', { email })}
-                  </label>
-                </div>
-              ) : null}
-              {attempted && problem ? (
+              {problem ? (
                 <Notice tone="error" live>
                   <p>{t(problem)}</p>
                 </Notice>

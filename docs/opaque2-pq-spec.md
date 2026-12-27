@@ -1,11 +1,19 @@
 # Klavidor Post-Quantum Authentication Specification (`opaque2`)
 
-> **Status:** Proposed Design Specification  
-> **Date:** 2026-12-03  
+> **Status:** implemented in `kemlock-crypto` and the server, and not offered  
+> **Date:** 2026-12-03, status 2026-12-26  
 > **Builds on:** [crypto.md](./crypto.md), [resilience-spec.md](./resilience-spec.md), [sig2-pq-spec.md](./sig2-pq-spec.md)
 >
-> **Not in use by clients yet:** they register with `opaque1` (`authProtocolVersion: 1`) and no
-> Secret Key. Secret Keys are not offered.
+> **No client makes accounts with it.** The server refuses to make an account with `opaque2`, or to
+> move one to it (`400 opaque2-not-offered`), and does not list it as a feature; an account already
+> on it keeps signing in. Accounts use `opaque1` (`authProtocolVersion: 1`), and new ones an `sk2`
+> Secret Key ([crypto.md](./crypto.md), "The Secret Key").
+>
+> Before it is offered:
+> - a client has to get the server's `sig2` identity key from somewhere else than the server's own
+>   configuration;
+> - section 4 has to be rewritten: prelogin answers every email alike (`secretKeyVersion: 0`,
+>   `opaque1`, the active epoch), so it says nothing about an account's protocol.
 
 ---
 
@@ -139,9 +147,10 @@ To close the Grover margin on `sk1` (128-bit → 64-bit PQ), `opaque2` pairs cle
      client_mac_k = HKDF-SHA512(ikm, transcript_2, "kemlock/v2/opaque2/c-mac")
      session_key  = HKDF-SHA512(ikm, transcript_2, "kemlock/v2/opaque2/session")
      ```
-   - Encrypts `evaluated_element ‖ envelope` under `k_ch1` (or `HKDF(ss_s ‖ ss_e)`) and returns:
+   - Encrypts `evaluated_element ‖ envelope` under `k_ch2 = HKDF-SHA512(ss_s ‖ ss_e, info =
+     "kemlock/v2/opaque2/ch2" ‖ server_nonce)` and returns:
      `{ login_state_token, server_nonce, ct_e, ct_c, sealed_oprf_and_envelope, server_mac }`.
-   - **Anti-enumeration:** For unknown accounts, the server deterministically derives a dummy `client_kx1_pk` and dummy `envelope` from `fake_record_seed` and completes identical `kx1` encapsulations so response size and timing match real accounts.
+   - **Anti-enumeration:** For unknown accounts, the server deterministically derives a dummy `client_kx1_pk` and dummy `envelope` from `fake_record_seed` and completes identical `kx1` encapsulations so response size and timing match real accounts. The stand-in record is derived on every login, used or not, so that both cases do the same work.
 
 3. **Message 3 — Client → Server (`POST /kem/v2/auth/login/finish`):**
    - Client decapsulates `ss_e = kx1.Decaps(eph_c_sk, ct_e)`.

@@ -25,7 +25,13 @@ function setup(trust: Record<string, unknown> = {}, fail = false) {
     keeper: {
       acceptServed: vi.fn(async () => ({})),
       forgetDeletions: vi.fn(async () => undefined),
-      acceptedList: vi.fn(async () => ({ manifest: null, byFormer: false, vouched: [], deleted: {} })),
+      acceptedList: vi.fn(async () => ({
+        manifest: null,
+        byFormer: false,
+        vouched: [],
+        vouches: async () => false,
+        deleted: {},
+      })),
       settled: vi.fn(async () => undefined),
       republish: vi.fn(async () => true),
       reset: vi.fn(() => void order.push('keeper')),

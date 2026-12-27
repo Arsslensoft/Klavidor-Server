@@ -3,11 +3,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CryptoError, type CryptoApi } from '@/crypto/types';
 import { encodeB64 } from '@/lib/b64url';
-import { type KeyMark, OtherAccountError, withKeys } from '@/local/gate';
+import { type KeyMark, keysStanding, OtherAccountError, RolledBackKeysError, withKeys } from '@/local/gate';
 // Not `@/crypto-port`, which is the fake under test: this one is the port the app runs.
 import { fromWorker } from '../crypto-port';
 import { isStranded } from '@/lib/stranded';
 import { type KeyWiringDeps, wireKeys } from './keyWiring';
+import { createReloadShare } from './reloadShare';
 import { createSession } from './session';
 
 const A = '11111111-1111-4111-8111-111111111111';
@@ -51,6 +52,7 @@ function setup({ said, served = { keyVersion: 1, publicBundle: BUNDLE }, pending
     session,
     api,
     crypto: fromWorker(worker),
+    share: createReloadShare({ request: async () => Promise.reject(new Error('404')), send: async () => undefined }),
     behind,
     journal: {
       pending: async () => pending,
@@ -67,11 +69,29 @@ function setup({ said, served = { keyVersion: 1, publicBundle: BUNDLE }, pending
 }
 
 describe('what the gate is told of the keys', () => {
-  it('knows the served keys for its own, and says them', async () => {
-    const { marks, behind } = setup({ said: { version: 2, id: print(OTHER) } });
+  it('locks where the server has another set of the same version', async () => {
+    const { marks, behind } = setup({ said: { version: 1, id: print(OTHER) }, served: { keyVersion: 1, publicBundle: OTHER } });
+    await expect(withKeys(A, async () => 'kept')).rejects.toThrow('the account keys were replaced');
+    expect(behind).toHaveBeenCalled();
+    expect(marks).toHaveLength(1);
+  });
+
+  it('says the keys of a browser that saw none', async () => {
+    const { marks, behind } = setup();
     await expect(withKeys(A, async () => 'kept')).resolves.toBe('kept');
     expect(marks.at(-1)).toEqual({ version: 1, id: print(BUNDLE) });
     expect(behind).not.toHaveBeenCalled();
+  });
+
+  it('keeps what it saw where the server went back, and shows it', async () => {
+    const said = { version: 2, id: print(OTHER) };
+    const { marks, behind } = setup({ said });
+    const run = vi.fn(async () => 'kept');
+    await expect(withKeys(A, run)).rejects.toBeInstanceOf(RolledBackKeysError);
+    expect(run).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
+    expect(marks).toEqual([said]);
+    expect(keysStanding()).toEqual({ state: 'back', account: A, held: { version: 1, id: print(BUNDLE) }, seen: said });
   });
 
   it('locks where the server has others', async () => {

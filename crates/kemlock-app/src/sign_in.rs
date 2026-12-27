@@ -328,6 +328,7 @@ where
             stamp: user.security_stamp,
             via_sso: false,
             sso: None,
+            approval: None,
         };
         Ok(SignedIn::SecondStep(SecondStep {
             challenge: self.seal.seal(PURPOSE_CHALLENGE, &challenge.encode()),
@@ -359,7 +360,10 @@ where
         }
         ensure_not_pending(&self.users, user.id).await?;
         if !challenge.via_sso {
-            self.sso.check(&user, SignInMethod::Password).await?;
+            self.sso.check(&user, challenge.first_step()).await?;
+        }
+        if let Some(approval) = &challenge.approval {
+            self.sessions.approver_holds(user.id, approval).await?;
         }
         if challenge.device_kind == DeviceKind::KemlockWeb {
             let resilience = self.users.resilience(user.id).await?;
@@ -416,14 +420,12 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
-        // The second step of an SSO sign-in is not a way round Require SSO: only a password's is
-        // held to it.
-        let first_step = if challenge.via_sso {
-            SignInMethod::Sso
-        } else {
-            SignInMethod::Password
-        };
-        self.sso.check(&user, first_step).await?;
+        // The second step of an SSO sign-in is not a way round Require SSO: only a password's and
+        // an approval's are held to it.
+        self.sso.check(&user, challenge.first_step()).await?;
+        if let Some(approval) = &challenge.approval {
+            self.sessions.approver_holds(user.id, approval).await?;
+        }
         if challenge.device_kind == DeviceKind::KemlockWeb {
             let resilience = self.users.resilience(user.id).await?;
             if !self.sessions.config.allow_web_vault || !resilience.allow_web_vault {
@@ -497,6 +499,12 @@ where
         self.sessions
             .start_sso_session(challenge.sso.as_ref(), user.id, &device)
             .await?;
+        if let Some(approval) = challenge.approval {
+            return self
+                .sessions
+                .issue_approved(&user, &device, &input.jkt, approval)
+                .await;
+        }
         self.complete(&user, device, &input.jkt).await
     }
 

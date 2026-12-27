@@ -5,13 +5,15 @@ import { createOwnerSigningApi } from '@/api/ownerSigning';
 import { api, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { vaultCrypto } from '@/crypto-port';
+import { forgetSignedOnly, rememberSignedOnly, signedOnlyOf } from '@/features/vault/signedOnly';
 import { type Described, describeAccountError } from './errors';
 import type { SignedWritesProps } from './SignedWritesCard';
-import { clearSignedWrites, ownVault, requireSignedWrites } from './signedWritesModel';
+import { SignedWritesLeft, clearSignedWrites, ownVault, requireSignedWrites } from './signedWritesModel';
 import type { Passwordless } from './passwordless';
 import { useKeyProof } from './useKeyProof';
 import { useRun } from './useRun';
 import { useCanMail } from './useWireProof';
+import '@/i18n/account';
 
 const owners = createOwnerSigningApi(api);
 const eraseApi = createEraseAccountApi(api);
@@ -19,6 +21,11 @@ const eraseApi = createEraseAccountApi(api);
 /** `sign-in-again` elsewhere is about a first passkey; here it is turning signed writes off. */
 export function describeSignedWritesError(error: unknown): Described {
   if (isApiError(error, 'sign-in-again')) return { id: 'security.signed.signInAgain' };
+  // The server holds items with no signature that this browser did not have to write again.
+  if (isApiError(error, 'unsigned-items')) return { id: 'security.signed.unsignedItems' };
+  if (error instanceof SignedWritesLeft) {
+    return { id: 'security.signed.left', values: { count: error.names.length, names: error.names.join(', ') } };
+  }
   return describeAccountError(error);
 }
 
@@ -33,7 +40,7 @@ export function useSignedWrites(
   const userId = useSessionState(session).userId;
   const state = useQuery({
     queryKey: ['security', 'signed-writes', userId],
-    queryFn: () => owners.required(ownVault(userId ?? '')),
+    queryFn: () => signedOnlyOf(ownVault(userId ?? ''), owners.required),
     enabled: userId != null,
   });
   const { run, pending, error } = useRun(describeSignedWritesError);
@@ -45,7 +52,6 @@ export function useSignedWrites(
       require: owners.require,
       clear: owners.clear,
       prelogin: api.prelogin,
-      ...(api.preloginInfo ? { preloginInfo: api.preloginInfo } : {}),
       opaqueStart: api.opaqueStart,
     },
     crypto: vaultCrypto,
@@ -61,7 +67,13 @@ export function useSignedWrites(
     actions: {
       turnOn: async () => {
         if (userId == null) return false;
-        const done = await run(() => requireSignedWrites(wiring, userId).then(() => true));
+        const done = await run(async () => {
+          // The vault is asked for only now: the card itself needs none of it.
+          const { unsignedItems } = await import('@/features/vault/hooks');
+          await requireSignedWrites(wiring, userId, unsignedItems);
+          rememberSignedOnly(ownVault(userId));
+          return true;
+        });
         await refresh();
         return done === true;
       },
@@ -75,7 +87,12 @@ export function useSignedWrites(
       turnOff: async (password, proof, secretKey) => {
         if (userId == null) return false;
         const done = await run(() =>
-          clearSignedWrites(wiring, { userId, email, password, secretKey, proof, secondStep, passwordless }),
+          clearSignedWrites(wiring, { userId, email, password, secretKey, proof, secondStep, passwordless }).then(
+            (cleared) => {
+              if (cleared) forgetSignedOnly(ownVault(userId));
+              return cleared;
+            },
+          ),
         );
         await refresh();
         return done === true;

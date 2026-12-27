@@ -10,8 +10,9 @@ use common::*;
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::b64url;
 use kemlock_app::federation_view::{
-    BoxFut, CancelOutcome, EarlierRecord, FederationView, PeerHealthView, PeerStatus, Resolution,
-    ResumeOutcome, ServerEntry, ServerRole, SharedView, SiblingSet, VaultServers, WaitingChanges,
+    BoxFut, CancelOutcome, EarlierRecord, FederationView, NotKept, PeerHealthView, PeerStatus,
+    Resolution, ResumeOutcome, ServerEntry, ServerRole, SharedView, SiblingSet, VaultServers,
+    WaitingChanges,
 };
 use kemlock_app::ports::StoreError;
 use kemlock_domain::{
@@ -27,6 +28,8 @@ use time::OffsetDateTime;
 struct FakeView {
     unaccepted: Mutex<Vec<ServerId>>,
     vaults: HashMap<Owner, VaultServers>,
+    /// What the account's vault lost.
+    not_kept: Mutex<Vec<NotKept>>,
     /// The promotion records before the current one, per vault.
     earlier: HashMap<Owner, Vec<EarlierRecord>>,
     /// Vaults added once an account exists, whose id the test learns at sign-in.
@@ -54,6 +57,10 @@ struct FakeView {
 }
 
 impl FederationView for FakeView {
+    fn changes_not_kept(&self, _user: UserId) -> BoxFut<'_, Result<Vec<NotKept>, StoreError>> {
+        Box::pin(async move { Ok(self.not_kept.lock().expect("lock").clone()) })
+    }
+
     fn earlier_promotions(
         &self,
         vault: Owner,
@@ -273,7 +280,7 @@ async fn an_epoch_one_vault_has_no_promotion_record() {
 }
 
 #[tokio::test]
-async fn config_lists_the_earlier_promotions_of_a_space_only() {
+async fn config_lists_the_earlier_promotions_of_a_space_and_of_a_vault() {
     let space = Owner::Space(kemlock_domain::SpaceId::random());
     let user = Owner::User(UserId::random());
     let once = Owner::Space(kemlock_domain::SpaceId::random());
@@ -307,15 +314,17 @@ async fn config_lists_the_earlier_promotions_of_a_space_only() {
             {"promotion": promotion, "serverId": server},
         ])
     );
-    for listed in [&json["vaults"][1], &json["vaults"][2]] {
-        assert!(listed.get("earlierPromotions").is_none(), "{listed}");
-    }
-    // The key of the current record, for spaces.
-    for (listed, key) in [(0, true), (1, false), (2, true)] {
-        let expected = key.then(|| json!(b64url::encode(&[4; 8])));
+    // A person's vault too: a device that missed a failover checks the whole chain.
+    assert_eq!(
+        json["vaults"][1]["earlierPromotions"],
+        json["vaults"][0]["earlierPromotions"]
+    );
+    assert!(json["vaults"][2].get("earlierPromotions").is_none());
+    // The key of each current record.
+    for listed in 0..3 {
         assert_eq!(
-            json["vaults"][listed].get("promotionKey"),
-            expected.as_ref()
+            json["vaults"][listed]["promotionKey"],
+            json!(b64url::encode(&[4; 8]))
         );
     }
 }
@@ -579,6 +588,43 @@ async fn a_head_already_sent_to_a_peer_is_a_409() {
         .await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(reply.problem(), "siblings-already-sent");
+}
+
+#[tokio::test]
+async fn a_change_that_was_not_kept_is_told_though_no_item_changed() {
+    let view = Arc::new(FakeView::default());
+    let (_app, client) = with_view(view.clone());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    put_new(&client, &session).await;
+    let token = &session.access_token;
+    let after = |cursor: &str| format!("/kem/v1/sync?since={cursor}");
+    let first = client.get_authed("/kem/v1/sync", token).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    let cursor = first.json()["cursor"].as_str().expect("cursor").to_owned();
+    let quiet = client.get_authed(&after(&cursor), token).await;
+    assert_eq!(quiet.status, StatusCode::NOT_MODIFIED);
+
+    let note = |at: i64| NotKept {
+        server: ServerId::random(),
+        address: None,
+        item: ItemId::random(),
+        at: OffsetDateTime::from_unix_timestamp(at).expect("a time"),
+    };
+    let mut cursor = cursor;
+    for (count, at) in [(1, 1_800_000_000), (2, 1_800_000_060)] {
+        view.not_kept.lock().expect("lock").insert(0, note(at));
+        let told = client.get_authed(&after(&cursor), token).await;
+        assert_eq!(told.status, StatusCode::OK, "{:?}", told.json());
+        assert_eq!(told.json()["items"], json!([]));
+        assert_eq!(
+            told.json()["notKept"].as_array().expect("notKept").len(),
+            count
+        );
+        cursor = told.json()["cursor"].as_str().expect("cursor").to_owned();
+        // Told once: the cursor says up to when.
+        let quiet = client.get_authed(&after(&cursor), token).await;
+        assert_eq!(quiet.status, StatusCode::NOT_MODIFIED);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -196,7 +196,7 @@ describe('an item that holds a file', () => {
   it('says so when the files would take the person over their attachment space', () => {
     state.error = quotaError('storage-limit-exceeded');
     open(lease());
-    expect(screen.getByRole('alert')).toHaveTextContent('These files would take you over your attachment space.');
+    expect(screen.getByRole('alert')).toHaveTextContent('This would take you over your storage space on this server.');
   });
 
   it('says so when file storage is switched off', () => {

@@ -7,10 +7,12 @@
 //! `kemlock-cli` reuses `config` and the store.
 
 pub mod adapters;
+pub mod alive;
 pub mod app;
 pub mod backups;
 pub mod client_addr;
 pub mod config;
+pub mod disk;
 pub mod federation;
 pub mod files;
 pub mod health;
@@ -25,9 +27,11 @@ pub mod passkeys;
 pub mod privacy;
 pub mod reports;
 pub mod restore;
+pub mod rotate;
 pub mod security_headers;
 pub mod security_txt;
 pub mod sends;
+mod set_aside;
 pub mod shared_keys;
 pub mod source;
 pub mod sso;

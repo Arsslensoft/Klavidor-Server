@@ -20,7 +20,7 @@ import { forgetChainReads } from '@/spaces/chainReads';
 import { hasUnsavedItemForm } from '@/features/vault/forms/unsaved';
 import { sessionEndedTarget } from '@/app/sessionEnded';
 import { takeInviteToken } from '@/features/invite/token';
-import { api, onSessionEndedPage, queryClient, session } from '@/app/services';
+import { api, onSessionEndedPage, queryClient, reloadShare, session } from '@/app/services';
 import { claimTabKey, keepTabKeyAlive, purgeClosedTabKeys } from '@/app/tabKey';
 import { vaultCrypto } from '@/crypto-port';
 import { I18nProvider } from '@/i18n';
@@ -49,7 +49,7 @@ const router = createAppRouter({ queryClient, session });
 const root = document.getElementById('root');
 if (!root) throw new Error('index.html has no #root');
 
-const persistence = { session, api, crypto: vaultCrypto, claimTab: claimTabKey };
+const persistence = { session, api, crypto: vaultCrypto, share: reloadShare, claimTab: claimTabKey };
 // Seals the reload copy of the root key at each unlock, and sets up what stands before this
 // browser's sealed stores (`app/keyWiring.ts`).
 wireKeys({

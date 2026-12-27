@@ -6,7 +6,7 @@ use super::ports::{AttachmentRepo, BlobStore, PresignedUrl};
 use super::{FileError, FilesConfig, item_owner};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, ItemStore};
-use crate::quota::check;
+use crate::quota::{QuotaRefusal, check};
 use crate::spaces::SpaceRepo;
 use kemlock_domain::{Attachment, ItemId, Owner};
 
@@ -50,6 +50,13 @@ impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
         if limit.is_some() {
             let used = self.attachments.attachment_bytes(owner).await?;
             check(limit, used, size).map_err(FileError::Quota)?;
+        }
+        // And what the account keeps altogether.
+        if !self.config.storage.is_unlimited()
+            && let Some(used) = self.items.storage_of(owner).await?
+            && !self.config.storage.takes(&used, 0, size)
+        {
+            return Err(FileError::Quota(QuotaRefusal::Exceeded));
         }
         let attachment = Attachment::start(
             item,

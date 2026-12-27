@@ -3,7 +3,9 @@ import type { PutResult, SyncResult } from '@/api/client';
 import { ApiError } from '@/api/errors';
 import type { ItemDto } from '@/api/types';
 import { crypto, resetFakeCrypto } from '@/test/fake-crypto';
-import { SpaceWritesHeldError } from '@/lib/errors';
+import { ItemCheckingError, SpaceWritesHeldError } from '@/lib/errors';
+import { saveBatch } from './batch';
+import { moveItem } from './move';
 import {
   type VaultDeps,
   VaultStore,
@@ -16,6 +18,7 @@ import {
   saveItem,
   syncVault,
   trashItem,
+  type VaultItem,
 } from './vault';
 import { holdSpaceWrites } from '@/spaces/holds';
 
@@ -174,6 +177,32 @@ describe('sync', () => {
     ]);
   });
 
+  it('does not put back a copy this page wrote over while it was opened', async () => {
+    const { store, deps } = setup();
+    const first = await saveItem(deps, store, { kind: 'note', owner: OWNER, fields: { name: 'A' } });
+    store.reset();
+    const open = deps.crypto.openItem.bind(deps.crypto);
+    const served = vi.fn();
+    let raced = false;
+    deps.served = served;
+    deps.crypto = {
+      ...deps.crypto,
+      sealItem: deps.crypto.sealItem.bind(deps.crypto),
+      openItem: async (input) => {
+        const opened = await open(input);
+        if (!raced) {
+          raced = true;
+          await saveItem(deps, store, { existing: first, kind: 'note', owner: OWNER, fields: { name: 'B' } });
+        }
+        return opened;
+      },
+    };
+    await syncVault(deps, store);
+    expect(store.items.get(first.id)).toMatchObject({ revision: 2, data: { name: 'B' } });
+    // What the server sent is still told.
+    expect(served).toHaveBeenCalledWith(expect.objectContaining({ id: first.id, revision: 1 }), true, undefined);
+  });
+
   it('keeps the list when nothing changed', async () => {
     const { server, store, deps } = setup();
     await saveItem(deps, store, { kind: 'note', owner: OWNER, fields: { name: 'A' } });
@@ -318,5 +347,27 @@ describe('the Trash', () => {
     } finally {
       holdSpaceWrites('held', false);
     }
+  });
+});
+
+describe('an item whose finding its server has not answered for', () => {
+  const item = { id: 'a', owner: 'user:u', kind: 'login', revision: 3, data: { name: 'x' } } as unknown as VaultItem;
+  const space = { owner: 'space:s', collectionId: 'c' };
+  const writes: Array<[string, (deps: VaultDeps, store: VaultStore) => Promise<unknown>]> = [
+    ['edited', (deps, store) => saveItem(deps, store, { existing: item, kind: 'login', owner: item.owner, fields: {} })],
+    ['written in a batch', (deps, store) => saveBatch(deps, store, [{ existing: item, kind: 'login', owner: item.owner, fields: {} }])],
+    ['moved', (deps, store) => moveItem(deps, store, item, space)],
+    ['deleted for good', (deps, store) => deleteForGood(deps, store, item)],
+    ['emptied from the Trash', (deps, store) => emptyTrash(deps, store, [item])],
+  ];
+
+  it.each(writes)('is not %s', async (_, write) => {
+    const api = { sync: vi.fn(), putItem: vi.fn(), putBatch: vi.fn() };
+    const deps = { api, checking: (owner: string, id: string) => owner === item.owner && id === item.id } as unknown as VaultDeps;
+
+    await expect(write(deps, new VaultStore())).rejects.toBeInstanceOf(ItemCheckingError);
+
+    expect(api.putItem).not.toHaveBeenCalled();
+    expect(api.putBatch).not.toHaveBeenCalled();
   });
 });

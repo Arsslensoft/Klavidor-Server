@@ -10,10 +10,13 @@
 
 use super::items::{lock_meta, signed_only_in, write_in};
 use super::manifests;
+use crate::column_seal::Column as Sealed;
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
+use crate::tables::federation::{item_siblings, vault_federation};
 use crate::tables::items::{owner_parts, stored_signature};
+use crate::tables::space_chain::records as chain_records;
 use crate::tables::{
     account_bundles, auth_requests, device_key_copies, devices, email_changes, emergency_access,
     items, passkeys, recovery_kits, rotation_previous_keys, rotation_staged_items, sends,
@@ -21,37 +24,67 @@ use crate::tables::{
 };
 use kemlock_app::ports::StoreError;
 use kemlock_app::rotation::{
-    Holdings, Install, Installed, PreviousKeys, ResetGrant, RotationError, RotationStore,
-    StagedItem, check_install, check_staged_write, device_copy_row,
+    ConflictVersion, Holdings, Install, Installed, PreviousKeys, ResetGrant, RotationError,
+    RotationStore, StagedItem, check_install, check_staged_write, device_copy_row,
 };
 use kemlock_domain::sends::SendId;
 use kemlock_domain::unlock::{EmergencyState, GrantId};
 use kemlock_domain::{
-    DeviceId, Email, ItemDraft, ItemFormat, ItemId, Owner, PasskeyId, RecoveryKit, Revision,
-    SpaceId, UserId, WriteSignature,
+    DeviceId, Email, ItemDraft, ItemFormat, ItemId, Owner, PasskeyId, PrfWrap, RecoveryKit,
+    Revision, SpaceId, UserId, WriteSignature,
 };
+use kemlock_federation::home::Policy;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
 };
+use std::collections::HashSet;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// The key version of `user`'s account row, 0 when there is none.
+async fn key_version_of<C: ConnectionTrait>(db: &C, user: UserId) -> Result<i64, StoreError> {
+    Ok(users::Entity::find_by_id(user.0)
+        .one(db)
+        .await
+        .store()?
+        .map_or(0, |row| row.key_version))
+}
+
+fn conflict_version(origin: Uuid, seq: i64) -> ConflictVersion {
+    let mut version = origin.as_bytes().to_vec();
+    version.extend_from_slice(&seq.to_be_bytes());
+    let mut name = ConflictVersion::default();
+    name.copy_from_slice(&kemlock_crypto::hash::sha256(&version)[..8]);
+    name
+}
+
 /// The account's holdings, read from `db`: the connection, or the install's transaction.
-async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holdings, StoreError> {
+/// `key_version` is the one the account's items are sealed under now.
+async fn holdings_in<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    key_version: i64,
+) -> Result<Holdings, StoreError> {
     let kit = recovery_kits::Entity::find_by_id(user.0)
         .one(db)
         .await
         .store()?
         .map(|row| row.kit_id);
 
-    let passkeys = passkeys::Entity::find()
+    let rows = passkeys::Entity::find()
         .filter(passkeys::Column::UserId.eq(user.0))
         .filter(passkeys::Column::PrfWrappedKey.is_not_null())
         .all(db)
         .await
-        .store()?
+        .store()?;
+    let old_passkeys = rows
+        .iter()
+        .filter(|row| row.prf_wrap_version != Some(i64::from(PrfWrap::VERSION)))
+        .map(|row| PasskeyId(row.id))
+        .collect();
+    let passkeys = rows
         .into_iter()
         .map(|row| (PasskeyId(row.id), row.credential_id))
         .collect();
@@ -129,6 +162,8 @@ async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holding
         .filter(items::Column::OwnerType.eq(owner_type))
         .filter(items::Column::OwnerId.eq(owner_id))
         .filter(items::Column::DeletedAt.is_null())
+        // One sealed under other keys can't be opened, so no client can rewrite it.
+        .filter(items::Column::KeyVersion.eq(key_version))
         .select_only()
         .column(items::Column::Id)
         .column(items::Column::Revision)
@@ -148,6 +183,35 @@ async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holding
         live_items.push((ItemId(id), Revision(revision), format));
     }
 
+    // A conflict version under older keys is past opening already.
+    let siblings = item_siblings::Entity::find()
+        .filter(item_siblings::Column::OwnerType.eq(owner_type))
+        .filter(item_siblings::Column::OwnerId.eq(owner_id))
+        .filter(
+            Condition::any()
+                .add(item_siblings::Column::Deleted.eq(true))
+                .add(item_siblings::Column::KeyVersion.eq(key_version)),
+        )
+        .select_only()
+        .column(item_siblings::Column::Origin)
+        .column(item_siblings::Column::Seq)
+        .column(item_siblings::Column::ItemId)
+        .into_tuple::<(Uuid, i64, Uuid)>()
+        .all(db)
+        .await
+        .store()?;
+    let conflicts = siblings
+        .iter()
+        .map(|(_, _, item)| *item)
+        .collect::<HashSet<_>>()
+        .len() as u64;
+    let mut conflict_versions: Vec<ConflictVersion> = siblings
+        .iter()
+        .map(|(origin, seq, _)| conflict_version(*origin, *seq))
+        .collect();
+    // In an order of its own, so the same versions are named alike on every database.
+    conflict_versions.sort_unstable();
+
     let spaces = members::Entity::find()
         .filter(members::Column::UserId.eq(user.0))
         // An invitation not yet accepted is no membership, and a removed member has none.
@@ -156,6 +220,37 @@ async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holding
         .await
         .store()?;
 
+    let confirmed: Vec<Uuid> = members::Entity::find()
+        .filter(members::Column::UserId.eq(user.0))
+        .filter(members::Column::State.eq("confirmed"))
+        .select_only()
+        .column(members::Column::SpaceId)
+        .order_by_asc(members::Column::SpaceId)
+        .into_tuple()
+        .all(db)
+        .await
+        .store()?;
+    let mut unchained_spaces = Vec::new();
+    for space in confirmed {
+        let records = chain_records::Entity::find()
+            .filter(chain_records::Column::SpaceId.eq(space))
+            .count(db)
+            .await
+            .store()?;
+        if records > 0 {
+            continue;
+        }
+        let others = members::Entity::find()
+            .filter(members::Column::SpaceId.eq(space))
+            .filter(members::Column::UserId.ne(user.0))
+            .filter(members::Column::State.eq("confirmed"))
+            .filter(members::Column::Role.is_in(["owner", "admin"]))
+            .count(db)
+            .await
+            .store()?;
+        unchained_spaces.push((SpaceId(space), others > 0));
+    }
+
     let previous_keys = rotation_previous_keys::Entity::find_by_id(user.0)
         .one(db)
         .await
@@ -163,6 +258,7 @@ async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holding
         .is_some();
 
     Ok(Holdings {
+        old_passkeys,
         kit,
         passkeys,
         device_copies,
@@ -171,7 +267,10 @@ async fn holdings_in<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Holding
         recovery,
         sends,
         live_items,
+        conflicts,
+        conflict_versions,
         spaces,
+        unchained_spaces,
         previous_keys,
     })
 }
@@ -226,7 +325,8 @@ fn db<T>(result: Result<T, sea_orm::DbErr>) -> Result<T, RotationError> {
 
 impl RotationStore for SqlStore {
     async fn holdings(&self, user: UserId) -> Result<Holdings, StoreError> {
-        holdings_in(self.reader(), user).await
+        let version = key_version_of(self.reader(), user).await?;
+        holdings_in(self.reader(), user, version).await
     }
 
     async fn snapshot(
@@ -235,7 +335,8 @@ impl RotationStore for SqlStore {
         rotation: [u8; 16],
         since: OffsetDateTime,
     ) -> Result<(Holdings, Vec<(ItemId, Revision)>), StoreError> {
-        let holdings = holdings_in(self.reader(), user).await?;
+        let version = key_version_of(self.reader(), user).await?;
+        let holdings = holdings_in(self.reader(), user, version).await?;
         let mut staged = Vec::new();
         for (item, base) in
             staged_in(self.reader(), user, Uuid::from_bytes(rotation), since).await?
@@ -245,6 +346,44 @@ impl RotationStore for SqlStore {
             staged.push((ItemId(item), Revision(base)));
         }
         Ok((holdings, staged))
+    }
+
+    async fn staged_lengths(
+        &self,
+        user: UserId,
+        rotation: [u8; 16],
+        since: OffsetDateTime,
+    ) -> Result<Vec<(ItemId, u64)>, StoreError> {
+        let mut lengths = Vec::new();
+        let mut after: Option<Uuid> = None;
+        // A chunk at a time: the ciphertexts of a whole vault are not held at once.
+        loop {
+            let mut query = rotation_staged_items::Entity::find()
+                .filter(rotation_staged_items::Column::UserId.eq(user.0))
+                .filter(rotation_staged_items::Column::RotationId.eq(Uuid::from_bytes(rotation)))
+                .filter(rotation_staged_items::Column::StagedAt.gte(utc(since)));
+            if let Some(after) = after {
+                query = query.filter(rotation_staged_items::Column::ItemId.gt(after));
+            }
+            let rows: Vec<(Uuid, Vec<u8>, Vec<u8>)> = query
+                .order_by_asc(rotation_staged_items::Column::ItemId)
+                .limit(WRITE_CHUNK as u64)
+                .select_only()
+                .column(rotation_staged_items::Column::ItemId)
+                .column(rotation_staged_items::Column::Ciphertext)
+                .column(rotation_staged_items::Column::ItemKey)
+                .into_tuple()
+                .all(self.reader())
+                .await
+                .store()?;
+            let Some(last) = rows.last() else {
+                return Ok(lengths);
+            };
+            after = Some(last.0);
+            lengths.extend(rows.iter().map(|(id, ciphertext, item_key)| {
+                (ItemId(*id), (ciphertext.len() + item_key.len()) as u64)
+            }));
+        }
     }
 
     async fn stage(
@@ -359,6 +498,37 @@ impl RotationStore for SqlStore {
 }
 
 impl SqlStore {
+    /// Whether the account's vault, or a space it is in, has its home on another server.
+    async fn homed_elsewhere(
+        &self,
+        txn: &DatabaseTransaction,
+        user: UserId,
+    ) -> Result<bool, StoreError> {
+        let spaces: Vec<Uuid> = members::Entity::find()
+            .filter(members::Column::UserId.eq(user.0))
+            .filter(members::Column::State.is_in(["accepted", "confirmed"]))
+            .select_only()
+            .column(members::Column::SpaceId)
+            .into_tuple()
+            .all(txn)
+            .await
+            .store()?;
+        let owners = std::iter::once(Owner::User(user))
+            .chain(spaces.into_iter().map(|id| Owner::Space(SpaceId(id))));
+        for owner in owners {
+            let held = vault_federation::Entity::find_by_id(owner_parts(owner))
+                .one(txn)
+                .await
+                .store()?
+                .map(vault_federation::Model::into_domain)
+                .transpose()?;
+            if held.is_some_and(|v| v.policy == Policy::Federated && v.home != self.origin()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The body of the install's transaction.
     async fn install_in(
         &self,
@@ -375,10 +545,21 @@ impl SqlStore {
         // a write that began earlier has committed by then and is seen by what is read; one that
         // begins later waits for this transaction.
         lock_meta(txn).await?;
+        // The route asked where the account's home is before this transaction. A promotion takes
+        // the same lock, so it is asked again here: a server that is no longer home replaces
+        // nothing.
+        if self.homed_elsewhere(txn, user).await? {
+            return Err(RotationError::Federated);
+        }
 
         // The account: conditional on the row as it was read, and it takes the row's lock.
-        let row = users::ActiveModel {
-            wrapped_root_key: Set(install.after.wrapped_root_key.clone()),
+        let wrapped_root_key = self.columns().seal(
+            Sealed::WrappedRootKey,
+            user.0,
+            install.after.wrapped_root_key.clone(),
+        )?;
+        let mut row = users::ActiveModel {
+            wrapped_root_key: Set(wrapped_root_key),
             public_bundle: Set(install.after.public_bundle.clone()),
             bundle_signature: Set(install.after.bundle_signature.clone()),
             sealed_private_keys: Set(install.after.sealed_private_keys.clone()),
@@ -387,6 +568,32 @@ impl SqlStore {
             updated_at: Set(utc(install.after.updated_at)),
             ..Default::default()
         };
+        // A new Secret Key comes with the password's new records.
+        if let Some(records) = &request.new_records {
+            row.opaque_record = Set(Some(self.columns().seal(
+                Sealed::OpaqueRecord,
+                user.0,
+                records.opaque_record.clone(),
+            )?));
+            row.opaque2_record = Set(None);
+            row.kdf_memory_kib = Set(i64::from(records.kdf.memory_kib));
+            row.kdf_iterations = Set(i64::from(records.kdf.iterations));
+            row.kdf_parallelism = Set(i64::from(records.kdf.parallelism));
+            row.kdf_salt = Set(records.kdf.salt.clone());
+            row.opaque_epoch = Set(i64::from(records.opaque_epoch.max(1)));
+            row.auth_protocol_version = Set(1);
+            row.secret_key_version = Set(2);
+        }
+        // A copy sealed under the old user key opens with nothing, and is not served (its key
+        // version is the old one).
+        if let Some(sealed) = &request.sealed_secret_key {
+            row.sealed_secret_key = Set(Some(self.columns().seal(
+                Sealed::SealedSecretKey,
+                user.0,
+                sealed.clone(),
+            )?));
+            row.sealed_secret_key_version = Set(Some(i64::from(request.to_version)));
+        }
         let written = db(users::Entity::update_many()
             .set(row)
             .filter(users::Column::Id.eq(user.0))
@@ -431,7 +638,8 @@ impl SqlStore {
             .await)?;
 
         // What the account holds, as of now, against what the request names.
-        let holdings = holdings_in(txn, user).await?;
+        // The account's row says the new version by now; its items are still under the old one.
+        let holdings = holdings_in(txn, user, i64::from(install.before.key_version)).await?;
         let rotation = Uuid::from_bytes(request.rotation);
         let staged = staged_in(txn, user, rotation, install.staged_since).await?;
         let mut pairs = Vec::with_capacity(staged.len());
@@ -441,6 +649,29 @@ impl SqlStore {
             pairs.push((ItemId(*item), Revision(base)));
         }
         check_install(install, &holdings, &pairs)?;
+
+        // Conflict versions are sealed under the old keys (the request said to drop them when any
+        // still opened). Gone before the items are written, so each write's lineage names them and
+        // the other servers drop them too. A deletion beside a deleted item stays: nothing is
+        // written for that item, so another server would keep its copy and the two would differ.
+        let (owner_type, owner_id) = owner_parts(Owner::User(user));
+        let deleted_items = items::Entity::find()
+            .filter(items::Column::OwnerType.eq(owner_type))
+            .filter(items::Column::OwnerId.eq(owner_id))
+            .filter(items::Column::DeletedAt.is_not_null())
+            .select_only()
+            .column(items::Column::Id)
+            .into_query();
+        db(item_siblings::Entity::delete_many()
+            .filter(item_siblings::Column::OwnerType.eq(owner_type))
+            .filter(item_siblings::Column::OwnerId.eq(owner_id))
+            .filter(
+                Condition::any()
+                    .add(item_siblings::Column::Deleted.eq(false))
+                    .add(item_siblings::Column::ItemId.not_in_subquery(deleted_items)),
+            )
+            .exec(txn)
+            .await)?;
 
         // The items, through the one write every item write goes through, a chunk at a time: the
         // ciphertexts of a large vault are not all held at once.
@@ -555,6 +786,7 @@ impl SqlStore {
             let row = passkeys::ActiveModel {
                 prf_wrapped_key: Set(Some(wrapped_key.clone())),
                 prf_key_version: Set(Some(i64::from(request.to_version))),
+                prf_wrap_version: Set(Some(i64::from(PrfWrap::VERSION))),
                 ..Default::default()
             };
             db(passkeys::Entity::update_many()
@@ -568,6 +800,7 @@ impl SqlStore {
             let row = passkeys::ActiveModel {
                 prf_wrapped_key: Set(None),
                 prf_key_version: Set(None),
+                prf_wrap_version: Set(None),
                 ..Default::default()
             };
             db(passkeys::Entity::update_many()

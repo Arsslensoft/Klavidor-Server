@@ -1,7 +1,7 @@
 //! Upload the bytes of a file Send. The body streams into blob storage chunk by chunk, never held
 //! whole, and the Send opens only when exactly the announced number of bytes has arrived.
 
-use super::ports::{SendRepo, file_send_bytes};
+use super::ports::SendRepo;
 use super::{SendsConfig, SendsError, own_send, record};
 use crate::authenticate::Actor;
 use crate::files::{BlobStore, BlobUpload, BodySource};
@@ -45,7 +45,7 @@ impl<S: SendRepo, B: BlobStore, V: EventLog, C: Clock> UploadSendFile<S, B, V, C
         // And the quota, which may have been lowered too. The account's file Sends count this one
         // already, as announced, so it is left out of the sum it is checked against.
         if self.config.quota.is_some() {
-            let used = file_send_bytes(&self.sends.sends_of(actor.user).await?);
+            let used = self.sends.file_send_total(actor.user).await?;
             check(self.config.quota, used.saturating_sub(file.size), file.size)
                 .map_err(SendsError::Quota)?;
         }

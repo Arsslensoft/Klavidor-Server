@@ -12,6 +12,7 @@ age = "0.11.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hex.workspace = true
 kemlock-app.workspace = true
+kemlock-crypto = { workspace = true, features = ["aws-lc"] }
 kemlock-store-sql.workspace = true
 object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws"] }
 serde.workspace = true
@@ -23,6 +24,7 @@ thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
+zeroize.workspace = true
 zstd = "0.14.4"
 
 [dev-dependencies]

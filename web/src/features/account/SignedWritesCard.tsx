@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Notice } from '@/ui/Notice';
@@ -8,7 +10,7 @@ import { TextInput } from './controls';
 import { type KeyProof, ProofInput, type StepProof, keepAfterFailure, proofBlank, proofValue } from './ProofInput';
 import { type Passwordless, passwordlessReady } from './passwordless';
 import { PasswordlessProof } from './PasswordlessProof';
-import { ProofAgain, ProofHint } from './proofMail';
+import { ProofAgain, ProofHint, useProofEmail } from './proofMail';
 
 export interface SignedWritesProps {
   /** Whether the vault takes signed writes only; undefined while it is read. */
@@ -48,6 +50,7 @@ export function SignedWritesCard({
   actions,
 }: SignedWritesProps) {
   const t = useT();
+  const accountEmail = useProofEmail();
   const [open, setOpen] = useState(false);
   const [password, setPassword] = useState('');
   const [secretKey, setSecretKey] = useState('');
@@ -122,15 +125,18 @@ export function SignedWritesCard({
             <TextInput label={t('security.delete.password')} type="password" value={password} onChange={setPassword} required placeholder={t('ph.masterPassword')} />
           )}
           {usesSecretKey && !passwordless ? (
-            <TextInput
-              label={t('password.secretKeyLabel')}
-              hint={t('password.secretKeyHint')}
-              value={secretKey}
-              onChange={setSecretKey}
-              mono
-              required
-              placeholder={t('ph.secretKey')}
-            />
+            <>
+              <TextInput
+                label={t('password.secretKeyLabel')}
+                hint={t('password.secretKeyHint')}
+                value={secretKey}
+                onChange={setSecretKey}
+                mono
+                required
+                placeholder={t('ph.secretKey')}
+              />
+              <SharedComputerCheck email={accountEmail} />
+            </>
           ) : null}
           {mails ? (
             <>

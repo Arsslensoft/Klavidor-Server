@@ -1,19 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { decodeB64, fromUtf8 } from '@/lib/b64url';
-import { crypto as fake, fakeCalls, fakeTabKeys } from '@/test/fake-crypto';
+import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
+import { crypto as fake, fakeCalls, fakeTabKeys, setFakeKeyVersion } from '@/test/fake-crypto';
 import { keepRootSealed, restoreSession } from './persistence';
+import { createReloadShare } from './reloadShare';
 import { type TabStorage, createSession } from './session';
 import { createTabSealer } from './tabSeal';
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const DEVICE = '22222222-2222-4222-8222-222222222222';
 const NOW = 1_700_000_000_000;
+const KEYS = { keyVersion: 1, sealedPrivateKeys: 'c2s', publicBundle: encodeB64(utf8(`bundle:${USER}`)) };
 
 const tokens = {
   access: 'access-1',
   refresh: 'refresh-1',
   accessExpiresAt: NOW + 600_000,
   refreshExpiresAt: NOW + 86_400_000,
+};
+
+/** The share the server holds for this device and session: it outlives a reload, as a server does. */
+let shared: string | undefined;
+
+const server = {
+  request: vi.fn(async () => {
+    const share = shared;
+    shared = undefined;
+    if (share === undefined) throw new Error('404');
+    return { share } as never;
+  }),
+  send: vi.fn(async (call: { method: string; body?: unknown }) => {
+    shared = call.method === 'PUT' ? (call.body as { share: string }).share : undefined;
+  }),
 };
 
 /** One tab's storage: it outlives the session objects, as it outlives a reload. */
@@ -39,8 +56,9 @@ function setup(storage: TabStorage, navigationType: string | null = 'reload') {
     now: () => NOW,
     navigationType: () => navigationType ?? undefined,
   });
-  const api = { accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s' }) as never) };
-  const deps = { session, api, crypto: fake };
+  const api = { accountKeys: vi.fn(async () => KEYS as never) };
+  const share = createReloadShare(server);
+  const deps = { session, api, crypto: fake, share };
   return { session, api, deps };
 }
 
@@ -79,6 +97,9 @@ beforeEach(async () => {
   await fake.lock();
   fakeCalls.length = 0;
   fakeTabKeys.clear();
+  shared = undefined;
+  server.request.mockClear();
+  server.send.mockClear();
 });
 
 describe('keeping the vault open across a reload', () => {
@@ -105,6 +126,46 @@ describe('keeping the vault open across a reload', () => {
     expect(fakeCalls).toEqual(['tabOpen', 'deviceCopyOpen', 'unlockWithRoot']);
   });
 
+  it('opens the copy only with the server’s share, and asks for the password without it', async () => {
+    const storage = tabStore();
+    await signInAndUnlock(storage);
+    // Three minutes went by, or the server restarted: it has no share to give.
+    shared = undefined;
+    const back = await reload(storage);
+    expect(back.session.getState().status).toBe('locked');
+    expect(back.session.sealedRoot.get()).toBeUndefined();
+    expect(fakeCalls).toEqual(['tabOpen']);
+  });
+
+  it('leaves the share for the next reload too', async () => {
+    const storage = tabStore();
+    await signInAndUnlock(storage);
+    expect((await reload(storage)).session.getState().status).toBe('unlocked');
+    expect((await reload(storage)).session.getState().status).toBe('unlocked');
+  });
+
+  it('takes the share back from the server when the vault is shut', async () => {
+    const storage = tabStore();
+    const first = await signInAndUnlock(storage);
+    expect(shared).toBeDefined();
+    first.session.locked();
+    await vi.waitFor(() => expect(shared).toBeUndefined());
+  });
+
+  it('keeps no copy where the server takes no share', async () => {
+    const storage = tabStore();
+    const first = setup(storage);
+    keepRootSealed(first.deps);
+    first.session.tokenStore.set(tokens);
+    first.session.signedIn({ email: 'sam@example.co', userId: USER, deviceId: DEVICE, admin: false });
+    await fake.newSsoAccount(USER);
+    server.send.mockRejectedValueOnce(new Error('404'));
+    first.session.unlocked();
+    await vi.waitFor(() => expect(server.send).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(first.session.sealedRoot.get()).toBeUndefined();
+  });
+
   it('takes the key version and the sealed private keys from the server on a restore', async () => {
     const storage = tabStore();
     await signInAndUnlock(storage);
@@ -113,6 +174,7 @@ describe('keeping the vault open across a reload', () => {
     expect(spy).toHaveBeenCalledWith(USER, expect.anything(), {
       keyVersion: 1,
       sealedPrivateKeys: expect.any(Uint8Array),
+      publicBundle: expect.any(Uint8Array),
     });
     spy.mockRestore();
   });
@@ -255,14 +317,23 @@ describe('keeping the vault open across a reload', () => {
     first.session.tokenStore.set(tokens);
     first.session.signedIn({ email: 'sam@example.co', userId: USER, deviceId: DEVICE, admin: false });
     await fake.newSsoAccount(USER);
-    first.api.accountKeys.mockImplementation(async () => {
+    const held = vi.spyOn(fake, 'ownKeyVersion').mockImplementationOnce(async () => {
       first.session.locked();
-      return { keyVersion: 1 } as never;
+      return 1;
     });
     first.session.unlocked();
-    await vi.waitFor(() => expect(first.api.accountKeys).toHaveBeenCalled());
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(first.session.sealedRoot.get()).toBeUndefined();
+    held.mockRestore();
+  });
+
+  it('labels the copy with the version of the keys held, whatever the server says', async () => {
+    setFakeKeyVersion(2);
+    const first = await signInAndUnlock(tabStore());
+    expect(first.session.sealedRoot.get()?.keyVersion).toBe(2);
+    expect(first.api.accountKeys).not.toHaveBeenCalled();
+    setFakeKeyVersion(1);
   });
 
   it('stays locked, and drops the sealed copy, when the browser key was reset', async () => {
@@ -284,9 +355,11 @@ describe('keeping the vault open across a reload', () => {
     await signInAndUnlock(storage);
     leave(storage);
     const next = setup(storage);
-    next.api.accountKeys.mockResolvedValue({ keyVersion: 2 } as never);
+    next.api.accountKeys.mockResolvedValue({ ...KEYS, keyVersion: 2 } as never);
     await fake.lock();
+    fakeCalls.length = 0;
     await restoreSession(next.deps);
+    expect(fakeCalls).not.toContain('unlockWithRoot');
     expect(next.session.getState().status).toBe('locked');
     expect(next.session.sealedRoot.get()).toBeUndefined();
   });
@@ -334,7 +407,7 @@ describe('keeping the vault open across a reload', () => {
     const claimTab = vi.fn(async (id: string) => void order.push(`claim:${id}`));
     next.api.accountKeys.mockImplementation(async () => {
       order.push('accountKeys');
-      return { keyVersion: 1, sealedPrivateKeys: 'c2s' } as never;
+      return KEYS as never;
     });
     await restoreSession({ ...next.deps, claimTab });
     expect(order).toEqual([`claim:${next.session.currentTab()}`, 'accountKeys']);
@@ -407,7 +480,7 @@ describe('keeping the vault open across a reload', () => {
       session.locked();
       session.end();
       const api = { accountKeys: vi.fn() };
-      await restoreSession({ session, api, crypto: fake });
+      await restoreSession({ session, api, crypto: fake, share: createReloadShare(server) });
       expect(session.getState().status).toBe('signed-out');
       expect(api.accountKeys).not.toHaveBeenCalled();
     }
@@ -481,10 +554,12 @@ describe('keeping the vault open across a reload', () => {
       leave(storage);
       const next = setup(storage);
       next.api.accountKeys.mockImplementation(() => new Promise(() => undefined));
+      server.send.mockClear();
       await restoreSession(next.deps, 10);
       expect(next.session.getState().status).toBe('locked');
       expect(next.session.tokenStore.get()).toEqual(tokens);
       expect(next.session.sealedRoot.get()).toBeUndefined();
+      await vi.waitFor(() => expect(server.send).toHaveBeenCalledWith(expect.objectContaining({ method: 'DELETE' })));
     });
 
     it('does not open the vault when accountKeys resolves after the limit', async () => {
@@ -501,7 +576,7 @@ describe('keeping the vault open across a reload', () => {
       const unlock = vi.spyOn(fake, 'unlockWithRoot');
       const lock = vi.spyOn(fake, 'lock');
       await restoreSession(next.deps, 10);
-      answer({ keyVersion: 1, sealedPrivateKeys: 'c2s' } as never);
+      answer(KEYS as never);
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(open).not.toHaveBeenCalled();
       expect(unlock).not.toHaveBeenCalled();

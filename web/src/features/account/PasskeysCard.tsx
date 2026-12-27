@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { PasskeyDto } from '@/api/passkeys';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { reveal } from '@/ui/reveal';
 import { type KeyProof, ProofInput, type UiProof, keepAfterFailure, proofBlank, proofValue } from './ProofInput';
@@ -22,6 +23,8 @@ export interface PasskeysCardProps {
    * nothing about a code is said.
    */
   keyOnly?: boolean;
+  /** The account has no Secret Key yet: a passkey added now signs in and does not open the vault. */
+  needsSecretKey?: boolean;
   /** Answers the proof with a security key or passkey; undefined when the account has none. */
   keyProof?: KeyProof | undefined;
   /**
@@ -46,6 +49,7 @@ export function PasskeysCard({
   proofNeeded = false,
   passwordProof = false,
   keyOnly = false,
+  needsSecretKey = false,
   keyProof,
   mailsCode = true,
   onAskProof,
@@ -74,6 +78,7 @@ export function PasskeysCard({
         <div className="grow">
           <div>{t('security.passkeys.title')}</div>
           <div className="hint">{t('security.passkeys.hint')}</div>
+          {needsSecretKey ? <div className="hint">{t('security.passkeys.needsKey')}</div> : null}
         </div>
         {passkeys === undefined ? null : (
           <span className={passkeys.length > 0 ? 'tag ok' : 'tag off'}>
@@ -220,7 +225,12 @@ export function PasskeysCard({
       ) : null}
       {passkeys?.map((passkey) => (
         <div className="row" key={passkey.id} data-testid="passkey">
-          <div className="grow">{passkey.name}</div>
+          <div className="grow">
+            {passkey.name}
+            {passkey.prf && passkey.wrapVersion === 1 ? (
+              <div className="hint">{t('security.passkeys.oldCopy')}</div>
+            ) : null}
+          </div>
           {passkey.prf ? <span className="tag ok">{t('security.passkeys.opens')}</span> : null}
           <Button
             size="small"

@@ -49,7 +49,7 @@ use crate::tables::{
     opaque_epochs, passkeys, pending_erasures, policies, push_tokens, recovery_kits,
     refresh_tokens, report_email_proofs, report_quotas, revoked_families, rotation_previous_keys,
     rotation_staged_items, second_step_attempts, sends, server_meta, settings, sign_in_log,
-    signed_manifests, signed_writes, step_up_attempts, sync_horizon, two_factor,
+    sign_in_starts, signed_manifests, signed_writes, step_up_attempts, sync_horizon, two_factor,
     two_factor_recovery, users, webauthn_challenges,
 };
 use kemlock_app::b64url;
@@ -191,6 +191,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         two_factor_recovery::Entity,
         second_step_attempts::Entity,
         step_up_attempts::Entity,
+        sign_in_starts::Entity,
         passkeys::Entity,
         recovery_kits::Entity,
         report_email_proofs::Entity,
@@ -205,6 +206,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         emergency_access::Entity,
         sso::identities::Entity,
         sso::sessions::Entity,
+        sso::removed::Entity,
         sso::settings::Entity,
         sso::domains::Entity,
         server_meta::Entity,

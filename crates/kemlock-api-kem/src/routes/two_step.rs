@@ -210,6 +210,7 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
+    api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(api, user, now).await?;
     let finished = step
@@ -265,6 +266,7 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
+    api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(&api, user, now).await?;
     let finished = step.recover(&challenge, &request.code, &proof.jkt).await;
@@ -400,6 +402,29 @@ where
         .collect())
 }
 
+impl<S, P, K> Api<S, P, K>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    /// Whether the account has an authenticator app, a security key or a passkey: where one is
+    /// there, the password alone doesn't stand for the person.
+    pub async fn holds_strong_factor(&self, user: kemlock_domain::UserId) -> Result<bool, Problem> {
+        let on = methods_on(self, user).await?;
+        if on
+            .iter()
+            .any(|method| matches!(method, TwoFactorMethod::Totp | TwoFactorMethod::WebAuthn))
+        {
+            return Ok(true);
+        }
+        match self.assertions.get() {
+            Some(checker) => checker.has_credentials(user).await,
+            None => Ok(false),
+        }
+    }
+}
+
 const PROOF_NEEDED: &str = "a fresh proof is needed to add a sign-in method or a second step";
 
 /// How recently the person must have signed in to add the first passkey of an account that has
@@ -519,6 +544,70 @@ where
     }
 }
 
+/// A change that a session alone must not make, sent without the proof it takes.
+pub(crate) fn proof_required() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "proof-required",
+        "Prove it is you to do this",
+    )
+    .detail("send a fresh proof: a code, a security key's or passkey's answer, or the password")
+}
+
+/// A proof that is wrong, has run out, was used already or is of a kind the change doesn't take:
+/// the client asks the person again. A missing proof is [`proof_required`]. A client that doesn't
+/// name this answer (see [`Authed`]) gets `older`, which it shows as a wrong password or code; the
+/// proof is refused either way.
+pub(crate) fn proof_refused(
+    authed: &Authed,
+    detail: &'static str,
+    older: impl Into<Problem>,
+) -> Problem {
+    if !authed.reads_proof_refused {
+        return older.into();
+    }
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "proof-refused",
+        "That proof wasn't accepted",
+    )
+    .detail(detail)
+}
+
+/// How recently the person must have signed in for a change that takes a proof, when the account
+/// has nothing to make one with.
+const UNPROVABLE_FRESH_SECS: i64 = 10 * 60;
+
+/// What a change that a session alone must not make takes: a fresh proof, spent here, so call it
+/// after the request is checked and last before the change. An account with nothing to prove with
+/// (see [`can_prove`]) needs a sign-in of the last ten minutes instead.
+pub(crate) async fn require_fresh_proof<S, P, K>(
+    api: &Api<S, P, K>,
+    authed: &Authed,
+    proof: Option<&FreshProof>,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let user = authed.actor.user;
+    if let Some(proof) = proof.filter(|p| !p.is_blank()) {
+        return require_proof_via_api(api, authed, user, proof, true).await;
+    }
+    let on = methods_on(api, user).await?;
+    if can_prove(api, user, &on).await? {
+        return Err(proof_required());
+    }
+    if api.now() - authed.auth_time > UNPROVABLE_FRESH_SECS {
+        return Err(
+            Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
+                .detail("sign in again to do this: this session is not fresh"),
+        );
+    }
+    Ok(())
+}
+
 /// How a route on the main router checks a mailed proof: [`two_step_router`] registers the store of
 /// codes it holds with the API state.
 pub(crate) trait MailedProof: std::fmt::Debug + Send + Sync {
@@ -562,6 +651,7 @@ pub(crate) trait AssertionChecker: std::fmt::Debug + Send + Sync {
 /// account like a wrong code.
 async fn check_assertion<S, P, K>(
     api: &Api<S, P, K>,
+    authed: &Authed,
     user: kemlock_domain::UserId,
     assertion: &crate::dto::KeyAssertion,
 ) -> Result<(), Problem>
@@ -582,12 +672,14 @@ where
             attempts::forget_step_up(api, user).await;
             Ok(())
         }
-        Err(kemlock_app::passkeys::SecurityKeyError::NoChallenge) => Err(AppError::Invalid(
-            "no security key proof is in progress, or it expired: ask for options again",
-        )
-        .into()),
+        Err(kemlock_app::passkeys::SecurityKeyError::NoChallenge) => {
+            let detail =
+                "no security key proof is in progress, or it expired: ask for options again";
+            Err(proof_refused(authed, detail, AppError::Invalid(detail)))
+        }
         Err(kemlock_app::passkeys::SecurityKeyError::Refused) => {
-            Err(AppError::Invalid("the security key's answer wasn't accepted").into())
+            let detail = "the security key's answer wasn't accepted";
+            Err(proof_refused(authed, detail, AppError::Invalid(detail)))
         }
         Err(other) => Err(AppError::from(other).into()),
     }
@@ -610,10 +702,9 @@ where
     K: TokenSigner + Clone + 'static,
 {
     if !methods_on(api, user).await?.is_empty() {
-        return Err(AppError::Invalid(
-            "with a second step on, prove it with that step or a mailed code, not the password",
-        )
-        .into());
+        let detail =
+            "with a second step on, prove it with that step or a mailed code, not the password";
+        return Err(proof_refused(authed, detail, AppError::Invalid(detail)));
     }
     let account = api
         .store
@@ -629,16 +720,18 @@ where
         &proof.password.finalization,
     )
     .await
+    .map_err(|problem| match problem.slug {
+        "unauthorized" => proof_refused(authed, "that isn't the master password", problem),
+        _ => problem,
+    })
 }
 
 /// For a route that asks the password beside a proof of the second step: the password can't be
 /// that proof, or the second step would prove nothing.
-pub(crate) fn refuse_password_proof(proof: &FreshProof) -> Result<(), Problem> {
+pub(crate) fn refuse_password_proof(authed: &Authed, proof: &FreshProof) -> Result<(), Problem> {
     if matches!(proof, FreshProof::Password(_)) {
-        return Err(AppError::Invalid(
-            "the password is asked already: the proof must be of the second step",
-        )
-        .into());
+        let detail = "the password is asked already: the proof must be of the second step";
+        return Err(proof_refused(authed, detail, AppError::Invalid(detail)));
     }
     Ok(())
 }
@@ -700,7 +793,9 @@ where
     }
     let proof = match proof {
         FreshProof::Code(code) => code.as_str(),
-        FreshProof::Assertion(assertion) => return check_assertion(api, user, assertion).await,
+        FreshProof::Assertion(assertion) => {
+            return check_assertion(api, authed, user, assertion).await;
+        }
         FreshProof::Password(password) => return check_password(api, authed, user, password).await,
     };
     // Reserved before the code is looked at; only a right code gives the attempt back.
@@ -709,8 +804,18 @@ where
         attempts::forget_step_up(api, user).await;
         return Ok(());
     }
-    Err(AppError::Invalid("the code is wrong or has run out: ask for another").into())
+    // A blank proof is a missing one, not a refused one.
+    if proof.trim().is_empty() {
+        return Err(AppError::Invalid(CODE_REFUSED).into());
+    }
+    Err(proof_refused(
+        authed,
+        CODE_REFUSED,
+        AppError::Invalid(CODE_REFUSED),
+    ))
 }
+
+const CODE_REFUSED: &str = "the code is wrong or has run out: ask for another";
 
 /// [`require_proof_to_add`] for the authenticator app, which is confirmed on the main router.
 pub(crate) async fn require_proof_to_add_via_api<S, P, K>(
@@ -901,7 +1006,9 @@ where
 {
     let code = match proof {
         FreshProof::Code(code) => code.trim(),
-        FreshProof::Assertion(assertion) => return check_assertion(api, user, assertion).await,
+        FreshProof::Assertion(assertion) => {
+            return check_assertion(api, authed, user, assertion).await;
+        }
         FreshProof::Password(password) => return check_password(api, authed, user, password).await,
     };
     // Reserved before the code is looked at; only a right code gives the attempt back.
@@ -918,7 +1025,10 @@ where
             attempts::forget_step_up(api, user).await;
             Ok(())
         }
-        Err(error) => Err(proof_error(error)),
+        Err(ProtectedError::App(error)) => Err(error.into()),
+        // A blank proof is a missing one, not a refused one.
+        Err(other) if code.is_empty() => Err(proof_error(other)),
+        Err(other) => Err(proof_refused(authed, CODE_REFUSED, proof_error(other))),
     }
 }
 
@@ -1222,6 +1332,7 @@ fn doc_email_send() {}
         (status = 400, description = "`challenge-expired`: the sign-in took too long, start again from the first step; `invalid-request`: not a challenge this server made", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "`code-wrong`: wrong, used or expired code; `unauthorized`: another device key, or the account has no email method", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong codes", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1236,6 +1347,7 @@ fn doc_email() {}
         (status = 400, description = "`challenge-expired`: the sign-in took too long, start again from the first step; `invalid-request`: not a challenge this server made", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "`code-wrong`: wrong or spent code; `unauthorized`: another device key", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong answers", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1283,7 +1395,7 @@ fn doc_email_begin() {}
     request_body = EmailConfirmRequest,
     responses(
         (status = 204, description = "The method is on. The request carries a fresh `proof`: the master password while no second step is on, else a mailed code, a current code of the authenticator app, or the recovery code"),
-        (status = 400, description = "`code-wrong`: wrong address or code. Or no proof came, or the proof is wrong or has run out; or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "`code-wrong`: wrong address or code. Or no proof came (a wrong or run out one answers `403 proof-refused`); or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "The email method is on already", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "No session", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1317,7 +1429,7 @@ fn doc_email_off() {}
     request_body = ProofRequest,
     responses(
         (status = 204, description = "The authenticator app is off"),
-        (status = 400, description = "The fresh proof is missing or wrong", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The fresh proof is missing; a wrong one answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "The authenticator app is not on", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

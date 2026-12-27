@@ -23,7 +23,7 @@ function setup() {
     putBatch: vi.fn(async (request: { writes: Array<{ item: ItemDto }> }) => request.writes.map((w) => w.item)),
   };
   const keeper = {
-    reset: vi.fn(),
+    restart: vi.fn(),
     wrote: vi.fn(async () => undefined),
     listFirst: vi.fn(async () => undefined),
   };
@@ -35,17 +35,29 @@ describe('trackedApi', () => {
     const run = setup();
     const result = await run.tracked.sync(undefined, 500);
     expect(result).toEqual({ notModified: false, page: { items: [ITEM], cursor: 'c1', more: false } });
-    expect(run.keeper.reset).toHaveBeenCalledOnce();
+    expect(run.keeper.restart).toHaveBeenCalledOnce();
     expect(run.api.sync).toHaveBeenCalledWith(undefined, 500);
+  });
+
+  it('tells the keeper when a sync was sent and what it was answered with', async () => {
+    const run = setup();
+    const told = { syncStarted: vi.fn(() => 7), syncAnswered: vi.fn(), syncFailed: vi.fn() };
+    const tracked = trackedApi(run.api as unknown as VaultApi, { ...run.keeper, ...told });
+    await tracked.sync('c1', 500);
+    expect(told.syncStarted.mock.invocationCallOrder[0]).toBeLessThan(run.api.sync.mock.invocationCallOrder[0]!);
+    expect(told.syncAnswered).toHaveBeenCalledWith(7, [ITEM]);
+    run.api.sync.mockRejectedValueOnce(new Error('offline'));
+    await expect(tracked.sync('c1', 500)).rejects.toThrow('offline');
+    expect(told.syncFailed).toHaveBeenCalledOnce();
   });
 
   it('keeps what the keeper holds for a sync from a cursor', async () => {
     const run = setup();
     await run.tracked.sync('c1', 500);
-    expect(run.keeper.reset).not.toHaveBeenCalled();
+    expect(run.keeper.restart).not.toHaveBeenCalled();
     run.api.sync.mockResolvedValueOnce({ notModified: true as never, cursor: 'c1' } as never);
     expect(await run.tracked.sync('c1', 500)).toEqual({ notModified: true, cursor: 'c1' });
-    expect(run.keeper.reset).not.toHaveBeenCalled();
+    expect(run.keeper.restart).not.toHaveBeenCalled();
   });
 
   it('starts over when the server says the cursor is no longer good, and passes the error on', async () => {
@@ -53,11 +65,11 @@ describe('trackedApi', () => {
     const gone = new ApiError(410, { type: 'urn:kemlock:problem:full-sync-required', title: 'gone', status: 410 });
     run.api.sync.mockRejectedValueOnce(gone);
     await expect(run.tracked.sync('old', 500)).rejects.toBe(gone);
-    expect(run.keeper.reset).toHaveBeenCalledOnce();
+    expect(run.keeper.restart).toHaveBeenCalledOnce();
     const other = new Error('offline');
     run.api.sync.mockRejectedValueOnce(other);
     await expect(run.tracked.sync('c1', 500)).rejects.toBe(other);
-    expect(run.keeper.reset).toHaveBeenCalledOnce();
+    expect(run.keeper.restart).toHaveBeenCalledOnce();
   });
 
   it('tells the keeper of a write after it went through, and of nothing that failed', async () => {

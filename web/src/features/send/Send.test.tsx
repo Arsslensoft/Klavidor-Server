@@ -162,6 +162,26 @@ describe('Send helpers', () => {
   });
 });
 
+describe('a password on a server that only guards the download with it', () => {
+  const words = 'On this server the password only guards the download. It is not part of the encryption.';
+
+  it('says so once a password is typed, before the Send is made', async () => {
+    const user = userEvent.setup();
+    const { onCreate } = view({ passwordSealed: false });
+    expect(screen.queryByText(words)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('Password, optional'), 'swordfish');
+    expect(screen.getByText(words)).toBeInTheDocument();
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('says nothing where the password is part of the encryption', async () => {
+    const user = userEvent.setup();
+    view({ passwordSealed: true });
+    await user.type(screen.getByLabelText('Password, optional'), 'swordfish');
+    expect(screen.queryByText(words)).not.toBeInTheDocument();
+  });
+});
+
 describe('rowsFrom', () => {
   it('opens the owner\'s copy of each key and builds the link, and survives one it cannot open', async () => {
     resetFakeCrypto();
@@ -210,6 +230,39 @@ describe('rowsFrom', () => {
       link: `https://vault.example.org/#/send/ACCESS1/${made.key}`,
     });
     expect(rows[1]).toMatchObject({ name: 'send-2', link: null, size: 2_200_000 });
+  });
+
+  it('writes the link of a format 2 Send with its last part, whatever the server says', async () => {
+    resetFakeCrypto();
+    await crypto.unlock('u', utf8('wrapped:u'), new Uint8Array(), new Uint8Array());
+    const made = await makeSend(
+      { kind: 'text', name: 'Door code', text: 'x', password: 'swordfish', deleteAfterDays: 1, maxViews: null, hideEmail: false },
+      { crypto, format2: true },
+      NOW,
+    );
+    const send: SendDto = {
+      kind: 'text',
+      id: made.id,
+      accessId: 'ACCESS1',
+      meta: made.request.meta,
+      sealedKey: made.request.sealedKey,
+      payload: made.request.payload,
+      file: null,
+      hasPassword: true,
+      accessCount: 0,
+      maxAccess: null,
+      hideEmail: false,
+      disabled: false,
+      expiresAt: null,
+      deletionAt: 1_795_000_000,
+      createdAt: 1_794_000_000,
+      revisedAt: 1_794_000_000,
+    };
+    const link = `https://vault.example.org/#/send/ACCESS1/${made.key}/2`;
+    for (const format of [2, 1, undefined] as const) {
+      const rows = await rowsFrom([{ ...send, format }], 'https://vault.example.org', crypto);
+      expect(rows[0]?.link).toBe(link);
+    }
   });
 
   it('marks an item Send with the kind of its item, and leaves a text Send alone', async () => {

@@ -10,6 +10,7 @@
 
 use super::federation_forget::{
     drop_pending_offers, former_peer_key, release_copies_of, release_members_of_the_gone,
+    speak_here,
 };
 use crate::convert::{corrupt, from_i64, to_i64};
 use crate::error::{StoreResult, map_db};
@@ -30,7 +31,7 @@ use crate::tables::federation_wiring::{
 use crate::tables::items::{self, owner_parts};
 use crate::tables::space_tables::item_collections;
 use crate::tables::{
-    auth_requests, changes, devices, email_changes, refresh_tokens, server_meta, settings,
+    auth_requests, changes, devices, email_changes, refresh_tokens, server_meta, settings, users,
 };
 use kemlock_app::federation_view::Resolution;
 use kemlock_app::ports::StoreError;
@@ -50,8 +51,9 @@ use kemlock_federation::wire::{ChangeKey, pack_keys, unpack_keys};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    AccessMode, ColumnTrait, Condition, DatabaseTransaction, DbBackend, EntityTrait,
-    IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    AccessMode, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend,
+    EntityTrait, IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
@@ -262,6 +264,7 @@ pub(super) async fn write_vault(
     // Another server was the home until this write, and this one is from it on.
     let came_back =
         me == Some(vault.home.0) && held.as_ref().is_some_and(|held| held.home != vault.home.0);
+    let was_home = held.as_ref().map(|held| held.home);
     if let Some(held) = held {
         let mut earlier = unpack_held(held.promotion_chain.as_deref())
             .map_err(|_| corrupt("earlier promotions"))?;
@@ -297,6 +300,24 @@ pub(super) async fn write_vault(
     if let Owner::User(user) = vault.owner
         && follows
     {
+        if me == Some(vault.home.0) {
+            speak_here(txn, user).await?;
+        } else {
+            // A copy some other server made, one that was never this vault's home: the home has
+            // not spoken for it, so nothing it holds stands against what the home says.
+            let homes: Vec<Uuid> = [Some(vault.home.0), me, was_home]
+                .into_iter()
+                .flatten()
+                .chain(vault.home_history.iter().map(|(_, was)| was.0))
+                .collect();
+            replicated_accounts::Entity::update_many()
+                .col_expr(replicated_accounts::Column::SyncedAt, Expr::value(0_i64))
+                .filter(replicated_accounts::Column::UserId.eq(user.0))
+                .filter(replicated_accounts::Column::Home.is_not_in(homes))
+                .exec(txn)
+                .await
+                .store()?;
+        }
         replicated_accounts::Entity::update_many()
             .col_expr(replicated_accounts::Column::Home, Expr::value(vault.home.0))
             .col_expr(
@@ -384,7 +405,7 @@ fn items_of(owner: Owner) -> Condition {
         .add(items::Column::OwnerId.eq(owner_id))
 }
 
-fn siblings_of(owner: Owner) -> Condition {
+pub(super) fn siblings_of(owner: Owner) -> Condition {
     let (owner_type, owner_id) = owner_parts(owner);
     Condition::all()
         .add(item_siblings::Column::OwnerType.eq(owner_type))
@@ -421,6 +442,22 @@ fn uncovered_siblings(since: &VersionVector) -> Condition {
     any.add(item_siblings::Column::Origin.is_not_in(known))
 }
 
+/// The key version of a personal vault's account here: a version sealed under an older one was
+/// accepted by a server that had not got the new keys, and nobody opens it. 0 for a space.
+pub(super) async fn current_key_version<C: ConnectionTrait>(
+    db: &C,
+    owner: Owner,
+) -> Result<i64, StoreError> {
+    Ok(match owner {
+        Owner::User(user) => users::Entity::find_by_id(user.0)
+            .one(db)
+            .await
+            .store()?
+            .map_or(0, |row| row.key_version),
+        Owner::Space(_) => 0,
+    })
+}
+
 /// Whether `owner` has a version, head or sibling, that `since` does not cover.
 pub(super) async fn holds_uncovered(
     txn: &DatabaseTransaction,
@@ -437,7 +474,7 @@ pub(super) async fn holds_uncovered(
 }
 
 /// The head of an item and its siblings.
-async fn held_versions(
+pub(super) async fn held_versions(
     txn: &DatabaseTransaction,
     id: ItemId,
 ) -> Result<(Option<Item>, Vec<Item>), StoreError> {
@@ -778,6 +815,10 @@ async fn apply_in(
     let sibling_keys = keys_of(&siblings);
     let mut held_items: Vec<Item> = head.iter().cloned().collect();
     held_items.extend(siblings);
+    let current = current_key_version(txn, record.owner).await?;
+    let stale = |ciphertext: &Option<Vec<u8>>, key_version: u32| {
+        ciphertext.is_some() && i64::from(key_version) < current
+    };
     let mut held = Vec::with_capacity(held_items.len());
     for item in &held_items {
         // A local version's lineage is fixed before anything that could change it joins the log.
@@ -787,15 +828,20 @@ async fn apply_in(
             hlc: item.change.hlc,
             revision: item.revision,
             lineage,
+            stale: stale(&item.ciphertext, item.key_version),
         });
     }
     let held_head = head.as_ref().map(|h| ChangeKey::of(&h.change));
-    let merge = conflict::merge_ranked(&held, held_head, &Version::of(record), rank);
+    let mut arriving = Version::of(record);
+    arriving.stale = stale(&record.ciphertext, record.key_version);
+    let merge = conflict::merge_ranked(&held, held_head, &arriving, rank);
     if merge.regressed {
         // A version replaces the head only at a higher revision (docs/federation.md, "Rollback").
         return Ok(ApplyOutcome::Refused);
     }
-    if !merge.kept {
+    // One under replaced keys that is not kept still joins the log, so it is not taken again.
+    let unkept = merge.unkept.contains(&key);
+    if !merge.kept && !unkept {
         return Ok(ApplyOutcome::Duplicate);
     }
 
@@ -804,14 +850,24 @@ async fn apply_in(
         .map(|i| (ChangeKey::of(&i.change), i))
         .collect();
     by_key.insert(key, incoming.clone());
+    let lost: Vec<Item> = merge
+        .unkept
+        .iter()
+        .filter_map(|k| by_key.remove(k))
+        .collect();
     let new_head = by_key.remove(&merge.head).ok_or_else(|| {
         StoreError::Backend("a merge named a version it was not given".to_owned())
     })?;
-    let new_siblings: Vec<Item> = merge
+    let mut new_siblings: Vec<Item> = merge
         .siblings
         .iter()
         .filter_map(|k| by_key.remove(k))
         .collect();
+    // A server that holds a copy keeps what it can't open aside: the home has to get it to tell
+    // the person there.
+    if matches!(record.owner, Owner::User(_)) && !is_home(txn, server, record.owner).await? {
+        new_siblings.extend(lost.iter().cloned());
+    }
 
     let head_row = items::active(&new_head)?;
     if head.is_some() {
@@ -883,11 +939,44 @@ async fn apply_in(
             Err(other) => return Err(other),
         }
     }
+    if let Owner::User(user) = record.owner {
+        for lost in &lost {
+            super::unkept::note_not_kept(
+                txn,
+                user,
+                record.item,
+                lost.change.origin,
+                lost.key_version,
+            )
+            .await?;
+        }
+        // At the vault's home, a version under replaced keys that is all there is of an item is
+        // lost to its person too: nothing is on the way that would replace it.
+        if arriving.stale && merge.head == key && is_home(txn, server, record.owner).await? {
+            super::unkept::note_not_kept(txn, user, record.item, key.origin, record.key_version)
+                .await?;
+        }
+    }
     Ok(if merge.head == key {
         ApplyOutcome::Applied
+    } else if unkept {
+        ApplyOutcome::Duplicate
     } else {
         ApplyOutcome::Sibling
     })
+}
+
+/// Whether this server is the home of the vault of `owner`.
+pub(super) async fn is_home(
+    txn: &DatabaseTransaction,
+    server: ServerId,
+    owner: Owner,
+) -> Result<bool, StoreError> {
+    Ok(vault_federation::Entity::find_by_id(owner_parts(owner))
+        .one(txn)
+        .await
+        .store()?
+        .is_none_or(|row| row.home == server.0))
 }
 
 async fn resolve_in(
@@ -1200,6 +1289,8 @@ impl ReplicaStore for SqlStore {
     }
 
     async fn leaves(&self, owner: Owner) -> Result<Vec<Leaf>, StoreError> {
+        // What is under replaced keys is not compared: each server lets it go in its own time.
+        let current = current_key_version(self.reader(), owner).await?;
         let heads: Vec<(Uuid, Uuid, i64, i64)> = items::Entity::find()
             .select_only()
             .column(items::Column::Id)
@@ -1207,6 +1298,11 @@ impl ReplicaStore for SqlStore {
             .column(items::Column::Seq)
             .column(items::Column::Revision)
             .filter(items_of(owner))
+            .filter(
+                Condition::any()
+                    .add(items::Column::Ciphertext.is_null())
+                    .add(items::Column::KeyVersion.gte(current)),
+            )
             .into_tuple()
             .all(self.reader())
             .await
@@ -1218,6 +1314,11 @@ impl ReplicaStore for SqlStore {
             .column(item_siblings::Column::Seq)
             .column(item_siblings::Column::Revision)
             .filter(siblings_of(owner))
+            .filter(
+                Condition::any()
+                    .add(item_siblings::Column::Ciphertext.is_null())
+                    .add(item_siblings::Column::KeyVersion.gte(current)),
+            )
             .into_tuple()
             .all(self.reader())
             .await

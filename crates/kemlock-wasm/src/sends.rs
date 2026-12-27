@@ -7,6 +7,9 @@
 //! as anything but its proof. What needs the unlocked account lives on the session: wrapping the
 //! link key for its owner and sealing and opening the meta, whose key comes from the owner's
 //! item-wrap key and never from the link key, so a link holder can't read it.
+//!
+//! A Send with a password is made as **format 2**: its payload key takes the password key too,
+//! which the session keeps behind a handle so that Argon2id runs once.
 
 use kemlock_crypto::{
     keys::SecretKey,
@@ -86,9 +89,88 @@ pub(crate) fn open_file(link_key: &SecretKey, file: &[u8]) -> Result<Zeroizing<V
     Ok(kma1::open(&key, file)?)
 }
 
+// ---- format 2: the password is part of the payload key ---------------------------------------
+
+/// The proof the server is given, from the password key.
+pub(crate) fn proof_v2(
+    password_key: &[u8; send::PROOF_LEN],
+) -> Result<Zeroizing<[u8; send::PROOF_LEN]>, Error> {
+    Ok(send::proof_v2(password_key)?)
+}
+
+/// As [`seal_payload`], under the payload key from the link key and the password key.
+pub(crate) fn seal_payload_v2(
+    id: &[u8; 16],
+    kind: Kind,
+    link_key: &SecretKey,
+    password_key: &[u8; send::PROOF_LEN],
+    payload_json: &[u8],
+) -> Result<Vec<u8>, Error> {
+    Ok(send::seal_payload_v2(
+        link_key,
+        password_key,
+        id,
+        kind,
+        payload_json,
+    )?)
+}
+
+/// As [`open_payload`], for a format 2 payload.
+pub(crate) fn open_payload_v2(
+    id: &[u8; 16],
+    kind: Kind,
+    link_key: &SecretKey,
+    password_key: &[u8; send::PROOF_LEN],
+    sealed: &[u8],
+) -> Result<String, Error> {
+    let plain = send::open_payload_v2(link_key, password_key, id, kind, sealed)?;
+    String::from_utf8(plain.to_vec()).map_err(|_| Error::Invalid)
+}
+
+/// A file as a `KMA1` file under the format 2 payload key.
+pub(crate) fn seal_file_v2(
+    link_key: &SecretKey,
+    password_key: &[u8; send::PROOF_LEN],
+    plain: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let key = send::payload_key_v2(link_key, password_key)?;
+    Ok(kma1::seal(&key, plain)?)
+}
+
+/// The plaintext of a format 2 Send's `KMA1` file.
+pub(crate) fn open_file_v2(
+    link_key: &SecretKey,
+    password_key: &[u8; send::PROOF_LEN],
+    file: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let key = send::payload_key_v2(link_key, password_key)?;
+    Ok(kma1::open(&key, file)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_format_2_send_needs_the_password_key() {
+        let k = key();
+        let p = [5; send::PROOF_LEN];
+        let note = br#"{"name":"a","text":"b"}"#;
+        let payload = seal_payload_v2(&ID, Kind::Text, &k, &p, note).expect("seal");
+        assert_eq!(
+            open_payload_v2(&ID, Kind::Text, &k, &p, &payload).as_deref(),
+            Ok(r#"{"name":"a","text":"b"}"#)
+        );
+        assert!(open_payload(&ID, Kind::Text, &k, &payload).is_err());
+        assert!(open_payload_v2(&ID, Kind::Text, &k, &[6; 32], &payload).is_err());
+        let file = seal_file_v2(&k, &p, b"bytes").expect("seal");
+        assert_eq!(
+            open_file_v2(&k, &p, &file).expect("open").as_slice(),
+            b"bytes".as_slice()
+        );
+        assert!(open_file(&k, &file).is_err());
+        assert_ne!(*proof_v2(&p).expect("proof"), p);
+    }
 
     const ID_TEXT: &str = "00010203-0405-0607-0809-0a0b0c0d0e0f";
     const ID: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];

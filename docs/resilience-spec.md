@@ -5,9 +5,10 @@
 > **Companion Plan:** [kemlock-resilience-plan-2026-12-02.md](../../kemlock-resilience-plan-2026-12-02.md)  
 > **Builds on:** [crypto.md](./crypto.md)
 >
-> **Secret Keys are not offered yet.** No Klavidor client enrols one, so every account is protected by
-> its master password alone, and the guarantees below that rest on a Secret Key (the `v2` column of
-> the threat model) do not hold for any account today. The server can't require one.
+> **Secret Keys:** every new account, the first admin, and a first password on an account without one
+> have a Secret Key, made on the device: the server refuses them without it. An account made before
+> that has none until its owner adds one (3.7), and the guarantees below that rest on a Secret Key
+> (the `v2` column of the threat model) do not hold for it until then.
 
 ---
 
@@ -50,36 +51,41 @@ This specification defines **Klavidor Resilience v2** to ensure user passwords a
 
 ---
 
-## 3. Pillar 1: 2SKD — Client-Side Secret Key (`sk1` & `password-wrap` v2)
+## 3. Pillar 1: 2SKD — Client-Side Secret Key (`sk2` & the `v3` password wrap)
 
 ### 3.1 Design Overview
 
-Two-Secret Key Derivation (2SKD) combines a user-memorized **Master Password** with a high-entropy, client-generated **Secret Key** (`secretKey`, 128 bits) that **never leaves user devices** and is **never sent to or stored by `kemlock-server`**.
+Two-Secret Key Derivation (2SKD) combines a user-memorized **Master Password** with a high-entropy, client-generated **Secret Key** (`secretKey`, 256 bits) that **never leaves user devices unsealed**: the server never sees it, and stores at most a copy
+sealed under the user key, which only an unlocked vault opens (3.6).
 
 Both secrets are required to:
 1. Complete the OPAQUE-3DH authentication handshake (`authSecret`), and
 2. Unwrap `wrappedRootKey` (`wrapKey`).
 
-### 3.2 Secret Key Generation & Human-Readable Format (`sk1`)
+### 3.2 Secret Key Generation & Human-Readable Format (`sk2`)
 
-- **Raw key material:** `secretKey` = 16 bytes (128 bits) drawn from the platform CSPRNG (`OsRng` in Rust/WASM, `Random.secure()` in Dart).
-- **Check tag:** 2 bytes = `SHA-256("kemlock/v2/sk-check" || secretKey)[0..2]` (16-bit integrity check to catch transcription typos locally before any network request).
-- **Payload:** 18 bytes = `secretKey (16) || check (2)` = 144 bits.
-- **Encoding:** Unpadded Crockford Base32 (alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 5 bits/char -> 29 chars; last char carries 1 zero padding bit, which MUST be 0 on decode).
-- **Display format:** Version prefix `KL1` + 5 groups of 6/6/6/6/5 characters separated by `-`:
+- **Raw key material:** `secretKey` = 32 bytes (256 bits) drawn from the platform CSPRNG (`OsRng` in Rust/WASM, `Random.secure()` in Dart).
+- **Check tag:** 2 bytes = `SHA-256("kemlock/v3/sk-check" || secretKey)[0..2]` (16-bit integrity check to catch transcription typos locally before any network request).
+- **Payload:** 34 bytes = `secretKey (32) || check (2)` = 272 bits.
+- **Encoding:** Unpadded Crockford Base32 (alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 5 bits/char -> 55 chars; the last char carries 3 zero padding bits, which MUST be 0 on decode).
+- **Display format:** Version prefix `KL2` + 11 groups of 5 characters separated by `-` (69 characters):
   ```text
-  KL1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXX
+  KL2-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
   ```
 - **Canonicalization on input:**
   1. Strip ASCII whitespace and `-`.
   2. Upper-case ASCII letters.
-  3. Require exact length 32 chars and prefix `KL1`.
-  4. On the remaining 29-character payload, map visually ambiguous characters (`I`/`L` -> `1`, `O` -> `0`), decode unpadded Crockford Base32, require trailing padding bit == `0`, and verify the 16-bit `check` tag in constant time.
-  5. Reject invalid keys locally with a deterministic `Sk1Problem` (`format` or `checksum`) before running Argon2id or contacting the server.
+  3. Require exact length 58 chars and prefix `KL2`.
+  4. On the remaining 55-character payload, map visually ambiguous characters (`I`/`L` -> `1`, `O` -> `0`), decode unpadded Crockford Base32, require the trailing padding bits == `0`, and verify the 16-bit `check` tag in constant time.
+  5. Reject invalid keys locally with a deterministic `Sk2Problem` (`format` or `checksum`) before running Argon2id or contacting the server.
 
-### 3.3 Key Derivation (`v2` 2SKD)
+An account that added a Secret Key before `sk2` has a 128-bit one (`sk1`, `KL1-` and 29
+characters, check domain `"kemlock/v2/sk-check"`). Clients still read and use it; nothing makes a
+new one.
 
-Given `password` (UTF-8 of Unicode NFC), `salt` (16-byte server salt), `settings` (`m = 65536` KiB, `t = 3`, `p = 4`), and `secretKey` (16 bytes):
+### 3.3 Key Derivation (`v3` 2SKD)
+
+Given `password` (UTF-8 of Unicode NFC), `salt` (16-byte server salt), `settings` (`m = 65536` KiB, `t = 3`, `p = 4`), and `secretKey` (32 bytes):
 
 ```text
 passwordKey = Argon2id(
@@ -91,34 +97,37 @@ passwordKey = Argon2id(
     L        = 32
 )
 
-authSecret = HKDF-SHA256(
-    ikm  = passwordKey (32) || secretKey (16),
+authSecret = HKDF-SHA512(
+    ikm  = passwordKey (32) || secretKey (32),
     salt = salt (16),
-    info = "kemlock/v2/2skd-auth",
+    info = "kemlock/v3/2skd-auth",
     L    = 32
 )
 ```
 
 - **OPAQUE input:** `authSecret` (32 bytes) is passed as the password input to OPAQUE-3DH (`opaque1`, RFC 9807, context `"kemlock/v1/opaque"`). Because `authSecret` is 32 bytes just like `v1`'s `masterKey`, the OPAQUE wire format (`RegistrationRequest` 32B, `RegistrationUpload` 192B, `CredentialRequest` 96B, `CredentialResponse` 320B, `CredentialFinalization` 64B) is **unchanged**.
-- **Root key password wrap (`v2`):**
+- **Root key password wrap (`v3`):**
   ```text
-  wrapKey = HKDF-SHA256(
-      ikm  = passwordKey (32) || secretKey (16) || exportKey (64),
+  wrapKey = HKDF-SHA512(
+      ikm  = passwordKey (32) || secretKey (32) || exportKey (64),
       salt = absent,
-      info = "kemlock/v2/password-wrap",
+      info = "kemlock/v3/password-wrap",
       L    = 32
   )
-  aad     = "kemlock/v2/root-wrap" || account_id (16) || u32be(key_version)
+  aad     = "kemlock/v3/root-wrap" || account_id (16) || u32be(key_version)
   wrapped = AES-256-GCM(wrapKey, nonce (12), rootKey (64), aad)
   ```
   `wrapped` remains 92 bytes (`nonce (12) || ciphertext (64) || tag (16)`).
-- **Wiping:** `passwordKey`, `authSecret`, `wrapKey`, and intermediate HKDF buffers MUST be zeroed immediately after use (`Zeroizing` in Rust/WASM, `wipe()` in Dart). In `kemlock-wasm`, `secretKey` lives in a `Slot::SecretKey(Zeroizing<[u8; 16]>)` inside the key worker and is never exposed to main-thread JS once imported/generated.
+- **`sk1` accounts** derive the same way with their 16-byte key, `HKDF-SHA256` and the
+  `kemlock/v2/` labels.
+- **Wiping:** `passwordKey`, `authSecret`, `wrapKey`, and intermediate HKDF buffers MUST be zeroed immediately after use (`Zeroizing` in Rust/WASM, `wipe()` in Dart). In `kemlock-wasm`, `secretKey` lives in a slot of the key worker and is never exposed to main-thread JS once imported/generated.
 
 ### 3.4 Versioning, Prelogin & Anti-Enumeration
 
 Each user record stores `secret_key_version: u8`:
-- `0`: `v1` legacy password-only (`masterKey` directly into OPAQUE, `"kemlock/v1/password-wrap"`).
-- `1`: `v2` 2SKD (`authSecret` into OPAQUE, `"kemlock/v2/password-wrap"`).
+- `0`: no Secret Key (`masterKey` directly into OPAQUE, `"kemlock/v1/password-wrap"`).
+- `1`: a 128-bit Secret Key (`sk1`). Nothing new makes one.
+- `2`: a 256-bit Secret Key (`sk2`) and the `v3` derivations. New accounts and first passwords use it.
 
 **Prelogin response (`POST /kem/v1/auth/prelogin`):**
 ```json
@@ -129,40 +138,60 @@ Each user record stores `secret_key_version: u8`:
     "parallelism": 4,
     "salt": "<16B base64url>"
   },
-  "secretKeyVersion": 1,
-  "opaqueEpoch": 1
+  "secretKeyVersion": 0,
+  "opaqueEpoch": 1,
+  "authProtocolVersion": 1
 }
 ```
 
-**Anti-enumeration invariant:** For unknown emails, `handle_prelogin` MUST return the server's configured default `secretKeyVersion` (e.g., `1` when 2SKD is default) and `current_epoch`, alongside the existing deterministic HMAC-derived salt, so prelogin never leaks whether an account exists.
+**Every email is answered alike:** `secretKeyVersion: 0`, `authProtocolVersion: 1` and the active
+epoch, beside the account's own `kdf` or, for an email with none, one derived from an HMAC of the
+email. The version an account really has is told only to its own signed-in sessions
+(`GET /kem/v1/account/profile`).
 
-### 3.5 Client-Side Downgrade Pinning
+### 3.5 The client decides
 
-Analogous to `opaqueSeen` in `km_signin.dart`:
-- Once a device successfully completes a `v2` (2SKD) registration or login for `(server, email)`, it persists `minSecretKeyVersion = 1` in local device storage.
-- If a compromised server later answers `prelogin` with `secretKeyVersion = 0`, the client MUST refuse to proceed with `KmSignInIssue.downgrade` before deriving `passwordKey` or contacting OPAQUE.
+A client never takes the version to derive from prelogin. It decides from what it holds: a Secret
+Key kept for this server and email, or one the person types. A device that has used a Secret Key for
+an account refuses to sign in to it without one (`KmSignInIssue.downgrade`), before deriving
+anything from the password. A failed sign-in with no Secret Key held says that the password is wrong
+or that the account has a Secret Key.
 
 ### 3.6 Secret Key Storage, Sync & Recovery
 
 - **Trusted devices:** Once signed in, the device stores `secretKey` in OS secure storage (iOS Keychain / Android Keystore / OS keychain / encrypted browser extension storage) scoped to `(server, userId)`, so routine unlocks do not re-prompt for the Secret Key.
 - **New device sign-in:**
-  - *Option A (Manual / QR):* User enters or scans `KL1-...` from their Emergency Sheet or an existing signed-in device.
+  - *Option A (Manual / QR):* User enters or scans `KL2-...` from their Emergency Sheet or an existing signed-in device.
   - *Option B (Device Approval):* Existing `kx1` device-approval flow can optionally transfer `secretKey` alongside `rootKey` inside the authenticated sealed box (or continue transferring `rootKey` directly without needing `secretKey` for that session).
+- **Copy for the person's other devices:** a client stores `sealedSecretKey`, the Secret Key under
+  AES-256-GCM with a key derived from the user key (60 bytes, [crypto.md](./crypto.md)). It sends it
+  with `register/finish`, a password or first password, a change of address or a replacement of the
+  vault key, or alone with `PUT /kem/v1/account/secret-key`. Replacing a stored copy takes the same
+  proof as erasing the account. `GET /kem/v1/account/keys` answers it to a signed-in session while it
+  matches the account's key version. A password write that changes `secretKeyVersion` without a new
+  copy drops the old one.
 - **Emergency Sheet & Recovery Kit:**
-  - On registration (or 2SKD enrolment), clients generate a printable/PDF **Emergency Sheet** containing the server URL, email, `KL1-...` Secret Key (text + QR), and space/guidance for the 2-of-3 Recovery Kit shares.
-  - The 2-of-3 **Recovery Kit** ([recovery_kit.rs](../crates/kemlock-api-kem/src/routes/recovery_kit.rs)) wraps `rootKey` directly and remains an independent unlock path if a user loses *either* their Master Password or their Secret Key. After recovering `rootKey` via the Recovery Kit (or Passkey PRF), the user can enrol a fresh password + Secret Key via `PUT /kem/v1/account/password`.
+  - On registration (or 2SKD enrolment), clients generate a printable/PDF **Emergency Sheet** containing the server URL, email, `KL2-...` Secret Key (text + QR), and space/guidance for the 2-of-3 Recovery Kit shares.
+  - The 2-of-3 **Recovery Kit** ([recovery_kit.rs](../crates/kemlock-api-kem/src/routes/recovery_kit.rs)) wraps `rootKey` directly and remains an independent unlock path if a user loses *either* their Master Password or their Secret Key. After recovering `rootKey` via the Recovery Kit (or Passkey PRF), the user can set a fresh password via `PUT /kem/v1/account/password`, with a first Secret Key if the account had none. A lost Secret Key of an account that has one is replaced as in 3.7.
 
-### 3.7 Enrolling / Rotating the Secret Key (Existing `v1` Accounts & Post-Compromise)
+### 3.7 Adding and Replacing a Secret Key
 
-`PUT /kem/v1/account/password` is extended to accept `secretKeyVersion: 1` (and refuses downgrading `1 -> 0` unless an explicit, audited admin/recovery flow is invoked; by default `1 -> 0` is **forbidden** with `400 invalid-request`):
-- **Upgrade `v1 -> v2`:** Client verifies current `v1` password via OPAQUE, generates a new `secretKey`, computes `v2` `authSecret` + new `RegistrationUpload` + `v2` `wrappedRootKey` over the *same* `rootKey`, and commits atomically.
-- **Rotate Secret Key (`v2 -> v2`):** Same endpoint with fresh `secretKey`, new salt, new OPAQUE upload, and new `v2` `wrappedRootKey`. `rootKey` and all vault items remain untouched.
+- **Adding the first one (`0 -> 2`):** `PUT /kem/v1/account/password`. The client verifies the
+  current password with OPAQUE, makes a `secretKey`, computes the `v3` `authSecret`, a new
+  `RegistrationUpload` and a `v3` `wrappedRootKey` over the *same* `rootKey`, and the server stores
+  them in one write.
+- **Replacing one:** only together with the vault key, at `POST /kem/v1/account/rotation`, which
+  takes the new password records and the new sealed copy with the new key version. A password change
+  keeps the Secret Key the account has; the clients never put a new one in it.
+- **The version never goes down:** a password or address write with a lower `secretKeyVersion` than
+  the account's is `400 invalid-request`.
 
-### 3.8 Requiring a Secret Key (`require_2skd`)
+### 3.8 Requiring a Secret Key
 
-Not offered yet: there is no such server setting, and `KEMLOCK_REQUIRE_2SKD` is ignored with a warning. Once the clients can enrol a Secret Key, a setting will make `/kem/v1/accounts/register/finish` refuse a registration with `secretKeyVersion < 1`.
-
-Until then prelogin answers an unknown email with `authProtocolVersion: 1`, which is what every client registers with.
+The server binary always requires one for a new account and for a first password:
+`/kem/v1/accounts/register/finish` and `/kem/v1/account/password/first` answer `400`,
+`secret-key-required`, to `secretKeyVersion: 0`. There is no setting that turns this off, and the old
+`KEMLOCK_REQUIRE_2SKD` is ignored with a warning. Accounts made before keep working without one.
 
 ---
 
@@ -239,18 +268,47 @@ To reduce password attack surface even further:
 - Promote **Passkey + PRF** as the recommended primary sign-in & unlock method (with 2-of-3 Recovery Kit as offline backup).
 - Provide a guided flow to **remove the master password** (`DELETE /kem/v1/account/password`, requiring at least 2 registered PRF-capable passkeys + a verified Recovery Kit) so no password-derived wrap or OPAQUE record exists on the server at all.
 
+A new passkey wrap is version 2 only ([crypto.md](./crypto.md)): the server refuses a new one of
+version 1 and tells a signed-in device the version of each, so the device replaces an old one right
+after it opens the vault. It refuses a passkey answer that carries the PRF output. A first
+Recovery Kit is made with a fresh proof.
+
 ---
 
 ## 7. Security Invariants & Test Vectors
 
 All implementations (`kemlock-crypto`, `kemlock-wasm`, `kemlock-core`) MUST share deterministic test vectors in `vectors/`:
 
-1. **`sk1.json`:** Raw 16-byte keys -> formatted `KL1-...` strings, canonicalization edge cases (lowercase, spaces, `I`/`L`/`O` substitution), invalid checksums, non-zero padding bit rejection.
-2. **`2skd-wrap.json`:** Known `(password, salt, settings, secretKey, exportKey, accountId, keyVersion, rootKey, nonce)` -> exact `passwordKey`, `authSecret`, `wrapKey`, and 92-byte `v2` `wrappedRootKey`.
+1. **`sk2.json`** (and `sk1.json`): Raw keys -> formatted `KL2-...` (`KL1-...`) strings, canonicalization edge cases (lowercase, spaces, `I`/`L`/`O` substitution), invalid checksums, non-zero padding bit rejection.
+2. **`2skd-wrap-v3.json`** (and `2skd-wrap.json` for `sk1`): Known `(password, salt, settings, secretKey, exportKey, accountId, keyVersion, rootKey, nonce)` -> exact `passwordKey`, `authSecret`, `wrapKey`, and 92-byte `wrappedRootKey`.
 3. **`2skd-opaque.json`:** End-to-end OPAQUE-3DH registration & login using `authSecret`, verifying cross-implementation parity between Rust (`kemlock-crypto` / `kemlock-wasm`) and Dart (`kemlock-core`).
 4. **Negative invariants:**
    - Wrong `secretKey` with right `password` MUST fail OPAQUE authentication and MUST fail `unwrapRootWithPasswordV2`.
    - Right `secretKey` with wrong `password` MUST fail both.
    - `v1` wrap key MUST NOT open a `v2` `wrappedRootKey` (distinct `info` and `aad`).
-   - Prelogin for unknown emails MUST NOT reveal `secretKeyVersion` or `opaqueEpoch` differences from real accounts.
+   - Prelogin MUST give every email the same `secretKeyVersion`, `authProtocolVersion` and `opaqueEpoch`.
    - Downgrade from `secretKeyVersion = 1` to `0` MUST be rejected by both server and pinned clients.
+
+---
+
+## 8. Sign-ins, approvals and sessions
+
+A session token alone, taken from a device or a page, must not be enough to widen who gets into an
+account:
+
+- Approving a new device, making the first Recovery Kit, turning the web vault or sign-in requests
+  back on and removing a single sign-on link each take a fresh proof: the password, the second step
+  or a passkey, or for an account with none of these a sign-in of the last 10 minutes. A proof that
+  is wrong, expired or used is `403 proof-refused`.
+- An approved device of an account with a second step passes it before it gets tokens.
+- Password sign-ins begun and not finished are counted per address over every source. Past a daily
+  ceiling the owner and the admins are told and unknown sources wait in line; nothing is refused,
+  so the count can't lock an owner out.
+- An admin may set the longest a session lasts (`max_session_days`: off, 90 or 180 days).
+- An admin with a second step confirms admin actions with it, not with the password alone.
+- A new account or password can't use authentication protocol 2, which no client signs in with.
+- The server signs the options its passkey page takes, and the page makes no credential from any
+  other.
+- A web page keeps its vault open across a reload only with a share the server holds for it, per
+  device and session, for three minutes and one read.
+

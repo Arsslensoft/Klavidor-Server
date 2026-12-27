@@ -1,4 +1,4 @@
-// S-05: Sam names Robin as emergency contact, Robin accepts, Sam confirms with the last group of digits. Robin asks, is refused, asks
+// S-05: Sam names Robin as emergency contact, Robin accepts, Sam confirms with the hidden groups of digits. Robin asks, is refused, asks
 // again, is let in and reads the vault. Sam takes it back.
 const s = await ensure('sam', '/vault'), r = await ensure('robin', '/vault');
 const robin = st.people.robin.email, stamp = Date.now().toString(36);
@@ -11,13 +11,14 @@ await step('S-05 make a login to read later', async () => { await go(s, '/vault/
 await step('S-05 invite Robin', async () => { await go(s, '/security', 900); await click(s, 'Add a contact'); await fill(s, 'Their email', robin); await fill(s, 'Days to wait, 1 to 90', '1'); await click(s, 'Send the invitation'); await proof(s, 'sam'); await sleep(1500); const t = await tail(s, 'Emergency access', 400); if (!t.includes('Invited')) throw new Error(t); return t; });
 await step('S-05 Robin gets a mail', async () => { const m = await mail(robin, /emergency/i); return m.subject; });
 await step('S-05 Robin accepts', async () => { await go(r, '/security', 1200); await press(r, 'robin', /^Accept the invitation of sam/); const t = await tail(r, 'People who named you', 200); if (!t.includes('Waiting for them to confirm')) throw new Error(t); return t; });
-await step('S-05 Sam confirms with the last group', async () => {
-  const last = (await text(r, 9000)).match(/Group 12: \| (\d{5})/)[1];
+await step('S-05 Sam confirms with the hidden groups', async () => {
+  const theirs = await numbers(r);
   await go(s, '/vault', 300); await go(s, '/security', 900); await press(s, 'sam', /^Confirm robin/);
-  const f = s.getByLabel(/last group/i).first(); await f.waitFor({ timeout: 15000 });
-  await f.fill('00000'); await sleep(500); const wrong = (await text(s, 9000)).includes("That isn't the last group");
-  await f.fill(last); await sleep(500); await shot(s, 's05-confirm'); await s.getByRole('group', { name: /^Confirm robin/ }).getByRole('button').last().click(); await proof(s, 'sam'); await sleep(2500);
-  const t = await tail(s, 'Emergency access', 300); if (!t.includes('Confirmed') || !wrong) throw new Error('a wrong group was named: ' + wrong + ' ' + t); return t;
+  const panel = s.getByRole('group', { name: /^Confirm robin/ });
+  await compare(panel, theirs.map(() => '00000')); await sleep(500);
+  const wrong = /are not the hidden groups/.test(await panel.innerText()) && (await panel.getByRole('button', { name: 'It matches' }).isDisabled());
+  await compare(panel, theirs); await sleep(500); await shot(s, 's05-confirm'); await panel.getByRole('button', { name: 'It matches' }).click(); await proof(s, 'sam'); await sleep(2500);
+  const t = await tail(s, 'Emergency access', 300); if (!t.includes('Confirmed') || !wrong) throw new Error('wrong groups were told apart: ' + wrong + ' ' + t); return t;
 });
 const ask = async () => { await go(r, '/vault', 300); await go(r, '/security', 900); await press(r, 'robin', /^Ask sam.* for access/); return tail(r, 'People who named you', 200); };
 await step('S-05 Robin asks, Sam is told and refuses', async () => { await ask(); const m = await mail(st.people.sam.email, /access|emergency/i); await go(s, '/vault', 300); await go(s, '/security', 900); await press(s, 'sam', /^Refuse the request of robin/); return m.subject + ' // ' + (await tail(s, 'Emergency access', 250)); });

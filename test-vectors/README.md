@@ -43,6 +43,9 @@ carries the bytes, and the check is to open them and to re-seal with the nonce t
 
 | `space-names.json` | Names of a space, a collection and a group sealed as `kem1` envelopes under the space key's `kemlock/v1/space-name` child: the name key, the aad, the ciphertext, a rename under one key version and a second key version |
 | `rotation.json` | Rotating the root key: an item opened under the old item-wrap key and sealed again under a fresh item key at revision + 1 (old and new envelopes, wraps and aads), a Send moved to the new item-wrap key, the password and PRF wraps of the new root key at the new key version, and the new key pair, its bundle and the old pair sealed under the new user key |
+| `prf-wrap-v2.json` | The passkey PRF wrap, version 2: the wrap key from the PRF output and the Secret Key, aad, wrapped root key |
+| `secret-key-copy.json` | The sealed copy of the Secret Key: user key, child key, aad, the 60 sealed bytes and the key's `KL2-` text |
+| `send-v2.json` | Sends with a password, format 2: the Argon2id output, the proof the server is given, the payload key from the link key and the password, the sealed payload, meta and link key, a KMA1 file and the link with its format |
 
 `SHA256SUMS` lists the files in `sha256sum -c` format.
 

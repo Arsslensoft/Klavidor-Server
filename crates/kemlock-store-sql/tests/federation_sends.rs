@@ -192,11 +192,14 @@ async fn a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store: &Sql
     at_home.disabled = true;
     at_home.max_access = Some(3);
     at_home.access_count = 1;
+    // The account replaced its keys: the link key is wrapped anew.
+    at_home.sealed_key = vec![7; 64];
     assert_eq!(
         store.apply_replicated_send(home, &at_home).await,
         Ok(SendApply::Updated)
     );
     let held = store.send_row(copied.id).await.expect("row").expect("held");
+    assert_eq!(held.sealed_key, at_home.sealed_key);
     assert!(held.disabled);
     assert_eq!(held.max_access, Some(3));
     assert_eq!(held.revised_at, MADE + Duration::hours(2));
@@ -251,6 +254,7 @@ async fn only_the_server_a_copy_came_from_can_change_it(store: &SqlStore) {
     // A copy from `home`, and a Send made here.
     let mut copied = note(user);
     copied.password = Some(kemlock_domain::sends::SendPassword {
+        format: Default::default(),
         salt: vec![4; 32],
         hash: vec![5; 32],
     });
@@ -292,6 +296,26 @@ async fn only_the_server_a_copy_came_from_can_change_it(store: &SqlStore) {
             "and nothing else changed"
         );
     }
+
+    // A limited Send is opened at its home only: a server that never was its home can't use
+    // its views up.
+    let mut limited = note(user);
+    limited.max_access = Some(3);
+    SendRepo::add_send(store, &limited)
+        .await
+        .expect("limited send");
+    let mut claimed = limited.clone();
+    claimed.access_count = 3;
+    assert_eq!(
+        store.apply_replicated_send(other, &claimed).await,
+        Ok(SendApply::Unchanged)
+    );
+    let held = store
+        .send_row(limited.id)
+        .await
+        .expect("row")
+        .expect("held");
+    assert_eq!(held.access_count, 0);
 
     // After a promotion the new home is another server than the one the copy came from, and
     // its revision is taken.

@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { expectAccessible, freshCode, watchForCspProblems } from './helpers';
+import { saveSheet } from './signin';
 import { ADMIN, readState, saveState } from './state';
 
 // The canvas's first-run journey: SetupCode, SetupAdmin, SetupTwoStep, SetupServer, SetupDone.
@@ -32,6 +33,13 @@ test('first-run setup, from the setup code to a ready server', async ({ page }) 
   await page.getByLabel('Master password', { exact: true }).fill(ADMIN.password);
   await page.getByLabel('Type it again').fill(ADMIN.password);
   await page.getByRole('button', { name: 'Make my account' }).click();
+
+  // The emergency sheet: the Secret Key is written down, and its end typed, before anything is made.
+  await expect(page.getByRole('heading', { name: 'Your emergency sheet' })).toBeVisible();
+  await expectAccessible(page);
+  const secretKey = await saveSheet(page);
+  expect(secretKey).toMatch(/^KL2(-[0-9A-Z]{5}){11}$/);
+  saveState({ secretKey });
 
   // Two-step login: scan, or type the key; the test types it and computes the code.
   await expect(page).toHaveURL(/\/setup\/two-step$/, { timeout: 90_000 });

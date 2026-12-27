@@ -17,9 +17,11 @@ use kemlock_crypto::{
     password_wrap, private_keys, recovery_kit,
     rotation::{self, ResealedItem, ResealedSend},
     sealed_box::{self, context},
+    secret_key_copy,
     send::Kind,
     sig::{SigSigningKey, SigSuite},
     sig1::context::MANIFEST,
+    sk2::SECRET_KEY_LEN as SECRET_KEY_V2_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -27,7 +29,7 @@ use crate::{
     chain::{LOCAL_KIND, LOCAL_STORE_LABEL, local_id},
     error::Error,
     kit::{MadeKit, PIECES, THRESHOLD},
-    session::{SealedItemRef, Session},
+    session::{PreviousKeys, SealedItemRef, Session},
 };
 
 /// A rotation that has been started and not yet committed.
@@ -36,6 +38,8 @@ pub(crate) struct Pending {
     item_wrap: SecretKey,
     private: (kx1::PrivateKey, SigSigningKey),
     key_version: u32,
+    /// The Secret Key the new root key was wrapped under, when it was.
+    secret_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// What the server stores of the new keys, and the fingerprint to show.
@@ -129,6 +133,7 @@ impl Session {
             item_wrap,
             private: (kx_private, sig_private),
             key_version: new_version,
+            secret_key: None,
         });
         Ok(started)
     }
@@ -217,6 +222,9 @@ impl Session {
         export: u32,
     ) -> Result<Vec<u8>, Error> {
         let account_id = self.unlocked()?.account_id;
+        if self.unlocked()?.secret_key.is_some() {
+            return Err(Error::Invalid);
+        }
         let master_key = self.master(master)?;
         let export_key = self.export(export)?;
         let pending = self.pending()?;
@@ -242,6 +250,15 @@ impl Session {
         export: u32,
     ) -> Result<Vec<u8>, Error> {
         let account_id = self.unlocked()?.account_id;
+        // An `sk1` wrap for an account on an `sk2` key would weaken it.
+        if self
+            .unlocked()?
+            .secret_key
+            .as_ref()
+            .is_some_and(|held| held.len() == SECRET_KEY_V2_LEN)
+        {
+            return Err(Error::Invalid);
+        }
         let pk = self.master(password_key)?;
         let sk = self.secret_key(secret_key)?;
         let export_key = self.export(export)?;
@@ -254,13 +271,79 @@ impl Session {
             &account_id,
             pending.key_version,
         )?;
+        let used = Zeroizing::new(sk.as_bytes().to_vec());
+        self.pending.as_mut().ok_or(Error::Invalid)?.secret_key = Some(used);
         self.release(password_key);
         self.release(export);
         Ok(wrapped)
     }
 
+    /// The new root key wrapped under a `v3` (`sk2` 2SKD) `password_key`, `secret_key` and OPAQUE
+    /// `export` key at the new key version. The Secret Key may be a new one. Consumes
+    /// `password_key` and `export` on success.
+    pub(crate) fn rotation_wrap_password_v3(
+        &mut self,
+        password_key: u32,
+        secret_key: u32,
+        export: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let account_id = self.unlocked()?.account_id;
+        let pk = self.master(password_key)?;
+        let sk = self.secret_key_v2(secret_key)?;
+        let export_key = self.export(export)?;
+        let pending = self.pending()?;
+        let wrapped = password_wrap::seal_v3(
+            &pk,
+            sk.as_bytes(),
+            &export_key,
+            &pending.root,
+            &account_id,
+            pending.key_version,
+        )?;
+        let used = Zeroizing::new(sk.as_bytes().to_vec());
+        self.pending.as_mut().ok_or(Error::Invalid)?.secret_key = Some(used);
+        self.release(password_key);
+        self.release(export);
+        Ok(wrapped)
+    }
+
+    /// The server's copy of the Secret Key under the new keys: `(sealed, key version)`.
+    pub(crate) fn rotation_secret_key_copy_seal(
+        &self,
+        secret_key: u32,
+    ) -> Result<(Vec<u8>, u32), Error> {
+        let account_id = self.unlocked()?.account_id;
+        let sk = self.secret_key_v2(secret_key)?;
+        let pending = self.pending()?;
+        let sealed = secret_key_copy::seal(&pending.root, &sk, &account_id, pending.key_version)?;
+        Ok((sealed, pending.key_version))
+    }
+
+    /// The new root key wrapped under a passkey's PRF output and the Secret Key (version 2), at
+    /// the new key version: `(wrap, key version)`.
+    pub(crate) fn rotation_prf_wrap_v2(
+        &self,
+        prf: &[u8],
+        credential_id: &[u8],
+        secret_key: u32,
+    ) -> Result<(Vec<u8>, u32), Error> {
+        let account_id = self.unlocked()?.account_id;
+        let sk = self.secret_key_v2(secret_key)?;
+        let pending = self.pending()?;
+        let wrapped = kemlock_crypto::prf_wrap::seal_v2(
+            prf_output(prf)?,
+            &sk,
+            credential_id,
+            &pending.root,
+            &account_id,
+            pending.key_version,
+        )?;
+        Ok((wrapped, pending.key_version))
+    }
+
     /// The new root key wrapped under a passkey's PRF output and credential id, at the new key
-    /// version: `(wrap, key version)`.
+    /// version: `(wrap, key version)`. Version 1: tests only.
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) fn rotation_prf_wrap(
         &self,
         prf: &[u8],
@@ -354,8 +437,9 @@ impl Session {
     }
 
     /// Makes the new keys the account's: the root key, the `item-wrap` key, the private keys and
-    /// the key version. The old private keys are dropped; the space and collection keys already
-    /// opened stay. Returns the key version and the new fingerprint.
+    /// the key version. The old private keys are kept until the spaces have moved to the new ones
+    /// (`previous_keys_forget`); the space and collection keys already opened stay. Returns the
+    /// key version and the new fingerprint.
     pub(crate) fn rotation_commit(&mut self) -> Result<(u32, String), Error> {
         // Everything that can fail is done before anything is taken: a failure leaves the rotation
         // pending and the old private keys where they are.
@@ -382,8 +466,14 @@ impl Session {
         }
         unlocked.root = pending.root;
         unlocked.item_wrap = pending.item_wrap;
-        unlocked.private = Some(pending.private);
+        unlocked.previous = unlocked
+            .private
+            .replace(pending.private)
+            .map(|(kx, sig)| PreviousKeys { kx, sig });
         unlocked.key_version = pending.key_version;
+        if pending.secret_key.is_some() {
+            unlocked.secret_key = pending.secret_key;
+        }
         let key_version = unlocked.key_version;
         Ok((key_version, fingerprint))
     }

@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { describeError } from '@/lib/errors';
 import type { Placement, PlacementServer } from '@/api/placement';
 import { Button } from '@/ui/Button';

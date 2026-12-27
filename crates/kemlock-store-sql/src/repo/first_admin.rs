@@ -9,7 +9,7 @@ use crate::store::SqlStore;
 use crate::tables::{settings, users};
 use kemlock_app::FirstAdminRepo;
 use kemlock_app::ports::StoreError;
-use kemlock_domain::{User, UserId, UserResilience};
+use kemlock_domain::{SecretKeyCopy, User, UserId, UserResilience};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 use uuid::Uuid;
@@ -39,7 +39,7 @@ async fn marked_account<C: ConnectionTrait>(db: &C) -> Result<Option<Uuid>, Stor
 
 impl FirstAdminRepo for SqlStore {
     async fn insert_first_admin(&self, user: &User) -> Result<(), StoreError> {
-        self.insert_first_admin_with_resilience(user, UserResilience::default())
+        self.insert_first_admin_with_resilience(user, UserResilience::default(), None)
             .await
     }
 
@@ -47,6 +47,7 @@ impl FirstAdminRepo for SqlStore {
         &self,
         user: &User,
         resilience: UserResilience,
+        copy: Option<&SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
@@ -65,10 +66,16 @@ impl FirstAdminRepo for SqlStore {
             .exec(&txn)
             .await
             .store()?;
-            users::Entity::insert(users::active_with_resilience(user, resilience))
-                .exec(&txn)
-                .await
-                .store()?;
+            super::users::release_address(&txn, self.origin(), &user.email, user.id).await?;
+            users::Entity::insert(users::active_with_resilience(
+                user,
+                resilience,
+                copy,
+                self.columns(),
+            )?)
+            .exec(&txn)
+            .await
+            .store()?;
             crate::tables::account_bundles::record(
                 &txn,
                 user.id.0,
@@ -78,6 +85,7 @@ impl FirstAdminRepo for SqlStore {
                 user.updated_at,
             )
             .await?;
+            super::users::sign_from_the_start(&txn, user, resilience).await?;
             Ok::<(), StoreError>(())
         }
         .await;

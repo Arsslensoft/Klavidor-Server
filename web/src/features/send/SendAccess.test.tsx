@@ -52,6 +52,35 @@ const access = (kind: 'text' | 'file', payload: string): AccessDto => ({
 describe('SendAccess', () => {
   beforeEach(() => resetFakeCrypto());
 
+  it('says a link that lost its last part is incomplete, and asks for no password', async () => {
+    const open = vi.fn(async (): Promise<AccessDto> => {
+      throw new ApiError(401, {
+        type: 'urn:kemlock:problem:send-password-required',
+        title: 'x',
+        status: 401,
+        format: 2,
+      } as never);
+    });
+    renderWithIntl(
+      <SendAccess link={{ accessId: ACCESS_ID, key: 'A'.repeat(43) }} deps={{ access: { open, file: vi.fn() }, crypto }} />,
+    );
+    expect(await screen.findByRole('heading', { name: 'This link is incomplete' })).toBeInTheDocument();
+    expect(screen.getByText('Ask for it again.')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
+  });
+
+  it('says a link with a part it does not know is from a newer version', async () => {
+    const open = vi.fn();
+    renderWithIntl(
+      <SendAccess
+        link={{ accessId: ACCESS_ID, key: 'A'.repeat(43), format: 'newer' }}
+        deps={{ access: { open, file: vi.fn() }, crypto }}
+      />,
+    );
+    expect(await screen.findByRole('heading', { name: 'This link is from a newer version' })).toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('shows a note opened with the key from the link', async () => {
     const { key, payload } = await sealed('text', { name: 'Door code', text: '4 7 1 9' });
     const deps: RecipientDeps = {

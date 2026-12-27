@@ -9,13 +9,16 @@
 
 mod common;
 
-use common::{external, file, memory, unique_email, user};
+use common::{device, draft, external, file, memory, put, unique_email, user};
 use kemlock_app::emergency::EmergencyRepo;
-use kemlock_app::ports::{StoreError, UserRepo};
+use kemlock_app::ports::{DeviceRepo, FirstCopy, ItemStore, StoreError, UserRepo};
 use kemlock_app::profile::ProfileRepo;
-use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo};
+use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo, SsoSession};
 use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, GrantId};
-use kemlock_domain::{Email, EmailChange, KdfParams, User, UserId, UserResilience};
+use kemlock_domain::{
+    CopyChange, Device, Email, EmailChange, ItemId, KdfParams, Owner, SecretKeyCopy, User, UserId,
+    UserResilience,
+};
 use kemlock_store_sql::SqlStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -52,6 +55,7 @@ fn change(user: UserId, new_email: &str, token_hash: [u8; 32]) -> EmailChange {
         opaque_epoch: Some(1),
         auth_protocol_version: Some(1),
         secret_key_version: Some(0),
+        sealed_secret_key: None,
         requested_at: T0,
         expires_at: T0 + EmailChange::LIFETIME,
     }
@@ -163,6 +167,39 @@ fn with_new_records(before: &User, byte: u8, new_stamp: bool) -> User {
     }
 }
 
+/// An account that had no password, given one with a Secret Key, takes signed writes only for its
+/// vault from then on, unless it holds an item nobody signed.
+async fn a_first_secret_key_signs_from_the_start(store: &SqlStore) {
+    for holds_unsigned in [false, true] {
+        let mut account = user(&unique_email("first-key"));
+        account.opaque_record = None;
+        account.wrapped_root_key = Vec::new();
+        UserRepo::insert(store, &account)
+            .await
+            .expect("insert user");
+        let owner = Owner::User(account.id);
+        if holds_unsigned {
+            put(store, draft(ItemId::random(), owner, None, 1)).await;
+        }
+        let before = read(store, account.id).await;
+        let after = with_new_records(&before, 9, true);
+        let resilience = UserResilience {
+            secret_key_version: 2,
+            ..store.resilience(account.id).await.expect("read")
+        };
+        assert_eq!(
+            store
+                .replace_credentials_and_resilience(&before, &after, resilience, &CopyChange::Keep)
+                .await,
+            Ok(true)
+        );
+        assert_eq!(
+            ItemStore::signed_writes_required(store, owner).await,
+            Ok(!holds_unsigned)
+        );
+    }
+}
+
 async fn replacing_credentials(store: &SqlStore) {
     let sam = account(store, "replace-sam").await;
     let before = read(store, sam).await;
@@ -257,7 +294,12 @@ async fn replacing_credentials(store: &SqlStore) {
     };
     let (toggle_res, replace_res) = tokio::join!(
         UserRepo::set_allow_web_vault(store, pat, false),
-        store.replace_credentials_and_resilience(&held_pat, &upgraded, stale_res),
+        store.replace_credentials_and_resilience(
+            &held_pat,
+            &upgraded,
+            stale_res,
+            &CopyChange::Keep
+        ),
     );
     assert_eq!(toggle_res, Ok(true));
     assert_eq!(replace_res, Ok(true));
@@ -610,6 +652,99 @@ async fn applying_credential_versions_and_refusing_stale(store: &SqlStore) {
     assert_eq!(read(store, bob).await, bob_before);
 }
 
+async fn secret_key_copies(store: &SqlStore) {
+    store.set_column_seal(kemlock_crypto::seal::ServerSeal::new(&[1; 32]));
+    let lee = account(store, "copy-lee").await;
+    assert_eq!(store.sealed_secret_key(lee).await, Ok(None));
+    let copy = SecretKeyCopy {
+        sealed: vec![7; 60],
+        key_version: 1,
+    };
+    // A first copy is written once: the same one again is no change, another one doesn't replace it.
+    let other = SecretKeyCopy {
+        sealed: vec![9; 60],
+        key_version: 1,
+    };
+    assert_eq!(
+        store.set_first_sealed_secret_key(lee, &copy).await,
+        Ok(FirstCopy::Stored)
+    );
+    assert_eq!(
+        store.set_first_sealed_secret_key(lee, &copy).await,
+        Ok(FirstCopy::Held)
+    );
+    assert_eq!(
+        store.set_first_sealed_secret_key(lee, &other).await,
+        Ok(FirstCopy::Other)
+    );
+    assert_eq!(store.sealed_secret_key(lee).await, Ok(Some(copy.clone())));
+    // One for a key version the account hasn't got is refused, as one for a version it has left.
+    let rekeyed = SecretKeyCopy {
+        key_version: 2,
+        ..other.clone()
+    };
+    assert_eq!(
+        store.set_first_sealed_secret_key(lee, &rekeyed).await,
+        Err(StoreError::StaleKeyVersion { current: 1 })
+    );
+    assert_eq!(
+        store.set_sealed_secret_key(lee, &rekeyed).await,
+        Err(StoreError::StaleKeyVersion { current: 1 })
+    );
+    assert_eq!(store.sealed_secret_key(lee).await, Ok(Some(copy.clone())));
+    store
+        .set_sealed_secret_key(lee, &copy)
+        .await
+        .expect("replaces the copy");
+    assert_eq!(store.sealed_secret_key(lee).await, Ok(Some(copy.clone())));
+
+    // A change of address that brings a copy stores it with the address.
+    let token_hash = hash();
+    let pending = EmailChange {
+        sealed_secret_key: Some(vec![8; 60]),
+        secret_key_version: Some(2),
+        ..change(lee, &unique_email("copy-new"), token_hash)
+    };
+    store.put_email_change(&pending).await.expect("stores");
+    let before = read(store, lee).await;
+    let after = User {
+        email: pending.email.clone(),
+        ..with_new_records(&before, 6, true)
+    };
+    assert_eq!(
+        store.apply_email_change(&pending, &before, &after).await,
+        Ok(true)
+    );
+    assert_eq!(
+        store.sealed_secret_key(lee).await,
+        Ok(Some(SecretKeyCopy {
+            sealed: vec![8; 60],
+            key_version: 1,
+        }))
+    );
+    // The pass over what is still stored plain leaves a sealed copy as it is.
+    store.seal_columns().await.expect("seals");
+    assert_eq!(
+        store.sealed_secret_key(lee).await,
+        Ok(Some(SecretKeyCopy {
+            sealed: vec![8; 60],
+            key_version: 1,
+        }))
+    );
+
+    // A password write drops it with the Secret Key it was a copy of.
+    let held = read(store, lee).await;
+    let next = with_new_records(&held, 5, true);
+    let resilience = UserRepo::resilience(store, lee).await.expect("reads");
+    assert_eq!(
+        store
+            .replace_credentials_and_resilience(&held, &next, resilience, &CopyChange::Drop)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(store.sealed_secret_key(lee).await, Ok(None));
+}
+
 async fn sso(store: &SqlStore) {
     let ada = account(store, "sso-ada").await;
     let bob = account(store, "sso-bob").await;
@@ -632,6 +767,214 @@ async fn sso(store: &SqlStore) {
 
     assert_eq!(store.has_sso_identity(ada).await, Ok(true));
     assert_eq!(store.has_sso_identity(bob).await, Ok(false), "only hers");
+
+    // A removed link is remembered for that account, told of once a day, until it is allowed
+    // again.
+    let issuer = format!("https://idp.example.org/{}", Uuid::new_v4().simple());
+    let other = SsoIdentity {
+        issuer: issuer.clone(),
+        subject: "sub-bob".to_owned(),
+        user: bob,
+        email: "bob@example.org".to_owned(),
+        linked_at: T0,
+        last_login_at: T0,
+        confirmed: true,
+    };
+    SsoIdentityRepo::insert_identity(store, &other)
+        .await
+        .expect("links");
+    assert_eq!(
+        store
+            .removed_issuer_tried(bob, &issuer, "sub-new", T0)
+            .await,
+        Ok(None)
+    );
+    // One device the link signed in, one that device approved, and one of neither.
+    let signed_in = |name: &str| Device {
+        dpop_jkt: Some(format!("{name}-{}", Uuid::new_v4().simple())),
+        ..device(bob, name, T0)
+    };
+    let (linked, approved, apart) = (
+        signed_in("linked"),
+        signed_in("approved"),
+        signed_in("apart"),
+    );
+    for each in [&linked, &approved, &apart] {
+        DeviceRepo::register(store, each).await.expect("registers");
+    }
+    store
+        .set_approved_by(approved.id, Some(linked.id))
+        .await
+        .expect("approved");
+    // `DeviceRepo` has a method of the same name.
+    SsoIdentityRepo::record_sso_session(
+        store,
+        &SsoSession {
+            device: linked.id,
+            user: bob,
+            issuer: issuer.clone(),
+            subject: "sub-bob".to_owned(),
+            session_id: None,
+            started_at: T0,
+        },
+    )
+    .await
+    .expect("records");
+    // Bob's account has a password, so this isn't its only way in.
+    let mut ended = store
+        .remove_identity(bob, &issuer, "sub-bob", T0)
+        .await
+        .expect("removes");
+    ended.sort();
+    let mut both = vec![linked.id, approved.id];
+    both.sort();
+    assert_eq!(ended, both);
+    let left = DeviceRepo::list(store, bob).await.expect("devices");
+    let keyed: Vec<_> = (left.iter())
+        .filter(|each| each.dpop_jkt.is_some())
+        .map(|each| each.id)
+        .collect();
+    assert_eq!(keyed, vec![apart.id], "the others are signed out");
+    let removed = store.removed_identities(bob).await.expect("reads");
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].email, "bob@example.org");
+    let by = issuer.as_str();
+    let tried = move |at| store.removed_issuer_tried(bob, by, "sub-new", at);
+    assert_eq!(tried(T0).await, Ok(Some(true)));
+    assert_eq!(tried(T0 + time::Duration::HOUR).await, Ok(Some(false)));
+    assert_eq!(tried(T0 + time::Duration::DAY).await, Ok(Some(true)));
+    assert_eq!(
+        store
+            .removed_issuer_tried(ada, &issuer, "sub-new", T0)
+            .await,
+        Ok(None),
+        "only his"
+    );
+    // No session is written for a sign-in that was under way as its link was removed, nor for
+    // another subject of that provider that isn't linked.
+    let started = |subject: &str| SsoSession {
+        device: apart.id,
+        user: bob,
+        issuer: issuer.clone(),
+        subject: subject.to_owned(),
+        session_id: None,
+        started_at: T0,
+    };
+    for subject in ["sub-bob", "sub-bob-made-again"] {
+        assert_eq!(
+            SsoIdentityRepo::record_sso_session(store, &started(subject)).await,
+            Err(StoreError::SignInRemoved),
+            "{subject}"
+        );
+    }
+    // One of the same provider that is still linked signs in.
+    let still = SsoIdentity {
+        subject: "sub-bob-still".to_owned(),
+        ..other.clone()
+    };
+    SsoIdentityRepo::insert_identity(store, &still)
+        .await
+        .expect("links");
+    assert_eq!(
+        DeviceRepo::record_sso_session(store, &started("sub-bob-still")).await,
+        Ok(())
+    );
+    assert_eq!(
+        store.allow_identity_again(bob, &issuer, "sub-bob").await,
+        Ok(true)
+    );
+    assert_eq!(store.removed_identities(bob).await, Ok(Vec::new()));
+    assert_eq!(
+        store.allow_identity_again(bob, &issuer, "sub-bob").await,
+        Ok(false)
+    );
+    // Until the allowed one has signed in, it is the only one of the provider let in.
+    let other_one = store
+        .removed_issuer_tried(bob, &issuer, "sub-new", T0)
+        .await;
+    assert!(matches!(other_one, Ok(Some(_))), "{other_one:?}");
+    assert_eq!(
+        SsoIdentityRepo::record_sso_session(store, &started("sub-bob")).await,
+        Ok(())
+    );
+    assert_eq!(
+        store
+            .removed_issuer_tried(bob, &issuer, "sub-new", T0)
+            .await,
+        Ok(None),
+        "the removal is settled"
+    );
+
+    // Two of one provider removed: allowing one lets that one through and not the other.
+    for subject in ["sub-bob", "sub-bob-still"] {
+        if subject == "sub-bob" {
+            SsoIdentityRepo::insert_identity(
+                store,
+                &SsoIdentity {
+                    subject: subject.to_owned(),
+                    ..other.clone()
+                },
+            )
+            .await
+            .expect("links");
+        }
+        store
+            .remove_identity(bob, &issuer, subject, T0)
+            .await
+            .expect("removes");
+    }
+    assert_eq!(
+        store.allow_identity_again(bob, &issuer, "sub-bob").await,
+        Ok(true)
+    );
+    let left = store.removed_identities(bob).await.expect("reads");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].subject, "sub-bob-still");
+    assert_eq!(
+        store
+            .removed_issuer_tried(bob, &issuer, "sub-bob", T0)
+            .await,
+        Ok(None),
+        "the allowed one"
+    );
+    for subject in ["sub-bob-still", "sub-new"] {
+        let tried = store.removed_issuer_tried(bob, &issuer, subject, T0).await;
+        assert!(matches!(tried, Ok(Some(_))), "{subject}: {tried:?}");
+    }
+    assert_eq!(
+        DeviceRepo::record_sso_session(store, &started("sub-bob")).await,
+        Ok(())
+    );
+    assert_eq!(
+        DeviceRepo::record_sso_session(store, &started("sub-bob-still")).await,
+        Err(StoreError::SignInRemoved)
+    );
+
+    // Without a password or a passkey the only link stays: it is the way in.
+    let mut only = user(&unique_email("sso-only"));
+    only.opaque_record = None;
+    only.wrapped_root_key = Vec::new();
+    UserRepo::insert(store, &only).await.expect("insert user");
+    let by_provider = SsoIdentity {
+        issuer: format!("https://idp.example.org/{}", Uuid::new_v4().simple()),
+        subject: "sub-only".to_owned(),
+        user: only.id,
+        email: only.email.as_str().to_owned(),
+        linked_at: T0,
+        last_login_at: T0,
+        confirmed: true,
+    };
+    SsoIdentityRepo::insert_identity(store, &by_provider)
+        .await
+        .expect("links");
+    assert_eq!(
+        store
+            .remove_identity(only.id, &by_provider.issuer, "sub-only", T0)
+            .await,
+        Err(StoreError::LastWayIn)
+    );
+    assert_eq!(store.has_sso_identity(only.id).await, Ok(true));
+    assert_eq!(store.removed_identities(only.id).await, Ok(Vec::new()));
 }
 
 #[tokio::test]
@@ -640,9 +983,11 @@ async fn sqlite_in_memory() {
     changes(&store).await;
     cascade(&store).await;
     replacing_credentials(&store).await;
+    a_first_secret_key_signs_from_the_start(&store).await;
     applying_an_address(&store).await;
     applying_a_taken_address(&store).await;
     applying_credential_versions_and_refusing_stale(&store).await;
+    secret_key_copies(&store).await;
     sso(&store).await;
 }
 
@@ -652,9 +997,11 @@ async fn sqlite_in_a_file() {
     changes(&store).await;
     cascade(&store).await;
     replacing_credentials(&store).await;
+    a_first_secret_key_signs_from_the_start(&store).await;
     applying_an_address(&store).await;
     applying_a_taken_address(&store).await;
     applying_credential_versions_and_refusing_stale(&store).await;
+    secret_key_copies(&store).await;
     sso(&store).await;
 }
 
@@ -664,8 +1011,10 @@ async fn postgres_when_configured() {
         changes(&store).await;
         cascade(&store).await;
         replacing_credentials(&store).await;
+        a_first_secret_key_signs_from_the_start(&store).await;
         applying_an_address(&store).await;
         applying_a_taken_address(&store).await;
+        secret_key_copies(&store).await;
         sso(&store).await;
     }
 }
@@ -676,8 +1025,10 @@ async fn mysql_when_configured() {
         changes(&store).await;
         cascade(&store).await;
         replacing_credentials(&store).await;
+        a_first_secret_key_signs_from_the_start(&store).await;
         applying_an_address(&store).await;
         applying_a_taken_address(&store).await;
+        secret_key_copies(&store).await;
         sso(&store).await;
     }
 }

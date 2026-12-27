@@ -39,6 +39,7 @@ use crate::signed::Signed;
 use crate::spaces::SpaceMirror;
 use crate::tagsync::TagSync;
 use crate::writes;
+use kemlock_app::federation_view::BoxFut;
 use kemlock_app::ports::StoreError;
 use kemlock_crypto::sig::SigPublicKey;
 #[cfg(test)]
@@ -209,6 +210,12 @@ pub struct Replica<S> {
     partials: Mutex<HashMap<(ServerId, Owner, BlobId), Partial>>,
     /// The largest file this server takes from anyone, where it has a limit for uploads.
     largest_file: Option<LargestFile>,
+    /// What an owner's attachments may add up to here, where this server limits it.
+    attachment_quota: Option<AttachmentQuota>,
+    /// Whether this server has room to take more from its peers, where it says.
+    room: Option<Room>,
+    /// Whether an account may keep so many bytes more in files, where this server limits that.
+    account_room: Option<AccountRoom>,
     /// Told of a vault some of whose changes just arrived from a peer.
     on_arrival: Option<OnArrival>,
     /// The bytes of files taken back from each peer in the hour that started at the instant.
@@ -223,13 +230,16 @@ impl<S> std::fmt::Debug for Replica<S> {
     }
 }
 
-/// The most bytes of files taken back from one peer in an hour: a server that was taken off a
-/// vault and goes on offering files can't fill the disk.
+/// The most bytes of files taken from one peer in an hour, copying or taking back: a server that
+/// goes on offering files can't fill the disk.
 const TAKE_BACK_PER_HOUR: u64 = 2 << 30;
 const TAKE_BACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 type LargestFile = Box<dyn Fn() -> u64 + Send + Sync>;
+type AttachmentQuota = Box<dyn Fn(Owner) -> Option<u64> + Send + Sync>;
 type OnArrival = Box<dyn Fn(Owner) + Send + Sync>;
+type Room = Box<dyn Fn() -> bool + Send + Sync>;
+type AccountRoom = Box<dyn Fn(Owner, u64) -> BoxFut<'static, bool> + Send + Sync>;
 
 fn error_response(e: &FedError) -> Response {
     match e {
@@ -309,6 +319,9 @@ impl<S: FedStore> Replica<S> {
             notes: Mutex::default(),
             partials: Mutex::default(),
             largest_file: None,
+            attachment_quota: None,
+            room: None,
+            account_room: None,
             on_arrival: None,
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
@@ -379,8 +392,53 @@ impl<S: FedStore> Replica<S> {
         self
     }
 
-    /// The largest file this server accepts as it stands now, so no larger one is taken back
-    /// from a peer.
+    /// What an owner's attachments may add up to on this server as it stands now, so files a
+    /// peer lists count like uploads.
+    pub fn with_attachment_quota(
+        mut self,
+        quota: impl Fn(Owner) -> Option<u64> + Send + Sync + 'static,
+    ) -> Replica<S> {
+        self.attachment_quota = Some(Box::new(quota));
+        self
+    }
+
+    /// Whether this server has room for more, asked before anything of a peer is copied.
+    pub fn with_room(mut self, room: impl Fn() -> bool + Send + Sync + 'static) -> Replica<S> {
+        self.room = Some(Box::new(room));
+        self
+    }
+
+    /// Whether the account that answers for an owner may keep a new file of so many bytes,
+    /// asked of each file a peer lists, beside the limit on its attachments.
+    pub fn with_account_room(
+        mut self,
+        room: impl Fn(Owner, u64) -> BoxFut<'static, bool> + Send + Sync + 'static,
+    ) -> Replica<S> {
+        self.account_room = Some(Box::new(room));
+        self
+    }
+
+    pub(crate) async fn account_takes(&self, owner: Owner, bytes: u64) -> bool {
+        match &self.account_room {
+            Some(room) => room(owner, bytes).await,
+            None => true,
+        }
+    }
+
+    /// The one answer to whether data of a peer may still be stored here. While it is no,
+    /// copying of items and files waits, and goes on from where it stopped at a later visit.
+    pub(crate) fn may_store_peer_data(&self) -> bool {
+        self.room.as_ref().is_none_or(|room| room())
+    }
+
+    pub(crate) fn attachment_quota(&self, owner: Owner) -> Option<u64> {
+        self.attachment_quota
+            .as_ref()
+            .and_then(|quota| quota(owner))
+    }
+
+    /// The largest file this server accepts as it stands now, so no larger one is taken from a
+    /// peer.
     pub fn with_largest_file(
         mut self,
         largest: impl Fn() -> u64 + Send + Sync + 'static,
@@ -415,7 +473,7 @@ impl<S: FedStore> Replica<S> {
             .map_or(u64::MAX, |largest| largest())
     }
 
-    /// Counts `bytes` of files about to be taken back from `peer` against this hour's share, or
+    /// Counts `bytes` of files about to be taken from `peer` against this hour's share, or
     /// says there is not that much left. Asked and counted in one step, so two takes that run at
     /// once can't both fit into the same room.
     pub(crate) fn reserve_taken(&self, peer: ServerId, bytes: u64) -> bool {
@@ -1084,6 +1142,21 @@ impl<S: FedStore> Replica<S> {
         if !past.is_empty()
             && let Ok(record) = change::open_with_past_keys(envelope, &past)
         {
+            // The record's date is its signer's word, so, as for an account's replaced keys, it
+            // is also held against the origin's other changes: a later number can't be dated
+            // before an earlier one.
+            if let Some((seq, hlc)) = self.store.newest_change_of(record.change.origin).await?
+                && record.change.seq > seq
+                && record
+                    .change
+                    .hlc
+                    .millis()
+                    .saturating_add(change::MAX_FUTURE_MS)
+                    < hlc.millis()
+            {
+                tracing::warn!(%origin, "a change signed with a replaced key and dated before an earlier change of its origin was left out");
+                return Ok(Err(false));
+            }
             return Ok(Ok(record));
         }
         tracing::warn!(%origin, error = %failure, "a change that can't be verified was left out");
@@ -2128,6 +2201,58 @@ mod tests {
         let report = t.b.pull(&mut channel, a, t.vault).await.expect("pull");
         assert_eq!((report.counts.applied, report.counts.refused), (0, 1));
         assert_eq!(t.b.store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_key_cannot_date_a_new_change_before_the_origins_earlier_ones() {
+        let t = two().await;
+        let a = t.a.server_id();
+        let now = crate::session::unix_now();
+        let item = ItemId::random();
+        t.a.store
+            .put(draft(item, t.vault, None, 1, (now - 20_000) * 1000))
+            .expect("put");
+        let old = t.a.identity().public.as_bytes().to_vec();
+        let new =
+            crate::crypto::sign_public(&sig1::SigningKey::from_bytes(&[9; 64])).expect("a key");
+        t.b.store
+            .set_peer_identity(a, new.as_bytes())
+            .await
+            .expect("pinned");
+        t.b.store
+            .push_past_key(a, &old, now - 10_000)
+            .await
+            .expect("kept");
+        let mut channel = Direct {
+            remote: &t.a,
+            caller: t.b.server_id(),
+        };
+        let report = t.b.pull(&mut channel, a, t.vault).await.expect("pull");
+        assert_eq!((report.counts.applied, report.counts.refused), (1, 0));
+
+        // The old key signs a change numbered after that one and dated long before it.
+        let entry =
+            t.a.store
+                .export_items(t.vault, &[item])
+                .await
+                .expect("read")
+                .remove(0);
+        let mut forged = ChangeRecord::from_item(&entry.item, entry.lineage.clone());
+        forged.change.seq += 1_000;
+        forged.change.hlc = kemlock_domain::Hlc::from_parts(1_000, 0);
+        let envelope = Signed {
+            body: forged.to_body(),
+            signature: forged
+                .sign(&t.a.identity().signing)
+                .expect("signed")
+                .signature,
+        }
+        .encode();
+        let counts =
+            t.b.apply_envelopes(a, t.vault, &[envelope])
+                .await
+                .expect("applied");
+        assert_eq!((counts.applied, counts.refused), (0, 1));
     }
 
     #[tokio::test]

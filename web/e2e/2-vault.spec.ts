@@ -1,6 +1,6 @@
 import { type Page, expect, test } from '@playwright/test';
 import { expectAccessible, freshCode, watchForCspProblems } from './helpers';
-import { choosePassword, chooseFromAccountMenu, newItem } from './signin';
+import { choosePassword, chooseFromAccountMenu, fillSecretKey, newItem } from './signin';
 import { ADMIN, readState, saveState } from './state';
 
 async function signInWithPassword(page: Page, email: string, password: string): Promise<void> {
@@ -9,6 +9,7 @@ async function signInWithPassword(page: Page, email: string, password: string): 
   await page.getByRole('button', { name: 'Continue' }).click();
   await choosePassword(page);
   await page.getByLabel('Master password', { exact: true }).fill(password);
+  await fillSecretKey(page, email);
   await page.getByRole('button', { name: 'Open the vault' }).click();
 }
 
@@ -110,6 +111,6 @@ test('sign in, see the vault list, add an item, trash it and get it back', async
 
 test('a wrong master password is refused without saying which part was wrong', async ({ page }) => {
   await signInWithPassword(page, ADMIN.email, 'not the right password at all');
-  await expect(page.getByRole('alert')).toContainText(/email or password is wrong/);
+  await expect(page.getByRole('alert')).toContainText(/email, password or Secret Key is wrong/);
   await expect(page).toHaveURL(/\/sign-in\/password/);
 });

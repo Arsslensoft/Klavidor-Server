@@ -13,9 +13,23 @@ use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::devices::LogNotices;
 use kemlock_app::emergency::ApproveDue;
 use kemlock_app::files::FilesConfig;
+use kemlock_app::notices::{BoxFuture, Notice, Outbox, SecurityChange};
 use kemlock_blob::{ObjectBlobStore, kma1};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use time::Duration;
+
+/// The mail the server sent.
+#[derive(Clone, Default)]
+struct Mailbox(Arc<Mutex<Vec<Notice>>>);
+
+impl Outbox for Mailbox {
+    fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.lock().expect("the lock").push(notice);
+        })
+    }
+}
 
 const GRANTOR: &str = "sam@example.org";
 const CONTACT: &str = "kim@example.org";
@@ -35,7 +49,10 @@ struct Scene {
 }
 
 async fn scene() -> Scene {
-    let app = App::new(true);
+    scene_on(App::new(true)).await
+}
+
+async fn scene_on(app: App) -> Scene {
     let sam = app.client();
     let kim = app.client();
     let sam_session = register_and_sign_in(&sam, GRANTOR).await;
@@ -343,7 +360,7 @@ async fn a_session_alone_cannot_skip_the_wait() {
     let guess = s
         .sam("POST", &approve, Some(json!({"proof": "123456"})))
         .await;
-    assert_eq!(guess.status, StatusCode::BAD_REQUEST, "{:?}", guess.json());
+    assert_eq!(guess.status, StatusCode::FORBIDDEN, "{:?}", guess.json());
     // The contact's own password proves nothing about the grantor.
     let proof = password_proof(&s.kim, CONTACT).await;
     let other = s
@@ -937,4 +954,23 @@ async fn access_opens_only_once_the_owner_was_warned() {
     s.relogin().await;
     let kim = s.kim("GET", "/kem/v1/emergency", None).await.json();
     assert_eq!(kim["grantors"][0]["grant"]["ownerTold"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_grantor_is_told_when_a_contact_is_confirmed() {
+    let mailbox = Mailbox::default();
+    let s = scene_on(App::mailing(true, Arc::new(mailbox.clone()))).await;
+    s.confirmed("view", 7).await;
+    let told: Vec<(String, String)> = (mailbox.0.lock().expect("the lock").iter())
+        .filter_map(|notice| match notice {
+            Notice::SecurityChange(n) => match &n.change {
+                SecurityChange::EmergencyContactConfirmed { contact } => {
+                    Some((n.to.as_str().to_owned(), contact.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, vec![(GRANTOR.to_owned(), CONTACT.to_owned())]);
 }

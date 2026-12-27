@@ -3,9 +3,11 @@ import { ApiError, NetworkError } from '@/api/errors';
 import { CredentialsError, SecretKeyInvalidError, SecretKeyRequiredError, describeError, WrongCodeError } from '@/lib/errors';
 import type { AccountKeysResponse, SignInResponse, TokenResponse } from '@/api/types';
 import { createSession } from '@/app/session';
+import { createSecretKeyStore, memoryBackend } from '@/features/secretKey/store';
+import { sheetText } from '@/features/secretKey/text';
 import { encodeB64 } from '@/lib/b64url';
 import { PasskeyError, SecurityKeyRejectedError } from '@/lib/passkey';
-import { crypto, fakeCalls, isFakeLocked, resetFakeCrypto } from '@/test/fake-crypto';
+import { crypto, fakeCalls, fakeSecretKey, isFakeLocked, resetFakeCrypto } from '@/test/fake-crypto';
 import { answerStep, type SignInDeps, createSignIn } from './signIn';
 
 const tokens: TokenResponse = {
@@ -50,8 +52,11 @@ function setup(finish: SignInResponse) {
     verify: vi.fn(async (_body: { challenge: string; credential: Record<string, unknown> }) => tokens),
   };
   const assert = vi.fn(async (_options: Record<string, unknown>) => ({ id: 'cred' }) as Record<string, unknown>);
+  const backend = memoryBackend();
+  const secretKeys = createSecretKeyStore(backend);
   const deps: SignInDeps = {
     api,
+    secretKeys,
     securityKey,
     assert,
     crypto,
@@ -59,10 +64,12 @@ function setup(finish: SignInResponse) {
     device: () => ({ id: null, name: 'Web', kind: 'kemlock-web' }),
     now: () => 1_000,
   };
-  return { api, securityKey, assert, session, signIn: createSignIn(deps) };
+  return { api, securityKey, assert, session, secretKeys, backend, signIn: Object.assign(createSignIn(deps), { deps }) };
 }
 
 beforeEach(() => resetFakeCrypto());
+
+const v3Wrap = () => encodeB64(new TextEncoder().encode('wrapped-v3:user-1'));
 
 describe('password sign-in', () => {
   it('runs prelogin, OPAQUE, token, key fetch and unlock in order', async () => {
@@ -247,7 +254,7 @@ describe('password sign-in', () => {
     const spy = vi.spyOn(crypto, 'opaqueLoginFinish').mockRejectedValueOnce(new Error('InvalidLogin'));
     const error = await signIn.password('sam@example.co', 'wrong').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(CredentialsError);
-    expect(describeError(error).id).toBe('error.credentials');
+    expect(describeError(error).id).toBe('error.credentialsOrKey');
     expect(session.getState().status).toBe('signed-out');
     spy.mockRestore();
   });
@@ -304,6 +311,14 @@ describe('password sign-in', () => {
     releaseSpy.mockRestore();
   });
 
+  it('drops the Secret Key of a shared computer when the second step is given up', async () => {
+    const { signIn, secretKeys } = setup({ status: 'two_factor_required', challenge: 'chal', methods: ['totp'] });
+    await signIn.password('sam@example.co', 'pw', fakeSecretKey(), { shared: true });
+    expect((await secretKeys.find('sam@example.co')).current).toBe(fakeSecretKey());
+    signIn.abandon();
+    expect((await secretKeys.find('sam@example.co')).current).toBeUndefined();
+  });
+
   it('releases master and export key handles if unlock fails', async () => {
     const { api, signIn } = setup({ status: 'signed_in', tokens });
     api.accountKeys.mockRejectedValueOnce(new Error('server down'));
@@ -313,62 +328,80 @@ describe('password sign-in', () => {
     releaseSpy.mockRestore();
   });
 
-  it('requires Secret Key before Argon2id when prelogin reports secretKeyVersion = 1', async () => {
-    const { api, signIn } = setup({ status: 'signed_in', tokens });
-    const withInfo = Object.assign(api, {
-      preloginInfo: vi.fn(async () => ({
-        kdf: { memoryKib: 65536, iterations: 3, parallelism: 4, salt: encodeB64(new Uint8Array(16)) },
-        secretKeyVersion: 1,
-        opaqueEpoch: 1,
-      })),
-    });
-    await expect(signIn.password('ada@example.co', 'correct horse battery')).rejects.toBeInstanceOf(
-      SecretKeyRequiredError,
-    );
-    expect(withInfo.opaqueStart).not.toHaveBeenCalled();
-    expect(fakeCalls).not.toContain('masterKey');
-  });
-
-  it('validates Secret Key checksum locally and unlocks v2 account via derive2skdAuthSecret + unlockV2', async () => {
-    const { api, session, signIn } = setup({ status: 'signed_in', tokens });
-    Object.assign(api, {
-      preloginInfo: vi.fn(async () => ({
-        kdf: { memoryKib: 65536, iterations: 3, parallelism: 4, salt: encodeB64(new Uint8Array(16)) },
-        secretKeyVersion: 1,
-        opaqueEpoch: 1,
-      })),
-    });
-    api.accountKeys.mockResolvedValueOnce({
-      keyVersion: 1,
-      kdf: { memoryKib: 1, iterations: 1, parallelism: 1, salt: encodeB64(new Uint8Array(16)) },
-      wrappedRootKey: encodeB64(new TextEncoder().encode('wrapped-v2:user-1')),
-      publicBundle: '',
-      bundleSignature: '',
-      sealedPrivateKeys: '',
-    });
-
-    await expect(
-      signIn.password('ada@example.co', 'correct horse battery', 'KL1-000000-000000-000000-000000-BAD00'),
-    ).rejects.toBeInstanceOf(SecretKeyInvalidError);
-
-    resetFakeCrypto();
-    const res = await signIn.password(
-      'ada@example.co',
-      'correct horse battery',
-      'KL1-000000-000000-000000-000000-00000',
-    );
-    expect(res).toEqual({ status: 'signed-in', admin: false });
+  it('uses the Secret Key this browser holds, whatever the server says of the account', async () => {
+    const { api, session, signIn, secretKeys } = setup({ status: 'signed_in', tokens });
+    await secretKeys.confirm('ada@example.co', fakeSecretKey());
+    // A server that says the password is enough.
+    const preloginInfo = vi.fn(async () => ({ kdf: await api.prelogin(), secretKeyVersion: 0 }));
+    Object.assign(api, { preloginInfo });
+    api.accountKeys.mockResolvedValueOnce({ ...(await api.accountKeys()), wrappedRootKey: v3Wrap() });
+    await signIn.password('ada@example.co', 'correct horse battery');
+    expect(preloginInfo).not.toHaveBeenCalled();
     expect(fakeCalls.filter((c) => c !== 'dpopProof')).toEqual([
-      'secretKeyCheck',
-      'secretKeyImport',
       'masterKey',
-      'derive2skdAuthSecret',
+      'secretKeyV2Import',
+      'derive2skdAuthSecretV3',
       'opaqueLoginStart',
       'opaqueLoginFinish',
-      'unlockV2',
+      'unlockV3',
       'release',
       'release',
     ]);
     expect(session.getState()).toMatchObject({ status: 'unlocked', userId: 'user-1' });
+  });
+
+  it('never sends a password-only attempt once a key has opened the account here', async () => {
+    const { api, signIn, secretKeys } = setup({ status: 'signed_in', tokens });
+    await secretKeys.confirm('ada@example.co', fakeSecretKey());
+    const finish = vi.spyOn(crypto, 'opaqueLoginFinish').mockRejectedValue(new Error('no'));
+    const error = await signIn.password('ada@example.co', 'wrong').catch((e: unknown) => e);
+    expect(describeError(error).id).toBe('error.credentialsHeldKey');
+    expect(api.opaqueStart).toHaveBeenCalledOnce();
+    finish.mockRestore();
+  });
+
+  it('sends no password when what this browser holds cannot be read', async () => {
+    const { api, signIn, backend } = setup({ status: 'signed_in', tokens });
+    const broken = createSecretKeyStore({ ...backend, get: async () => Promise.reject(new Error('broken')) });
+    const later = createSignIn({ ...signIn.deps, secretKeys: broken });
+    const error = await later.password('ada@example.co', 'correct horse battery').catch((e: unknown) => e);
+    expect(describeError(error).id).toBe('error.secretKeyStore');
+    expect(api.opaqueStart).not.toHaveBeenCalled();
+    expect(fakeCalls).not.toContain('opaqueLoginStart');
+  });
+
+  it('says the account may have a Secret Key when the password alone is refused', async () => {
+    const { signIn } = setup({ status: 'signed_in', tokens });
+    const finish = vi.spyOn(crypto, 'opaqueLoginFinish').mockRejectedValueOnce(new Error('no'));
+    const error = await signIn.password('ada@example.co', 'wrong').catch((e: unknown) => e);
+    expect(describeError(error).id).toBe('error.credentialsOrKey');
+    finish.mockRestore();
+  });
+
+  it('checks a typed Secret Key here, takes it from a pasted sheet and keeps it once it opens', async () => {
+    const { api, signIn, secretKeys } = setup({ status: 'signed_in', tokens });
+    await expect(
+      signIn.password('ada@example.co', 'correct horse battery', `${fakeSecretKey().slice(0, -5)}BAD00`),
+    ).rejects.toBeInstanceOf(SecretKeyInvalidError);
+    expect(api.opaqueStart).not.toHaveBeenCalled();
+    api.accountKeys.mockResolvedValueOnce({ ...(await api.accountKeys()), wrappedRootKey: v3Wrap() });
+    const sheet = sheetText('https://vault.example.org', 'ada@example.co', fakeSecretKey());
+    await expect(signIn.password('ada@example.co', 'correct horse battery', sheet)).resolves.toEqual({
+      status: 'signed-in',
+      admin: false,
+    });
+    expect((await secretKeys.find('ada@example.co')).current).toBe(fakeSecretKey());
+  });
+
+  it('asks for the key where the account used one here and it is not kept', async () => {
+    const { api, signIn, secretKeys, backend } = setup({ status: 'signed_in', tokens });
+    await secretKeys.setShared('ada@example.co', true);
+    await secretKeys.confirm('ada@example.co', fakeSecretKey());
+    // A new page: a shared computer kept only that a key was used.
+    const later = createSignIn({ ...signIn.deps, secretKeys: createSecretKeyStore(backend) });
+    await expect(later.password('ada@example.co', 'correct horse battery')).rejects.toBeInstanceOf(
+      SecretKeyRequiredError,
+    );
+    expect(api.opaqueStart).not.toHaveBeenCalled();
   });
 });

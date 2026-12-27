@@ -3,15 +3,33 @@
 
 use std::fmt::Display;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::pin::Pin;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::task::JoinSet;
+use tracing::Instrument;
+
+/// A piece of work on its way to a task of its own.
+pub type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Puts around a request's work what a task of its own wouldn't have: it is called on the
+/// request's task, before the work is spawned.
+pub type Carry = fn(Work) -> Work;
 
 #[derive(Debug, Default)]
-pub struct Background(Mutex<JoinSet<()>>);
+pub struct Background {
+    tasks: Mutex<JoinSet<()>>,
+    carry: OnceLock<Carry>,
+}
 
 impl Background {
+    /// What [`finish_for_request`](Self::finish_for_request) takes along from the request: the
+    /// server gives the address its events are written with. Set once.
+    pub fn carry(&self, carry: Carry) {
+        let _ = self.carry.set(carry);
+    }
+
     pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
-        let mut tasks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         // The finished ones go, so the set holds only what is still running.
         while tasks.try_join_next().is_some() {}
         tasks.spawn(work);
@@ -29,13 +47,45 @@ impl Background {
         T: Send + 'static,
         E: Display + Send + 'static,
     {
+        self.wait_for(name, work, None).await
+    }
+
+    /// [`finish`](Self::finish) for a part of a request: the work also keeps the request's log
+    /// span and what [`carry`](Self::carry) takes along.
+    pub async fn finish_for_request<T, E>(
+        &self,
+        name: &'static str,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Option<Result<T, E>>
+    where
+        T: Send + 'static,
+        E: Display + Send + 'static,
+    {
+        let work = work.instrument(tracing::Span::current());
+        self.wait_for(name, work, self.carry.get().copied()).await
+    }
+
+    async fn wait_for<T, E>(
+        &self,
+        name: &'static str,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+        carry: Option<Carry>,
+    ) -> Option<Result<T, E>>
+    where
+        T: Send + 'static,
+        E: Display + Send + 'static,
+    {
         let (done, answer) = tokio::sync::oneshot::channel();
-        self.spawn(async move {
+        let task: Work = Box::pin(async move {
             // An answer that can't be sent, or is sent and never read, is dropped: it logs then.
             let _ = done.send(Untaken {
                 name,
                 answer: Some(work.await),
             });
+        });
+        self.spawn(match carry {
+            Some(carry) => carry(task),
+            None => task,
         });
         answer
             .await
@@ -48,7 +98,7 @@ impl Background {
     pub async fn drain(&self) {
         loop {
             let mut running =
-                std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+                std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
             if running.is_empty() {
                 return;
             }

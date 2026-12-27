@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { dirname, join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
 
 export interface WebAssetDigest {
@@ -9,8 +10,23 @@ export interface WebAssetDigest {
 }
 
 export interface WebAssetManifest {
+  /** The format of this file. */
   version: 1;
+  /** The release the web vault was built from, and its git commit (empty when the build was not told). */
+  release: string;
+  commit: string;
   files: Record<string, WebAssetDigest>;
+}
+
+function releaseVersion(): string {
+  const path = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+  return (JSON.parse(readFileSync(path, 'utf8')) as { version: string }).version;
+}
+
+/** `KEMLOCK_GIT_COMMIT`, which the image and release builds set; anything but a full commit id is left out. */
+function buildCommit(): string {
+  const commit = process.env.KEMLOCK_GIT_COMMIT ?? '';
+  return /^[0-9a-f]{40}$/.test(commit) ? commit : '';
 }
 
 function collectFiles(rootDir: string, relDir = ''): string[] {
@@ -72,7 +88,12 @@ export function integrityPlugin(): Plugin {
             sha384: createHash('sha384').update(bytes).digest('base64'),
           };
         }
-        const manifest: WebAssetManifest = { version: 1, files };
+        const manifest: WebAssetManifest = {
+          version: 1,
+          release: releaseVersion(),
+          commit: buildCommit(),
+          files,
+        };
         writeFileSync(join(dir, 'web-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
       },
     },

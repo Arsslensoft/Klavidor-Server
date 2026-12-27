@@ -53,6 +53,12 @@ const LABELS: Record<string, MessageId> = {
   space_attachment_limit_kib: 'admin.settings.key.space_attachment_limit_kib',
   send_file_limit_kib: 'admin.settings.key.send_file_limit_kib',
   max_file_size_mib: 'admin.settings.key.max_file_size_mib',
+  user_storage_limit_mib: 'admin.settings.key.user_storage_limit_mib',
+  user_vault_limit_mib: 'admin.settings.key.user_vault_limit_mib',
+  user_space_limit: 'admin.settings.key.user_space_limit',
+  user_send_count_limit: 'admin.settings.key.user_send_count_limit',
+  storage_free_floor_mib: 'admin.settings.key.storage_free_floor_mib',
+  max_session_days: 'admin.settings.key.max_session_days',
   event_log_days: 'admin.settings.key.event_log_days',
   sign_in_log_days: 'admin.settings.key.sign_in_log_days',
   email_log_days: 'admin.settings.key.email_log_days',
@@ -90,6 +96,11 @@ const CHOICE_LABELS: Record<string, Record<string, MessageId>> = {
     queue: 'admin.settings.choice.space_chain_external_changes.queue',
     refuse: 'admin.settings.choice.space_chain_external_changes.refuse',
   },
+  max_session_days: {
+    '0': 'admin.settings.choice.max_session_days.0',
+    '90': 'admin.settings.choice.max_session_days.90',
+    '180': 'admin.settings.choice.max_session_days.180',
+  },
   federation_promotion: {
     hold: 'admin.settings.choice.federation_promotion.hold',
     auto: 'admin.settings.choice.federation_promotion.auto',
@@ -116,6 +127,12 @@ const BOX_HINTS: Record<string, MessageId> = {
   backup_destination: 'admin.settings.hint.backup_destination',
   backup_recipient: 'admin.settings.hint.backup_recipient',
   space_chain_external_changes: 'admin.settings.hint.space_chain_external_changes',
+  user_storage_limit_mib: 'admin.settings.hint.user_storage_limit_mib',
+  user_vault_limit_mib: 'admin.settings.hint.user_vault_limit_mib',
+  user_space_limit: 'admin.settings.hint.user_space_limit',
+  user_send_count_limit: 'admin.settings.hint.user_send_count_limit',
+  storage_free_floor_mib: 'admin.settings.hint.storage_free_floor_mib',
+  max_session_days: 'admin.settings.hint.max_session_days',
 };
 
 /** An example of what goes in a box. */

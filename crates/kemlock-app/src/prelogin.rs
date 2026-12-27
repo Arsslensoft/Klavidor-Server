@@ -4,9 +4,9 @@
 //! secret, so the answer is the same every time and looks like a real account's (docs/crypto.md,
 //! "Master key"). An unknown account can't be told from a known one by asking.
 //!
-//! That goes for the OPRF epoch too. A client needs it only for `opaque2`; with `opaque1` the
-//! server takes the account's own epoch inside the exchange, so both kinds of email are told the
-//! active one.
+//! That goes for the versions too: every email is told the same Secret Key version (none), the same
+//! protocol (`opaque1`) and the active OPRF epoch. With `opaque1` the server takes the account's own
+//! epoch inside the exchange.
 
 use crate::error::AppError;
 use crate::platform::Hasher;
@@ -33,57 +33,31 @@ pub struct Prelogin<U, H> {
 
 impl<U: UserRepo, H: Hasher> Prelogin<U, H> {
     pub async fn execute(&self, email: &str) -> Result<KdfParams, AppError> {
-        Ok(self.execute_full(email, 0, 1).await?.kdf)
+        Ok(self.execute_full(email, 1).await?.kdf)
     }
 
-    /// Returns KDF parameters plus `secret_key_version`, `opaque_epoch` and `auth_protocol_version`.
+    /// The account's KDF settings, or stable fake ones, beside versions that are the same for every
+    /// email: no Secret Key, `opaque1` and the active epoch. Whether an account has a Secret Key is
+    /// told only to its own signed-in sessions; a client decides for itself what to derive.
     pub async fn execute_full(
         &self,
         email: &str,
-        default_secret_key_version: u8,
         active_epoch: u32,
-    ) -> Result<PreloginInfo, AppError> {
-        self.execute_with_protocol(email, default_secret_key_version, active_epoch, 2)
-            .await
-    }
-
-    /// Like [`Prelogin::execute_full`] with an explicit default `auth_protocol_version` for
-    /// unknown emails so prelogin never leaks account existence.
-    pub async fn execute_with_protocol(
-        &self,
-        email: &str,
-        default_secret_key_version: u8,
-        active_epoch: u32,
-        default_auth_protocol_version: u8,
     ) -> Result<PreloginInfo, AppError> {
         if email.len() > Email::MAX_LEN * 2 {
             return Err(AppError::Invalid("the email is too long"));
         }
+        let mut kdf = None;
         if let Ok(parsed) = Email::parse(email)
             && let Some(user) = self.users.by_email(&parsed).await?
         {
-            let resilience = self.users.resilience(user.id).await?;
-            let auth_protocol_version = resilience.auth_protocol_version.max(1);
-            // An account left on an older epoch after a rotation must not answer unlike an
-            // unknown email. An `opaque2` client signs its first message for the epoch, so it
-            // is told the account's own.
-            let opaque_epoch = if auth_protocol_version == 1 {
-                active_epoch.max(1)
-            } else {
-                resilience.opaque_epoch
-            };
-            return Ok(PreloginInfo {
-                kdf: user.kdf,
-                secret_key_version: resilience.secret_key_version,
-                opaque_epoch,
-                auth_protocol_version,
-            });
+            kdf = Some(user.kdf);
         }
         Ok(PreloginInfo {
-            kdf: self.fake(email),
-            secret_key_version: default_secret_key_version,
+            kdf: kdf.unwrap_or_else(|| self.fake(email)),
+            secret_key_version: 0,
             opaque_epoch: active_epoch.max(1),
-            auth_protocol_version: default_auth_protocol_version.max(1),
+            auth_protocol_version: 1,
         })
     }
 

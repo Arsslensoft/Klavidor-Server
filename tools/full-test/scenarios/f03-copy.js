@@ -7,7 +7,7 @@ const c = await person(who, { fresh: true }), d = await ensure('dora', '/admin')
 const held = () => db(B, `select count(*) || '/' || coalesce(max(revision), 0) from items where kind = 'login' and hex(owner_id) = '${uid}'`), account = () => db(B, `select count(*) from users where email = '${email}'`);
 const field = (n) => cm.getByRole('textbox', { name: n, exact: true });
 await step('F-03 a new account on A with one login', async () => {
-  await c.goto(A + '/sign-up'); await fill(c, 'Email', email); await fill(c, 'Name (optional)', 'Cleo Ferro'); await fill(c, 'Master password', password); await fill(c, 'Type it again', password); await click(c, 'Make my account'); await link(c, 'Open my vault');
+  await signUp(c, A, st.people[who]); await link(c, 'Open my vault');
   await at(c, /^\/vault$/); await go(c, '/vault/new?kind=login', 1000); await field('Name').fill('Bicycle lock'); await field('Password').fill('first 1'); await click(c, 'Save'); await at(c, /\/vault\/[0-9a-f-]{36}$/); uid = db(A, `select hex(id) from users where email = '${email}'`);
 });
 await step('F-03 Dora offers it, and B holds nothing before Fred accepts', async () => {

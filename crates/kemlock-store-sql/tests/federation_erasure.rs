@@ -1298,6 +1298,7 @@ async fn only_what_registered_here_keeps_its_session_when_an_account_comes_back(
             opaque_epoch: Some(1),
             auth_protocol_version: Some(1),
             secret_key_version: Some(0),
+            sealed_secret_key: None,
             requested_at: MADE_AT,
             expires_at: datetime!(2100-01-01 0:00 UTC),
         },

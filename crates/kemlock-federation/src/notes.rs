@@ -23,6 +23,8 @@ pub enum Kept {
     Paused,
     /// Taking back what it holds failed: this server's log says how.
     Failed,
+    /// It holds files there is no room for here.
+    NoRoom,
 }
 
 impl Kept {
@@ -36,6 +38,7 @@ impl Kept {
             Kept::TooLarge => "too-large",
             Kept::Paused => "paused",
             Kept::Failed => "failed",
+            Kept::NoRoom => "no-room",
         }
     }
 }

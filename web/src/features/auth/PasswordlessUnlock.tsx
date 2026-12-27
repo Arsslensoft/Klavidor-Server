@@ -5,25 +5,24 @@
 import { useNavigate, useRouter } from '@tanstack/react-router';
 import { useState } from 'react';
 import { createDevicesApi } from '@/api/devices';
-import { createPasskeySignInApi } from '@/api/passkeys';
 import { createSsoApi } from '@/api/sso';
 import { signOut } from '@/app/actions';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
-import { thisDevice } from '@/lib/device';
-import { assertWithPasskeyAndPrf, passkeysAvailable } from '@/lib/passkey';
+import '@/i18n/account';
+import { passkeysAvailable } from '@/lib/passkey';
 import { webAddress } from '@/lib/web-address';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
 import { describePasskeySignInError, describeSignInError } from './describeSignIn';
-import { signInWithPasskey } from './passkeySignIn';
+import { type PasskeyNotOpened, passkeyNotes } from './passkeyNotes';
 import { beginSso } from './ssoFlow';
 import { unlockWithTrustedDevice } from './trustedDevice';
+import { usePasskeySignIn } from './usePasskeySignIn';
 
-const passkeyApi = createPasskeySignInApi(api);
 const ssoApi = createSsoApi(api);
 const devicesApi = createDevicesApi(api);
 
@@ -40,18 +39,18 @@ export function PasswordlessUnlock({
   const t = useT();
   const router = useRouter();
   const navigate = useNavigate();
+  const passkeySignIn = usePasskeySignIn();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReturnType<typeof describeSignInError>>();
+  const [note, setNote] = useState<PasskeyNotOpened>();
 
   async function withPasskey() {
     setPending(true);
     setError(undefined);
+    setNote(undefined);
     const before = session.getState().userId;
     try {
-      const result = await signInWithPasskey(
-        { passkeys: passkeyApi, api, crypto: vaultCrypto, session, device: thisDevice, assert: assertWithPasskeyAndPrf },
-        email,
-      );
+      const result = await passkeySignIn.signIn(email);
       // A passkey names its own account. This screen opens the locked one and no other.
       if (before && session.getState().userId !== before) {
         await signOut();
@@ -61,8 +60,13 @@ export function PasswordlessUnlock({
       const opened =
         result.status === 'unlocked' ||
         (await unlockWithTrustedDevice({ devices: devicesApi, api, crypto: vaultCrypto, session }));
-      if (opened) await afterSignIn(router, { status: 'signed-in', admin: result.admin }, next);
-      else await navigate({ to: '/sign-in/device', search: { email, next } });
+      if (opened) {
+        passkeyNotes.openedAnotherWay();
+        await afterSignIn(router, { status: 'signed-in', admin: result.admin }, next);
+      } else if (result.status === 'needs-password' && result.reason) {
+        // Said here, above the other ways in.
+        setNote(result.reason);
+      } else await navigate({ to: '/sign-in/device', search: { email, next } });
     } catch (caught) {
       setError(describePasskeySignInError(caught));
     } finally {
@@ -93,6 +97,11 @@ export function PasswordlessUnlock({
           <p>{t(error.id, error.values)}</p>
         </Notice>
       ) : null}
+      {note ? (
+        <Notice tone="warn" live>
+          <p>{t(`passkey.note.${note}`)}</p>
+        </Notice>
+      ) : null}
       {provider !== undefined ? (
         <Button block isDisabled={pending} onPress={() => void withSso()}>
           <Icon name="key" />
@@ -105,6 +114,7 @@ export function PasswordlessUnlock({
           {t('signIn.passkey')}
         </Button>
       ) : null}
+      {passkeySignIn.dialog}
     </section>
   );
 }

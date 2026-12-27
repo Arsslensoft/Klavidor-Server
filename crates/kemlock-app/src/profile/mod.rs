@@ -64,7 +64,7 @@ fn takes_first_password(account: &User) -> Result<(), ProfileError> {
 /// `raw` as the account's new sign-in address: well formed, and not the one it has. Whether
 /// someone else has it is [`is_taken`]'s to say, and is never said to the one who asks.
 fn new_address(account: &User, raw: &str) -> Result<Email, ProfileError> {
-    let email = Email::parse(raw).map_err(|_| AppError::Invalid("not an email"))?;
+    let email = Email::parse_new(raw).map_err(|_| AppError::Invalid("not an email"))?;
     if email == account.email {
         return Err(AppError::Invalid("that is already the address of the account").into());
     }

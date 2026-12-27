@@ -2,7 +2,10 @@
 //! bodies refuse unknown fields.
 
 use crate::problem::Problem;
-use kemlock_app::federation_view::{EarlierRecord, MergedVersion, SiblingSet, VaultServers};
+use kemlock_app::federation_view::{
+    EarlierRecord, MergedVersion, NotKept, SiblingSet, VaultServers,
+};
+use kemlock_app::sso::{RemovedLink, SignInLink};
 use kemlock_app::{AppError, DeviceInfo, JoinPolicy, ServerBasics, b64url};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
@@ -103,12 +106,13 @@ pub struct VaultServersDto {
     pub servers: Vec<ServerEntryDto>,
     /// The signed promotion record that made this epoch, base64url; `null` at epoch 1.
     pub promotion: Option<String>,
-    /// For a space: the identity key that verifies `promotion`, base64url. It is the home's, or
-    /// one the home has rotated away from since it signed. Left out when this server holds none.
+    /// The identity key that verifies `promotion`, base64url. It is the home's, or one the home
+    /// has rotated away from since it signed. Left out when this server holds none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion_key: Option<String>,
-    /// For a space that moved more than once: the records before `promotion`, oldest first,
-    /// which its chain's `fence`s name. Left out when there are none.
+    /// For a vault or space that moved more than once: the records before `promotion`, oldest
+    /// first (a space's chain names them in its `fence`s). The last 8 are kept. Left out when
+    /// there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub earlier_promotions: Vec<EarlierPromotionDto>,
 }
@@ -363,6 +367,9 @@ pub struct RegisterFinishRequest {
     /// server's.
     #[serde(default)]
     pub opaque_epoch: Option<u32>,
+    /// With a Secret Key: it sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    pub sealed_secret_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -802,6 +809,66 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// One single sign-on link of an account.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInLinkDto {
+    /// What names the link when it is removed.
+    pub id: String,
+    /// The provider's host.
+    pub provider: String,
+    /// The address the provider gave at the last sign-in.
+    pub email: String,
+    pub linked_at: Option<String>,
+    pub last_sign_in_at: Option<String>,
+}
+
+/// One single sign-on link the account removed, which it may allow again.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedSignInLinkDto {
+    /// What names it when it is allowed again: the id the link had.
+    pub id: String,
+    /// The provider's host.
+    pub provider: String,
+    /// The address the provider had given.
+    pub email: String,
+    pub removed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SignInLinksResponse {
+    pub links: Vec<SignInLinkDto>,
+    /// Links that were removed and won't be made again until the account allows them.
+    pub removed: Vec<RemovedSignInLinkDto>,
+}
+
+impl From<(Vec<SignInLink>, Vec<RemovedLink>)> for SignInLinksResponse {
+    fn from((links, removed): (Vec<SignInLink>, Vec<RemovedLink>)) -> Self {
+        SignInLinksResponse {
+            removed: removed
+                .into_iter()
+                .map(|link| RemovedSignInLinkDto {
+                    id: link.id,
+                    provider: link.provider,
+                    email: link.email,
+                    removed_at: rfc3339(link.removed_at),
+                })
+                .collect(),
+            links: links
+                .into_iter()
+                .map(|link| SignInLinkDto {
+                    id: link.id,
+                    provider: link.provider,
+                    email: link.email,
+                    linked_at: rfc3339(link.linked_at),
+                    last_sign_in_at: rfc3339(link.last_sign_in_at),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A time as RFC 3339 in UTC.
 pub fn rfc3339(time: OffsetDateTime) -> Option<String> {
     time.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()
@@ -1023,6 +1090,63 @@ pub struct SyncResponse {
     /// (a larger set goes alone) and what keeps the answer under 8 MiB. A set is whole or absent,
     /// and one of more than 64 versions is never listed. One left out comes with a later answer.
     pub siblings: Vec<SiblingSetDto>,
+    /// Changes made on other servers that could not be kept, per server. On the last page only,
+    /// and absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_kept: Vec<NotKeptDto>,
+}
+
+/// The most items one [`NotKeptDto`] names.
+const MAX_NOT_KEPT_ITEMS: usize = 100;
+
+/// Changes of the account's own vault made on one server under keys the account had since
+/// replaced: they could not be kept (docs/federation.md, "Replacing the vault key").
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotKeptDto {
+    pub server_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// How many items lost a change made there, over the last 90 days.
+    pub count: u32,
+    /// When the latest was let go (RFC 3339).
+    pub latest: String,
+    /// The items, latest first, at most 100.
+    pub items: Vec<Uuid>,
+}
+
+impl NotKeptDto {
+    /// `changes`, latest first, one entry per server, each item once.
+    pub fn by_server(changes: &[NotKept]) -> Vec<Self> {
+        let mut servers: Vec<Self> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for change in changes {
+            if !seen.insert((change.server, change.item)) {
+                continue;
+            }
+            let id = change.server.0;
+            let at = servers.iter().position(|s| s.server_id == id);
+            let server = match at {
+                Some(at) => &mut servers[at],
+                None => {
+                    servers.push(NotKeptDto {
+                        server_id: id,
+                        address: change.address.clone(),
+                        count: 0,
+                        latest: rfc3339(change.at).unwrap_or_default(),
+                        items: Vec::new(),
+                    });
+                    let last = servers.len() - 1;
+                    &mut servers[last]
+                }
+            };
+            server.count = server.count.saturating_add(1);
+            if server.items.len() < MAX_NOT_KEPT_ITEMS {
+                server.items.push(change.item.0);
+            }
+        }
+        servers
+    }
 }
 
 /// The versions of one item held beside its head.

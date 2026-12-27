@@ -1,5 +1,6 @@
 // The picker of the Send form's item kinds: lists the vault's items of one kind, to choose one.
 import { useT } from '@/i18n';
+import '@/i18n/tools';
 import { type SendableKind } from '@/features/vault/kinds';
 import { type VaultItem, itemName } from '@/features/vault/vault';
 

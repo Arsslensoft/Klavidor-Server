@@ -1,7 +1,8 @@
 // Errors the account screens can meet beyond the shared ones: a space waiting for its keys, a
 // fingerprint that didn't match, and a worker that can't seal or sign yet.
-import { isApiError } from '@/api/errors';
+import { KeyWriteUnknownError, isApiError } from '@/api/errors';
 import type { MessageId } from '@/i18n';
+import '@/i18n/account';
 import { describeError } from '@/lib/errors';
 import { PasskeyError } from '@/lib/passkey';
 import { isUnavailable } from '@/sharing/crypto';
@@ -15,6 +16,7 @@ export interface Described {
 /** The same for the Recovery Kit, which `last-way-in` refuses to remove for a reason of its own. */
 export function describeKitError(error: unknown): Described {
   if (isApiError(error, 'last-way-in')) return { id: 'security.kit.lastWayIn' };
+  if (error instanceof KeyWriteUnknownError) return { id: 'security.kit.unknown' };
   return describeAccountError(error);
 }
 
@@ -28,7 +30,11 @@ export class KeyProofError extends Error {
 
 export function describeAccountError(error: unknown): Described {
   if (isUnavailable(error)) return { id: 'sharing.unavailable' };
-  if (error instanceof WrongPasswordError) return { id: 'profile.error.wrong' };
+  if (error instanceof KeyWriteUnknownError) {
+    return { id: isApiError(error.cause, 'account-busy') ? 'error.accountBusy' : 'error.keyWriteUnknown' };
+  }
+  if (isApiError(error, 'account-busy')) return { id: 'error.accountBusy' };
+  if (error instanceof WrongPasswordError) return { id: error.heldKey ? 'profile.error.wrongOrReplaced' : 'profile.error.wrong' };
   if (error instanceof KeyProofError) return { id: 'security.proof.keyNotUsed' };
   if (error instanceof PasskeyError) {
     return { id: error.reason === 'cancelled' ? 'security.passkeys.cancelled' : 'security.passkeys.unavailable' };
@@ -46,6 +52,15 @@ export function describeAccountError(error: unknown): Described {
       if (error.detail?.includes("the security key's answer")) return { id: 'security.proof.keyNotUsed' };
     }
     switch (error.slug) {
+      // What a change to a way in asks for: a fresh proof, or where there is nothing to prove with,
+      // a recent sign-in.
+      case 'proof-required':
+        return { id: 'security.proofRequired' };
+      // A proof given and not accepted, whichever kind it was: it can be given again.
+      case 'proof-refused':
+        return { id: 'security.proofRefused' };
+      case 'sign-in-again':
+        return { id: 'security.signInAgainFirst' };
       case 'space-keys-pending':
         return { id: 'space.error.keysPending' };
       case 'fingerprint-mismatch':

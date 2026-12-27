@@ -1,4 +1,5 @@
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Notice } from '@/ui/Notice';
 
 export interface FingerprintCardProps {
@@ -26,7 +27,7 @@ export function FingerprintCard({ fingerprint, hint }: FingerprintCardProps) {
                 <span className="fp-n" aria-hidden="true">
                   {i + 1}
                 </span>
-                <span className="sr">{t('deviceApproval.fingerprint.group', { n: i + 1 })}: </span>
+                <span className="sr">{t('fingerprint.group', { n: i + 1 })}: </span>
                 <span className="fp-digits">{group}</span>
               </li>
             ))}

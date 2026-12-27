@@ -1,4 +1,4 @@
-// The page a Send's link opens (`/#/send/<accessId>/<key>`): no account, no sign-in. It asks the
+// The page a Send's link opens (`/#/send/<accessId>/<key>[/2]`): no account, no sign-in. It asks the
 // server for the sealed payload, asks the person for the password when the Send has one, and opens
 // everything here with the key from the link's fragment. The key never goes to the server.
 import { type ReactNode, useEffect, useState } from 'react';
@@ -8,6 +8,7 @@ import { forgetSendLink } from '@/app/sendLink';
 import { api } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { copyText } from '@/lib/clipboard';
 import { Button } from '@/ui/Button';
 import { Icon, Wordmark } from '@/ui/Icon';
@@ -35,6 +36,8 @@ export type AccessState =
   | { phase: 'bad-link' }
   | { phase: 'password'; wrong: boolean; error?: Described | undefined }
   | { phase: 'unavailable' }
+  | { phase: 'incomplete' }
+  | { phase: 'newer' }
   | { phase: 'failed'; error: Described }
   | { phase: 'opened'; send: OpenedSend };
 
@@ -46,6 +49,10 @@ export function stateOf(result: RecipientResult): AccessState {
       return { phase: 'password', wrong: result.wrong };
     case 'unavailable':
       return { phase: 'unavailable' };
+    case 'incomplete':
+      return { phase: 'incomplete' };
+    case 'newer':
+      return { phase: 'newer' };
     case 'rate-limited':
       return {
         phase: 'password',
@@ -112,6 +119,16 @@ export function SendAccessView({
         <>
           <h1>{t('sendAccess.unavailable.title')}</h1>
           <p className="lede">{t('sendAccess.unavailable.body')}</p>
+        </>
+      ) : state.phase === 'incomplete' ? (
+        <>
+          <h1>{t('sendAccess.incomplete.title')}</h1>
+          <p className="lede">{t('sendAccess.incomplete.body')}</p>
+        </>
+      ) : state.phase === 'newer' ? (
+        <>
+          <h1>{t('sendAccess.newer.title')}</h1>
+          <p className="lede">{t('sendAccess.newer.body')}</p>
         </>
       ) : state.phase === 'failed' ? (
         <Notice tone="error" live>
@@ -334,7 +351,7 @@ function acquireFirstOpen(
     byLink = new Map();
     firstOpens.set(deps, byLink);
   }
-  const id = `${link.accessId}/${link.key}`;
+  const id = `${link.accessId}/${link.key}/${link.format ?? 1}`;
   let entry = byLink.get(id);
   if (!entry) {
     entry = { promise: openSend(deps, link), refs: 0 };
@@ -377,6 +394,7 @@ export default function SendAccess({
   const [copied, setCopied] = useState(false);
   const accessId = link?.accessId;
   const key = link?.key;
+  const format = link?.format;
 
   // Release the link fragment held in module memory once no SendAccess screen remains mounted.
   useEffect(() => {
@@ -399,7 +417,7 @@ export default function SendAccess({
     let live = true;
     setState({ phase: 'opening' });
     setFileError(undefined);
-    const open = acquireFirstOpen(deps, { accessId, key });
+    const open = acquireFirstOpen(deps, { accessId, key, ...(format ? { format } : {}) });
     void open.promise.then((result) => {
       if (live) setState(stateOf(result));
     });
@@ -408,7 +426,7 @@ export default function SendAccess({
       open.release();
     };
     // `deps` is fixed for a mounted screen.
-  }, [accessId, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [accessId, key, format]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!link) {
     return <SendAccessView state={state} onPassword={NOOP} onDownload={NOOP} onCopy={NOOP} />;

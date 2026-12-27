@@ -36,38 +36,33 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
   return {
     masterKey: vi.fn(() => 7),
     release: vi.fn(),
-    secretKeyGenerate: vi.fn(() =>
-      JSON.stringify({ handle: 70, formatted: 'KL1-000000-000000-000000-000000-00000' }),
+    secretKeyV2Generate: vi.fn(() =>
+      JSON.stringify({ handle: 70, formatted: `KL2-${Array<string>(11).fill('00000').join('-')}` }),
     ),
-    secretKeyCheck: vi.fn(() => JSON.stringify({})),
-    secretKeyImport: vi.fn(() => 71),
-    derive2skdAuthSecret: vi.fn(() => 72),
-    newAccountV2: vi.fn(() =>
+    secretKeyV2Check: vi.fn(() => JSON.stringify({})),
+    secretKeyV2Import: vi.fn(() => 71),
+    derive2skdAuthSecretV3: vi.fn(() => 72),
+    newAccountSk2: vi.fn(() =>
       JSON.stringify({
         publicBundle: 'YnVuZGxl',
         bundleSignature: 'c2ln',
         sealedPrivateKeys: 'c2VhbGVk',
-        wrappedRootKey: 'd3JhcC12Mg',
+        wrappedRootKey: 'd3JhcC12Mw',
         keyVersion: 1,
         fingerprint: '12345 67890',
       }),
     ),
-    rewrapRootV2: vi.fn(() => 'bmV3d3JhcC12Mg'),
-    unlockV2: vi.fn(),
+    rewrapRootV3: vi.fn(() => 'bmV3d3JhcC12Mw'),
+    unlockV3: vi.fn(),
+    secretKeyCopySeal: vi.fn(() => JSON.stringify({ sealedSecretKey: 'c2VhbGVkLXNr', keyVersion: 1 })),
+    secretKeyCopyOpen: vi.fn(() => 74),
+    secretKeyV2Format: vi.fn(() => `KL2-${Array<string>(11).fill('00000').join('-')}`),
+    prfWrapRootV2: vi.fn(() => JSON.stringify({ wrappedKey: 'd3JhcA', keyVersion: 1 })),
+    prfOpenRootV2: vi.fn(() => 73),
     opaqueRegisterStart: vi.fn(() => JSON.stringify({ state: 8, request: 'cmVxdWVzdA' })),
     opaqueRegisterFinish: vi.fn(() => JSON.stringify({ upload: 'dXA', exportKey: 9 })),
     opaqueLoginStart: vi.fn(() => JSON.stringify({ state: 10, request: 'bG9naW4' })),
     opaqueLoginFinish: vi.fn(() => JSON.stringify({ finalization: 'Zmlu', exportKey: 11 })),
-    newAccount: vi.fn(() =>
-      JSON.stringify({
-        publicBundle: 'YnVuZGxl',
-        bundleSignature: 'c2ln',
-        sealedPrivateKeys: 'c2VhbGVk',
-        wrappedRootKey: 'd3JhcA',
-        keyVersion: 1,
-        fingerprint: '12345 67890',
-      }),
-    ),
     rewrapRoot: vi.fn(() => 'bmV3d3JhcA'),
     unlock: vi.fn(),
     isUnlocked: vi.fn(() => true),
@@ -87,6 +82,12 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
     sendProof: vi.fn(() => 'p'.repeat(43)),
     sendSealFile: vi.fn((_key: string, plain: Uint8Array) => new Uint8Array([...plain, 1])),
     sendOpenFile: vi.fn((_key: string, file: Uint8Array) => file.slice(0, -1)),
+    sendPasswordKey: vi.fn(() => 81),
+    sendProofV2: vi.fn(() => 'q'.repeat(43)),
+    sendSealV2: vi.fn(() => JSON.stringify({ payload: 'cGF5bG9hZA', meta: 'bWV0YQ' })),
+    sendOpenPayloadV2: vi.fn(() => '{"name":"x","text":"y"}'),
+    sendSealFileV2: vi.fn((_handle: number, _key: string, plain: Uint8Array) => new Uint8Array([...plain, 2])),
+    sendOpenFileV2: vi.fn((_handle: number, _key: string, file: Uint8Array) => file.slice(0, -1)),
     sealRootKey: vi.fn(() => 'cm9vdC1ib3g'),
     sealEmergencyKey: vi.fn(() => 'ZW1lcmdlbmN5'),
     sealRootKeyForRecovery: vi.fn(() => 'cmVjb3Zlcnk'),
@@ -129,7 +130,6 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
     ),
     exportRoot: vi.fn(() => 'cm9vdA'),
     importRoot: vi.fn(() => 34),
-    prfWrapRoot: vi.fn(() => JSON.stringify({ wrappedKey: 'd3JhcA', keyVersion: 3 })),
     prfOpenRoot: vi.fn(() => 33),
     kitMake: vi.fn(() =>
       JSON.stringify({ kitId: 'ABCDEFGH', pieces: ['p1', 'p2', 'p3'], wrappedKey: 'd3JhcA', keyVersion: 3 }),
@@ -192,7 +192,7 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
     rotationResealSend: vi.fn(() => JSON.stringify({ sealedKey: 'c2s', meta: 'bWV0YQ' })),
     rotationWrapPassword: vi.fn(() => 'bmV3d3JhcA'),
     rotationWrapPasswordV2: vi.fn(() => 'bmV3d3JhcC12Mg'),
-    rotationPrfWrap: vi.fn(() => JSON.stringify({ wrappedKey: 'cHJm', keyVersion: 4 })),
+    rotationPrfWrapV2: vi.fn(() => JSON.stringify({ wrappedKey: 'cHJm', keyVersion: 4 })),
     rotationSignManifest: vi.fn(() => 'c2lnbmF0dXJl'),
     rotationKitMake: vi.fn(() =>
       JSON.stringify({ kitId: 'NEWKITID', pieces: ['n1', 'n2', 'n3'], wrappedKey: 'a2l0', keyVersion: 4 }),
@@ -203,6 +203,12 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
     rotationCommit: vi.fn(() => JSON.stringify({ keyVersion: 4, fingerprint: '12345 67890' })),
     rotationResealLocal: vi.fn(() => 'bW92ZWQ'),
     rotationAbort: vi.fn(),
+    rotationWrapPasswordV3: vi.fn(() => 'd3JhcC12Mw'),
+    rotationSecretKeyCopySeal: vi.fn(() => JSON.stringify({ sealedSecretKey: 'c2s', keyVersion: 2 })),
+    previousKeysOpen: vi.fn(() => JSON.stringify({ keyVersion: 1, fingerprint: '12345 67890' })),
+    previousKeysForget: vi.fn(),
+    buildRekey: vi.fn(() => JSON.stringify({ ok: true, records: [], seals: [], names: [] })),
+    ownExchangeKey: vi.fn(() => 'a3gx'),
     lock: vi.fn(),
     free: vi.fn(),
     ...overrides,
@@ -276,9 +282,31 @@ describe('the dispatcher', () => {
       finalization: 'Zmlu',
       exportKey: 11,
     });
-    const account = await dispatch('newAccount', [UUID, 7 as never, 9 as never]);
+    const account = await dispatch('newAccountSk2', [UUID, 7 as never, 70 as never, 9 as never]);
     expect(account.keyVersion).toBe(1);
     expect(account.fingerprint).toBe('12345 67890');
+  });
+
+  it('seals the Secret Key copy and opens it, letting go of the handle', async () => {
+    const vault = mockVault();
+    const { dispatch } = setup([vault]);
+    expect(await dispatch('sealSecretKey', [70 as never])).toEqual({ sealedSecretKey: 'c2VhbGVkLXNr', keyVersion: 1 });
+    expect(vault.secretKeyCopySeal).toHaveBeenCalledWith(70);
+    expect(await dispatch('openSecretKey', ['c2VhbGVkLXNr'])).toEqual({
+      formatted: `KL2-${Array<string>(11).fill('00000').join('-')}`,
+    });
+    expect(vault.secretKeyCopyOpen).toHaveBeenCalledWith('c2VhbGVkLXNr');
+    expect(vault.secretKeyV2Format).toHaveBeenCalledWith(74);
+    expect(vault.release).toHaveBeenCalledWith(74);
+  });
+
+  it('passes the passkey wraps that take the Secret Key through to the vault', async () => {
+    const vault = mockVault();
+    const { dispatch } = setup([vault]);
+    expect(await dispatch('prfWrapRootV2', ['cHJm', 'Y3JlZA', 71 as never])).toEqual({ wrappedKey: 'd3JhcA', keyVersion: 1 });
+    expect(vault.prfWrapRootV2).toHaveBeenCalledWith('cHJm', 'Y3JlZA', 71);
+    expect(await dispatch('prfOpenRootV2', ['cHJm', 'Y3JlZA', 71 as never, UUID, 1, 'd3JhcA'])).toBe(73);
+    expect(vault.prfOpenRootV2).toHaveBeenCalledWith('cHJm', 'Y3JlZA', 71, UUID, 1, 'd3JhcA');
   });
 
   it('wraps the open root key under the new master and export keys, handing back the wrap', async () => {
@@ -544,8 +572,10 @@ describe('the dispatcher', () => {
     expect(vault.sealLocal).toHaveBeenCalledWith('anchor/x', '{"seq":1}');
     expect(await dispatch('openLocal', ['anchor/x', 'c2VhbGVk'])).toBe('{"seq":1}');
     expect(vault.openLocal).toHaveBeenCalledWith('anchor/x', 'c2VhbGVk');
-    await dispatch('acceptFirstContact', [UUID]);
-    expect(vault.acceptFirstContact).toHaveBeenCalledWith(UUID);
+    await dispatch('acceptFirstContact', [UUID, { fingerprint: '12345 67890' }]);
+    expect(vault.acceptFirstContact).toHaveBeenLastCalledWith(UUID, '12345 67890', undefined);
+    await dispatch('acceptFirstContact', [UUID, { without: 'restored' }]);
+    expect(vault.acceptFirstContact).toHaveBeenLastCalledWith(UUID, undefined, 'restored');
     await dispatch('openChainKey', [{ spaceId: UUID, key: 'space', servedVersion: 2, sealed: 'Ym94' }]);
     expect(vault.openChainKey).toHaveBeenCalledWith(UUID, 'space', 2, 'Ym94', undefined);
     const list = [{ bundleVersion: 1, key: 'space', member: UUID, sealHash: 'aGFzaA', version: 2 }];
@@ -708,13 +738,9 @@ describe('the dispatcher', () => {
     await expect(dispatch('deviceCopySeal', [UUID, UUID, 1])).rejects.toMatchObject({ code: 'unavailable' });
   });
 
-  it('wraps the root key under a passkey, and opens the wrap into a handle that unlocks', async () => {
+  it('opens a passkey wrap of the older version into a handle that unlocks', async () => {
     const vault = mockVault();
     const { dispatch } = setup([vault]);
-    const wrap = await dispatch('prfWrapRoot', ['cHJm', 'Y3JlZA']);
-    expect(wrap).toEqual({ wrappedKey: 'd3JhcA', keyVersion: 3 });
-    expect(vault.prfWrapRoot).toHaveBeenCalledWith('cHJm', 'Y3JlZA');
-
     const root = await dispatch('prfOpenRoot', ['cHJm', 'Y3JlZA', UUID, 3, 'd3JhcA']);
     expect(root).toBe(33);
     expect(vault.prfOpenRoot).toHaveBeenCalledWith('cHJm', 'Y3JlZA', UUID, 3, 'd3JhcA');
@@ -763,7 +789,10 @@ describe('the dispatcher', () => {
       'bmV3d3JhcC12Mg',
     );
     expect(vault.rotationWrapPasswordV2).toHaveBeenCalledWith(7, 8, 9);
-    expect(await dispatch('rotationPrfWrap', ['cHJm', 'Y3JlZA'])).toEqual({ wrappedKey: 'cHJm', keyVersion: 4 });
+    expect(await dispatch('rotationPrfWrapV2', ['cHJm', 'Y3JlZA', 8 as never])).toEqual({
+      wrappedKey: 'cHJm',
+      keyVersion: 4,
+    });
     expect(await dispatch('rotationKitMake', [])).toMatchObject({ kitId: 'NEWKITID', keyVersion: 4 });
     expect(await dispatch('rotationSealRootKey', ['a3gx', 'account-recovery', 'YWFk'])).toBe('Ym94');
     expect(vault.rotationSealRootKey).toHaveBeenCalledWith('a3gx', 'account-recovery', 'YWFk');

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import type { TotpEnrolResponse } from '@/api/types';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { CodeForm } from '@/ui/CodeForm';
 import { CopyButton } from '@/ui/CopyButton';
@@ -18,6 +19,7 @@ import { PasskeysCard, type PasskeysCardProps } from './PasskeysCard';
 import { SignedWritesCard, type SignedWritesProps } from './SignedWritesCard';
 import { RecoveryKitCard, type RecoveryKitProps } from './RecoveryKitCard';
 import { RotateKeysCard, type RotateKeysProps } from './RotateKeysCard';
+import { SecretKeyCard, type SecretKeyCardProps } from './SecretKeyCard';
 import { SecondStepsCard, type SecondStepsProps } from './SecondStepsCard';
 import { ProofInput, type UiProof, keepAfterFailure, proofBlank, proofValue } from './ProofInput';
 import { ProofHint, useProofMail } from './proofMail';
@@ -79,6 +81,8 @@ export interface SecurityViewProps {
   /** Signed writes only for the account's own vault: turn on, turn off with the password. */
   /** Set for an account with no master password: where it can set its first one. */
   firstPassword?: FirstPasswordCardProps | undefined;
+  /** The account's Secret Key: add one, make one, or look at the emergency sheet. */
+  secretKey?: SecretKeyCardProps | undefined;
   /** Kept from another server: no new way to sign in until an admin allows it. */
   awaitsAdmin?: boolean | undefined;
   signedWrites?: SignedWritesProps | undefined;
@@ -86,6 +90,8 @@ export interface SecurityViewProps {
   deleteAccount?: DeleteAccountProps | undefined;
   /** Goes to Profile, where the master password is changed. */
   onChangePassword?: (() => void) | undefined;
+  /** The ways into the account: linked sign-ins, the web vault switch. */
+  waysIn?: ReactNode;
 }
 
 /** The methods drawn as "Later" where the screen is given no way to set them up. */
@@ -116,11 +122,13 @@ export function SecurityView({
   recoveryKit,
   rotateKeys,
   firstPassword,
+  secretKey,
   awaitsAdmin,
   signedWrites,
   deleteAccount,
   ownFingerprint,
   onChangePassword,
+  waysIn,
 }: SecurityViewProps) {
   const t = useT();
   const totpOn = methods?.includes('totp') ?? false;
@@ -141,6 +149,8 @@ export function SecurityView({
   // Whether a proof code can come by mail: the switch ProofHint and ProofInput read too.
   const mailsProof = useProofMail();
   const later: readonly (typeof LATER)[number][] = secondSteps ? [] : LATER;
+
+  const keysNow = rotateKeys?.progress ? 'replacing' : (rotateKeys?.done?.fingerprint ?? '');
 
   return (
     <>
@@ -382,11 +392,24 @@ export function SecurityView({
 
         <div className="acct-col">
           {awaitsAdmin ? <Notice tone="warn">{t('security.awaitsAdmin')}</Notice> : null}
-          {firstPassword ? <FirstPasswordCard {...firstPassword} /> : null}
+          {/* Remade when a replacement starts or ends: a sheet left open would show the key of before. */}
+          {firstPassword ? <FirstPasswordCard key={keysNow} {...firstPassword} /> : null}
+          {secretKey ? <SecretKeyCard key={keysNow} {...secretKey} /> : null}
           <EmergencyCard {...emergency} />
           {ownFingerprint ? <FingerprintCard fingerprint={ownFingerprint} hint={t('security.fingerprint.hint')} /> : null}
 
           {signedWrites ? <SignedWritesCard {...signedWrites} /> : null}
+          {waysIn}
+
+          {/* A limit of any web vault, said where people look for how safe they are. */}
+          <section className="card" aria-labelledby="h-served">
+            <div className="card-head">
+              <div className="grow">
+                <h2 id="h-served">{t('security.served.title')}</h2>
+                <p className="hint">{t('security.served.body')}</p>
+              </div>
+            </div>
+          </section>
           {deleteAccount ? <DeleteAccountCard {...deleteAccount} /> : null}
         </div>
       </div>

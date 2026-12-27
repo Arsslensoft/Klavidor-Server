@@ -102,22 +102,26 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     deviceCopyReset: (tabId) => call('deviceCopyReset', [tabId]),
     tabSeal: (tabId, accountId, deviceId, data) => call('tabSeal', [tabId, accountId, deviceId, data]),
     tabOpen: (tabId, accountId, deviceId, sealed) => call('tabOpen', [tabId, accountId, deviceId, sealed]),
-    newAccount: (accountId, masterKey, exportKey) =>
-      call('newAccount', [accountId, masterKey, exportKey]),
     rewrapRoot: (masterKey, exportKey) => call('rewrapRoot', [masterKey, exportKey]),
     unlock: (accountId, wrappedRootKey, masterKey, exportKey, options) =>
       call('unlock', [accountId, wrappedRootKey, masterKey, exportKey, options]),
-    secretKeyGenerate: () => call('secretKeyGenerate', []),
-    secretKeyCheck: (text) => call('secretKeyCheck', [text]),
-    secretKeyImport: (text) => call('secretKeyImport', [text]),
-    derive2skdAuthSecret: (passwordKey, secretKey, salt) =>
-      call('derive2skdAuthSecret', [passwordKey, secretKey, salt]),
-    newAccountV2: (accountId, passwordKey, secretKey, exportKey) =>
-      call('newAccountV2', [accountId, passwordKey, secretKey, exportKey]),
-    rewrapRootV2: (passwordKey, secretKey, exportKey) =>
-      call('rewrapRootV2', [passwordKey, secretKey, exportKey]),
-    unlockV2: (accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) =>
-      call('unlockV2', [accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options]),
+    secretKeyV2Generate: () => call('secretKeyV2Generate', []),
+    secretKeyV2Check: (text) => call('secretKeyV2Check', [text]),
+    secretKeyV2Import: (text) => call('secretKeyV2Import', [text]),
+    derive2skdAuthSecretV3: (passwordKey, secretKey, salt) =>
+      call('derive2skdAuthSecretV3', [passwordKey, secretKey, salt]),
+    newAccountSk2: (accountId, passwordKey, secretKey, exportKey) =>
+      call('newAccountSk2', [accountId, passwordKey, secretKey, exportKey]),
+    rewrapRootV3: (passwordKey, secretKey, exportKey) =>
+      call('rewrapRootV3', [passwordKey, secretKey, exportKey]),
+    unlockV3: (accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) =>
+      call('unlockV3', [accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options]),
+    sealSecretKey: (secretKey) => call('sealSecretKey', [secretKey]),
+    openSecretKey: (sealed) => call('openSecretKey', [sealed]),
+    prfWrapRootV2: (prfOutput, credentialId, secretKey) =>
+      call('prfWrapRootV2', [prfOutput, credentialId, secretKey]),
+    prfOpenRootV2: (prfOutput, credentialId, secretKey, accountId, keyVersion, wrapped) =>
+      call('prfOpenRootV2', [prfOutput, credentialId, secretKey, accountId, keyVersion, wrapped]),
     sealItem: (input) => call('sealItem', [input]),
     openItem: (input) => call('openItem', [input]),
     dpopProof: (htm, htu, nonce, accessToken) => call('dpopProof', [htm, htu, nonce, accessToken]),
@@ -137,6 +141,18 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     openSendFile: (linkKey, file) => {
       const copy = file.slice();
       return call('openSendFile', [linkKey, copy], [copy.buffer as ArrayBuffer]);
+    },
+    sendPasswordKey: (id, linkKey, password) => call('sendPasswordKey', [id, linkKey, password]),
+    sendProofV2: (sendKey) => call('sendProofV2', [sendKey]),
+    sealSendV2: (sendKey, input) => call('sealSendV2', [sendKey, input]),
+    openSendPayloadV2: (sendKey, input) => call('openSendPayloadV2', [sendKey, input]),
+    sealSendFileV2: (sendKey, linkKey, bytes) => {
+      const copy = bytes.slice();
+      return call('sealSendFileV2', [sendKey, linkKey, copy], [copy.buffer as ArrayBuffer]);
+    },
+    openSendFileV2: (sendKey, linkKey, file) => {
+      const copy = file.slice();
+      return call('openSendFileV2', [sendKey, linkKey, copy], [copy.buffer as ArrayBuffer]);
     },
     lock: () => call('lock', []),
     fingerprint: (publicBundle) => call('fingerprint', [publicBundle]),
@@ -168,7 +184,6 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     newDeviceKey: () => call('newDeviceKey', []),
     openApprovedKey: (deviceKey, accountId, requestId, sealed) =>
       call('openApprovedKey', [deviceKey, accountId, requestId, sealed]),
-    prfWrapRoot: (prfOutput, credentialId) => call('prfWrapRoot', [prfOutput, credentialId]),
     prfOpenRoot: (prfOutput, credentialId, accountId, keyVersion, wrapped) =>
       call('prfOpenRoot', [prfOutput, credentialId, accountId, keyVersion, wrapped]),
     kitMake: () => call('kitMake', []),
@@ -179,7 +194,8 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
       call('rotationWrapPassword', [masterKey, exportKey]),
     rotationWrapPasswordV2: (passwordKey, secretKey, exportKey) =>
       call('rotationWrapPasswordV2', [passwordKey, secretKey, exportKey]),
-    rotationPrfWrap: (prfOutput, credentialId) => call('rotationPrfWrap', [prfOutput, credentialId]),
+    rotationPrfWrapV2: (prfOutput, credentialId, secretKey) =>
+      call('rotationPrfWrapV2', [prfOutput, credentialId, secretKey]),
     rotationSignManifest: (manifest) => call('rotationSignManifest', [manifest]),
     rotationKitMake: () => call('rotationKitMake', []),
     rotationDeviceCopySeal: (accountId, deviceId, keyVersion, tabId) =>
@@ -191,6 +207,13 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     rotationCommit: () => call('rotationCommit', []),
     rotationResealLocal: (label, sealed) => call('rotationResealLocal', [label, sealed]),
     rotationAbort: () => call('rotationAbort', []),
+    rotationWrapPasswordV3: (passwordKey, secretKey, exportKey) =>
+      call('rotationWrapPasswordV3', [passwordKey, secretKey, exportKey]),
+    rotationSecretKeyCopySeal: (secretKey) => call('rotationSecretKeyCopySeal', [secretKey]),
+    previousKeysOpen: (sealed, previousKeyVersion) => call('previousKeysOpen', [sealed, previousKeyVersion]),
+    previousKeysForget: () => call('previousKeysForget', []),
+    buildRekey: (spaceId, at) => call('buildRekey', [spaceId, at]),
+    ownExchangeKey: () => call('ownExchangeKey', []),
     kitReadPiece: (text) => call('kitReadPiece', [text]),
     kitCheckPieces: (pieces) => call('kitCheckPieces', [pieces]),
     kitOpenRoot: (pieces, kitId, accountId, keyVersion, wrapped) =>
@@ -214,7 +237,7 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     sealLocal: (label, text) => call('sealLocal', [label, text]),
     openLocal: (label, sealed) => call('openLocal', [label, sealed]),
     spaceChainView: (spaceId) => call('spaceChainView', [spaceId]),
-    acceptFirstContact: (spaceId) => call('acceptFirstContact', [spaceId]),
+    acceptFirstContact: (spaceId, on) => call('acceptFirstContact', [spaceId, on]),
     forgetSpaceChain: (spaceId) => call('forgetSpaceChain', [spaceId]),
     openChainKey: (input) => call('openChainKey', [input]),
   };

@@ -12,8 +12,12 @@ use crate::ratelimit::{ip_key, ip_key_64};
 use crate::state::{Api, Crypto, Store};
 use kemlock_app::AppError;
 use kemlock_app::ports::TokenSigner;
-use kemlock_app::second_step_guard::{Reservation, SecondStepGuard};
-use kemlock_domain::UserId;
+use kemlock_app::second_step_guard::{
+    Reservation, START_CEILING, START_WINDOW_SECS, SecondStepGuard,
+};
+use kemlock_crypto::hash;
+use kemlock_domain::unlock::truncate_ip;
+use kemlock_domain::{Email, UserId};
 use std::sync::PoisonError;
 
 /// Reserves one second-step attempt for `user` under the limit the console sets (5 in 15 minutes
@@ -118,7 +122,7 @@ where
 
 /// The longest a request is held back because its account has seen many wrong passwords, in
 /// seconds. The slowdown never refuses anything.
-const MAX_SLOWDOWN_SECS: u64 = 3;
+pub(crate) const MAX_SLOWDOWN_SECS: u64 = 3;
 
 /// A password attempt in progress: the counts it is under, and its turn at the account's gate.
 #[derive(Debug)]
@@ -127,6 +131,8 @@ pub(crate) struct PasswordAttempt {
     source: String,
     /// The account from every source: `scope:account`. Slows it, and caps it far higher.
     account: String,
+    /// What the store counts the account's unfinished sign-ins under.
+    subject: String,
     /// Whether the soft cap counted this attempt. It doesn't while the account is over the cap:
     /// the attempt is held back instead, and so has nothing to give back.
     counted: bool,
@@ -149,6 +155,75 @@ impl PasswordAttempt {
 /// The account as seen from one source, for the counts that only lock out whoever they count.
 fn source_of(account: &str, ip: std::net::IpAddr) -> String {
     format!("{account}|{}", ip_key_64(ip))
+}
+
+/// What the store counts an address's unfinished sign-ins under.
+fn subject_of(credential: &str) -> String {
+    hash::sha256(credential.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Counts a sign-in's first message for the address `credential` across every source, and holds it
+/// back a few seconds once the address has many unfinished ones in a day and this source never
+/// signed in to its account. The owner's own devices keep signing in at once, and nobody is refused:
+/// whatever others start, the owner's sign-in from a new place is only later.
+///
+/// A count that can't be kept never stops a sign-in.
+pub(crate) async fn count_start<S, P, K>(
+    api: &Api<S, P, K>,
+    credential: &str,
+    ip: std::net::IpAddr,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let user = match Email::parse(credential) {
+        Ok(email) => api.store.by_email(&email).await.map_err(AppError::from)?,
+        Err(_) => None,
+    }
+    .map(|user| user.id);
+    let started = api
+        .store
+        .count_start(&subject_of(credential), user, api.now(), START_WINDOW_SECS)
+        .await;
+    let count = match started {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't count a sign-in's start");
+            return Ok(());
+        }
+    };
+    if count <= START_CEILING {
+        return Ok(());
+    }
+    if let Some(user) = user
+        && api
+            .store
+            .signed_in_from(user, &truncate_ip(ip))
+            .await
+            .map_err(AppError::from)?
+    {
+        return Ok(());
+    }
+    tokio::time::sleep(api.limits.start_wait()).await;
+    Ok(())
+}
+
+/// Gives back the start of a registration that was finished and stored: an account made, or new
+/// password records taken. One left unfinished stays counted.
+pub(crate) async fn give_start_back<S, P, K>(api: &Api<S, P, K>, credential: &str)
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    if let Err(error) = api.store.finish_start(&subject_of(credential)).await {
+        tracing::warn!(%error, "couldn't give a finished registration's start back");
+    }
 }
 
 /// Counts a request that lets its sender test one password of `credential` (as `credential_id` makes
@@ -275,6 +350,7 @@ where
     Ok(PasswordAttempt {
         source,
         account,
+        subject: subject_of(credential),
         counted,
         turn: std::sync::Mutex::new(Some(turn)),
     })
@@ -283,8 +359,9 @@ where
 /// Ends a password attempt: a right password clears the source's count and the account's
 /// slowdown and is given back to the account's cap; a wrong one stays counted against its source
 /// (it was reserved) and the cap, and adds to the account's slowdown. Either way the attempt's
-/// turn at the account's gate ends.
-pub(crate) fn end_password_attempt<S, P, K, T>(
+/// turn at the account's gate ends. A right password also finishes one of the account's counted
+/// sign-in starts.
+pub(crate) async fn end_password_attempt<S, P, K, T>(
     api: &Api<S, P, K>,
     attempt: &PasswordAttempt,
     finished: &Result<T, AppError>,
@@ -312,6 +389,13 @@ pub(crate) fn end_password_attempt<S, P, K, T>(
         }
     }
     attempt.release();
+    let proved = match finished {
+        Ok(_) => true,
+        Err(error) => proved_the_password(error),
+    };
+    if proved && let Err(error) = api.store.finish_start(&attempt.subject).await {
+        tracing::warn!(%error, "couldn't give a finished sign-in's start back");
+    }
 }
 
 fn give_back_cap<S, P, K>(api: &Api<S, P, K>, attempt: &PasswordAttempt, now: i64)

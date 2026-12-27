@@ -46,6 +46,24 @@ async fn a_kemlock_only_account_is_stored_with_its_keys() {
 }
 
 #[tokio::test]
+async fn a_server_that_requires_a_secret_key_makes_no_account_without_one() {
+    let mut world = World::new().with_signups();
+    world.config.require_2skd = true;
+    assert_eq!(
+        register_account(&world, "sam@example.org", None).await,
+        Err(AppError::SecretKeyRequired)
+    );
+    // Nor one with the older kind of key, which nothing makes any more.
+    let user = UserId::random();
+    let mut old = register_input(user, "sam@example.org", vec![1; 192], None);
+    old.secret_key_version = 1;
+    assert!(matches!(
+        world.register().finish(old).await,
+        Err(AppError::Invalid(why)) if why.contains("secretKeyVersion 2")
+    ));
+}
+
+#[tokio::test]
 async fn an_email_can_register_once() {
     let world = World::new().with_signups();
     make_user(&world, "sam@example.org").await;

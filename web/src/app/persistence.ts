@@ -3,27 +3,33 @@
 //   keepRootSealed: whenever the vault opens, by any road (password, passkey, Recovery Kit, device
 //                   approval, single sign-on, a new account), the worker seals the root key under
 //                   this tab's own non-extractable key (never the trusted-device key: src/app/tabKey.ts
-//                   deletes it once the tab has been silent for longer than a reload takes) and the
-//                   sealed blob goes into the tab's storage. One subscription to the session covers
-//                   every unlock path;
+//                   deletes it once the tab has been silent for longer than a reload takes), that
+//                   copy is sealed once more under a share only the server keeps, for minutes
+//                   (src/app/reloadShare.ts), and the result goes into the tab's storage. One
+//                   subscription to the session covers every unlock path;
 //   restoreSession: at start, before the router decides where a page may go, takes back the tokens
 //                   and, if a sealed copy is there, opens it and opens the vault with it.
 //
-// The sealed blob opens only in this browser, for this tab, account, device and key version, and only
-// inside the worker. If it does not open (the browser's key was reset, the key version moved on,
-// the blob is damaged, the server is out of reach) the copy is dropped and the vault stays shut:
-// the master password opens it. A shut vault is the safe failure, never a signed-out one, unless
-// the server itself says the session is over.
+// The sealed blob opens only with this browser's tab key and the server's share, for this tab,
+// account, device and key version. That binds the copy to them; it is no barrier to a script that
+// runs in the page, which can ask the worker for what the page can. If the blob does not open (the
+// browser's key was reset, the server has no share any more, the key version moved on, the blob is
+// damaged, the server is out of reach) the copy is dropped and the vault stays shut: the master
+// password opens it. A shut vault is the safe failure, never a signed-out one, unless the server
+// itself says the session is over.
 import type { Api } from '@/api/client';
+import { RELOAD_SHARE_RENEW_MS, type ReloadShare } from '@/app/reloadShare';
 import type { Session } from '@/app/session';
 import type { CryptoPort } from '@/crypto-port';
-import { decodeB64, encodeB64 } from '@/lib/b64url';
+import { openWithRoot } from '@/features/auth/openWithRoot';
 
 export interface PersistenceDeps {
   session: Session;
-  /** Where the key version and the sealed private keys come from. */
+  /** Where a restore gets the key version and the sealed private keys from. */
   api: Pick<Api, 'accountKeys'>;
-  crypto: Pick<CryptoPort, 'deviceCopySeal' | 'deviceCopyOpen' | 'unlockWithRoot' | 'release' | 'lock'>;
+  crypto: Pick<CryptoPort, 'deviceCopySeal' | 'deviceCopyOpen' | 'ownKeyVersion' | 'unlockWithRoot' | 'release' | 'lock'>;
+  /** The server's half of the copy. */
+  share: ReloadShare;
   /**
    * Marks the restored tab as open (its key stamped, its lock held), called as soon as the restore has
    * opened its tokens and before the network call that follows, so a slow server does not leave the
@@ -32,35 +38,65 @@ export interface PersistenceDeps {
   claimTab?: ((tabId: string) => Promise<void>) | undefined;
 }
 
+/**
+ * Makes this tab's reload copy of the open vault's root key, of `keyVersion`, unless the vault was
+ * shut or another account opened while it was being made. Rejects where it can't be made.
+ */
+export async function keepReloadCopy(
+  { session, crypto, share }: Pick<PersistenceDeps, 'session' | 'crypto' | 'share'>,
+  keyVersion: number,
+): Promise<void> {
+  const { userId, deviceId } = session.getState();
+  if (!userId || !deviceId) return;
+  const tabId = session.tabId();
+  const copy = await crypto.deviceCopySeal(userId, deviceId, keyVersion, tabId);
+  const sealed = await share.seal(copy);
+  const now = session.getState();
+  if (now.status !== 'unlocked' || now.userId !== userId || now.deviceId !== deviceId || session.currentTab() !== tabId) {
+    await share.drop();
+    return;
+  }
+  session.sealedRoot.set({ sealed, keyVersion });
+}
+
 /** Seals the open vault's root key for this tab, unless it already is. Never throws. */
-async function sealRoot({ session, api, crypto }: PersistenceDeps): Promise<void> {
+async function sealRoot(deps: PersistenceDeps): Promise<void> {
+  const { session, crypto } = deps;
   const { userId, deviceId } = session.getState();
   if (!userId || !deviceId) return;
   // A restore opened the vault from a copy that is still there: nothing to redo.
   if (session.sealedRoot.get()) return;
   try {
-    const { keyVersion } = await api.accountKeys();
-    const tabId = session.tabId();
-    const sealed = await crypto.deviceCopySeal(userId, deviceId, keyVersion, tabId);
-    // The vault may have been shut, or another account opened, while this waited.
-    const now = session.getState();
-    if (now.status !== 'unlocked' || now.userId !== userId || now.deviceId !== deviceId) return;
-    if (session.currentTab() !== tabId) return;
-    session.sealedRoot.set({ sealed: encodeB64(sealed), keyVersion });
+    // The version of the keys the worker holds, which is what the copy wraps: never the server's word.
+    const keyVersion = await crypto.ownKeyVersion();
+    if (session.getState().status !== 'unlocked' || session.getState().userId !== userId) return;
+    await keepReloadCopy(deps, keyVersion);
   } catch {
     // No copy, so a reload asks for the master password. That is the cost, not a failure.
   }
 }
 
-/** Starts sealing a copy each time the vault opens. Returns the function that stops it. */
+/**
+ * Starts sealing a copy each time the vault opens, and keeps the server's share while it is open.
+ * Returns the function that stops it.
+ */
 export function keepRootSealed(deps: PersistenceDeps): () => void {
   let previous = deps.session.getState().status;
-  return deps.session.subscribe(() => {
+  const renewing = setInterval(() => {
+    if (deps.session.getState().status === 'unlocked' && deps.session.sealedRoot.get()) void deps.share.renew();
+  }, RELOAD_SHARE_RENEW_MS);
+  const stop = deps.session.subscribe(() => {
     const { status } = deps.session.getState();
-    const opened = status === 'unlocked' && previous !== 'unlocked';
+    const before = previous;
     previous = status;
-    if (opened) void sealRoot(deps);
+    if (status === 'unlocked' && before !== 'unlocked') void sealRoot(deps);
+    else if (status === 'locked' && before === 'unlocked') void deps.share.drop();
+    else if (status === 'signed-out') deps.share.forget();
   });
+  return () => {
+    clearInterval(renewing);
+    stop();
+  };
 }
 
 /** How long a restore may take before the vault is left shut and the page shows. */
@@ -81,8 +117,10 @@ export async function restoreSession(
   const limit = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
       late = true;
-      // The copy is not trusted any more than a shut vault is: a reload asks for the password.
+      // The copy is not trusted any more than a shut vault is: a reload asks for the password. The
+      // server's share goes with it, where there is still a session to ask with.
       deps.session.sealedRoot.clear();
+      if (deps.session.tokenStore.get()) void deps.share.drop(true);
       resolve();
     }, timeoutMs);
   });
@@ -94,7 +132,7 @@ export async function restoreSession(
 }
 
 async function restore(deps: PersistenceDeps, isLate: () => boolean): Promise<void> {
-  const { session, api, crypto } = deps;
+  const { session, api, crypto, share } = deps;
   // Track any external session transition (manual unlock, lock, sign-out, new sign-in) so a late
   // restore never overwrites or locks a session the user already took over.
   let epoch = 0;
@@ -130,21 +168,24 @@ async function restore(deps: PersistenceDeps, isLate: () => boolean): Promise<vo
       const keys = await api.accountKeys();
       if (stale()) return;
 
-      root = await crypto.deviceCopyOpen(userId, deviceId, keys.keyVersion, decodeB64(held.sealed), tabId);
+      const copy = await share.open(held.sealed);
+      if (stale()) return;
+
+      root = await crypto.deviceCopyOpen(userId, deviceId, held.keyVersion, copy, tabId);
       if (stale()) {
         await crypto.release(root).catch(() => undefined);
         root = undefined;
         return;
       }
 
-      await crypto.unlockWithRoot(userId, root, {
-        keyVersion: keys.keyVersion,
-        ...(keys.sealedPrivateKeys ? { sealedPrivateKeys: decodeB64(keys.sealedPrivateKeys) } : {}),
-      });
+      await openWithRoot(crypto, userId, root, held.keyVersion, keys);
       root = undefined;
     } catch {
       if (root) await crypto.release(root).catch(() => undefined);
-      if (epoch === afterRestore) session.sealedRoot.clear();
+      if (epoch === afterRestore) {
+        session.sealedRoot.clear();
+        void share.drop(true);
+      }
       return;
     }
 

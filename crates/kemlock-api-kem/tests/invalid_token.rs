@@ -308,7 +308,7 @@ async fn wrong_proof_on_authenticated_route_never_sets_invalid_token() {
     );
     assert_not_invalid_token(&wrong_totp);
 
-    // Wrong password fresh proof (OPAQUE reauthentication) returns 401 without `invalid_token`. A wrong
+    // Wrong password fresh proof (OPAQUE reauthentication) returns 403 without `invalid_token`. A wrong
     // password already fails in the client's own finish, so the proof is a finished one, altered.
     let (state, request) =
         kemlock_crypto::opaque::client_login_start(&common::PASSWORD).expect("client login start");
@@ -337,13 +337,13 @@ async fn wrong_proof_on_authenticated_route_never_sets_invalid_token() {
         .await;
     assert_eq!(
         wrong_password.status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "{:?}",
         wrong_password.json()
     );
     assert_not_invalid_token(&wrong_password);
 
-    // Wrong code fresh proof returns 400 without `invalid_token`.
+    // Wrong code fresh proof returns 403 without `invalid_token`.
     let wrong_code = client
         .post_authed(
             "/kem/v1/account/two-factor/recovery-code",
@@ -353,7 +353,7 @@ async fn wrong_proof_on_authenticated_route_never_sets_invalid_token() {
         .await;
     assert_eq!(
         wrong_code.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         wrong_code.json()
     );

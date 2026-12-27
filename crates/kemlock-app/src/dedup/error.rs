@@ -48,7 +48,9 @@ impl From<StoreError> for DedupError {
             StoreError::StaleKeyVersion { current } => DedupError::StaleAccountKeys { current },
             StoreError::EmailChangeStale
             | StoreError::LastWayIn
-            | StoreError::PasswordlessNotReady => DedupError::Store(e.to_string()),
+            | StoreError::SignInRemoved
+            | StoreError::PasswordlessNotReady
+            | StoreError::SignatureRequired { .. } => DedupError::Store(e.to_string()),
             StoreError::Space(rule) => rule.into(),
             StoreError::Backend(message) => DedupError::Store(message),
         }

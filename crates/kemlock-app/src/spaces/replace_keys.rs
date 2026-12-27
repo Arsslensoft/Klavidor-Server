@@ -300,6 +300,8 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         let by_id: BTreeMap<ItemId, &SpaceItemInfo> = infos.iter().map(|i| (i.id, i)).collect();
         let mut written: BTreeSet<ItemId> = BTreeSet::new();
         let mut drafts = Vec::with_capacity(input.writes.len());
+        // How many items of each collection this replacement writes, for the event log.
+        let mut rewritten: BTreeMap<CollectionId, usize> = BTreeMap::new();
         for (collection, write) in input.writes {
             let id = write.id;
             if write.owner != Owner::Space(space) {
@@ -341,6 +343,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             // its replacement, so an unsigned rewrite from an owner or admin is accepted; a signed
             // one carries its signature as any write does.
             drafts.push((draft, collection));
+            *rewritten.entry(collection).or_default() += 1;
         }
         let held: BTreeSet<ItemId> = held.into_iter().collect();
         for id in &held {
@@ -397,6 +400,16 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             now,
         )
         .await;
+        for (collection, count) in rewritten {
+            record(
+                &self.events,
+                actor,
+                "space.keys.replace",
+                format!("{space}/{collection}: {count} items rewritten"),
+                now,
+            )
+            .await;
+        }
         if let Some(newest) = stored.iter().map(|i| i.change).max_by_key(|c| c.seq) {
             self.push.sync_now(Owner::Space(space), newest).await;
         }

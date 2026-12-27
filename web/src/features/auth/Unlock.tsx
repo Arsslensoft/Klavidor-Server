@@ -7,14 +7,16 @@ import { api, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { thisDevice } from '@/lib/device';
-import { SecretKeyInvalidError, SecretKeyRequiredError } from '@/lib/errors';
 import { safeNext } from '@/lib/safe-next';
 import { AuthPage } from '@/ui/AuthPage';
 import { Icon, type IconName } from '@/ui/Icon';
+import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
-import { describeSignInError, secondStepIsOver } from './describeSignIn';
+import { asksForSecretKey, describeSignInError, secondStepIsOver } from './describeSignIn';
 import { PasswordForm } from './PasswordForm';
+import { passkeyNotes } from './passkeyNotes';
 import { PasswordlessUnlock } from './PasswordlessUnlock';
 import { kitAccount } from './kitUnlock';
 import { RecoveryKitUnlock } from './RecoveryKitUnlock';
@@ -90,6 +92,11 @@ export default function Unlock() {
   const [step, setStep] = useState<'password' | 'code'>('password');
   const [methods, setMethods] = useState<string[]>([]);
   const [needsSecretKey, setNeedsSecretKey] = useState(false);
+  // Asking for more on the server's word is safe: the box is there before a first try fails.
+  const [accountHasKey, setAccountHasKey] = useState(false);
+  // Why the passkey sign-in that came here left the vault shut; said once.
+  const [passkeyNote] = useState(passkeyNotes.notOpened);
+  useEffect(() => passkeyNotes.setNotOpened(undefined), []);
   const [useKit, setUseKit] = useState(kit === true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReturnType<typeof describeSignInError>>();
@@ -104,6 +111,7 @@ export default function Unlock() {
     void (async () => {
       const profile = await profiles.get().catch(() => undefined);
       if (profile) session.passwordless.set(profile.hasPassword === false);
+      if (profile && live) setAccountHasKey((profile.secretKeyVersion ?? 0) >= 1);
       if (!(profile ? profile.hasPassword === false : session.passwordless.get())) {
         if (live) setNoPassword(undefined);
         return;
@@ -127,9 +135,7 @@ export default function Unlock() {
         setStep('code');
       } else await afterSignIn(router, result, next);
     } catch (caught) {
-      if (caught instanceof SecretKeyRequiredError || caught instanceof SecretKeyInvalidError) {
-        setNeedsSecretKey(true);
-      }
+      if (asksForSecretKey(caught)) setNeedsSecretKey(true);
       const described = describeSignInError(caught);
       // A challenge that has expired or been used can't be retried: start again from the password.
       if (step === 'code' && secondStepIsOver(caught, described)) setStep('password');
@@ -148,6 +154,11 @@ export default function Unlock() {
         <h1>{t('unlock.title')}</h1>
         <p className="lede">{t(noPassword ? 'unlock.lede.noPassword' : 'unlock.lede', { email })}</p>
       </div>
+      {passkeyNote ? (
+        <Notice tone="warn" live>
+          <p>{t(`passkey.note.${passkeyNote}`)}</p>
+        </Notice>
+      ) : null}
       {useKit && kitUser ? (
         <RecoveryKitUnlock
           accountId={kitUser}
@@ -166,10 +177,12 @@ export default function Unlock() {
           <PasswordForm
             submitLabel={t('unlock.submit')}
             pending={pending}
+            email={email}
             showSecretKey={needsSecretKey}
+            accountHasKey={accountHasKey}
             error={error}
-            onSubmit={(password, secretKey) =>
-              void run(() => signIn.password(email, password, secretKey))
+            onSubmit={(password, secretKey, options) =>
+              void run(() => signIn.password(email, password, secretKey, options))
             }
           />
         </section>

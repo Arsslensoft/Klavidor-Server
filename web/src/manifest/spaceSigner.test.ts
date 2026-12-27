@@ -118,6 +118,17 @@ describe('the signer of a space with a chain', () => {
     expect(run.spaces.members).not.toHaveBeenCalled();
   });
 
+  it('is asked for every collection where an item’s own isn’t known', async () => {
+    const collections = ['c1', 'c2'].map((id) => ({ id, keyVersion: 1, marked: false, nameHash: 'h', nameVersion: 1 }));
+    const grant = (collection: string) => ({ collection, grantee: `user:${SIGNER}`, permission: 'edit' });
+    const every = async (grants: ReturnType<typeof grant>[]) => {
+      const run = await setup([], { trust: chained([confirmed(SIGNER)], { collections, grants }) });
+      return run.signer(SPACE, SIGNER, { every: true });
+    };
+    expect(await every([grant('c1')])).toBeNull();
+    expect(await every([grant('c1'), grant('c2')])).toEqual(bundleOf(SIGNER));
+  });
+
   it('is nobody the chain doesn’t show confirmed, with a bundle that is their own, and with edit', async () => {
     const lists = [member(SIGNER, 'confirmed')];
     const none = async (trust: SpaceTrust) => (await setup(lists, { trust })).signer(SPACE, SIGNER);
@@ -274,6 +285,28 @@ describe('the signer of a space with a chain', () => {
     expect(await viewer.signer(SPACE, SIGNER)).toBeNull();
     expect(await viewer.signer(SPACE, SIGNER, { former: true, collection: 'c1' })).toEqual(bundleOf(SIGNER));
     expect(viewer.signer.standing?.(SPACE, SIGNER, 'c1')).toBe('removed');
+  });
+
+  it('says where the chain never gave edit, and answers the bundles of earlier key versions', async () => {
+    // These bundles carry key version 0.
+    const old = bundleOf(SIGNER);
+    const version = 0;
+    const trust = chained(
+      [
+        confirmed(SIGNER, {
+          editable: [{ collection: 'c1', spans: [{ from: 2, until: 5 }] }],
+          pastBundles: [{ keyVersion: version, bundle: encodeB64(old) }],
+        }),
+      ],
+      { grants: [] },
+    );
+    const run = await setup([], { trust });
+    await run.signer(SPACE, SIGNER, { former: true, collection: 'c1' });
+    await run.signer(SPACE, SIGNER, { former: true, collection: 'c2' });
+    expect(run.signer.standing?.(SPACE, SIGNER, 'c1')).toBe('removed');
+    expect(run.signer.standing?.(SPACE, SIGNER, 'c2')).toBe('never');
+    expect(run.signer.pastBundle?.(SPACE, SIGNER, version)).toEqual(old);
+    expect(run.signer.pastBundle?.(SPACE, SIGNER, version + 1)).toBeUndefined();
   });
 
   it('holds this account to the bundle its own keys make', async () => {

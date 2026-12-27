@@ -623,11 +623,11 @@ fn the_master_key_handle_holds_the_argon2id_output() {
     let mut session = Session::new();
     let salt = [3u8; 16];
     let handle = session
-        .master_key("pässword".as_bytes(), 16 * 1024, 2, 1, &salt)
+        .master_key("pässword".as_bytes(), 64 * 1024, 3, 4, &salt)
         .expect("master key");
     let direct =
-        argon2id::master_key("pässword".as_bytes(), &salt, 16 * 1024, 2, 1).expect("argon2");
-    assert_eq!(*session.master_bytes(handle).expect("master key"), direct);
+        argon2id::master_key("pässword".as_bytes(), &salt, 64 * 1024, 3, 4).expect("argon2");
+    assert_eq!(*session.master_bytes(handle).expect("master key"), *direct);
 
     session.lock();
     assert!(
@@ -2197,6 +2197,210 @@ fn verdict_json(session: &mut Session, space: &[u8; 16], records: &[chain::WireI
     serde_json::to_value(&verdict).expect("json")
 }
 
+/// What the chain held for `space` asks to be compared: the anchor person's fingerprint, or that of
+/// the first Owner there is to pick. `None` when there is nobody.
+fn asked_fingerprint(session: &Session, space: &[u8; 16]) -> Option<String> {
+    let held = session
+        .space_chain_view(space)
+        .expect("a view")
+        .expect("held");
+    let held: Value = serde_json::from_str(&held).expect("json");
+    let ask = &held["firstContact"];
+    ask["fingerprint"]
+        .as_str()
+        .or_else(|| ask["owners"][0]["fingerprint"].as_str())
+        .map(str::to_owned)
+}
+
+/// Accepts the chain held for `space` as a person who compared what it asks for, when it asks.
+fn compare_and_accept(session: &mut Session, space: &[u8; 16]) {
+    let shown = asked_fingerprint(session, space);
+    let accepted = match shown.as_deref() {
+        Some(shown) => chain::Accepted::Compared(shown),
+        None => {
+            let held = session
+                .space_chain_view(space)
+                .expect("a view")
+                .expect("held");
+            let held: Value = serde_json::from_str(&held).expect("json");
+            if held["trusted"] == true {
+                return;
+            }
+            chain::Accepted::NobodyToCompare
+        }
+    };
+    session
+        .accept_first_contact(space, accepted)
+        .expect("accepted");
+}
+
+#[wasm_bindgen_test]
+fn a_chain_is_accepted_only_on_what_it_asks_to_be_compared() {
+    let (space, records) = vector_chain("valid-every-kind");
+    let (mut session, _) = open_account([0xDB; 16]);
+    assert_eq!(
+        verdict_json(&mut session, &space, &records)["trusted"],
+        false
+    );
+    let shown = asked_fingerprint(&session, &space).expect("an owner to compare with");
+    let wrong = shown.replace(|c: char| c.is_ascii_digit(), "0");
+    assert_ne!(wrong, shown);
+
+    for accepted in [
+        chain::Accepted::Compared(&wrong),
+        chain::Accepted::Compared(""),
+        chain::Accepted::NobodyToCompare,
+        chain::Accepted::Restored,
+    ] {
+        assert_eq!(
+            session.accept_first_contact(&space, accepted),
+            Err(Error::Invalid)
+        );
+        assert_eq!(asked_fingerprint(&session, &space).as_ref(), Some(&shown));
+    }
+
+    let together = shown.replace(' ', "");
+    session
+        .accept_first_contact(&space, chain::Accepted::Compared(&together))
+        .expect("compared");
+    assert_eq!(asked_fingerprint(&session, &space), None);
+    session
+        .accept_first_contact(&space, chain::Accepted::Restored)
+        .expect("trusted already");
+}
+
+/// The state of a chain after each record, replayed by the crypto crate alone.
+fn states_of(space: &[u8; 16], records: &[chain::WireIn]) -> Vec<State> {
+    let mut state = State::empty();
+    records
+        .iter()
+        .map(|record| {
+            let signed = SignedRecord::from_wire(
+                &record.entry,
+                &record.signature,
+                record.cosignature.as_deref(),
+            )
+            .expect("a record");
+            state = state.apply_stored(space, &signed).expect("applies").state;
+            state.clone()
+        })
+        .collect()
+}
+
+#[wasm_bindgen_test]
+fn the_view_keeps_what_each_member_was_given_along_the_chain() {
+    let (space, records) = vector_chain("valid-every-kind");
+    let states = states_of(&space, &records);
+    let (mut session, _) = open_account([0xDB; 16]);
+    let view = verdict_json(&mut session, &space, &records);
+    let last = states.last().expect("records");
+    let mut replaced = 0;
+    for (id, member) in &last.members {
+        let out = find(&view["members"], "id", &uuid_text(id));
+        let current = member.bundle.as_ref().map(Bundle::to_bytes);
+        let mut bundles = BTreeMap::new();
+        let mut editable = BTreeSet::new();
+        for state in &states {
+            let Some(then) = state.confirmed(id) else {
+                continue;
+            };
+            if let Some(bundle) = &then.bundle {
+                bundles
+                    .entry(bundle.key_version)
+                    .or_insert_with(|| bundle.to_bytes());
+            }
+            for collection in state.collections.keys() {
+                if state.access(id, collection).is_some_and(|r| r.edit) {
+                    editable.insert(uuid_text(collection));
+                }
+            }
+        }
+        let past: Vec<Value> = bundles
+            .iter()
+            .filter(|(_, bytes)| current.as_ref() != Some(*bytes))
+            .map(|(version, bytes)| json!({"keyVersion": version, "bundle": b64::encode(bytes)}))
+            .collect();
+        replaced += past.len();
+        assert_eq!(out["pastBundles"], Value::Array(past), "{id:?}");
+
+        let listed = out["editable"].as_array().expect("editable");
+        let collections: BTreeSet<String> = listed
+            .iter()
+            .map(|edit| edit["collection"].as_str().expect("id").to_owned())
+            .collect();
+        assert_eq!(collections, editable, "{id:?}");
+        for edit in listed {
+            let spans = edit["spans"].as_array().expect("spans");
+            let now = last.collections.keys().any(|collection| {
+                edit["collection"] == uuid_text(collection)
+                    && last.confirmed(id).is_some()
+                    && last.access(id, collection).is_some_and(|r| r.edit)
+            });
+            // Every stretch but one that still runs has its end.
+            let open = spans.iter().filter(|span| span.get("until").is_none());
+            assert_eq!(open.count(), usize::from(now), "{id:?} {edit}");
+        }
+    }
+    assert!(
+        replaced > 0,
+        "the vector has a member who replaced their keys"
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_collection_taken_away_ends_the_stretch_it_could_be_edited_in() {
+    let (space, general) = ([0xB1u8; 16], [0xB2u8; 16]);
+    let me = [0xB3u8; 16];
+    let (mut owner, mut chain, _) = own_space(me, space, general);
+    let view = verdict_json(&mut owner, &space, &chain);
+    let edit = &find(&view["members"], "id", &uuid_text(&me))["editable"][0];
+    assert_eq!(edit["collection"], uuid_text(&general));
+    let from = edit["spans"][0]["from"].as_u64().expect("from");
+    assert_eq!(edit["spans"], json!([{"from": from}]));
+
+    make(
+        &mut owner,
+        &space,
+        &mut chain,
+        json!({"action": "ungrant", "collection": uuid_text(&general),
+               "grantee": format!("user:{}", uuid_text(&me))}),
+    );
+    let view = verdict_json(&mut owner, &space, &chain);
+    let edit = &find(&view["members"], "id", &uuid_text(&me))["editable"][0];
+    assert_eq!(
+        edit["spans"],
+        json!([{"from": from, "until": view["head"]["seq"]}])
+    );
+}
+
+#[wasm_bindgen_test]
+fn the_view_gives_the_recovery_key_of_a_trusted_chain_only() {
+    let (space, records) = vector_chain("valid-every-kind");
+    let states = states_of(&space, &records);
+    let set = states
+        .iter()
+        .position(|state| state.recovery_key.is_some())
+        .expect("a recovery key");
+    let records = &records[..=set];
+    let (mut session, _) = open_account([0xDB; 16]);
+    let view = verdict_json(&mut session, &space, records);
+    assert_eq!(view["trusted"], false);
+    assert!(view.get("recoveryKey").is_none() && view.get("recoveryKeySeq").is_none());
+
+    compare_and_accept(&mut session, &space);
+    let view = session
+        .space_chain_view(&space)
+        .expect("a view")
+        .expect("held");
+    let view: Value = serde_json::from_str(&view).expect("json");
+    let key = states[set].recovery_key.as_deref().expect("a key");
+    assert_eq!(view["recoveryKey"], b64::encode(key));
+    assert_eq!(
+        view["recoveryKeySeq"].as_u64(),
+        states[set].recovery_key_seq
+    );
+}
+
 #[wasm_bindgen_test]
 fn a_chain_that_verifies_is_not_trusted_until_first_contact() {
     let (space, records) = vector_chain("valid-every-kind");
@@ -2243,7 +2447,7 @@ fn a_chain_that_verifies_is_not_trusted_until_first_contact() {
         Err(Error::Invalid)
     );
 
-    session.accept_first_contact(&space).expect("accepted");
+    compare_and_accept(&mut session, &space);
     let held = session
         .space_chain_view(&space)
         .expect("a view")
@@ -2306,7 +2510,7 @@ fn a_forgotten_chain_is_verified_on_its_own_and_waits_for_first_contact() {
     let (space, records) = vector_chain("valid-every-kind");
     let (mut session, _) = open_account([0xDA; 16]);
     assert_eq!(verdict_json(&mut session, &space, &records)["ok"], true);
-    session.accept_first_contact(&space).expect("accepted");
+    compare_and_accept(&mut session, &space);
 
     session.forget_space_chain(&space).expect("forgotten");
     assert!(session.space_chain_view(&space).expect("view").is_none());
@@ -2414,7 +2618,7 @@ fn keys_opened_outside_the_chain_do_not_outlive_a_chain_or_a_refusal() {
     let (space, mut records) = vector_chain("valid-every-kind");
     let (mut session, _) = open_account([0xF2; 16]);
     assert_eq!(verdict_json(&mut session, &space, &records)["ok"], true);
-    session.accept_first_contact(&space).expect("accepted");
+    compare_and_accept(&mut session, &space);
     let mut entry = b64::decode(&records[5].entry).expect("entry");
     let last = entry.len() - 3;
     entry[last] ^= 1;
@@ -2627,7 +2831,8 @@ fn a_write_is_signed_by_the_account_and_checked_with_its_own_key_or_its_bundle()
 // ---- the records of a space chain --------------------------------------------------------------
 
 use crate::chain_build::{Change, Replacement};
-use kemlock_crypto::space_chain::uuid_text;
+use kemlock_crypto::space_chain::{SignedRecord, State, uuid_text};
+use std::collections::{BTreeMap, BTreeSet};
 
 const AT: u64 = 1_700_000_000;
 
@@ -2671,7 +2876,7 @@ fn append(chain: &mut Vec<chain::WireIn>, out: &Value) {
         chain.push(chain::WireIn {
             entry: text(record, "entry"),
             signature: text(record, "signature"),
-            cosignature: None,
+            cosignature: record["cosignature"].as_str().map(str::to_owned),
         });
     }
 }
@@ -2860,13 +3065,13 @@ fn a_record_of_its_own_vouches_for_the_chain_in_another_browser_of_the_account()
         let view = verdict_json(&mut member, &space, &chain);
         assert_eq!(view["trusted"], false);
         assert_eq!(view["firstContact"]["kind"], "compare");
-        member.accept_first_contact(&space).expect("compared");
+        compare_and_accept(&mut member, &space);
         member.forget_space_chain(&space).expect("forgotten");
     }
 
     // ...until the account signed a record on the chain it had checked.
     verdict_json(&mut member, &space, &chain);
-    member.accept_first_contact(&space).expect("compared");
+    compare_and_accept(&mut member, &space);
     make(
         &mut member,
         &space,
@@ -2969,7 +3174,7 @@ fn the_rules_of_a_space_are_set_by_its_owners_and_admins_only() {
 
     // A plain member may not set the rules; an Admin may.
     verdict_json(&mut member, &space, &chain);
-    member.accept_first_contact(&space).expect("first contact");
+    compare_and_accept(&mut member, &space);
     let refused = built(&member, &space, set(json!({"disableSend": true})));
     assert_eq!(refused["ok"], false);
     assert_eq!(refused["reason"], "not allowed");
@@ -3071,7 +3276,7 @@ fn every_kind_a_manager_needs_is_built_and_verifies_with_the_shared_verifier() {
         member.build_chain_records(&space, AT, &ask).map(|_| ()),
         Err(Error::Invalid)
     );
-    member.accept_first_contact(&space).expect("first contact");
+    compare_and_accept(&mut member, &space);
     open_own(&mut member, &space, &theo, &confirmed);
     member
         .seal_space_item(&space, &general, &[8; 16], "login", 1, b"{}")
@@ -4735,7 +4940,7 @@ fn a_fence_is_signed_only_for_a_promotion_that_checks_out() {
 
     // An Admin is no Owner.
     verdict_json(&mut member, &space, &chain);
-    member.accept_first_contact(&space).expect("first contact");
+    compare_and_accept(&mut member, &space);
     let refused = built(&member, &space, fence(&envelope, &home_text, &key));
     assert_eq!(refused["ok"], false);
     assert_eq!(refused["reason"], "not allowed");
@@ -4849,4 +5054,565 @@ fn a_fence_is_not_signed_for_the_promotion_of_another_space() {
                "servers": [{"server": uuid_text(&home), "identityKey": key}]}),
     );
     assert_eq!(out["reason"], "bad promotion");
+}
+
+#[wasm_bindgen_test]
+fn a_new_account_with_a_secret_key_unlocks_and_keeps_a_copy_of_it() {
+    let account_id = [0x5A; 16];
+    let mut session = Session::new();
+    let (sk, _) = session.secret_key_v2_generate().expect("generate");
+    let pk = session.insert_master([1; 32]).expect("handle");
+    let export = session.insert_export([2; 64]).expect("handle");
+    let made = session
+        .new_account_sk2(&account_id, pk, sk, export)
+        .expect("account");
+    let bundle = Bundle::from_bytes(&made.account.public_bundle).expect("bundle");
+    assert_eq!(
+        bundle.sig_public.suite(),
+        kemlock_crypto::sig::SigSuite::Sig1
+    );
+
+    let export = session.insert_export([2; 64]).expect("handle");
+    session
+        .unlock_v3(
+            &account_id,
+            &made.account.wrapped_root_key,
+            pk,
+            sk,
+            export,
+            FIRST_KEY_VERSION,
+            Some(&made.account.sealed_private_keys),
+        )
+        .expect("unlock");
+    let copy = session
+        .secret_key_copy_open(&made.sealed_secret_key)
+        .expect("the copy opens under the account");
+    assert_eq!(session.secret_key_v2_equals(sk, copy), Ok(true));
+}
+
+#[wasm_bindgen_test]
+fn a_rotation_wraps_the_new_root_key_with_a_secret_key() {
+    let account = [0xAC; 16];
+    let (mut session, _) = open_account(account);
+    let (sk, _) = session.secret_key_v2_generate().expect("generate");
+    let pk = session.insert_master([1; 32]).expect("handle");
+    let export = session.insert_export([2; 64]).expect("handle");
+    session.rotation_start().expect("start");
+    let wrapped = session
+        .rotation_wrap_password_v3(pk, sk, export)
+        .expect("wrap");
+    let (copy, copy_version) = session.rotation_secret_key_copy_seal(sk).expect("copy");
+    let (prf, prf_version) = session
+        .rotation_prf_wrap_v2(&[3; 32], b"credential", sk)
+        .expect("prf wrap");
+    session.rotation_commit().expect("commit");
+    let version = FIRST_KEY_VERSION + 1;
+    assert_eq!((copy_version, prf_version), (version, version));
+
+    let opened = session.secret_key_copy_open(&copy).expect("copy opens");
+    assert_eq!(session.secret_key_v2_equals(sk, opened), Ok(true));
+    let root = session
+        .prf_open_root_key_v2(&[3; 32], b"credential", sk, &account, version, &prf)
+        .expect("prf opens");
+    let secret_key = session.secret_key_v2(sk).expect("secret key");
+    let from_password = password_wrap::open_v3(
+        &[1; 32],
+        secret_key.as_bytes(),
+        &[2; 64],
+        &wrapped,
+        &account,
+        version,
+    )
+    .expect("password wrap opens");
+    assert_eq!(
+        from_password.as_bytes(),
+        &*session.root_slot(root).expect("root")
+    );
+}
+
+#[wasm_bindgen_test]
+fn after_a_rotation_a_space_is_moved_to_the_new_keys() {
+    let (space, collection) = ([0xE9u8; 16], [0xEAu8; 16]);
+    let me = [0xEBu8; 16];
+    let (mut session, old_bundle, _) = open_signed_account(me);
+    let out = serde_json::to_value(
+        session
+            .create_chained_space(&space, &collection, "Family", "Everyone", AT)
+            .expect("a create record"),
+    )
+    .expect("json");
+    let mut chain = Vec::new();
+    append(&mut chain, &out);
+    assert_eq!(verdict_json(&mut session, &space, &chain)["ok"], true);
+    open_own(&mut session, &space, &me, &out);
+
+    // A space without a chain, its key sealed to the pair the account has now.
+    let unchained = [0xECu8; 16];
+    let boxed = sealed_box::seal(
+        &old_bundle.kx1_public,
+        "space-key",
+        &spaces::space_key_aad(&unchained, 1, &me),
+        SecretKey::generate().as_bytes(),
+    )
+    .expect("seal");
+
+    let started = session.rotation_start().expect("start");
+    let new_root = *session.rotation_export_root().expect("root");
+    session.rotation_commit().expect("commit");
+    let new_bundle = Bundle::from_bytes(&started.public_bundle).expect("bundle");
+
+    // Boxes sealed to the previous pair still open.
+    open_own(&mut session, &space, &me, &out);
+    session.open_space(&unchained, 1, &boxed).expect("open");
+
+    let answer =
+        serde_json::to_value(session.build_rekey(&space, AT).expect("a build")).expect("json");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let records = answer["records"].as_array().expect("records");
+    assert_eq!(records.len(), 2, "a rekey and a seal");
+    assert_eq!(answer["left"], json!([]));
+    assert!(records[0]["cosignature"].is_string());
+    assert!(records[1]["cosignature"].is_null());
+    append(&mut chain, &answer);
+    let view = verdict_json(&mut session, &space, &chain);
+    assert_eq!(view["ok"], true, "{view}");
+    assert_eq!(
+        view["members"][0]["bundle"],
+        b64::encode(&new_bundle.to_bytes())
+    );
+
+    // The new boxes open with the new keys alone, and there is nothing left to do.
+    session.previous_keys_forget();
+    open_own(&mut session, &space, &me, &answer);
+    let again =
+        serde_json::to_value(session.build_rekey(&space, AT).expect("a build")).expect("json");
+    assert_eq!(again["records"].as_array().expect("records").len(), 0);
+    assert_eq!(again["left"], json!([]));
+    assert!(session.open_space(&unchained, 1, &boxed).is_err());
+
+    // Another device of the account opens the previous pair from what the server keeps.
+    let mut device = Session::new();
+    let root = device.import_root(&new_root).expect("handle");
+    device
+        .unlock_with_root(
+            &me,
+            root,
+            started.key_version,
+            Some(&started.sealed_private_keys),
+            Some(&started.public_bundle),
+        )
+        .expect("unlock");
+    assert_eq!(
+        device.previous_keys_open(&started.sealed_previous_private_keys, FIRST_KEY_VERSION),
+        Ok((FIRST_KEY_VERSION, old_bundle.fingerprint_text()))
+    );
+    assert_eq!(
+        device.own_exchange_key(),
+        Ok(new_bundle.kx1_public.as_bytes().to_vec())
+    );
+    device.open_space(&unchained, 1, &boxed).expect("open");
+}
+
+/// A chained space of `me` with one collection, its keys open, and the answer that made it.
+fn own_space(
+    me: [u8; 16],
+    space: [u8; 16],
+    general: [u8; 16],
+) -> (Session, Vec<chain::WireIn>, Value) {
+    let (mut session, _, _) = open_signed_account(me);
+    let created = serde_json::to_value(
+        session
+            .create_chained_space(&space, &general, "Space", "General", AT)
+            .expect("create"),
+    )
+    .expect("json");
+    let mut chain = Vec::new();
+    append(&mut chain, &created);
+    assert_eq!(verdict_json(&mut session, &space, &chain)["ok"], true);
+    open_own(&mut session, &space, &me, &created);
+    (session, chain, created)
+}
+
+/// Lets `theo` into the space and takes him out again: every key he held is marked.
+fn remove_after_sharing(
+    owner: &mut Session,
+    space: &[u8; 16],
+    general: &[u8; 16],
+    chain: &mut Vec<chain::WireIn>,
+    theo: [u8; 16],
+) {
+    let (_member, bundle, signature) = open_signed_account(theo);
+    let theo_text = uuid_text(&theo);
+    make(
+        owner,
+        space,
+        chain,
+        json!({"action": "invite", "member": theo_text, "role": "member", "custom": [],
+               "grants": [{"collection": uuid_text(general), "permission": "view"}]}),
+    );
+    make(
+        owner,
+        space,
+        chain,
+        json!({"action": "confirm", "member": theo_text,
+               "bundle": b64::encode(&bundle.to_bytes()),
+               "bundleSignature": b64::encode(&signature),
+               "fingerprint": b64::encode(&bundle.fingerprint())}),
+    );
+    make(
+        owner,
+        space,
+        chain,
+        json!({"action": "remove", "member": theo_text}),
+    );
+}
+
+/// The names of a space as `created` sealed them, for a replacement with no items.
+fn names_only(created: &Value, general: &[u8; 16]) -> Replacement {
+    replacement_of(created, general, false)
+}
+
+/// As [`names_only`], asking for every key a copy of the previous keys could open when `copied`.
+fn replacement_of(created: &Value, general: &[u8; 16], copied: bool) -> Replacement {
+    let targets = [
+        "space".to_owned(),
+        format!("collection:{}", uuid_text(general)),
+    ];
+    let names: Vec<Value> = targets
+        .iter()
+        .map(|target| {
+            let sealed = find(&created["names"], "target", target)["name"].clone();
+            json!({"target": target, "sealed": sealed})
+        })
+        .collect();
+    serde_json::from_value(json!({"items": [], "names": names, "copied": copied}))
+        .expect("a replacement")
+}
+
+/// Opens the space key alone of the keys an answer sealed to `me`.
+fn open_own_space_key(session: &mut Session, space: &[u8; 16], me: &[u8; 16], out: &Value) {
+    let mut only = out.clone();
+    only["seals"]
+        .as_array_mut()
+        .expect("seals")
+        .retain(|seal| seal["key"] == "space");
+    open_own(session, space, me, &only);
+}
+
+fn rotate_account(session: &mut Session) {
+    session.rotation_start().expect("start");
+    session.rotation_commit().expect("commit");
+}
+
+fn rekey_answer(session: &Session, space: &[u8; 16]) -> Value {
+    let answer =
+        serde_json::to_value(session.build_rekey(space, AT).expect("a build")).expect("json");
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer
+}
+
+#[wasm_bindgen_test]
+fn a_marked_space_key_keeps_the_previous_keys_until_it_is_replaced() {
+    let (space, general) = ([0x91u8; 16], [0x92u8; 16]);
+    let me = [0x93u8; 16];
+    let (mut owner, mut chain, created) = own_space(me, space, general);
+    remove_after_sharing(&mut owner, &space, &general, &mut chain, [0x94; 16]);
+    rotate_account(&mut owner);
+    let both = json!([format!("collection:{}", uuid_text(&general)), "space"]);
+
+    // Nothing is sealed while the space key is marked: only the rekey is made, and both keys are
+    // still sealed to the previous pair alone, with nobody else to open them.
+    let moved = rekey_answer(&owner, &space);
+    assert_eq!(moved["records"].as_array().expect("records").len(), 1);
+    assert_eq!(moved["left"], both);
+    append(&mut chain, &moved);
+    let view = verdict_json(&mut owner, &space, &chain);
+    assert_eq!(view["ok"], true, "{view}");
+    assert!(
+        view["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .all(|key| key["marked"] == true && key["soleHolder"] == true),
+        "{view}"
+    );
+
+    // No records left to make is not the same as done.
+    let again = rekey_answer(&owner, &space);
+    assert!(again["records"].as_array().expect("records").is_empty());
+    assert_eq!(again["left"], both);
+
+    // Replaced, the new keys are sealed to the new pair.
+    let replaced = serde_json::to_value(
+        owner
+            .build_key_replacement(&space, AT, &names_only(&created, &general))
+            .expect("a build"),
+    )
+    .expect("json");
+    assert_eq!(replaced["ok"], true, "{replaced}");
+    append(&mut chain, &replaced);
+    assert_eq!(verdict_json(&mut owner, &space, &chain)["ok"], true);
+    assert_eq!(rekey_answer(&owner, &space)["left"], json!([]));
+}
+
+#[wasm_bindgen_test]
+fn a_marked_collection_key_keeps_the_previous_keys() {
+    let (space, general) = ([0x95u8; 16], [0x96u8; 16]);
+    let me = [0x97u8; 16];
+    let (mut owner, mut chain, created) = own_space(me, space, general);
+    remove_after_sharing(&mut owner, &space, &general, &mut chain, [0x98; 16]);
+
+    // An unlock that opened the space key alone replaces that one: the collection stays marked.
+    owner
+        .unlocked_mut()
+        .expect("unlocked")
+        .spaces
+        .drop_keys(&space);
+    open_own_space_key(&mut owner, &space, &me, &created);
+    let replaced = serde_json::to_value(
+        owner
+            .build_key_replacement(&space, AT, &names_only(&created, &general))
+            .expect("a build"),
+    )
+    .expect("json");
+    assert_eq!(replaced["rotated"], json!(["space"]), "{replaced}");
+    append(&mut chain, &replaced);
+    assert_eq!(verdict_json(&mut owner, &space, &chain)["ok"], true);
+    open_own(&mut owner, &space, &me, &replaced);
+
+    rotate_account(&mut owner);
+    let moved = rekey_answer(&owner, &space);
+    assert_eq!(moved["records"].as_array().expect("records").len(), 2);
+    assert_eq!(
+        moved["left"],
+        json!([format!("collection:{}", uuid_text(&general))])
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_collection_key_that_was_not_opened_keeps_the_previous_keys() {
+    let (space, general) = ([0x99u8; 16], [0x9Au8; 16]);
+    let me = [0x9Bu8; 16];
+    let (mut owner, mut chain, created) = own_space(me, space, general);
+    owner
+        .unlocked_mut()
+        .expect("unlocked")
+        .spaces
+        .drop_keys(&space);
+    open_own_space_key(&mut owner, &space, &me, &created);
+    rotate_account(&mut owner);
+
+    let moved = rekey_answer(&owner, &space);
+    assert_eq!(
+        moved["left"],
+        json!([format!("collection:{}", uuid_text(&general))])
+    );
+    append(&mut chain, &moved);
+    assert_eq!(verdict_json(&mut owner, &space, &chain)["ok"], true);
+
+    // Opened after all, it is sealed to the new pair and nothing is left. The space key's first box
+    // is no longer the committed one, so the collection's is opened alone.
+    let mut only = created.clone();
+    only["seals"]
+        .as_array_mut()
+        .expect("seals")
+        .retain(|seal| seal["key"] != "space");
+    open_own(&mut owner, &space, &me, &only);
+    let rest = rekey_answer(&owner, &space);
+    assert_eq!(rest["records"].as_array().expect("records").len(), 1);
+    assert_eq!(rest["left"], json!([]));
+}
+
+#[wasm_bindgen_test]
+fn a_collection_this_account_may_no_longer_use_holds_nothing_back() {
+    let (space, general) = ([0x9Cu8; 16], [0x9Du8; 16]);
+    let me = [0x9Eu8; 16];
+    let (mut owner, mut chain, _) = own_space(me, space, general);
+    make(
+        &mut owner,
+        &space,
+        &mut chain,
+        json!({"action": "ungrant", "collection": uuid_text(&general),
+               "grantee": format!("user:{}", uuid_text(&me))}),
+    );
+    let view = verdict_json(&mut owner, &space, &chain);
+    let collection = format!("collection:{}", uuid_text(&general));
+    // Marked, still sealed to this account, and nobody may use it.
+    assert_eq!(find(&view["keys"], "key", &collection)["marked"], true);
+    assert_eq!(find(&view["keys"], "key", &collection)["soleHolder"], false);
+
+    rotate_account(&mut owner);
+    assert_eq!(rekey_answer(&owner, &space)["left"], json!([]));
+}
+
+#[wasm_bindgen_test]
+fn keys_the_previous_keys_could_open_are_replaced_on_request() {
+    let (space, general) = ([0xA1u8; 16], [0xA2u8; 16]);
+    let me = [0xA3u8; 16];
+    let (mut owner, mut chain, created) = own_space(me, space, general);
+    let before = |view: &Value| -> Vec<bool> {
+        view["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|key| key["beforeRekey"] == true)
+            .collect()
+    };
+    let view = verdict_json(&mut owner, &space, &chain);
+    assert_eq!(before(&view), [false, false]);
+
+    rotate_account(&mut owner);
+    let moved = rekey_answer(&owner, &space);
+    append(&mut chain, &moved);
+    let view = verdict_json(&mut owner, &space, &chain);
+    assert_eq!(before(&view), [true, true], "{view}");
+
+    let build = |session: &Session, copied: bool| {
+        serde_json::to_value(
+            session
+                .build_key_replacement(&space, AT, &replacement_of(&created, &general, copied))
+                .expect("a build"),
+        )
+        .expect("json")
+    };
+    // Without that reason an unmarked key stays.
+    assert!(
+        build(&owner, false)["records"]
+            .as_array()
+            .expect("records")
+            .is_empty()
+    );
+    let replaced = build(&owner, true);
+    assert_eq!(
+        replaced["rotated"],
+        json!([format!("collection:{}", uuid_text(&general)), "space"]),
+        "{replaced}"
+    );
+    append(&mut chain, &replaced);
+    let view = verdict_json(&mut owner, &space, &chain);
+    assert_eq!(before(&view), [false, false], "{view}");
+    // Done once: asked again, there is nothing left to replace.
+    assert!(
+        build(&owner, true)["records"]
+            .as_array()
+            .expect("records")
+            .is_empty()
+    );
+}
+
+/// What `me` is asked about a chain another device of the account, or a server, may have written.
+fn first_contact_of(session: &mut Session, space: &[u8; 16], chain: &[chain::WireIn]) -> Value {
+    session.forget_space_chain(space).expect("forgotten");
+    let view = verdict_json(session, space, chain);
+    assert_eq!(view["ok"], true, "{view}");
+    view
+}
+
+#[wasm_bindgen_test]
+fn a_chain_of_this_account_alone_is_its_own_under_the_previous_key_too() {
+    let (space, general, me) = ([0xE1u8; 16], [0xE2u8; 16], [0xE3u8; 16]);
+    let (mut owner, chain, _) = own_space(me, space, general);
+    rotate_account(&mut owner);
+    let view = first_contact_of(&mut owner, &space, &chain);
+    assert_eq!(view["trusted"], true, "{view}");
+    assert!(view["firstContact"].is_null());
+
+    // Without the previous key, nothing shows that the account wrote it.
+    owner.previous_keys_forget();
+    let view = first_contact_of(&mut owner, &space, &chain);
+    assert_eq!(view["trusted"], false, "{view}");
+    assert_eq!(view["firstContact"]["kind"], "pick");
+}
+
+#[wasm_bindgen_test]
+fn a_chain_somebody_else_wrote_is_never_taken_as_this_accounts_own() {
+    let (space, general) = ([0xE4u8; 16], [0xE5u8; 16]);
+    let (me, nia, max) = ([0xE6u8; 16], [0xE7u8; 16], [0xE8u8; 16]);
+    let (mut victim, bundle, signature) = open_signed_account(me);
+    let (mut first, _, _) = open_signed_account(nia);
+    let (mut second, second_bundle, second_signature) = open_signed_account(max);
+    let created = serde_json::to_value(
+        first
+            .create_chained_space(&space, &general, "Space", "General", AT)
+            .expect("create"),
+    )
+    .expect("json");
+    let mut chain = Vec::new();
+    append(&mut chain, &created);
+    assert_eq!(verdict_json(&mut first, &space, &chain)["trusted"], true);
+    let invite = |who: &[u8; 16]| json!({"action": "invite", "member": uuid_text(who), "role": "member", "custom": [], "grants": []});
+    let confirm = |who: &[u8; 16], bundle: &Bundle, signature: &[u8]| {
+        json!({"action": "confirm", "member": uuid_text(who),
+            "bundle": b64::encode(&bundle.to_bytes()), "bundleSignature": b64::encode(signature),
+            "fingerprint": b64::encode(&bundle.fingerprint())})
+    };
+    make(&mut first, &space, &mut chain, invite(&max));
+    make(
+        &mut first,
+        &space,
+        &mut chain,
+        confirm(&max, &second_bundle, &second_signature),
+    );
+    make(
+        &mut first,
+        &space,
+        &mut chain,
+        json!({"action": "role", "member": uuid_text(&max), "role": "owner", "custom": []}),
+    );
+    verdict_json(&mut second, &space, &chain);
+    compare_and_accept(&mut second, &space);
+    // The second owner lets the account in with its real, public bundle, and leaves.
+    make(&mut second, &space, &mut chain, invite(&me));
+    make(
+        &mut second,
+        &space,
+        &mut chain,
+        confirm(&me, &bundle, &signature),
+    );
+    make(
+        &mut second,
+        &space,
+        &mut chain,
+        json!({"action": "remove", "member": uuid_text(&max)}),
+    );
+
+    rotate_account(&mut victim);
+    let bundle_text = bundle.fingerprint_text();
+    let view = verdict_json(&mut victim, &space, &chain);
+    assert_eq!(view["trusted"], false, "{view}");
+    assert_eq!(view["firstContact"]["kind"], "pick");
+    // Nobody to compare with, and still not alone.
+    assert!(
+        view["firstContact"]["owners"]
+            .as_array()
+            .expect("owners")
+            .is_empty(),
+        "{view}"
+    );
+    assert_eq!(
+        view["firstContact"]["others"],
+        json!([uuid_text(&nia), uuid_text(&max)])
+    );
+    // It is accepted only when the page says outright that there is nobody to compare with.
+    let none = chain::Accepted::Compared(&bundle_text);
+    assert_eq!(
+        victim.accept_first_contact(&space, none),
+        Err(Error::Invalid)
+    );
+
+    // A chain made up under this account's id, with a key of somebody else's: no one else is named,
+    // and it is still not this account's.
+    let (forger, _, _) = open_signed_account(me);
+    let made_up = serde_json::to_value(
+        forger
+            .create_chained_space(&space, &general, "Space", "General", AT)
+            .expect("create"),
+    )
+    .expect("json");
+    let mut chain = Vec::new();
+    append(&mut chain, &made_up);
+    let view = first_contact_of(&mut victim, &space, &chain);
+    assert_eq!(view["trusted"], false, "{view}");
+    assert_eq!(view["firstContact"]["kind"], "pick");
+    assert_eq!(view["firstContact"]["others"], json!([]));
 }

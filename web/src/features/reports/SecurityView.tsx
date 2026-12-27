@@ -4,6 +4,7 @@
 import { Link } from '@tanstack/react-router';
 import { Fragment, type ReactNode, useState } from 'react';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { Button, buttonClass } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Notice } from '@/ui/Notice';

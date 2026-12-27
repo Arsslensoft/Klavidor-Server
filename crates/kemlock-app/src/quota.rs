@@ -61,6 +61,60 @@ pub fn check(limit: Option<u64>, used: u64, size: u64) -> Result<(), QuotaRefusa
     Ok(())
 }
 
+/// What an account answers for: its own vault, Sends and files, and those of each space where it
+/// is the longest-standing Owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageUse {
+    /// Items and text Sends.
+    pub vault_bytes: u64,
+    /// Attachments and file Sends.
+    pub file_bytes: u64,
+    pub sends: u64,
+    pub spaces: u64,
+}
+
+/// The limits on what one account keeps (`KEMLOCK_USER_STORAGE_LIMIT_MIB` and
+/// `KEMLOCK_USER_VAULT_LIMIT_MIB`), in bytes; `None` is no limit. They refuse what is new. What is
+/// stored already can still be read, edited and deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageLimits {
+    pub total: Option<u64>,
+    pub vault: Option<u64>,
+}
+
+impl StorageLimits {
+    pub fn is_unlimited(&self) -> bool {
+        self.total.is_none() && self.vault.is_none()
+    }
+
+    /// Whether `vault` new bytes of items and text Sends and `files` new bytes of files fit.
+    pub fn takes(&self, used: &StorageUse, vault: u64, files: u64) -> bool {
+        let added = vault.saturating_add(files);
+        if added == 0 {
+            return true;
+        }
+        let total = used
+            .vault_bytes
+            .saturating_add(used.file_bytes)
+            .saturating_add(added);
+        let fits_total = self.total.is_none_or(|limit| total <= limit);
+        let fits_vault = vault == 0
+            || self
+                .vault
+                .is_none_or(|limit| used.vault_bytes.saturating_add(vault) <= limit);
+        fits_total && fits_vault
+    }
+
+    /// Whether items stored already may grow by `grown` bytes. They may past the limit, so that
+    /// editing goes on working, up to twice the vault limit.
+    pub fn lets_grow(&self, used: &StorageUse, grown: u64) -> bool {
+        grown == 0
+            || self.vault.is_none_or(|limit| {
+                used.vault_bytes.saturating_add(grown) <= limit.saturating_mul(2)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +122,26 @@ mod tests {
     #[test]
     fn no_limit_takes_anything() {
         assert_eq!(check(None, u64::MAX, u64::MAX), Ok(()));
+    }
+
+    #[test]
+    fn a_full_account_takes_nothing_new_and_items_still_grow_for_a_while() {
+        let limits = StorageLimits {
+            total: Some(1_000),
+            vault: Some(400),
+        };
+        let used = StorageUse {
+            vault_bytes: 400,
+            file_bytes: 100,
+            ..StorageUse::default()
+        };
+        assert!(limits.takes(&used, 0, 500));
+        assert!(!limits.takes(&used, 0, 501));
+        assert!(!limits.takes(&used, 1, 0));
+        assert!(limits.takes(&used, 0, 0));
+        assert!(limits.lets_grow(&used, 400));
+        assert!(!limits.lets_grow(&used, 401));
+        assert!(StorageLimits::default().takes(&used, u64::MAX, u64::MAX));
     }
 
     #[test]

@@ -1,19 +1,45 @@
 //! `SendRepo` on `sends`.
 
-use crate::convert::utc;
+use crate::convert::{from_i64, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
 use crate::tables::sends::{self, untouched};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
-use kemlock_app::sends::{SendRepo, file_send_bytes};
+use kemlock_app::sends::SendRepo;
 use kemlock_domain::UserId;
 use kemlock_domain::sends::{SendId, SendRecord};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+};
+use std::collections::HashMap;
 use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// What the owner's file Sends announced, read as their sizes alone.
+async fn file_send_total_in<C: ConnectionTrait>(
+    conn: &C,
+    owner: UserId,
+) -> Result<u64, StoreError> {
+    let sizes: Vec<Option<i64>> = sends::Entity::find()
+        .select_only()
+        .column(sends::Column::FileSize)
+        .filter(sends::Column::OwnerId.eq(owner.0))
+        .filter(sends::Column::FileSize.is_not_null())
+        .into_tuple()
+        .all(conn)
+        .await
+        .store()?;
+    sizes
+        .into_iter()
+        .flatten()
+        .try_fold(0u64, |total, size| -> Result<u64, StoreError> {
+            Ok(total.saturating_add(from_i64(size, "send file size")?))
+        })
+}
 
 impl SendRepo for SqlStore {
     async fn add_send(&self, send: &SendRecord) -> Result<(), StoreError> {
@@ -47,15 +73,8 @@ impl SendRepo for SqlStore {
         let txn = begin_locked_at(self, send.owner, key_version).await?;
         let outcome = async {
             if let (Some(_), Some(file)) = (quota, send.file) {
-                let owned = sends::Entity::find()
-                    .filter(sends::Column::OwnerId.eq(send.owner.0))
-                    .all(&txn)
-                    .await
-                    .store()?
-                    .into_iter()
-                    .map(sends::Model::into_domain)
-                    .collect::<Result<Vec<_>, _>>()?;
-                if let Err(refusal) = check(quota, file_send_bytes(&owned), file.size) {
+                let used = file_send_total_in(&txn, send.owner).await?;
+                if let Err(refusal) = check(quota, used, file.size) {
                     return Ok(Err(refusal));
                 }
             }
@@ -104,6 +123,67 @@ impl SendRepo for SqlStore {
             .collect()
     }
 
+    async fn file_send_total(&self, owner: UserId) -> Result<u64, StoreError> {
+        file_send_total_in(self.reader(), owner).await
+    }
+
+    async fn send_ids_of(&self, owner: UserId) -> Result<Vec<SendId>, StoreError> {
+        let ids: Vec<Uuid> = sends::Entity::find()
+            .select_only()
+            .column(sends::Column::Id)
+            .filter(sends::Column::OwnerId.eq(owner.0))
+            .order_by_desc(sends::Column::CreatedAt)
+            .order_by_asc(sends::Column::Id)
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        Ok(ids.into_iter().map(SendId).collect())
+    }
+
+    async fn send_ids_after(
+        &self,
+        owner: UserId,
+        after: Option<SendId>,
+        limit: u32,
+    ) -> Result<Vec<SendId>, StoreError> {
+        let mut query = sends::Entity::find()
+            .select_only()
+            .column(sends::Column::Id)
+            .filter(sends::Column::OwnerId.eq(owner.0));
+        if let Some(after) = after {
+            query = query.filter(sends::Column::Id.gt(after.0));
+        }
+        let ids: Vec<Uuid> = query
+            .order_by_asc(sends::Column::Id)
+            .limit(u64::from(limit))
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        Ok(ids.into_iter().map(SendId).collect())
+    }
+
+    async fn sends_by_ids(
+        &self,
+        owner: UserId,
+        ids: &[SendId],
+    ) -> Result<Vec<SendRecord>, StoreError> {
+        let mut found: HashMap<Uuid, sends::Model> = sends::Entity::find()
+            .filter(sends::Column::OwnerId.eq(owner.0))
+            .filter(sends::Column::Id.is_in(ids.iter().map(|id| id.0)))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        ids.iter()
+            .filter_map(|id| found.remove(&id.0))
+            .map(sends::Model::into_domain)
+            .collect()
+    }
+
     async fn update_send(&self, send: &SendRecord) -> Result<(), StoreError> {
         self.update_send_at(send, None).await
     }
@@ -122,6 +202,7 @@ impl SendRepo for SqlStore {
             payload: Set(send.payload.clone()),
             password_salt: Set(send.password.as_ref().map(|p| p.salt.clone())),
             password_hash: Set(send.password.as_ref().map(|p| p.hash.clone())),
+            password_format: Set(send.password.as_ref().map(|p| i64::from(p.format.number()))),
             max_access: Set(send.max_access.map(i64::from)),
             hide_email: Set(send.hide_email),
             disabled: Set(send.disabled),

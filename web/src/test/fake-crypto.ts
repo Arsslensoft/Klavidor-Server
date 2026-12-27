@@ -27,6 +27,20 @@ export const fakeTabKeys = new Set<string>();
 /** The key version of the open account and the one a started rotation would install. */
 let fakeKeyVersion = 1;
 let fakePendingVersion: number | undefined;
+let fakeSecretKeys = 0;
+
+/** A well-formed `KL2-...` key, a different one for each `n`. */
+export function fakeSecretKey(n = 1): string {
+  return ['KL2', ...Array<string>(10).fill('00000'), String(n).padStart(5, '0')].join('-');
+}
+
+/** The fingerprint the fake gives a public bundle. */
+function fingerprintOf(publicBundle: Uint8Array): string {
+  const parsed = parseBundle(publicBundle);
+  const text = parsed ? `real:${signerOf(publicBundle) ?? ''}:${parsed.keyVersion}` : fromUtf8(publicBundle);
+  const sum = [...text].reduce((a, c) => (a * 31 + (c.codePointAt(0) ?? 0)) >>> 0, 11);
+  return Array.from({ length: 12 }, (_, i) => String((sum + i * 7919) % 100000).padStart(5, '0')).join(' ');
+}
 
 export const crypto: CryptoPort = {
   async masterKey(password, kdf) {
@@ -51,15 +65,6 @@ export const crypto: CryptoPort = {
     calls.push('opaqueLoginFinish');
     return { finalization: utf8(`fin:${fromUtf8(response)}`), exportKey: utf8('export-key') };
   },
-  async newAccount(accountId) {
-    calls.push('newAccount');
-    return {
-      publicBundle: utf8(`bundle:${accountId}`),
-      bundleSignature: utf8('sig'),
-      sealedPrivateKeys: utf8('sealed'),
-      wrappedRootKey: utf8(`wrapped:${accountId}`),
-    };
-  },
   async rewrapRoot(masterKey, exportKey) {
     calls.push('rewrapRoot');
     if (locked) throw new Error('the vault is locked');
@@ -72,49 +77,80 @@ export const crypto: CryptoPort = {
     locked = false;
     openedFor = accountId;
   },
-  async secretKeyGenerate() {
-    calls.push('secretKeyGenerate');
-    return { handle: utf8('sk:generated'), formatted: 'KL1-000000-000000-000000-000000-00000' };
+  async secretKeyV2Generate() {
+    calls.push('secretKeyV2Generate');
+    fakeSecretKeys += 1;
+    const formatted = fakeSecretKey(fakeSecretKeys);
+    return { handle: utf8(`sk:${formatted.replace(/-/g, '')}`), formatted };
   },
-  async secretKeyCheck(text) {
-    calls.push('secretKeyCheck');
+  async secretKeyV2Check(text) {
+    calls.push('secretKeyV2Check');
     const cleaned = text.replace(/[\s-]/g, '').toUpperCase();
-    if (!cleaned.startsWith('KL1') || cleaned.length !== 32) return { problem: 'format' };
+    if (!cleaned.startsWith('KL2') || cleaned.length !== 58) return { problem: 'format' };
     if (cleaned.endsWith('BAD00')) return { problem: 'checksum' };
     return {};
   },
-  async secretKeyImport(text) {
-    calls.push('secretKeyImport');
+  async secretKeyV2Import(text) {
+    calls.push('secretKeyV2Import');
     const cleaned = text.replace(/[\s-]/g, '').toUpperCase();
-    if (!cleaned.startsWith('KL1') || cleaned.length !== 32) throw new Error('invalid');
+    if (!cleaned.startsWith('KL2') || cleaned.length !== 58) throw new Error('invalid');
     return utf8(`sk:${cleaned}`);
   },
-  async derive2skdAuthSecret(passwordKey, secretKey) {
-    calls.push('derive2skdAuthSecret');
+  async derive2skdAuthSecretV3(passwordKey, secretKey) {
+    calls.push('derive2skdAuthSecretV3');
     return utf8(`2skd:${fromUtf8(passwordKey)}:${fromUtf8(secretKey)}`);
   },
-  async newAccountV2(accountId) {
-    calls.push('newAccountV2');
+  async newAccountSk2(accountId) {
+    calls.push('newAccountSk2');
     return {
       publicBundle: utf8(`bundle:${accountId}`),
       bundleSignature: utf8('sig'),
       sealedPrivateKeys: utf8('sealed'),
-      wrappedRootKey: utf8(`wrapped-v2:${accountId}`),
+      wrappedRootKey: utf8(`wrapped-v3:${accountId}`),
+      sealedSecretKey: utf8(`sealed-sk:new:${accountId}`),
     };
   },
-  async rewrapRootV2(passwordKey, secretKey, exportKey) {
-    calls.push('rewrapRootV2');
+  async rewrapRootV3(passwordKey, secretKey, exportKey) {
+    calls.push('rewrapRootV3');
     if (locked) throw new Error('the vault is locked');
-    return utf8(`rewrapped-v2:${fromUtf8(passwordKey)}:${fromUtf8(secretKey)}:${fromUtf8(exportKey)}`);
+    return utf8(`rewrapped-v3:${fromUtf8(passwordKey)}:${fromUtf8(secretKey)}:${fromUtf8(exportKey)}`);
   },
-  async unlockV2(accountId, wrappedRootKey) {
-    calls.push('unlockV2');
+  async unlockV3(accountId, wrappedRootKey) {
+    calls.push('unlockV3');
     const tag = fromUtf8(wrappedRootKey);
-    if (tag !== `wrapped-v2:${accountId}` && tag !== `wrapped:${accountId}`) {
+    if (tag !== `wrapped-v3:${accountId}` && tag !== `wrapped:${accountId}`) {
       throw new Error('wrong wrapped key');
     }
     locked = false;
     openedFor = accountId;
+  },
+  async sealSecretKey(secretKey) {
+    calls.push('sealSecretKey');
+    if (locked) throw new Error('the vault is locked');
+    return { sealed: utf8(`sealed-sk:${fromUtf8(secretKey)}`), keyVersion: fakeKeyVersion };
+  },
+  async openSecretKey(sealed) {
+    calls.push('openSecretKey');
+    if (locked) throw new Error('the vault is locked');
+    const text = fromUtf8(sealed);
+    const body = text.startsWith('sealed-sk:sk:KL2') ? text.slice('sealed-sk:sk:KL2'.length) : '';
+    if (body.length !== 55) throw new Error('invalid');
+    return { formatted: ['KL2', ...(body.match(/.{5}/g) ?? [])].join('-') };
+  },
+  async prfWrapRootV2(prfOutput, credentialId, secretKey) {
+    calls.push('prfWrapRootV2');
+    if (locked) throw new Error('the vault is locked');
+    return {
+      wrappedKey: utf8(JSON.stringify(['prf2', fromUtf8(prfOutput), fromUtf8(secretKey), fromUtf8(credentialId)])),
+      keyVersion: 1,
+    };
+  },
+  async prfOpenRootV2(prfOutput, credentialId, secretKey, accountId, keyVersion, wrapped) {
+    calls.push('prfOpenRootV2');
+    const [label, prf, sk, credential] = JSON.parse(fromUtf8(wrapped)) as [string, string, string, string];
+    const same = prf === fromUtf8(prfOutput) && sk === fromUtf8(secretKey) && credential === fromUtf8(credentialId);
+    if (label !== 'prf2' || !same || keyVersion < 1) throw new Error('the passkey does not open this wrap');
+    return utf8(`root:${accountId}`);
   },
   async sealItem({ id, owner, kind, revision, json }) {
     calls.push('sealItem');
@@ -207,14 +243,53 @@ export const crypto: CryptoPort = {
     if (!head.every((byte, i) => file[i] === byte)) throw new Error('the file does not open');
     return file.slice(head.length);
   },
+  // Format 2. The "handle" is the password, Send and link key in the clear, and each seal takes it
+  // too, so a part sealed with a password opens with no other.
+  async sendPasswordKey(id, linkKey, password) {
+    calls.push('sendPasswordKey');
+    return utf8(JSON.stringify([password.normalize('NFC'), sendIdOf(id), linkKey]));
+  },
+  async sendProofV2(sendKey) {
+    calls.push('sendProofV2');
+    const sum = [...`v2|${fromUtf8(sendKey)}`].reduce((a, c) => (a * 31 + (c.codePointAt(0) ?? 0)) >>> 0, 13);
+    const out = new Uint8Array(32);
+    for (let i = 0; i < out.length; i += 1) out[i] = ((sum >>> ((i % 4) * 8)) & 0xff) ^ i;
+    return out;
+  },
+  async sealSendV2(sendKey, { id, kind, linkKey, payloadJson, metaJson }) {
+    calls.push('sealSendV2');
+    if (locked) throw new Error('the vault is locked');
+    return {
+      payload: utf8(JSON.stringify(['payload2', id, kind, linkKey, fromUtf8(sendKey), payloadJson])),
+      meta: utf8(JSON.stringify(['meta', id, kind, '', metaJson])),
+    };
+  },
+  async openSendPayloadV2(sendKey, { id, kind, linkKey, sealed }) {
+    calls.push('openSendPayloadV2');
+    const [label, , skind, slink, spassword, json] = JSON.parse(fromUtf8(sealed)) as string[];
+    // A recipient addresses the Send by its access id, so the password and link key are compared.
+    const given = JSON.parse(fromUtf8(sendKey)) as [string, string, string];
+    const sealedWith = JSON.parse(spassword ?? '[]') as [string, string, string];
+    if (label !== 'payload2' || skind !== kind || slink !== linkKey || given[0] !== sealedWith[0]) {
+      throw new Error(`the payload of ${id} does not open`);
+    }
+    return json ?? '';
+  },
+  async sealSendFileV2(sendKey, linkKey, bytes) {
+    calls.push('sealSendFileV2');
+    const [password] = JSON.parse(fromUtf8(sendKey)) as [string];
+    return new Uint8Array([...utf8(`KMA1:${linkKey}:${password}:`), ...bytes]);
+  },
+  async openSendFileV2(sendKey, linkKey, file) {
+    calls.push('openSendFileV2');
+    const [password] = JSON.parse(fromUtf8(sendKey)) as [string];
+    const head = utf8(`KMA1:${linkKey}:${password}:`);
+    if (!head.every((byte, i) => file[i] === byte)) throw new Error('the file does not open');
+    return file.slice(head.length);
+  },
   async fingerprint(publicBundle) {
     calls.push('fingerprint');
-    const parsed = parseBundle(publicBundle);
-    const text = parsed
-      ? `real:${signerOf(publicBundle) ?? ''}:${parsed.keyVersion}`
-      : fromUtf8(publicBundle);
-    const sum = [...text].reduce((a, c) => (a * 31 + (c.codePointAt(0) ?? 0)) >>> 0, 11);
-    return Array.from({ length: 12 }, (_, i) => String((sum + i * 7919) % 100000).padStart(5, '0')).join(' ');
+    return fingerprintOf(publicBundle);
   },
   async verifyBundle(publicBundle, bundleSignature) {
     calls.push('verifyBundle');
@@ -250,11 +325,6 @@ export const crypto: CryptoPort = {
     if (label !== 'device-approval' || `device-key:${n}` !== handle) throw new Error('not sealed to this key');
     if (account !== accountId || request !== requestId) throw new Error('bound to another request');
     return utf8(`root:${accountId}`);
-  },
-  async prfWrapRoot(prfOutput, credentialId) {
-    calls.push('prfWrapRoot');
-    if (locked) throw new Error('the vault is locked');
-    return { wrappedKey: utf8(JSON.stringify(['prf', fromUtf8(prfOutput), fromUtf8(credentialId)])), keyVersion: 1 };
   },
   async prfOpenRoot(prfOutput, credentialId, accountId, keyVersion, wrapped) {
     calls.push('prfOpenRoot');
@@ -322,7 +392,7 @@ export const crypto: CryptoPort = {
       bundleSignature: utf8('sig'),
       sealedPrivateKeys: utf8(`sealed:v${fakePendingVersion}`),
       sealedPreviousPrivateKeys: utf8(`sealed:v${fakeKeyVersion}`),
-      fingerprint: '11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222',
+      fingerprint: fingerprintOf(utf8(`bundle:${openedFor}:v${fakePendingVersion}`)),
     };
   },
   async rotationResealItem({ id, owner, kind, revision, ciphertext }) {
@@ -368,11 +438,11 @@ export const crypto: CryptoPort = {
       `wrapped-v2:v${fakePendingVersion}:${fromUtf8(passwordKey)}:${fromUtf8(secretKey)}:${fromUtf8(exportKey)}`,
     );
   },
-  async rotationPrfWrap(prfOutput, credentialId) {
-    calls.push('rotationPrfWrap');
+  async rotationPrfWrapV2(prfOutput, credentialId, secretKey) {
+    calls.push('rotationPrfWrapV2');
     if (locked || fakePendingVersion === undefined) throw new Error('no rotation is started');
     return {
-      wrappedKey: utf8(JSON.stringify(['prf', fromUtf8(prfOutput), fromUtf8(credentialId)])),
+      wrappedKey: utf8(JSON.stringify(['prf2', fromUtf8(prfOutput), fromUtf8(secretKey), fromUtf8(credentialId)])),
       keyVersion: fakePendingVersion,
     };
   },
@@ -426,7 +496,7 @@ export const crypto: CryptoPort = {
     fakePendingVersion = undefined;
     return {
       keyVersion: fakeKeyVersion,
-      fingerprint: '11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222',
+      fingerprint: fingerprintOf(utf8(`bundle:${openedFor}:v${fakeKeyVersion}`)),
     };
   },
   async rotationResealLocal(_label, sealed) {
@@ -438,6 +508,42 @@ export const crypto: CryptoPort = {
   async rotationAbort() {
     calls.push('rotationAbort');
     fakePendingVersion = undefined;
+  },
+  async rotationWrapPasswordV3(passwordKey, secretKey, exportKey) {
+    calls.push('rotationWrapPasswordV3');
+    if (locked || fakePendingVersion === undefined) throw new Error('no rotation is started');
+    return utf8(
+      `wrapped-v3:v${fakePendingVersion}:${fromUtf8(passwordKey)}:${fromUtf8(secretKey)}:${fromUtf8(exportKey)}`,
+    );
+  },
+  async rotationSecretKeyCopySeal(secretKey) {
+    calls.push('rotationSecretKeyCopySeal');
+    if (locked || fakePendingVersion === undefined) throw new Error('no rotation is started');
+    return utf8(`sealed-sk:v${fakePendingVersion}:${fromUtf8(secretKey)}`);
+  },
+  async previousKeysOpen(sealed, previousKeyVersion) {
+    calls.push('previousKeysOpen');
+    if (locked || fromUtf8(sealed) !== `sealed:v${previousKeyVersion}`) throw new Error('invalid');
+    return { keyVersion: previousKeyVersion, fingerprint: `previous ${previousKeyVersion}` };
+  },
+  async previousKeysForget() {
+    calls.push('previousKeysForget');
+  },
+  async buildRekey(spaceId) {
+    calls.push(`buildRekey:${spaceId}`);
+    if (locked) throw new Error('the vault is locked');
+    return {
+      ok: true,
+      records: [{ entry: `rekey:${spaceId}`, signature: 'sig', cosignature: 'sig' }],
+      seals: [],
+      names: [],
+      left: [],
+    };
+  },
+  async ownExchangeKey() {
+    calls.push('ownExchangeKey');
+    if (locked) throw new Error('the vault is locked');
+    return utf8(`kx1:${openedFor}:v${fakeKeyVersion}`);
   },
   // The trusted-device copy and a tab's reload copy are sealed under different keys: a copy opens
   // only under the key it was made with, and a tab's only while that tab's key still exists.
@@ -626,6 +732,11 @@ export function fakeApprovalBox(publicKey: Uint8Array, accountId: string, reques
   return utf8(JSON.stringify(['device-approval', n, accountId, requestId]));
 }
 
+/** A Send's id as the worker takes it: the UUID and its 16 bytes in base64url name one Send. */
+function sendIdOf(id: string): string {
+  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? encodeB64(uuidBytes(id)) : id;
+}
+
 /** Link keys the fake hands out: 43 characters of base64url, one more each call. */
 const sendKeys = {
   count: 0,
@@ -662,6 +773,7 @@ export function resetFakeCrypto(): void {
   openedFor = '';
   fakeKeyVersion = 1;
   fakePendingVersion = undefined;
+  fakeSecretKeys = 0;
   sendKeys.count = 0;
   deviceKeys.count = 0;
   deviceKeys.spent.clear();

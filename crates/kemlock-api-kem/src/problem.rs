@@ -23,6 +23,16 @@ pub struct Problem {
     pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.status.as_u16(), self.slug)?;
+        match &self.detail {
+            Some(detail) => write!(f, ": {detail}"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Problem {
     pub fn new(status: StatusCode, slug: &'static str, title: &'static str) -> Self {
         Problem {
@@ -177,6 +187,12 @@ impl From<AppError> for Problem {
             AppError::Forbidden => {
                 Problem::new(StatusCode::FORBIDDEN, "forbidden", "This isn't allowed")
             }
+            AppError::AccountBusy => Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "account-busy",
+                "A change to this account is still running. Try again in a minute",
+            )
+            .header(header::RETRY_AFTER, "60"),
             AppError::AwaitsAdmin => Problem::new(
                 StatusCode::FORBIDDEN,
                 "account-not-allowed",
@@ -195,6 +211,18 @@ impl From<AppError> for Problem {
                 "account-disabled",
                 "This account has been disabled",
             ),
+            AppError::PrfWrapVersion => Problem::new(
+                StatusCode::BAD_REQUEST,
+                "prf-wrap-version",
+                "This app is too old to set up a passkey that opens the vault",
+            )
+            .detail("Send wrapVersion 2 with a copy made that way."),
+            AppError::SecretKeyRequired => Problem::new(
+                StatusCode::BAD_REQUEST,
+                "secret-key-required",
+                "A Secret Key is required",
+            )
+            .detail("Make the Secret Key on this device and use secretKeyVersion 2."),
             AppError::AccountBeingDeleted => Problem::new(
                 StatusCode::FORBIDDEN,
                 "account-being-deleted",
@@ -242,6 +270,13 @@ impl From<AppError> for Problem {
                 "email-change-stale",
                 "The pending email change is no longer valid: ask again",
             ),
+            AppError::UnsignedItems { count } => Problem::new(
+                StatusCode::CONFLICT,
+                "unsigned-items",
+                "Some items are not signed yet",
+            )
+            .detail("Save each of them again from an app that signs, then turn this on.")
+            .with("count", json!(count)),
             AppError::LastWayIn => Problem::new(
                 StatusCode::CONFLICT,
                 "last-way-in",

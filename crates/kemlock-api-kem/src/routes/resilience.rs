@@ -96,7 +96,9 @@ where
 {
     let req: RemovePasswordRequest = body.json()?;
     let user = authed.actor.user;
-    let proof = proof_needed(&api, user, req.proof.as_ref()).await?;
+    let proof = proof_needed(&api, &authed, user, req.proof.as_ref())
+        .await?
+        .cloned();
     let account = account_of(&api, &authed).await?;
     let remove = RemovePassword {
         users: api.store.clone(),
@@ -106,24 +108,29 @@ where
     };
     // Refused before the login and the code are spent.
     remove.check(user).await?;
-    reauthenticate(&api, &authed, &account, &req.login_state, &req.finalization).await?;
-    if let Some(proof) = proof {
-        require_proof_via_api(&api, &authed, user, proof, true).await?;
-    }
-    let updated = remove.execute(user).await?;
-    let tokens = other_devices(&api)
-        .renew(&authed.actor, &updated, &authed.jkt)
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(user, "password removal", async move {
+            reauthenticate(&api, &authed, &account, &req.login_state, &req.finalization).await?;
+            if let Some(proof) = &proof {
+                require_proof_via_api(&api, &authed, user, proof, true).await?;
+            }
+            let updated = remove.execute(user).await?;
+            let tokens = other_devices(&api)
+                .renew(&authed.actor, &updated, &authed.jkt)
+                .await
+                .map(|t| token_response(&t, api.now()));
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.password_removed",
+                None,
+            )
+            .await;
+            Ok::<_, Problem>(Json(RemovePasswordResponse { tokens }))
+        })
         .await
-        .map(|t| token_response(&t, api.now()));
-    record(
-        &api,
-        user,
-        Some(authed.actor.device),
-        "account.password_removed",
-        None,
-    )
-    .await;
-    Ok(Json(RemovePasswordResponse { tokens }))
 }
 
 /// What re-keys the OPAQUE record: the account's store, the profile store of its pending changes,
@@ -194,36 +201,43 @@ where
     let rekey = rekey_of(&api, &repos);
     // What can be known to be wrong is said before the password is spent.
     rekey.check(user, &ticket, &authed.jkt).await?;
-    let proof = proof_needed(&api, user, req.proof.as_ref()).await?;
+    let proof = proof_needed(&api, &authed, user, req.proof.as_ref())
+        .await?
+        .cloned();
     let account = account_of(&api, &authed).await?;
     // Replacing the sign-in record is a change of the password's records like changing the
     // password: a stolen session alone must not do it, so the password is proved again, and the
     // second step too when one is on.
-    reauthenticate(&api, &authed, &account, &req.login_state, &req.finalization).await?;
-    if let Some(proof) = proof {
-        require_proof_via_api(&api, &authed, user, proof, true).await?;
-    }
-    let rekeyed = rekey
-        .finish(user, upload, wrapped_root_key, &ticket, &authed.jkt)
-        .await?;
-    // The write ended every session of the account, this device's too: it gets new tokens, or signs
-    // in again with the password.
-    let tokens = other_devices(&api)
-        .renew(&authed.actor, &rekeyed.account, &authed.jkt)
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(user, "sign-in record replacement", async move {
+            reauthenticate(&api, &authed, &account, &req.login_state, &req.finalization).await?;
+            if let Some(proof) = &proof {
+                require_proof_via_api(&api, &authed, user, proof, true).await?;
+            }
+            let rekeyed = rekey
+                .finish(user, upload, wrapped_root_key, &ticket, &authed.jkt)
+                .await?;
+            // The write ended every session of the account, this device's too: it gets new tokens,
+            // or signs in again with the password.
+            let tokens = other_devices(&api)
+                .renew(&authed.actor, &rekeyed.account, &authed.jkt)
+                .await
+                .map(|t| token_response(&t, api.now()));
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.opaque_epoch_rekeyed",
+                Some(rekeyed.epoch.to_string()),
+            )
+            .await;
+            Ok::<_, Problem>(Json(OpaqueEpochFinishResponse {
+                epoch: rekeyed.epoch,
+                tokens,
+            }))
+        })
         .await
-        .map(|t| token_response(&t, api.now()));
-    record(
-        &api,
-        user,
-        Some(authed.actor.device),
-        "account.opaque_epoch_rekeyed",
-        Some(rekeyed.epoch.to_string()),
-    )
-    .await;
-    Ok(Json(OpaqueEpochFinishResponse {
-        epoch: rekeyed.epoch,
-        tokens,
-    }))
 }
 
 /// Router for post-breach resilience routes (`DELETE /account/password`, `opaque-epoch`).

@@ -10,13 +10,41 @@ use axum::http::StatusCode;
 use common::{App, Client, Reply, Req, Session, b64};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{SsoApiDoc, SsoRuntime, sso_router};
+use kemlock_app::notices::{BoxFuture, Notice, Outbox, SecurityChange};
 use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
-use kemlock_app::sso::{LogoutClaims, NoSpaces, SsoSettings};
+use kemlock_app::sso::links::link_id;
+use kemlock_app::sso::{LogoutClaims, NoSpaces, SsoIdentity, SsoIdentityRepo, SsoSettings};
+use kemlock_domain::UserId;
 use serde_json::{Value, json};
 use sso_fakes::*;
+use std::sync::{Arc, Mutex};
 use utoipa::OpenApi;
 
 const APP_STATE: &str = "app-state-0123456789";
+
+/// The mail the server sent.
+#[derive(Clone, Default)]
+struct Mailbox(Arc<Mutex<Vec<Notice>>>);
+
+impl Outbox for Mailbox {
+    fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.lock().expect("the lock").push(notice);
+        })
+    }
+}
+
+impl Mailbox {
+    /// How many mails said a removed sign-in was tried.
+    fn refused(&self) -> usize {
+        (self.0.lock().expect("the lock").iter())
+            .filter(|notice| {
+                matches!(notice, Notice::SecurityChange(n)
+                    if matches!(n.change, SecurityChange::SignInRefused { .. }))
+            })
+            .count()
+    }
+}
 
 struct Sso {
     app: App,
@@ -568,7 +596,7 @@ async fn the_merged_router_still_serves_the_rest_of_the_api() {
 }
 
 #[test]
-fn the_sso_openapi_document_names_the_five_routes() {
+fn the_sso_openapi_document_names_every_route() {
     let doc = serde_json::to_value(SsoApiDoc::openapi()).expect("serialises");
     let paths = doc["paths"].as_object().expect("paths");
     for (path, method) in [
@@ -577,10 +605,274 @@ fn the_sso_openapi_document_names_the_five_routes() {
         ("/kem/v1/auth/sso/callback", "get"),
         ("/kem/v1/auth/sso/finish", "post"),
         ("/kem/v1/auth/sso/backchannel-logout", "post"),
+        ("/kem/v1/account/sign-in-links", "get"),
+        ("/kem/v1/account/sign-in-links/{id}", "delete"),
+        ("/kem/v1/account/sign-in-links/removed/{id}", "delete"),
     ] {
         assert!(paths[path][method].is_object(), "{method} {path}");
     }
-    assert_eq!(paths.len(), 5);
+    assert_eq!(paths.len(), 8);
+}
+
+#[tokio::test]
+async fn an_owner_sees_and_removes_the_sign_in_link() {
+    let sso = sso_on(App::new(true));
+    let mut settings = SsoSettings::new(ISSUER, "kemlock", sso.app.crypto.now());
+    settings.require_verified_domain = false;
+    settings.link_by_email = true;
+    settings.set_client_secret(&sso.app.crypto, "s3cret");
+    sso.repos.set_settings(settings);
+    let owner = sso.device();
+    let session = common::register_and_sign_in(&owner, "ada@example.org").await;
+
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let provider_device = sso.device();
+    session_of(&sso.sign_in(&provider_device, "provider-code-1").await);
+
+    let listed = owner
+        .get_authed("/kem/v1/account/sign-in-links", &session.access_token)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.json());
+    let links = listed.json()["links"].clone();
+    assert_eq!(links[0]["provider"], "idp.test", "{links}");
+    let uri = format!(
+        "/kem/v1/account/sign-in-links/{}",
+        links[0]["id"].as_str().expect("an id")
+    );
+
+    let refused = owner
+        .send(
+            "DELETE",
+            &uri,
+            Req {
+                access_token: Some(&session.access_token),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        refused.json()
+    );
+
+    let proof = common::password_proof(&owner, "ada@example.org").await;
+    let removed = owner
+        .send(
+            "DELETE",
+            &uri,
+            Req {
+                access_token: Some(&session.access_token),
+                body: Some(json!({ "proof": proof })),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        removed.json()
+    );
+    assert!(sso.repos.identities().is_empty());
+    assert!(sso.repos.sessions().is_empty());
+}
+
+async fn delete_as(client: &Client, session: &Session, uri: &str, body: Option<Value>) -> Reply {
+    client
+        .send(
+            "DELETE",
+            uri,
+            Req {
+                access_token: Some(&session.access_token),
+                body,
+                ..Req::default()
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn the_sign_in_link_routes_limit_tries_from_one_address() {
+    let sso = sso_on(App::new(true));
+    let owner = sso.device();
+    let session = common::register_and_sign_in(&owner, "ada@example.org").await;
+    for uri in [
+        "/kem/v1/account/sign-in-links/none",
+        "/kem/v1/account/sign-in-links/removed/none",
+    ] {
+        let mut limited = false;
+        for _ in 0..121 {
+            let reply = delete_as(&owner, &session, uri, None).await;
+            if reply.status == StatusCode::TOO_MANY_REQUESTS {
+                limited = true;
+                break;
+            }
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.json());
+        }
+        assert!(limited, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_session_with_nothing_to_prove_with_changes_no_sign_in_link() {
+    let sso = sso();
+    let client = sso.device();
+    // An account single sign-on made: no master password, no passkey, no second step.
+    let session = session_of(&sso.sign_in(&client, "provider-code-1").await);
+    let user = UserId(uuid::Uuid::parse_str(&session.user_id).expect("a UUID"));
+    let now = sso.app.crypto.now();
+    SsoIdentityRepo::insert_identity(
+        &sso.repos,
+        &SsoIdentity {
+            issuer: ISSUER.to_owned(),
+            subject: "sub-other".to_owned(),
+            user,
+            email: "ada@example.org".to_owned(),
+            linked_at: now,
+            last_login_at: now,
+            confirmed: true,
+        },
+    )
+    .await
+    .expect("links");
+    // The link made above, which no device signed in through, and the one the session used.
+    let other = link_id(ISSUER, "sub-other");
+    let listed = client
+        .get_authed("/kem/v1/account/sign-in-links", &session.access_token)
+        .await
+        .json();
+    let used = listed["links"]
+        .as_array()
+        .expect("links")
+        .iter()
+        .filter_map(|link| link["id"].as_str())
+        .find(|id| *id != other)
+        .expect("the sign-in's own link")
+        .to_owned();
+    // While the sign-in is fresh it is the only proof such an account has, and it does.
+    let removed = delete_as(
+        &client,
+        &session,
+        &format!("/kem/v1/account/sign-in-links/{other}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        removed.json()
+    );
+
+    // Past ten minutes it doesn't, and a refresh doesn't make the sign-in new.
+    sso.app.clock.advance(time::Duration::minutes(11));
+    let refreshed = client
+        .post(
+            "/kem/v1/auth/token",
+            json!({"grantType": "refresh_token", "refreshToken": session.refresh_token}),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{:?}", refreshed.json());
+    let session = Session::from_tokens(&refreshed.json());
+    for uri in [
+        format!("/kem/v1/account/sign-in-links/{used}"),
+        format!("/kem/v1/account/sign-in-links/removed/{other}"),
+    ] {
+        let refused = delete_as(&client, &session, &uri, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{uri}: {:?}",
+            refused.json()
+        );
+        assert_eq!(refused.problem(), "sign-in-again", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_removed_link_is_not_made_again_until_the_owner_allows_it() {
+    let mailbox = Mailbox::default();
+    let sso = sso_on(App::mailing(true, Arc::new(mailbox.clone())));
+    let mut settings = SsoSettings::new(ISSUER, "kemlock", sso.app.crypto.now());
+    settings.require_verified_domain = false;
+    settings.link_by_email = true;
+    settings.set_client_secret(&sso.app.crypto, "s3cret");
+    sso.repos.set_settings(settings);
+    let owner = sso.device();
+    let session = common::register_and_sign_in(&owner, "ada@example.org").await;
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    session_of(&sso.sign_in(&sso.device(), "provider-code-1").await);
+
+    let listed = owner
+        .get_authed("/kem/v1/account/sign-in-links", &session.access_token)
+        .await;
+    let id = listed.json()["links"][0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let proof = common::password_proof(&owner, "ada@example.org").await;
+    let removed = delete_as(
+        &owner,
+        &session,
+        &format!("/kem/v1/account/sign-in-links/{id}"),
+        Some(json!({ "proof": proof })),
+    )
+    .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        removed.json()
+    );
+
+    // The same provider account, the same verified address: refused, and the owner told once.
+    // Every request here comes from one address: a minute between the rounds keeps them within its
+    // share of sign-in tries.
+    sso.app.clock.advance(time::Duration::seconds(61));
+    for code in ["provider-code-2", "provider-code-3"] {
+        let again = sso.sign_in(&sso.device(), code).await;
+        assert_eq!(again.status, StatusCode::FORBIDDEN, "{:?}", again.json());
+        assert_eq!(again.problem(), "sso-linking-off");
+    }
+    assert!(sso.repos.identities().is_empty());
+    assert!(sso.repos.sessions().is_empty());
+    assert_eq!(mailbox.refused(), 1);
+    // Nor is another account of the same provider with that address: it may be the same person
+    // made again, or anyone the provider says it is.
+    sso.provider.say(claims("sub-2", "ada@example.org"));
+    let other = sso.sign_in(&sso.device(), "provider-code-other").await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN, "{:?}", other.json());
+    assert_eq!(other.problem(), "sso-linking-off");
+    assert!(sso.repos.identities().is_empty());
+    assert_eq!(mailbox.refused(), 1);
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let listed = owner
+        .get_authed("/kem/v1/account/sign-in-links", &session.access_token)
+        .await;
+    assert_eq!(listed.json()["removed"][0]["id"], id, "{:?}", listed.json());
+
+    // Allowing it again takes a proof; then the next sign-in links it.
+    sso.app.clock.advance(time::Duration::seconds(61));
+    let uri = format!("/kem/v1/account/sign-in-links/removed/{id}");
+    let unproven = delete_as(&owner, &session, &uri, None).await;
+    assert_eq!(
+        unproven.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        unproven.json()
+    );
+    let proof = common::password_proof(&owner, "ada@example.org").await;
+    let allowed = delete_as(&owner, &session, &uri, Some(json!({ "proof": proof }))).await;
+    assert_eq!(
+        allowed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        allowed.json()
+    );
+    session_of(&sso.sign_in(&sso.device(), "provider-code-4").await);
+    assert_eq!(sso.repos.identities().len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------

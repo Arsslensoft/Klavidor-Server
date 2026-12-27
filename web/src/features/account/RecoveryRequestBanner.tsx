@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createEmergencyApi } from '@/api/emergency';
 import { api } from '@/app/services';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import '@/styles/tools.css';

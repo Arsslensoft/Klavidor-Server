@@ -26,6 +26,8 @@ pub struct ProfileView {
     pub allow_web_vault: bool,
     /// `1` = `opaque1`, `2` = `opaque2`.
     pub auth_protocol_version: u8,
+    /// Whether a new device may ask this account to approve its sign-in.
+    pub allow_device_requests: bool,
 }
 
 /// Showing the profile and changing the name.
@@ -42,10 +44,22 @@ impl<U: UserRepo, R: ProfileRepo, C: Clock> Profile<U, R, C> {
         self.view_of(&account).await
     }
 
-    /// Changes the name. Blank clears it. The name shows to the people the account shares spaces
-    /// with. An account whose name comes from the identity provider keeps it.
-    pub async fn rename(&self, user: UserId, name: &str) -> Result<ProfileView, ProfileError> {
-        let account = account(&self.users, user).await?;
+    /// Switches sign-in requests from new devices on or off; says whether that changed anything.
+    pub async fn set_allow_device_requests(
+        &self,
+        user: UserId,
+        allow: bool,
+    ) -> Result<bool, ProfileError> {
+        Ok(self.users.change_allow_device_requests(user, allow).await?)
+    }
+
+    /// The name [`Self::rename`] would store for `name`, or why it would refuse it. A caller
+    /// that spends a proof on the same request asks this first.
+    pub async fn check_rename(
+        &self,
+        user: UserId,
+        name: &str,
+    ) -> Result<Option<String>, ProfileError> {
         if self.repo.has_sso_identity(user).await? {
             return Err(ProfileError::SsoManaged);
         }
@@ -56,7 +70,14 @@ impl<U: UserRepo, R: ProfileRepo, C: Clock> Profile<U, R, C> {
         if name.chars().any(char::is_control) {
             return Err(AppError::Invalid("the name can't hold control characters").into());
         }
-        let name = (!name.is_empty()).then(|| name.to_owned());
+        Ok((!name.is_empty()).then(|| name.to_owned()))
+    }
+
+    /// Changes the name. Blank clears it. The name shows to the people the account shares spaces
+    /// with. An account whose name comes from the identity provider keeps it.
+    pub async fn rename(&self, user: UserId, name: &str) -> Result<ProfileView, ProfileError> {
+        let account = account(&self.users, user).await?;
+        let name = self.check_rename(user, name).await?;
         // Only the name column is written: a full-row write of the copy read above could put back
         // a password or stamp that another request changed in between.
         if !self.repo.set_name(user, name.as_deref()).await? {
@@ -65,17 +86,14 @@ impl<U: UserRepo, R: ProfileRepo, C: Clock> Profile<U, R, C> {
         self.view_of(&User { name, ..account }).await
     }
 
-    /// Toggles `users.allow_web_vault` for `user`.
+    /// Toggles `users.allow_web_vault` for `user`; says whether that changed anything.
     pub async fn set_allow_web_vault(
         &self,
         user: UserId,
         allow: bool,
-    ) -> Result<ProfileView, ProfileError> {
-        let account = account(&self.users, user).await?;
-        if !self.users.set_allow_web_vault(user, allow).await? {
-            return Err(AppError::Unauthorized.into());
-        }
-        self.view_of(&account).await
+    ) -> Result<bool, ProfileError> {
+        account(&self.users, user).await?;
+        Ok(self.users.change_allow_web_vault(user, allow).await?)
     }
 
     async fn view_of(&self, account: &User) -> Result<ProfileView, ProfileError> {
@@ -98,6 +116,7 @@ impl<U: UserRepo, R: ProfileRepo, C: Clock> Profile<U, R, C> {
             opaque_epoch: resilience.opaque_epoch,
             allow_web_vault: resilience.allow_web_vault,
             auth_protocol_version: resilience.auth_protocol_version.max(1),
+            allow_device_requests: self.users.allow_device_requests(account.id).await?,
         })
     }
 }

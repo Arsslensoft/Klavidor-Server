@@ -2,8 +2,9 @@
 //! unlock the vault once it has the password.
 
 use crate::error::AppError;
-use crate::ports::UserRepo;
-use kemlock_domain::{KdfParams, UserId};
+use crate::ports::{FirstCopy, UserRepo};
+use crate::register::check_secret_key_copy;
+use kemlock_domain::{KdfParams, SecretKeyCopy, User, UserId};
 
 /// Everything the server keeps for the account's keys. Every value is ciphertext or public: the
 /// root key is wrapped under the master key and the OPAQUE export key, the private keys under the
@@ -19,6 +20,8 @@ pub struct AccountKeysView {
     pub public_bundle: Vec<u8>,
     pub bundle_signature: Vec<u8>,
     pub sealed_private_keys: Vec<u8>,
+    /// The client's sealed copy of the Secret Key, when one is stored for this key version.
+    pub sealed_secret_key: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -38,7 +41,9 @@ impl<U: UserRepo> AccountKeys<U> {
         if account.public_bundle.is_empty() {
             return Err(AppError::NotFound);
         }
+        let sealed_secret_key = self.secret_key_copy(&account).await?;
         Ok(AccountKeysView {
+            sealed_secret_key,
             key_version: account.key_version,
             kdf: account.kdf,
             wrapped_root_key: account.wrapped_root_key,
@@ -46,5 +51,87 @@ impl<U: UserRepo> AccountKeys<U> {
             bundle_signature: account.bundle_signature,
             sealed_private_keys: account.sealed_private_keys,
         })
+    }
+
+    /// The stored copy of the Secret Key, only for the account's current key version: one sealed
+    /// for another opens with nothing.
+    async fn secret_key_copy(&self, account: &User) -> Result<Option<Vec<u8>>, AppError> {
+        Ok(self
+            .users
+            .sealed_secret_key(account.id)
+            .await?
+            .filter(|copy| copy.key_version == account.key_version)
+            .map(|copy| copy.sealed))
+    }
+
+    /// Checks a copy to be stored on its own, and says whether it replaces another: that takes the
+    /// owner's proof, the first copy does not. Nothing is written.
+    pub async fn check_secret_key(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        key_version: u32,
+    ) -> Result<bool, AppError> {
+        let account = self
+            .users
+            .by_id(user)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        check_secret_key_copy(sealed)?;
+        if account.public_bundle.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        if key_version != account.key_version {
+            return Err(AppError::StaleKeyVersion {
+                current: account.key_version,
+            });
+        }
+        // An account with a password takes its Secret Key into the password's records, or the key
+        // would be stored and protect nothing.
+        if account.opaque_record.is_some()
+            && self.users.resilience(user).await?.secret_key_version == 0
+        {
+            return Err(AppError::Invalid(
+                "an account with a password gets its Secret Key with PUT /account/password",
+            ));
+        }
+        Ok(self
+            .secret_key_copy(&account)
+            .await?
+            .is_some_and(|held| held != sealed))
+    }
+
+    /// Stores a copy [`AccountKeys::check_secret_key`] passed as a first one, unless another was
+    /// stored since: that one stays.
+    pub async fn put_first_secret_key(
+        &self,
+        user: UserId,
+        sealed: Vec<u8>,
+        key_version: u32,
+    ) -> Result<FirstCopy, AppError> {
+        let copy = SecretKeyCopy {
+            sealed,
+            key_version,
+        };
+        Ok(self.users.set_first_sealed_secret_key(user, &copy).await?)
+    }
+
+    /// Replaces the copy, after the owner's proof.
+    pub async fn put_secret_key(
+        &self,
+        user: UserId,
+        sealed: Vec<u8>,
+        key_version: u32,
+    ) -> Result<(), AppError> {
+        self.users
+            .set_sealed_secret_key(
+                user,
+                &SecretKeyCopy {
+                    sealed,
+                    key_version,
+                },
+            )
+            .await?;
+        Ok(())
     }
 }

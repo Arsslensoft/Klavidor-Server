@@ -28,6 +28,8 @@ pub(crate) struct FakeSends {
     /// The key version of the owners' accounts, which a wrap made for another is refused under;
     /// `None` checks nothing.
     key_version: Arc<Mutex<Option<u32>>>,
+    /// Sends whose ids are still listed and which are gone by the time they are read.
+    vanished: Arc<Mutex<Vec<SendId>>>,
 }
 
 impl FakeSends {
@@ -41,6 +43,14 @@ impl FakeSends {
 
     pub(crate) fn get(&self, id: SendId) -> Option<SendRecord> {
         self.lock().get(&id).cloned()
+    }
+
+    /// Deletes `id` as between the listing of a page's ids and the read of its Sends.
+    pub(crate) fn vanish_on_read(&self, id: SendId) {
+        self.vanished
+            .lock()
+            .expect("the lock isn't poisoned")
+            .push(id);
     }
 
     /// Says which key version the owners' accounts are at, as the real store reads from the
@@ -105,6 +115,22 @@ impl SendRepo for FakeSends {
 
     async fn send_by_id(&self, id: SendId) -> Result<Option<SendRecord>, StoreError> {
         Ok(self.get(id))
+    }
+
+    async fn sends_by_ids(
+        &self,
+        owner: UserId,
+        ids: &[SendId],
+    ) -> Result<Vec<SendRecord>, StoreError> {
+        let vanished = self.vanished.lock().expect("the lock isn't poisoned");
+        let rows = self.lock();
+        Ok(ids
+            .iter()
+            .filter(|id| !vanished.contains(id))
+            .filter_map(|id| rows.get(id))
+            .filter(|send| send.owner == owner)
+            .cloned()
+            .collect())
     }
 
     async fn sends_of(&self, owner: UserId) -> Result<Vec<SendRecord>, StoreError> {

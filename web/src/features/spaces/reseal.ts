@@ -37,6 +37,8 @@ export async function resealKeys(deps: SpaceDeps, detail: SpaceDetail): Promise<
   const skipped: string[] = [];
   for (const member of members) {
     if (member.state !== 'confirmed') continue;
+    // The server takes an owner's new boxes from an owner only.
+    if (member.role === 'owner' && view.me.role !== 'owner') continue;
     let recipient: Recipient;
     try {
       recipient = await verifiedRecipient(ctx, member);

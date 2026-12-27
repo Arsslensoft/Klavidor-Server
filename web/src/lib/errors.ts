@@ -1,13 +1,24 @@
 // Turns what went wrong into a message id, so every screen words its failures the same way.
-import { ApiError, NetworkError, SessionRenewedError } from '@/api/errors';
+import { ApiError, KeyWriteUnknownError, NetworkError, SessionRenewedError, isApiError } from '@/api/errors';
 import { CryptoError } from '@/crypto/types';
 import type { MessageId, Values } from '@/i18n';
 
 /** The OPAQUE exchange failed on this side: the password is wrong (or the account is not there). */
 export class CredentialsError extends Error {
-  constructor() {
+  /** Which Secret Key was tried beside the password, when that is worth saying. */
+  readonly tried: 'none' | 'held' | 'typed' | undefined;
+  constructor(tried?: 'none' | 'held' | 'typed') {
     super('The email or password is wrong');
     this.name = 'CredentialsError';
+    this.tried = tried;
+  }
+}
+
+/** A wrap, the account keys and the public bundle that are not of one key version. */
+export class KeysMismatchError extends Error {
+  constructor() {
+    super('the keys are not of one version');
+    this.name = 'KeysMismatchError';
   }
 }
 
@@ -19,7 +30,7 @@ export class WrongCodeError extends Error {
   }
 }
 
-/** Prelogin reported `secretKeyVersion >= 1` (2SKD), and no `KL1-...` Secret Key was given yet. */
+/** This account has used a Secret Key here, this browser holds none, and none was typed. */
 export class SecretKeyRequiredError extends Error {
   constructor() {
     super('This account requires its Secret Key');
@@ -27,13 +38,53 @@ export class SecretKeyRequiredError extends Error {
   }
 }
 
-/** A typed `KL1-...` Secret Key failed local format or checksum verification. */
+/** A typed `KL2-...` Secret Key failed local format or checksum verification. */
 export class SecretKeyInvalidError extends Error {
   readonly reason: 'format' | 'checksum';
   constructor(reason: 'format' | 'checksum') {
     super(`Invalid Secret Key (${reason})`);
     this.name = 'SecretKeyInvalidError';
     this.reason = reason;
+  }
+}
+
+/** The server's copy of the Secret Key does not open with this account's keys. */
+export class SecretKeyCopyError extends Error {
+  constructor() {
+    super('the copy of the Secret Key does not open');
+    this.name = 'SecretKeyCopyError';
+  }
+}
+
+/** This server keeps no copy of a Secret Key, or the copy could not be made. */
+export class SecretKeyNotKeptError extends Error {
+  constructor() {
+    super('the server does not keep a Secret Key copy');
+    this.name = 'SecretKeyNotKeptError';
+  }
+}
+
+/** This browser holds another Secret Key than the account's copy, and neither is known to be newer. */
+export class SecretKeyDiffersError extends Error {
+  constructor() {
+    super('the Secret Key held here is not the one on the account');
+    this.name = 'SecretKeyDiffersError';
+  }
+}
+
+/** A change that would replace the Secret Key without replacing the vault key. */
+export class SecretKeyReplaceError extends Error {
+  constructor() {
+    super('the account already has another Secret Key');
+    this.name = 'SecretKeyReplaceError';
+  }
+}
+
+/** The browser's storage did not say what Secret Key it holds. */
+export class SecretKeyStoreError extends Error {
+  constructor() {
+    super("the Secret Key storage can't be read");
+    this.name = 'SecretKeyStoreError';
   }
 }
 
@@ -50,6 +101,17 @@ export class SpaceWritesHeldError extends Error {
   constructor() {
     super('Nothing is written to this space for now');
     this.name = 'SpaceWritesHeldError';
+  }
+}
+
+/**
+ * A write over an item of which something was found that the server has not answered for yet
+ * (manifest/keeper.ts, `checking`).
+ */
+export class ItemCheckingError extends Error {
+  constructor() {
+    super('This item is being checked');
+    this.name = 'ItemCheckingError';
   }
 }
 
@@ -93,6 +155,7 @@ const REFUSED: Readonly<Record<string, MessageId>> = {
   'passwordless-not-ready': 'error.passwordlessNotReady',
   'payload-too-large': 'error.tooLarge',
   'pending-change-mismatch': 'error.changedMeanwhile',
+  'proof-refused': 'security.proofRefused',
   'recovery-not-enabled': 'error.recoveryOff',
   'request-timeout': 'error.uploadSlow',
   'rotation-spaces-pending': 'error.spacesPending',
@@ -100,6 +163,10 @@ const REFUSED: Readonly<Record<string, MessageId>> = {
   'rotation-unsupported-items': 'security.rotate.error.items',
   'server-answering': 'error.serverAnswering',
   'server-matching-off': 'error.matchingOff',
+  // The server's limits for one account, and its own disk. Nothing new is kept until there is room.
+  'space-limit-reached': 'error.spaceLimit',
+  'send-limit-reached': 'error.sendLimit',
+  'server-storage-low': 'error.serverStorageLow',
   'siblings-already-sent': 'error.mergedSent',
   'space-chain-conflict': 'space.error.chainConflict',
   'space-chain-quota': 'error.spaceChainQuota',
@@ -130,11 +197,27 @@ const DETAILS: ReadonlyArray<readonly [string, MessageId]> = [
 export function describeError(error: unknown): Described {
   if (error instanceof NetworkError) return { id: 'error.network' };
   if (error instanceof SessionRenewedError) return { id: 'error.sessionRenewed' };
+  if (isApiError(error, 'account-busy')) return { id: 'error.accountBusy' };
+  if (error instanceof KeyWriteUnknownError) {
+    return { id: isApiError(error.cause, 'account-busy') ? 'error.accountBusy' : 'error.keyWriteUnknown' };
+  }
   if (error instanceof TooMuchAtOnceError) return { id: 'error.tooMuchAtOnce' };
+  if (error instanceof SecretKeyCopyError) return { id: 'secretKey.unreadable' };
+  if (error instanceof SecretKeyDiffersError) return { id: 'error.secretKeyDiffers' };
+  if (error instanceof SecretKeyNotKeptError) return { id: 'error.secretKeyNotKept' };
+  if (error instanceof SecretKeyReplaceError) return { id: 'error.secretKeyReplace' };
+  if (error instanceof SecretKeyStoreError) return { id: 'error.secretKeyStore' };
   if (error instanceof SpaceWritesHeldError) return { id: 'error.spaceWritesHeld' };
+  if (error instanceof ItemCheckingError) return { id: 'error.itemChecking' };
   if (error instanceof ItemHeldError) return { id: 'error.itemHeld' };
   if (error instanceof NotStored) return { id: 'manifest.restore.notStored' };
-  if (error instanceof CredentialsError) return { id: 'error.credentials' };
+  if (error instanceof CredentialsError) {
+    if (error.tried === 'none') return { id: 'error.credentialsOrKey' };
+    if (error.tried === 'held') return { id: 'error.credentialsHeldKey' };
+    if (error.tried === 'typed') return { id: 'error.credentialsTypedKey' };
+    return { id: 'error.credentials' };
+  }
+  if (error instanceof KeysMismatchError) return { id: 'error.keysMismatch' };
   if (error instanceof WrongCodeError) return { id: 'error.codeWrong' };
   if (error instanceof SecretKeyRequiredError) return { id: 'password.secretKeyRequired' };
   if (error instanceof SecretKeyInvalidError) {

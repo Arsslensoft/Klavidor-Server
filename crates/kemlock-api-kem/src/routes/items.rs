@@ -2,7 +2,7 @@
 
 use super::view::MaybeView;
 use crate::dto::{
-    BatchResponse, ClearSignedWritesRequest, ItemDto, ResolveRequest, ResolveResponse,
+    BatchResponse, ClearSignedWritesRequest, ItemDto, NotKeptDto, ResolveRequest, ResolveResponse,
     SiblingSetDto, SignedWritesDto, SyncBody, SyncQuery, SyncResponse,
 };
 use crate::extract::{Authed, BatchBody, Body};
@@ -18,15 +18,15 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use kemlock_app::federation_view::{FederationView, Resolution, SiblingSet};
+use kemlock_app::federation_view::{FederationView, NotKept, Resolution, SiblingSet};
 use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
 use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError};
-use kemlock_app::{AppError, SyncOutcome, b64url};
+use kemlock_app::{AppError, SyncOutcome, SyncPage, b64url};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{ItemId, Owner, Revision, SyncCursor, UserId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A revision from an `If-Match` value: `4`, `"4"` or `W/"4"`.
 pub(super) fn parse_revision(value: &HeaderValue) -> Result<Revision, Problem> {
@@ -70,6 +70,38 @@ const MAX_SIBLING_ANSWER_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
 /// The longest cursor repeated as an ETag. A cursor grows with the spaces and servers it covers,
 /// and a header of many KiB is refused by proxies; the body has the cursor whatever its length.
 const MAX_ETAG_CURSOR: usize = 2048;
+
+/// What a cursor carries after its vectors once its answer listed changes that were not kept:
+/// when the newest was let go, so that a later one is told even where no item changed with it.
+const NOTE_MARK: char = '.';
+
+/// The vectors of a cursor as sent, and the mark beside them (0 for none). `None` for a cursor
+/// this server didn't give.
+fn read_cursor(text: &str) -> Option<(SyncCursor, i128)> {
+    let (vectors, told) = match text.split_once(NOTE_MARK) {
+        Some((vectors, told)) => (vectors, told.parse().ok()?),
+        None => (text, 0),
+    };
+    let bytes = b64url::decode(vectors)?;
+    Some((SyncCursor::from_cursor_bytes(&bytes).ok()?, told))
+}
+
+fn write_cursor(cursor: &SyncCursor, told: i128) -> String {
+    let vectors = b64url::encode(&cursor.to_cursor_bytes());
+    if told > 0 {
+        format!("{vectors}{NOTE_MARK}{told}")
+    } else {
+        vectors
+    }
+}
+
+fn newest_note(changes: &[NotKept]) -> i128 {
+    changes
+        .iter()
+        .map(|change| change.at.unix_timestamp_nanos())
+        .max()
+        .unwrap_or(0)
+}
 
 /// The ETag of a sync answer: its cursor, when that is short enough for a header.
 fn cursor_tag(cursor: &str) -> Result<Option<HeaderValue>, Problem> {
@@ -117,7 +149,16 @@ where
     let collection = dto.collection();
     let write = dto.into_write(expected)?;
     let actor = caller.actor();
-    super::write_sig::verify_writes(&env.api.store, actor.user, &[(&write, collection)]).await?;
+    let (_, write) = super::write_sig::verify_writes_blocking(
+        &env.api.store,
+        actor.user,
+        vec![(collection, write)],
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| Problem::bad_request("there is no item to write"))?;
+    let _turn = crate::limits::gate(actor.user).await;
+    crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
         (Owner::User(_), Some(_)) => {
@@ -185,15 +226,23 @@ where
         writes.push((write, collection));
     }
     let actor = caller.actor();
-    super::write_sig::verify_writes(
+    let writes: Vec<_> = super::write_sig::verify_writes_blocking(
         &env.api.store,
         actor.user,
-        &writes
-            .iter()
-            .map(|(write, collection)| (write, *collection))
-            .collect::<Vec<_>>(),
+        writes
+            .into_iter()
+            .map(|(write, collection)| (collection, write))
+            .collect(),
     )
-    .await?;
+    .await?
+    .into_iter()
+    .map(|(collection, write)| (write, collection))
+    .collect();
+    let _turn = crate::limits::gate(actor.user).await;
+    {
+        let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
+        crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;
+    }
     // A batch of vault items alone is the plain batch; one that names a space or a collection
     // goes through the spaces' step, which stores vault and space items together.
     if writes
@@ -250,7 +299,7 @@ where
 }
 
 /// `GET /kem/v1/owners/{owner}/signed-writes`: whether the owner takes signed writes only. The
-/// same people may ask as may set it.
+/// account asks about its own vault, and every confirmed member about a space.
 async fn read_signed_writes<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
@@ -272,7 +321,8 @@ where
 /// `PUT /kem/v1/owners/{owner}/signed-writes`: asks that the owner accept signed writes only
 /// (docs/crypto.md, "The signed-only flag"). The account's own vault, or a space the caller owns or
 /// administers. A signed write does not set it. Idempotent. `204`; `403` for another account's vault
-/// or a space the caller only belongs to; `404` for a space the caller doesn't belong to.
+/// or a space the caller only belongs to; `404` for a space the caller doesn't belong to. `409
+/// unsigned-items` with `count` while live items of the owner carry no signature.
 async fn require_signed_writes<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
@@ -366,7 +416,8 @@ fn cursor_header(headers: &HeaderMap) -> Result<Option<String>, Problem> {
 
 /// `GET /kem/v1/sync?since=<cursor>`: what changed since the cursor, in the account's own vault
 /// and in every space it is a confirmed member of. 304 when nothing did, 410 when the cursor is
-/// too old to trust. The cursor grows with the spaces, so it may also come in the
+/// too old to trust. A change noted as not kept since the cursor was given is answered with a page
+/// even where no item changed. The cursor grows with the spaces, so it may also come in the
 /// `Kemlock-Sync-Cursor` header (`since` wins when both are sent).
 async fn sync<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
@@ -433,79 +484,100 @@ where
     K: TokenSigner + Clone + 'static,
     R: SpaceRepo + Clone + 'static,
 {
-    let since = match since.or_else(|| etag_cursor(headers)) {
-        None => SyncCursor::default(),
+    let (since, told) = match since.or_else(|| etag_cursor(headers)) {
+        None => (SyncCursor::default(), 0),
         // A cursor that can't be read is one this server didn't give. Versions 1 and 2 are read;
         // see `SyncCursor`.
-        Some(text) => b64url::decode(&text)
-            .and_then(|bytes| SyncCursor::from_cursor_bytes(&bytes).ok())
-            .ok_or(AppError::FullSyncRequired)?,
+        Some(text) => read_cursor(&text).ok_or(AppError::FullSyncRequired)?,
     };
     let outcome = env
         .api
         .sync_delta(env.spaces.clone())
         .execute(caller.actor().user, &since, limit)
         .await?;
-    match outcome {
+    let user = caller.actor().user;
+    let page = match outcome {
+        SyncOutcome::Page(page) => page,
         SyncOutcome::Unchanged => {
-            let mut response = StatusCode::NOT_MODIFIED.into_response();
-            if let Some(tag) = cursor_tag(&b64url::encode(&since.to_cursor_bytes()))? {
-                response.headers_mut().insert(header::ETAG, tag);
-            }
-            Ok(response)
-        }
-        SyncOutcome::Page(page) => {
-            let cursor = b64url::encode(&page.next.to_cursor_bytes());
-            let more = page.more;
-            let tag = cursor_tag(&cursor)?;
-            // The collection of each item of a space, which a reader needs to find its key.
-            let space_items: Vec<ItemId> = page
-                .items
-                .iter()
-                .filter(|i| matches!(i.owner, Owner::Space(_)))
-                .map(|i| i.id)
-                .collect();
-            let collections: BTreeMap<ItemId, CollectionId> = if space_items.is_empty() {
-                BTreeMap::new()
-            } else {
-                env.spaces
-                    .item_collections(&space_items)
-                    .await
-                    .map_err(SpacesError::from)?
-                    .into_iter()
-                    .collect()
-            };
-            let items: Vec<ItemDto> = page
-                .items
-                .iter()
-                .map(|i| {
-                    ItemDto::from_item(i)
-                        .in_collection(collections.get(&i.id).copied())
-                        .held(page.held.contains(&i.id))
-                })
-                .collect();
-            // Listed on the last page, once, so a device that has just synced a head sees what
-            // sits beside it.
-            let siblings = match view {
-                Some(view) if !more => {
-                    let taken = (items.as_slice(), cursor.as_str());
-                    siblings_for(env, &*view, caller.actor().user, taken).await?
+            let newest = match &view {
+                Some(view) => {
+                    newest_note(&view.changes_not_kept(user).await.map_err(AppError::from)?)
                 }
-                _ => Vec::new(),
+                None => 0,
             };
-            let mut response = Json(SyncResponse {
-                items,
-                cursor,
-                more,
-                siblings,
-            })
-            .into_response();
-            if !more && let Some(tag) = tag {
-                response.headers_mut().insert(header::ETAG, tag);
+            if newest <= told {
+                let mut response = StatusCode::NOT_MODIFIED.into_response();
+                if let Some(tag) = cursor_tag(&write_cursor(&since, told))? {
+                    response.headers_mut().insert(header::ETAG, tag);
+                }
+                return Ok(response);
             }
-            Ok(response)
+            // A change was noted as not kept since the cursor was given: answered with a page
+            // that holds no item.
+            SyncPage {
+                items: Vec::new(),
+                held: BTreeSet::new(),
+                next: since,
+                more: false,
+            }
         }
+    };
+    let more = page.more;
+    // Listed on the last page, once; the cursor then says up to when.
+    let changes = match &view {
+        Some(view) if !more => view.changes_not_kept(user).await.map_err(AppError::from)?,
+        _ => Vec::new(),
+    };
+    let cursor = write_cursor(&page.next, newest_note(&changes));
+    let tag = cursor_tag(&cursor)?;
+    // The collection of each item of a space, which a reader needs to find its key.
+    let space_items: Vec<ItemId> = page
+        .items
+        .iter()
+        .filter(|i| matches!(i.owner, Owner::Space(_)))
+        .map(|i| i.id)
+        .collect();
+    let collections: BTreeMap<ItemId, CollectionId> = if space_items.is_empty() {
+        BTreeMap::new()
+    } else {
+        env.spaces
+            .item_collections(&space_items)
+            .await
+            .map_err(SpacesError::from)?
+            .into_iter()
+            .collect()
+    };
+    let items: Vec<ItemDto> = page
+        .items
+        .iter()
+        .map(|i| {
+            ItemDto::from_item(i)
+                .in_collection(collections.get(&i.id).copied())
+                .held(page.held.contains(&i.id))
+        })
+        .collect();
+    // Listed on the last page, once, so a device that has just synced a head sees what sits
+    // beside it.
+    let siblings = match view {
+        Some(view) if !more => {
+            let taken = (items.as_slice(), cursor.as_str());
+            siblings_for(env, &*view, user, taken).await?
+        }
+        _ => Vec::new(),
+    };
+    let not_kept = NotKeptDto::by_server(&changes);
+    let mut response = Json(SyncResponse {
+        items,
+        cursor,
+        more,
+        siblings,
+        not_kept,
+    })
+    .into_response();
+    if !more && let Some(tag) = tag {
+        response.headers_mut().insert(header::ETAG, tag);
     }
+    Ok(response)
 }
 
 /// The siblings of everything the account syncs: its own vault and each space it is confirmed in.

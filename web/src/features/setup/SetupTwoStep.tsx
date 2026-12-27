@@ -7,9 +7,12 @@ import type { Proof } from '@/api/twoStep';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { TextInput } from '@/features/account/controls';
+import { gatedPasskeyDeps } from '@/features/account/keyGate';
 import { WrongPasswordError } from '@/features/account/profileModel';
 import { wireProof } from '@/features/account/proofWire';
+import { passkeyKey } from '@/features/secretKey/browser';
 import { useRich, useT } from '@/i18n';
+import '@/i18n/account';
 import { describeError } from '@/lib/errors';
 import { PasskeyError, passkeysAvailable } from '@/lib/webauthn';
 import { ErrorText } from '@/ui/ErrorText';
@@ -29,7 +32,7 @@ const keysApi = createSecurityKeyApi(api);
 
 /** The words for a passkey that was not made; anything else is described as everywhere else. */
 function describePasskeyError(error: unknown): ReturnType<typeof describeError> {
-  if (error instanceof WrongPasswordError) return { id: 'profile.error.wrong' };
+  if (error instanceof WrongPasswordError) return { id: error.heldKey ? 'profile.error.wrongOrReplaced' : 'profile.error.wrong' };
   if (error instanceof PasskeyError) {
     return { id: error.reason === 'cancelled' ? 'security.passkeys.cancelled' : 'security.passkeys.unavailable' };
   }
@@ -103,7 +106,7 @@ export default function SetupTwoStep() {
   const [error, setError] = useState<ReturnType<typeof describeError>>();
 
   const deps = {
-    passkeys: { passkeys: passkeysApi, crypto: vaultCrypto },
+    passkeys: gatedPasskeyDeps(session.getState().userId ?? undefined, passkeysApi, vaultCrypto, () => passkeyKey(email)),
     keys: { keys: keysApi },
     totpConfirm: (code: string, proof: Proof) => api.totpConfirm(code, proof),
     proof: () => wireProof({ api, crypto: vaultCrypto }, email, { masterPassword: password }),

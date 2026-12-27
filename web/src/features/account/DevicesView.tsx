@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import type { DeviceEntryDto, KeyCopyResponse } from '@/api/devices';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { copyText } from '@/lib/clipboard';
 import { Button, IconButton } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
@@ -10,9 +11,11 @@ import { Notice } from '@/ui/Notice';
 import { RowMenu, type RowMenuItem } from '@/ui/RowMenu';
 import '@/styles/account.css';
 import { timeAgo } from '../vault/kinds';
+import { ApprovalCard, type ApprovalProof, type DeniedHere, deniedMessage } from './ApprovalCard';
 import { FingerprintCard } from './FingerprintCard';
-import { type ApprovalRow, deviceKindLabelId, deviceMenu, isKemlockApp, keepsItems } from './devicesModel';
+import { type ApprovalRow, deviceKindLabelId, deviceMenu, isKemlockApp, keepsItems, shownName } from './devicesModel';
 import type { Described } from './errors';
+import type { UiProof } from './ProofInput';
 
 export interface DevicesViewProps {
   /**
@@ -41,8 +44,17 @@ export interface DevicesViewProps {
   error?: Described | undefined;
   /** For "N seconds ago"; tests pin it. */
   now?: Date;
-  onApprove: (row: ApprovalRow) => void;
+  /** The fresh proof an approval takes; undefined where the server takes none. */
+  approvalProof?: ApprovalProof | undefined;
+  /** The switch for sign-in requests. */
+  requestsCard?: ReactNode;
+  /** This browser as the device list has it, for who approved what. */
+  current?: DeviceEntryDto | undefined;
+  /** True when the request was approved. */
+  onApprove: (row: ApprovalRow, proof?: UiProof) => Promise<boolean>;
   onDeny: (id: string) => void;
+  /** Signs a device out, and the one that approved it. Either may be this browser. */
+  onSignOutBoth: (device: DeviceEntryDto, approver: DeviceEntryDto) => void;
   /** Signs another device out. */
   onSignOut: (device: DeviceEntryDto) => void;
   /** A vault of the account may be kept on another server too, where a sign-out here may not reach. */
@@ -196,8 +208,12 @@ export function DevicesView({
   busy,
   error,
   now = new Date(),
+  approvalProof,
+  requestsCard,
+  current,
   onApprove,
   onDeny,
+  onSignOutBoth,
   onSignOut,
   elsewhere,
   onSignOutOthers,
@@ -212,6 +228,41 @@ export function DevicesView({
   /** The device about to be signed out, where other servers have to be told apart. */
   const [signingOut, setSigningOut] = useState<DeviceEntryDto | null>(null);
   const [untrusting, setUntrusting] = useState<DeviceEntryDto | null>(null);
+  const [both, setBoth] = useState<{ device: DeviceEntryDto; approver: DeviceEntryDto } | null>(null);
+  /** Requests this page denied by itself, and why: said on the page once their cards are gone. */
+  const [spent, setSpent] = useState<Readonly<Record<string, DeniedHere>>>({});
+  const spend = useCallback((id: string, why: DeniedHere) => setSpent((now) => ({ ...now, [id]: why })), []);
+  const gone = new Set(
+    Object.entries(spent)
+      .filter(([id]) => !(approvals ?? []).some((row) => row.id === id))
+      .map(([, why]) => why),
+  );
+  const known = [...(others ?? []), ...(current ? [current] : [])];
+  const approverOf = (device: DeviceEntryDto) =>
+    device.approvedBy ? known.find((other) => other.id === device.approvedBy) : undefined;
+  const nameOf = (device: DeviceEntryDto) => (device.current ? t('devices.thisBrowser.name') : device.name);
+  const approvedLine = (device: DeviceEntryDto) => {
+    if (!device.approvedBy) return null;
+    const approver = approverOf(device);
+    return (
+      <div className="hint">
+        {approver ? t('devices.approvedBy', { name: nameOf(approver) }) : t('devices.approvedByGone')}
+      </div>
+    );
+  };
+  const bothItem = (device: DeviceEntryDto): RowMenuItem[] => {
+    const approver = approverOf(device);
+    if (!approver) return [];
+    return [
+      {
+        id: 'sign-out-both',
+        label: t('devices.signOutBoth'),
+        icon: <Icon name="logout" />,
+        danger: true,
+        onAction: () => setBoth({ device, approver }),
+      },
+    ];
+  };
   const ago = (seconds: number) => timeAgo(new Date(now.getTime() - seconds * 1000).toISOString(), now);
 
   const signOutItem = (label: string, onAction: () => void): RowMenuItem => ({
@@ -270,46 +321,30 @@ export function DevicesView({
         <FingerprintCard fingerprint={ownFingerprint} hint={t('devices.fingerprint.hint')} />
       ) : null}
 
-      {(approvals ?? []).map((row) => (
-        <section className="approval" key={row.id} aria-labelledby={`h-req-${row.id}`}>
-          <div className="body">
-            <h2 id={`h-req-${row.id}`}>{t('devices.approval.title', { name: row.deviceName })}</h2>
-            <p>{t('devices.approval.from', { ip: row.ip, ago: ago(row.ageSeconds) })}</p>
-            {row.phrase ? (
-              <p className="phrase" aria-label={t('devices.approval.phraseLabel')}>
-                {row.phrase}
-              </p>
-            ) : (
-              <Notice tone="warn">
-                <p>{t('devices.approval.noKey')}</p>
-              </Notice>
-            )}
-            <p className="hint">{t('devices.approval.what')}</p>
-            {!cryptoAvailable ? (
-              <Notice tone="warn">
-                <p>{t('sharing.unavailable')}</p>
-              </Notice>
-            ) : null}
-          </div>
-          <div className="actions">
-            <Button
-              isDisabled={busy}
-              aria-label={t('devices.approval.denyFor', { name: row.deviceName })}
-              onPress={() => onDeny(row.id)}
-            >
-              {t('devices.approval.deny')}
-            </Button>
-            <Button
-              variant="primary"
-              isDisabled={busy || !row.phrase || !cryptoAvailable || ownFingerprint === null}
-              aria-label={t('devices.approval.approveFor', { name: row.deviceName })}
-              onPress={() => onApprove(row)}
-            >
-              {t('devices.approval.approve')}
-            </Button>
-          </div>
-        </section>
+      {[...gone].map((why) => (
+        <Notice key={why} tone="error" live>
+          <p>{t(deniedMessage(why))}</p>
+        </Notice>
       ))}
+
+      {(approvals ?? []).map((row) => (
+        <ApprovalCard
+          key={row.id}
+          row={row}
+          // Looked at against every waiting request's words: one card could carry another's.
+          name={shownName(row.deviceName, approvals ?? [])}
+          ago={ago(row.ageSeconds)}
+          busy={busy}
+          cryptoAvailable={cryptoAvailable}
+          comparable={ownFingerprint !== null}
+          proof={approvalProof}
+          onApprove={onApprove}
+          onDeny={onDeny}
+          onSpent={spend}
+        />
+      ))}
+
+      {requestsCard}
 
       <section className="card" aria-labelledby="h-dev">
         <div className="card-head">
@@ -342,11 +377,12 @@ export function DevicesView({
               {keyCopy ? <TrustedMark since={keyCopy.createdAt} now={now} /> : null}
             </div>
             <div className="hint">{t('devices.thisBrowser.hint')}</div>
+            {current ? approvedLine(current) : null}
           </div>
           <span className="hint">{t('devices.now')}</span>
           <RowMenu
             label={t('devices.actionsFor', { name: t('devices.thisBrowser.name') })}
-            items={thisBrowserItems}
+            items={current ? [...thisBrowserItems, ...bothItem(current)] : thisBrowserItems}
             note={cannotTrustHere ? t('sharing.unavailable') : undefined}
             isDisabled={busy}
           />
@@ -402,10 +438,11 @@ export function DevicesView({
                       ? t('devices.lastSync', { ago: timeAgo(device.lastSeenAt, now) })
                       : t('devices.neverSynced')}
                   </div>
+                  {approvedLine(device)}
                 </div>
                 <RowMenu
                   label={t('devices.actionsFor', { name: device.name })}
-                  items={items}
+                  items={[...items, ...bothItem(device)]}
                   note={actions.includes('trust') ? t('devices.trust.onlyThere') : undefined}
                   isDisabled={busy}
                 />
@@ -444,6 +481,31 @@ export function DevicesView({
         }}
       >
         {signingOut && keepsItems(signingOut.kind) ? <p>{t('devices.signOut.keeps')}</p> : null}
+        {elsewhere ? <p>{t('devices.signOutOthers.otherServers')}</p> : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        isOpen={both !== null}
+        onOpenChange={(open) => {
+          if (!open) setBoth(null);
+        }}
+        title={t('devices.signOutBoth.title')}
+        confirmLabel={t('devices.signOutBoth')}
+        onConfirm={() => {
+          const chosen = both;
+          setBoth(null);
+          if (chosen) onSignOutBoth(chosen.device, chosen.approver);
+        }}
+      >
+        <p>
+          {t('devices.signOutBoth.body', {
+            device: both ? nameOf(both.device) : '',
+            approver: both ? nameOf(both.approver) : '',
+          })}
+        </p>
+        {both && (keepsItems(both.device.kind) || keepsItems(both.approver.kind)) ? (
+          <p>{t('devices.signOutOthers.keeps')}</p>
+        ) : null}
         {elsewhere ? <p>{t('devices.signOutOthers.otherServers')}</p> : null}
       </ConfirmDialog>
 

@@ -353,6 +353,29 @@ async fn a_note_is_made_listed_read_changed_and_deleted() {
 }
 
 #[tokio::test]
+async fn the_list_is_whole_without_a_limit_and_paged_with_one() {
+    let rig = Rig::signed_in().await;
+    for _ in 0..20 {
+        rig.make(rig.note_body(json!({}))).await;
+    }
+    let all = rig.call("GET", "/kem/v1/sends", None).await;
+    assert_eq!(all.status, StatusCode::OK);
+    assert_eq!(all.json().as_array().map(Vec::len), Some(20));
+
+    let first = rig.call("GET", "/kem/v1/sends?limit=15", None).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    assert_eq!(first.json()["sends"].as_array().map(Vec::len), Some(15));
+    let next = first.json()["next"].as_str().expect("more").to_owned();
+    let uri = format!("/kem/v1/sends?limit=15&after={next}");
+    let last = rig.call("GET", &uri, None).await;
+    assert_eq!(last.json()["sends"].as_array().map(Vec::len), Some(5));
+    assert_eq!(last.json()["next"], Value::Null);
+
+    let bad = rig.call("GET", "/kem/v1/sends?limit=0", None).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn removing_a_password_and_asking_for_both_is_refused() {
     let rig = Rig::signed_in().await;
     let made = rig
@@ -719,6 +742,60 @@ async fn a_password_is_asked_for_and_checked() {
         )
         .await;
     assert_eq!(owner_view.json()["accessCount"], 1);
+}
+
+#[tokio::test]
+async fn a_format_2_send_s_password_changes_only_with_new_content() {
+    let rig = Rig::signed_in().await;
+    let made = rig
+        .make(rig.note_body(json!({"password": b64(&PROOF), "format": 2})))
+        .await;
+    assert_eq!(made["format"], 2);
+    let id = made["id"].as_str().expect("id");
+    let access = made["accessId"].as_str().expect("an access id");
+    let recipient = rig.recipient();
+    let none = open(&recipient, access, None).await;
+    assert_eq!(none.json()["format"], 2);
+    let right = open(&recipient, access, Some(&PROOF)).await;
+    assert_eq!(right.json()["format"], 2);
+
+    let path = format!("/kem/v1/sends/{id}");
+    let change = |extra: serde_json::Value| {
+        let mut body = json!({"meta": made["meta"], "deletionAt": made["deletionAt"]});
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key.as_str()] = value.clone();
+        }
+        body
+    };
+    for refused in [
+        json!({"removePassword": true}),
+        json!({"removePassword": true, "payload": b64(&[4; 60])}),
+        json!({"removePassword": true, "format": 1}),
+        json!({"format": 1}),
+    ] {
+        let reply = rig.call("PUT", &path, Some(change(refused))).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
+    // The content alone can be edited.
+    let edited = rig
+        .call(
+            "PUT",
+            &path,
+            Some(change(json!({"payload": b64(&[5; 60])}))),
+        )
+        .await;
+    assert_eq!(edited.json()["format"], 2, "{:?}", edited.json());
+    let removed = rig
+        .call(
+            "PUT",
+            &path,
+            Some(change(
+                json!({"removePassword": true, "format": 1, "payload": b64(&[4; 60])}),
+            )),
+        )
+        .await;
+    assert_eq!(removed.json()["format"], 1, "{:?}", removed.json());
+    assert_eq!(removed.json()["hasPassword"], false);
 }
 
 #[tokio::test]
@@ -1152,4 +1229,39 @@ async fn a_replica_changes_the_sends_made_on_it_but_not_its_copies() {
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json());
     let deleted = rig.call("DELETE", &uri, None).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_text_send_cannot_be_edited_past_the_limit_and_a_repeat_is_not_counted_again() {
+    let rig = Rig::signed_in().await;
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(100),
+        });
+    let body = rig.note_body(json!({}));
+    let id = body["id"].as_str().expect("an id").to_owned();
+    rig.make(body.clone()).await;
+
+    // Asked for again, as after a lost answer: it is not refused for want of room.
+    rig.app.api.live.set_storage_low(true);
+    let again = rig.call("POST", "/kem/v1/sends", Some(body)).await;
+    assert_ne!(again.status, StatusCode::INSUFFICIENT_STORAGE);
+    rig.app.api.live.set_storage_low(false);
+
+    let edit = |payload: usize| {
+        json!({
+            "meta": b64(&[1; 40]),
+            "payload": b64(&vec![3; payload]),
+            "disabled": false,
+            "deletionAt": rig.deletion(),
+        })
+    };
+    let uri = format!("/kem/v1/sends/{id}");
+    let refused = rig.call("PUT", &uri, Some(edit(400))).await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+    let taken = rig.call("PUT", &uri, Some(edit(60))).await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
 }

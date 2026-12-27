@@ -2,16 +2,18 @@
 import { createBundlesApi } from '@/api/bundles';
 import { createManifestsApi } from '@/api/manifests';
 import { onLeaving } from '@/app/forget';
-import { api, session } from '@/app/services';
+import { api, queryClient, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { checkSpaceChain } from '@/features/spaces/chain';
 import { bundlePinStore, manifestHooks, spaceDeps } from '@/features/spaces/deps';
+import { vaultStore } from '@/features/vault/vault';
 import { spaceWritesHeld } from '@/spaces/holds';
 import { createBundleHistory } from './bundleHistory';
+import type { Manifest, ManifestEntry } from './format';
 import { type ManifestKeeper, createManifestKeeper } from './keeper';
 import { browserRecordStore } from './records';
 import { createSpaceSigner } from './spaceSigner';
-import { type WriteVerdict, createWriteChecker } from './writes';
+import { createWriteChecker, writeVerdicts } from './writes';
 
 const accountId = () => session.getState().userId;
 
@@ -36,8 +38,22 @@ export async function spaceHeld(space: string): Promise<boolean> {
   return trust === undefined || trust.kind === 'unverified' || spaceWritesHeld(space);
 }
 
+/** `VaultDeps.vouches`: whether an accepted list's word counts for a copy in `collection`. */
+export function listVouches(list: Manifest, collection?: string, entry?: ManifestEntry): Promise<boolean> {
+  return manifestKeeper.listVouches(list, collection, entry);
+}
+
 export const manifestKeeper: ManifestKeeper = createManifestKeeper({
   held: spaceHeld,
+  shown: () => {
+    // What the vault holds back it says itself.
+    const waiting = new Set([...vaultStore.waiting.values()].map((dto) => dto.owner));
+    const owners = [...vaultStore.items.values(), ...vaultStore.unopened.values()].map((item) => item.owner);
+    return [...new Set(owners)].filter((owner) => owner.startsWith('space:') && !waiting.has(owner));
+  },
+  // Once the sync under way, which a new one would only join, is over (the key is `vaultKey`).
+  syncAgain: () =>
+    void setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['vault'], refetchType: 'all' }), 0),
   api: createManifestsApi(api),
   crypto: vaultCrypto,
   records: browserRecordStore(typeof indexedDB === 'undefined' ? undefined : indexedDB, spaceDeps.crypto),
@@ -89,13 +105,7 @@ manifestHooks.published = async () => {
   await manifestKeeper.settled();
   return manifestKeeper.flush();
 };
-manifestHooks.writeVerdicts = async (items, from) => {
-  // Looked up afresh: a member taken out a moment ago must not pass on an answer from before.
-  writeChecker.beginSync();
-  const verdicts: Array<WriteVerdict | undefined> = [];
-  for (const [i, item] of items.entries()) verdicts.push(await writeChecker.verdict(item, from?.[i]));
-  return verdicts;
-};
+manifestHooks.writeVerdicts = (items, from) => writeVerdicts(writeChecker, items, from);
 // A key box its sealer signed under a key version they have since replaced is checked against that
 // version's bundle, the same way a write is.
 manifestHooks.pastBundle = (account, version) => bundleHistory.past(account, version);

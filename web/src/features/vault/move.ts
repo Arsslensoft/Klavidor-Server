@@ -38,6 +38,7 @@ import {
   isTrashed,
   saveItem,
   spaceOf,
+  assertChecked,
 } from './vault';
 
 /** Where an item goes: `user:<uuid>` for the account's own vault, or a collection of a space. */
@@ -160,6 +161,8 @@ export async function moveItem(
   // A move out deletes what is here: nothing is copied first while that can't be done.
   const from = spaceOf(item.owner);
   if (from !== null && spaceWritesHeld(from)) throw new SpaceWritesHeldError();
+  // Nor is anything made of a copy that its server has not answered for.
+  assertChecked(deps, item);
 
   if (item.owner === target.owner) {
     return saveItem(deps, store, {

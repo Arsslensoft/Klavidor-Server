@@ -4,13 +4,16 @@
 import { useState } from 'react';
 import { NetworkError } from '@/api/errors';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { describeError } from '@/lib/errors';
 import { readBytes } from '@/lib/files';
+import { MASTER_PASSWORD_MIN, NEW_PASSWORD_MESSAGES, newPasswordProblem, strengthReady } from '@/lib/passwordRule';
 import { queryClient, session } from '@/app/services';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { PasswordInput } from '@/ui/PasswordInput';
+import { StrengthMeter } from '@/ui/StrengthMeter';
 import '@/styles/tools.css';
 import { deps as vaultDeps, readBack, useVault, vaultKey } from '@/features/vault/hooks';
 import { isHiddenKind } from '@/features/vault/kinds';
@@ -199,8 +202,19 @@ export function ImportExportView({
   const [exportPassword, setExportPassword] = useState('');
   // On unless the person turns it off: a CSV that is opened in a spreadsheet should not run formulas.
   const [protectFormulas, setProtectFormulas] = useState(true);
+  const [exportProblem, setExportProblem] = useState<MessageId>();
   const exportReady =
-    included.length > 0 && (format === 'csv' || exportPassword.length >= 8) && !exportState.busy;
+    included.length > 0 && (format === 'csv' || [...exportPassword].length >= MASTER_PASSWORD_MIN) && !exportState.busy;
+  // Whoever gets the file can try passwords on it for as long as they like: the master password's rule.
+  async function startExport(more: Pick<ExportOptions, 'anyway' | 'oversize'> = {}) {
+    if (format !== 'csv') {
+      await strengthReady();
+      const problem = newPasswordProblem(exportPassword);
+      setExportProblem(problem && NEW_PASSWORD_MESSAGES[problem]);
+      if (problem) return;
+    }
+    onExport({ format, scopeIds: included, password: exportPassword, protectFormulas, ...more });
+  }
   const preview = state.preview;
   const asked = state.detected?.encrypted === true;
 
@@ -396,10 +410,19 @@ export function ImportExportView({
                   id="e-pw"
                   autoComplete="new-password"
                   value={exportPassword}
-                  onChange={(e) => setExportPassword(e.target.value)}
+                  onChange={(e) => {
+                    setExportPassword(e.target.value);
+                    setExportProblem(undefined);
+                  }}
                   placeholder={t('ph.exportPassword')}
                 />
+                <StrengthMeter password={exportPassword} />
                 <span className="hint">{t('ie.newPasswordHint')}</span>
+                {exportProblem ? (
+                  <Notice tone="error" live>
+                    <p>{t(exportProblem)}</p>
+                  </Notice>
+                ) : null}
               </div>
             ) : (
               <>
@@ -435,9 +458,7 @@ export function ImportExportView({
                 <div className="actions">
                   <Button
                     isDisabled={!exportReady}
-                    onPress={() =>
-                      onExport({ format, scopeIds: included, password: exportPassword, protectFormulas, anyway: true })
-                    }
+                    onPress={() => void startExport({ anyway: true })}
                   >
                     {t('ie.export.anyway')}
                   </Button>
@@ -451,16 +472,7 @@ export function ImportExportView({
                 <div className="actions">
                   <Button
                     isDisabled={!exportReady}
-                    onPress={() =>
-                      onExport({
-                        format,
-                        scopeIds: included,
-                        password: exportPassword,
-                        protectFormulas,
-                        anyway: true,
-                        oversize: true,
-                      })
-                    }
+                    onPress={() => void startExport({ anyway: true, oversize: true })}
                   >
                     {t('ie.export.saveAnyway')}
                   </Button>
@@ -477,9 +489,7 @@ export function ImportExportView({
               <Button
                 variant="primary"
                 isDisabled={!exportReady}
-                onPress={() =>
-                  onExport({ format, scopeIds: included, password: exportPassword, protectFormulas })
-                }
+                onPress={() => void startExport()}
               >
                 {t('ie.exportButton')}
               </Button>
@@ -684,8 +694,8 @@ export function importIntoVault(
 const NOT_TAKEN_IN = new Set(['forged', 'unsigned', 'after-removal', 'missing']);
 
 export function refusedItems(owners: ReadonlySet<string>): number {
-  const { items, unchecked = [] } = manifestKeeper.getWarning();
-  return [...items, ...unchecked].filter((finding) => {
+  const { items, unchecked = [], unconfirmed = [] } = manifestKeeper.getWarning();
+  return [...items, ...unchecked, ...unconfirmed].filter((finding) => {
     if (!owners.has(finding.owner) || !NOT_TAKEN_IN.has(finding.verdict)) return false;
     // Not one a later, accepted copy has since caught up with.
     const held = vaultStore.items.get(finding.id);

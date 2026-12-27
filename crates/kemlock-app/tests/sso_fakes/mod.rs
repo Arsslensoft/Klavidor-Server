@@ -4,7 +4,7 @@
 #![allow(dead_code, unused_imports)]
 
 use kemlock_app::ports::StoreError;
-use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange};
+use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange, RemovedIdentity};
 use kemlock_app::sso::ports::{
     GroupSync, MembershipFacts, OidcProvider, SpaceMembership, SsoIdentityRepo, SsoSettingsRepo,
     TxtLookup, VerifiedDomainRepo,
@@ -13,7 +13,7 @@ use kemlock_app::sso::{
     ClientConfig, GroupAssignment, IdentityClaims, LogoutClaims, SsoError, SsoIdentity, SsoSession,
     SsoSettings, VerifiedDomain,
 };
-use kemlock_domain::UserId;
+use kemlock_domain::{DeviceId, UserId};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use time::OffsetDateTime;
@@ -29,6 +29,9 @@ struct ReposInner {
     /// By claim token: when a re-check first missed the record.
     proofs_missing: HashMap<String, time::OffsetDateTime>,
     sessions: Vec<SsoSession>,
+    /// The removed identities, each with when its owner was last told of a try, and whether it
+    /// has been allowed again.
+    removed: Vec<(RemovedIdentity, Option<OffsetDateTime>, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -125,6 +128,94 @@ impl SsoIdentityRepo for FakeSsoRepos {
             .collect())
     }
 
+    async fn remove_identity(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> Result<Vec<DeviceId>, StoreError> {
+        let mut g = self.lock();
+        let before = g.identities.len();
+        let email = (g.identities.iter())
+            .find(|i| i.user == user && i.issuer == issuer && i.subject == subject)
+            .map(|i| i.email.clone());
+        g.identities
+            .retain(|i| !(i.user == user && i.issuer == issuer && i.subject == subject));
+        if g.identities.len() == before {
+            return Err(StoreError::NotFound);
+        }
+        g.removed
+            .retain(|(r, ..)| !(r.user == user && r.issuer == issuer && r.subject == subject));
+        g.removed.push((
+            RemovedIdentity {
+                issuer: issuer.to_owned(),
+                subject: subject.to_owned(),
+                user,
+                email: email.unwrap_or_default(),
+                removed_at: at,
+            },
+            None,
+            false,
+        ));
+        let mut devices = Vec::new();
+        g.sessions.retain(|s| {
+            let ended = s.user == user && s.issuer == issuer && s.subject == subject;
+            if ended {
+                devices.push(s.device);
+            }
+            !ended
+        });
+        Ok(devices)
+    }
+
+    async fn removed_identities(&self, user: UserId) -> Result<Vec<RemovedIdentity>, StoreError> {
+        Ok((self.lock().removed.iter())
+            .filter(|(r, _, allowed)| r.user == user && !allowed)
+            .map(|(r, ..)| r.clone())
+            .collect())
+    }
+
+    async fn allow_identity_again(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, StoreError> {
+        let mut g = self.lock();
+        let found = g.removed.iter_mut().find(|(r, _, allowed)| {
+            r.user == user && r.issuer == issuer && r.subject == subject && !allowed
+        });
+        Ok(found.map(|row| row.2 = true).is_some())
+    }
+
+    async fn removed_issuer_tried(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> Result<Option<bool>, StoreError> {
+        let mut g = self.lock();
+        if g.removed.iter().any(|(r, _, allowed)| {
+            r.user == user && r.issuer == issuer && r.subject == subject && *allowed
+        }) {
+            return Ok(None);
+        }
+        let mut tell = None;
+        for (removed, told, _) in g.removed.iter_mut() {
+            if removed.user != user || removed.issuer != issuer {
+                continue;
+            }
+            let due = told.is_none_or(|last| last <= at - time::Duration::DAY);
+            if due {
+                *told = Some(at);
+            }
+            tell = Some(tell == Some(true) || due);
+        }
+        Ok(tell)
+    }
+
     async fn touch_identity(
         &self,
         issuer: &str,
@@ -149,6 +240,13 @@ impl SsoIdentityRepo for FakeSsoRepos {
 
     async fn record_sso_session(&self, session: &SsoSession) -> Result<(), StoreError> {
         let mut g = self.lock();
+        // As the store: the identity allowed again has signed in, so its removal is settled.
+        g.removed.retain(|(r, _, allowed)| {
+            !(*allowed
+                && r.user == session.user
+                && r.issuer == session.issuer
+                && r.subject == session.subject)
+        });
         g.sessions.retain(|s| s.device != session.device);
         g.sessions.push(session.clone());
         Ok(())

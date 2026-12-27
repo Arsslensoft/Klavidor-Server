@@ -521,13 +521,15 @@ async fn a_new_password_signs_in_and_the_old_one_does_not() {
     assert_eq!(shown.status, StatusCode::OK);
     assert!(actions(&rig).contains(&"account.password_changed"));
     // The account's address was told, and nothing else was mailed.
+    // The mail goes out behind the answer.
+    rig.app.api.background.drain().await;
     assert!(rig.mailbox.told_password(EMAIL, false));
     assert_eq!(rig.mailbox.links(), 0);
     // The same proof can't be used twice.
     let again = sam
         .call("PUT", "/kem/v1/account/password", Some(body))
         .await;
-    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{:?}", again.json());
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{:?}", again.json());
 }
 
 #[tokio::test]
@@ -550,6 +552,8 @@ async fn a_password_change_that_says_nothing_signs_the_other_devices_out() {
         "the stamp was replaced, so this device got new tokens: {:?}",
         changed.body
     );
+    // The mail goes out behind the answer.
+    rig.app.api.background.drain().await;
     assert!(rig.mailbox.told_password(EMAIL, true));
     // The others are told to look, so they close at once.
     assert!(nudges.try_recv().is_ok());
@@ -593,6 +597,8 @@ async fn the_password_stays_when_the_old_one_is_wrong_or_the_records_are_bad() {
 
     assert!(rig.signs_in(EMAIL, &PASSWORD).await);
     assert!(!rig.signs_in(EMAIL, &NEW_PASSWORD).await);
+    // The mail goes out behind the answer.
+    rig.app.api.background.drain().await;
     assert!(!rig.mailbox.told_password(EMAIL, false));
 }
 
@@ -724,6 +730,8 @@ async fn signing_the_other_devices_out_keeps_the_device_that_asked() {
     assert_eq!(mine.status, StatusCode::OK, "{:?}", mine.json());
     let rotated = refresh(&sam.client, &renewed.refresh_token).await;
     assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.json());
+    // The mail goes out behind the answer.
+    rig.app.api.background.drain().await;
     assert!(rig.mailbox.told_password(EMAIL, true));
 }
 
@@ -829,7 +837,7 @@ async fn with_a_second_step_on_changing_the_password_asks_its_proof_beside_the_p
         .await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
@@ -848,7 +856,7 @@ async fn with_a_second_step_on_changing_the_password_asks_its_proof_beside_the_p
     let again = sam
         .call("PUT", "/kem/v1/account/password", Some(good))
         .await;
-    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{:?}", again.json());
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{:?}", again.json());
 }
 
 #[tokio::test]
@@ -873,7 +881,7 @@ async fn with_a_second_step_on_changing_the_address_asks_its_proof_too() {
     let refused = sam.call("POST", "/kem/v1/account/email", Some(wrong)).await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
@@ -1609,10 +1617,11 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
     let refused = sam.call("POST", first, Some(signed_by(&other))).await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
+    assert_eq!(refused.problem(), "proof-refused");
 
     // Nothing of what is stored can be changed under the signature.
     let flipped = |bytes: &[u8]| {
@@ -1629,7 +1638,6 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
         ("kdf", Some("iterations"), json!(4)),
         ("kdf", Some("parallelism"), json!(5)),
         ("secretKeyVersion", None, json!(1)),
-        ("authProtocolVersion", None, json!(2)),
     ];
     for (field, inner, value) in changes {
         let mut body = signed_by(&key);
@@ -1646,6 +1654,11 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
             "{field} {inner:?}: {problem}"
         );
     }
+    // The other sign-in method is refused before the signature is looked at.
+    let mut body = signed_by(&key);
+    body["authProtocolVersion"] = json!(2);
+    let refused = sam.call("POST", first, Some(body)).await;
+    assert_eq!(refused.problem(), "opaque2-not-offered");
     // A version left out is signed as what the account has: one that came back with a Secret Key
     // keeps it, so the same signature no longer says what would be stored.
     rig.app
@@ -1660,12 +1673,7 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
         .await
         .expect("a Secret Key");
     let refused = sam.call("POST", first, Some(signed_by(&key))).await;
-    assert_eq!(
-        refused.status,
-        StatusCode::BAD_REQUEST,
-        "{:?}",
-        refused.json()
-    );
+    assert_eq!(refused.problem(), "proof-refused");
     rig.app
         .store
         .set_resilience(sam.id, UserResilience::default())
@@ -1676,4 +1684,154 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
     assert_eq!(set.status, StatusCode::NO_CONTENT, "{:?}", set.json());
     let after = rig.app.store.user(sam.id).expect("the account");
     assert!(after.opaque_record.is_some());
+}
+
+#[tokio::test]
+async fn a_refused_name_leaves_the_proof_unspent() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    let patch = async |body: Value| {
+        sam.call("PATCH", "/kem/v1/account/profile", Some(body))
+            .await
+    };
+    let off = patch(json!({"allowDeviceRequests": false})).await;
+    assert_eq!(off.status, StatusCode::OK, "{:?}", off.json());
+
+    let proof = common::password_proof(&sam.client, &sam.email).await;
+    let refused = patch(json!({
+        "allowDeviceRequests": true,
+        "name": "a\nb",
+        "proof": proof,
+    }))
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.json()
+    );
+    let on = patch(json!({"allowDeviceRequests": true, "proof": proof})).await;
+    assert_eq!(on.status, StatusCode::OK, "{:?}", on.json());
+}
+
+#[tokio::test]
+async fn asking_for_the_switch_in_force_writes_and_tells_nothing() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    // Both are on already. No proof is asked, because nothing is written: such a request can't
+    // put back a switch another request has just turned off.
+    let same = sam
+        .call(
+            "PATCH",
+            "/kem/v1/account/profile",
+            Some(json!({"allowWebVault": true, "allowDeviceRequests": true})),
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{:?}", same.json());
+    let changed = |rig: &Rig| {
+        let events = rig.app.store.events();
+        (events.iter())
+            .filter(|e| {
+                e.action == "account.web_vault_policy_changed"
+                    || e.action == "account.sign_in_requests_changed"
+            })
+            .count()
+    };
+    assert_eq!(changed(&rig), 0);
+    assert!(
+        !(rig.mailbox.0.lock().expect("the lock").iter())
+            .any(|notice| matches!(notice, Notice::SecurityChange(_)))
+    );
+
+    // Turning one off is a change, said once.
+    for _ in 0..2 {
+        let off = sam
+            .call(
+                "PATCH",
+                "/kem/v1/account/profile",
+                Some(json!({"allowDeviceRequests": false})),
+            )
+            .await;
+        assert_eq!(off.status, StatusCode::OK, "{:?}", off.json());
+    }
+    assert_eq!(changed(&rig), 1);
+
+    // Turning it on again takes more than the session.
+    let patch = async |body: Value| {
+        sam.call("PATCH", "/kem/v1/account/profile", Some(body))
+            .await
+    };
+    let bare = patch(json!({"allowDeviceRequests": true})).await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "proof-required");
+    assert_eq!(changed(&rig), 1);
+    let proof = common::password_proof(&sam.client, &sam.email).await;
+    let on = patch(json!({"allowDeviceRequests": true, "proof": proof})).await;
+    assert_eq!(on.status, StatusCode::OK, "{:?}", on.json());
+    assert_eq!(on.json()["allowDeviceRequests"], true);
+    assert_eq!(changed(&rig), 2);
+}
+
+#[tokio::test]
+async fn a_first_secret_key_copy_is_stored_once_and_the_owner_is_told() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    rig.app
+        .store
+        .set_resilience(
+            sam.id,
+            UserResilience {
+                secret_key_version: 2,
+                ..UserResilience::default()
+            },
+        )
+        .await
+        .expect("an account with a Secret Key");
+    let told = |rig: &Rig| {
+        (rig.mailbox.0.lock().expect("the lock").iter())
+            .filter(|notice| matches!(notice, Notice::SecurityChange(_)))
+            .count()
+    };
+    let put = async |sealed: u8| {
+        sam.call(
+            "PUT",
+            "/kem/v1/account/secret-key",
+            Some(json!({"sealedSecretKey": b64(&[sealed; 60]), "keyVersion": 1})),
+        )
+        .await
+    };
+    for _ in 0..2 {
+        let stored = put(7).await;
+        assert_eq!(stored.status, StatusCode::NO_CONTENT, "{:?}", stored.json());
+    }
+    assert_eq!(told(&rig), 1);
+    let replaced = put(8).await;
+    assert_eq!(
+        replaced.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        replaced.json()
+    );
+    assert_eq!(replaced.problem(), "proof-required");
+    assert_eq!(told(&rig), 1);
+}
+
+#[tokio::test]
+async fn an_account_made_and_a_password_changed_leave_no_start_counted() {
+    use kemlock_app::second_step_guard::{START_WINDOW_SECS, SecondStepGuard};
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    let body = sam.password_body(false).await;
+    let changed = sam
+        .call("PUT", "/kem/v1/account/password", Some(body))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    // A ceiling of none: the account would be listed for one unfinished start.
+    let counted = rig
+        .app
+        .store
+        .take_start_alerts(0, rig.app.now(), START_WINDOW_SECS)
+        .await
+        .expect("the counts are read");
+    assert!(counted.is_empty(), "{counted:?}");
 }

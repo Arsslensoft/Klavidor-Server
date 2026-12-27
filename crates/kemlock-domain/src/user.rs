@@ -2,6 +2,7 @@
 
 use crate::ids::UserId;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -14,6 +15,50 @@ pub struct Email(String);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not an email address")]
 pub struct EmailError;
+
+/// The domain of the address a server stores a copy of an account under when the copy came
+/// through a space. Nobody has an address in it, and none is taken from a person or another server.
+pub const SPACE_COPY_DOMAIN: &str = "shared-space-copy.invalid";
+
+/// `text` with every address a server made up for a copy (`<32 hex>@` or `moving-<32 hex>@`
+/// [`SPACE_COPY_DOMAIN`]) replaced by `with`. Such an address says nothing to anyone, so nothing
+/// a person or a client reads carries one.
+pub fn hide_set_aside<'a>(text: &'a str, with: &str) -> Cow<'a, str> {
+    if !text.contains(SPACE_COPY_DOMAIN) {
+        return Cow::Borrowed(text);
+    }
+    let at = format!("@{SPACE_COPY_DOMAIN}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(end) = rest.find(&at) {
+        let after = end + at.len();
+        match set_aside_start(&rest.as_bytes()[..end]) {
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                out.push_str(with);
+            }
+            None => out.push_str(&rest[..after]),
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Where the local part of a made-up address starts, when `before` ends with one. What it matches
+/// is ASCII, so the index is a character boundary.
+fn set_aside_start(before: &[u8]) -> Option<usize> {
+    let start = before.len().checked_sub(32)?;
+    if !before[start..].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let moving = b"moving-";
+    Some(if before[..start].ends_with(moving) {
+        start - moving.len()
+    } else {
+        start
+    })
+}
 
 impl Email {
     pub const MAX_LEN: usize = 254;
@@ -30,6 +75,23 @@ impl Email {
             })
             && s.matches('@').count() == 1;
         if valid { Ok(Email(s)) } else { Err(EmailError) }
+    }
+
+    /// An address a person gives: well formed, and not in [`SPACE_COPY_DOMAIN`].
+    pub fn parse_new(raw: &str) -> Result<Self, EmailError> {
+        let email = Self::parse(raw)?;
+        if email.is_reserved() {
+            Err(EmailError)
+        } else {
+            Ok(email)
+        }
+    }
+
+    /// Whether the address is in [`SPACE_COPY_DOMAIN`].
+    pub fn is_reserved(&self) -> bool {
+        self.0
+            .split_once('@')
+            .is_some_and(|(_, domain)| domain == SPACE_COPY_DOMAIN)
     }
 
     pub fn as_str(&self) -> &str {
@@ -173,6 +235,34 @@ impl Default for UserResilience {
     }
 }
 
+/// Length of a sealed copy of a Secret Key: a 12-byte nonce, the 32 bytes and a 16-byte tag.
+pub const SEALED_SECRET_KEY_LEN: usize = 60;
+
+/// The account's Secret Key, sealed by a client under the user key for the person's other
+/// devices, and the key version it was sealed for. The server can't open it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretKeyCopy {
+    pub sealed: Vec<u8>,
+    pub key_version: u32,
+}
+
+impl std::fmt::Debug for SecretKeyCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKeyCopy")
+            .field("key_version", &self.key_version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a write of new sign-in records does with the stored [`SecretKeyCopy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyChange {
+    Keep,
+    Set(SecretKeyCopy),
+    /// The stored copy is of a Secret Key the account no longer uses.
+    Drop,
+}
+
 /// Lifecycle state of a server OPRF `ServerSetup` epoch (`resilience-spec.md`, Pillar 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -220,6 +310,33 @@ mod tests {
             Email::parse("  Ada@Example.COM ").map(|e| e.0),
             Ok("ada@example.com".to_owned())
         );
+    }
+
+    #[test]
+    fn nobody_gives_an_address_in_the_space_copy_domain() {
+        let stored = format!("0123@{SPACE_COPY_DOMAIN}");
+        assert!(Email::parse(&stored).is_ok_and(|e| e.is_reserved()));
+        assert_eq!(Email::parse_new(&stored), Err(EmailError));
+        assert_eq!(
+            Email::parse_new(&format!("ada@{}", SPACE_COPY_DOMAIN.to_uppercase())),
+            Err(EmailError)
+        );
+        assert!(Email::parse_new("ada@example.com").is_ok());
+    }
+
+    #[test]
+    fn a_made_up_address_is_hidden_wherever_it_stands() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let body = format!(
+            r#"{{"email":"{id}@{SPACE_COPY_DOMAIN}","by":"moving-{id}@{SPACE_COPY_DOMAIN}","own":"ada@example.com"}}"#
+        );
+        assert_eq!(
+            hide_set_aside(&body, ""),
+            r#"{"email":"","by":"","own":"ada@example.com"}"#
+        );
+        // The domain named on its own is no address.
+        let text = format!("addresses in @{SPACE_COPY_DOMAIN} are refused");
+        assert_eq!(hide_set_aside(&text, ""), text);
     }
 
     #[test]

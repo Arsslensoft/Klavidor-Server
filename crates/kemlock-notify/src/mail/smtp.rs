@@ -221,6 +221,9 @@ impl SmtpMailer {
 impl Mailer for SmtpMailer {
     fn send(&self, mail: Mail) -> BoxFuture<'_, Result<(), MailError>> {
         Box::pin(async move {
+            let Some(mail) = mail.without_set_aside() else {
+                return Ok(());
+            };
             let message = self.message(&mail)?;
             self.transport
                 .send(message)

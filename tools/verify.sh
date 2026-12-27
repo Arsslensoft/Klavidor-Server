@@ -15,7 +15,9 @@
 #     Dockerfile;
 #   - SOURCE_DATE_EPOCH, the tag's commit time, for the web bundle;
 #   - KEMLOCK_GIT_COMMIT, the tag's commit, which the binary reports as the commit of its source;
-#   - --no-cache, so nothing comes from a layer you did not build.
+#   - --no-cache, so nothing comes from a layer you did not build;
+#   - the web vault's signature from the release's assets (docs/web-integrity.md): the one thing
+#     in the binaries that cannot be rebuilt, since only the release holds the keys.
 # It needs docker with buildx, git, curl, tar and sha256sum. Pass --keep to keep the work folder.
 set -euo pipefail
 
@@ -29,7 +31,7 @@ mode="archive"
 source_dir=""
 keep=0
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "verify: $*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
@@ -87,11 +89,30 @@ fi
 epoch="$(git -C "$src" log -1 --format=%ct)"
 echo "verify: $tag at $(git -C "$src" rev-parse --short HEAD), SOURCE_DATE_EPOCH=$epoch, $platform"
 
-# 2. Rebuild the binaries with the release's Dockerfile, from nothing cached.
+# 2. Rebuild the binaries with the release's Dockerfile, from nothing cached. The web vault first, so
+# that the release's signature, when it has one, can be put beside it as release.yml does.
+commit="$(git -C "$src" rev-parse HEAD)"
+context=()
+if grep -q 'COPY --from=web-out' "$src/docker/Dockerfile"; then
+  docker buildx build --quiet --no-cache --pull \
+    -f "$src/docker/Dockerfile" --target web-out \
+    --build-arg SOURCE_DATE_EPOCH="$epoch" \
+    --build-arg KEMLOCK_GIT_COMMIT="$commit" \
+    --output "type=local,dest=$work/web" "$src" >/dev/null
+  # 404 for an unsigned release; anything else that goes wrong stops here.
+  status="$(curl -sSL -o "$work/web-manifest.sig.json" -w '%{http_code}' "$RELEASES/$tag/web-manifest.sig.json")"
+  case "$status" in
+    200) cp "$work/web-manifest.sig.json" "$work/web/" ;;
+    404) echo "verify: $tag has no web vault signature" ;;
+    *) die "could not ask for the web vault signature of $tag (HTTP $status)" ;;
+  esac
+  context=(--build-context "web-out=$work/web")
+fi
 docker buildx build --quiet --no-cache --pull \
   -f "$src/docker/Dockerfile" --target binaries --platform "$platform" \
   --build-arg SOURCE_DATE_EPOCH="$epoch" \
-  --build-arg KEMLOCK_GIT_COMMIT="$(git -C "$src" rev-parse HEAD)" \
+  --build-arg KEMLOCK_GIT_COMMIT="$commit" \
+  ${context[@]+"${context[@]}"} \
   --output "type=local,dest=$work/rebuilt" "$src" >/dev/null
 rebuilt="$work/rebuilt"
 [ -d "$rebuilt/$dir" ] && rebuilt="$rebuilt/$dir"

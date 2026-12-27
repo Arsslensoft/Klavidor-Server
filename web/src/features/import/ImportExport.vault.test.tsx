@@ -52,6 +52,7 @@ vi.mock('@/manifest/instance', () => ({
       seen.steps.push('listed');
     },
     getWarning: () => ({ manifests: [], items: seen.findings, publishFailed: false }),
+    checking: () => false,
   },
 }));
 

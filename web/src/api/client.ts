@@ -75,7 +75,7 @@ export interface ApiDeps {
   dpop: (htm: string, htu: string, nonce?: string, accessToken?: string) => Promise<string>;
   fetch?: typeof fetch;
   now?: () => number;
-  /** Waits between the tries of a renewal. */
+  /** Waits between the tries of a renewal, and for the server's request limit to end. */
   wait?: (ms: number) => Promise<void>;
   /** Called when the refresh token no longer works: the person has to sign in again. */
   onSessionEnded?: () => void;
@@ -119,6 +119,15 @@ export function tokensFromResponse(response: TokenResponse, now: number): Tokens
   };
 }
 
+/**
+ * How long a call may take that is made while the account's keys are held (local/gate.ts): another
+ * tab's unlock waits for it, so it must end.
+ */
+export const KEYED_CALL_MS = 30_000;
+
+/** How long a page of a sync may take: one that never answers would hold back every sync after it. */
+export const SYNC_CALL_MS = 60_000;
+
 /** How long to wait before each further try of a renewal that got no answer or a server error. */
 const RENEW_AGAIN_MS = [500, 2_000];
 
@@ -138,6 +147,27 @@ function hasOneShotBody(body: unknown): boolean {
   );
 }
 
+/** The longest a call waits by itself for the server's request limit to end, and how often. */
+const LIMIT_WAIT_SECONDS = 20;
+const LIMIT_TRIES = 2;
+
+/**
+ * Seconds to wait before sending `call` again, or undefined where the person is to be told. The
+ * server refuses a device that has made too many requests in a minute before it does anything with
+ * the request, so what is read, and an item or a list that is written, can be sent again as it is.
+ * Anything else may be a limit on guesses or on mail, which nothing here may use up.
+ */
+function limitWait(call: Call, error: ApiError): number | undefined {
+  if (call.mode !== 'auth' || error.status !== 429 || error.slug !== 'rate-limited') return undefined;
+  if (call.method !== 'GET') {
+    if (!/^\/kem\/v1\/(items:batch$|items\/|manifests\/)/.test(call.path) || hasOneShotBody(call.body)) return undefined;
+    // A write with a time limit of its own is made while something waits for it: it is not drawn out.
+    if (call.timeoutMs !== undefined) return undefined;
+  }
+  const seconds = error.retryAfter;
+  return seconds !== undefined && seconds <= LIMIT_WAIT_SECONDS ? seconds : undefined;
+}
+
 async function readProblem(res: Response): Promise<ApiError> {
   let problem: ProblemBody | undefined;
   try {
@@ -155,6 +185,9 @@ export function createApi(deps: ApiDeps) {
   const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let nonce: string | undefined;
   let refreshing: Promise<Tokens> | undefined;
+  /** The first tokens of the session that renewed ones belong to. */
+  const sessions = new WeakMap<Tokens, Tokens>();
+  const sessionOf = (tokens: Tokens | undefined) => (tokens ? (sessions.get(tokens) ?? tokens) : undefined);
   /** Key replacements and password changes at work (`holdSession`): meanwhile a refused renewal ends nothing. */
   let held = 0;
 
@@ -166,7 +199,13 @@ export function createApi(deps: ApiDeps) {
 
   async function once(call: Call): Promise<Response> {
     const htu = `${deps.origin}${call.path}`;
-    const headers: Record<string, string> = { Accept: 'application/json', ...call.headers };
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      // The answers this client reads beyond the ones every client does: a refused proof told apart
+      // from a bad request or a session that is over. An older server ignores it.
+      'x-kemlock-answers': 'proof-refused',
+      ...call.headers,
+    };
     // A Uint8Array goes as it is (a file Send's bytes); anything else is JSON.
     const binary = call.body instanceof Uint8Array;
     if (call.body !== undefined && !binary) headers['Content-Type'] = 'application/json';
@@ -220,6 +259,8 @@ export function createApi(deps: ApiDeps) {
           path: `${BASE}/auth/token`,
           mode: 'proof',
           body: { grantType: 'refresh_token', refreshToken: current.refresh },
+          // Such a call may be the one that renews, and waits for this.
+          timeoutMs: KEYED_CALL_MS,
         });
       } catch (error) {
         const pause = RENEW_AGAIN_MS[attempt];
@@ -247,6 +288,8 @@ export function createApi(deps: ApiDeps) {
         if (deps.tokens.get() !== current) {
           throw new ApiError(401, undefined, 'The session has ended');
         }
+        // Renewed tokens are the same session's.
+        sessions.set(tokens, sessions.get(current) ?? current);
         deps.tokens.set(tokens);
         return tokens;
       } catch (error) {
@@ -259,7 +302,7 @@ export function createApi(deps: ApiDeps) {
     return refreshing;
   }
 
-  /** `once`, plus the nonce retry and (for authenticated calls) one token refresh. */
+  /** `once`, plus the nonce retry, the request limit's wait and (for authenticated calls) one token refresh. */
   async function run(call: Call): Promise<Response> {
     if (call.mode === 'auth') {
       const tokens = deps.tokens.get();
@@ -267,12 +310,22 @@ export function createApi(deps: ApiDeps) {
     }
     let refreshed = false;
     let nonceRetried = false;
+    let limited = 0;
     for (;;) {
       const res = await once(call);
       if (res.ok || (call.allowNotModified && res.status === 304)) return res;
       const error = await readProblem(res);
       if (error.slug === 'use-dpop-nonce' && call.mode !== 'public' && !nonceRetried) {
         nonceRetried = true;
+        continue;
+      }
+      const pause = limitWait(call, error);
+      if (pause !== undefined && limited < LIMIT_TRIES) {
+        limited += 1;
+        const session = sessionOf(deps.tokens.get());
+        await wait(pause * 1000);
+        // Signed out meanwhile, or signed in anew: nothing of the old session is sent.
+        if (session === undefined || sessionOf(deps.tokens.get()) !== session) throw error;
         continue;
       }
       // Renew only when the server refuses the access token via
@@ -514,6 +567,7 @@ export function createApi(deps: ApiDeps) {
         mode: 'auth',
         query: { since, limit },
         allowNotModified: true,
+        timeoutMs: SYNC_CALL_MS,
       });
       if (res.status === 304) return { notModified: true, cursor: since ?? null };
       return { notModified: false, page: (await res.json()) as SyncResponse };

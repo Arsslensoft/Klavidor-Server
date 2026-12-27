@@ -3,6 +3,7 @@
 // labels ("Card number, expiry and security code", "Private key and fingerprint") are used only when
 // the extra fields are really equal in every copy, so "the same" is never said of values that differ.
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import type { VaultItem } from '@/features/vault/vault';
 import { type DuplicateGroup, SAME_LABEL } from './detect';
 import { lacks, stable } from './mergeFill';

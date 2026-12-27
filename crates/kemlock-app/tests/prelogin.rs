@@ -2,7 +2,8 @@ mod fakes;
 
 use fakes::*;
 use kemlock_app::AppError;
-use kemlock_domain::KdfParams;
+use kemlock_app::ports::UserRepo;
+use kemlock_domain::{KdfParams, UserResilience};
 
 #[tokio::test]
 async fn a_known_account_gets_its_own_settings() {
@@ -15,6 +16,51 @@ async fn a_known_account_gets_its_own_settings() {
         .expect("prelogin works");
     // register_input's settings: the defaults with salt [4; 16].
     assert_eq!(kdf, KdfParams::new_account([4u8; 16]));
+}
+
+#[tokio::test]
+async fn an_account_with_a_secret_key_is_answered_like_an_email_with_none() {
+    let world = World::new().with_signups();
+    let user = make_user(&world, "sam@example.org").await;
+    world
+        .store
+        .set_resilience(
+            user,
+            UserResilience {
+                secret_key_version: 2,
+                opaque_epoch: 1,
+                allow_web_vault: true,
+                auth_protocol_version: 2,
+            },
+        )
+        .await
+        .expect("stored");
+    let known = world
+        .prelogin()
+        .execute_full("sam@example.org", 3)
+        .await
+        .expect("answers");
+    let unknown = world
+        .prelogin()
+        .execute_full("nobody@example.org", 3)
+        .await
+        .expect("answers");
+    assert_eq!(
+        (
+            known.secret_key_version,
+            known.auth_protocol_version,
+            known.opaque_epoch
+        ),
+        (0, 1, 3)
+    );
+    assert_eq!(
+        (
+            unknown.secret_key_version,
+            unknown.auth_protocol_version,
+            unknown.opaque_epoch
+        ),
+        (0, 1, 3)
+    );
 }
 
 #[tokio::test]

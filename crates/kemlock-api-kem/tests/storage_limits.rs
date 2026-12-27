@@ -1,0 +1,68 @@
+//! A server whose disk is almost full takes nothing new, and what is stored can still be edited
+//! and deleted.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::*;
+use kemlock_api_kem::testing::DpopSigner;
+use serde_json::Value;
+
+fn authed(session: &Session) -> Req<'_> {
+    Req {
+        access_token: Some(&session.access_token),
+        ..Req::default()
+    }
+}
+
+async fn put(client: &Client, session: &Session, item: Value, revision: Option<u64>) -> Reply {
+    let id = item["id"].as_str().expect("an id").to_owned();
+    let condition = match revision {
+        Some(r) => ("if-match", r.to_string()),
+        None => ("if-none-match", "*".to_owned()),
+    };
+    client
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                headers: vec![condition],
+                body: Some(item),
+                ..authed(session)
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_full_disk_refuses_new_items_and_keeps_edits_and_deletes() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let first = item_json(&session.user_id, &id, 1);
+    let stored = put(&client, &session, first, None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+
+    app.api.live.set_storage_low(true);
+    let new = item_json(&session.user_id, &new_item_id(), 1);
+    let refused = put(&client, &session, new.clone(), None).await;
+    assert_eq!(refused.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(refused.problem(), "server-storage-low");
+
+    let edit = item_json(&session.user_id, &id, 2);
+    let edited = put(&client, &session, edit, Some(1)).await;
+    assert_eq!(edited.status, StatusCode::OK, "{:?}", edited.json());
+    let mut gone = item_json(&session.user_id, &id, 3);
+    gone["deleted"] = Value::Bool(true);
+    gone.as_object_mut()
+        .expect("an object")
+        .remove("ciphertext");
+    gone.as_object_mut().expect("an object").remove("itemKey");
+    let deleted = put(&client, &session, gone, Some(2)).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.json());
+
+    app.api.live.set_storage_low(false);
+    let taken = put(&client, &session, new, None).await;
+    assert_eq!(taken.status, StatusCode::CREATED, "{:?}", taken.json());
+}

@@ -22,6 +22,12 @@ pub const SIGNED_WRITES_CAPABILITY: &str = "x-kemlock-signed-writes1";
 /// `docs/federation.md`, "Member accounts"). A server that doesn't refuses the whole record.
 pub const PAST_BUNDLES_CAPABILITY: &str = "x-kemlock-past-bundles1";
 
+/// What a server says when it follows an account that replaced its keys: the new wraps of its
+/// Sends, its own copies of the old ones dropped, and a version under the old keys never the head
+/// of an item (`docs/federation.md`, "Replacing the vault key"). A server that doesn't keeps the
+/// old copies.
+pub const ROTATION_CAPABILITY: &str = "x-kemlock-rotation1";
+
 /// How far past the moment an account replaced its keys a change made by a server with a slow clock
 /// may still be dated, and be taken as signed before it.
 const RETIRED_KEY_SLACK_SECS: u64 = crate::extra::WRITE_SKEW_SECS;

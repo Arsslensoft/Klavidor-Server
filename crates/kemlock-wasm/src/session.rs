@@ -30,7 +30,7 @@ use kemlock_crypto::{
     opaque::{self, ClientLogin, ClientRegistration},
     opaque2::{self, ClientLogin2, ClientRegistration2},
     owner::Owner,
-    password_wrap, private_keys,
+    password_wrap, private_keys, secret_key_copy,
     send::{self, Kind},
     sig::{SigSigningKey, SigSuite},
     sig2,
@@ -44,21 +44,42 @@ use crate::{error::Error, rotation::Pending, spaces::SpaceKeys};
 /// The key version of a new account.
 pub(crate) const FIRST_KEY_VERSION: u32 = 1;
 
-/// Argon2id settings the vault accepts, the same bounds the server enforces (`KdfParams`): a
-/// server, or a man in the middle, can't talk the client into a cheap hash or an enormous one.
-const ITERATIONS: core::ops::RangeInclusive<u32> = 2..=10;
-const MEMORY_KIB: core::ops::RangeInclusive<u32> = 16 * 1024..=1024 * 1024;
-const PARALLELISM: core::ops::RangeInclusive<u32> = 1..=16;
+/// Argon2id settings the vault accepts: a server, or a man in the middle, can't talk the client
+/// into a cheap hash or an enormous one. The floor is what every account is made with.
+const ITERATIONS: core::ops::RangeInclusive<u32> = 3..=10;
+const MEMORY_KIB: core::ops::RangeInclusive<u32> = 64 * 1024..=1024 * 1024;
+const PARALLELISM: core::ops::RangeInclusive<u32> = 4..=16;
 const MIN_SALT_LEN: usize = 16;
 const MAX_SALT_LEN: usize = 64;
+
+/// Item bodies are padded to a multiple of this many bytes before they are sealed.
+const PADDING: usize = 256;
+/// The longest item JSON a server takes under its usual limit: 1 MiB of ciphertext, less the
+/// nonce and the tag.
+const MAX_ITEM_JSON: usize = 1024 * 1024 - 28;
+
+/// The item's JSON with spaces appended up to the next multiple of 256 bytes, so a sealed item
+/// says little about what is in it (docs/crypto.md, "Padding"). Padding never takes JSON that
+/// fits the server's limit past it.
+pub(crate) fn padded(json: &str) -> Zeroizing<Vec<u8>> {
+    let mut len = json.len().div_ceil(PADDING) * PADDING;
+    if json.len() <= MAX_ITEM_JSON {
+        len = len.min(MAX_ITEM_JSON);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
+    out.extend_from_slice(json.as_bytes());
+    out.resize(len, b' ');
+    out
+}
 
 pub(crate) enum Slot {
     Master(Zeroizing<[u8; 32]>),
     Export(Zeroizing<[u8; 64]>),
     Registration(Box<ClientRegistration>),
     Login(Box<ClientLogin>),
-    /// Another account's root key, opened from an emergency-access box.
-    Root(Zeroizing<[u8; 64]>),
+    /// A root key opened from a wrap or a box, or this device's copy, with the key version the wrap
+    /// was made for when it names one: it opens the vault at that version alone.
+    Root(Zeroizing<[u8; 64]>, Option<u32>),
     /// A new device's one-time exchange key, waiting for the root key to be sealed to it
     /// (`approval.rs`).
     DeviceKey(kx1::PrivateKey),
@@ -70,6 +91,15 @@ pub(crate) enum Slot {
     Registration2(Box<ClientRegistration2>),
     /// Half-finished `opaque2` login.
     Login2(Box<ClientLogin2>),
+    /// The Argon2id output of a Send's password (`sends.rs`, format 2).
+    SendPassword(Zeroizing<[u8; 32]>),
+}
+
+/// The key pair the account had before its last rotation, kept while spaces still record it: it
+/// opens the boxes sealed to it and signs the `rekey` that moves a space to the new pair.
+pub(crate) struct PreviousKeys {
+    pub(crate) kx: kx1::PrivateKey,
+    pub(crate) sig: SigSigningKey,
 }
 
 /// An account whose keys are open.
@@ -85,6 +115,12 @@ pub(crate) struct Unlocked {
     pub(crate) private: Option<(kx1::PrivateKey, SigSigningKey)>,
     /// The space and collection keys opened or made in this unlock.
     pub(crate) spaces: SpaceKeys,
+    /// The pair from before a rotation, until the spaces have moved to the new one.
+    pub(crate) previous: Option<PreviousKeys>,
+    /// The Secret Key whose wrap opened the root key in this unlock, or that a committed rotation
+    /// wrapped it under. While there is one, no wrap is made without it, and a change of password
+    /// keeps it: another key comes with a rotation only.
+    pub(crate) secret_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// What the server stores for a new account (the register route's fields) and the fingerprint to
@@ -96,6 +132,12 @@ pub(crate) struct NewAccount {
     pub(crate) wrapped_root_key: Vec<u8>,
     pub(crate) key_version: u32,
     pub(crate) fingerprint: String,
+}
+
+/// A new account with a Secret Key, with the copy of that key the server keeps.
+pub(crate) struct NewSk2Account {
+    pub(crate) account: NewAccount,
+    pub(crate) sealed_secret_key: Vec<u8>,
 }
 
 /// An item sealed for the server.
@@ -154,10 +196,12 @@ impl Session {
         Ok(handle)
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_master(&mut self, key: [u8; 32]) -> Result<u32, Error> {
         self.insert(Slot::Master(Zeroizing::new(key)))
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_export(&mut self, key: [u8; 64]) -> Result<u32, Error> {
         self.insert(Slot::Export(Zeroizing::new(key)))
     }
@@ -188,6 +232,8 @@ impl Session {
     }
 
     /// Generates a fresh 128-bit `sk1` Secret Key, stores it in a slot, and returns `(handle, formatted)`.
+    /// Tests only: no account gets one any more, and the ones that have one import it.
+    #[cfg(test)]
     pub(crate) fn secret_key_generate(&mut self) -> Result<(u32, String), Error> {
         let key = ClientSecretKey::generate();
         let formatted = key.format();
@@ -216,7 +262,7 @@ impl Session {
         let pk = self.master(password_key)?;
         let sk = self.secret_key(secret_key)?;
         let auth = password_wrap::auth_secret_v2(&pk, sk.as_bytes(), salt)?;
-        self.insert_master(auth)
+        self.insert(Slot::Master(auth))
     }
 
     pub(crate) fn insert_secret_key_v2(&mut self, key: ClientSecretKeyV2) -> Result<u32, Error> {
@@ -244,6 +290,108 @@ impl Session {
         self.insert_secret_key_v2(key)
     }
 
+    /// The Secret Key behind `handle` as its `KL2-...` text, for the emergency sheet and the
+    /// device's own protected storage.
+    pub(crate) fn secret_key_v2_format(&self, handle: u32) -> Result<String, Error> {
+        Ok(self.secret_key_v2(handle)?.format())
+    }
+
+    /// Whether two handles hold the same Secret Key.
+    pub(crate) fn secret_key_v2_equals(&self, a: u32, b: u32) -> Result<bool, Error> {
+        let a = self.secret_key_v2(a)?;
+        let b = self.secret_key_v2(b)?;
+        Ok(a.as_bytes() == b.as_bytes())
+    }
+
+    /// The open account's copy of the Secret Key for the server to keep, so the person's other
+    /// devices get it once they open the account: `(sealed, key version)`.
+    pub(crate) fn secret_key_copy_seal(&self, secret_key: u32) -> Result<(Vec<u8>, u32), Error> {
+        let unlocked = self.unlocked()?;
+        let sk = self.secret_key_v2(secret_key)?;
+        let sealed = secret_key_copy::seal(
+            &unlocked.root,
+            &sk,
+            &unlocked.account_id,
+            unlocked.key_version,
+        )?;
+        Ok((sealed, unlocked.key_version))
+    }
+
+    /// Opens the server's copy of the Secret Key under the open account and keeps it behind a new
+    /// handle. Fails for another account or key version and for any altered byte.
+    pub(crate) fn secret_key_copy_open(&mut self, sealed: &[u8]) -> Result<u32, Error> {
+        let unlocked = self.unlocked()?;
+        let sk = secret_key_copy::open(
+            &unlocked.root,
+            sealed,
+            &unlocked.account_id,
+            unlocked.key_version,
+        )?;
+        self.insert_secret_key_v2(sk)
+    }
+
+    /// Opens the pair the account had before its last rotation, as the server keeps it sealed
+    /// under the current user key, so this device can move the spaces too. Returns that pair's key
+    /// version and fingerprint.
+    pub(crate) fn previous_keys_open(
+        &mut self,
+        sealed: &[u8],
+        key_version: u32,
+    ) -> Result<(u32, String), Error> {
+        let unlocked = self.unlocked_mut()?;
+        if key_version >= unlocked.key_version {
+            return Err(Error::Invalid);
+        }
+        let (kx, sig) = private_keys::open(
+            &unlocked.root.user_key()?,
+            sealed,
+            &unlocked.account_id,
+            key_version,
+        )?;
+        let bundle = Bundle {
+            account_id: unlocked.account_id,
+            key_version,
+            kx1_public: kx.public_key()?,
+            sig_public: sig.public_key()?,
+        };
+        let fingerprint = bundle.fingerprint_text();
+        unlocked.previous = Some(PreviousKeys { kx, sig });
+        Ok((key_version, fingerprint))
+    }
+
+    /// Drops the pair from before the rotation: the spaces have moved.
+    pub(crate) fn previous_keys_forget(&mut self) {
+        if let Some(unlocked) = self.unlocked.as_mut() {
+            unlocked.previous = None;
+        }
+    }
+
+    /// The account's current `kx1` public key, to seal a space's keys to itself after a rotation.
+    pub(crate) fn own_exchange_key(&self) -> Result<Vec<u8>, Error> {
+        let (kx_private, _) = self.unlocked()?.private.as_ref().ok_or(Error::Locked)?;
+        Ok(kx_private.public_key()?.as_bytes().to_vec())
+    }
+
+    /// Runs Argon2id over a Send's password once and keeps the output behind a handle, which the
+    /// format 2 calls take.
+    pub(crate) fn send_password_key(
+        &mut self,
+        send_id: &[u8; 16],
+        link_key: &SecretKey,
+        password: &str,
+    ) -> Result<u32, Error> {
+        let key = send::password_proof(link_key, send_id, password)?;
+        self.insert(Slot::SendPassword(key))
+    }
+
+    /// The password key behind a Send password handle.
+    pub(crate) fn send_password(&self, handle: u32) -> Result<Zeroizing<[u8; 32]>, Error> {
+        match self.slots.get(&handle) {
+            Some(Slot::SendPassword(key)) => Ok(Zeroizing::new(**key)),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Derives the 32-byte `v3` `2SKD` `authSecret` (`HKDF-SHA512`) from `password_key`,
     /// `secret_key_v2`, and `salt`, returning a `Slot::Master` handle usable in `opaque2_*`.
     pub(crate) fn derive_2skd_auth_secret_v3(
@@ -258,7 +406,7 @@ impl Session {
         let pk = self.master(password_key)?;
         let sk = self.secret_key_v2(secret_key)?;
         let auth = password_wrap::auth_secret_v3(&pk, sk.as_bytes(), salt)?;
-        self.insert_master(auth)
+        self.insert(Slot::Master(auth))
     }
 
     fn take_registration2(&mut self, handle: u32) -> Result<ClientRegistration2, Error> {
@@ -325,8 +473,8 @@ impl Session {
     }
 
     /// The master key: `Argon2id(password, salt, m, t, p, L = 32)`. The password is the UTF-8 of
-    /// its NFC form (the worker normalises it). Settings outside the bounds the server enforces
-    /// are refused. Returns a handle.
+    /// its NFC form (the worker normalises it). Settings under the ones an account is made with, or
+    /// far above them, are refused whatever the server says. Returns a handle.
     pub(crate) fn master_key(
         &mut self,
         password: &[u8],
@@ -343,7 +491,7 @@ impl Session {
             return Err(Error::Invalid);
         }
         let key = argon2id::master_key(password, salt, memory_kib, iterations, parallelism)?;
-        self.insert_master(key)
+        self.insert(Slot::Master(key))
     }
 
     /// OPAQUE registration, first message. Returns the state's handle and the 32-byte request.
@@ -365,7 +513,7 @@ impl Session {
         let master_key = self.master(master)?;
         let (upload, export_key) =
             opaque::client_registration_finish(state, master_key.as_slice(), response)?;
-        Ok((upload, self.insert_export(export_key)?))
+        Ok((upload, self.insert(Slot::Export(export_key))?))
     }
 
     /// OPAQUE login, first message. Returns the state's handle and the 96-byte request.
@@ -388,8 +536,8 @@ impl Session {
         let master_key = self.master(master)?;
         let (finalization, session_key, export_key) =
             opaque::client_login_finish(state, master_key.as_slice(), response)?;
-        drop(Zeroizing::new(session_key));
-        Ok((finalization, self.insert_export(export_key)?))
+        drop(session_key);
+        Ok((finalization, self.insert(Slot::Export(export_key))?))
     }
 
     /// Verifies `serverKx1Sig` against the server's pinned `sig2` identity public key.
@@ -432,7 +580,7 @@ impl Session {
         let secret = self.master(auth_secret)?;
         let (record, export_key) =
             opaque2::client_registration_finish(state, secret.as_slice(), response)?;
-        Ok((record, self.insert_export(export_key)?))
+        Ok((record, self.insert(Slot::Export(export_key))?))
     }
 
     /// `opaque2` login, first message (`3,296` bytes).
@@ -462,14 +610,15 @@ impl Session {
         let secret = self.master(auth_secret)?;
         let (client_mac, session_key, export_key) =
             opaque2::client_login_finish(state, secret.as_slice(), response)?;
-        drop(Zeroizing::new(session_key));
-        Ok((client_mac.to_vec(), self.insert_export(export_key)?))
+        drop(session_key);
+        Ok((client_mac.to_vec(), self.insert(Slot::Export(export_key))?))
     }
 
     /// Makes a Klavidor-only account's keys: a root key, the user key, `kx1` and `sig1` key pairs,
     /// the signed public bundle, the sealed private keys and the password wrap of the root key.
     /// Consumes the export handle and keeps the master one, which the sign-in that follows uses.
-    /// Nothing is left unlocked.
+    /// Nothing is left unlocked. Tests only: a new account gets a Secret Key (`new_account_sk2`).
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) fn new_account(
         &mut self,
         account_id: &[u8; 16],
@@ -479,6 +628,7 @@ impl Session {
         self.new_account_with_suite(account_id, master, export, SigSuite::Sig1)
     }
 
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) fn new_account_with_suite(
         &mut self,
         account_id: &[u8; 16],
@@ -535,6 +685,9 @@ impl Session {
     /// success, and keeps them when it fails, so the page can try again or release them.
     pub(crate) fn rewrap_root(&mut self, master: u32, export: u32) -> Result<Vec<u8>, Error> {
         let unlocked = self.unlocked()?;
+        if unlocked.secret_key.is_some() {
+            return Err(Error::Invalid);
+        }
         let master_key = self.master(master)?;
         let export_key = self.export(export)?;
         let wrapped = password_wrap::seal(
@@ -591,13 +744,16 @@ impl Session {
             item_wrap,
             private,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
         });
         Ok(())
     }
 
     /// Makes a `v2` (2SKD) Klavidor-only account's keys, wrapping the root key under `password_key`,
     /// `secret_key`, and `export`. Consumes `export` and keeps `password_key` and `secret_key` for
-    /// the immediate sign-in.
+    /// the immediate sign-in. Tests only.
+    #[cfg(test)]
     pub(crate) fn new_account_v2(
         &mut self,
         account_id: &[u8; 16],
@@ -662,6 +818,13 @@ impl Session {
         let pk = self.master(password_key)?;
         let sk = self.secret_key(secret_key)?;
         let export_key = self.export(export)?;
+        if unlocked
+            .secret_key
+            .as_ref()
+            .is_some_and(|held| held.as_slice() != sk.as_bytes().as_slice())
+        {
+            return Err(Error::Invalid);
+        }
         let wrapped = password_wrap::seal_v2(
             &pk,
             sk.as_bytes(),
@@ -721,12 +884,16 @@ impl Session {
             item_wrap,
             private,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: Some(Zeroizing::new(sk.to_vec())),
         });
         Ok(())
     }
 
     /// Makes a `v3` (`sk2` + `sig2`) Klavidor account's keys, wrapping the root key under
     /// `password_key`, `secret_key` (`sk2`), and `export` using `password_wrap::seal_v3`.
+    /// Tests only: no client makes a `sig2` account.
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) fn new_account_v3(
         &mut self,
         account_id: &[u8; 16],
@@ -734,6 +901,39 @@ impl Session {
         secret_key: u32,
         export: u32,
     ) -> Result<NewAccount, Error> {
+        let (account, _) =
+            self.make_account_v3(account_id, password_key, secret_key, export, SigSuite::Sig2)?;
+        Ok(account)
+    }
+
+    /// Makes the keys of a new account with a Secret Key, as every client makes them: `sig1`, the
+    /// `v3` password wrap and the sealed copy of the Secret Key. Consumes `export` and keeps the
+    /// password key and the Secret Key for the sign-in that follows.
+    pub(crate) fn new_account_sk2(
+        &mut self,
+        account_id: &[u8; 16],
+        password_key: u32,
+        secret_key: u32,
+        export: u32,
+    ) -> Result<NewSk2Account, Error> {
+        let sk = self.secret_key_v2(secret_key)?;
+        let (account, root) =
+            self.make_account_v3(account_id, password_key, secret_key, export, SigSuite::Sig1)?;
+        let sealed_secret_key = secret_key_copy::seal(&root, &sk, account_id, account.key_version)?;
+        Ok(NewSk2Account {
+            account,
+            sealed_secret_key,
+        })
+    }
+
+    fn make_account_v3(
+        &mut self,
+        account_id: &[u8; 16],
+        password_key: u32,
+        secret_key: u32,
+        export: u32,
+        suite: SigSuite,
+    ) -> Result<(NewAccount, RootKey), Error> {
         let pk = self.master(password_key)?;
         let sk = self.secret_key_v2(secret_key)?;
         let export_key = self.export(export)?;
@@ -741,7 +941,7 @@ impl Session {
         let root = RootKey::generate();
         let user_key = root.user_key()?;
         let (kx_private, kx_public) = kx1::generate()?;
-        let sig_private = SigSigningKey::generate(SigSuite::Sig2);
+        let sig_private = SigSigningKey::generate(suite);
         let sig_public = sig_private.public_key()?;
 
         let bundle = Bundle {
@@ -768,14 +968,15 @@ impl Session {
         )?;
 
         self.slots.remove(&export);
-        Ok(NewAccount {
+        let account = NewAccount {
             public_bundle: bundle.to_bytes(),
             bundle_signature,
             sealed_private_keys,
             wrapped_root_key,
             key_version: FIRST_KEY_VERSION,
             fingerprint: bundle.fingerprint_text(),
-        })
+        };
+        Ok((account, root))
     }
 
     /// Wraps the open account's root key under a `v3` (`sk2` 2SKD) `password_key`, `secret_key`,
@@ -790,6 +991,12 @@ impl Session {
         let pk = self.master(password_key)?;
         let sk = self.secret_key_v2(secret_key)?;
         let export_key = self.export(export)?;
+        // An account on an `sk1` key may move to an `sk2` one.
+        if unlocked.secret_key.as_ref().is_some_and(|held| {
+            held.len() == SECRET_KEY_V2_LEN && held.as_slice() != sk.as_bytes().as_slice()
+        }) {
+            return Err(Error::Invalid);
+        }
         let wrapped = password_wrap::seal_v3(
             &pk,
             sk.as_bytes(),
@@ -849,6 +1056,8 @@ impl Session {
             item_wrap,
             private,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: Some(Zeroizing::new(sk.to_vec())),
         });
         Ok(())
     }
@@ -889,6 +1098,8 @@ impl Session {
             item_wrap,
             private: Some((kx_private, sig_private)),
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
         });
         Ok(NewAccount {
             public_bundle,
@@ -915,7 +1126,7 @@ impl Session {
             return Err(Error::Invalid);
         }
         root.copy_from_slice(bytes);
-        self.insert(Slot::Root(root))
+        self.insert(Slot::Root(root, None))
     }
 
     pub(crate) fn unlocked(&self) -> Result<&Unlocked, Error> {
@@ -954,6 +1165,11 @@ impl Session {
         sealed_private_keys: Option<&[u8]>,
         expected_bundle: Option<&[u8]>,
     ) -> Result<(), Error> {
+        if let Some(Slot::Root(_, Some(wrapped_at))) = self.slots.get(&root_handle)
+            && *wrapped_at != key_version
+        {
+            return Err(Error::Invalid);
+        }
         let slot = self.root_slot(root_handle)?;
         let root = RootKey::from_bytes(&slot);
         let user_key = root.user_key()?;
@@ -979,6 +1195,8 @@ impl Session {
             item_wrap,
             private,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
         });
         Ok(())
     }
@@ -986,7 +1204,7 @@ impl Session {
     /// The root key behind an emergency-key handle.
     pub(crate) fn root_slot(&self, handle: u32) -> Result<Zeroizing<[u8; 64]>, Error> {
         match self.slots.get(&handle) {
-            Some(Slot::Root(key)) => Ok(Zeroizing::new(**key)),
+            Some(Slot::Root(key, _)) => Ok(Zeroizing::new(**key)),
             _ => Err(Error::Invalid),
         }
     }
@@ -1185,14 +1403,14 @@ mod tests {
         let mut session = Session::new();
         let salt = [7u8; 16];
         for (m, t, p, salt) in [
-            (16 * 1024, 1, 1, &salt[..]),
-            (16 * 1024, 11, 1, &salt[..]),
-            (16 * 1024 - 1, 2, 1, &salt[..]),
-            (1024 * 1024 + 1, 2, 1, &salt[..]),
-            (16 * 1024, 2, 0, &salt[..]),
-            (16 * 1024, 2, 17, &salt[..]),
-            (16 * 1024, 2, 1, &salt[..15]),
-            (16 * 1024, 2, 1, &[0u8; 65][..]),
+            (64 * 1024, 2, 4, &salt[..]),
+            (64 * 1024, 11, 4, &salt[..]),
+            (64 * 1024 - 1, 3, 4, &salt[..]),
+            (1024 * 1024 + 1, 3, 4, &salt[..]),
+            (64 * 1024, 3, 3, &salt[..]),
+            (64 * 1024, 3, 17, &salt[..]),
+            (64 * 1024, 3, 4, &salt[..15]),
+            (64 * 1024, 3, 4, &[0u8; 65][..]),
         ] {
             assert_eq!(
                 session.master_key(b"pw", m, t, p, salt),
@@ -1202,6 +1420,29 @@ mod tests {
             );
         }
         assert!(session.slots.is_empty());
+    }
+
+    #[test]
+    fn item_json_is_padded_with_spaces_to_a_multiple_of_256_bytes() {
+        for (len, padded_len) in [(1, 256), (255, 256), (256, 256), (257, 512), (600, 768)] {
+            let json = "x".repeat(len);
+            let out = padded(&json);
+            assert_eq!(out.len(), padded_len, "{len}");
+            assert_eq!(&out[..len], json.as_bytes());
+            assert!(out[len..].iter().all(|&b| b == b' '));
+        }
+        // Bytes are counted, not characters.
+        assert_eq!(padded(&"é".repeat(129)).len(), 512);
+        // Near the server's limit the padding stops there. A JSON already over it, at 1,048,549
+        // bytes, is padded to the next multiple like any other.
+        for (len, padded_len) in [
+            (1_048_320, 1_048_320),
+            (1_048_321, 1_048_548),
+            (1_048_548, 1_048_548),
+            (1_048_549, 1_048_576),
+        ] {
+            assert_eq!(padded(&"x".repeat(len)).len(), padded_len, "{len}");
+        }
     }
 
     #[test]
@@ -1291,6 +1532,8 @@ mod send_tests {
             item_wrap: SecretKey::from_bytes(&item_wrap),
             private: None,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
         });
         session
     }
@@ -1377,6 +1620,119 @@ mod send_tests {
 }
 
 #[cfg(test)]
+mod secret_key_tests {
+    use super::*;
+
+    // Native: nothing here derives a `kx1` key (see the note in `tests` above).
+
+    fn unlocked_session(account: u8, key_version: u32) -> Session {
+        let mut session = Session::new();
+        session.unlocked = Some(Unlocked {
+            account_id: [account; 16],
+            key_version,
+            root: RootKey::from_bytes(&[0x44; 64]),
+            item_wrap: SecretKey::from_bytes(&[2; 32]),
+            private: None,
+            spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
+        });
+        session
+    }
+
+    #[test]
+    fn a_session_opened_with_a_secret_key_wraps_under_that_key_only() {
+        let mut session = Session::new();
+        let (held, _) = session.secret_key_v2_generate().expect("generate");
+        let (other, _) = session.secret_key_v2_generate().expect("generate");
+        let wrapped = password_wrap::seal_v3(
+            &[3; 32],
+            session.secret_key_v2(held).expect("held").as_bytes(),
+            &[4; 64],
+            &RootKey::from_bytes(&[0x44; 64]),
+            &[1; 16],
+            1,
+        )
+        .expect("wrap");
+        let password = session.insert_master([3; 32]).expect("handle");
+        let export = session.insert_export([4; 64]).expect("handle");
+        session
+            .unlock_v3(&[1; 16], &wrapped, password, held, export, 1, None)
+            .expect("unlock");
+
+        let password = session.insert_master([5; 32]).expect("handle");
+        let export = session.insert_export([6; 64]).expect("handle");
+        assert_eq!(session.rewrap_root(password, export), Err(Error::Invalid));
+        assert_eq!(
+            session.rewrap_root_v3(password, other, export),
+            Err(Error::Invalid)
+        );
+        session
+            .rewrap_root_v3(password, held, export)
+            .expect("the held key");
+    }
+
+    #[test]
+    fn the_copy_of_the_secret_key_opens_for_its_account_and_key_version_only() {
+        let mut session = unlocked_session(1, 2);
+        let (sk, text) = session.secret_key_v2_generate().expect("generate");
+        assert_eq!(session.secret_key_v2_format(sk), Ok(text.clone()));
+        let (sealed, version) = session.secret_key_copy_seal(sk).expect("seal");
+        assert_eq!(version, 2);
+        assert_eq!(sealed.len(), secret_key_copy::SEALED_LEN);
+        let opened = session.secret_key_copy_open(&sealed).expect("open");
+        assert_ne!(opened, sk);
+        assert_eq!(session.secret_key_v2_equals(sk, opened), Ok(true));
+        assert_eq!(session.secret_key_v2_format(opened), Ok(text));
+        let (other, _) = session.secret_key_v2_generate().expect("generate");
+        assert_eq!(session.secret_key_v2_equals(sk, other), Ok(false));
+
+        assert!(
+            unlocked_session(3, 2)
+                .secret_key_copy_open(&sealed)
+                .is_err()
+        );
+        assert!(
+            unlocked_session(1, 3)
+                .secret_key_copy_open(&sealed)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_locked_session_seals_and_opens_no_copy() {
+        let mut session = Session::new();
+        let (sk, _) = session.secret_key_v2_generate().expect("generate");
+        assert_eq!(session.secret_key_copy_seal(sk), Err(Error::Locked));
+        assert_eq!(session.secret_key_copy_open(&[0; 60]), Err(Error::Locked));
+        assert_eq!(session.own_exchange_key(), Err(Error::Locked));
+        assert_eq!(session.previous_keys_open(&[0; 60], 1), Err(Error::Locked));
+        session.previous_keys_forget();
+    }
+
+    #[test]
+    fn previous_keys_are_of_an_earlier_key_version() {
+        let mut session = unlocked_session(1, 2);
+        assert_eq!(session.previous_keys_open(&[0; 60], 2), Err(Error::Invalid));
+        assert_eq!(session.previous_keys_open(&[0; 60], 1), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn a_send_password_handle_holds_the_password_key() {
+        let mut session = Session::new();
+        let link_key = SecretKey::from_bytes(&[9; 32]);
+        let handle = session
+            .send_password_key(&[4; 16], &link_key, "hunter2")
+            .expect("derive");
+        let direct = send::password_proof(&link_key, &[4; 16], "hunter2").expect("derive");
+        assert_eq!(*session.send_password(handle).expect("key"), *direct);
+        assert!(session.master(handle).is_err());
+        session.release(handle);
+        assert!(session.send_password(handle).is_err());
+    }
+}
+
+#[cfg(test)]
 mod rewrap_tests {
     use super::*;
 
@@ -1391,6 +1747,8 @@ mod rewrap_tests {
             item_wrap: SecretKey::from_bytes(&[2; 32]),
             private: None,
             spaces: SpaceKeys::default(),
+            previous: None,
+            secret_key: None,
         });
         session
     }
@@ -1530,12 +1888,21 @@ mod rewrap_tests {
             .expect("unlock v2");
         assert!(login_session.is_unlocked());
 
-        // Rewrap under a rotated Secret Key
+        // A change of password keeps the Secret Key: another one is a replacement, which takes a
+        // rotation, and no wrap is made without it.
         let (new_sk, _) = login_session.secret_key_generate().expect("new sk");
         let next_pw = login_session.insert_master([0x22; 32]).expect("next pw");
         let next_exp = login_session.insert_export([0x33; 64]).expect("next exp");
+        assert_eq!(
+            login_session.rewrap_root_v2(next_pw, new_sk, next_exp),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            login_session.rewrap_root(next_pw, next_exp),
+            Err(Error::Invalid)
+        );
         let rewrapped = login_session
-            .rewrap_root_v2(next_pw, new_sk, next_exp)
+            .rewrap_root_v2(next_pw, imported_sk, next_exp)
             .expect("rewrap v2");
 
         // Old keys fail; new keys open

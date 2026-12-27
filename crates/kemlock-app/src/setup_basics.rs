@@ -83,7 +83,7 @@ fn invalid(key: &str) -> AppError {
         "smtp_username" => "server basics: the mail user is too long or has odd characters",
         "backup_keep" => "server basics: backups keep 7, 14 or 30",
         "backup_recipient" => {
-            "server basics: the backup recipient isn't an age public key (age1 and 58 more characters; age-keygen -pq=false makes one)"
+            "server basics: the backup recipient must be a Klavidor backup key (klavidor1-backup-..., from kemlock-cli backup keygen) or an age public key (age1 and 58 more characters)"
         }
         _ => "server basics: a value isn't valid",
     })
@@ -159,7 +159,7 @@ impl ServerBasics {
                 };
                 if backups.recipient.trim().is_empty() {
                     return Err(AppError::Invalid(
-                        "server basics: backups need an age recipient to encrypt to",
+                        "server basics: backups need a backup key or an age recipient to encrypt to",
                     ));
                 }
                 set(&mut changes, "backup_schedule", schedule)?;
@@ -360,6 +360,22 @@ mod tests {
             });
             assert!(b.changes().is_err(), "{every} {keep} {recipient}");
         }
+        for (recipient, named) in [("", "a backup key"), ("ssh-rsa x", "klavidor1-backup-")] {
+            b.backups = Some(BackupBasics {
+                every: "night".into(),
+                keep: "7".into(),
+                recipient: recipient.into(),
+            });
+            let refused = b.changes().expect_err("refused").to_string();
+            assert!(refused.contains(named), "{refused}");
+        }
+        let hybrid = format!("klavidor1-backup-{}", crate::b64url::encode(&[7u8; 1600]));
+        b.backups = Some(BackupBasics {
+            every: "night".into(),
+            keep: "7".into(),
+            recipient: hybrid,
+        });
+        assert!(b.changes().is_ok());
     }
 
     #[test]

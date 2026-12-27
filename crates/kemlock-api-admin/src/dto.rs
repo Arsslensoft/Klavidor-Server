@@ -28,6 +28,9 @@ pub struct MeResponse {
     pub device_id: Uuid,
     /// How long a step-up token lasts, in seconds.
     pub step_up_ttl_seconds: i64,
+    /// Whether the password can make a step-up token: false with an authenticator app, a security
+    /// key or a passkey on the account, which are asked instead.
+    pub password_step_up: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

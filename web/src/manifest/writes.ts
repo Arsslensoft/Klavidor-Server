@@ -24,6 +24,7 @@
 import type { ItemDto } from '@/api/types';
 import { writeFields } from '@/api/signedWrites';
 import type { CryptoPort } from '@/crypto-port';
+import { encodeB64 } from '@/lib/b64url';
 import { parseBundle } from '@/sharing/bundle';
 import type { BundleHistory } from './bundleHistory';
 import type { SpaceSigner } from './keeper';
@@ -59,6 +60,8 @@ export interface WriteChecker {
    * of it, when it has one: a write of a space counts only when its writer has edit there too.
    */
   verdict(dto: ItemDto, from?: string): Promise<WriteVerdict | undefined>;
+  /** Whether that verdict's signature was made under a key version its writer has replaced since. */
+  underOlderKey?(dto: ItemDto): boolean;
 }
 
 /** How long what was looked up is kept when no sync says otherwise. */
@@ -67,6 +70,8 @@ const MEMO_MS = 30_000;
 export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
   /** The versions pinned this session: once each is enough. */
   const pinned = new Set<string>();
+  /** The served items found signed under a replaced key. */
+  const older = new WeakSet<ItemDto>();
   // One sync names the same space and writer for many items, and each lookup asks the server
   // (the member list and the space, a past bundle), so the answers are kept for the sync. A failure
   // is not kept.
@@ -93,6 +98,7 @@ export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
   const pastBundle = (writer: string, version: number) =>
     memoized(`past/${writer}/${version}`, async () => (await deps.history?.past(writer, version)) ?? null);
   return {
+    underOlderKey: (dto) => older.has(dto),
     beginSync() {
       memo = new Map();
       since = now();
@@ -115,7 +121,9 @@ export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
           }
           const past = await pastBundle(writer, writerKeyVersion);
           if (!past) return 'unknown';
-          return (await deps.crypto.itemWriteVerify(past, fields, writeSignature)) ? 'signed' : 'invalid';
+          if (!(await deps.crypto.itemWriteVerify(past, fields, writeSignature))) return 'invalid';
+          older.add(dto);
+          return 'signed';
         }
         const space = dto.owner.slice('space:'.length);
         const collection = dto.collectionId ?? undefined;
@@ -123,6 +131,8 @@ export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
         const parsed = bundle ? parseBundle(bundle) : null;
         if (!bundle || !parsed) return 'unknown';
         if (writerKeyVersion > parsed.keyVersion) return 'unknown';
+        // The chain's bundle of them at that version comes first: it is the one they had then.
+        const recorded = deps.spaceSigner.pastBundle?.(space, writer, writerKeyVersion);
         let signer = bundle;
         if (writerKeyVersion === parsed.keyVersion) {
           // This account's own bundle is known for certain. Another member's is the server's word
@@ -131,18 +141,24 @@ export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
           if (writer === deps.accountId() || deps.spaceSigner.vouched === true) {
             await deps.history?.pin(bundle, pinned);
           }
+          signer = recorded ?? bundle;
         } else {
-          const past = await pastBundle(writer, writerKeyVersion);
+          const past = recorded ?? (await pastBundle(writer, writerKeyVersion));
           if (!past) return 'unknown';
           signer = past;
         }
         if (!(await deps.crypto.itemWriteVerify(signer, fields, writeSignature))) return 'invalid';
-        if (deps.spaceSigner.standing?.(space, writer, collection) === 'removed') return 'former';
+        if (writerKeyVersion < parsed.keyVersion || encodeB64(signer) !== encodeB64(bundle)) older.add(dto);
+        const standing = deps.spaceSigner.standing?.(space, writer, collection);
+        // The chain never gave them edit there: refused, not a former writer's.
+        if (standing === 'never') return 'invalid';
+        if (standing === 'removed') return 'former';
         // Or a member who only views a collection could take an item out of it, by writing it into
         // one of their own.
         if (from !== undefined && from !== collection) {
           if (!(await spaceBundle(space, writer, from))) return 'unknown';
-          if (deps.spaceSigner.standing?.(space, writer, from) === 'removed') return 'former';
+          const before = deps.spaceSigner.standing?.(space, writer, from);
+          if (before === 'removed' || before === 'never') return 'former';
         }
         return 'signed';
       } catch {
@@ -151,4 +167,25 @@ export function createWriteChecker(deps: WriteCheckerDeps): WriteChecker {
       }
     },
   };
+}
+
+/**
+ * The verdicts a key replacement asks of the items nothing else vouches for (`vouchedOf`,
+ * features/spaces/model.ts). A signature under a key its writer has replaced is no proof by itself:
+ * whoever holds that key can still make one. Such an item is `unknown` here, and goes along only
+ * where the accepted list names that copy.
+ */
+export async function writeVerdicts(
+  checker: WriteChecker,
+  items: ItemDto[],
+  from?: Array<string | undefined>,
+): Promise<Array<WriteVerdict | undefined>> {
+  // Looked up afresh: a member taken out a moment ago must not pass on an answer from before.
+  checker.beginSync();
+  const verdicts: Array<WriteVerdict | undefined> = [];
+  for (const [i, item] of items.entries()) {
+    const verdict = await checker.verdict(item, from?.[i]);
+    verdicts.push(verdict === 'signed' && checker.underOlderKey?.(item) ? 'unknown' : verdict);
+  }
+  return verdicts;
 }

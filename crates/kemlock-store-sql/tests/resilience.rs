@@ -7,10 +7,11 @@ mod common;
 
 use common::{memory, unique_email, user};
 use kemlock_app::passkeys::PasskeyRepo;
-use kemlock_app::ports::{OpaqueEpochRepo, StoreError, UserRepo};
+use kemlock_app::ports::{ItemStore, OpaqueEpochRepo, StoreError, UserRepo};
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_domain::{
-    OpaqueEpoch, OpaqueEpochStatus, Passkey, PasskeyId, PrfWrap, RecoveryKit, User, UserResilience,
+    OpaqueEpoch, OpaqueEpochStatus, Owner, Passkey, PasskeyId, PrfWrap, RecoveryKit, SecretKeyCopy,
+    User, UserResilience,
 };
 use time::Duration;
 use time::macros::datetime;
@@ -77,6 +78,19 @@ async fn resilience_round_trips_and_survives_user_updates() {
             .allow_web_vault
     );
 
+    // A change is written only over the other value, in one step.
+    assert!(!(store.change_allow_web_vault(u.id, true).await).expect("in force"));
+    assert!((store.change_allow_web_vault(u.id, false).await).expect("off"));
+    assert!(!(store.change_allow_web_vault(u.id, false).await).expect("off already"));
+    assert!((store.change_allow_web_vault(u.id, true).await).expect("on"));
+    // The sign-in requests switch starts unset, which is on.
+    assert!(!(store.change_allow_device_requests(u.id, true).await).expect("unset is on"));
+    assert!((store.change_allow_device_requests(u.id, false).await).expect("off"));
+    assert!(!(store.allow_device_requests(u.id).await).expect("read"));
+    assert!(!(store.change_allow_device_requests(u.id, false).await).expect("off already"));
+    assert!((store.change_allow_device_requests(u.id, true).await).expect("on"));
+    assert!((store.allow_device_requests(u.id).await).expect("read"));
+
     // Atomic insert_with_resilience writes the user and its resilience in one transaction.
     let u_atomic = user(&unique_email("resilience-atomic"));
     let initial = UserResilience {
@@ -85,12 +99,27 @@ async fn resilience_round_trips_and_survives_user_updates() {
         allow_web_vault: true,
         auth_protocol_version: 2,
     };
-    UserRepo::insert_with_resilience(&store, &u_atomic, initial)
+    let copy = SecretKeyCopy {
+        sealed: vec![7; 60],
+        key_version: 1,
+    };
+    UserRepo::insert_with_resilience(&store, &u_atomic, initial, Some(&copy))
         .await
         .expect("atomic insert");
+    assert_eq!(store.sealed_secret_key(u_atomic.id).await, Ok(Some(copy)));
     assert_eq!(
         store.resilience(u_atomic.id).await.expect("atomic read"),
         initial
+    );
+    // An account made with a Secret Key takes signed writes only from the start; an older one
+    // is left as it was.
+    assert_eq!(
+        ItemStore::signed_writes_required(&store, Owner::User(u_atomic.id)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ItemStore::signed_writes_required(&store, Owner::User(u.id)).await,
+        Ok(false)
     );
 }
 
@@ -208,6 +237,7 @@ async fn remove_password_wipes_the_password_and_checks_the_row_it_read() {
                 prf_wrap: Some(PrfWrap {
                     wrapped_key: vec![0xaa; PrfWrap::WRAPPED_KEY_LEN],
                     key_version: stored_user.key_version,
+                    version: 2,
                 }),
                 created_at: now,
                 last_used_at: None,

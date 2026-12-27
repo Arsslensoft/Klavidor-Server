@@ -11,6 +11,7 @@ import {
   type ApprovedKeyHandle,
   type ChainAppend,
   type ChainBuilt,
+  type ChainRekeyed,
   type ChainVerdict,
   type ChainView,
   type DeviceKey,
@@ -27,6 +28,7 @@ import {
   type KitPieceRead,
   type KitProblem,
   type MadeKit,
+  type PreviousKeys,
   type PrfWrap,
   type Ops,
   type ResealedItem,
@@ -39,6 +41,7 @@ import {
   type SignedBox,
   type SealedItem,
   type SealedSend,
+  type SendKeyHandle,
   type TotpEnrolment,
   type WorkerRequest,
   type WorkerResponse,
@@ -201,9 +204,6 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         plain.fill(0);
       }
     },
-    async newAccount(accountId, masterKey, exportKey) {
-      return parse<NewAccount>((await current()).newAccount(accountId, masterKey, exportKey));
-    },
     async rewrapRoot(masterKey, exportKey) {
       return (await current()).rewrapRoot(masterKey, exportKey);
     },
@@ -217,28 +217,28 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         options?.sealedPrivateKeys,
       );
     },
-    async secretKeyGenerate() {
-      return parse<GeneratedSecretKey>((await current()).secretKeyGenerate());
+    async secretKeyV2Generate() {
+      return parse<GeneratedSecretKey>((await current()).secretKeyV2Generate());
     },
-    async secretKeyCheck(text) {
-      return parse<{ problem?: SecretKeyProblem }>((await current()).secretKeyCheck(text));
+    async secretKeyV2Check(text) {
+      return parse<{ problem?: SecretKeyProblem }>((await current()).secretKeyV2Check(text));
     },
-    async secretKeyImport(text) {
-      return (await current()).secretKeyImport(text) as SecretKeyHandle;
+    async secretKeyV2Import(text) {
+      return (await current()).secretKeyV2Import(text) as SecretKeyHandle;
     },
-    async derive2skdAuthSecret(passwordKey, secretKey, salt) {
-      return (await current()).derive2skdAuthSecret(passwordKey, secretKey, salt) as MasterKeyHandle;
+    async derive2skdAuthSecretV3(passwordKey, secretKey, salt) {
+      return (await current()).derive2skdAuthSecretV3(passwordKey, secretKey, salt) as MasterKeyHandle;
     },
-    async newAccountV2(accountId, passwordKey, secretKey, exportKey) {
+    async newAccountSk2(accountId, passwordKey, secretKey, exportKey) {
       return parse<NewAccount>(
-        (await current()).newAccountV2(accountId, passwordKey, secretKey, exportKey),
+        (await current()).newAccountSk2(accountId, passwordKey, secretKey, exportKey),
       );
     },
-    async rewrapRootV2(passwordKey, secretKey, exportKey) {
-      return (await current()).rewrapRootV2(passwordKey, secretKey, exportKey);
+    async rewrapRootV3(passwordKey, secretKey, exportKey) {
+      return (await current()).rewrapRootV3(passwordKey, secretKey, exportKey);
     },
-    async unlockV2(accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) {
-      (await current()).unlockV2(
+    async unlockV3(accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) {
+      (await current()).unlockV3(
         accountId,
         wrappedRootKey,
         passwordKey,
@@ -247,6 +247,31 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         options?.keyVersion ?? 1,
         options?.sealedPrivateKeys,
       );
+    },
+    async sealSecretKey(secretKey) {
+      return parse<{ sealedSecretKey: string; keyVersion: number }>((await current()).secretKeyCopySeal(secretKey));
+    },
+    async openSecretKey(sealed) {
+      const vault = await current();
+      const handle = vault.secretKeyCopyOpen(sealed);
+      try {
+        return { formatted: vault.secretKeyV2Format(handle) };
+      } finally {
+        vault.release(handle);
+      }
+    },
+    async prfWrapRootV2(prfOutput, credentialId, secretKey) {
+      return parse<PrfWrap>((await current()).prfWrapRootV2(prfOutput, credentialId, secretKey));
+    },
+    async prfOpenRootV2(prfOutput, credentialId, secretKey, accountId, keyVersion, wrapped) {
+      return (await current()).prfOpenRootV2(
+        prfOutput,
+        credentialId,
+        secretKey,
+        accountId,
+        keyVersion,
+        wrapped,
+      ) as ApprovedKeyHandle;
     },
     async sealItem(input) {
       const { id, owner, kind, revision, json } = input;
@@ -307,6 +332,27 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     },
     async openSendFile(linkKey, file) {
       return (await current()).sendOpenFile(linkKey, file);
+    },
+    async sendPasswordKey(id, linkKey, password) {
+      return (await current()).sendPasswordKey(id, linkKey, password) as SendKeyHandle;
+    },
+    async sendProofV2(sendKey) {
+      return (await current()).sendProofV2(sendKey);
+    },
+    async sealSendV2(sendKey, input) {
+      const { id, kind, linkKey, payloadJson, metaJson } = input;
+      return parse<SealedSend>(
+        (await current()).sendSealV2(sendKey, id, kind, linkKey, payloadJson, metaJson),
+      );
+    },
+    async openSendPayloadV2(sendKey, input) {
+      return (await current()).sendOpenPayloadV2(sendKey, input.id, input.kind, input.linkKey, input.sealed);
+    },
+    async sealSendFileV2(sendKey, linkKey, bytes) {
+      return (await current()).sendSealFileV2(sendKey, linkKey, bytes);
+    },
+    async openSendFileV2(sendKey, linkKey, file) {
+      return (await current()).sendOpenFileV2(sendKey, linkKey, file);
     },
     async lock() {
       lock();
@@ -478,8 +524,12 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       const view = (await current()).spaceChainView(spaceId);
       return view === undefined ? null : parse<ChainView>(view);
     },
-    async acceptFirstContact(spaceId) {
-      (await current()).acceptFirstContact(spaceId);
+    async acceptFirstContact(spaceId, on) {
+      (await current()).acceptFirstContact(
+        spaceId,
+        'fingerprint' in on ? on.fingerprint : undefined,
+        'without' in on ? on.without : undefined,
+      );
     },
     async forgetSpaceChain(spaceId) {
       (await current()).forgetSpaceChain(spaceId);
@@ -503,9 +553,6 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         requestId,
         sealed,
       ) as ApprovedKeyHandle;
-    },
-    async prfWrapRoot(prfOutput, credentialId) {
-      return parse<PrfWrap>((await current()).prfWrapRoot(prfOutput, credentialId));
     },
     async prfOpenRoot(prfOutput, credentialId, accountId, keyVersion, wrapped) {
       return (await current()).prfOpenRoot(
@@ -544,8 +591,8 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     async rotationWrapPasswordV2(passwordKey, secretKey, exportKey) {
       return (await current()).rotationWrapPasswordV2(passwordKey, secretKey, exportKey);
     },
-    async rotationPrfWrap(prfOutput, credentialId) {
-      return parse<PrfWrap>((await current()).rotationPrfWrap(prfOutput, credentialId));
+    async rotationPrfWrapV2(prfOutput, credentialId, secretKey) {
+      return parse<PrfWrap>((await current()).rotationPrfWrapV2(prfOutput, credentialId, secretKey));
     },
     async rotationSignManifest(manifest) {
       return (await current()).rotationSignManifest(manifest);
@@ -576,6 +623,27 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     },
     async rotationAbort() {
       (await current()).rotationAbort();
+    },
+    async rotationWrapPasswordV3(passwordKey, secretKey, exportKey) {
+      return (await current()).rotationWrapPasswordV3(passwordKey, secretKey, exportKey);
+    },
+    async rotationSecretKeyCopySeal(secretKey) {
+      return parse<{ sealedSecretKey: string; keyVersion: number }>(
+        (await current()).rotationSecretKeyCopySeal(secretKey),
+      );
+    },
+    async previousKeysOpen(sealed, previousKeyVersion) {
+      return parse<PreviousKeys>((await current()).previousKeysOpen(sealed, previousKeyVersion));
+    },
+    async previousKeysForget() {
+      (await current()).previousKeysForget();
+    },
+    async buildRekey(spaceId, at) {
+      if (!Number.isInteger(at) || at < 0 || at > 0xffff_ffff) throw new CryptoError('invalid');
+      return parse<ChainRekeyed>((await current()).buildRekey(spaceId, at));
+    },
+    async ownExchangeKey() {
+      return (await current()).ownExchangeKey();
     },
     async kitReadPiece(text) {
       return parse<KitPieceRead>((await current()).kitReadPiece(text));

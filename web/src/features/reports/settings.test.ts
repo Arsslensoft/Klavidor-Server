@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { vaultItem } from '@/test/tools-fixtures';
 import { migrateOldChoice, readLeakConfirmation, writeLeakConfirmation } from './leakConfirmation';
-import { addChainedSpaces, changeSettings, defaultSettings, mergeSettings, readSettings, settingsBody, settingsItemId, settingsItemOf } from './settings';
+import { addChainedSpaces, changeSettings, defaultSettings, mergeSettings, readSettings, settingsBody, settingsItemId, settingsItemOf, withChainHead } from './settings';
 
 function expectedId(userId: string): string {
   const bytes = [...createHash('sha256').update(`kemlock-settings-v1|${userId}`).digest().subarray(0, 16)];
@@ -171,5 +171,27 @@ describe('the settings item of the account', () => {
     expect(settingsItemOf([other, mine], 'missing')).toBeUndefined();
     expect(settingsItemOf([other, mine], undefined)).toBeUndefined();
     expect(settingsItemOf([login], 'mine-too')).toBeUndefined();
+  });
+});
+
+describe('the saved heads of space chains', () => {
+  const space = '00000000-0000-4000-8000-000000000001';
+  const at = (epoch: number, seq: number) => ({ epoch, seq, link: `link-${epoch}-${seq}` });
+
+  it('writes them as `chainHeads`, and leaves the body alone when there are none', () => {
+    const none = defaultSettings('s');
+    expect(settingsBody(none)).not.toHaveProperty('chainHeads');
+    const one = withChainHead(none, space, at(1, 4));
+    expect(settingsBody(one)).toMatchObject({ chainHeads: { [space]: at(1, 4) } });
+    expect(readSettings(settingsBody(one), 's').chainHeads).toEqual({ [space]: at(1, 4) });
+  });
+
+  it('keeps the higher epoch, then the higher record, of two copies', () => {
+    const early = withChainHead(defaultSettings('s'), space, at(1, 9));
+    const fenced = withChainHead(defaultSettings('s'), space, at(2, 3));
+    expect(mergeSettings(early, fenced).chainHeads[space]).toEqual(at(2, 3));
+    expect(mergeSettings(fenced, early).chainHeads[space]).toEqual(at(2, 3));
+    expect(withChainHead(early, space, at(1, 2))).toBe(early);
+    expect(withChainHead(early, space, at(1, 2), true).chainHeads[space]).toEqual(at(1, 2));
   });
 });

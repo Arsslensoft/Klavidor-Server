@@ -52,12 +52,16 @@ pub struct PrfWrap {
     /// The account's key version the wrap's AAD names. A copy for another version than the
     /// account's current one is stale: no client can open it.
     pub key_version: u32,
+    /// How the key that wraps it is made from the PRF output (docs/crypto.md): 1, or
+    /// [`PrfWrap::VERSION`]. A version 1 wrap is still served, and no longer stored.
+    pub version: u8,
 }
 
 impl std::fmt::Debug for PrfWrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrfWrap")
             .field("key_version", &self.key_version)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -65,6 +69,8 @@ impl std::fmt::Debug for PrfWrap {
 impl PrfWrap {
     /// The length of a wrapped root key: a 12-byte nonce, the 64-byte root key and a 16-byte tag.
     pub const WRAPPED_KEY_LEN: usize = 12 + 64 + 16;
+    /// The version a wrap stored now has.
+    pub const VERSION: u8 = 2;
 
     /// Whether `wrapped_key` is the length a wrap of the root key must be.
     pub fn is_well_formed(&self) -> bool {
@@ -168,6 +174,7 @@ mod tests {
         let wrap = |len| PrfWrap {
             wrapped_key: vec![0; len],
             key_version: 1,
+            version: 2,
         };
         assert!(wrap(92).is_well_formed());
         assert!(!wrap(91).is_well_formed());
@@ -180,6 +187,7 @@ mod tests {
         let with = passkey(Some(PrfWrap {
             wrapped_key: vec![0; 92],
             key_version: 3,
+            version: 2,
         }));
         assert!(with.wrap_is_current(3));
         assert!(!with.wrap_is_current(4));
@@ -200,6 +208,7 @@ mod tests {
             passkey(Some(PrfWrap {
                 wrapped_key: vec![0xAB; 92],
                 key_version: 1,
+                version: 2,
             }))
         );
         assert!(!shown.contains("wrapped_key"), "{shown}");

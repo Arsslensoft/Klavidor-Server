@@ -1,4 +1,4 @@
-//! The archive: a tar, compressed with zstd, encrypted to an age recipient.
+//! The archive: a tar, compressed with zstd, encrypted to the backup key (see [`crate::keys`]).
 //!
 //! ```text
 //! manifest.json             row counts and file hashes
@@ -24,6 +24,7 @@
 //! Everything here is blocking: call it from `spawn_blocking`.
 
 use crate::error::BackupError;
+use crate::keys::{ArchiveIdentity, ArchiveRecipient};
 use crate::manifest::{
     Attachments, FileEntry, HashingReader, MAC_NAME, MANIFEST_FORMAT, MANIFEST_NAME, MacKey,
     Manifest, TableEntry, hash_bytes, hash_file, manifest_mac,
@@ -57,7 +58,7 @@ pub struct ArchiveSpec<'a> {
     /// The attachments folder, when files are on disk; `None` when they are in a bucket.
     pub attachments: Option<&'a Path>,
     pub config_file: Option<&'a Path>,
-    pub recipient: &'a Recipient,
+    pub recipient: &'a dyn ArchiveRecipient,
     /// The key the manifest is authenticated with (see [`MacKey`]). `None` writes an archive
     /// that a restore accepts only when the operator says to take it unauthenticated.
     pub mac_key: Option<&'a MacKey>,
@@ -240,12 +241,11 @@ fn data_files(spec: &ArchiveSpec<'_>) -> Result<Vec<PathBuf>, BackupError> {
         let path = entry.path();
         let is_file = entry.file_type().is_ok_and(|t| t.is_file());
         let name = entry.file_name();
+        let name = name.to_string_lossy();
         let skipped = spec.skip.iter().any(|s| s == &path);
-        let temporary = name.to_string_lossy().ends_with(".tmp") || name == UNFINISHED_RESTORE_FILE;
-        // A database file (SQLite beside a PostgreSQL server, a stray .db) is never restored, so it is
-        // not written: the database goes in as rows.
-        let database = is_never_restored(&name.to_string_lossy());
-        if is_file && name != SERVER_KEY_FILE && !skipped && !temporary && !database {
+        // Only what a restore installs. Anything else in the folder, such as a server key under
+        // another name, is never written.
+        if is_file && !skipped && is_restorable_data_file(&name) && !is_never_restored(&name) {
             out.push(path);
         }
     }
@@ -330,11 +330,12 @@ fn append_open<W: Write>(
 pub fn write_archive(spec: &ArchiveSpec<'_>, out: &Path) -> Result<Manifest, BackupError> {
     let file = File::create(out)
         .map_err(|e| BackupError::io(format!("can't write {}", out.display()), e))?;
+    let mut file = BufWriter::new(file);
+    let sealer = spec.recipient.seal(&mut file)?;
     let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(spec.recipient as &dyn age::Recipient))
-            .map_err(age_error)?;
+        age::Encryptor::with_recipients(std::iter::once(sealer.recipient())).map_err(age_error)?;
     let encrypted = encryptor
-        .wrap_output(BufWriter::new(file))
+        .wrap_output(file)
         .map_err(|e| BackupError::io("can't start the encrypted archive", e))?;
     let compressed = zstd::stream::write::Encoder::new(encrypted, spec.zstd_level)
         .map_err(|e| BackupError::io("can't start compressing", e))?;
@@ -492,7 +493,11 @@ impl UnpackLimits {
 /// Decrypts, decompresses and unpacks `archive` into `dest`, within [`UnpackLimits::for_archive`].
 /// Only plain files go out, and only to paths inside `dest`; anything else in the archive stops
 /// the restore.
-pub fn read_archive(archive: &Path, identity: &Identity, dest: &Path) -> Result<(), BackupError> {
+pub fn read_archive(
+    archive: &Path,
+    identity: &dyn ArchiveIdentity,
+    dest: &Path,
+) -> Result<(), BackupError> {
     let size = std::fs::metadata(archive)
         .map_err(|e| BackupError::io(format!("can't read {}", archive.display()), e))?
         .len();
@@ -502,15 +507,17 @@ pub fn read_archive(archive: &Path, identity: &Identity, dest: &Path) -> Result<
 /// [`read_archive`] with the limits given.
 pub fn read_archive_within(
     archive: &Path,
-    identity: &Identity,
+    identity: &dyn ArchiveIdentity,
     dest: &Path,
     limits: &UnpackLimits,
 ) -> Result<(), BackupError> {
     let file = File::open(archive)
         .map_err(|e| BackupError::io(format!("can't read {}", archive.display()), e))?;
-    let decryptor = age::Decryptor::new(BufReader::new(file)).map_err(age_error)?;
+    let mut input = BufReader::new(file);
+    let opener = identity.open(&mut input)?;
+    let decryptor = age::Decryptor::new(input).map_err(age_error)?;
     let decrypted = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .decrypt(std::iter::once(opener.identity()))
         .map_err(age_error)?;
     let decompressed = zstd::stream::read::Decoder::new(decrypted)
         .map_err(|e| BackupError::io("can't start decompressing", e))?;
@@ -684,6 +691,8 @@ mod tests {
         let data = root.path().join("data");
         std::fs::create_dir_all(&data).expect("a folder");
         std::fs::write(data.join("server.key"), b"SECRET-KEY").expect("key");
+        std::fs::write(data.join("server.key.old-1"), b"OLD-KEY").expect("old key");
+        std::fs::write(data.join("my.key"), b"ANOTHER-KEY").expect("a key");
         std::fs::write(data.join("opaque-setup.sealed"), b"sealed-opaque").expect("sealed");
         std::fs::write(data.join("db.sqlite3"), b"the database").expect("db");
         std::fs::write(data.join("db.sqlite3-wal"), b"wal").expect("wal");
@@ -782,6 +791,8 @@ mod tests {
         // Never the key, the database itself, its WAL, a temporary file or earlier backups.
         for left_out in [
             "data/server.key",
+            "data/server.key.old-1",
+            "data/my.key",
             "data/db.sqlite3",
             "data/db.sqlite3-wal",
             "data/half.tmp",
@@ -1069,6 +1080,34 @@ mod tests {
                 .iter()
                 .all(|e| !e.path.starts_with("config/"))
         );
+    }
+
+    #[test]
+    fn an_archive_for_a_hybrid_key_opens_with_its_identity_alone() {
+        use crate::keys::{new_backup_key, parse_backup_identity, parse_backup_recipient};
+        let f = fixture();
+        let skip = skip_list(&f);
+        let (file, recipient) = new_backup_key().expect("a key");
+        let public = parse_backup_recipient(&recipient).expect("the recipient");
+        let identity = parse_backup_identity(&file).expect("the identity");
+        let out = f._root.path().join("hybrid");
+        let plain = Identity::generate();
+        let plain_recipient = plain.to_public();
+        let hybrid = ArchiveSpec {
+            recipient: &public,
+            ..spec(&f, &plain_recipient, &skip)
+        };
+        write_archive(&hybrid, &out).expect("written");
+        let bytes = std::fs::read(&out).expect("read back");
+        assert!(bytes.starts_with(b"klavidor-backup/1\n"));
+
+        read_archive(&out, &identity, &f._root.path().join("unpacked")).expect("read");
+
+        let (other, _) = new_backup_key().expect("another key");
+        let other = parse_backup_identity(&other).expect("the identity");
+        assert!(read_archive(&out, &other, &f._root.path().join("other")).is_err());
+        assert!(read_archive(&out, &plain, &f._root.path().join("age")).is_err());
+        assert!(parse_backup_recipient("klavidor1-backup-AAAA").is_err());
     }
 
     #[test]

@@ -60,6 +60,9 @@ pub const FILES: &[&str] = &[
     "sk2",
     "2skd-wrap-v3",
     "opaque2",
+    "prf-wrap-v2",
+    "secret-key-copy",
+    "send-v2",
 ];
 
 /// The version every file carries; bumping a format means a new label, not a new number here.

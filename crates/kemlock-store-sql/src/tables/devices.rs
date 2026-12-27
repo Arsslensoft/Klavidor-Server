@@ -19,6 +19,8 @@ pub struct Model {
     /// The `dpop_jkt` the device presented when it registered at this server itself. A device
     /// another server listed for the account has none.
     pub registered_jkt: Option<String>,
+    /// The device that approved this one's sign-in; only `DeviceRepo::set_approved_by` writes it.
+    pub approved_by: Option<Uuid>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub last_seen_at: TimeDateTimeWithTimeZone,
 }
@@ -78,6 +80,7 @@ pub(crate) fn active(device: &Device) -> ActiveModel {
         kind: Set(kind_str(device.kind).to_owned()),
         dpop_jkt: Set(device.dpop_jkt.clone()),
         registered_jkt: NotSet,
+        approved_by: NotSet,
         created_at: Set(utc(device.created_at)),
         last_seen_at: Set(utc(device.last_seen_at)),
     }
@@ -121,6 +124,7 @@ mod tests {
             kind: "kemlock-android".to_owned(),
             dpop_jkt: Some("abc".to_owned()),
             registered_jkt: None,
+            approved_by: None,
             created_at: datetime!(2026-01-02 03:04:05 UTC),
             last_seen_at: datetime!(2026-01-03 03:04:05 UTC),
         };

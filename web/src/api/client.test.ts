@@ -6,8 +6,9 @@ import type { ItemDto, TokenResponse } from './types';
 
 const ORIGIN = 'https://vault.example.org';
 
-function setup(responses: Response[], tokens?: Tokens) {
+function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens) {
   let stored = tokens;
+  const waited: number[] = [];
   const queue = [...responses];
   const fetch = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => {
     const next = queue.shift();
@@ -25,6 +26,10 @@ function setup(responses: Response[], tokens?: Tokens) {
     dpop,
     onSessionEnded,
     now: () => 1_000_000,
+    wait: async (ms) => {
+      waited.push(ms);
+      if (meanwhile) stored = meanwhile();
+    },
     tokens: {
       get: () => stored,
       set: (next) => {
@@ -37,7 +42,7 @@ function setup(responses: Response[], tokens?: Tokens) {
   });
   const headersOf = (call: number) =>
     (fetch.mock.calls[call]?.[1]?.headers ?? {}) as Record<string, string>;
-  return { api, fetch, dpop, headersOf, onSessionEnded, tokens: () => stored };
+  return { api, fetch, dpop, headersOf, onSessionEnded, waited, tokens: () => stored };
 }
 
 const fresh: Tokens = {
@@ -75,6 +80,7 @@ describe('the public routes', () => {
     const config = await t.api.config();
     expect(config.setup).toBe('needs-admin');
     expect(t.fetch.mock.calls[0]?.[0]).toBe('/kem/v1/config');
+    expect(t.headersOf(0)['x-kemlock-answers']).toBe('proof-refused');
     expect(t.headersOf(0)['DPoP']).toBeUndefined();
     expect(t.headersOf(0)['Authorization']).toBeUndefined();
   });
@@ -144,6 +150,7 @@ describe('DPoP', () => {
       'access-1',
     );
     expect(t.headersOf(0)['Authorization']).toBe('DPoP access-1');
+    expect(t.headersOf(0)['x-kemlock-answers']).toBe('proof-refused');
   });
 
   it('names the URL without the query in the proof', async () => {
@@ -485,6 +492,53 @@ describe('errors', () => {
     const t = setup([problem(429, 'rate-limited', { retryAfter: 12 })]);
     const error = (await t.api.setupVerify('x').catch((e: unknown) => e)) as ApiError;
     expect(error.retryAfter).toBe(12);
+  });
+
+  const limit = (retryAfter: number) => problem(429, 'rate-limited', { retryAfter });
+  const itemWrite = { method: 'PUT', path: '/kem/v1/items/one', body: { ciphertext: 'c' } } as const;
+
+  it('waits for a short request limit to end and sends an item write again', async () => {
+    const t = setup([limit(2), jsonResponse({ revision: 1 })], fresh);
+    await expect(t.api.request(itemWrite)).resolves.toEqual({ revision: 1 });
+    expect(t.waited).toEqual([2000]);
+    expect(t.fetch).toHaveBeenCalledTimes(2);
+    expect(t.fetch.mock.calls[1]?.[1]?.body).toBe(t.fetch.mock.calls[0]?.[1]?.body);
+    // Each try has a proof of its own.
+    expect(t.dpop).toHaveBeenCalledTimes(2);
+  });
+
+  it('says so when the limit lasts, or comes back after two waits', async () => {
+    const long = setup([limit(40)], fresh);
+    await expect(long.api.request(itemWrite)).rejects.toMatchObject({ status: 429, retryAfter: 40 });
+    expect(long.waited).toEqual([]);
+
+    const again = setup([limit(1), limit(1), limit(1)], fresh);
+    await expect(again.api.sync()).rejects.toMatchObject({ status: 429 });
+    expect(again.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('sends nothing of a session that was replaced while it waited', async () => {
+    const t = setup([limit(2)], fresh, () => ({ ...fresh, access: 'another' }));
+    await expect(t.api.request(itemWrite)).rejects.toMatchObject({ status: 429 });
+    expect(t.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends a batch of items again, and never draws out a call with a time limit of its own', async () => {
+    const batch = { method: 'POST', path: '/kem/v1/items:batch', body: { items: [] } } as const;
+    const t = setup([limit(2), jsonResponse({ results: [] })], fresh);
+    await expect(t.api.request(batch)).resolves.toEqual({ results: [] });
+    const timed = setup([limit(2)], fresh);
+    await expect(timed.api.request({ ...itemWrite, timeoutMs: 1000 })).rejects.toMatchObject({ status: 429 });
+    expect(timed.waited).toEqual([]);
+  });
+
+  it('never tries again by itself what may be a limit on guesses or on mail', async () => {
+    const t = setup([limit(1)], fresh);
+    const invite = { method: 'POST', path: '/kem/v1/spaces/one/members', body: { email: 'a@b.example' } } as const;
+    await expect(t.api.request(invite)).rejects.toMatchObject({ status: 429 });
+    const proven = setup([limit(1)], fresh);
+    await expect(proven.api.request({ ...itemWrite, body: { code: '123456' } })).rejects.toMatchObject({ status: 429 });
+    expect([t.waited, proven.waited]).toEqual([[], []]);
   });
 
   it('survives a non-JSON error page from a proxy', async () => {

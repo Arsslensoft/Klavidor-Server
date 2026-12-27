@@ -20,8 +20,8 @@ use crate::message::{MAX_PAGES_PER_VISIT, Request, Response};
 use crate::replicate::{Channel, FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{
-    PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendId, SendKind, SendPassword,
-    SendRecord,
+    PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendFormat, SendId, SendKind,
+    SendPassword, SendRecord,
 };
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use std::collections::HashSet;
@@ -35,6 +35,9 @@ type R<T> = std::result::Result<T, StoreError>;
 /// older peer would drop the session on a request type it doesn't know, so none is sent to a peer
 /// that doesn't list it.
 pub const SENDS_CAPABILITY: &str = "x-kemlock-sends1";
+/// What a server lists to say it reads the format of a Send with a password (field 15). A format
+/// 2 Send goes to no other server: one that doesn't know the field refuses the whole page.
+pub const SEND_FORMAT_CAPABILITY: &str = "x-kemlock-send-format1";
 /// The most Sends one `Sends` response carries.
 pub const MAX_SEND_ENTRIES: u32 = 50;
 /// The most Sends one vault copies from one peer. A legitimate account holds far fewer; the cap
@@ -89,6 +92,10 @@ pub fn send_to_value(send: &SendRecord) -> Value {
                 (1, Value::Bytes(password.hash.clone())),
             ]),
         ));
+        // Format 1 is never written, so it reads the same as before.
+        if password.format == SendFormat::V2 {
+            entries.push((15, Value::Uint(u64::from(password.format.number()))));
+        }
     }
     if let Some(max) = send.max_access {
         entries.push((7, Value::Uint(u64::from(max))));
@@ -102,7 +109,7 @@ pub fn send_to_value(send: &SendRecord) -> Value {
 /// Reads a Send, checking every length and the pairing of kind and file before anything is kept.
 pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
     let f: Fields<'_> = value.as_fields()?;
-    f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
+    f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?;
     let kind = i16::try_from(f.uint(1)?)
         .ok()
         .and_then(SendKind::from_code)
@@ -135,6 +142,11 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
     if (kind == SendKind::File) != file.is_some() {
         return Err(FedError::Malformed("a Send's kind and file don't agree"));
     }
+    let format = match f.get(15) {
+        None => SendFormat::V1,
+        Some(_) if f.uint(15)? == 2 && f.get(6).is_some() => SendFormat::V2,
+        Some(_) => return Err(FedError::Malformed("an unknown Send format")),
+    };
     let password = match f.get(6) {
         None => None,
         Some(v) => {
@@ -147,6 +159,7 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
             Some(SendPassword {
                 salt: salt.to_vec(),
                 hash: hash.to_vec(),
+                format,
             })
         }
     };
@@ -268,25 +281,39 @@ impl<S: FedStore> Replica<S> {
         limit: u32,
     ) -> Result<Response> {
         let page = limit.clamp(1, MAX_SEND_ENTRIES) as usize;
-        let rows = self
+        let reads_format = self
             .store
-            .sends_after(
-                vault,
-                SendId(uuid::Uuid::from_bytes(after)),
-                (page as u32).saturating_add(1),
-                peer,
-            )
-            .await?;
+            .list_peers()
+            .await?
+            .iter()
+            .any(|p| p.id == peer && p.advertises(SEND_FORMAT_CAPABILITY));
+        let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        let mut more = rows.len() > page;
-        for row in rows.into_iter().take(page) {
-            bytes += row.meta.len() + row.payload.len() + row.sealed_key.len() + 200;
-            if !entries.is_empty() && bytes > PAGE_BYTES {
-                more = true;
+        let mut more;
+        loop {
+            let rows = self
+                .store
+                .sends_after(vault, from, (page as u32).saturating_add(1), peer)
+                .await?;
+            more = rows.len() > page;
+            for row in rows.into_iter().take(page) {
+                from = row.id;
+                // Left out for a peer that can't read it, which then drops a copy it held.
+                if row.format() == SendFormat::V2 && !reads_format {
+                    continue;
+                }
+                bytes += row.meta.len() + row.payload.len() + row.sealed_key.len() + 200;
+                if !entries.is_empty() && bytes > PAGE_BYTES {
+                    more = true;
+                    break;
+                }
+                entries.push(row);
+            }
+            // A page that was left out whole must not read as the end of the list.
+            if !entries.is_empty() || !more {
                 break;
             }
-            entries.push(row);
         }
         Ok(Response::Sends {
             vault,
@@ -442,6 +469,11 @@ impl<S: FedStore> Replica<S> {
                 None => true,
             };
             if !present && !have_row && file.size <= ON_DEMAND_THRESHOLD {
+                // No room here: the copy is not made yet, so a later visit fetches its file.
+                if !self.may_store_peer_data() {
+                    report.deferred += 1;
+                    return Ok(false);
+                }
                 let owner = Owner::User(entry.owner);
                 if let Err(e) = self.fetch_file(channel, owner, file.blob, file.size).await {
                     tracing::info!(%peer, send = %entry.id, error = %e, "a Send's file didn't copy");
@@ -481,6 +513,7 @@ mod tests {
             payload: vec![3; 90],
             file,
             password: Some(SendPassword {
+                format: SendFormat::V1,
                 salt: vec![4; PASSWORD_SALT_LEN],
                 hash: vec![5; PASSWORD_HASH_LEN],
             }),
@@ -850,16 +883,19 @@ mod tests {
         use crate::home::VaultFederation;
         use crate::ports::VaultRepo as _;
         let t = pair().await;
-        let copied = t.send(None);
+        let mut copied = t.send(None);
+        copied.max_access = None;
         t.a.store.put_send(copied.clone());
         t.sync().await.expect("sync");
-        let local = t.send(None);
+        let mut local = t.send(None);
+        local.max_access = None;
         t.b.store.put_send(local.clone());
         assert_eq!(t.b.store.send(copied.id), Some(copied.clone()));
 
         // A server in the set with a newer revision of each that clears the password and
         // disables it: its revision is refused for both (it isn't the server the copy came from,
-        // nor the vault's home, and the other was never copied), but a larger view count is taken.
+        // nor the vault's home, and the other was never copied), but a larger view count is taken
+        // of a Send with no view limit.
         let stranger = ServerId::random();
         for target in [&copied, &local] {
             let mut hostile = target.clone();
@@ -904,6 +940,21 @@ mod tests {
             .put_vault(&VaultFederation::federated(t.vault, t.a_id, vec![stranger]))
             .await
             .expect("settings");
+
+        // A limited Send is opened at its home only, so a server that never was its home can't
+        // use its views up.
+        let mut limited = t.send(None);
+        limited.max_access = Some(3);
+        t.b.store.put_send(limited.clone());
+        let mut claimed = limited.clone();
+        claimed.access_count = 3;
+        assert_eq!(
+            t.b.store
+                .apply_replicated_send(ServerId::random(), &claimed)
+                .await,
+            Ok(SendApply::Unchanged)
+        );
+        assert_eq!(t.b.store.send(limited.id), Some(limited));
 
         // The server the copy came from can still update it.
         let mut update = copied.clone();
@@ -1232,6 +1283,8 @@ mod tests {
             let mut s = sample(None);
             s.owner = user;
             s.hide_email = hide_email;
+            // No view limit: a replica opens it, so its count is heard.
+            s.max_access = None;
             s
         };
         let make_file = |files: &Files, len: usize| {

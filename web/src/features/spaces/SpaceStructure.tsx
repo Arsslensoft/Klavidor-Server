@@ -4,6 +4,7 @@ import { type FormEvent, useState } from 'react';
 import type { CollectionPermission } from '@/api/spaces';
 import { COLLECTION_PERMISSIONS } from '@/api/spaces';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { CheckList, SelectInput, TextInput } from '../account/controls';
@@ -14,6 +15,7 @@ import {
   canManageGroups,
   canManageUsers,
   memberLabel,
+  memberName,
 } from './model';
 import { type Done, succeeded, useAsk } from './outcome';
 
@@ -191,7 +193,7 @@ function GroupsCard({
   // An erased account is offered only where it is already in the group being edited.
   const people = detail.members
     .filter((m) => m.state !== 'revoked' && (!m.erased || (editing?.members.includes(m.user) ?? false)))
-    .map((m) => ({ value: m.user, label: m.name || m.email }));
+    .map((m) => ({ value: m.user, label: memberName(m, t('space.members.unknownAddress')) }));
   const removal = useAsk<{ id: string; title: string }>((target) => actions.deleteGroup(target.id));
 
   async function submit(event: FormEvent) {
@@ -327,12 +329,12 @@ function GrantsCard({
     if (kind === 'group') {
       return detail.groups.find((g) => g.id === id)?.title ?? t('space.group.locked');
     }
-    return memberLabel(detail.members, id ?? value);
+    return memberLabel(detail.members, id ?? value, t('space.members.unknownAddress'));
   };
   const granteeOptions = [
     ...detail.members
       .filter((m) => !m.erased && (m.state === 'confirmed' || m.state === 'accepted' || m.state === 'invited'))
-      .map((m) => ({ value: `user:${m.user}`, label: m.name || m.email })),
+      .map((m) => ({ value: `user:${m.user}`, label: memberName(m, t('space.members.unknownAddress')) })),
     ...detail.groups.map((g) => ({
       value: `group:${g.id}`,
       label: t('space.grants.groupLabel', { name: g.title ?? t('space.group.locked') }),

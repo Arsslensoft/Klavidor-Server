@@ -1,7 +1,8 @@
 //! Sends: a note or a file shared by a link whose key never reaches the server.
 //!
 //! ```text
-//! link key K  = 32 random bytes, in the link's fragment: https://<host>/#/send/<access id>/<K>
+//! link key K  = 32 random bytes, in the link's fragment: https://<host>/#/send/<access id>/<K>, with
+//!               a last part `/2` for a Send with a password in format 2
 //! send id     = a UUID v4 the client chooses; the access id is its 16 bytes in base64url
 //!
 //! payload key = HKDF(K, salt = absent, info = "kemlock/v1/send-payload", L = 32)
@@ -23,6 +24,16 @@
 //! open bytes, and bind the Send's id and kind so the server can't pass one Send's parts off as
 //! another's. The meta key comes from the owner's item-wrap key, not from K, so whoever holds the
 //! link can never read the owner's notes.
+//!
+//! The above is **format 1**, which a Send with no password uses. A new Send with a password is
+//! **format 2**, where the password is part of the payload key too. With `P` the Argon2id output
+//! above (format 1's proof):
+//!
+//! ```text
+//! proof       = HKDF(P, salt = absent, info = "kemlock/v2/send-proof", L = 32)
+//! payload key = HKDF(K ‖ P, salt = absent, info = "kemlock/v2/send-payload", L = 32)
+//! aad         = "kemlock/v2/send-payload" ‖ send id ‖ lp(kind)
+//! ```
 
 use zeroize::Zeroizing;
 
@@ -59,6 +70,10 @@ pub const META_LABEL: &str = "kemlock/v1/send-meta";
 pub const PROOF_LABEL: &str = "kemlock/v1/send-proof";
 /// The label of the sealed link key's AAD.
 pub const KEY_LABEL: &str = "kemlock/v1/send-key";
+/// Format 2: the label of the payload key and of the payload's AAD.
+pub const PAYLOAD_V2_LABEL: &str = "kemlock/v2/send-payload";
+/// Format 2: the label the proof derives under.
+pub const PROOF_V2_LABEL: &str = "kemlock/v2/send-proof";
 
 /// What a Send holds. The kind is part of every AAD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,12 +348,144 @@ pub(crate) fn password_proof_in<B: Backend>(
         PROOF_ITERATIONS,
         PROOF_PARALLELISM,
     )
-    .map(Zeroizing::new)
+}
+
+// ---- format 2: the password is part of the payload key ---------------------------------------
+
+/// The format 2 proof the server checks, from `P`, the output of [`password_proof`]. The server
+/// gets this instead of `P`, so what it is given opens nothing.
+pub fn proof_v2(password_key: &[u8; PROOF_LEN]) -> Result<Zeroizing<[u8; PROOF_LEN]>, Error> {
+    proof_v2_in::<Active>(password_key)
+}
+
+pub(crate) fn proof_v2_in<B: Backend>(
+    password_key: &[u8; PROOF_LEN],
+) -> Result<Zeroizing<[u8; PROOF_LEN]>, Error> {
+    let mut out = Zeroizing::new([0u8; PROOF_LEN]);
+    B::hkdf_sha256(password_key, None, PROOF_V2_LABEL.as_bytes(), &mut *out)?;
+    Ok(out)
+}
+
+/// The format 2 payload key: from the link key **and** `P`, so the link alone opens nothing. A
+/// file's `KMA1` bytes are sealed under it.
+pub fn payload_key_v2(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+) -> Result<SecretKey, Error> {
+    payload_key_v2_in::<Active>(link_key, password_key)
+}
+
+pub(crate) fn payload_key_v2_in<B: Backend>(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+) -> Result<SecretKey, Error> {
+    let mut ikm = Zeroizing::new([0u8; LINK_KEY_LEN + PROOF_LEN]);
+    ikm[..LINK_KEY_LEN].copy_from_slice(link_key.as_bytes());
+    ikm[LINK_KEY_LEN..].copy_from_slice(password_key);
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    B::hkdf_sha256(&*ikm, None, PAYLOAD_V2_LABEL.as_bytes(), &mut *out)?;
+    Ok(SecretKey::from_bytes(&out))
+}
+
+/// Seals a format 2 payload's JSON: `nonce(12) ‖ ciphertext ‖ tag(16)`.
+pub fn seal_payload_v2(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+    send_id: &[u8; 16],
+    kind: Kind,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    seal_payload_v2_in::<Active>(link_key, password_key, send_id, kind, plaintext)
+}
+
+pub(crate) fn seal_payload_v2_in<B: Backend>(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+    send_id: &[u8; 16],
+    kind: Kind,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let key = payload_key_v2_in::<B>(link_key, password_key)?;
+    aead::seal::<B>(
+        key.as_bytes(),
+        &aad(PAYLOAD_V2_LABEL, send_id, kind)?,
+        plaintext,
+    )
+}
+
+/// Opens a format 2 payload. Fails under another link key, password, Send id or kind, for a format
+/// 1 payload and for any altered byte.
+pub fn open_payload_v2(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+    send_id: &[u8; 16],
+    kind: Kind,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    open_payload_v2_in::<Active>(link_key, password_key, send_id, kind, sealed)
+}
+
+pub(crate) fn open_payload_v2_in<B: Backend>(
+    link_key: &SecretKey,
+    password_key: &[u8; PROOF_LEN],
+    send_id: &[u8; 16],
+    kind: Kind,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let key = payload_key_v2_in::<B>(link_key, password_key)?;
+    aead::open::<B>(
+        key.as_bytes(),
+        &aad(PAYLOAD_V2_LABEL, send_id, kind)?,
+        sealed,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_format_2_send_needs_the_link_and_the_password() {
+        for_backends!(B => {
+            let k = SecretKey::from_bytes(&[9; 32]);
+            let p = [5u8; PROOF_LEN];
+            let note = br#"{"name":"a","text":"b"}"#;
+            let sealed = seal_payload_v2_in::<B>(&k, &p, &ID, Kind::Text, note).expect("seal");
+            assert_eq!(
+                open_payload_v2_in::<B>(&k, &p, &ID, Kind::Text, &sealed)
+                    .expect("open")
+                    .as_slice(),
+                note.as_slice(),
+                "{}",
+                B::NAME
+            );
+            let other = SecretKey::from_bytes(&[8; 32]);
+            assert!(open_payload_v2_in::<B>(&other, &p, &ID, Kind::Text, &sealed).is_err());
+            assert!(
+                open_payload_v2_in::<B>(&k, &[6; PROOF_LEN], &ID, Kind::Text, &sealed).is_err()
+            );
+            assert!(open_payload_v2_in::<B>(&k, &p, &[4; 16], Kind::Text, &sealed).is_err());
+            assert!(open_payload_v2_in::<B>(&k, &p, &ID, Kind::File, &sealed).is_err());
+            // The link alone opens nothing, and a format 1 payload is not a format 2 one.
+            assert!(open_payload_in::<B>(&k, &ID, Kind::Text, &sealed).is_err());
+            let first = seal_payload_in::<B>(&k, &ID, Kind::Text, note).expect("seal");
+            assert!(open_payload_v2_in::<B>(&k, &p, &ID, Kind::Text, &first).is_err());
+
+            // What the server is given is neither P nor the payload key.
+            let proof = proof_v2_in::<B>(&p).expect("proof");
+            assert_ne!(proof.as_slice(), p.as_slice());
+            let mut expected = [0u8; 32];
+            B::hkdf_sha256(&p, None, b"kemlock/v2/send-proof", &mut expected).expect("hkdf");
+            assert_eq!(*proof, expected);
+            let mut ikm = [9u8; 64];
+            ikm[32..].copy_from_slice(&p);
+            B::hkdf_sha256(&ikm, None, b"kemlock/v2/send-payload", &mut expected).expect("hkdf");
+            assert_eq!(
+                payload_key_v2_in::<B>(&k, &p).expect("key").as_bytes(),
+                &expected
+            );
+        });
+    }
 
     const ID: [u8; 16] = [3; 16];
 
@@ -547,7 +694,7 @@ mod tests {
         let k = link_key();
         let salt = proof_salt(&k, &ID).expect("salt");
         let expected =
-            argon2id::master_key("caf\u{e9}".as_bytes(), &salt, 19456, 2, 1).expect("argon2");
+            *argon2id::master_key("caf\u{e9}".as_bytes(), &salt, 19456, 2, 1).expect("argon2");
         // A decomposed é gives the same proof as the composed one.
         let composed = password_proof(&k, &ID, "caf\u{e9}").expect("proof");
         let decomposed = password_proof(&k, &ID, "cafe\u{301}").expect("proof");

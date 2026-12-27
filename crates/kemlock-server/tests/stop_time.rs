@@ -1,6 +1,6 @@
-//! A stop waits for the requests in flight and then for the mail still to send, 30 seconds each
-//! (`listener.rs`, `app.rs`). Every deployment that can say so gives the server that long, or it
-//! is killed with the mail unsent.
+//! A stop waits for the requests in flight (30 seconds, `listener.rs`) and then for the running
+//! writes and the mail still to send, up to 65 seconds after it was asked (`app.rs`). Every
+//! deployment that can say so gives the server 70, or it is killed with them unfinished.
 
 #[test]
 fn every_deployment_gives_the_server_time_to_stop() {

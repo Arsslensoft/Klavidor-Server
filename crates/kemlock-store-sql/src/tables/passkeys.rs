@@ -20,6 +20,8 @@ pub struct Model {
     /// The root key wrapped under the PRF output, with the key version it was wrapped for.
     pub prf_wrapped_key: Option<Vec<u8>>,
     pub prf_key_version: Option<i64>,
+    /// The wrap's version; null is 1.
+    pub prf_wrap_version: Option<i64>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub last_used_at: Option<TimeDateTimeWithTimeZone>,
 }
@@ -35,6 +37,8 @@ impl Model {
             (Some(wrapped_key), Some(version)) => Some(PrfWrap {
                 wrapped_key,
                 key_version: u32::try_from(version).map_err(|_| corrupt("PRF key version"))?,
+                version: u8::try_from(self.prf_wrap_version.unwrap_or(1))
+                    .map_err(|_| corrupt("PRF wrap version"))?,
             }),
             (None, None) => None,
             _ => return Err(corrupt("PRF copy of the root key")),
@@ -61,6 +65,7 @@ pub(crate) fn active(passkey: &Passkey) -> ActiveModel {
         credential: Set(passkey.credential.clone()),
         prf_wrapped_key: Set(passkey.prf_wrap.as_ref().map(|w| w.wrapped_key.clone())),
         prf_key_version: Set(passkey.prf_wrap.as_ref().map(|w| i64::from(w.key_version))),
+        prf_wrap_version: Set(passkey.prf_wrap.as_ref().map(|w| i64::from(w.version))),
         created_at: Set(utc(passkey.created_at)),
         last_used_at: Set(passkey.last_used_at.map(utc)),
     }
@@ -80,6 +85,7 @@ mod tests {
             credential: b"{}".to_vec(),
             prf_wrapped_key: Some(vec![9; 92]),
             prf_key_version: Some(2),
+            prf_wrap_version: None,
             created_at: datetime!(2026-01-02 03:04:05 UTC),
             last_used_at: None,
         }
@@ -92,7 +98,8 @@ mod tests {
             passkey.prf_wrap,
             Some(PrfWrap {
                 wrapped_key: vec![9; 92],
-                key_version: 2
+                key_version: 2,
+                version: 1
             })
         );
         let active = active(&passkey);

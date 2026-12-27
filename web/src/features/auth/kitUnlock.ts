@@ -6,13 +6,14 @@
 //      same piece twice;
 //   2. with the account's kit record from the server, the worker rebuilds the kit key from 2
 //      pieces, opens the wrap of the root key and keeps the root key behind a handle;
-//   3. `unlockWithRoot` opens the vault with that handle. The page never sees a key.
+//   3. `openWithRoot` opens the vault with that handle. The page never sees a key.
 import type { Api } from '@/api/client';
 import type { RecoveryKitApi } from '@/api/recoveryKit';
 import type { Session } from '@/app/session';
 import type { KitPieceRead, KitProblem } from '@/crypto/types';
 import type { CryptoPort } from '@/crypto-port';
 import { decodeB64 } from '@/lib/b64url';
+import { openWithRoot } from './openWithRoot';
 
 export interface KitUnlockDeps {
   kit: Pick<RecoveryKitApi, 'show'>;
@@ -77,11 +78,7 @@ export async function unlockWithKit(
     return { status: 'wrong' };
   }
   try {
-    const keys = await deps.api.accountKeys();
-    await deps.crypto.unlockWithRoot(accountId, root, {
-      keyVersion: keys.keyVersion,
-      ...(keys.sealedPrivateKeys ? { sealedPrivateKeys: decodeB64(keys.sealedPrivateKeys) } : {}),
-    });
+    await openWithRoot(deps.crypto, accountId, root, kit.keyVersion, await deps.api.accountKeys());
     root = undefined;
   } finally {
     if (root) await deps.crypto.release(root).catch(() => undefined);

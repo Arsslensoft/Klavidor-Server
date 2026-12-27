@@ -22,6 +22,7 @@ use crate::notices::{
 };
 use crate::platform::{Platform, random_uuid};
 use crate::ports::{DeviceRepo, PasswordAuth, SecretSeal, StoreError, TokenRepo, UserRepo};
+use crate::register::check_new_secret_key;
 use kemlock_domain::{Email, EmailChange, User, UserId};
 use time::OffsetDateTime;
 
@@ -137,6 +138,17 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
             Some(target_ver) => target_ver,
             None => resilience.secret_key_version,
         };
+        check_new_secret_key(
+            &self.config,
+            resilience.secret_key_version,
+            secret_key_version,
+        )?;
+        if checked.sealed_secret_key.is_some() && secret_key_version == 0 {
+            return Err(AppError::Invalid(
+                "sealedSecretKey goes with an account that has a Secret Key",
+            )
+            .into());
+        }
 
         let now = self.env.now();
         let token = b64url::encode(&self.env.bytes::<32>());
@@ -153,6 +165,7 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
             opaque_epoch: Some(ticket.epoch),
             auth_protocol_version: Some(checked.auth_protocol_version),
             secret_key_version: Some(secret_key_version),
+            sealed_secret_key: checked.sealed_secret_key,
             requested_at: now,
             expires_at: now + EmailChange::LIFETIME,
         };
@@ -220,6 +233,17 @@ pub struct ConfirmEmailChange<U, R, D, T, E> {
 impl<U: UserRepo, R: ProfileRepo, D: DeviceRepo, T: TokenRepo, E: Platform>
     ConfirmEmailChange<U, R, D, T, E>
 {
+    /// The account whose change of address `token` would confirm, while the link is good.
+    pub async fn asked_by(&self, token: &str) -> Result<Option<UserId>, ProfileError> {
+        let now = self.env.now();
+        Ok(self
+            .repo
+            .email_change_by_token(self.env.sha256(token.as_bytes()))
+            .await?
+            .filter(|change| !change.is_expired(now))
+            .map(|change| change.user))
+    }
+
     /// `token` is the one in the link. It is good once, and it is spent by the write that makes
     /// the change, not before: a write that does not happen
     /// ([`ProfileError::AccountChanged`]) leaves the link good. A token that is unknown, spent or

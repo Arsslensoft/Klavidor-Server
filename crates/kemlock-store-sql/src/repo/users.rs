@@ -1,25 +1,120 @@
 //! `UserRepo` on `users`.
 
-use crate::convert::utc;
+use super::items::{lock_meta, mark_signed_only};
+use crate::column_seal::{Column as Sealed, Columns, is_unopened};
+use crate::convert::{from_i64_u32, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
-use crate::owner_lock::begin_locked;
+use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
 use crate::tables::admin::user_state;
+use crate::tables::federation::vault_federation;
 use crate::tables::federation_wiring::replicated_accounts;
 use crate::tables::sso::identities;
 use crate::tables::{
     account_bundles, email_changes, email_confirmations, passkeys, pending_erasures, recovery_kits,
     users,
 };
-use kemlock_app::ports::{EmailConfirmation, StoreError, StoredBundle, UserRepo};
-use kemlock_domain::{Email, Role, User, UserId, UserResilience};
+use kemlock_app::ports::{EmailConfirmation, FirstCopy, StoreError, StoredBundle, UserRepo};
+use kemlock_domain::{
+    Email, Owner, Role, SPACE_COPY_DOMAIN, SecretKeyCopy, ServerId, User, UserId, UserResilience,
+};
+use kemlock_federation::home::Policy;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, TransactionTrait,
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    QuerySelect, TransactionTrait,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+impl SqlStore {
+    /// Gives every space copy that holds another address than its set-aside one that one: a copy
+    /// stored by 0.5.2 holds the address its space's home claimed for it. Also drops the bundles
+    /// of a copy above the key version of its row. For the server to run before it takes
+    /// requests: one transaction, and running it again changes nothing that is right already.
+    /// Returns how many addresses it replaced.
+    pub async fn set_aside_space_copy_addresses(&self) -> Result<u64, StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        match set_aside_in(&txn, self.origin()).await {
+            Ok(moved) => {
+                txn.commit().await.store()?;
+                Ok(moved)
+            }
+            Err(err) => {
+                if let Err(rollback) = txn.rollback().await {
+                    tracing::warn!(%rollback, "rollback after setting addresses aside failed");
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn write_address(
+    txn: &DatabaseTransaction,
+    id: Uuid,
+    address: String,
+) -> Result<(), StoreError> {
+    users::Entity::update_many()
+        .col_expr(
+            users::Column::Email,
+            sea_orm::sea_query::Expr::value(address),
+        )
+        .filter(users::Column::Id.eq(id))
+        .exec(txn)
+        .await
+        .store()?;
+    Ok(())
+}
+
+async fn set_aside_in(txn: &DatabaseTransaction, me: ServerId) -> Result<u64, StoreError> {
+    lock_meta(txn).await?;
+    let copies: Vec<Uuid> = replicated_accounts::Entity::find()
+        .filter(replicated_accounts::Column::Home.ne(me.0))
+        .select_only()
+        .column(replicated_accounts::Column::UserId)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    let mut moving = Vec::new();
+    for id in copies {
+        let Some(row) = users::Entity::find_by_id(id).one(txn).await.store()? else {
+            continue;
+        };
+        account_bundles::Entity::delete_many()
+            .filter(account_bundles::Column::UserId.eq(id))
+            .filter(account_bundles::Column::KeyVersion.gt(row.key_version))
+            .exec(txn)
+            .await
+            .store()?;
+        // A copy of an account's own vault holds the address its own server gave it.
+        if row.email != set_aside_address(id) && is_space_copy(txn, me, id).await? {
+            moving.push(id);
+        }
+    }
+    // Two steps, so that copies holding each other's set-aside addresses don't clash: first one
+    // nobody can have claimed.
+    for id in &moving {
+        let meanwhile = format!("moving-{}@{SPACE_COPY_DOMAIN}", Uuid::new_v4().simple());
+        write_address(txn, *id, meanwhile).await?;
+    }
+    for id in &moving {
+        let address = set_aside_address(*id);
+        let taken = users::Entity::find()
+            .filter(users::Column::Email.eq(address.as_str()))
+            .count(txn)
+            .await
+            .store()?;
+        // An account that is no space copy holds it: this one keeps the other it can't be mailed
+        // or signed in at.
+        if taken == 0 {
+            write_address(txn, *id, address).await?;
+        }
+    }
+    Ok(u64::try_from(moving.len()).unwrap_or(u64::MAX))
+}
 
 /// Keeps the account's current bundle in its history.
 async fn keep_bundle<C: sea_orm::ConnectionTrait>(conn: &C, user: &User) -> Result<(), StoreError> {
@@ -34,12 +129,93 @@ async fn keep_bundle<C: sea_orm::ConnectionTrait>(conn: &C, user: &User) -> Resu
     .await
 }
 
+/// A new account that registered with a Secret Key takes signed writes only for its own vault
+/// from the start (docs/crypto.md, "The signed-only flag"): every client that can sign in to it
+/// signs. In the caller's transaction, which makes the account.
+pub(super) async fn sign_from_the_start(
+    txn: &DatabaseTransaction,
+    user: &User,
+    resilience: UserResilience,
+) -> Result<(), StoreError> {
+    if resilience.secret_key_version >= 2 {
+        mark_signed_only(txn, Owner::User(user.id), user.created_at).await?;
+    }
+    Ok(())
+}
+
+/// Whether the account `id` is a copy that came to this server only as a member of a shared
+/// space: another server's account, whose own vault this server does not hold. Such a copy holds
+/// no email address here: the address stays free for an account of this server.
+pub(super) async fn is_space_copy<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    me: ServerId,
+    id: Uuid,
+) -> Result<bool, StoreError> {
+    let Some(copy) = replicated_accounts::Entity::find_by_id(id)
+        .one(conn)
+        .await
+        .store()?
+    else {
+        return Ok(false);
+    };
+    if copy.home == me.0 {
+        return Ok(false);
+    }
+    let own = vault_federation::Entity::find_by_id((i16::from(Owner::TYPE_USER), id))
+        .one(conn)
+        .await
+        .store()?;
+    Ok(own.is_none_or(|row| row.policy != Policy::Federated.as_str()))
+}
+
+/// The address a space copy is given when an account of this server takes its own: no mail
+/// reaches it and nobody signs in with it.
+pub(super) fn set_aside_address(id: Uuid) -> String {
+    format!("{}@{SPACE_COPY_DOMAIN}", id.simple())
+}
+
+/// Frees `email` for the account `keeper` when a space copy has it. An account that holds the
+/// address for good keeps it, and the write that follows is refused as a duplicate. So is one
+/// that would take an address of [`SPACE_COPY_DOMAIN`] other than its own set-aside one.
+pub(super) async fn release_address<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    me: ServerId,
+    email: &Email,
+    keeper: UserId,
+) -> Result<(), StoreError> {
+    if email.is_reserved() && email.as_str() != set_aside_address(keeper.0) {
+        return Err(StoreError::Duplicate);
+    }
+    let Some(holder) = users::Entity::find()
+        .filter(users::Column::Email.eq(email.as_str()))
+        .one(conn)
+        .await
+        .store()?
+    else {
+        return Ok(());
+    };
+    if holder.id == keeper.0 || !is_space_copy(conn, me, holder.id).await? {
+        return Ok(());
+    }
+    users::Entity::update_many()
+        .col_expr(
+            users::Column::Email,
+            sea_orm::sea_query::Expr::value(set_aside_address(holder.id)),
+        )
+        .filter(users::Column::Id.eq(holder.id))
+        .exec(conn)
+        .await
+        .store()?;
+    Ok(())
+}
+
 /// The account's row and its first bundle, in the caller's transaction.
 pub(crate) async fn insert_account(
     txn: &DatabaseTransaction,
     user: &User,
+    columns: &Columns,
 ) -> Result<(), StoreError> {
-    users::Entity::insert(users::active(user))
+    users::Entity::insert(users::active(user, columns)?)
         .exec(txn)
         .await
         .store()?;
@@ -107,6 +283,7 @@ async fn update_row(
 pub(super) async fn update_in<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user: &User,
+    columns: &Columns,
 ) -> Result<(), StoreError> {
     // The bundle this replaces is kept first, so a key replacement never loses the version
     // before it: whatever path makes the replacement, it comes through here.
@@ -125,14 +302,19 @@ pub(super) async fn update_in<C: sea_orm::ConnectionTrait>(
         )
         .await?;
     }
-    let row = users::ActiveModel {
+    let mut row = users::ActiveModel {
         id: NotSet,
         secret_key_version: NotSet,
         opaque_epoch: NotSet,
         allow_web_vault: NotSet,
         auth_protocol_version: NotSet,
-        ..users::active(user)
+        ..users::active(user, columns)?
     };
+    // A record that didn't open would be taken for one of the other protocol: leave it be.
+    if is_unopened(&user.opaque_record) {
+        row.opaque_record = NotSet;
+        row.opaque2_record = NotSet;
+    }
     let result = users::Entity::update_many()
         .set(row)
         .filter(users::Column::Id.eq(user.id.0))
@@ -146,23 +328,33 @@ pub(super) async fn update_in<C: sea_orm::ConnectionTrait>(
 }
 
 impl UserRepo for SqlStore {
+    async fn key_write_running(&self, user: UserId) -> Result<bool, StoreError> {
+        self.key_write_marked(user).await
+    }
+
     async fn by_id(&self, id: UserId) -> Result<Option<User>, StoreError> {
         users::Entity::find_by_id(id.0)
             .one(self.reader())
             .await
             .store()?
-            .map(users::Model::into_domain)
+            .map(|row| row.into_domain(self.columns()))
             .transpose()
     }
 
+    /// The account that holds `email` here: never a space copy, which holds no address.
     async fn by_email(&self, email: &Email) -> Result<Option<User>, StoreError> {
-        users::Entity::find()
+        let Some(row) = users::Entity::find()
             .filter(users::Column::Email.eq(email.as_str()))
             .one(self.reader())
             .await
             .store()?
-            .map(users::Model::into_domain)
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        if is_space_copy(self.reader(), self.origin(), row.id).await? {
+            return Ok(None);
+        }
+        row.into_domain(self.columns()).map(Some)
     }
 
     async fn bundle_at(
@@ -213,7 +405,8 @@ impl UserRepo for SqlStore {
 
     async fn insert(&self, user: &User) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        insert_account(&txn, user).await?;
+        release_address(&txn, self.origin(), &user.email, user.id).await?;
+        insert_account(&txn, user, self.columns()).await?;
         // A failure above drops the transaction, which rolls it back.
         txn.commit().await.store()
     }
@@ -222,19 +415,27 @@ impl UserRepo for SqlStore {
         &self,
         user: &User,
         resilience: UserResilience,
+        copy: Option<&SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        users::Entity::insert(users::active_with_resilience(user, resilience))
-            .exec(&txn)
-            .await
-            .store()?;
+        release_address(&txn, self.origin(), &user.email, user.id).await?;
+        users::Entity::insert(users::active_with_resilience(
+            user,
+            resilience,
+            copy,
+            self.columns(),
+        )?)
+        .exec(&txn)
+        .await
+        .store()?;
         keep_bundle(&txn, user).await?;
+        sign_from_the_start(&txn, user, resilience).await?;
         txn.commit().await.store()
     }
 
     async fn update(&self, user: &User) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        update_in(&txn, user).await?;
+        update_in(&txn, user, self.columns()).await?;
         txn.commit().await.store()
     }
 
@@ -319,7 +520,8 @@ impl UserRepo for SqlStore {
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        users::Entity::insert(users::active(user))
+        release_address(&txn, self.origin(), &user.email, user.id).await?;
+        users::Entity::insert(users::active(user, self.columns())?)
             .exec(&txn)
             .await
             .store()?;
@@ -342,16 +544,24 @@ impl UserRepo for SqlStore {
         &self,
         user: &User,
         resilience: UserResilience,
+        copy: Option<&SecretKeyCopy>,
         token_hash: [u8; 32],
         requested_at: OffsetDateTime,
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        users::Entity::insert(users::active_with_resilience(user, resilience))
-            .exec(&txn)
-            .await
-            .store()?;
+        release_address(&txn, self.origin(), &user.email, user.id).await?;
+        users::Entity::insert(users::active_with_resilience(
+            user,
+            resilience,
+            copy,
+            self.columns(),
+        )?)
+        .exec(&txn)
+        .await
+        .store()?;
         keep_bundle(&txn, user).await?;
+        sign_from_the_start(&txn, user, resilience).await?;
         email_confirmations::Entity::insert(email_confirmations::ActiveModel {
             user_id: Set(user.id.0),
             token_hash: Set(token_hash.to_vec()),
@@ -482,7 +692,158 @@ impl UserRepo for SqlStore {
             .one(self.reader())
             .await
             .store()?
-            .and_then(|row| row.opaque2_record))
+            .and_then(|row| {
+                self.columns()
+                    .open_optional(Sealed::Opaque2Record, id.0, row.opaque2_record)
+            }))
+    }
+
+    async fn allow_device_requests(&self, id: UserId) -> Result<bool, StoreError> {
+        Ok(users::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_none_or(|row| row.allow_device_requests != Some(false)))
+    }
+
+    async fn set_allow_device_requests(&self, id: UserId, allow: bool) -> Result<(), StoreError> {
+        let row = users::ActiveModel {
+            allow_device_requests: Set(Some(allow)),
+            ..Default::default()
+        };
+        users::Entity::update_many()
+            .set(row)
+            .filter(users::Column::Id.eq(id.0))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn change_allow_device_requests(
+        &self,
+        id: UserId,
+        allow: bool,
+    ) -> Result<bool, StoreError> {
+        let row = users::ActiveModel {
+            allow_device_requests: Set(Some(allow)),
+            ..Default::default()
+        };
+        // Null is yes, so it counts among the values that turning off changes.
+        let other = if allow {
+            Condition::all().add(users::Column::AllowDeviceRequests.eq(false))
+        } else {
+            Condition::any()
+                .add(users::Column::AllowDeviceRequests.is_null())
+                .add(users::Column::AllowDeviceRequests.eq(true))
+        };
+        let res = users::Entity::update_many()
+            .set(row)
+            .filter(users::Column::Id.eq(id.0))
+            .filter(other)
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(res.rows_affected > 0)
+    }
+
+    async fn change_allow_web_vault(&self, id: UserId, allow: bool) -> Result<bool, StoreError> {
+        let row = users::ActiveModel {
+            allow_web_vault: Set(allow),
+            ..Default::default()
+        };
+        let res = users::Entity::update_many()
+            .set(row)
+            .filter(users::Column::Id.eq(id.0))
+            .filter(users::Column::AllowWebVault.eq(!allow))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(res.rows_affected > 0)
+    }
+
+    async fn sealed_secret_key(&self, id: UserId) -> Result<Option<SecretKeyCopy>, StoreError> {
+        let Some(row) = users::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+        else {
+            return Ok(None);
+        };
+        let (Some(sealed), Some(key_version)) =
+            (row.sealed_secret_key, row.sealed_secret_key_version)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SecretKeyCopy {
+            sealed: self.columns().open(Sealed::SealedSecretKey, id.0, sealed),
+            key_version: from_i64_u32(key_version, "secret key copy version")?,
+        }))
+    }
+
+    async fn set_first_sealed_secret_key(
+        &self,
+        id: UserId,
+        copy: &SecretKeyCopy,
+    ) -> Result<FirstCopy, StoreError> {
+        // Not for a key version the account has left: a rotation's own copy stays.
+        let txn = begin_locked_at(self, id, Some(copy.key_version)).await?;
+        let row = users::Entity::find_by_id(id.0)
+            .one(&txn)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
+        if let (Some(sealed), Some(version)) =
+            (row.sealed_secret_key, row.sealed_secret_key_version)
+            && version == i64::from(copy.key_version)
+        {
+            let held = SecretKeyCopy {
+                sealed: self.columns().open(Sealed::SealedSecretKey, id.0, sealed),
+                key_version: copy.key_version,
+            };
+            return Ok(FirstCopy::of_held(&held, copy));
+        }
+        let written = users::ActiveModel {
+            sealed_secret_key: Set(Some(self.columns().seal(
+                Sealed::SealedSecretKey,
+                id.0,
+                copy.sealed.clone(),
+            )?)),
+            sealed_secret_key_version: Set(Some(i64::from(copy.key_version))),
+            ..Default::default()
+        };
+        users::Entity::update_many()
+            .set(written)
+            .filter(users::Column::Id.eq(id.0))
+            .exec(&txn)
+            .await
+            .store()?;
+        txn.commit().await.store()?;
+        Ok(FirstCopy::Stored)
+    }
+
+    async fn set_sealed_secret_key(
+        &self,
+        id: UserId,
+        copy: &SecretKeyCopy,
+    ) -> Result<(), StoreError> {
+        let txn = begin_locked_at(self, id, Some(copy.key_version)).await?;
+        let row = users::ActiveModel {
+            sealed_secret_key: Set(Some(self.columns().seal(
+                Sealed::SealedSecretKey,
+                id.0,
+                copy.sealed.clone(),
+            )?)),
+            sealed_secret_key_version: Set(Some(i64::from(copy.key_version))),
+            ..Default::default()
+        };
+        users::Entity::update_many()
+            .set(row)
+            .filter(users::Column::Id.eq(id.0))
+            .exec(&txn)
+            .await
+            .store()?;
+        txn.commit().await.store()
     }
 
     async fn set_allow_web_vault(&self, id: UserId, allow: bool) -> Result<bool, StoreError> {

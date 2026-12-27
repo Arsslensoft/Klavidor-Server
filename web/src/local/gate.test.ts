@@ -101,7 +101,64 @@ describe('a browser that can write nothing', () => {
   });
 });
 
-describe('a browser that cannot write what the server bore out', () => {
+describe('keys that come with nothing to tell their set by', () => {
+  it('are unchecked where the set said for that version has a fingerprint', async () => {
+    const gate = await tab();
+    const mark = vi.fn(async () => undefined);
+    gate.setKeyWatch({
+      held: async () => 2,
+      identify: async () => {
+        throw new Error('no private keys');
+      },
+      marked: async () => ({ version: 2, id: 'two' }),
+      mark,
+      behind: () => undefined,
+    });
+    await gate.checkKeys(A);
+    expect(gate.keysStanding()).toEqual({ state: 'unchecked', account: A });
+    const run = vi.fn(async () => 'kept');
+    await expect(gate.withKeys(A, run)).rejects.toBeInstanceOf(gate.UnnamedKeysError);
+    expect(run).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
+  });
+});
+
+describe('a browser that cannot read what was said', () => {
+  const unreadable = async (): Promise<KeyMark | undefined> => {
+    throw new Error('the database did not open');
+  };
+
+  it('writes nothing over it and takes no keys for the first seen', async () => {
+    const gate = await tab();
+    const mark = vi.fn(async () => undefined);
+    gate.setKeyWatch({ held: async () => 2, marked: unreadable, mark, behind: () => undefined });
+    await gate.checkKeys(A);
+    expect(gate.keysStanding()).toEqual({ state: 'clear' });
+    await expect(gate.withKeys(A, async () => 'kept')).resolves.toBe('kept');
+    await gate.replacingKeys(A, 3, async () => undefined);
+    expect(mark).not.toHaveBeenCalled();
+    expect(gate.firstKeys()).toBeUndefined();
+  });
+
+  it('reads it again where the first try failed', async () => {
+    const gate = await tab();
+    const marked = vi.fn(async (): Promise<KeyMark | undefined> => ({ version: 2, id: 'two' }));
+    marked.mockImplementationOnce(unreadable);
+    const mark = vi.fn(async () => undefined);
+    gate.setKeyWatch({
+      held: async () => 1,
+      identify: async () => 'one',
+      served: async () => ({ version: 1, id: 'one' }),
+      marked,
+      mark,
+      behind: () => undefined,
+    });
+    await expect(gate.withKeys(A, async () => 'kept')).rejects.toBeInstanceOf(gate.RolledBackKeysError);
+    expect(mark).not.toHaveBeenCalled();
+  });
+});
+
+describe('a browser that cannot write what the person accepted', () => {
   /** A browser that says `said` and takes nothing new. */
   async function full(held: KeyMark, said: { now: KeyMark }, served: KeyMark) {
     vi.resetModules();
@@ -119,9 +176,11 @@ describe('a browser that cannot write what the server bore out', () => {
     return { gate, behind, ask };
   }
 
-  it('keeps reading with the lower keys of a restored server, and asks once', async () => {
+  it('keeps reading with the older keys once the person said so', async () => {
     const mine = { version: 1, id: 'one' };
     const { gate, behind, ask } = await full(mine, { now: { version: 2, id: 'two' } }, mine);
+    await expect(gate.withKeys(A, async () => 'read')).rejects.toBeInstanceOf(gate.RolledBackKeysError);
+    await gate.acceptOlderKeys();
     expect(await gate.withKeys(A, async () => 'read')).toBe('read');
     expect(await gate.withKeys(A, async () => 'again')).toBe('again');
     expect(ask).toHaveBeenCalledOnce();
@@ -132,6 +191,8 @@ describe('a browser that cannot write what the server bore out', () => {
     const mine = { version: 1, id: 'one' };
     const said = { now: { version: 2, id: 'two' } };
     const { gate, behind } = await full(mine, said, mine);
+    await expect(gate.withKeys(A, async () => 'read')).rejects.toBeInstanceOf(gate.RolledBackKeysError);
+    await gate.acceptOlderKeys();
     await gate.withKeys(A, async () => 'read');
     said.now = { version: 3, id: 'three' };
     await expect(gate.withKeys(A, async () => 'read')).rejects.toBeInstanceOf(gate.StaleKeysError);
@@ -150,10 +211,39 @@ describe('a tab that opens with keys other than those said', () => {
     expect(marks).toEqual([replaced]);
   });
 
-  it('says its own lower keys once the server has them, as after a restore', async () => {
+  it('locks before the screens are cleared to show the vault', async () => {
+    const { gate, behind } = await unlocked(old, replaced, replaced);
+    const standingAtLock: string[] = [];
+    behind.mockImplementation(() => void standingAtLock.push(gate.keysStanding().state));
+    await gate.checkKeys(A);
+    expect(standingAtLock).toEqual(['checking']);
+  });
+
+  it('stops and says nothing where the server has the older ones too', async () => {
+    const { gate, marks, behind } = await unlocked(old, replaced, old);
+    const run = vi.fn(async () => 'kept');
+    await expect(gate.withKeys(A, run)).rejects.toBeInstanceOf(gate.RolledBackKeysError);
+    expect(run).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
+    expect(marks).toEqual([replaced]);
+    expect(gate.keysStanding()).toEqual({ state: 'back', account: A, held: old, seen: replaced });
+  });
+
+  it('lowers what is said on the person’s word only', async () => {
     const { gate, marks } = await unlocked(old, replaced, old);
-    await expect(gate.withKeys(A, async () => 'kept')).resolves.toBe('kept');
+    await gate.checkKeys(A);
+    expect(marks).toEqual([replaced]);
+    await gate.acceptOlderKeys();
     expect(marks.at(-1)).toEqual(old);
+    expect(gate.keysStanding()).toEqual({ state: 'clear' });
+    await expect(gate.withKeys(A, async () => 'kept')).resolves.toBe('kept');
+  });
+
+  it('stops on another set of the same version', async () => {
+    const other = { version: 2, id: 'third' };
+    const { gate, marks } = await unlocked(other, replaced, other);
+    await expect(gate.withKeys(A, async () => 'kept')).rejects.toBeInstanceOf(gate.RolledBackKeysError);
+    expect(marks).toEqual([replaced]);
   });
 
   it('tells two sets of the same version apart', async () => {
@@ -161,6 +251,13 @@ describe('a tab that opens with keys other than those said', () => {
     const { gate, behind } = await unlocked(replaced, other, other);
     await expect(gate.withKeys(A, async () => 'kept')).rejects.toThrow('the account keys were replaced');
     expect(behind).toHaveBeenCalled();
+  });
+
+  it('says newer keys the server bears out, without asking the person', async () => {
+    const { gate, marks } = await unlocked(replaced, old, replaced);
+    await gate.checkKeys(A);
+    expect(gate.keysStanding()).toEqual({ state: 'clear' });
+    expect(marks.at(-1)).toEqual(replaced);
   });
 });
 
@@ -192,6 +289,8 @@ describe('a tab left open since before a server restore', () => {
     await stale.gate.localReady(A);
     current = older;
     const right = await opened(older, marks, served);
+    await right.gate.checkKeys(A);
+    await right.gate.acceptOlderKeys();
     await expect(right.gate.withKeys(A, async () => 'kept')).resolves.toBe('kept');
 
     await expect(stale.gate.withKeys(A, async () => 'kept')).rejects.toThrow('the account keys were replaced');

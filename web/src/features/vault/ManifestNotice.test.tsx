@@ -9,6 +9,12 @@ const OWN = 'user:99999999-9999-4999-8999-999999999999';
 const ID = '11111111-1111-4111-8111-111111111111';
 
 describe('ManifestNoticeView', () => {
+  it('says that a vault and spaces whose lists were never read could not be checked', () => {
+    renderWithIntl(<ManifestNoticeView warning={{ ...NO_WARNING, unread: [OWN, 'space:s1', 'space:s2'] }} />);
+    expect(screen.getByText(/Your vault couldn't be checked/)).toBeInTheDocument();
+    expect(screen.getByText(/2 shared spaces couldn't be checked/)).toBeInTheDocument();
+  });
+
   it('shows nothing when all is as signed', () => {
     const { container } = renderWithIntl(<ManifestNoticeView warning={NO_WARNING} />);
     expect(container).toBeEmptyDOMElement();
@@ -51,7 +57,7 @@ describe('ManifestNoticeView', () => {
     };
     renderWithIntl(<ManifestNoticeView warning={warning} />);
     expect(screen.getByText(/1 change to an item carries a signature that is not its writer/)).toBeInTheDocument();
-    expect(screen.getByText(/2 changes to items have no signature and are in no signed list yet/)).toBeInTheDocument();
+    expect(screen.getByText(/2 changes to items can't be confirmed as genuine/)).toBeInTheDocument();
   });
 
   it.each([

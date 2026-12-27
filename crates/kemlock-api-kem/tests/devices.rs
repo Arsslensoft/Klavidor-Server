@@ -6,6 +6,8 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
+use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
+use kemlock_app::sealed::PURPOSE_TOTP;
 use kemlock_domain::DeviceId;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -107,12 +109,37 @@ async fn a_new_device_is_approved_by_an_open_one_and_signs_in() {
 
     assert_eq!(poll(&new_device, &id).await["status"], "pending");
 
-    // The open device approves with the root key sealed to the new device's key.
-    let approved = answer(
+    // A session alone can't approve.
+    let bare = answer(
         &open,
         &session,
         &id,
         json!({"decision": "approve", "sealedKey": sealed_box()}),
+    )
+    .await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "proof-required");
+    assert_eq!(poll(&new_device, &id).await["status"], "pending");
+
+    // A wrong proof says so, apart from a missing one, and approves nothing.
+    let wrong = answer(
+        &open,
+        &session,
+        &id,
+        json!({"decision": "approve", "sealedKey": sealed_box(), "proof": "000000"}),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.json());
+    assert_eq!(wrong.problem(), "proof-refused");
+    assert_eq!(poll(&new_device, &id).await["status"], "pending");
+
+    // The open device approves with the root key sealed to the new device's key.
+    let proof = password_proof(&open, EMAIL).await;
+    let approved = answer(
+        &open,
+        &session,
+        &id,
+        json!({"decision": "approve", "sealedKey": sealed_box(), "proof": proof}),
     )
     .await;
     assert_eq!(approved.status, StatusCode::NO_CONTENT);
@@ -152,6 +179,74 @@ async fn a_new_device_is_approved_by_an_open_one_and_signs_in() {
 }
 
 #[tokio::test]
+async fn an_approved_device_still_owes_the_accounts_second_step() {
+    const SECRET: &[u8] = b"12345678901234567890";
+    const SECRET_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let (app, open, session) = open_device().await;
+    let account = app.store.user_by_email(EMAIL).expect("the account");
+    app.store
+        .put(&TwoFactor {
+            user: account.id,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: app.crypto.seal(PURPOSE_TOTP, SECRET),
+            enabled: true,
+            created_at: app.clock.now(),
+        })
+        .await
+        .expect("the second step is stored");
+
+    let new_device = app.client();
+    let asked = ask(&new_device, EMAIL).await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.json());
+    let id = asked.json()["requestId"]
+        .as_str()
+        .expect("requestId")
+        .to_owned();
+    let approved = answer(
+        &open,
+        &session,
+        &id,
+        json!({
+            "decision": "approve",
+            "sealedKey": sealed_box(),
+            "proof": totp_now(&app, SECRET_BASE32),
+        }),
+    )
+    .await;
+    assert_eq!(
+        approved.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        approved.json()
+    );
+
+    let owed = sign_in_as_approved(&new_device, &id).await;
+    assert_eq!(owed.status, StatusCode::OK, "{:?}", owed.json());
+    let owed = owed.json();
+    assert_eq!(owed["status"], "two_factor_required");
+    assert_eq!(owed["methods"], json!(["totp"]));
+    assert!(owed.get("accessToken").is_none(), "{owed}");
+
+    // The code that approved is used: the next one passes.
+    app.clock.advance(time::Duration::seconds(30));
+    let passed = new_device
+        .post(
+            "/kem/v1/auth/two-factor",
+            json!({
+                "challenge": owed["challenge"],
+                "method": "totp",
+                "code": totp_now(&app, SECRET_BASE32),
+            }),
+        )
+        .await;
+    assert_eq!(passed.status, StatusCode::OK, "{:?}", passed.json());
+    assert_eq!(
+        Session::from_tokens(&passed.json()).user_id,
+        session.user_id
+    );
+}
+
+#[tokio::test]
 async fn a_denial_gives_no_key_and_no_sign_in() {
     let (app, open, session) = open_device().await;
     let new_device = app.client();
@@ -186,11 +281,12 @@ async fn only_the_key_that_asked_can_read_or_use_the_answer() {
         .as_str()
         .expect("requestId")
         .to_owned();
+    let proof = password_proof(&open, EMAIL).await;
     answer(
         &open,
         &session,
         &id,
-        json!({"decision": "approve", "sealedKey": sealed_box()}),
+        json!({"decision": "approve", "sealedKey": sealed_box(), "proof": proof}),
     )
     .await;
 
@@ -1077,4 +1173,48 @@ async fn the_browser_protection_is_kept_and_shown_back() {
     assert_eq!(got.status, StatusCode::OK);
     assert_eq!(got.json()["protection"], "browser");
     assert_eq!(got.json()["wrappedKey"], b64(&[0xc4u8; 93]));
+}
+
+#[tokio::test]
+async fn an_old_session_with_nothing_to_prove_with_approves_no_device() {
+    let (app, open, session) = open_device().await;
+    // Past the ten minutes a sign-in counts as fresh; a refresh doesn't renew it.
+    app.clock.advance(time::Duration::minutes(11));
+    let refreshed = open
+        .post(
+            "/kem/v1/auth/token",
+            json!({"grantType": "refresh_token", "refreshToken": session.refresh_token}),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{:?}", refreshed.json());
+    let session = Session::from_tokens(&refreshed.json());
+
+    let new_device = app.client();
+    let asked = ask(&new_device, EMAIL).await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.json());
+    let id = asked.json()["requestId"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    // An account single sign-on made: no master password, and no passkey.
+    let user = kemlock_domain::UserId(uuid::Uuid::parse_str(&session.user_id).expect("a UUID"));
+    let mut account = app.store.user(user).expect("the account");
+    account.opaque_record = None;
+    account.wrapped_root_key = Vec::new();
+    app.store.put_user(account);
+
+    let refused = answer(
+        &open,
+        &session,
+        &id,
+        json!({"decision": "approve", "sealedKey": sealed_box()}),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.problem(), "sign-in-again");
 }

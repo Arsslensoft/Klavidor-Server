@@ -11,8 +11,9 @@ use crate::error::AppError;
 use crate::notices::{Notice, Notices, PasswordChangedNotice};
 use crate::platform::{Platform, random_uuid};
 use crate::ports::{PasswordAuth, SecretSeal, UserRepo};
-use crate::register::WRAPPED_ROOT_KEY_LEN;
-use kemlock_domain::{KdfParams, User, UserId, UserResilience};
+use crate::register::{WRAPPED_ROOT_KEY_LEN, check_new_secret_key, check_secret_key_copy};
+use crate::rotation::NewRecords;
+use kemlock_domain::{CopyChange, KdfParams, SecretKeyCopy, User, UserId, UserResilience};
 
 /// What the browser makes with the new master key: the last OPAQUE registration message, the
 /// settings and salt of the master key, and the root key wrapped under it and the record's export
@@ -29,6 +30,8 @@ pub struct NewCredentials {
     /// Optional `authProtocolVersion` (`1` = `opaque1`, `2` = `opaque2`); when `None`, preserves
     /// the account's current version. Downgrading from `2` to `1` is refused.
     pub auth_protocol_version: Option<u8>,
+    /// The Secret Key sealed for the person's other devices, when the client sends one.
+    pub sealed_secret_key: Option<Vec<u8>>,
 }
 
 impl NewCredentials {
@@ -56,6 +59,32 @@ pub(super) struct Checked {
     pub(super) wrapped_root_key: Vec<u8>,
     pub(super) secret_key_version: Option<u8>,
     pub(super) auth_protocol_version: u8,
+    pub(super) sealed_secret_key: Option<Vec<u8>>,
+}
+
+/// What a write of new credentials does with the stored copy of the Secret Key: the one that came
+/// with them is stored, and without one a copy goes once the account's Secret Key version is
+/// another one.
+fn copy_change(
+    sealed: Option<Vec<u8>>,
+    key_version: u32,
+    before: u8,
+    after: u8,
+) -> Result<CopyChange, ProfileError> {
+    Ok(match sealed {
+        Some(_) if after == 0 => {
+            return Err(AppError::Invalid(
+                "sealedSecretKey goes with an account that has a Secret Key",
+            )
+            .into());
+        }
+        Some(sealed) => CopyChange::Set(SecretKeyCopy {
+            sealed,
+            key_version,
+        }),
+        None if before != after => CopyChange::Drop,
+        None => CopyChange::Keep,
+    })
 }
 
 /// Checks what a client sent, without opening any of it. The settings must be exactly the
@@ -87,6 +116,9 @@ pub(super) fn check<P: PasswordAuth>(
     if new.wrapped_root_key.len() != WRAPPED_ROOT_KEY_LEN {
         return Err(AppError::Invalid("the wrapped root key is malformed").into());
     }
+    if let Some(sealed) = &new.sealed_secret_key {
+        check_secret_key_copy(sealed)?;
+    }
     let opaque_record = if target_proto == 2 {
         auth.opaque2_registration_record(&new.upload)?
     } else {
@@ -98,6 +130,7 @@ pub(super) fn check<P: PasswordAuth>(
         wrapped_root_key: new.wrapped_root_key,
         secret_key_version: new.secret_key_version,
         auth_protocol_version: target_proto,
+        sealed_secret_key: new.sealed_secret_key,
     })
 }
 
@@ -231,6 +264,20 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         if ticket.protocol != checked.auth_protocol_version {
             return Err(ProfileError::SignInAgain);
         }
+        if self.config.require_2skd && secret_key_version == 0 {
+            return Err(AppError::SecretKeyRequired.into());
+        }
+        check_new_secret_key(
+            &self.config,
+            resilience.secret_key_version,
+            secret_key_version,
+        )?;
+        let copy = copy_change(
+            checked.sealed_secret_key,
+            account.key_version,
+            resilience.secret_key_version,
+            secret_key_version,
+        )?;
         resilience.secret_key_version = secret_key_version;
         resilience.auth_protocol_version = checked.auth_protocol_version;
         resilience.opaque_epoch = ticket.epoch;
@@ -243,7 +290,7 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         };
         if !self
             .repo
-            .replace_credentials_and_resilience(&account, &after, resilience)
+            .replace_credentials_and_resilience(&account, &after, resilience, &copy)
             .await?
         {
             return Err(ProfileError::AccountChanged);
@@ -347,14 +394,22 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         if ticket.protocol != checked.auth_protocol_version {
             return Err(ProfileError::SignInAgain);
         }
+        let held_version = resilience.secret_key_version;
         if let Some(target_ver) = checked.secret_key_version {
             if target_ver < resilience.secret_key_version {
                 return Err(
                     AppError::Invalid("cannot downgrade Secret Key version from 2SKD").into(),
                 );
             }
+            check_new_secret_key(&self.config, held_version, target_ver)?;
             resilience.secret_key_version = target_ver;
         }
+        let copy = copy_change(
+            checked.sealed_secret_key,
+            account.key_version,
+            held_version,
+            resilience.secret_key_version,
+        )?;
         resilience.auth_protocol_version = checked.auth_protocol_version;
         resilience.opaque_epoch = ticket.epoch;
         let now = self.env.now();
@@ -372,7 +427,7 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         };
         if !self
             .repo
-            .replace_credentials_and_resilience(&account, &after, resilience)
+            .replace_credentials_and_resilience(&account, &after, resilience, &copy)
             .await?
         {
             return Err(ProfileError::AccountChanged);
@@ -387,6 +442,38 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         Ok(PasswordChanged {
             account: after,
             others_signed_out: sign_out_others,
+        })
+    }
+}
+
+impl<U: UserRepo, R, P: PasswordAuth, S: SecretSeal, E: Platform> Credentials<U, R, P, S, E> {
+    /// The records a rotation installs when the account takes a new Secret Key with its new vault
+    /// key: checked as a change of password is, and written by the rotation.
+    pub async fn rotated_records(
+        &self,
+        user: UserId,
+        new: NewCredentials,
+        ticket: &[u8],
+        jkt: &str,
+    ) -> Result<NewRecords, ProfileError> {
+        let account = account(&self.users, user).await?;
+        changeable_password(&account)?;
+        let ticket = self.open_for_password(&account, ticket, jkt)?;
+        let resilience = self.users.resilience(user).await?;
+        let checked = check(&self.auth, new, resilience.auth_protocol_version)?;
+        if ticket.protocol != checked.auth_protocol_version {
+            return Err(ProfileError::SignInAgain);
+        }
+        if checked.secret_key_version != Some(2) || checked.auth_protocol_version != 1 {
+            return Err(AppError::Invalid(
+                "a new Secret Key has secretKeyVersion 2 and authProtocolVersion 1",
+            )
+            .into());
+        }
+        Ok(NewRecords {
+            opaque_record: checked.opaque_record,
+            kdf: checked.kdf,
+            opaque_epoch: ticket.epoch,
         })
     }
 

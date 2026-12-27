@@ -5,6 +5,7 @@
 //! here, so the two can't drift apart.
 
 use crate::dto::*;
+use kemlock_api_kem::dto::{RemovedSignInLinkDto, SignInLinkDto, SignInLinksResponse};
 use kemlock_api_kem::openapi::ProblemDoc;
 use kemlock_api_kem::{CustomFieldDto, CustomFieldsDto, KindsDto};
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
@@ -245,6 +246,84 @@ doc!(
         (
             status = 409,
             description = "Your own account, the last admin, or the only owner of a space",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+    )
+);
+
+doc!(
+    doc_user_sign_in_links,
+    get,
+    path = "/admin/v1/users/{id}/sign-in-links",
+    tag = "users",
+    security(("dpop" = [])),
+    params(("id" = String, Path, description = "The account's UUID")),
+    responses((
+        status = 200,
+        description = "The providers that sign in to the account",
+        body = SignInLinksResponse
+    ))
+);
+
+doc!(
+    doc_user_sign_in_link_remove,
+    delete,
+    path = "/admin/v1/users/{id}/sign-in-links/{link}",
+    tag = "users",
+    security(("dpop" = [])),
+    params(
+        ("id" = String, Path, description = "The account's UUID"),
+        ("link" = String, Path, description = "The link's id"),
+        (
+            "Step-Up-Token" = String,
+            Header,
+            description = "A fresh step-up token"
+        ),
+    ),
+    responses(
+        (
+            status = 204,
+            description = "Removed; the devices it signed in are signed out"
+        ),
+        (
+            status = 404,
+            description = "The account has no such link",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+        (
+            status = 409,
+            description = "It is the only way into the account",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+    )
+);
+
+doc!(
+    doc_user_sign_in_link_allow,
+    delete,
+    path = "/admin/v1/users/{id}/sign-in-links/removed/{link}",
+    tag = "users",
+    security(("dpop" = [])),
+    params(
+        ("id" = String, Path, description = "The account's UUID"),
+        ("link" = String, Path, description = "The removed link's id"),
+        (
+            "Step-Up-Token" = String,
+            Header,
+            description = "A fresh step-up token"
+        ),
+    ),
+    responses(
+        (
+            status = 204,
+            description = "Allowed: the next sign-in with it links it by the usual rules"
+        ),
+        (
+            status = 404,
+            description = "The account has no such removed link",
             body = ProblemDoc,
             content_type = "application/problem+json"
         ),
@@ -1031,7 +1110,9 @@ doc!(
     paths(
         doc_openapi, doc_me, doc_step_up_password_start, doc_step_up_password_finish,
         doc_step_up_totp, doc_step_up_passkey_options, doc_step_up_passkey_finish, doc_overview,
-        doc_users_list, doc_user_delete, doc_user_sign_out, doc_user_disable, doc_user_enable,
+        doc_users_list, doc_user_delete, doc_user_sign_in_links, doc_user_sign_in_link_remove,
+        doc_user_sign_in_link_allow,
+        doc_user_sign_out, doc_user_disable, doc_user_enable,
         doc_user_allow, doc_user_give_back,
         doc_user_cancel_erasure, doc_user_reset_two_step, doc_invites_list,
         doc_invite_create, doc_invite_resend, doc_invite_revoke, doc_spaces_list, doc_space_get,
@@ -1044,7 +1125,7 @@ doc!(
         doc_compliance_log, doc_compliance_update
     ),
     components(schemas(
-        ProblemDoc, MeResponse, StepUpStartRequest, StepUpStartResponse, StepUpFinishRequest,
+        ProblemDoc, MeResponse, SignInLinksResponse, SignInLinkDto, RemovedSignInLinkDto, StepUpStartRequest, StepUpStartResponse, StepUpFinishRequest,
         StepUpTotpRequest, StepUpResponse, StepUpPasskeyOptionsResponse, StepUpPasskeyRequest,
         OverviewDto, AdminUserDto, UsersPageDto, InviteRequest,
         InviteDto, InviteIssuedDto, SpaceOwnerDto, AdminSpaceDto, SpacesPageDto,

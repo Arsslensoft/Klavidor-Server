@@ -1,8 +1,9 @@
 //! `server.key` and the secrets sealed under it.
 //!
 //! `data/server.key` is 32 random bytes (docs/crypto.md, "Server-side secrets"), made at first
-//! start with mode 0600 on Unix, or taken from `KEMLOCK_SERVER_KEY` (64 hex characters or 43
-//! base64url characters) so it can live in a mounted secret instead. The sealed files have a copy
+//! start with mode 0600 on Unix, or given by `KEMLOCK_SERVER_KEY_FILE` (a file, such as a mounted
+//! secret) or `KEMLOCK_SERVER_KEY` (64 hex characters or 43 base64url characters), so that it can
+//! live apart from the data. The sealed files have a copy
 //! in the database (`shared_keys`), so replicas agree on them. Two secrets the API needs
 //! are kept sealed under it in files, because the store has no settings API yet: the OPAQUE
 //! server setup (`opaque-setup.sealed`, purpose `"opaque-setup"`) and the access-token signing
@@ -83,6 +84,15 @@ pub fn parse_server_key(text: &str) -> Result<[u8; 32], KeyError> {
                     .to_owned(),
             )
         })
+}
+
+/// Reads a server key kept in a file: the 32 bytes themselves, as `server.key` is, or the text
+/// `KEMLOCK_SERVER_KEY` takes.
+pub fn server_key_from_file(bytes: &[u8]) -> Result<[u8; 32], KeyError> {
+    if let Ok(raw) = <[u8; 32]>::try_from(bytes) {
+        return Ok(raw);
+    }
+    parse_server_key(std::str::from_utf8(bytes).unwrap_or_default())
 }
 
 /// Opens a new file for private data: it must not exist, and on Unix only its owner can read it.

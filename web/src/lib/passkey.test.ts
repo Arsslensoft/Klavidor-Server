@@ -3,6 +3,8 @@ import { encodeB64 } from './b64url';
 import {
   PasskeyError,
   assertWithPasskey,
+  assertWithPasskeyAndPrf,
+  createPasskey,
   decodeCreationOptions,
   decodeRequestOptions,
   encodeCredential,
@@ -130,5 +132,76 @@ describe('decodeCreationOptions', () => {
 
   it('refuses options with no user', () => {
     expect(() => decodeCreationOptions({ challenge: encodeB64(new Uint8Array([1])) })).toThrow(PasskeyError);
+  });
+});
+
+describe('what goes to the server of a passkey that opens the vault', () => {
+  const secret = new Uint8Array(32).fill(7);
+
+  function browser(made: Record<string, unknown>) {
+    vi.stubGlobal('PublicKeyCredential', class {});
+    vi.stubGlobal('navigator', { credentials: { create: vi.fn(async () => made), get: vi.fn(async () => made) } });
+  }
+
+  it('keeps only whether PRF is on from the browser\'s own JSON of a new passkey', async () => {
+    // The shape `PublicKeyCredential.toJSON()` returns (WebAuthn level 3): the PRF output is in it, as base64url.
+    const json = {
+      id: 'Y3JlZA',
+      rawId: 'Y3JlZA',
+      type: 'public-key',
+      authenticatorAttachment: 'platform',
+      response: {
+        clientDataJSON: 'eyJ9',
+        attestationObject: 'o2Nm',
+        authenticatorData: 'SZYN',
+        transports: ['internal', 'hybrid'],
+        publicKey: 'MFkw',
+        publicKeyAlgorithm: -7,
+      },
+      clientExtensionResults: {
+        credProps: { rk: true },
+        prf: { enabled: true, results: { first: encodeB64(secret) } },
+      },
+    };
+    browser({
+      id: 'Y3JlZA',
+      rawId: buffer(1),
+      type: 'public-key',
+      toJSON: () => structuredClone(json),
+      getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: secret.slice().buffer } } }),
+    });
+    const made = await createPasskey({ challenge: 'AAAA', user: { id: 'AAAA', name: 'a', displayName: 'a' } });
+    expect(made.credential).toEqual({
+      ...json,
+      clientExtensionResults: { credProps: { rk: true }, prf: { enabled: true } },
+    });
+    expect(JSON.stringify(made.credential)).not.toContain(encodeB64(secret));
+    // The browser still has the output, to wrap the vault key with.
+    expect(made.prfOutput).toEqual(secret);
+  });
+
+  it('drops the PRF results of a new passkey from a browser with no toJSON', async () => {
+    browser({
+      id: 'cred',
+      rawId: buffer(1),
+      type: 'public-key',
+      response: { attestationObject: buffer(2), clientDataJSON: buffer(3) },
+      getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: secret.slice().buffer } } }),
+    });
+    const made = await createPasskey({ challenge: 'AAAA', user: { id: 'AAAA', name: 'a', displayName: 'a' } });
+    expect(made.credential['clientExtensionResults']).toEqual({ prf: { enabled: true } });
+  });
+
+  it('sends no PRF results with a sign-in', async () => {
+    browser({
+      id: 'cred',
+      rawId: buffer(1),
+      type: 'public-key',
+      response: { authenticatorData: buffer(2), clientDataJSON: buffer(3), signature: buffer(4), userHandle: null },
+      getClientExtensionResults: () => ({ prf: { results: { first: secret.slice().buffer } } }),
+    });
+    const answer = await assertWithPasskeyAndPrf({ challenge: 'AAAA' });
+    expect(answer.credential['clientExtensionResults']).toEqual({});
+    expect(answer.prfOutput).toEqual(secret);
   });
 });

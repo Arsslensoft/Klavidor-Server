@@ -9,11 +9,16 @@ name: release
 # provenance: as klavidor-server, and as kemlock-server, its name up to 0.4.1, so that servers
 # installed under that name keep getting updates.
 #
+# The web vault is built once, its manifest signed (docs/web-integrity.md), and every binary embeds
+# that build.
+#
 # Repository settings this reads:
 #   variables  DOCKERHUB_IMAGE (e.g. docker.io/arsslensoft/klavidor-server), QUAY_IMAGE
 #              (e.g. quay.io/arsslensoft/klavidor-server): mirrors, skipped when empty;
 #              KEMLOCK_FIPS_IMAGE=true: build the FIPS image (see docker/Dockerfile.fips)
 #   secrets    DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, QUAY_USERNAME, QUAY_TOKEN: for the mirrors
+#   environment web-signing: WEB_MANIFEST_ED25519_KEY, WEB_MANIFEST_MLDSA65_KEY, the keys that sign the
+#              web vault's manifest; without them the release goes out unsigned and says so
 
 on:
   push:
@@ -58,6 +63,9 @@ jobs:
           # The whole history of every branch, so the tag check below can ask whether the tagged
           # commit is on the default branch.
           fetch-depth: 0
+      # Nothing is built from a package reported as malware or with a known advisory
+      - name: Dependency guard
+        run: node .github/scripts/dependency-guard.mjs --release
       - id: plan
         env:
           DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
@@ -149,7 +157,9 @@ jobs:
   # The first four platforms must build. The best-effort ones (design, Distribution) may fail: the
   # release goes on without them, and `image` says which are missing.
   build:
-    needs: [plan, notices]
+    needs: [plan, notices, web-dist, web-sign]
+    # `web-sign` runs on tags only; a failed signature stops the release.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.notices.result == 'success' && needs.web-dist.result == 'success' && (needs.web-sign.result == 'success' || needs.web-sign.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     continue-on-error: ${{ !matrix.required }}
@@ -175,6 +185,20 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-in
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.web-sign.outputs.signed == 'true'
+        with:
+          name: web-signature
+          path: ${{ runner.temp }}/web-in
+      - name: The web vault is the one this run built, and signed
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-dist.outputs.sha256 }}
+          SIGNATURE_SHA256: ${{ needs.web-sign.outputs.sha256 }}
+        run: .github/scripts/unpack-web.sh "$RUNNER_TEMP/web-in" "$RUNNER_TEMP/web-dist"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -189,6 +213,8 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
+          build-contexts: |
+            web-out=${{ runner.temp }}/web-dist
           build-args: |
             SOURCE_DATE_EPOCH=${{ needs.plan.outputs.epoch }}
             KEMLOCK_GIT_COMMIT=${{ github.sha }}
@@ -208,6 +234,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx build -f docker/Dockerfile --target binaries --platform "$PLATFORM" \
+            --build-context web-out="$RUNNER_TEMP/web-dist" \
             --build-arg SOURCE_DATE_EPOCH="$EPOCH" --build-arg WITH_WEB="$WITH_WEB" \
             --build-arg KEMLOCK_GIT_COMMIT="$GITHUB_SHA" \
             --output type=local,dest=bin .
@@ -294,7 +321,9 @@ jobs:
   # start. The rest are best effort (design, Distribution): built and started under QEMU, and a
   # failure shows as a warning without blocking the release.
   smoke:
-    needs: [plan, image]
+    needs: [plan, image, web-sign]
+    # A status function, so that a skipped job further up (`web-sign`, on main) does not skip this.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.image.result == 'success' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -326,7 +355,7 @@ jobs:
           set -euo pipefail
           docker volume create kdata >/dev/null
           docker run -d --name kemlock --platform "$PLATFORM" --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true -v kdata:/data \
+            --security-opt no-new-privileges:true -v kdata:/data -p 127.0.0.1:8080:8080 \
             -e KEMLOCK_DOMAIN=http://localhost:8080 "$IMAGE" >/dev/null
           for _ in $(seq 1 90); do
             if docker exec kemlock /usr/local/bin/kemlock-server healthcheck 2>/dev/null; then
@@ -337,6 +366,24 @@ jobs:
           docker logs kemlock
           echo "the container never answered /alive on $PLATFORM" >&2
           exit 1
+      # A signed release's image serves the manifest that was signed and its signature, byte for byte
+      - name: The image serves the signed web vault
+        if: steps.start.outcome == 'success' && needs.web-sign.outputs.signed == 'true'
+        env:
+          MANIFEST_SHA256: ${{ needs.web-sign.outputs.manifest_sha256 }}
+          SIGNATURE_SHA256: ${{ needs.web-sign.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          check() {
+            local got
+            got="$(curl -fsS --retry 3 -H 'Host: localhost:8080' "http://127.0.0.1:8080/$1" | sha256sum)"
+            if [ "${got%% *}" != "$2" ]; then
+              echo "::error::the image does not serve the $1 this run signed" >&2
+              exit 1
+            fi
+          }
+          check web-manifest.json "$MANIFEST_SHA256"
+          check web-manifest.sig.json "$SIGNATURE_SHA256"
       - name: Best-effort platform did not start
         if: steps.start.outcome == 'failure'
         run: echo "::warning::${{ matrix.platform }} is best effort and did not start under QEMU"
@@ -399,8 +446,8 @@ jobs:
           path: sbom/*.cdx.json
 
   fips:
-    needs: [plan, fips-tests, notices]
-    if: needs.plan.outputs.fips == 'true'
+    needs: [plan, fips-tests, notices, web-dist, web-sign]
+    if: ${{ !cancelled() && needs.plan.outputs.fips == 'true' && needs.fips-tests.result == 'success' && needs.notices.result == 'success' && needs.web-dist.result == 'success' && (needs.web-sign.result == 'success' || needs.web-sign.result == 'skipped') }}
     strategy:
       fail-fast: true
       matrix:
@@ -420,6 +467,20 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-in
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.web-sign.outputs.signed == 'true'
+        with:
+          name: web-signature
+          path: ${{ runner.temp }}/web-in
+      - name: The web vault is the one this run built, and signed
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-dist.outputs.sha256 }}
+          SIGNATURE_SHA256: ${{ needs.web-sign.outputs.sha256 }}
+        run: .github/scripts/unpack-web.sh "$RUNNER_TEMP/web-in" "$RUNNER_TEMP/web-dist"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -432,6 +493,8 @@ jobs:
           context: .
           file: docker/Dockerfile.fips
           platforms: ${{ matrix.platform }}
+          build-contexts: |
+            web-out=${{ runner.temp }}/web-dist
           build-args: |
             SOURCE_DATE_EPOCH=${{ needs.plan.outputs.epoch }}
             KEMLOCK_GIT_COMMIT=${{ github.sha }}
@@ -625,6 +688,7 @@ jobs:
   # step here can reach the signing secret.
   provenance-image:
     needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     permissions:
       actions: read
       id-token: write
@@ -646,14 +710,15 @@ jobs:
     secrets:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
 
-  # The web vault for the native builds, built once by the Dockerfile's `web` stage: the same
-  # WebAssembly and bundle the image embeds, so the macOS, Windows and FreeBSD runners need no
-  # wasm-pack, binaryen or wasm32 target of their own.
+  # The web vault, built once by the Dockerfile's `web` stage and embedded by every binary: the
+  # images, the Linux archives and the native builds (whose runners so need no wasm-pack, binaryen
+  # or wasm32 target of their own).
   web-dist:
     needs: plan
-    if: needs.plan.outputs.is_tag == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -666,23 +731,89 @@ jobs:
           set -euo pipefail
           docker buildx build -f docker/Dockerfile --target web-out \
             --build-arg SOURCE_DATE_EPOCH="$EPOCH" --build-arg WITH_WEB="$WITH_WEB" \
+            --build-arg KEMLOCK_GIT_COMMIT="$GITHUB_SHA" \
             --output type=local,dest=web-dist .
-          if [ -f web-dist/index.html ]; then
-            echo "web vault: $(find web-dist -type f | wc -l) files"
-          else
-            echo "::warning::no web vault was built: the native binaries go without it"
+          if [ ! -f web-dist/index.html ]; then
+            echo "::error::no web vault was built: no binary and no image goes out without it" >&2
+            exit 1
           fi
+          echo "web vault: $(find web-dist -type f | wc -l) files"
+      # One file, whose SHA-256 is this job's output: every job that takes it checks it first
+      - name: Pack web/dist
+        id: pack
+        run: |
+          set -euo pipefail
+          tar -C web-dist --sort=name --owner=0 --group=0 --numeric-owner -cf web-dist.tar .
+          echo "sha256=$(sha256sum web-dist.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-dist
-          path: web-dist/
-          if-no-files-found: ignore
+          path: web-dist.tar
+          if-no-files-found: error
+
+  # Signs the manifest of the web vault `web-dist` built (docs/web-integrity.md). The keys are in the
+  # web-signing environment, which only version tags can use. Nothing is installed and nothing of the
+  # web vault runs here: one script of the repository, on Node's own crypto. Without the keys it
+  # warns, and the release goes on unsigned.
+  web-sign:
+    needs: [plan, web-dist]
+    if: needs.plan.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: web-signing
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      sha256: ${{ steps.signature.outputs.sha256 }}
+      manifest_sha256: ${{ steps.signature.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            docs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-in
+      - name: The web vault is the one this run built
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-dist.outputs.sha256 }}
+        run: .github/scripts/unpack-web.sh "$RUNNER_TEMP/web-in" "$RUNNER_TEMP/web-dist"
+      - id: sign
+        env:
+          WEB_MANIFEST_ED25519_KEY: ${{ secrets.WEB_MANIFEST_ED25519_KEY }}
+          WEB_MANIFEST_MLDSA65_KEY: ${{ secrets.WEB_MANIFEST_MLDSA65_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node .github/scripts/sign-web-manifest.mjs "$RUNNER_TEMP/web-dist" "$VERSION" "$GITHUB_SHA"
+      - name: What the signature is
+        id: signature
+        if: steps.sign.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/web-dist"
+          {
+            echo "sha256=$(sha256sum web-manifest.sig.json | cut -d' ' -f1)"
+            echo "manifest_sha256=$(sha256sum web-manifest.json | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sign.outputs.signed == 'true'
+        with:
+          name: web-signature
+          path: ${{ runner.temp }}/web-dist/web-manifest.sig.json
+          if-no-files-found: error
 
   # Release binaries. Linux comes from the `build` jobs above (the Dockerfile's `binaries` target,
   # the same stage the image is built from); the rest are native builds and best effort.
   binaries-native:
-    needs: [plan, notices, web-dist]
-    if: needs.plan.outputs.is_tag == 'true'
+    needs: [plan, notices, web-dist, web-sign]
+    if: needs.plan.outputs.is_tag == 'true' && needs.web-sign.result == 'success'
     # Best effort (design, Distribution): a failure here does not block the release.
     continue-on-error: true
     strategy:
@@ -712,18 +843,38 @@ jobs:
         with:
           name: notices
       - run: rustup target add ${{ matrix.target }}
-      # web/dist as the image has it; absent when `web-dist` built no vault.
+      # web/dist as the image has it.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        continue-on-error: true
         with:
           name: web-dist
-          path: web/dist
+          path: web-in
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.web-sign.outputs.signed == 'true'
+        with:
+          name: web-signature
+          path: web-in
+      - name: The web vault is the one this run built, and signed
+        shell: bash
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-dist.outputs.sha256 }}
+          SIGNATURE_SHA256: ${{ needs.web-sign.outputs.sha256 }}
+        run: .github/scripts/unpack-web.sh web-in web/dist
+      # NASM from its own download, checked by SHA-256 before anything in it runs.
       - name: NASM for aws-lc on Windows
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          NASM_VERSION: 2.16.03
+          # The SHA-256 of nasm-2.16.03-win64.zip. Update it together with the version.
+          NASM_SHA256: 3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6
         run: |
-          choco install nasm -y --no-progress
-          "C:\Program Files\NASM" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\nasm.zip"
+          Invoke-WebRequest "https://www.nasm.us/pub/nasm/releasebuilds/$env:NASM_VERSION/win64/nasm-$env:NASM_VERSION-win64.zip" -OutFile $zip
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:NASM_SHA256) { throw "nasm.zip has SHA-256 $got, not the one release.yml pins" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\nasm"
+          "$env:RUNNER_TEMP\nasm\nasm-$env:NASM_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Zig for the FreeBSD cross build
         if: matrix.zig
         run: |
@@ -794,7 +945,7 @@ jobs:
   # Checksums, one signature per file (keyless, as for the image), and the SBOMs.
   assets:
     # The Linux archives come with `build`: `image` passed only if every first-class one built.
-    needs: [plan, build, image, publish, binaries-native, sbom, notes]
+    needs: [plan, build, image, publish, binaries-native, sbom, notes, web-dist, web-sign]
     if: ${{ !cancelled() && needs.plan.outputs.is_tag == 'true' && needs.image.result == 'success' && needs.publish.result == 'success' && needs.notes.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -804,6 +955,10 @@ jobs:
     outputs:
       hashes: ${{ steps.hash.outputs.hashes }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -818,6 +973,31 @@ jobs:
         with:
           name: release-notes
           path: notes
+      # The signed manifest and its signature, beside the binaries: what a server of this release
+      # serves, and where tools/verify.sh takes the signature from.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-in
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.web-sign.outputs.signed == 'true'
+        with:
+          name: web-signature
+          path: ${{ runner.temp }}/web-in
+      - name: The web vault is the one this run built, and signed
+        env:
+          WEB_DIST_SHA256: ${{ needs.web-dist.outputs.sha256 }}
+          SIGNATURE_SHA256: ${{ needs.web-sign.outputs.sha256 }}
+        run: .github/scripts/unpack-web.sh "$RUNNER_TEMP/web-in" "$RUNNER_TEMP/web-dist"
+      - name: The web vault's manifest, or say that it is not signed
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/web-dist/web-manifest.sig.json" ]; then
+            cp "$RUNNER_TEMP/web-dist/web-manifest.json" "$RUNNER_TEMP/web-dist/web-manifest.sig.json" dist/
+          else
+            printf '\n> The web vault of this release is not signed, so the browser extension cannot check it.\n' \
+              >> notes/RELEASE_NOTES.md
+          fi
       - id: hash
         working-directory: dist
         run: |
@@ -852,6 +1032,7 @@ jobs:
   # SLSA Build L3 provenance for the files in SHA256SUMS; it attaches itself to the release.
   provenance-binaries:
     needs: assets
+    if: ${{ !cancelled() && needs.assets.result == 'success' }}
     permissions:
       actions: read
       id-token: write

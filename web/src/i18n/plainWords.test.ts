@@ -2,8 +2,10 @@
 // stay in the Technical details sections, the admin's peer security page and, for a key someone
 // makes, the captions of the key forms.
 import { describe, expect, it } from 'vitest';
+import accountWords from './en.account.json';
 import adminWords from './en.admin.json';
 import rules from './en.rules.json';
+import toolWords from './en.tools.json';
 import { messages } from './index';
 
 const NAMES =
@@ -12,7 +14,7 @@ const NAMES =
 const DETAILS = /^(tech\.|admin\.peer\.|detail\.server\.tech$|keys\.(ssh|pgp)\.alg\.|keys\.ssh\.pasteHint$)/;
 
 describe('plain words', () => {
-  const all: Record<string, string> = { ...messages, ...rules, ...adminWords };
+  const all: Record<string, string> = { ...messages, ...accountWords, ...toolWords, ...rules, ...adminWords };
 
   it('name no algorithm or protocol outside the technical details', () => {
     const named = Object.entries(all)

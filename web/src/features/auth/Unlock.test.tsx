@@ -5,15 +5,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/errors';
 import type { AccountKeysResponse, TokenResponse } from '@/api/types';
 import { session } from '@/app/services';
+import { secretKeys } from '@/features/secretKey/store';
 import { encodeB64 } from '@/lib/b64url';
-import { fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
+import { crypto as fakeCrypto, fakeCalls, fakeSecretKey, resetFakeCrypto } from '@/test/fake-crypto';
 import { renderWithIntl } from '@/test/render';
 import Unlock, { Way } from './Unlock';
 
 const mocks = vi.hoisted(() => ({
   api: {
     prelogin: vi.fn(),
-    preloginInfo: vi.fn(),
     opaqueStart: vi.fn(),
     opaqueFinish: vi.fn(),
     twoFactor: vi.fn(),
@@ -75,10 +75,11 @@ describe('Way', () => {
 });
 
 describe('Unlock', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     mocks.search = {};
     resetFakeCrypto();
+    await secretKeys.forget('ada@example.co');
     session.signedIn({
       email: 'ada@example.co',
       userId: 'user-1',
@@ -86,15 +87,11 @@ describe('Unlock', () => {
       admin: false,
     });
     session.passwordless.set(false);
-    mocks.api.preloginInfo.mockResolvedValue({
-      kdf: {
-        memoryKib: 65536,
-        iterations: 3,
-        parallelism: 4,
-        salt: encodeB64(new Uint8Array(16)),
-      },
-      secretKeyVersion: 1,
-      opaqueEpoch: 1,
+    mocks.api.prelogin.mockResolvedValue({
+      memoryKib: 65536,
+      iterations: 3,
+      parallelism: 4,
+      salt: encodeB64(new Uint8Array(16)),
     });
     mocks.api.opaqueStart.mockResolvedValue({
       response: encodeB64(new TextEncoder().encode('server-response')),
@@ -104,7 +101,7 @@ describe('Unlock', () => {
     mocks.api.accountKeys.mockResolvedValue({
       keyVersion: 1,
       kdf: { memoryKib: 1, iterations: 1, parallelism: 1, salt: encodeB64(new Uint8Array(16)) },
-      wrappedRootKey: encodeB64(new TextEncoder().encode('wrapped-v2:user-1')),
+      wrappedRootKey: encodeB64(new TextEncoder().encode('wrapped:user-1')),
       publicBundle: '',
       bundleSignature: '',
       sealedPrivateKeys: '',
@@ -143,8 +140,6 @@ describe('Unlock', () => {
   });
 
   it('says a wrong password is that, with no word of an address or a code', async () => {
-    const { secretKeyVersion: _none, ...plain } = await mocks.api.preloginInfo();
-    mocks.api.preloginInfo.mockResolvedValue(plain);
     mocks.api.opaqueFinish.mockRejectedValue(refused('unauthorized'));
     const user = userEvent.setup({ delay: null });
     renderWithIntl(<Unlock />);
@@ -154,8 +149,6 @@ describe('Unlock', () => {
   });
 
   it('still opens the same account after the server refused the read that follows the password', async () => {
-    const { secretKeyVersion: _none, ...plain } = await mocks.api.preloginInfo();
-    mocks.api.preloginInfo.mockResolvedValue(plain);
     const keys = await mocks.api.accountKeys();
     mocks.api.accountKeys
       .mockRejectedValueOnce(new ApiError(429, { type: 'urn:kemlock:problem:rate-limited', title: 'slow down', status: 429 }))
@@ -174,11 +167,6 @@ describe('Unlock', () => {
   });
 
   async function toTheCode() {
-    const { secretKeyVersion: _none, ...plain } = await mocks.api.preloginInfo();
-    mocks.api.preloginInfo.mockResolvedValue(plain);
-    // An account without a Secret Key has its root key wrapped without one
-    const keys = await mocks.api.accountKeys();
-    mocks.api.accountKeys.mockResolvedValue({ ...keys, wrappedRootKey: encodeB64(new TextEncoder().encode('wrapped:user-1')) });
     mocks.api.opaqueFinish.mockResolvedValue({ status: 'two_factor_required', challenge: 'chal', methods: ['totp'] });
     const user = userEvent.setup({ delay: null });
     renderWithIntl(<Unlock />);
@@ -214,26 +202,31 @@ describe('Unlock', () => {
     expect(screen.queryByLabelText('Code from your authenticator app')).not.toBeInTheDocument();
   });
 
-  it('asks for the Secret Key and unlocks a locked 2SKD account', async () => {
+  it('offers the Secret Key after a refused password, and unlocks with it', async () => {
+    const keys = await mocks.api.accountKeys();
+    mocks.api.accountKeys.mockResolvedValue({
+      ...keys,
+      wrappedRootKey: encodeB64(new TextEncoder().encode('wrapped-v3:user-1')),
+    });
+    const finish = vi.spyOn(fakeCrypto, 'opaqueLoginFinish').mockRejectedValueOnce(new Error('no'));
     const user = userEvent.setup({ delay: null });
     renderWithIntl(<Unlock />);
 
-    expect(screen.queryByLabelText('Secret Key')).not.toBeInTheDocument();
-
+    expect(screen.queryByLabelText(/^Secret Key/)).not.toBeInTheDocument();
     await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery');
     await user.click(screen.getByRole('button', { name: 'Open the vault' }));
 
-    const secretKeyInput = await screen.findByLabelText('Secret Key');
-    expect(secretKeyInput).toBeInTheDocument();
-    expect(screen.getByText(/Secret Key beside its master password/)).toBeInTheDocument();
+    const secretKeyInput = await screen.findByLabelText(/^Secret Key/);
+    expect(screen.getByText(/or this account has a Secret Key/)).toBeInTheDocument();
     expect(mocks.afterSignIn).not.toHaveBeenCalled();
 
-    await user.type(secretKeyInput, 'KL1-000000-000000-000000-000000-00000');
+    await user.type(secretKeyInput, fakeSecretKey());
     await user.click(screen.getByRole('button', { name: 'Open the vault' }));
 
     await vi.waitFor(() => expect(mocks.afterSignIn).toHaveBeenCalledOnce());
-    expect(fakeCalls).toContain('derive2skdAuthSecret');
-    expect(fakeCalls).toContain('unlockV2');
+    expect(fakeCalls).toContain('derive2skdAuthSecretV3');
+    expect(fakeCalls).toContain('unlockV3');
     expect(session.getState()).toMatchObject({ status: 'unlocked', userId: 'user-1' });
+    finish.mockRestore();
   });
 });

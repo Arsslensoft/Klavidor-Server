@@ -122,7 +122,8 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         kind: EmergencyKind,
         wait_days: u32,
     ) -> Result<EmergencyGrant, AppError> {
-        let contact = Email::parse(email).map_err(|_| AppError::Invalid("not an email address"))?;
+        let contact =
+            Email::parse_new(email).map_err(|_| AppError::Invalid("not an email address"))?;
         let me = self.account(actor.user).await?;
         if me.email == contact {
             return Err(AppError::Invalid("you can't name yourself"));
@@ -380,6 +381,11 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         }
         self.record("emergency.read_file", actor, id).await;
         Ok(found)
+    }
+
+    /// The owner of the vault whose key grant `id` releases to `actor`, when it does.
+    pub async fn grantor(&self, actor: &Actor, id: GrantId) -> Result<UserId, AppError> {
+        Ok(self.released(actor, id).await?.grantor)
     }
 
     /// The sealed key, for the contact, once the grant is approved.

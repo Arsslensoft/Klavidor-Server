@@ -1236,6 +1236,10 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
 
     async fn items_vault(&self, channel: &mut C::Chan, peer: &Peer, run: &mut VaultRun) {
         let replica = &self.replica;
+        // No room here: what the peer holds waits. The cursor stays, so nothing is passed over.
+        if !replica.may_store_peer_data() {
+            return;
+        }
         let owner = run.vault.owner;
         let report = match replica.pull(channel, peer.id, owner).await {
             Ok(report) => report,
@@ -1287,6 +1291,10 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         returned: bool,
         now: u64,
     ) {
+        // A comparison fetches what differs, so it waits for room as a pull does.
+        if !self.replica.may_store_peer_data() {
+            return;
+        }
         let owner = run.vault.owner;
         let due = {
             let state = self.state();

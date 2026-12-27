@@ -60,7 +60,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked --mount=t
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
 ARG WITH_WEB=auto
 ARG SOURCE_DATE_EPOCH=0
-ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} NODE_ENV=production
+# The commit web-manifest.json names (docs/web-integrity.md); empty leaves it out.
+ARG KEMLOCK_GIT_COMMIT=
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} NODE_ENV=production KEMLOCK_GIT_COMMIT=${KEMLOCK_GIT_COMMIT}
 RUN --mount=type=bind,source=.,target=/src,rw \
     --mount=type=bind,from=wasm,source=/pkg,target=/wasm \
     --mount=type=cache,target=/root/.npm \
@@ -80,9 +82,11 @@ RUN --mount=type=bind,source=.,target=/src,rw \
       echo "web/ has not landed: building the API without the web vault" >&2; \
     fi
 
-# Only the built web vault (web/dist, its WebAssembly included), for the release's native builds,
-# which embed it without building Rust to WebAssembly themselves:
+# Only the built web vault (web/dist, its WebAssembly included):
 #   docker build --target web-out --output web/dist -f docker/Dockerfile .
+# Every binary takes the web vault from this stage. A release builds it once, signs its manifest
+# (docs/web-integrity.md) and gives the folder back with `--build-context web-out=<folder>`, which
+# replaces the stage, so all platforms embed the same bytes and the signature.
 FROM scratch AS web-out
 COPY --from=web /out/ /
 
@@ -128,7 +132,7 @@ ARG KEMLOCK_GIT_COMMIT=
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} TZ=UTC KEMLOCK_GIT_COMMIT=${KEMLOCK_GIT_COMMIT}
 WORKDIR /src
 COPY . .
-COPY --from=web /out/ /src/${WEB_DIST_DIR}/
+COPY --from=web-out / /src/${WEB_DIST_DIR}/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/cache/target,id=kemlock-target-${TARGETARCH}${TARGETVARIANT} \
     --mount=type=cache,target=/cache/zig,id=kemlock-zig \

@@ -12,40 +12,74 @@
 //   5. prove the password again and wrap the new root key under it, then install, all at once
 //      (the server checks everything in one transaction and writes it, or nothing);
 //   6. on `rotation-incomplete` (another device wrote meanwhile) stage what changed and try again;
-//   7. make the new keys the account's in the worker.
+//   7. make the new keys the account's in the worker;
+//   8. move the shared spaces to the new keys (rotationSpaces.ts).
+//
+// With a new Secret Key, the install carries a new password record made with it. The key is kept in
+// this browser as waiting before the install is sent, so that a lost answer doesn't lose it.
 //
 // What the web vault re-wraps: an emergency contact's box, to the bundle the person compared with the
-// contact's own screen (a contact not compared is removed and confirmed again later), and a space
-// recovery enrolment, to the recovery key a verified chain gives (`recoveryKeys`). A passkey's PRF
-// wrap needs the authenticator, so it is removed and the page offers to add it back after the install
-// (`removed.passkeys` says which). An account that is in a space is refused, because the space keys
-// must move to the new keys too.
-import { ApiError, mayHaveLanded, SessionRenewedError } from '@/api/errors';
+// contact's own screen (a contact not compared is removed and confirmed again later), a space
+// recovery enrolment, to the recovery key a verified chain gives (`recoveryKeys`), and a passkey's
+// copy of the key, for each passkey the person uses (with the Secret Key beside it). One not used is
+// removed and the page offers to add it back after the install (`removed.passkeys` says which). A
+// server without `rotation-2` takes neither an account that is in a space nor one with replicas, and
+// both are refused here or there.
+import { ApiError, isApiError, keysMayHaveChanged } from '@/api/errors';
 import { type Api, tokensFromResponse } from '@/api/client';
 import type { Session } from '@/app/session';
 import type { Proof } from '@/api/twoStep';
-import type { InstallRequest, RotationApi, RotationPlanDto, Rotated, StagedItemDto } from '@/api/rotation';
+import type {
+  InstallRequest,
+  ReplicaDto,
+  RotationApi,
+  RotationPlanDto,
+  Rotated,
+  StagedItemDto,
+} from '@/api/rotation';
+import type { ProfileApi } from '@/api/profile';
 import type { PasskeysApi } from '@/api/passkeys';
 import type { SendsApi } from '@/api/sends';
 import type { ItemDto, TokenResponse } from '@/api/types';
 import type { CryptoPort } from '@/crypto-port';
+import type { ChainView } from '@/crypto/types';
 import {
   type PasswordKeyCrypto,
   type PreloginApi,
-  preloginPasswordAuthKeys,
+  derivePasswordAuthKeys,
+  passwordLogin,
 } from '@/features/auth/signIn';
+import { type ServerFeatures, PRF_WRAP_FEATURE, SECRET_KEY_FEATURE, serverTakes } from '@/features/secretKey/account';
+import { type SecretKeyStore, secretKeys as browserSecretKeys } from '@/features/secretKey/store';
+import { readSecretKeyInput } from '@/features/secretKey/text';
+import { NEW_ACCOUNT_KDF } from '@/features/setup/registerAccount';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 import { CredentialsError } from '@/lib/errors';
 import { PasskeyError } from '@/lib/passkey';
+import { type UnsureNotes, unsureNotes } from '@/lib/unsureNotes';
+import { type WrapMarks, wrapMarks } from '@/lib/wrapMarks';
 import { localReady, replacingKeys } from '@/local/gate';
 import { resealLocalStores } from '@/local/registry';
 import { resealJournal } from '@/local/resealJournal';
 import { parseBundle, uuidBytes } from '@/sharing/bundle';
+import {
+  type PreviousBundle,
+  type SpaceMoverDeps,
+  type SpacesOutcome,
+  deletable,
+  finishSpaces,
+  keepSpaceLists,
+  moveSpaces,
+  prepareSpaces,
+} from './rotationSpaces';
+
+/** What the server lists when it replaces the key of an account in spaces or with replicas. */
+export const ROTATION_FEATURE = 'rotation-2';
 
 /** The page can't rotate this account. */
 export class RotationBlockedError extends Error {
-  readonly reason: 'spaces' | 'federated' | 'unsupported-items';
-  constructor(reason: 'spaces' | 'federated' | 'unsupported-items') {
+  readonly reason: 'spaces' | 'federated' | 'unsupported-items' | 'newKey';
+  constructor(reason: 'spaces' | 'federated' | 'unsupported-items' | 'newKey') {
     super(`Keys can't be rotated here: ${reason}`);
     this.name = 'RotationBlockedError';
     this.reason = reason;
@@ -65,8 +99,8 @@ export class RotationProofSpentError extends Error {
 }
 
 /**
- * The install was sent and its answer never came: the server may or may not have the new keys, so a
- * new Recovery Kit that was saved may or may not be the one that works.
+ * The install was sent and no answer says what became of it: the server may or may not have the new
+ * keys, so a new Recovery Kit that was saved may or may not be the one that works.
  */
 export class RotationUnknownError extends Error {
   constructor(cause: unknown) {
@@ -76,15 +110,90 @@ export class RotationUnknownError extends Error {
   }
 }
 
-/** The password was not it. */
-export class RotationPasswordError extends Error {
+/** An earlier replacement's shared spaces are not finished: no new one starts before they are. */
+export class RotationPendingError extends Error {
   constructor() {
-    super('The master password is wrong');
-    this.name = 'RotationPasswordError';
+    super('the last replacement is not finished');
+    this.name = 'RotationPendingError';
   }
 }
 
-export type RotationPhase = 'plan' | 'items' | 'sends' | 'install' | 'done';
+/** More items wait to be chosen between than the person agreed to drop. */
+export class RotationConflictsError extends Error {
+  constructor(readonly count: number) {
+    super('items wait to be chosen between');
+    this.name = 'RotationConflictsError';
+  }
+}
+
+export interface NamedItem {
+  id: string;
+  name: string;
+}
+
+/**
+ * Why items stop a replacement: the signed list can't be checked (`list`); the server serves less,
+ * or older, than it or than the items say (`behind`); a sync would hold them (`held`); they don't
+ * open (`unreadable`); or they are under an older key nothing here has (`older`), which alone can be
+ * left behind at the person's word.
+ */
+export type ItemTrouble = 'list' | 'behind' | 'held' | 'unreadable' | 'older';
+
+export class RotationItemsError extends Error {
+  constructor(
+    readonly trouble: ItemTrouble,
+    readonly items: NamedItem[],
+  ) {
+    super(`items stop the replacement: ${trouble}`);
+    this.name = 'RotationItemsError';
+  }
+}
+
+/** What the vault makes of the items the server serves for a replacement. */
+export interface ItemCheck {
+  /** False when the signed list is refused. */
+  list: boolean;
+  /** Listed there at a higher revision than served, or not served at all. */
+  behind: NamedItem[];
+  /** Those a sync would not take in. */
+  held: string[];
+  unreadable: string[];
+  name: (id: string) => string;
+  /** The plaintext this page still holds of that revision of an item; undefined where it has none. */
+  content?: (id: string, revision: number) => string | undefined;
+}
+
+/** The vault key was replaced elsewhere while this replacement ran. */
+export class RotationSupersededError extends Error {
+  constructor() {
+    super('the vault key was replaced elsewhere');
+    this.name = 'RotationSupersededError';
+  }
+}
+
+/** What the person is asked right before the install, and again after a try that changed nothing. */
+export interface InstallAsk {
+  /** What stopped the last try. */
+  refused?: unknown;
+  /** The items that now wait to be chosen between, when more than were agreed to. */
+  conflicts?: number;
+}
+
+/** False drops the replacement. */
+export type InstallAnswer = false | { proof?: Proof; dropConflicts?: number };
+
+/** The password, or the Secret Key tried beside it, was not it. */
+export class RotationPasswordError extends Error {
+  /** `held` when the Secret Key this browser holds was tried: it may have been replaced elsewhere. */
+  readonly tried: CredentialsError['tried'];
+  constructor(tried?: CredentialsError['tried']) {
+    super('The master password is wrong');
+    this.name = 'RotationPasswordError';
+    this.tried = tried;
+  }
+}
+
+export type RotationPhase = 'plan' | 'items' | 'sends' | 'install' | 'spaces' | 'done';
 
 export interface RotationProgress {
   phase: RotationPhase;
@@ -110,7 +219,10 @@ export function rotationSession(
 }
 
 export interface RotationDeps {
-  api: RotationApi & PreloginApi & Pick<Api, 'opaqueStart' | 'sync'>;
+  api: RotationApi &
+    PreloginApi &
+    Pick<Api, 'opaqueStart' | 'sync'> &
+    Partial<Pick<ProfileApi, 'credentialsStart'>>;
   sends: Pick<SendsApi, 'list'>;
   crypto: PasswordKeyCrypto &
     Pick<
@@ -128,11 +240,37 @@ export interface RotationDeps {
       | 'rotationDeviceCopySeal'
       | 'rotationSealRootKey'
       | 'rotationSealEmergencyKey'
+      | 'sealItem'
       | 'rotationResealLocal'
       | 'rotationCommit'
       | 'rotationAbort'
+      | 'previousKeysForget'
+      | 'fingerprint'
     > &
-    Partial<Pick<CryptoPort, 'rotationWrapPasswordV2'>>;
+    Partial<
+      Pick<
+        CryptoPort,
+        | 'rotationWrapPasswordV3'
+        | 'rotationSecretKeyCopySeal'
+        | 'rotationPrfWrapV2'
+        | 'opaqueRegisterStart'
+        | 'opaqueRegisterFinish'
+      >
+    >;
+  /** What the server lists in `features`: nothing new is sent to one that doesn't list it. */
+  features?: ServerFeatures;
+  /** The Secret Keys this browser holds; the browser's own store by default. */
+  secretKeys?: SecretKeyStore;
+  /** Moves the shared spaces; without it an account in a space is refused. */
+  spaces?: SpaceMoverDeps;
+  /** The Secret Key the server's copy opens to; used where this browser holds none. */
+  keptKey?: () => Promise<string | undefined>;
+  /** Makes each passkey's copy of the new key; without it every such copy is removed. */
+  passkeys?: PasskeyRewrapDeps;
+  /** The passkeys this browser has seen with a version 2 copy. */
+  marks?: WrapMarks;
+  /** Where an outcome this browser doesn't know is noted for the next sign-in; its own by default. */
+  unsure?: UnsureNotes;
   /** The signed-in account and device. */
   userId: string;
   deviceId: string;
@@ -143,10 +281,16 @@ export interface RotationDeps {
   recoveryKeys?: (space: string, keySeq: number) => Promise<Uint8Array | undefined>;
   randomBytes?: (length: number) => Uint8Array;
   /**
+   * Called right before the install is sent, with the number of spaces it leaves to finish: what
+   * must not be forgotten should the answer be lost. What it returns is called when the server
+   * plainly refused the install.
+   */
+  sending?: (spaces: number) => () => void;
+  /**
    * Called as soon as the server has the new keys, before they are made the account's here: the
    * page shows the new Recovery Kit from this, so that a failure after it does not lose the pieces.
    */
-  onInstalled?: (installed: { kit: { kitId: string; pieces: string[] } | null }) => void;
+  onInstalled?: (installed: { kit: { kitId: string; pieces: string[] } | null; fingerprint: string }) => void;
   /**
    * The page's session, whose tokens the install ends: until the function `hold` returns is called,
    * a refused renewal does not end it; `keep` stores the new tokens for a reload of the tab
@@ -156,6 +300,11 @@ export interface RotationDeps {
   /** Keeps each local value's copy under the new keys until the normal resealing is done. */
   journal?: Pick<typeof resealJournal, 'prepare' | 'forget'>;
   /**
+   * Judges the served items as a sync would, before they are written again; left out, nothing is
+   * compared.
+   */
+  checkItems?: (served: ItemDto[]) => Promise<ItemCheck>;
+  /**
    * The vault's signed list as the install of `rewritten` leaves it (manifest/keeper.ts); null or
    * left out, the install carries none.
    */
@@ -163,19 +312,39 @@ export interface RotationDeps {
   /**
    * Shows the new Recovery Kit and resolves once the person has typed a piece back; false stops the
    * rotation before anything is installed. The fresh proof the install needs is given with the
-   * answer, so that the time spent saving the pieces is not taken from its short life. `refused` is
-   * what refused the last proof: the same kit is shown again for another one.
+   * answer, so that the time spent saving the pieces is not taken from its short life. After a try
+   * that changed nothing it is called again, with the same kit.
    */
-  confirmKit?: (kit: { kitId: string; pieces: string[]; refused?: unknown }) => Promise<false | { proof?: Proof }>;
+  confirmKit?: (kit: InstallAsk & { kitId: string; pieces: string[] }) => Promise<InstallAnswer>;
+  /**
+   * The same step where there is no kit: asked right before the install when `askProof` says a proof
+   * is needed, and after a try that changed nothing while the person still holds something made for
+   * this replacement (a new sheet, a touched passkey, a proof).
+   */
+  confirmInstall?: (ask: InstallAsk & { proof: boolean }) => Promise<InstallAnswer>;
 }
 
 export interface RotationInput {
   email: string;
   password: string;
-  /** The 2SKD Secret Key (`KL1-...`), when the account uses one. */
+  /** The Secret Key as typed, where this browser holds none. */
   secretKey?: string;
-  /** The second step's fresh proof, when one is on. */
+  /** A new Secret Key to change to, whose emergency sheet the person has saved. */
+  newSecretKey?: string;
+  /** The items under an older key the person agreed to leave behind. */
+  goOnWithout?: readonly string[];
+  /** How many items with two versions the person agreed to drop the other version of. */
+  dropConflicts?: number;
+  /** The plan's `conflictsSeen` when the person agreed to that. */
+  dropConflictsSeen?: string;
+  /** The account has no second step: the password alone ends the spaces' part. */
+  finishWithPassword?: boolean;
+  /** The second step's fresh proof, where the caller already has it. */
   proof?: Proof;
+  /** Somebody may have a copy of the old keys: the keys of the spaces this account runs go too. */
+  mayBeCopied?: boolean;
+  /** A second step is on: its proof is asked right before the install. */
+  askProof?: boolean;
   /** Makes a new Recovery Kit; one the account has is replaced either way, or dropped without it. */
   makeKit: boolean;
   /**
@@ -199,6 +368,73 @@ export interface RotationResult {
     emergency: number;
     recovery: number;
   };
+  /** Servers holding copies that haven't had the new keys yet: they still hold the old ones. */
+  pendingReplicas: ReplicaDto[];
+  /** What became of the shared spaces; null when there was nothing to move. */
+  spaces: SpacesOutcome | null;
+  /** The account's copy of the Secret Key was not the one this browser holds, which was used. */
+  keyDiffers?: boolean;
+}
+
+/** A passkey that opens the vault, as the plan names it. */
+export interface PlanPasskey {
+  id: string;
+  credentialId: string;
+}
+
+export interface PasskeyRewrapDeps {
+  /** Asks the authenticator for its PRF output (`assertWithPasskeyAndPrf`). */
+  assert: PasskeyAssert;
+  /**
+   * Shows the passkeys and resolves once the person is done: `touch` asks for one of them and makes
+   * its copy. False stops the replacement before anything is installed.
+   */
+  confirm: (
+    passkeys: PlanPasskey[],
+    touch: (passkey: PlanPasskey) => Promise<void>,
+    /** The account's copy of the Secret Key is not the one this browser holds, which is used. */
+    keyDiffers: boolean,
+  ) => Promise<boolean>;
+}
+
+type PasskeyAssert = (
+  options: Record<string, unknown>,
+) => Promise<{ credentialId: Uint8Array; prfOutput?: Uint8Array }>;
+
+/**
+ * The person touches `passkey`, and `wrap` makes its copy of a root key from the PRF output and the
+ * Secret Key. Throws a `PasskeyError` when the authenticator gives no PRF output or is another
+ * passkey.
+ */
+async function touchAndWrap<T>(
+  deps: {
+    assert: PasskeyAssert;
+    crypto: Pick<PasswordKeyCrypto, 'secretKeyV2Import' | 'release'>;
+    randomBytes?: ((length: number) => Uint8Array) | undefined;
+  },
+  passkey: PlanPasskey,
+  secretKey: string,
+  wrap: (prfOutput: Uint8Array, credentialId: Uint8Array, secretKey: Uint8Array) => Promise<T>,
+): Promise<T> {
+  const random = deps.randomBytes ?? ((n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n)));
+  const answer = await deps.assert({
+    challenge: encodeB64(random(32)),
+    allowCredentials: [{ type: 'public-key', id: passkey.credentialId }],
+    userVerification: 'preferred',
+    timeout: 60_000,
+  });
+  const asked = decodeB64(passkey.credentialId);
+  const same = answer.credentialId.length === asked.length && answer.credentialId.every((byte, i) => byte === asked[i]);
+  if (!answer.prfOutput || !same) throw new PasskeyError('unavailable');
+  let handle: Uint8Array | undefined;
+  try {
+    if (!deps.crypto.secretKeyV2Import) throw new Error('the Secret Key crypto is unavailable');
+    handle = await deps.crypto.secretKeyV2Import(secretKey);
+    return await wrap(answer.prfOutput, answer.credentialId, handle);
+  } finally {
+    answer.prfOutput.fill(0);
+    if (handle) await deps.crypto.release?.(handle).catch(() => undefined);
+  }
 }
 
 /** Items per staging request, and the most encoded bytes one request carries (the body limit is 2 MiB). */
@@ -228,43 +464,141 @@ export async function liveItems(deps: Pick<RotationDeps, 'api' | 'userId'>): Pro
   return [...items.values()];
 }
 
-/** The proof of the password and the new root key's wrap under it, from one fresh login. */
-async function proveAndWrap(
+/**
+ * The items to write again. Throws `RotationItemsError` while one would be written again that
+ * nothing vouches for, or would be lost with the old keys without the person knowing. An item said
+ * to be under an older key that opens under the current one was relabelled. Only after
+ * `rotationStart`.
+ */
+async function judgeItems(
   deps: RotationDeps,
-  email: string,
-  password: string,
-  secretKey?: string,
-) {
-  const keys = await preloginPasswordAuthKeys(deps, email, password, secretKey);
+  served: ItemDto[],
+  keyVersion: number,
+  goOnWithout: readonly string[],
+): Promise<ItemDto[]> {
+  let found = await deps.checkItems?.(served);
+  if (found?.list && found.behind.length > 0) {
+    // The list may name what was written after the items were read: read them again, and only
+    // what is behind a second time is behind.
+    const first = new Set(found.behind.map((item) => item.id));
+    served = await liveItems(deps);
+    const again = await deps.checkItems?.(served);
+    found = again && { ...again, behind: again.behind.filter((item) => first.has(item.id)) };
+  }
+  const named = (id: string): NamedItem => ({ id, name: found?.name(id) ?? id });
+  if (found && !found.list) throw new RotationItemsError('list', []);
+  if (found && found.behind.length > 0) throw new RotationItemsError('behind', found.behind);
+  /** Whether the served envelope opens under the current keys. */
+  const opens = async (item: ItemDto) =>
+    item.ciphertext !== undefined &&
+    item.ciphertext !== null &&
+    (await deps.crypto
+      .rotationResealItem({
+        id: item.id,
+        owner: item.owner,
+        kind: item.kind,
+        revision: item.revision,
+        keyVersion,
+        ciphertext: decodeB64(item.ciphertext),
+        itemKey: decodeB64(item.itemKey ?? ''),
+      })
+      .then(
+        () => true,
+        () => false,
+      ));
+  const relabelled: NamedItem[] = [];
+  const older: NamedItem[] = [];
+  for (const item of served) {
+    if (item.keyVersion === keyVersion) continue;
+    ((await opens(item)) ? relabelled : older).push(named(item.id));
+  }
+  if (relabelled.length > 0) throw new RotationItemsError('behind', relabelled);
+  const troubled = new Set([...(found?.held ?? []), ...(found?.unreadable ?? [])]);
+  const here: ItemDto[] = [];
+  /** Sealed again from what this page holds: the served copy no longer opens. */
+  const restored = new Set<string>();
+  for (const item of served) {
+    if (item.keyVersion !== keyVersion) continue;
+    const json = troubled.has(item.id) ? found?.content?.(item.id, item.revision) : undefined;
+    if (json === undefined || (await opens(item))) {
+      here.push(item);
+      continue;
+    }
+    const sealed = await deps.crypto.sealItem({
+      id: item.id,
+      owner: item.owner,
+      kind: item.kind,
+      revision: item.revision,
+      json,
+    });
+    restored.add(item.id);
+    here.push({ ...item, ciphertext: encodeB64(sealed.ciphertext), itemKey: encodeB64(sealed.itemKey) });
+  }
+  const ids = new Set(here.map((item) => item.id));
+  for (const trouble of ['held', 'unreadable'] as const) {
+    const stopping = (found?.[trouble] ?? []).filter((id) => ids.has(id) && !restored.has(id));
+    if (stopping.length > 0) throw new RotationItemsError(trouble, stopping.map(named));
+  }
+  if (older.some((item) => !goOnWithout.includes(item.id))) throw new RotationItemsError('older', older);
+  return here;
+}
+
+/** The Secret Key's copy under the new keys, base64url; undefined where it can't be made. */
+async function sealedCopyOf(deps: RotationDeps, handle: Uint8Array): Promise<string | undefined> {
+  if (!deps.crypto.rotationSecretKeyCopySeal || !(await serverTakes(deps.features, SECRET_KEY_FEATURE))) {
+    return undefined;
+  }
+  return encodeB64(await deps.crypto.rotationSecretKeyCopySeal(handle));
+}
+
+/** The same from a key's text, for an account with no password. */
+async function sealedCopyOfText(deps: RotationDeps, secretKey: string | undefined) {
+  if (secretKey === undefined || !deps.crypto.secretKeyV2Import) return undefined;
+  const handle = await deps.crypto.secretKeyV2Import(secretKey);
+  try {
+    return await sealedCopyOf(deps, handle);
+  } finally {
+    await deps.crypto.release?.(handle).catch(() => undefined);
+  }
+}
+
+/** A new password record made with a new Secret Key, and the new root key's wrap under it. */
+async function newCredential(deps: RotationDeps, password: string, secretKey: string, salt: Uint8Array) {
+  const { opaqueRegisterStart, opaqueRegisterFinish, rotationWrapPasswordV3, rotationSecretKeyCopySeal } =
+    deps.crypto;
+  const { credentialsStart } = deps.api;
+  if (
+    !opaqueRegisterStart ||
+    !opaqueRegisterFinish ||
+    !rotationWrapPasswordV3 ||
+    !rotationSecretKeyCopySeal ||
+    !credentialsStart
+  ) {
+    throw new Error('the Secret Key crypto is unavailable');
+  }
+  const keys = await derivePasswordAuthKeys(deps.crypto, password, { ...NEW_ACCOUNT_KDF, salt }, secretKey);
   let exportKey: Uint8Array | undefined;
   let wrapped = false;
   try {
-    const first = await deps.crypto.opaqueLoginStart(keys.opaqueKey);
-    const started = await deps.api.opaqueStart({ email, request: encodeB64(first.request) });
-    const last = await deps.crypto
-      .opaqueLoginFinish(first.state, keys.opaqueKey, decodeB64(started.response))
-      .catch(() => {
-        throw new RotationPasswordError();
-      });
-    exportKey = last.exportKey;
-    let wrap: Uint8Array;
-    if (keys.secretKey) {
-      if (!deps.crypto.rotationWrapPasswordV2) {
-        throw new Error('2SKD key rotation is unavailable');
-      }
-      wrap = await deps.crypto.rotationWrapPasswordV2(keys.passwordKey, keys.secretKey, exportKey);
-    } else {
-      wrap = await deps.crypto.rotationWrapPassword(keys.passwordKey, exportKey);
-    }
+    if (!keys.secretKey) throw new Error('the Secret Key crypto is unavailable');
+    const first = await opaqueRegisterStart(keys.opaqueKey);
+    const started = await credentialsStart(encodeB64(first.request)).catch(async (error: unknown) => {
+      // The registration state is not finished then: the worker drops it.
+      await deps.crypto.release(first.state).catch(() => undefined);
+      throw error;
+    });
+    const second = await opaqueRegisterFinish(first.state, keys.opaqueKey, decodeB64(started.response));
+    exportKey = second.exportKey;
+    const wrap = await rotationWrapPasswordV3(keys.passwordKey, keys.secretKey, exportKey);
     wrapped = true;
     return {
-      loginState: started.loginState,
-      finalization: encodeB64(last.finalization),
+      ticket: started.ticket,
+      upload: encodeB64(second.upload),
+      kdf: { ...NEW_ACCOUNT_KDF, salt: encodeB64(salt) },
+      secretKeyVersion: 2 as const,
       wrappedRootKey: encodeB64(wrap),
+      sealedSecretKey: encodeB64(await rotationSecretKeyCopySeal(keys.secretKey)),
     };
-  } catch (error) {
-    if (error instanceof CredentialsError) throw new RotationPasswordError();
-    throw error;
   } finally {
     if (keys.opaqueKey !== keys.passwordKey) {
       await deps.crypto.release(keys.opaqueKey).catch(() => undefined);
@@ -272,7 +606,68 @@ async function proveAndWrap(
     if (keys.secretKey) await deps.crypto.release(keys.secretKey).catch(() => undefined);
     if (!wrapped) {
       await deps.crypto.release(keys.passwordKey).catch(() => undefined);
-      if (exportKey) await deps.crypto.release(exportKey).catch(() => undefined);
+      await deps.crypto.release(exportKey).catch(() => undefined);
+    }
+  }
+}
+
+async function logIn(deps: RotationDeps, input: RotationInput) {
+  try {
+    // The password alone too, where an earlier try may have left a new key waiting that the server
+    // never took: the account then still has none.
+    return await passwordLogin(deps, input.email, input.password, input.secretKey, { withoutKey: 'also' });
+  } catch (error) {
+    if (error instanceof CredentialsError) throw new RotationPasswordError(error.tried);
+    throw error;
+  }
+}
+
+/**
+ * The password, and the Secret Key beside it, are tried once before anything is made or asked of
+ * the person, so that a mistyped one costs nothing. The key that did is kept in this browser.
+ */
+async function checkPassword(deps: RotationDeps, input: RotationInput): Promise<void> {
+  const { keys, exportKey } = await logIn(deps, input);
+  if (keys.opaqueKey !== keys.passwordKey) await deps.crypto.release(keys.opaqueKey).catch(() => undefined);
+  if (keys.secretKey) await deps.crypto.release(keys.secretKey).catch(() => undefined);
+  await deps.crypto.release(keys.passwordKey).catch(() => undefined);
+  await deps.crypto.release(exportKey).catch(() => undefined);
+}
+
+/**
+ * The proof of the password and the new root key's wrap under it, from one fresh login. With it,
+ * `passwordOnly`: the password alone answered that login, so the account has no Secret Key.
+ */
+async function proveAndWrap(deps: RotationDeps, input: RotationInput, random: (n: number) => Uint8Array) {
+  const login = await logIn(deps, input);
+  const passwordOnly = login.secretKey === undefined;
+  const { keys, exportKey } = login;
+  const proof = { loginState: login.loginState, finalization: encodeB64(login.finalization) };
+  let wrapped = false;
+  try {
+    if (input.newSecretKey !== undefined) {
+      const made = await newCredential(deps, input.password, input.newSecretKey, random(16));
+      return { passwordOnly, fields: { ...proof, ...made } };
+    }
+    if (keys.secretKey) {
+      if (!deps.crypto.rotationWrapPasswordV3) throw new Error('the Secret Key crypto is unavailable');
+      const wrap = await deps.crypto.rotationWrapPasswordV3(keys.passwordKey, keys.secretKey, exportKey);
+      wrapped = true;
+      const sealedSecretKey = await sealedCopyOf(deps, keys.secretKey);
+      const fields = { ...proof, wrappedRootKey: encodeB64(wrap), ...(sealedSecretKey ? { sealedSecretKey } : {}) };
+      return { passwordOnly, fields };
+    }
+    const wrap = await deps.crypto.rotationWrapPassword(keys.passwordKey, exportKey);
+    wrapped = true;
+    return { passwordOnly, fields: { ...proof, wrappedRootKey: encodeB64(wrap) } };
+  } finally {
+    if (keys.opaqueKey !== keys.passwordKey) {
+      await deps.crypto.release(keys.opaqueKey).catch(() => undefined);
+    }
+    if (keys.secretKey) await deps.crypto.release(keys.secretKey).catch(() => undefined);
+    if (!wrapped) {
+      await deps.crypto.release(keys.passwordKey).catch(() => undefined);
+      await deps.crypto.release(exportKey).catch(() => undefined);
     }
   }
 }
@@ -403,12 +798,60 @@ async function sealBoxes(deps: RotationDeps, input: RotationInput, plan: Rotatio
   return { emergency, dropEmergency, recovery, dropRecovery };
 }
 
-/** Whether the server refused the request as it stood, which is how it refuses a proof. */
-function isRefused(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 400;
+/**
+ * The recovery key a space's verified chain records, when the record that set it is the one the
+ * enrolment was made for (`recoveryKeys`).
+ */
+export function recoveryKeyIn(
+  view: Pick<ChainView, 'recoveryKey' | 'recoveryKeySeq'>,
+  keySeq: number,
+): Uint8Array | undefined {
+  return view.recoveryKey && view.recoveryKeySeq === keySeq ? decodeB64(view.recoveryKey) : undefined;
 }
 
 /** Whether the server said what changed since the plan was read. */
+/**
+ * Whether `seen`, a plan's `conflictsSeen`, names no version that `agreed` lacks. Each version is 8
+ * bytes of the decoded value; a value not made of those is compared whole.
+ */
+export function namesNothingNew(seen: string | undefined, agreed: string | undefined): boolean {
+  if (seen === agreed) return true;
+  if (seen === undefined || agreed === undefined) return false;
+  const now = versionsNamed(seen);
+  const before = versionsNamed(agreed);
+  return now !== null && before !== null && now.every((version) => before.includes(version));
+}
+
+function versionsNamed(value: string): string[] | null {
+  try {
+    const bytes = decodeB64(value);
+    if (bytes.length === 0 || bytes.length % 8 !== 0) return null;
+    return Array.from({ length: bytes.length / 8 }, (_, at) => encodeB64(bytes.subarray(at * 8, at * 8 + 8)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a refusal of an install that was sent leaves the old keys standing. It can also answer a
+ * second copy of the request that lost to the first, so the keys are read before anything of the
+ * new ones is given up. `ours` is the bundle that was sent.
+ */
+async function oldKeysStand(
+  api: Pick<RotationApi, 'plan'>,
+  refusal: unknown,
+  fromVersion: number,
+  ours: string,
+): Promise<boolean> {
+  const now = await api.plan().catch(() => undefined);
+  if (!now) return false;
+  // Another replacement's keys: ours were never the account's.
+  const anothers = now.keyVersion !== fromVersion && now.publicBundle !== ours;
+  // The version moved while the request was on its way: only another bundle shows it was not ours.
+  if (isApiError(refusal, 'rotation-stale-version')) return anothers;
+  return now.keyVersion === fromVersion || anothers;
+}
+
 function isIncomplete(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && error.slug === 'rotation-incomplete';
 }
@@ -427,10 +870,12 @@ export class RotationCancelled extends Error {
 }
 
 /**
- * Rotates the account's root key. Throws {@link RotationBlockedError} for an account that is in a
- * space or whose items can't be moved, {@link RotationPasswordError} for a wrong password, and the
- * server's error otherwise; on any failure before the install the worker forgets the new keys and
- * the staged items are dropped, so the account is as it was.
+ * Rotates the account's root key. Throws {@link RotationBlockedError} for an account this page or
+ * server can't rotate, `SpaceNotReadyError` for one in a space that has to be checked first,
+ * {@link RotationPasswordError} for a wrong password, and the server's error otherwise; on any
+ * failure before the install the worker forgets the new keys and the staged items are dropped, so
+ * the account is as it was. After the install nothing of the spaces' part is thrown: the result says
+ * what is left of it.
  */
 export async function rotateKeys(
   deps: RotationDeps,
@@ -445,11 +890,54 @@ export async function rotateKeys(
     }
     throw error;
   });
-  if (plan.spaces > 0) throw new RotationBlockedError('spaces');
+  const rotation2 = await serverTakes(deps.features, ROTATION_FEATURE);
+  const mover = rotation2 ? deps.spaces : undefined;
+  if (plan.previousKeys) throw new RotationPendingError();
+  if (plan.spaces > 0 && !mover) throw new RotationBlockedError('spaces');
+  // What the person agreed to drop, which another device can add to while this runs.
+  let accepted = input.dropConflicts ?? 0;
+  let acceptedSeen = input.dropConflictsSeen;
+  /** Whether the plan holds versions the person has not agreed to drop: more of them, or new ones. */
+  const unsettled = (at: RotationPlanDto): boolean => {
+    const count = at.conflicts ?? 0;
+    return count > accepted || (count > 0 && at.conflictsSeen !== undefined && !namesNothingNew(at.conflictsSeen, acceptedSeen));
+  };
+  if (unsettled(plan)) throw new RotationConflictsError(plan.conflicts ?? 0);
+  if (input.newSecretKey !== undefined && !(await serverTakes(deps.features, SECRET_KEY_FEATURE))) {
+    throw new Error('the server does not take a new Secret Key');
+  }
+  const store = deps.secretKeys ?? browserSecretKeys;
+  // Where somebody may have a copy, the Secret Key goes too. Judged by what this browser holds, not
+  // by the version the server names.
+  if (input.mayBeCopied && input.newSecretKey === undefined) {
+    const here = await store.find(input.email);
+    const holds = here.used || here.current !== undefined || here.pending !== undefined || input.secretKey !== undefined;
+    if (holds || (await serverTakes(deps.features, SECRET_KEY_FEATURE)) || (await deps.keptKey?.()) !== undefined) {
+      throw new RotationBlockedError('newKey');
+    }
+  }
+  if (plan.hasPassword) await checkPassword(deps, input);
+  // The spaces' keys open while the old keys are still the account's; a space that can't be moved
+  // stops it all here, before anything is changed.
+  let previous: PreviousBundle | undefined =
+    mover && plan.spaces > 0 ? await prepareSpaces(mover, plan.keyVersion) : undefined;
+  // The key this browser holds is the account's: with a password it has just opened it. The copy
+  // the server keeps may be an older one, and never takes its place.
+  const held = (await store.find(input.email)).current;
+  const kept = input.newSecretKey === undefined ? await deps.keptKey?.() : undefined;
+  const keyDiffers = held !== undefined && kept !== undefined && held !== kept;
+  const accountKey = held ?? kept;
+  // With no password there is no record to make: the Secret Key's copy goes by itself.
+  const heldKey = input.newSecretKey ?? (plan.hasPassword ? undefined : accountKey);
+  // What is written again is what a sync would take, and nothing is left behind unsaid.
+  const current = async () => judgeItems(deps, await liveItems(deps), plan.keyVersion, input.goOnWithout ?? []);
 
   const rotationId = encodeB64(random(16));
   const started = await deps.crypto.rotationStart();
   const toVersion = started.keyVersion;
+  const fromVersion = plan.keyVersion;
+  // Read before the install: nothing is asked of the worker for it afterwards.
+  const fingerprint = await deps.crypto.fingerprint(started.publicBundle).catch(() => '');
   const staged = new Map<string, number>();
   const rewritten = new Map<string, ItemDto>();
   let installed = false;
@@ -459,7 +947,7 @@ export async function rotateKeys(
   let release: (() => void) | undefined;
   try {
     // The items.
-    let items = await liveItems(deps);
+    let items = await current();
     onProgress({ phase: 'items', done: 0, total: items.length });
     await stageItems(deps, rotationId, toVersion, items, staged, rewritten, (done, total) =>
       onProgress({ phase: 'items', done, total }),
@@ -489,108 +977,218 @@ export async function rotateKeys(
     // a new kit, since the old one's pieces open nothing after the rotation.
     const kit = input.makeKit || !plan.hasPassword ? await deps.crypto.rotationKitMake() : null;
     let stepProof = input.proof;
+    // A passkey's copy of the new key needs the person, and the Secret Key beside it. Asked before
+    // the kit and its proof, which are short lived.
+    const wraps = new Map<string, string>();
+    const typed = input.secretKey?.trim() ? readSecretKeyInput(input.secretKey).key : undefined;
+    let wrapKey: string | undefined;
+    const asked = deps.passkeys;
+    const { rotationPrfWrapV2 } = deps.crypto;
+    if (asked && rotationPrfWrapV2 && plan.passkeys.length > 0 && (await serverTakes(deps.features, PRF_WRAP_FEATURE))) {
+      wrapKey = input.newSecretKey ?? typed ?? accountKey;
+    }
+    if (asked && rotationPrfWrapV2 && wrapKey !== undefined) {
+      const key = wrapKey;
+      const touch = async (passkey: PlanPasskey) => {
+        const made = await touchAndWrap(
+          { assert: asked.assert, crypto: deps.crypto, randomBytes: deps.randomBytes },
+          passkey,
+          key,
+          (prfOutput, credentialId, secretKey) => rotationPrfWrapV2(prfOutput, credentialId, secretKey),
+        );
+        wraps.set(passkey.id, encodeB64(made.wrappedKey));
+      };
+      const offered = plan.passkeys.map(({ id, credentialId }) => ({ id, credentialId }));
+      if (!(await asked.confirm(offered, touch, keyDiffers))) throw new RotationCancelled();
+    }
+    let removedPasskeys: PlanPasskey[] = [];
     // Before the server has it: after the install an answer that is lost, a lock or a reload would
     // take the only copy of the pieces, and for an account with no password the vault with them.
-    const confirm = async (refused?: unknown) => {
-      if (!kit || !deps.confirmKit) return;
-      const answer = await deps.confirmKit({
-        kitId: kit.kitId,
-        pieces: kit.pieces,
+    const kitScreen = kit && deps.confirmKit ? deps.confirmKit : undefined;
+    const canAsk = kitScreen !== undefined || deps.confirmInstall !== undefined;
+    const ask = async (refused?: unknown) => {
+      const request: InstallAsk = {
         ...(refused !== undefined ? { refused } : {}),
-      });
+        ...(unsettled(plan) ? { conflicts: plan.conflicts ?? 0 } : {}),
+      };
+      const shown = plan.conflictsSeen;
+      const answer =
+        kit && kitScreen
+          ? await kitScreen({ kitId: kit.kitId, pieces: kit.pieces, ...request })
+          : await deps.confirmInstall?.({ proof: input.askProof === true, ...request });
+      if (answer === undefined) return;
       if (!answer) throw new RotationCancelled();
       if (answer.proof !== undefined) stepProof = answer.proof;
+      if (answer.dropConflicts !== undefined) {
+        accepted = answer.dropConflicts;
+        acceptedSeen = shown;
+      }
     };
-    await confirm();
+    // Read while the person is at the next screen: the read before the install then has less to do.
+    if (mover && plan.spaces > 0) void keepSpaceLists(mover);
+    if (kitScreen || input.askProof) await ask();
     let deviceCopy: InstallRequest['deviceCopy'];
     if (plan.deviceCopies.some((copy) => copy.deviceId === deps.deviceId)) {
       const copy = await deps.crypto.rotationDeviceCopySeal(deps.userId, deps.deviceId, toVersion);
       deviceCopy = { wrappedKey: encodeB64(copy), protection: 'web-crypto' };
     }
 
-    // The install, again as often as another device's write makes it incomplete.
+    // The install, again as often as another device's write makes it incomplete. A try that changed
+    // nothing drops nothing the person has saved, touched or proven: they are asked to try again.
     onProgress({ phase: 'install', done: 0, total: 1 });
     let rotated: Rotated | undefined;
     let dropped = { emergency: 0, recovery: 0 };
-    let round = 0;
-    for (let attempt = 0; round < MAX_ROUNDS && !rotated; attempt++) {
-      if (attempt > 0) {
-        plan = await deps.api.plan();
-        if (plan.spaces > 0) throw new RotationBlockedError('spaces');
-        items = await liveItems(deps);
-        const changed = items.filter((item) => staged.get(item.id) !== item.revision);
-        await stageItems(deps, rotationId, toVersion, changed, staged, rewritten, () => undefined);
-        sendsNow = await moveSends(() => undefined);
-      }
-      const proof = plan.hasPassword
-        ? await proveAndWrap(deps, input.email, input.password, input.secretKey)
-        : undefined;
-      const boxes = await sealBoxes(deps, input, plan);
-      // Signed now and stored with the items: a list the old key signed would stop every app.
-      const list = await deps.manifest?.(items.flatMap((item) => rewritten.get(item.id) ?? []));
-      const manifest = list
-        ? {
-            manifest: encodeB64(list),
-            signature: encodeB64(await deps.crypto.rotationSignManifest(list)),
-          }
-        : undefined;
-      const request: InstallRequest = {
-        rotationId,
-        fromVersion: plan.keyVersion,
-        toVersion,
-        publicBundle: encodeB64(started.publicBundle),
-        bundleSignature: encodeB64(started.bundleSignature),
-        sealedPrivateKeys: encodeB64(started.sealedPrivateKeys),
-        sealedPreviousPrivateKeys: encodeB64(started.sealedPreviousPrivateKeys),
-        ...(proof ? proof : {}),
-        ...(stepProof !== undefined ? { proof: stepProof } : {}),
-        ...(kit ? { kit: { kitId: kit.kitId, wrappedKey: encodeB64(kit.wrappedKey) } } : {}),
-        dropKit: !kit && plan.kit !== null,
-        ...(deviceCopy ? { deviceCopy } : {}),
-        // A passkey's wrap needs the authenticator: removed now, added back after the install.
-        dropPasskeys: plan.passkeys.map((passkey) => passkey.id),
-        emergency: boxes.emergency,
-        dropEmergency: boxes.dropEmergency,
-        recovery: boxes.recovery,
-        dropRecovery: boxes.dropRecovery,
-        sends: sendsNow,
-        spacesHandled: false,
-        ...(manifest ? { manifest } : {}),
-      };
-      dropped = { emergency: boxes.dropEmergency.length, recovery: boxes.dropRecovery.length };
-      // Once the server has the keys, a reload, a lock or a crash takes the old ones with it.
-      // One cut short before is finished first: this journal takes its place.
-      await localReady(deps.userId);
-      await journal.prepare(deps.userId, reseal).catch(() => undefined);
-      release = deps.session?.hold();
+    let automatic = 0;
+    for (let attempt = 0; !rotated; attempt++) {
+      // Whether this try got as far as the install, and so could have changed something.
+      let sent = false;
+      let refusedAfterAll: (() => void) | undefined;
+      let putNoteBack: (() => void) | undefined;
       try {
+        if (attempt > 0) {
+          plan = await deps.api.plan();
+          if (plan.previousKeys || plan.keyVersion !== fromVersion) throw new RotationSupersededError();
+          if (plan.spaces > 0 && !mover) throw new RotationBlockedError('spaces');
+          items = await current();
+          const changed = items.filter((item) => staged.get(item.id) !== item.revision);
+          await stageItems(deps, rotationId, toVersion, changed, staged, rewritten, () => undefined);
+          sendsNow = await moveSends(() => undefined);
+        }
+        if (unsettled(plan)) throw new RotationConflictsError(plan.conflicts ?? 0);
+        // What the person was shown above may have taken a while: the spaces' lists are read again,
+        // before anything is proven.
+        if (mover && plan.spaces > 0) await keepSpaceLists(mover);
+        const proof = plan.hasPassword ? await proveAndWrap(deps, input, random) : undefined;
+        const sealedSecretKey = plan.hasPassword ? undefined : await sealedCopyOfText(deps, heldKey);
+        const boxes = await sealBoxes(deps, input, plan);
+        // A copy made with another Secret Key than the account's would never open: the one the
+        // password just proved is the account's.
+        const fits =
+          !plan.hasPassword ||
+          input.newSecretKey !== undefined ||
+          (wraps.size > 0 && (await store.find(input.email)).current === wrapKey);
+        const rewrapped = plan.passkeys.flatMap((passkey) => {
+          const wrappedKey = fits ? wraps.get(passkey.id) : undefined;
+          return wrappedKey === undefined ? [] : [{ id: passkey.id, wrappedKey, wrapVersion: 2 }];
+        });
+        removedPasskeys = plan.passkeys.filter((passkey) => !rewrapped.some((kept) => kept.id === passkey.id));
+        // Signed now and stored with the items: a list the old key signed would stop every app.
+        const list = await deps.manifest?.(items.flatMap((item) => rewritten.get(item.id) ?? []));
+        const manifest = list
+          ? {
+              manifest: encodeB64(list),
+              signature: encodeB64(await deps.crypto.rotationSignManifest(list)),
+            }
+          : undefined;
+        const request: InstallRequest = {
+          rotationId,
+          fromVersion: plan.keyVersion,
+          toVersion,
+          publicBundle: encodeB64(started.publicBundle),
+          bundleSignature: encodeB64(started.bundleSignature),
+          sealedPrivateKeys: encodeB64(started.sealedPrivateKeys),
+          sealedPreviousPrivateKeys: encodeB64(started.sealedPreviousPrivateKeys),
+          ...(proof ? proof.fields : {}),
+          ...(sealedSecretKey ? { sealedSecretKey } : {}),
+          // Not said where the server counts none: there is nothing to drop. One that doesn't count
+          // them still gets the agreement.
+          ...(rotation2 && accepted > 0 && plan.conflicts !== 0
+            ? { dropConflicts: true, ...(acceptedSeen !== undefined ? { dropConflictsSeen: acceptedSeen } : {}) }
+            : {}),
+          ...(stepProof !== undefined ? { proof: stepProof } : {}),
+          ...(kit ? { kit: { kitId: kit.kitId, wrappedKey: encodeB64(kit.wrappedKey) } } : {}),
+          dropKit: !kit && plan.kit !== null,
+          ...(deviceCopy ? { deviceCopy } : {}),
+          // A passkey that was not used loses its copy; it can be added back after the install.
+          ...(rewrapped.length > 0 ? { passkeys: rewrapped } : {}),
+          dropPasskeys: removedPasskeys.map((passkey) => passkey.id),
+          emergency: boxes.emergency,
+          dropEmergency: boxes.dropEmergency,
+          recovery: boxes.recovery,
+          dropRecovery: boxes.dropRecovery,
+          sends: sendsNow,
+          spacesHandled: mover !== undefined,
+          ...(manifest ? { manifest } : {}),
+        };
+        dropped = { emergency: boxes.dropEmergency.length, recovery: boxes.dropRecovery.length };
+        // Once the server has the keys, a reload, a lock or a crash takes the old ones with it.
+        // One cut short before is finished first: this journal takes its place.
+        await localReady(deps.userId);
+        await journal.prepare(deps.userId, reseal).catch(() => undefined);
+        // A space joined meanwhile is moved too, and needs the old bundle's fingerprint.
+        if (mover && plan.spaces > 0 && !previous) {
+          previous = { keyVersion: plan.keyVersion, fingerprint: await mover.spaces.crypto.ownFingerprint() };
+        }
+        // Kept before it is sent: a lost answer must not lose the key the account may now need.
+        if (input.newSecretKey !== undefined) {
+          await store.pend(input.email, input.newSecretKey, { passwordOnly: proof?.passwordOnly === true });
+        }
+        release = deps.session?.hold();
+        refusedAfterAll = deps.sending?.(plan.spaces);
+        // With no new kit or Secret Key there is nothing the person has to keep.
+        const toKeep = kit !== null || input.newSecretKey !== undefined;
+        putNoteBack = (deps.unsure ?? unsureNotes).raise(input.email, toKeep ? 'vaultKey' : 'vaultKeyPlain');
+        sent = true;
         rotated = await deps.api.install(request);
       } catch (error) {
         release?.();
-        if (error instanceof ApiError && error.status === 401) throw new RotationPasswordError();
-        // Anything but a refusal of the request leaves it open whether the server did it, and so
-        // whether the new kit is the one that works. (A renewed session: the request was not made.)
-        const unmade = error instanceof SessionRenewedError;
-        if (kit && !unmade && mayHaveLanded(error)) throw new RotationUnknownError(error);
-        // Refused, so the old keys stand and there is nothing to carry over.
-        if (!mayHaveLanded(error)) await journal.forget(deps.userId).catch(() => undefined);
-        // A one-time proof may be spent: ask for a new one, don't retry with it. With a kit on
-        // hand it is asked beside the same pieces, which the person has saved by now.
-        const spent = isIncomplete(error) && stepProof !== undefined;
-        if (kit && deps.confirmKit && stepProof !== undefined && (spent || unmade || isRefused(error))) {
-          await confirm(error);
+        release = undefined;
+        if (sent) {
+          // Anything but a refusal of the request leaves it open whether the server did it: the
+          // journal, the new Secret Key and the note for the sign-in stay.
+          if (keysMayHaveChanged(error) || !(await oldKeysStand(deps.api, error, fromVersion, encodeB64(started.publicBundle)))) {
+            throw new RotationUnknownError(error);
+          }
+          // Refused, so the old keys stand and there is nothing to carry over.
+          refusedAfterAll?.();
+          putNoteBack?.();
+          await journal.forget(deps.userId).catch(() => undefined);
+          if (input.newSecretKey !== undefined) {
+            await store.dropPending(input.email, input.newSecretKey).catch(() => undefined);
+          }
+        }
+        if (error instanceof ApiError && error.slug === 'rotation-stale-version') throw new RotationSupersededError();
+        if (error instanceof RotationSupersededError || error instanceof RotationBlockedError) throw error;
+        // Asking again changes nothing of them: the person settles them in the vault first.
+        if (error instanceof RotationItemsError) throw error;
+        // Versions to choose between came or went since the plan: it is read again, and the person
+        // is asked only about ones they have not agreed to.
+        const moved = error instanceof ApiError && error.status === 409 && error.slug === 'rotation-conflicts';
+        if (moved) plan = await deps.api.plan().catch(() => plan);
+        const changedMeanwhile = isIncomplete(error) || isStaleManifest(error) || (moved && !unsettled(plan));
+        const anotherRound = changedMeanwhile && automatic < MAX_ROUNDS - 1;
+        // No one-time proof was used up: once more, without asking anything.
+        if (anotherRound && stepProof === undefined) {
+          automatic += 1;
           continue;
         }
-        if (spent) throw new RotationProofSpentError();
-        if (!(isIncomplete(error) || isStaleManifest(error)) || round === MAX_ROUNDS - 1) throw error;
-        round += 1;
+        const holds =
+          kitScreen !== undefined || input.newSecretKey !== undefined || wraps.size > 0 || stepProof !== undefined;
+        if (canAsk && holds) {
+          await ask(error);
+          continue;
+        }
+        // A one-time proof may be spent: a new one is needed, it is not sent again.
+        if (isIncomplete(error) && stepProof !== undefined) throw new RotationProofSpentError();
+        if (!anotherRound) throw error;
+        automatic += 1;
       }
     }
     if (!rotated) throw new Error('the rotation was not installed');
     installed = true;
+    (deps.unsure ?? unsureNotes).clear(input.email);
     // The server has the new keys. The kit's pieces exist only here: hand them over before anything
     // that could fail.
-    deps.onInstalled?.({ kit: kit ? { kitId: kit.kitId, pieces: kit.pieces } : null });
+    deps.onInstalled?.({ kit: kit ? { kitId: kit.kitId, pieces: kit.pieces } : null, fingerprint });
+    if (input.newSecretKey !== undefined) {
+      await store.confirm(input.email, input.newSecretKey, toVersion).catch(() => undefined);
+    }
+    // From now on an older copy of a passkey that has a new one is refused here.
+    for (const passkey of plan.passkeys) {
+      if (removedPasskeys.every((gone) => gone.id !== passkey.id)) {
+        (deps.marks ?? wrapMarks).note(decodeB64(passkey.credentialId));
+      }
+    }
     // A reload from here on signs in with these.
     if (rotated.tokens) deps.session?.keep(rotated.tokens);
 
@@ -606,6 +1204,16 @@ export async function rotateKeys(
     await journal.forget(deps.userId).catch(() => undefined);
     // Only now: a sync with the new tokens before this would read items the old keys can't open.
     if (rotated.tokens) deps.session?.use(rotated.tokens);
+    release?.();
+    release = undefined;
+    let spaces: SpacesOutcome | null = null;
+    if (mover && previous && plan.spaces > 0) {
+      onProgress({ phase: 'spaces', done: 0, total: plan.spaces });
+      spaces = await finishRotatedSpaces(deps, input, mover, previous, plan);
+    } else {
+      // Nothing was sealed to the previous keys: the worker has no further use for them.
+      await deps.crypto.previousKeysForget().catch(() => undefined);
+    }
     onProgress({ phase: 'done', done: 1, total: 1 });
     return {
       keyVersion: committed.keyVersion,
@@ -614,10 +1222,13 @@ export async function rotateKeys(
       rewritten: items.flatMap((item) => rewritten.get(item.id) ?? []),
       tokens: rotated.tokens,
       removed: {
-        passkeys: plan.passkeys.map((passkey) => ({ id: passkey.id, credentialId: passkey.credentialId })),
+        passkeys: removedPasskeys.map(({ id, credentialId }) => ({ id, credentialId })),
         emergency: dropped.emergency,
         recovery: dropped.recovery,
       },
+      pendingReplicas: rotated.pendingReplicas ?? [],
+      spaces,
+      ...(keyDiffers ? { keyDiffers } : {}),
     };
   } finally {
     release?.();
@@ -628,40 +1239,68 @@ export async function rotateKeys(
   }
 }
 
+/**
+ * The spaces' part, after the install: moves them and, where the password is proof enough and no
+ * space may still need them, deletes the previous keys. Never throws; what is left is finished from
+ * the previous keys the server keeps.
+ */
+async function finishRotatedSpaces(
+  deps: RotationDeps,
+  input: RotationInput,
+  mover: SpaceMoverDeps,
+  previous: PreviousBundle,
+  plan: Pick<RotationPlanDto, 'hasPassword' | 'spaces'>,
+): Promise<SpacesOutcome> {
+  const { hasPassword } = plan;
+  const moved = await moveSpaces(mover, previous, plan.spaces, input.mayBeCopied).catch(() => null);
+  if (!moved) return { moves: [], finished: false };
+  const { moves, unlisted } = moved;
+  if (!deletable(moves, unlisted) || !hasPassword || !input.finishWithPassword) {
+    return { moves, finished: false, ...(unlisted ? { unlisted } : {}) };
+  }
+  const secretKey = input.newSecretKey ?? input.secretKey;
+  const finished = await finishSpaces(deps, {
+    email: input.email,
+    hasPassword,
+    password: input.password,
+    ...(secretKey !== undefined ? { secretKey } : {}),
+  }).then(
+    () => true,
+    () => false,
+  );
+  return { moves, finished };
+}
+
 export interface PasskeyUnlockDeps {
   api: Pick<PasskeysApi, 'putPrf'>;
-  crypto: Pick<CryptoPort, 'prfWrapRoot'>;
+  crypto: Pick<CryptoPort, 'prfWrapRootV2' | 'secretKeyV2Import' | 'release'>;
+  /** The account's Secret Key: the wrap needs it beside the passkey. */
+  secretKey: string;
   /** Asks the authenticator for its PRF output (`assertWithPasskeyAndPrf`). */
-  assert: (options: Record<string, unknown>) => Promise<{ credentialId: Uint8Array; prfOutput?: Uint8Array }>;
+  assert: PasskeyAssert;
   randomBytes?: (length: number) => Uint8Array;
+  marks?: WrapMarks;
 }
 
 /**
  * Adds a passkey's unlock back after a rotation removed it: the person touches that passkey, it
- * answers with its PRF output, the worker wraps the new root key under it and the server keeps the
- * wrap. Throws a `PasskeyError` when the authenticator gives no PRF output or is another passkey.
+ * answers with its PRF output, the worker wraps the new root key under it and the Secret Key, and
+ * the server keeps the wrap. Throws a `PasskeyError` when the authenticator gives no PRF output or
+ * is another passkey.
  */
 export async function readdPasskeyUnlock(
   deps: PasskeyUnlockDeps,
-  passkey: { id: string; credentialId: string },
+  passkey: PlanPasskey,
   proof?: Proof | (() => Promise<Proof | undefined>),
 ): Promise<void> {
-  const random = deps.randomBytes ?? ((n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n)));
-  const answer = await deps.assert({
-    challenge: encodeB64(random(32)),
-    allowCredentials: [{ type: 'public-key', id: passkey.credentialId }],
-    userVerification: 'preferred',
-    timeout: 60_000,
-  });
-  const asked = decodeB64(passkey.credentialId);
-  const same = answer.credentialId.length === asked.length && answer.credentialId.every((byte, i) => byte === asked[i]);
-  if (!answer.prfOutput || !same) throw new PasskeyError('unavailable');
-  let wrap: Awaited<ReturnType<PasskeyUnlockDeps['crypto']['prfWrapRoot']>>;
-  try {
-    wrap = await deps.crypto.prfWrapRoot(answer.prfOutput, answer.credentialId);
-  } finally {
-    answer.prfOutput.fill(0);
-  }
+  const wrap = await touchAndWrap(deps, passkey, deps.secretKey, (prfOutput, credentialId, secretKey) =>
+    deps.crypto.prfWrapRootV2(prfOutput, credentialId, secretKey),
+  );
   const resolvedProof = typeof proof === 'function' ? await proof() : proof;
-  await deps.api.putPrf(passkey.id, { wrappedKey: encodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion }, resolvedProof);
+  await deps.api.putPrf(
+    passkey.id,
+    { wrappedKey: encodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion, wrapVersion: 2 },
+    resolvedProof,
+  );
+  (deps.marks ?? wrapMarks).note(decodeB64(passkey.credentialId));
 }

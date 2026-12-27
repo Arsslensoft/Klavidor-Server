@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::{Actor, AppError};
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use uuid::Uuid;
 
@@ -39,8 +39,48 @@ impl Body {
 
     /// Parses the body as JSON, with problem+json errors.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, Problem> {
+        refuse_prf_results(&self.0)?;
         serde_json::from_slice(&self.0)
             .map_err(|e| Problem::bad_request(format!("the body isn't the JSON expected: {e}")))
+    }
+}
+
+/// Refuses a body that carries a passkey's PRF output (`clientExtensionResults.prf.results`, or
+/// the same under `extensions`), wherever it is: the output opens the vault and has no business
+/// leaving the device. Checked here, before any route reads, keeps or logs the body.
+fn refuse_prf_results(body: &[u8]) -> Result<(), Problem> {
+    // The cheap look first: hardly any body has such a member.
+    if !body.windows(7).any(|window| window == b"results") {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        // Not JSON: the caller's own parse says so.
+        return Ok(());
+    };
+    if holds_prf_results(&value) {
+        return Err(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "prf-results-sent",
+            "The passkey's secret output must stay on the device",
+        )
+        .detail("send only prf.enabled of the passkey's extension results"));
+    }
+    Ok(())
+}
+
+fn holds_prf_results(value: &Value) -> bool {
+    match value {
+        Value::Object(members) => members.iter().any(|(name, member)| {
+            let extensions = name.eq_ignore_ascii_case("clientExtensionResults")
+                || name.eq_ignore_ascii_case("extensions");
+            (extensions
+                && member
+                    .get("prf")
+                    .is_some_and(|p| p.get("results").is_some()))
+                || holds_prf_results(member)
+        }),
+        Value::Array(items) => items.iter().any(holds_prf_results),
+        _ => false,
     }
 }
 
@@ -322,6 +362,22 @@ pub struct Authed {
     pub family: Option<Uuid>,
     /// The security stamp the access token carries, for the same connections to check.
     pub security_stamp: Uuid,
+    /// Whether the client named `proof-refused` in [`ANSWERS_HEADER`], so a refused proof is
+    /// answered with it.
+    pub reads_proof_refused: bool,
+}
+
+/// Where a client lists, comma separated, the answers it reads that released apps and extensions
+/// don't know. Without one it gets the answer it knows.
+pub const ANSWERS_HEADER: &str = "x-kemlock-answers";
+
+fn names_answer(headers: &HeaderMap, answer: &str) -> bool {
+    headers
+        .get_all(ANSWERS_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|name| name.trim() == answer)
 }
 
 /// Marks a 401 as a refused token (RFC 9449, section 7.1); other problems pass unchanged.
@@ -426,6 +482,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
             auth_time: claims.auth_time.unix_timestamp(),
             family: claims.family,
             security_stamp: claims.security_stamp,
+            reads_proof_refused: names_answer(&parts.headers, "proof-refused"),
         })
     }
 }
@@ -447,6 +504,25 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("an address")
+    }
+
+    #[test]
+    fn a_body_that_carries_a_prf_output_is_refused() {
+        for body in [
+            r#"{"credential":{"clientExtensionResults":{"prf":{"results":{"first":"AA"}}}}}"#,
+            r#"{"proof":{"webauthn":{"extensions":{"prf":{"enabled":true,"results":{}}}}}}"#,
+            r#"{"list":[{"ClientExtensionResults":{"prf":{"results":null}}}]}"#,
+        ] {
+            let refused = refuse_prf_results(body.as_bytes()).expect_err(body);
+            assert_eq!(refused.slug, "prf-results-sent", "{body}");
+        }
+        for body in [
+            r#"{"credential":{"clientExtensionResults":{"prf":{"enabled":true}}}}"#,
+            r#"{"results":[1,2],"prf":{"results":1}}"#,
+            r#"not json: results"#,
+        ] {
+            assert!(refuse_prf_results(body.as_bytes()).is_ok(), "{body}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/errors';
 import type { AccessDto } from '@/api/sends';
-import { encodeB64, utf8 } from '@/lib/b64url';
+import { decodeB64, encodeB64, utf8 } from '@/lib/b64url';
+import { uuidBytes } from '@/sharing/bundle';
 import { crypto, resetFakeCrypto } from '@/test/fake-crypto';
 import {
   type RecipientDeps,
@@ -153,6 +154,105 @@ describe('openSend', () => {
     const link = { accessId: ACCESS_ID, key: 'A'.repeat(43) };
     const away = deps({ open: () => Promise.reject(problem(503, 'send-home-unavailable')) });
     expect(await openSend(away, link)).toEqual({ state: 'home-away' });
+  });
+});
+
+describe('a format 2 Send', () => {
+  beforeEach(() => resetFakeCrypto());
+
+  it('opens with its password where the link says format 2, and not with the link alone', async () => {
+    await crypto.unlock('u', utf8('wrapped:u'), new Uint8Array(), new Uint8Array());
+    const send = await makeSend(
+      {
+        kind: 'file',
+        name: 'lease.pdf',
+        file: { name: 'lease.pdf', mime: 'application/pdf', bytes: utf8('PDF bytes') },
+        deleteAfterDays: 7,
+        maxViews: null,
+        hideEmail: true,
+        password: 'swordfish',
+      },
+      { crypto, format2: true },
+      NOW,
+    );
+    expect(send.request.format).toBe(2);
+    const open = vi.fn(async (_id: string, proof?: string): Promise<AccessDto> => {
+      if (proof === undefined) throw problem(401, 'send-password-required', { format: 2 });
+      if (proof !== send.request.password) throw problem(401, 'send-wrong-password', { format: 2 });
+      return { ...dto('file', send.request.payload), id: _id, format: 2 };
+    });
+    const d = deps({ open, file: async () => send.upload ?? new Uint8Array() });
+    // The link names the Send by its own id's 16 bytes, which the proof is bound to.
+    const accessId = encodeB64(uuidBytes(send.id));
+    const link = { accessId, key: send.key, format: 2 as const };
+    expect(await openSend(d, link)).toEqual({ state: 'password', wrong: false });
+    const opened = await openSend(d, link, 'swordfish');
+    if (opened.state !== 'opened') throw new Error('not opened');
+    expect(JSON.stringify(open.mock.calls)).not.toContain('swordfish');
+    const file = await downloadFile(d, link, opened.send);
+    expect(file.state).toBe('file');
+    // The link alone, with no password's key, opens neither part.
+    await expect(
+      crypto.openSendPayload({ id: accessId, kind: 'file', linkKey: send.key, sealed: decodeB64(send.request.payload) }),
+    ).rejects.toThrow();
+  });
+});
+
+describe('the format a link says', () => {
+  const link = { accessId: ACCESS_ID, key: 'A'.repeat(43) };
+  const sealedLink = { ...link, format: 2 as const };
+
+  beforeEach(() => resetFakeCrypto());
+
+  it('is read from the last part of the link', () => {
+    expect(parseSendLink(`#/send/${ACCESS_ID}/${link.key}/2`)).toEqual(sealedLink);
+    expect(parseSendLink(`#/send/${ACCESS_ID}/${link.key}/2/`)).toEqual(sealedLink);
+    expect(parseSendLink(`#/send/${ACCESS_ID}/${link.key}/3`)).toEqual({ ...link, format: 'newer' });
+    expect(parseSendLink(`#/send/${ACCESS_ID}/${link.key}/1`)).toEqual({ ...link, format: 'newer' });
+  });
+
+  it('keeps a format 2 link to its own proof, whatever an answer leaves out', async () => {
+    const refusals = [
+      problem(429, 'rate-limited', { retryAfter: 2 }),
+      problem(401, 'send-wrong-password'),
+      problem(401, 'send-password-required'),
+    ];
+    const open = vi.fn(async (_id: string, _proof?: string): Promise<AccessDto> => {
+      throw refusals.shift() ?? problem(404, 'not-found');
+    });
+    const d = deps({ open });
+    await openSend(d, sealedLink, 'swordfish');
+    await openSend(d, sealedLink, 'swordfish');
+    await openSend(d, sealedLink, 'swordfish');
+    const first = open.mock.calls[0]?.[1];
+    expect(first).toBeDefined();
+    expect(open.mock.calls.map((call) => call[1])).toEqual([first, first, first]);
+    expect(first).not.toBe(encodeB64(await crypto.sendProof(ACCESS_ID, link.key, 'swordfish')));
+  });
+
+  it.each([
+    ['a refusal of a format 2 link that names format 1', sealedLink, 1],
+    ['a refusal of a format 1 link that names format 2', link, 2],
+  ])('refuses %s', async (_what, on, format) => {
+    const open = async (): Promise<AccessDto> => {
+      throw problem(401, 'send-password-required', { format });
+    };
+    expect(await openSend(deps({ open }), on)).toEqual({ state: 'incomplete' });
+  });
+
+  it('refuses content that names another format, or comes with no password for a format 2 link', async () => {
+    const { send, payload } = await made('text');
+    const plain = { accessId: ACCESS_ID, key: send.key };
+    const two = deps({ open: async () => ({ ...dto('text', payload), format: 2 }) });
+    expect(await openSend(two, plain)).toEqual({ state: 'incomplete' });
+    const bare = deps({ open: async () => dto('text', payload) });
+    expect(await openSend(bare, { ...plain, format: 2 })).toEqual({ state: 'incomplete' });
+  });
+
+  it('asks the server nothing for a link of a newer version', async () => {
+    const open = vi.fn();
+    expect(await openSend(deps({ open }), { ...link, format: 'newer' })).toEqual({ state: 'newer' });
+    expect(open).not.toHaveBeenCalled();
   });
 });
 

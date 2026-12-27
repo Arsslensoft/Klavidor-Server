@@ -6,6 +6,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { vaultKey } from '@/features/vault/hooks';
+import { checkKeys, setKeyWatch } from '@/local/gate';
 import type { VaultItem } from '@/features/vault/vault';
 import { I18nProvider } from '@/i18n';
 import { createAppRouter } from './router';
@@ -19,6 +20,7 @@ vi.mock('@/features/auth/Unlock', () => ({ default: () => <p>The unlock screen</
 vi.mock('@/features/auth/SignInScreen', () => ({ default: () => <p>The sign-in screen</p> }));
 // It reads the server itself; its own test covers it.
 vi.mock('@/features/account/RecoveryRequestBanner', () => ({ RecoveryRequestBanner: () => null }));
+vi.mock('@/features/secretKey/SecretKeyBanner', () => ({ SecretKeyBanner: () => null }));
 // What the real actions do to the session, without the keys and the cache behind them.
 vi.mock('./actions', async () => {
   const { session: current } = await import('./services');
@@ -104,6 +106,41 @@ function open(path: string, who: { admin?: boolean; name?: string | null; read?:
   );
   return router;
 }
+
+describe('a server that went back to older keys', () => {
+  const ask = async () => {
+    const mark = vi.fn(async () => undefined);
+    setKeyWatch({
+      held: async () => 1,
+      identify: async () => '11111 22222',
+      served: async () => ({ version: 1, id: '11111 22222' }),
+      marked: async () => ({ version: 2, id: '33333 44444' }),
+      mark,
+      behind: () => undefined,
+    });
+    open('/vault');
+    await act(() => checkKeys('u1'));
+    return mark;
+  };
+  afterEach(() => setKeyWatch(undefined));
+
+  it('shows nothing of the vault and keeps what the browser saw', async () => {
+    const mark = await ask();
+    expect(await screen.findByRole('heading', { name: 'The server went back to older keys' })).toBeInTheDocument();
+    expect(screen.queryByText('The list')).toBeNull();
+    expect(mark).not.toHaveBeenCalled();
+    // Nothing reads or syncs the vault meanwhile: its query has nobody watching it.
+    expect(queryClient.getQueryCache().find({ queryKey: vaultKey })?.getObserversCount()).toBe(0);
+  });
+
+  it('opens it with the older keys on the person’s word', async () => {
+    const mark = await ask();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Continue with the older keys' }));
+    expect(await screen.findByText('The list')).toBeInTheDocument();
+    expect(mark).toHaveBeenCalledWith('u1', { version: 1, id: '11111 22222' });
+  });
+});
 
 beforeEach(() => {
   session.end();

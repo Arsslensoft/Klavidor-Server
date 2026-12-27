@@ -150,7 +150,6 @@ export function detail(over: Partial<SpaceDetail> = {}): SpaceDetail {
 export function fakeSpacesApi() {
   return {
     list: vi.fn<SpacesApi['list']>(async () => [{ space, member: member(ME, { role: 'owner' }) }]),
-    create: vi.fn<SpacesApi['create']>(async () => spaceView()),
     get: vi.fn<SpacesApi['get']>(async () => spaceView()),
     // No chain by default: a space made before chains.
     chain: vi.fn<SpacesApi['chain']>(async (_space, from) => (from ? [{ entry: 'ZQ', signature: 'cw' }] : [])),

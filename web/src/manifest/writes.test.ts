@@ -129,6 +129,41 @@ describe('the verdict on a write signature', () => {
     expect(signer).toHaveBeenCalledWith(SPACE_ID, MEMBER, { former: true, collection: viewed });
   });
 
+  it('is refused where the chain never gave the writer edit, and former where only the old place is missing', async () => {
+    resetFakeCrypto();
+    await crypto.unlock(MEMBER, utf8(`wrapped:${MEMBER}`), new Uint8Array(), new Uint8Array());
+    const signed = await signedItem(crypto, item(SPACE));
+    resetFakeCrypto();
+    await crypto.unlock(ACCOUNT, utf8(`wrapped:${ACCOUNT}`), new Uint8Array(), new Uint8Array());
+    const from = 'a collection they never edited';
+    let own: 'member' | 'never' = 'member';
+    const signer = Object.assign(
+      vi.fn(async (_space: string, who: string) => (who === MEMBER ? fakeBundleOf(MEMBER, 1) : null)),
+      { standing: (_space: string, _who: string, collection?: string) => (collection === from ? ('never' as const) : own) },
+    );
+    const check = createWriteChecker({ crypto, accountId: () => ACCOUNT, spaceSigner: signer });
+    expect(await check.verdict(signed, from)).toBe('former');
+    own = 'never';
+    expect(await check.verdict(signed)).toBe('invalid');
+  });
+
+  it('checks an earlier key version with the bundle the chain recorded then, in a browser with no pin', async () => {
+    resetFakeCrypto();
+    await crypto.unlock(MEMBER, utf8(`wrapped:${MEMBER}`), new Uint8Array(), new Uint8Array());
+    const signed = await signedItem(crypto, item(SPACE));
+    resetFakeCrypto();
+    await crypto.unlock(ACCOUNT, utf8(`wrapped:${ACCOUNT}`), new Uint8Array(), new Uint8Array());
+    // They have replaced their keys since.
+    const signer = Object.assign(
+      vi.fn(async (_space: string, who: string) => (who === MEMBER ? fakeBundleOf(MEMBER, 2) : null)),
+      { pastBundle: (_space: string, _who: string, version: number) => (version === 1 ? fakeBundleOf(MEMBER, 1) : undefined) },
+    );
+    const check = createWriteChecker({ crypto, accountId: () => ACCOUNT, spaceSigner: signer });
+    expect(await check.verdict(signed)).toBe('signed');
+    // Under a replaced key, so the vault asks the list to name it.
+    expect(check.underOlderKey?.(signed)).toBe(true);
+  });
+
   it('is unknown for a space writer the space does not vouch for', async () => {
     const signed = await signedItem(crypto, item(SPACE));
     expect(signed.writer).toBe(ACCOUNT);

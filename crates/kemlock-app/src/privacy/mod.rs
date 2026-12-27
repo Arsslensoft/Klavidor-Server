@@ -19,7 +19,9 @@ use kemlock_domain::UserId;
 pub const LAST_ADMIN: &str = "the last admin cannot be erased";
 
 pub use erase::{EraseAccount, Erasure, ErasureReport, Reauthenticate, delete_queued_files};
-pub use export::{AccountExport, EXPORT_FORMAT, ExportAccount};
+pub use export::{
+    AccountExport, EXPORT_CLOSING, EXPORT_FORMAT, ExportAccount, ExportHead, export_item,
+};
 pub use grace::ensure_not_pending;
 pub use incident::{
     ExportIncident, INCIDENT_FORMAT, IncidentExport, IncidentRequest, NOTIFY_WITHIN,

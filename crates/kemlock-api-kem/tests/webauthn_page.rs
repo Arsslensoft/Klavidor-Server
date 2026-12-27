@@ -129,7 +129,9 @@ async fn the_script_can_make_a_credential_for_this_servers_host_only() {
     assert!(script.contains("rp.id !== window.location.hostname"));
     assert!(script.contains("rpId: window.location.hostname"));
     // The PRF output travels in `prf` only, and a security key (`prf=0`) never asks for it.
-    assert!(script.contains("results.prf = { enabled: results.prf.enabled === true }"));
+    assert!(script.contains("out.clientExtensionResults = withoutPrfResults(results)"));
+    // An assertion's extension results lose the PRF output too.
+    assert!(script.contains("withoutPrfResults(credential.getClientExtensionResults())"));
     assert!(script.contains("if (!withPrf) return answer;"));
     // The answer still goes only to an allowlisted extension address.
     assert!(script.contains("redirectTarget("));
@@ -188,9 +190,11 @@ async fn get_mode_for_the_apps_callback_is_refused_and_no_assertion_is_sent_ther
     let asks_at = script
         .find("await ask(options, withPrf)")
         .expect("the page asks for an assertion for the others");
-    let reads_at = script
-        .find("JSON.parse(new TextDecoder()")
-        .expect("the options are read");
+    // The request's options are taken from the address in one place; the function that parses
+    // signed ones stands higher up in the file and is called from there.
+    let read = "params.get('options')";
+    assert_eq!(script.matches(read).count(), 1);
+    let reads_at = script.find(read).expect("the options are read");
     assert!(
         refused_at < reads_at && refused_at < asks_at,
         "refused before anything is asked"

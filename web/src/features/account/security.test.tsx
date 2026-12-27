@@ -4,7 +4,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EmergencyApi, EmergencyGrantDto, GrantViewDto } from '@/api/emergency';
 import { createTwoStepApi, enabledMethods } from '@/api/twoStep';
 import { decodeB64, encodeB64, fromUtf8 } from '@/lib/b64url';
+import { RolledBackKeysError, setKeyWatch } from '@/local/gate';
+import { I18nProvider } from '@/i18n';
 import { renderWithIntl } from '@/test/render';
+import { rolledBack } from '@/test/rolled-back';
+import { typeGroups } from '@/test/type-groups';
 import { makeBundleB64 } from '@/test/bundles';
 import { fakeSharingCrypto } from '@/test/fake-space-crypto';
 import type { EmergencyCardProps } from './EmergencyCard';
@@ -140,6 +144,19 @@ describe('emergency helpers', () => {
     expect(api.confirm).toHaveBeenCalledTimes(1);
   });
 
+  it('seal nothing for keys the server went back to', async () => {
+    rolledBack();
+    const crypto = fakeSharingCrypto();
+    const api: Pick<EmergencyApi, 'confirm'> = { confirm: vi.fn() };
+    const fp = { text: 'x', bytes: new Uint8Array(64), consistent: true };
+    await expect(
+      confirmEmergencyContact({ api, crypto, keyVersion, account: 'me' }, viewOf(), fp),
+    ).rejects.toBeInstanceOf(RolledBackKeysError);
+    expect(crypto.calls).toEqual([]);
+    expect(api.confirm).not.toHaveBeenCalled();
+    setKeyWatch(undefined);
+  });
+
   it('seal nothing to a bundle that is another account’s, or to a grant with no account', async () => {
     const crypto = fakeSharingCrypto();
     const api: Pick<EmergencyApi, 'confirm'> = { confirm: vi.fn(async () => grant({ state: 'confirmed' })) };
@@ -187,6 +204,13 @@ describe('the account’s two-step methods', () => {
 });
 
 describe('SecurityView', () => {
+  it('says that the server sends this page, so whoever controls it can read what is typed', () => {
+    security();
+    const card = screen.getByRole('region', { name: 'This page comes from your server' });
+    expect(card).toHaveTextContent('read what you type into it, your master password included');
+    expect(card).toHaveTextContent('Klavidor app or browser extension');
+  });
+
   it('names the account and lists the two-step methods', () => {
     security();
     expect(screen.getByRole('heading', { name: 'Account security', level: 1 })).toBeInTheDocument();
@@ -504,15 +528,12 @@ describe('EmergencyCard', () => {
         },
       },
     );
-    // The page leaves out the group it asks for.
-    expect(screen.getByLabelText("Fingerprint of jordan@example.co's keys")).toHaveTextContent(/^11111 22222 .* 11111 \?{5}$/);
-    // Not pressed blindly: the last group has to be typed first.
+    // The page leaves out the groups it asks for.
+    expect(screen.getByLabelText("Fingerprint of jordan@example.co's keys")).toHaveTextContent('•••••');
+    // Not pressed blindly: the hidden groups have to be typed first.
     const user = userEvent.setup();
     expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
-    await user.type(screen.getByLabelText(/Type the last group of digits/), '11111');
-    expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
-    await user.clear(screen.getByLabelText(/Type the last group of digits/));
-    await user.type(screen.getByLabelText(/Type the last group of digits/), '22222');
+    await typeGroups(user, '11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222');
     await user.click(screen.getByRole('button', { name: 'It matches' }));
     expect(props.emergency.actions.confirm).toHaveBeenCalled();
   });
@@ -598,3 +619,66 @@ describe('EmergencyCard', () => {
     expect(screen.getByText('their items')).toBeInTheDocument();
   });
 });
+
+describe('a Secret Key sheet left open on the security page', () => {
+  it('closes when the keys are replaced', async () => {
+    const key = ['KL2', ...Array<string>(10).fill('00000'), '00001'].join('-');
+    const card = {
+      email: 'sam@example.co',
+      state: 'show' as const,
+      secondStep: false,
+      busy: false,
+      actions: {
+        askProof: vi.fn(async () => true),
+        newKey: vi.fn(async () => key),
+        add: vi.fn(async () => true),
+        make: vi.fn(async () => true),
+        look: vi.fn(async () => ({ key, differsHere: false })),
+        useHere: vi.fn(async () => true),
+      },
+    };
+    const page = (done: unknown) => (
+      <ProofMailProvider value>
+        <SecurityView
+          email="sam@example.co"
+          host="vault.example.org"
+          methods={[]}
+          totp={{ open: false, enrol: undefined }}
+          busy={false}
+          onStartTotp={vi.fn()}
+          onCancelTotp={vi.fn()}
+          onConfirmTotp={vi.fn()}
+          emergency={emergencyProps()}
+          secretKey={card}
+          {...(done ? { rotateKeys: done as NonNullable<SecurityViewProps['rotateKeys']> } : {})}
+        />
+      </ProofMailProvider>
+    );
+    const view = renderWithIntl(page(undefined));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Show my emergency sheet' }));
+    await user.type(screen.getByLabelText(/Your master password/), 'tarmac lantern');
+    await user.click(screen.getByRole('button', { name: 'Show the sheet' }));
+    expect(screen.getByRole('button', { name: 'Close the sheet' })).toBeTruthy();
+
+    // What the page knows once a replacement has ended.
+    view.rerender(
+      <I18nProvider>
+        {page({
+          impact: undefined,
+          busy: false,
+          progress: null,
+          blocked: null,
+          done: { fingerprint: 'new', passkeys: [], kit: null, removed: { passkeys: [], emergency: 0, recovery: 0 } },
+          usesSecretKey: false,
+          kitUnused: false,
+          keyUnused: false,
+          actions: { start: vi.fn(), askProof: vi.fn(), readd: vi.fn(), dismiss: vi.fn() },
+        })}
+      </I18nProvider>,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Close the sheet' })).toBeNull();
+  });
+});
+

@@ -2,6 +2,7 @@ import { mediumDate } from '@/features/vault/kinds';
 import { useState } from 'react';
 import type { RecoveryKitDto } from '@/api/recoveryKit';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { displayPiece } from '@/lib/kitPiece';
 import { Button } from '@/ui/Button';
 import { CopyButton } from '@/ui/CopyButton';
@@ -23,6 +24,8 @@ export interface RecoveryKitProps {
   secondStepOn?: boolean;
   /** Whether the account has a master password: only then is the password offered as a proof. */
   hasPassword?: boolean | undefined;
+  /** The server asks a proof for the first kit too. */
+  firstProof?: boolean | undefined;
   busy: boolean;
   actions: {
     /** Makes a kit in the key worker; true when its pieces are ready to show. */
@@ -30,7 +33,7 @@ export interface RecoveryKitProps {
     cancel: () => void;
     /** Mails the one-time code that proves the owner, for replacing or removing a kit. */
     askProof: () => Promise<boolean>;
-    /** Keeps the kit when `typed` is one of its pieces; `proof` when it replaces another. */
+    /** Keeps the kit when `typed` is one of its pieces; `proof` when the server asks one. */
     confirm: (typed: string, proof?: UiProof) => Promise<boolean>;
     remove: (proof: UiProof) => Promise<boolean>;
   };
@@ -44,6 +47,7 @@ export function RecoveryKitCard({
   keyProof,
   secondStepOn = false,
   hasPassword,
+  firstProof = false,
   actions,
 }: RecoveryKitProps) {
   const t = useT();
@@ -52,11 +56,13 @@ export function RecoveryKitCard({
   const [typed, setTyped] = useState('');
   const replacing = kit != null;
   const passwordProof = !secondStepOn && hasPassword === true;
+  const keyOnly = !secondStepOn && hasPassword === false;
+  const needsProof = replacing || firstProof;
 
   async function begin() {
     setTyped('');
     setProof('');
-    if (replacing) void actions.askProof();
+    if (needsProof) void actions.askProof();
     await actions.start();
   }
 
@@ -106,7 +112,7 @@ export function RecoveryKitCard({
           className="panel-body kit-sheet"
           onSubmit={(event) => {
             event.preventDefault();
-            void actions.confirm(typed, replacing ? proofValue(proof) : undefined).then((done) => {
+            void actions.confirm(typed, needsProof ? proofValue(proof) : undefined).then((done) => {
               if (done) {
                 setProof('');
                 setTyped('');
@@ -116,7 +122,7 @@ export function RecoveryKitCard({
         >
           <Notice tone="warn">{t('security.kit.once')}</Notice>
           {replacing ? <p className="hint">{t('security.kit.replaces')}</p> : null}
-          {replacing ? <ProofHint sent="security.kit.proofSent" password={passwordProof} /> : null}
+          {needsProof ? <ProofHint sent="security.kit.proofSent" password={passwordProof} /> : null}
           <ol className="kit-pieces">
             {making.pieces.map((piece, i) => (
               <li key={piece} className="kit-piece">
@@ -138,24 +144,25 @@ export function RecoveryKitCard({
           <div className="kit-noprint stack">
             <TextInput label={t('security.kit.confirm')} value={typed} onChange={setTyped} mono required placeholder={t('ph.kitPiece')} />
             {making.mismatch ? <Notice tone="error" live>{t('security.kit.mismatch')}</Notice> : null}
-            {replacing ? (
+            {needsProof ? (
               <ProofInput
                 value={proof}
                 onChange={setProof}
                 keyProof={keyProof}
                 busy={busy}
                 masterPassword={passwordProof}
+                keyOnly={keyOnly}
               />
             ) : null}
             <div className="actions">
               <Button
                 type="submit"
                 variant="primary"
-                isDisabled={busy || typed.trim() === '' || (replacing && proofBlank(proof))}
+                isDisabled={busy || typed.trim() === '' || (needsProof && proofBlank(proof))}
               >
                 {replacing ? t('security.kit.keepNew') : t('security.kit.keep')}
               </Button>
-              {replacing ? <ProofAgain busy={busy} onPress={() => void actions.askProof()} /> : null}
+              {needsProof && !keyOnly ? <ProofAgain busy={busy} onPress={() => void actions.askProof()} /> : null}
               <Button
                 onPress={() => {
                   setProof('');

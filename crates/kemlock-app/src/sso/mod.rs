@@ -26,6 +26,7 @@ pub mod config;
 pub mod domains;
 pub mod error;
 pub mod finish;
+pub mod links;
 pub mod logout;
 pub mod methods;
 pub mod model;
@@ -41,14 +42,15 @@ pub use config::SsoConfig;
 pub use domains::{DomainProofs, MISSING_RECORD_GRACE, Rechecked};
 pub use error::SsoError;
 pub use finish::{FinishInput, SsoFinish, SsoSignedIn};
+pub use links::{RemovedLink, SignInLink, SignInLinks, provider_of};
 pub use logout::{LogoutOutcome, SsoLogout};
 pub use methods::SignInMethods;
 pub use model::{
-    ClientConfig, GroupAssignment, GroupRule, IdentityClaims, LogoutClaims, SpaceRole, SsoIdentity,
-    SsoSession, SsoSettings, VerifiedDomain,
+    ClientConfig, GroupAssignment, GroupRule, IdentityClaims, LogoutClaims, RemovedIdentity,
+    SpaceRole, SsoIdentity, SsoSession, SsoSettings, VerifiedDomain,
 };
 pub use open::SsoOpen;
-pub use policy::{RequireSso, SignInMethod};
+pub use policy::{RequireSso, SignInMethod, blocking_space};
 pub use ports::{
     GroupSync, MembershipFacts, NoSpaces, OidcProvider, SpaceMembership, SsoIdentityRepo, SsoRepos,
     SsoSettingsRepo, TxtLookup, VerifiedDomainRepo,

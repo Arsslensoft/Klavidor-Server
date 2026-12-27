@@ -54,6 +54,7 @@ use kemlock_domain::{ItemError, ItemId, Owner, Revision, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -704,6 +705,18 @@ where
 {
     let mut request = read_request(body)?;
     check_rewrites(env, actor.user, space, &mut request).await?;
+    let resealed: Vec<_> = request
+        .writes
+        .iter()
+        .filter_map(|(_, write)| Some((write.id, crate::limits::length(write)?)))
+        .collect();
+    crate::limits::check_resealed(
+        &env.api.store,
+        &env.api.live,
+        Owner::Space(space),
+        &resealed,
+    )
+    .await?;
     // For a large body: the marked collection keys the caller may replace now, to tell afterwards
     // whether the request replaced one.
     let mut may_replace = BTreeSet::new();
@@ -727,6 +740,25 @@ where
         });
     let invited = invitees(&request);
     let append = append_use_case(env);
+    // A first record makes a space, which is held to the limit on spaces and to the room on the
+    // disk, in the account's turn so that two at once can't both pass.
+    let makes = pending.is_none()
+        && request.records.first().is_some_and(|record| {
+            Record::parse(&record.entry)
+                .is_ok_and(|record| matches!(record.body, RecordBody::Create { .. }))
+        })
+        && SpaceRepo::load(&env.spaces, space)
+            .await
+            .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
+            .is_none();
+    let _turn = if makes {
+        Some(crate::limits::gate(actor.user).await)
+    } else {
+        None
+    };
+    if makes {
+        crate::limits::check_new_space(&env.api.store, &env.api.live, actor.user).await?;
+    }
     let head = match pending {
         None => append.execute(actor, space, request).await?,
         Some(pending) => append.answer(actor, space, pending, request).await?,
@@ -861,9 +893,33 @@ where
         spaces: env.spaces.clone(),
     };
     let Some(limit) = limit else {
-        let records = chain.execute(&caller.actor(), space, from).await?;
-        let records: Vec<WireRecordDto> = records.iter().map(WireRecordDto::of).collect();
-        return Ok(Json(records).into_response());
+        // The whole chain, up to the head as it is now, read and written a few records at a time.
+        let Some(head) = chain.head(&caller.actor(), space).await? else {
+            return Ok(Json(Vec::<WireRecordDto>::new()).into_response());
+        };
+        let until = head.seq;
+        let state = (Arc::new(chain), from);
+        return Ok(crate::stream::json_list(
+            "[".to_owned(),
+            "]",
+            state,
+            move |(chain, from)| async move {
+                let records = chain
+                    .batch_after_head(space, from, until)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                let Some(last) = records.last() else {
+                    return Ok(None);
+                };
+                let following = last.seq.saturating_add(1);
+                let elements = records
+                    .iter()
+                    .map(|record| serde_json::to_string(&WireRecordDto::of(record)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                Ok(Some((elements, (chain, following))))
+            },
+        ));
     };
     let page = chain.page(&caller.actor(), space, from, limit).await?;
     Ok(Json(ChainPageDto {

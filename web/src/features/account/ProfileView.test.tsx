@@ -1,11 +1,16 @@
 import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ProfileDto } from '@/api/profile';
+import { loadEstimator } from '@/features/reports/strength';
 import { renderWithIntl } from '@/test/render';
 import { type ProfileViewProps, ProfileView } from './ProfileView';
 
 const EMAIL = 'sam@example.org';
+
+beforeAll(async () => {
+  await loadEstimator();
+});
 
 function view(over: Partial<ProfileViewProps> = {}, profile: Partial<ProfileDto> = {}) {
   const props: ProfileViewProps = {
@@ -180,7 +185,7 @@ describe('the master password', () => {
   it('explains the three boxes, signs the other devices out by default and warns nobody can reset it', () => {
     view();
     expect(screen.getByText(/The server never sees either one/)).toBeInTheDocument();
-    expect(screen.getByText('At least 12 characters. A long phrase is easier to remember.')).toBeInTheDocument();
+    expect(screen.getByText('At least 12 characters, and hard to guess. A few unrelated words work well.')).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /Sign out my other devices/ })).toBeChecked();
     expect(screen.getByText('They ask for the new master password the next time they open.')).toBeInTheDocument();
     expect(screen.getByText('No one can reset it for you.')).toBeInTheDocument();
@@ -197,11 +202,11 @@ describe('the master password', () => {
   it('changes it, signing the other devices out, and empties the boxes once it is done', async () => {
     const props = view();
     const user = userEvent.setup();
-    await fill(user, 'the current password', 'a brand new password', 'a brand new password');
+    await fill(user, 'the current password', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit');
     await user.click(within(password()).getByRole('button', { name: 'Change master password' }));
     expect(props.actions.changePassword).toHaveBeenCalledWith({
       current: 'the current password',
-      next: 'a brand new password',
+      next: 'tarmac lantern pickle orbit',
       signOutOthers: true,
     });
     expect(within(password()).getByLabelText('Current master password')).toHaveValue('');
@@ -213,7 +218,7 @@ describe('the master password', () => {
     const props = view();
     const user = userEvent.setup();
     await user.click(screen.getByRole('checkbox', { name: /Sign out my other devices/ }));
-    await fill(user, 'the current password', 'a brand new password', 'a brand new password');
+    await fill(user, 'the current password', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit');
     await user.click(within(password()).getByRole('button', { name: 'Change master password' }));
     expect(props.actions.changePassword).toHaveBeenCalledWith(expect.objectContaining({ signOutOthers: false }));
   });
@@ -228,8 +233,8 @@ describe('the master password', () => {
 
     await user.clear(within(password()).getByLabelText('New master password'));
     await user.clear(within(password()).getByLabelText('Type it again'));
-    await user.type(within(password()).getByLabelText('New master password'), 'a brand new password');
-    await user.type(within(password()).getByLabelText('Type it again'), 'a brand new passworX');
+    await user.type(within(password()).getByLabelText('New master password'), 'tarmac lantern pickle orbit');
+    await user.type(within(password()).getByLabelText('Type it again'), 'tarmac lantern pickle orbiX');
     await user.click(submit);
     expect(within(password()).getByRole('alert')).toHaveTextContent("The two passwords don't match");
 
@@ -246,7 +251,7 @@ describe('the master password', () => {
     const props = view({ passwordError: { id: 'profile.error.wrong' } });
     vi.mocked(props.actions.changePassword).mockResolvedValue(false);
     const user = userEvent.setup();
-    await fill(user, 'wrong one', 'a brand new password', 'a brand new password');
+    await fill(user, 'wrong one', 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit');
     await user.click(within(password()).getByRole('button', { name: 'Change master password' }));
     expect(within(password()).getByLabelText('Current master password')).toHaveValue('wrong one');
     expect(screen.getByText('That is not your current master password.')).toBeInTheDocument();
@@ -266,8 +271,8 @@ describe('the master password', () => {
 describe('a second step', () => {
   const fillPassword = async (user: ReturnType<typeof userEvent.setup>) => {
     await user.type(within(password()).getByLabelText('Current master password'), 'the current password');
-    await user.type(within(password()).getByLabelText('New master password'), 'a brand new password');
-    await user.type(within(password()).getByLabelText('Type it again'), 'a brand new password');
+    await user.type(within(password()).getByLabelText('New master password'), 'tarmac lantern pickle orbit');
+    await user.type(within(password()).getByLabelText('Type it again'), 'tarmac lantern pickle orbit');
   };
 
   it('asks no proof when none is on', () => {
@@ -288,7 +293,7 @@ describe('a second step', () => {
     await user.click(submit);
     expect(props.actions.changePassword).toHaveBeenCalledWith({
       current: 'the current password',
-      next: 'a brand new password',
+      next: 'tarmac lantern pickle orbit',
       signOutOthers: true,
       proof: '123456',
     });
@@ -304,7 +309,7 @@ describe('a second step', () => {
     await user.type(within(password()).getByLabelText('Second-step code'), '123456');
     await user.click(within(password()).getByRole('button', { name: 'Change master password' }));
     expect(within(password()).getByLabelText('Second-step code')).toHaveValue('');
-    expect(within(password()).getByLabelText('New master password')).toHaveValue('a brand new password');
+    expect(within(password()).getByLabelText('New master password')).toHaveValue('tarmac lantern pickle orbit');
   });
 
   it('mails a code on request', async () => {

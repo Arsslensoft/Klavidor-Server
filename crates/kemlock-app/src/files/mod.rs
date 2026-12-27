@@ -40,7 +40,7 @@ pub use upload_bytes::UploadBytes;
 
 use crate::authenticate::Actor;
 use crate::ports::{ItemStore, StoreError};
-use crate::quota::QuotaRefusal;
+use crate::quota::{QuotaRefusal, StorageLimits};
 use crate::spaces::SpaceRepo;
 use kemlock_domain::{
     Attachment, AttachmentError, AttachmentId, AttachmentLimits, ItemId, Owner, SpaceId,
@@ -61,6 +61,8 @@ pub struct FilesConfig {
     pub user_quota: Option<u64>,
     /// The same for a space (`KEMLOCK_ORG_ATTACHMENT_LIMIT`).
     pub space_quota: Option<u64>,
+    /// The limits on everything one account keeps.
+    pub storage: StorageLimits,
 }
 
 impl Default for FilesConfig {
@@ -68,6 +70,7 @@ impl Default for FilesConfig {
         FilesConfig {
             limits: AttachmentLimits::default(),
             orphan_grace: Duration::hours(24),
+            storage: StorageLimits::default(),
             user_quota: None,
             space_quota: None,
         }

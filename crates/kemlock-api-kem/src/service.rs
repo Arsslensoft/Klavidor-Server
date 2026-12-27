@@ -143,6 +143,7 @@ where
         .merge(crate::routes::emergency::router::<S, P, K>())
         .merge(crate::routes::contract::router::<S, P, K>())
         .merge(crate::routes::failover::router::<S, P, K>())
+        .merge(crate::routes::reload_share::router::<S, P, K>())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             api.clone(),

@@ -18,7 +18,7 @@ use crate::{
     opaque::{self, OpaqueServer},
     opaque2::{self, Opaque2ServerSetup},
     owner::Owner,
-    password_wrap, prf_wrap, private_keys, rand, rotation, seal, sealed_box, send,
+    password_wrap, prf_wrap, private_keys, rand, rotation, seal, sealed_box, secret_key_copy, send,
     sig::{SigPublicKey, SigSigningKey},
     sig1::{
         self, context::BUNDLE, context::CONFIRM, context::ITEM_WRITE, context::KEY_BOX,
@@ -82,6 +82,9 @@ pub(crate) fn all() -> Result<Vec<(&'static str, Value)>, Error> {
         ("sk2", sk2_doc()?),
         ("2skd-wrap-v3", two_skd_wrap_v3_doc()?),
         ("opaque2", opaque2_doc()?),
+        ("prf-wrap-v2", prf_wrap_v2_doc()?),
+        ("secret-key-copy", secret_key_copy_doc()?),
+        ("send-v2", send_v2_doc()?),
     ])
 }
 
@@ -174,7 +177,7 @@ fn argon2id_doc() -> Result<Value, Error> {
         ];
         for (name, password, memory_kib, iterations, parallelism) in params {
             let salt: [u8; 16] = rnd()?;
-            let master_key = argon2id::master_key(
+            let master_key: [u8; 32] = *argon2id::master_key(
                 password.as_bytes(),
                 &salt,
                 memory_kib,
@@ -803,7 +806,7 @@ fn opaque_doc() -> Result<Value, Error> {
                 "response": hx(&response),
                 "upload": hx(&upload),
                 "record": hx(&record),
-                "export_key": hx(&registration_export),
+                "export_key": hx(registration_export.as_slice()),
             },
             "login": {
                 "ke1": hx(&ke1),
@@ -811,7 +814,7 @@ fn opaque_doc() -> Result<Value, Error> {
                 "ke3": hx(&ke3),
                 "client_session_key": hx(&client_session),
                 "server_session_key": hx(&server_session),
-                "export_key": hx(&login_export),
+                "export_key": hx(login_export.as_slice()),
             },
         });
         Ok(document(
@@ -1675,6 +1678,211 @@ fn send_doc() -> Result<Value, Error> {
     })
 }
 
+fn prf_wrap_v2_doc() -> Result<Value, Error> {
+    seeded("prf-wrap-v2", || {
+        let mut cases = Vec::new();
+        for (name, key_version, credential_len) in [
+            ("short-credential-id", 1u32, 16usize),
+            ("long-credential-id", 2u32, 77usize),
+        ] {
+            let prf_output: [u8; 32] = rnd()?;
+            let secret_key: [u8; 32] = rnd()?;
+            let mut credential_id = vec![0u8; credential_len];
+            for chunk in credential_id.chunks_mut(32) {
+                let bytes: [u8; 32] = rnd()?;
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            let root_key: [u8; 64] = rnd()?;
+            let account_id: [u8; 16] = rnd()?;
+            let sk = ClientSecretKeyV2::from_bytes(&secret_key);
+            let wrap_key = prf_wrap::wrap_key_v2_in::<G>(&prf_output, &sk, &credential_id)?;
+            let wrapped = prf_wrap::seal_v2_in::<G>(
+                &prf_output,
+                &sk,
+                &credential_id,
+                &RootKey::from_bytes(&root_key),
+                &account_id,
+                key_version,
+            )?;
+            cases.push(json!({
+                "name": name,
+                "prf_salt": hx(&prf_wrap::prf_salt_in::<G>()),
+                "prf_output": hx(&prf_output),
+                "secret_key": hx(&secret_key),
+                "credential_id": hx(&credential_id),
+                "root_key": hx(&root_key),
+                "account_id": hx(&account_id),
+                "key_version": key_version,
+                "wrap_key": hx(wrap_key.as_bytes()),
+                "aad": hx(&prf_wrap::aad_v2(&account_id, key_version, &credential_id)?),
+                "wrapped": hx(&wrapped),
+            }));
+        }
+        Ok(document(
+            "prf-wrap-v2",
+            "The passkey PRF wrap of the root key, version 2 (docs/crypto.md). prf_salt is \
+             SHA-256(\"kemlock/v1/prf-salt\"), the `first` input of the PRF extension. wrap_key = \
+             HKDF-SHA256(ikm = prf_output || secret_key, salt = absent, info = \
+             \"kemlock/v2/prf-wrap\" || lp(credential_id), L = 32); aad = \
+             \"kemlock/v2/root-wrap/prf\" || account_id || u32be(key_version) || \
+             lp(credential_id); wrapped = nonce(12) || AES-256-GCM(wrap_key, nonce, root_key, \
+             aad) with the 16-byte tag at the end.",
+            cases,
+        ))
+    })
+}
+
+fn secret_key_copy_doc() -> Result<Value, Error> {
+    seeded("secret-key-copy", || {
+        let mut cases = Vec::new();
+        for (name, key_version) in [("key-version-1", 1u32), ("key-version-2", 2u32)] {
+            let root_key: [u8; 64] = rnd()?;
+            let account_id: [u8; 16] = rnd()?;
+            let secret_key: [u8; 32] = rnd()?;
+            let root = RootKey::from_bytes(&root_key);
+            let sk = ClientSecretKeyV2::from_bytes(&secret_key);
+            let user_key = root.user_key_in::<G>()?;
+            let child_key = secret_key_copy::child_key_in::<G>(&root)?;
+            let sealed = secret_key_copy::seal_in::<G>(&root, &sk, &account_id, key_version)?;
+            cases.push(json!({
+                "name": name,
+                "root_key": hx(&root_key),
+                "user_key": hx(user_key.as_bytes()),
+                "child_key": hx(child_key.as_bytes()),
+                "account_id": hx(&account_id),
+                "key_version": key_version,
+                "secret_key": hx(&secret_key),
+                "secret_key_text": sk.format_in::<G>(),
+                "aad": hx(&secret_key_copy::aad(&account_id, key_version)),
+                "sealed_secret_key": hx(&sealed),
+            }));
+        }
+        Ok(document(
+            "secret-key-copy",
+            "The copy of the Secret Key the server keeps (docs/crypto.md). child_key = \
+             HKDF-SHA256(ikm = user_key, salt = absent, info = \"kemlock/v1/secret-key\", L = \
+             32); aad = \"kemlock/v1/secret-key\" || account_id || u32be(key_version); \
+             sealed_secret_key = nonce(12) || AES-256-GCM(child_key, nonce, secret_key, aad) with \
+             the 16-byte tag at the end (60 bytes). secret_key_text is the sk2 form of \
+             secret_key.",
+            cases,
+        ))
+    })
+}
+
+fn send_v2_doc() -> Result<Value, Error> {
+    seeded("send-v2", || {
+        let inputs = [
+            SendCase {
+                name: "note",
+                kind: send::Kind::Text,
+                payload_json: r#"{"name":"Wi-Fi","text":"the password is on the fridge"}"#,
+                meta_json: r#"{"name":"Wi-Fi","notes":"for the guests"}"#,
+                key_version: 1,
+                password: Some("correct horse battery staple"),
+                file: None,
+            },
+            SendCase {
+                name: "note-at-a-later-key-version",
+                kind: send::Kind::Text,
+                payload_json: r#"{"name":"Wi-Fi","text":"café"}"#,
+                meta_json: r#"{"name":"Wi-Fi","notes":""}"#,
+                key_version: 2,
+                password: Some("hunter2"),
+                file: None,
+            },
+            SendCase {
+                name: "file-with-a-decomposed-password",
+                kind: send::Kind::File,
+                payload_json: r#"{"name":"hello.txt","mime":"text/plain","size":27}"#,
+                meta_json: r#"{"name":"hello.txt","notes":"sent to Ann"}"#,
+                key_version: 1,
+                password: Some("cafe\u{301}"),
+                file: Some(b"Kemlock attachment fixture\n"),
+            },
+        ];
+        let mut cases = Vec::new();
+        for input in inputs {
+            let kind = input.kind;
+            let typed = input.password.ok_or_else(Error::invalid)?;
+            let send_id = uuid_v4(rnd()?);
+            let link_key = SecretKey::from_bytes(&rnd()?);
+            let wrap_key = SecretKey::from_bytes(&rnd()?);
+            let password_key = send::password_proof_in::<G>(&link_key, &send_id, typed)?;
+            let proof = send::proof_v2_in::<G>(&password_key)?;
+            let payload_key = send::payload_key_v2_in::<G>(&link_key, &password_key)?;
+            let meta_key = send::meta_key_in::<G>(&wrap_key, &send_id, input.key_version)?;
+            let payload = send::seal_payload_v2_in::<G>(
+                &link_key,
+                &password_key,
+                &send_id,
+                kind,
+                input.payload_json.as_bytes(),
+            )?;
+            let meta = send::seal_meta_in::<G>(
+                &wrap_key,
+                &send_id,
+                input.key_version,
+                kind,
+                input.meta_json.as_bytes(),
+            )?;
+            let sealed_key =
+                send::wrap_link_key_in::<G>(&wrap_key, &link_key, &send_id, input.key_version)?;
+            let access_id = b64url(&send_id);
+            // The last part says the format, so that no server has to.
+            let link = format!(
+                "https://example.org/#/send/{access_id}/{}/2",
+                b64url(link_key.as_bytes())
+            );
+            let mut case = json!({
+                "name": input.name,
+                "kind": kind.as_str(),
+                "send_id": hx(&send_id),
+                "access_id": access_id,
+                "link_key": hx(link_key.as_bytes()),
+                "link": link,
+                "password": typed,
+                "password_nfc": crate::dedup::normalise::nfc(typed),
+                "proof_salt": hx(&send::proof_salt_in::<G>(&link_key, &send_id)?),
+                "password_key": hx(password_key.as_slice()),
+                "proof": hx(proof.as_slice()),
+                "payload_key": hx(payload_key.as_bytes()),
+                "payload_json": input.payload_json,
+                "payload_aad": hx(&send::aad(send::PAYLOAD_V2_LABEL, &send_id, kind)?),
+                "payload": hx(&payload),
+                "meta_key": hx(meta_key.as_bytes()),
+                "meta_json": input.meta_json,
+                "meta_aad": hx(&send::aad(send::META_LABEL, &send_id, kind)?),
+                "meta": hx(&meta),
+                "wrap_key": hx(wrap_key.as_bytes()),
+                "key_version": input.key_version,
+                "key_aad": hx(&send::key_aad(&send_id, input.key_version)),
+                "sealed_key": hx(&sealed_key),
+            });
+            if let Some(plain) = input.file {
+                case["file_plain"] = hx(plain);
+                case["file"] = hx(&kma1::seal_in::<G>(&payload_key, plain)?);
+            }
+            cases.push(case);
+        }
+        Ok(document(
+            "send-v2",
+            "Sends with a password, format 2 (docs/crypto.md): proof_salt = HKDF-SHA256(link_key, \
+             salt = absent, info = \"kemlock/v1/send-proof\" || send_id, L = 16); password_key = \
+             Argon2id(NFC password, proof_salt, m = 19456 KiB, t = 2, p = 1, L = 32); proof, \
+             which the server is given, = HKDF-SHA256(password_key, salt = absent, info = \
+             \"kemlock/v2/send-proof\", L = 32); payload_key = HKDF-SHA256(link_key || \
+             password_key, salt = absent, info = \"kemlock/v2/send-payload\", L = 32); \
+             payload_aad = \"kemlock/v2/send-payload\" || send_id || lp(kind); payload = \
+             nonce(12) || AES-256-GCM(payload_key, nonce, JSON, payload_aad) with the 16-byte tag \
+             at the end; file = the KMA1 file of file_plain under payload_key; link is the Send's \
+             link, whose last part is the format. meta_key, meta_aad, meta, key_aad and \
+             sealed_key are format 1's.",
+            cases,
+        ))
+    })
+}
+
 /// The label of the space key's child that encrypts names (`docs/crypto.md`).
 const SPACE_NAME_LABEL: &str = "kemlock/v1/space-name";
 
@@ -2078,8 +2286,8 @@ fn two_skd_wrap_doc() -> Result<Value, Error> {
             let export_key: [u8; 64] = rnd()?;
             let root_key: [u8; 64] = rnd()?;
             let account_id: [u8; 16] = rnd()?;
-            let auth_secret =
-                password_wrap::auth_secret_v2_in::<G>(&password_key, &secret_key, &salt)?;
+            let auth_secret: [u8; 32] =
+                *password_wrap::auth_secret_v2_in::<G>(&password_key, &secret_key, &salt)?;
             let wrap_key =
                 password_wrap::wrap_key_v2_in::<G>(&password_key, &secret_key, &export_key)?;
             let wrapped = password_wrap::seal_v2_in::<G>(
@@ -2125,8 +2333,8 @@ fn two_skd_opaque_doc() -> Result<Value, Error> {
         let password_key: [u8; 32] = rnd()?;
         let secret_key_raw: [u8; 16] = rnd()?;
         let salt: [u8; 16] = rnd()?;
-        let auth_secret =
-            password_wrap::auth_secret_v2_in::<G>(&password_key, &secret_key_raw, &salt)?;
+        let auth_secret: [u8; 32] =
+            *password_wrap::auth_secret_v2_in::<G>(&password_key, &secret_key_raw, &salt)?;
 
         let blind_registration = scalar()?;
         let envelope_nonce: [u8; 32] = rnd()?;
@@ -2222,7 +2430,7 @@ fn two_skd_opaque_doc() -> Result<Value, Error> {
                 "response": hx(&response),
                 "upload": hx(&upload),
                 "record": hx(&record),
-                "export_key": hx(&registration_export),
+                "export_key": hx(registration_export.as_slice()),
             },
             "login": {
                 "ke1": hx(&ke1),
@@ -2230,7 +2438,7 @@ fn two_skd_opaque_doc() -> Result<Value, Error> {
                 "ke3": hx(&ke3),
                 "session_key": hx(&client_session),
                 "server_session_key": hx(&server_session),
-                "export_key": hx(&login_export),
+                "export_key": hx(login_export.as_slice()),
             },
         });
         Ok(document(
@@ -2393,8 +2601,8 @@ fn two_skd_wrap_v3_doc() -> Result<Value, Error> {
             let export_key: [u8; 64] = rnd()?;
             let root_key: [u8; 64] = rnd()?;
             let account_id: [u8; 16] = rnd()?;
-            let auth_secret =
-                password_wrap::auth_secret_v3_in::<G>(&password_key, &secret_key, &salt)?;
+            let auth_secret: [u8; 32] =
+                *password_wrap::auth_secret_v3_in::<G>(&password_key, &secret_key, &salt)?;
             let wrap_key =
                 password_wrap::wrap_key_v3_in::<G>(&password_key, &secret_key, &export_key)?;
             let wrapped = password_wrap::seal_v3_in::<G>(
@@ -2449,8 +2657,8 @@ fn opaque2_doc() -> Result<Value, Error> {
         let password_key: [u8; 32] = rnd()?;
         let secret_key_raw: [u8; 32] = rnd()?;
         let salt: [u8; 16] = rnd()?;
-        let auth_secret =
-            password_wrap::auth_secret_v3_in::<G>(&password_key, &secret_key_raw, &salt)?;
+        let auth_secret: [u8; 32] =
+            *password_wrap::auth_secret_v3_in::<G>(&password_key, &secret_key_raw, &salt)?;
 
         let (reg_state, reg_request) = opaque2::client_registration_start_in::<G>(
             &auth_secret,
@@ -2514,7 +2722,7 @@ fn opaque2_doc() -> Result<Value, Error> {
                 "request": hx(&reg_request),
                 "response": hx(&reg_response),
                 "record": hx(&record),
-                "export_key": hx(&reg_export),
+                "export_key": hx(reg_export.as_slice()),
             },
             "login": {
                 "oprf_client_state": hx(&login_oprf_client),
@@ -2527,9 +2735,9 @@ fn opaque2_doc() -> Result<Value, Error> {
                 "response": hx(&login_response),
                 "server_state": hx(&server_state),
                 "client_mac": hx(&client_mac),
-                "session_key": hx(&client_session),
+                "session_key": hx(client_session.as_slice()),
                 "server_session_key": hx(&server_session),
-                "export_key": hx(&login_export),
+                "export_key": hx(login_export.as_slice()),
             },
         });
         Ok(document(

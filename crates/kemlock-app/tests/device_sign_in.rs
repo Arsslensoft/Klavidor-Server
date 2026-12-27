@@ -5,7 +5,7 @@ mod fakes;
 use fakes::unlock::*;
 use fakes::*;
 use kemlock_app::devices::{Answer, ApprovalRequestInput, Poll, Requested};
-use kemlock_app::ports::{Clock, DeviceRepo, UserRepo};
+use kemlock_app::ports::{Clock, DeviceRepo, TwoFactorMethod, UserRepo};
 use kemlock_app::{Actor, AppError, DeviceInfo, SignedIn, TokenPair};
 use kemlock_domain::unlock::{ApprovalState, KX1_PUBLIC_KEY_LEN, SEALED_BOX_OVERHEAD};
 use kemlock_domain::{DeviceKind, UserId};
@@ -93,10 +93,12 @@ async fn an_approved_device_signs_in_with_its_registered_key() {
         .challenge(requested.id, NEW_JKT)
         .await
         .expect("a challenge for the approved request");
-    let tokens: TokenPair = sign_in
-        .verify(&challenge, NEW_JKT)
-        .await
-        .expect("the device signs in");
+    let tokens: TokenPair = tokens_of(
+        sign_in
+            .verify(&challenge, NEW_JKT)
+            .await
+            .expect("the device signs in"),
+    );
 
     assert_eq!(tokens.user, s.user);
     assert!(!tokens.admin);
@@ -128,7 +130,7 @@ async fn the_new_devices_tokens_refresh_under_its_key() {
         .challenge(requested.id, NEW_JKT)
         .await
         .expect("challenge");
-    let tokens = sign_in.verify(&challenge, NEW_JKT).await.expect("signs in");
+    let tokens = tokens_of(sign_in.verify(&challenge, NEW_JKT).await.expect("signs in"));
 
     let refreshed = s
         .world
@@ -404,4 +406,75 @@ async fn an_approval_ends_with_the_session_that_gave_it() {
         Err(AppError::Unauthorized)
     );
     assert!(s.world.store.devices_of(s.user).is_empty());
+}
+
+#[tokio::test]
+async fn an_account_with_a_second_step_answers_it_before_any_token() {
+    let s = scene().await;
+    let requested = s.approved().await;
+    s.world.enrol_totp().execute(s.user).await.expect("enrolls");
+    let code = totp_code(&s.world, s.user);
+    s.world
+        .confirm_totp()
+        .execute(s.user, &code)
+        .await
+        .expect("confirms");
+
+    let sign_in = device_sign_in(&s.world);
+    let challenge = sign_in
+        .challenge(requested.id, NEW_JKT)
+        .await
+        .expect("challenge");
+    let signed_in = sign_in
+        .verify(&challenge, NEW_JKT)
+        .await
+        .expect("the approval is taken");
+
+    assert!(matches!(signed_in, SignedIn::SecondStep(_)));
+    assert_eq!(
+        s.world.store.devices_of(s.user).len(),
+        1,
+        "no device before the second step"
+    );
+}
+
+#[tokio::test]
+async fn a_second_step_after_an_approval_ends_with_the_approving_session() {
+    let s = scene().await;
+    let requested = s.approved().await;
+    s.world.enrol_totp().execute(s.user).await.expect("enrolls");
+    let code = totp_code(&s.world, s.user);
+    s.world
+        .confirm_totp()
+        .execute(s.user, &code)
+        .await
+        .expect("confirms");
+
+    let sign_in = device_sign_in(&s.world);
+    let challenge = sign_in
+        .challenge(requested.id, NEW_JKT)
+        .await
+        .expect("challenge");
+    // The password changes just as the approval is used up.
+    s.world.store.end_sessions_when_an_approval_is_used(s.user);
+    let SignedIn::SecondStep(step) = sign_in
+        .verify(&challenge, NEW_JKT)
+        .await
+        .expect("the approval was checked before the change")
+    else {
+        panic!("a second step is owed");
+    };
+    s.world.env.clock.advance(Duration::seconds(30));
+    let answered = s
+        .world
+        .sign_in()
+        .second_step(kemlock_app::SecondStepInput {
+            challenge: step.challenge,
+            method: TwoFactorMethod::Totp,
+            code: totp_code(&s.world, s.user),
+            jkt: NEW_JKT.to_owned(),
+        })
+        .await;
+    assert_eq!(answered.map(|_| ()), Err(AppError::ChallengeExpired));
+    assert_eq!(s.world.store.devices_of(s.user).len(), 1);
 }

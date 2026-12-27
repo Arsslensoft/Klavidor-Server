@@ -1,4 +1,4 @@
-// X-13 on E: the account E is signed in to rotates its keys on W. E is signed out and says so, signs in again with the same password,
+// X-13 on E: the account E is signed in to rotates its keys on W. E is signed out and says so, signs in again with the same password and the new Secret Key,
 // still opens every item, and changes go both ways afterwards. It makes a throwaway account of its own, for which ADMIN opens sign-up for
 // a moment, and E moves to it with what its vault holds.
 const admin = globalThis.ADMIN ?? 'sam', base = st.people[admin].base ?? A, now = Date.now() % 1e5, who = 'rotator' + now;
@@ -15,7 +15,7 @@ const signUps = async (on) => {
   }
 };
 const signInE = async () => {
-  let s = await X.call('signInKemlock', { server: base, email: me.email, password: me.password });
+  let s = await X.call('signInKemlock', { server: base, email: me.email, password: me.password, secretKey: me.secretKey });
   for (let i = 0; i < 6 && s.step !== 'done'; i++) {
     if (s.step === 'masterPassword') s = await X.call('answerStep', { answer: { step: 'masterPassword', password: me.password } });
     else if (s.step === 'firstSync') s = await X.call('answerStep', { answer: { step: 'firstSync', go: true } });
@@ -25,13 +25,8 @@ const signInE = async () => {
 };
 await signUps(true);
 const w = await person(who, { fresh: true }), m = w.locator('main');
-await w.goto(base + '/sign-up');
-await fill(w, 'Email', me.email);
-await fill(w, 'Name (optional)', me.name);
-await fill(w, 'Master password', me.password);
-await fill(w, 'Type it again', me.password);
-await click(w, 'Make my account');
-await until('the account is made', async () => !(await w.getByLabel('Type it again').isVisible()), 60000);
+await signUp(w, base, me);
+await accountMade(w);
 await signUps(false);
 await X.call('unlock', { password: 'browser password 1' });
 await X.call('signOut', { choice: 'leave' });
@@ -44,13 +39,18 @@ const secrets = async () => {
 const before = await secrets();
 await step('X-13 E: the keys are rotated on W', async () => {
   await go(w, '/security', 2000);
-  await m.getByRole('button', { name: 'Rotate keys', exact: true }).click();
+  await m.getByRole('button', { name: 'Replace vault key', exact: true }).click();
   await sleep(800);
   const kit = m.getByLabel(/Recovery Kit/).last();
   if (await kit.isChecked().catch(() => false)) await kit.uncheck();
-  await m.getByRole('textbox', { name: 'Master password', exact: true }).last().fill(me.password);
-  await m.getByRole('button', { name: 'Rotate keys now' }).click();
-  await until('it says so', async () => /rotated/i.test(await m.innerText()), 60000);
+  await m.getByLabel('Master password', { exact: true }).last().fill(me.password);
+  await m.getByRole('button', { name: 'Replace vault key now' }).click();
+  // A new Secret Key goes with it, on a new sheet that is saved first
+  const key = await keepSheet(w, 'I saved the new sheet');
+  await until('it says so', async () => /Your vault key was replaced/.test(await m.innerText()), 60000);
+  me.secretKey = key;
+  save();
+  await click(w, 'I have saved it');
 });
 await step('X-13 E: it says that its session is over', async () => {
   await X.call('syncNow').catch(() => {});

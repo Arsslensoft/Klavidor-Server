@@ -17,12 +17,14 @@
 // otherwise leave everything needed to reopen the vault with no password. Instead the page stamps
 // the tab key with the time it was last there (src/app/tabKey.ts), and the first thing any page of
 // the origin does on load is delete the tab keys whose page has been silent for longer than a
-// reload takes: what they sealed stops opening. Only the worker ever holds an opened key.
+// reload takes: what they sealed stops opening. The app's own code leaves opened keys to the worker;
+// that guards against accidents, not against a hostile script in the page, which can use whatever
+// this origin can.
 //
 // Locking the vault deletes the sealed copy at once, so a locked vault stays locked after a reload:
 // the master password is needed again. Signing out, or the server ending the session, deletes all
 // of it. Storage that is missing, blocked or corrupt is treated as empty, so the worst case is the
-// old behaviour: a reload signs you out. The keys themselves stay in the crypto worker only.
+// old behaviour: a reload signs you out.
 //
 // Only a reload of this very tab may take any of it back. `sessionStorage` is also copied into a
 // restored closed tab (Ctrl+Shift+T, "continue where you left off"), a duplicated tab and a window

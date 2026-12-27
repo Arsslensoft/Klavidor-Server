@@ -24,3 +24,9 @@ commit, which starts `release.yml`. The pull request moves every place that carr
 Nothing else moves the deploy files. `tools/check-versions.sh` fails the `versions` CI job when one
 has drifted from `Cargo.toml`, and says which; the add-on's image is pinned by digest and exists only
 once the tag is pushed, so its Dockerfile may trail by a release, never lead.
+
+A Proxmox container updates with the release verifier of the release it has installed (the tag,
+from `deploy/proxmox/ct/kemlock-server.sh`, `kemlock_verifier_tag`). A change of the identity that
+signs releases, or of the cosign version that verifier pins, leaves installed containers unable to
+verify the next release until that script on `main` says where to take a newer verifier from. Make
+that change with the release that needs it.

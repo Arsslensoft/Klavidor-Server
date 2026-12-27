@@ -49,6 +49,18 @@ describe('sealing the keys of a space again', () => {
     expect(body?.members.some((m) => m.user === THEO)).toBe(false);
   });
 
+  it('leaves owners out when an admin seals the keys again', async () => {
+    // The list's own row says what `me` says: an admin, beside an owner.
+    const roster = (await confirmedMembers()).map((m) =>
+      m.user === LEE ? { ...m, role: 'owner' as const } : m.user === ME ? { ...m, role: 'admin' as const } : m,
+    );
+    const { api, deps } = await owner(roster);
+    const admin = detail({ members: roster, view: spaceView({ me: member(ME, { role: 'admin' }) }) });
+    const done = await resealKeys(deps, admin);
+    expect(done).toEqual({ resealed: 1, skipped: [] });
+    expect(api.reseal.mock.calls[0]?.[1].members.map((m) => m.user)).toEqual([ME]);
+  });
+
   it('leaves out, and names, a member this browser can not trace', async () => {
     // Lee has no confirmation here, so nobody a person compared vouches for him.
     const roster = members();

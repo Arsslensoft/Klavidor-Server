@@ -26,6 +26,17 @@ Decisions table.
   `nonce(12) ‖ ciphertext ‖ tag(16)`.
 - A decoder checks every length before it decrypts anything, and refuses unknown versions, unknown
   fields and trailing bytes.
+- A request over its time limit (30 seconds; 5 minutes for the rotation install and the space
+  chain's `POST`s; 30 minutes for files and Sends) is answered `504` with the problem
+  `request-timeout`, never `408`, which lets a browser send it again by itself. It may have been
+  carried out: what changes an account's keys, password, sign-in address, Secret Key or Recovery
+  Kit runs to its end once it began writing, whether or not anybody still waits for the answer.
+  While such a write of an account runs, the account's sign-ins (also the steps that prepare
+  one), the read of its keys, the rotation plan and the hand-over of its key to an emergency
+  contact or an approved device wait for it, so that what they answer holds. After 10 seconds they
+  are answered `503` with the problem `account-busy` and `Retry-After`: nothing is known yet, and
+  the same ask can be made again. A write is marked in the database, so this holds across several
+  server processes; the mark of a process that stopped lapses within a minute.
 
 ## Suites
 
@@ -74,6 +85,7 @@ inputs.
 | `"kemlock/v1/item-wrap"` | Wraps item keys of the owner, and the link keys of their Sends; the meta keys of their Sends derive from it |
 | `"kemlock/v1/private-keys"` | Seals the account's exchange and signing private keys |
 | `"kemlock/v1/manifest"` | Reserved for the signed manifest's MAC-less parts |
+| `"kemlock/v1/secret-key"` | Seals the copy of the Secret Key the server keeps for the person's other devices ("The Secret Key") |
 | `"kemlock/v1/copy-id"` | Keys the HMAC-SHA-256 that gives a second id to a copy kept apart, where a server refused the entry's own id. The account's apps alone make it, and nothing sends it |
 
 ### Master key
@@ -94,6 +106,113 @@ wrapped  = AES-256-GCM(wrap key, nonce, root key, aad)
 
 The export key is OPAQUE's 64-byte export key. Neither the master key nor the export key alone
 opens the wrap, so a stolen database allows no offline guessing without the OPAQUE server secret.
+This wrap is for accounts with no Secret Key.
+
+### The Secret Key
+
+A **Secret Key** is a second secret beside the master password: 32 random bytes made on the device.
+The server never receives it in the clear, so whoever holds the database **and** the server's own
+secrets can't test a guess of the master password of an account that had its key when they were
+copied. A copy made before an account got its key, a backup for one, is only as strong as the
+password.
+
+- Every new account, every first-administrator setup and every first password of an account that
+  has none gets one (`secretKeyVersion: 2`). The server refuses `secretKeyVersion: 0` there
+  (`400`, slug `secret-key-required`). An older account keeps what it has, and may add one with
+  `PUT /kem/v1/account/password` and `secretKeyVersion: 2`. Changes of password and of address
+  keep the key the account has.
+- `authProtocolVersion` stays `1`: sign-in is `opaque1`, over the authentication secret below.
+- `secretKeyVersion: 1` names an older 16-byte key (`sk1`, `KL1-…`). Nothing new makes one; a
+  client that holds one still signs in with it.
+
+Without the Secret Key **and** without a signed-in device or a Recovery Kit, nobody can open the
+vault, the server's operator included.
+
+**Text form** (`sk2`, what the emergency sheet shows and a person types or scans):
+
+```text
+payload = secret key (32) ‖ SHA-256("kemlock/v3/sk-check" ‖ secret key)[0..2]
+text    = "KL2-" ‖ 11 groups of 5 characters joined by "-"             (69 characters)
+```
+
+The 55 characters are the Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) of the 272 payload
+bits followed by three zero bits. A reader drops ASCII spaces and `-`, takes any case, reads `I`
+and `L` as `1` and `O` as `0`, refuses padding bits that aren't zero, and checks the two check
+bytes. `sk2.json` pins it. The sheet's QR code holds
+`klavidor-setup:1?server=<percent-encoded>&email=<percent-encoded>&key=KL2-…`.
+
+**Derivations** (`v3`). The password key is the master key above, `sk` the 32 Secret Key bytes and
+the export key OPAQUE's:
+
+```text
+auth secret = HKDF-SHA512(ikm = password key (32) ‖ sk (32), salt = KDF salt,
+                          info = "kemlock/v3/2skd-auth", L = 32)
+wrap key    = HKDF-SHA512(ikm = password key (32) ‖ sk (32) ‖ export key (64), salt = absent,
+                          info = "kemlock/v3/password-wrap", L = 32)
+aad         = "kemlock/v3/root-wrap" ‖ account id (16) ‖ u32be(key version)
+wrapped     = AES-256-GCM(wrap key, nonce, root key, aad)                          92 bytes
+```
+
+The auth secret takes the master key's place as the OPAQUE password, at registration and at every
+sign-in. `KDF salt` is the account's Argon2id salt. `2skd-wrap-v3.json` pins these. The `sk1`
+derivations (`v2`) have the same shape with HKDF-SHA256, the 16-byte key and the labels
+`kemlock/v2/2skd-auth`, `kemlock/v2/password-wrap` and `kemlock/v2/root-wrap`
+(`2skd-wrap.json`, `sk1.json`).
+
+#### Which version a client uses
+
+**The client decides, never the server.** A client that holds a Secret Key for this server and
+address, or was given one in the form, signs in with version 2; otherwise with version 0 (the
+master key is the OPAQUE password and the wrap is the one above). It ignores
+`prelogin.secretKeyVersion`. Once a client has used a key for an account, it never sends an attempt
+made from the password alone for that account again: otherwise a server could ask for one and test
+guesses of the password against it. Prelogin answers every address alike (`secretKeyVersion: 0`,
+`authProtocolVersion: 1`, the active epoch); only a signed-in session is told the account's version
+(`GET /kem/v1/account/profile`).
+
+#### The copy for the person's other devices
+
+So that a device that opened the account another way (an approval, a passkey, the Recovery Kit) can
+keep the key, the account stores it sealed under its own keys:
+
+```text
+child key       = HKDF(ikm = user key, salt = absent, info = "kemlock/v1/secret-key", L = 32)
+aad             = "kemlock/v1/secret-key" ‖ account id (16) ‖ u32be(key version)
+sealedSecretKey = AES-256-GCM(child key, nonce, sk (32), aad)      nonce(12) ‖ 32 ‖ tag(16), 60 bytes
+```
+
+A client sends it (when the server lists the feature `secret-key`) with
+`accounts/register/finish`, `PUT /account/password`, a first password, `POST /account/email` and
+`POST /account/rotation`, or alone with
+`PUT /kem/v1/account/secret-key {sealedSecretKey, keyVersion}` (with a fresh proof when it replaces
+one). `GET /kem/v1/account/keys` answers it as the optional `sealedSecretKey`. A first password's
+`keyProof` does not cover it: it is sealed under the account's own key, so only the account can have
+made one. `secret-key-copy.json` pins it. Whoever opens a root key can open the copy sealed under
+it, and so learns the Secret Key of that moment.
+
+A device keeps, beside its key, the key version it got it at, and every way of opening the account
+ends in the same rules:
+
+- A device with no key opens the copy and keeps what it holds.
+- The account opened at a **higher** key version than the kept one, with a copy that opens at that
+  version: the copy is the newer key. The device takes it and says so ("Your Secret Key was replaced
+  on another device. This device now uses the new one.").
+- At the **same** version, a copy that holds another key never replaces the held one: the person is
+  told.
+- A copy that doesn't open changes nothing, and the person is told.
+- A key the person typed that opened the account wins, and is kept with that version.
+
+A password sign-in refused with the held key says that the key may have been replaced on another
+device, and offers the field for another one.
+
+#### Where a device keeps the key
+
+The app and the extension keep it sealed inside the open vault's storage; the web vault keeps it in
+IndexedDB under a non-extractable key, per server and address, unless the person says the computer
+is shared. It never goes into an export, a QR transfer, a WebDAV file, a log or an error message,
+and it reaches the clipboard only with the timer that clears it. The emergency sheet shows it at
+sign-up (and again from Security, after the account's usual proof); to go on the person types its
+last group.
 
 ### Changing the master password and the sign-in address
 
@@ -112,6 +231,16 @@ key. No item format changes.
   account id ‖ `u32be(key version)`; the key version does not move) and a new random nonce. The key
   worker makes it from the handles of the new master key and export key and the open account's root
   key (`rewrapRoot`); the root key is never in JavaScript.
+- **With a Secret Key** (`secretKeyVersion: 2`) the OPAQUE password is the auth secret of the new
+  master key and new salt, the wrap is the `v3` wrap, and `sealedSecretKey` is sent again. Adding a
+  key to an account is this same request with a new key. Devices with older versions of the apps
+  can't sign in afterwards, and the screen says so before the person goes on.
+- **A password change keeps the account's Secret Key, or adds its first one; it never replaces
+  one.** A key is replaced only together with the vault key ("Rotating the root key"): the old root
+  key opens the old key's copy, so a new key under the same root key would not shut out whoever has
+  it. After a key is added to an account, a client offers to replace the vault key as well. For a
+  vault it opened with a Secret Key, a client makes no wrap of the root key without one, and changes
+  the password under that same key only.
 - **The new OPAQUE record** is a registration of the new master key. OPAQUE binds the record to its
   credential identifier, which is the account's email (lower-cased, `opaque1` above), so a change of
   **address** needs a new record too: it is registered under the new address while the browser still
@@ -245,19 +374,49 @@ The key version is the bundle's, so a key-pair replacement seals the new pair un
 ### The passkey PRF wrap of the root key
 
 A passkey with the WebAuthn PRF extension wraps one more copy of the root key. The PRF is
-evaluated with `first = SHA-256("kemlock/v1/prf-salt")`.
+evaluated with `first = SHA-256("kemlock/v1/prf-salt")`. The wrap needs two secrets: the PRF
+output and the Secret Key.
+
+**Version 2**, the only one a client makes:
+
+```
+wrap key = HKDF(ikm = PRF output (32) ‖ Secret Key (32), salt = absent,
+                info = "kemlock/v2/prf-wrap" ‖ lp(credential id), L = 32)
+aad      = "kemlock/v2/root-wrap/prf" ‖ account id (16) ‖ u32be(key version) ‖ lp(credential id)
+wrapped  = AES-256-GCM(wrap key, nonce, root key, aad)                              92 bytes
+```
+
+The credential id is the raw WebAuthn credential id bytes. The Secret Key is the 32 bytes of `sk2`
+("The Secret Key"). An account without one makes one first; an account without a password does so
+with `PUT /kem/v1/account/secret-key`, and its `secretKeyVersion` stays 0. A device that doesn't
+hold the key asks for it (the sheet, or another device); the passkey still signs in without it.
+`prf-wrap-v2.json` pins it.
+
+**Version 1** is the older wrap, with the PRF output alone:
 
 ```
 wrap key = HKDF(ikm = PRF output (32), salt = absent,
                 info = "kemlock/v1/prf-wrap" ‖ lp(credential id), L = 32)
 aad      = "kemlock/v1/root-wrap/prf" ‖ account id (16) ‖ u32be(key version) ‖ lp(credential id)
-wrapped  = AES-256-GCM(wrap key, nonce, root key, aad)
 ```
 
-The credential id is the raw WebAuthn credential id bytes.
+Every route that carries a passkey's wrap says `wrapVersion` (1 or 2, absent = 1): adding a
+passkey, a new copy, the list, the sign-in answer and a rotation. The server refuses to store
+version 1 (`400`, slug `prf-wrap-version`) and still serves the ones it has. A client opens a
+version 1 wrap only if the bundle it yields is the one this device already pinned, or after the
+person compares four random groups of the fingerprint, as in a device approval. Right after, with
+the PRF output still in hand, it replaces the wrap with a version 2 one (the server takes that
+without another proof only from a session that very passkey made in the last 10 minutes), then
+offers to replace the vault key. A client that ever saw version 2 for a credential refuses
+version 1 for it.
 
-`prf-wrap.json` pins the salt, wrap key, aad and wrapped key; `private-keys.json` does the same for
-the sealed private keys above.
+**The PRF output never leaves the device.** A client sends
+`clientExtensionResults.prf` as `{enabled}` only; the server refuses a request that carries
+`prf.results` (`400`, slug `prf-results-sent`). The connector page is asked for PRF only when a
+vault is to be opened or a copy made (`prf=0` for second steps and proofs).
+
+`prf-wrap.json` pins version 1's salt, wrap key, aad and wrapped key; `private-keys.json` does the
+same for the sealed private keys above.
 
 ### The Recovery Kit
 
@@ -400,8 +559,9 @@ old Recovery Kit, a passkey's PRF wrap, a stolen trusted-device copy, a former e
 box, a space recovery box. Deleting such a copy on the server only stops the server handing it out;
 anyone who kept the copy and later gets the ciphertext (a database leak, a backup) still opens the
 current root. **Rotation** is the one operation that ends that: it makes a new random root key `R′`
-at the next key version and moves everything `R` protected under it, so a copy of `R` opens only
-what existed before the rotation.
+at the next key version and moves everything `R` protected under it, so of the account's own vault a
+copy of `R` opens only what existed before the rotation. The keys of shared spaces belong to the
+spaces and don't change with the root key ("Spaces", below).
 
 The root key is the account's own, so a rotation is the person's own act, from a device that has
 the root key open. It cannot be made for an account that has no keys yet (`404`).
@@ -411,18 +571,20 @@ version after `N`, at most `2^32 - 1`; nothing else is accepted):
 
 | What `R` protected | Under `R′` |
 | --- | --- |
-| The password wrap ("The password wrap of the root key") | A new wrap of `R′`, same master key and export key, `aad` with `u32be(N′)`. The OPAQUE record, the settings and the salt stay. Absent for an account with no password |
+| The password wrap ("The password wrap of the root key") | A new wrap of `R′`, same master key, Secret Key and export key, `aad` with `u32be(N′)`. The OPAQUE record, the settings and the salt stay unless a new Secret Key is made with it (below, the default for an account that has one). Absent for an account with no password |
+| The copy of the Secret Key ("The Secret Key") | `sealedSecretKey` sealed again under `R′`'s user key with `u32be(N′)` |
 | The account's `kx1` and `sig1` private keys | **A new pair.** Both private keys were sealed under `R`, so whoever opens an old wrap opens them; a pair that stayed would go on signing and decrypting for them. The new public keys are the bundle of key version `N′`, signed by the new `sig1` key, and the pair is sealed under `R′`'s user key as "The account's private keys" says, with `u32be(N′)` |
 | The old pair | Sealed once more, **under `R′`'s user key**, with the layout and label of the private keys and `u32be(N)` in the `aad` (`sealedPreviousPrivateKeys`). It is there for one reason: the signature of a `rekey` in a space must be made by the key the space has on record, which is the old one (see "Spaces", below). It is deleted on the client's say-so once that is done |
 | Every item of the vault (`kem1`, owner `user:`) | **A fresh item key**, the item sealed under it again at revision `r + 1` (the revision is in the `aad`, so the ciphertext is new), and the item key wrapped under `R′`'s `item-wrap` child with `u32be(N′)`. Re-wrapping the old item key alone would not do: `R`'s `item-wrap` child opens every old wrap in every backup, and the item key it yields would still open today's ciphertext. A tombstone has nothing to change and keeps its revision |
 | The Sends' `sealedKey` and `meta` ("Sends") | `sealedKey` wraps the same link key `K` under `R′`'s `item-wrap` child with `u32be(N′)`, and `meta` is sealed again under the meta key derived from it. The link key and the payload stay: `K` is in links already given out, and anyone with a link is meant to read it |
 | The Recovery Kit | A new kit (new id, new key, new pieces), wrapped for `N′`. The old kit's row is replaced or deleted |
-| The passkeys' PRF wraps | A new wrap of `R′` per passkey, for `N′`. It needs the passkey's PRF output, so the person must use each passkey once; one they cannot use now loses its wrap, and the passkey stays for signing in only |
+| The passkeys' PRF wraps | A new version 2 wrap of `R′` per passkey, for `N′`. It needs the passkey's PRF output and the Secret Key, so the person must use each passkey once; one they cannot use now loses its wrap, and the passkey stays for signing in only |
 | The trusted-device copies | Only the copy of the device that rotates is re-sealed (`deviceCopy`). Every other device's copy is deleted, with the device (below) |
 | The emergency-access boxes | A new `"emergency-access"` box of `R′` to each contact's **current** bundle. A grant the client does not re-seal returns to `accepted` with no box, and the grantor confirms it again |
 | The space recovery boxes ("Using the state") | A new `"account-recovery"` box of `R′` per enrolment, to the chain's current recovery key, with the same `keySeq`. One not re-sealed is deleted; the member enrols again |
 | The duplicate tags ("Duplicate tags") | Deleted with the rewrite of the items: they are `HMAC` under a key of the user key |
 | The signed manifest ("Signed manifest") | Signed again by the new `sig1` key, listing the re-encrypted items at a counter above the stored one, and sent with the install (`manifest`, as `PUT /manifests/{owner}` takes it). The server checks it under the new key and stores it in the install's transaction, so no device sees a list the old key signed beside keys it can't check it with. An install without one leaves the old manifest; a client that could make none (the served list is refused) `PUT`s a new one as soon as the install is done |
+| The signed manifests of the account's spaces | Not part of the install: their entries stay, but a list the account signed no longer checks under its new `sig1` key. Each is signed again as soon as its space has the new bundle ("Spaces", below) |
 
 Not touched, because they do not come from the root key: the master password, its OPAQUE record and
 KDF settings; the second step; passkeys as credentials; the space and collection keys (their
@@ -499,13 +661,16 @@ POST /kem/v1/account/rotation
   "publicBundle", "bundleSignature",
   "sealedPrivateKeys", "sealedPreviousPrivateKeys",
   "wrappedRootKey"?,                                 the password wrap, 92 bytes
+  "sealedSecretKey"?,                                the copy under the new keys, 60 bytes
+  "upload"?, "kdf"?, "secretKeyVersion"?, "ticket"?, a new Secret Key, as PUT /account/password takes them
   "kit"?: {"kitId", "wrappedKey"}, "dropKit"?: bool,
   "deviceCopy"?: {"wrappedKey", "protection"},
-  "passkeys": [{"id", "wrappedKey"}], "dropPasskeys": [id],
+  "passkeys": [{"id", "wrappedKey", "wrapVersion"}], "dropPasskeys": [id],
   "emergency": [{"id", "sealedKey"}], "dropEmergency": [id],
   "recovery": [{"space", "keySeq", "box"}], "dropRecovery": [space],
   "sends": [{"id", "sealedKey", "meta"}],
   "spacesHandled": bool,
+  "dropConflicts"?: bool, "dropConflictsSeen"?: string,
   "manifest"?: {"manifest", "signature"} }           as for PUT /manifests/{owner}, signed by the new key
 ```
 
@@ -525,9 +690,10 @@ fails any check writes nothing and answers `409 rotation-incomplete` (what chang
 read it) or `400 invalid-request` (what is malformed), and one that loses a race answers
 `409 account-changed`:
 
-1. The account is not federated (it is not a copy made by a replica, and its
-   personal vault has no replicas: `409 rotation-federated`, a limitation: another server holds
-   copies of the wraps and of the items that a rotation here cannot replace), has keys, and
+1. The account's keys are this server's to replace: it is not a copy made by a replica (unless
+   this server became its home), its personal vault's home is here, and so is the home of every
+   space it is in (`409 rotation-federated` otherwise). Replicas are no obstacle: they get the new
+   keys by replication (docs/federation.md, "Replacing the vault key"). It has keys, and
    `fromVersion` is its `key_version` and `toVersion` is the next one (`409 rotation-stale-version`
    otherwise).
 2. With a password, the password is right and, when a second step is on, a fresh `proof` is given
@@ -569,7 +735,17 @@ read it) or `400 invalid-request` (what is malformed), and one that loses a race
    rotation's previous keys are still kept for the spaces, the install is refused
    (`409 rotation-spaces-pending`): see "Spaces".
 10. The vault has at most 50,000 live items: the install is one transaction, and a larger vault is
-    refused (`400`) rather than half moved. The server writes the staged items 500 at a time.
+    refused (`400`) rather than half moved. The server writes the staged items 500 at a time. An
+    item sealed under an older key version than the account's (a server that had not got an earlier
+    rotation accepted it) opens under nothing and is neither counted nor staged.
+11. No item of the vault has a conflict version that the current keys open, or the request says
+    `dropConflicts: true` (`409 rotation-conflicts`): the install deletes the conflict versions,
+    which the new keys could not open. The plan counts the items that have one (`conflicts`) and
+    names the versions (`conflictsSeen`, there when `conflicts` is above 0: for each version the
+    first 8 bytes of SHA-256 over its origin and its sequence number as `u64be`, one after the
+    other). A client that sends it back as `dropConflictsSeen`, beside `dropConflicts: true`,
+    loses no version it didn't name: the install answers `409 rotation-conflicts` when it holds
+    one, and goes through when versions that were named are gone meanwhile.
 
 **What the server writes**, in that transaction and not before: the account's row (bundle,
 signature, sealed private keys, password wrap, `key_version = N′`, a new **security stamp**, new
@@ -599,10 +775,12 @@ nothing); and a device approval, which carries no key version, is never checked.
 server holds refers to `R` afterwards: **no wrap of `R` stays in this server's database** except
 those. That holds for this server only: a backup taken earlier still has the old
 wraps and ciphertexts, a device that was offline keeps its own copy of what it opened (its trusted
-copy on the server is deleted with the device), and another server's copies are why a federated
-account is refused. After the commit, and best effort, the other devices are signed out and their rows and
+copy on the server is deleted with the device), and another server keeps its copies until
+replication reaches it. The plan lists those servers (`replicas`) and the answer names the ones
+that do not have the new keys yet (`pendingReplicas`, all of them at that moment). After the commit, and best effort, the other devices are signed out and their rows and
 tokens deleted as `PUT /account/password` with `signOutOthers` does, and the calling device gets new
-tokens (`{keyVersion, tokens}`); the event `account.keys_rotated` is written (no key material). The
+tokens (`{keyVersion, tokens}`); the event `account.keys_rotated` is written (no key material). A
+dropped connection or the time limit doesn't keep any of this from happening. The
 account's address is mailed a notice, and so is the grantor of each grant the install reset above
 (the grants in which the account is the contact): the mail says their emergency contact replaced
 their keys and that they must confirm the contact again in Emergency access, until which the
@@ -651,10 +829,34 @@ it still holds the old keys (the previous private keys let another device contin
    old `sig1` key and cosigned with the new one), then a `seal` of each key the member holds to its
    own new bundle (it is Awaiting those keys, and as a holder it may seal them), or waits for
    another holder's seal;
-2. in a space with none, seals the keys it holds to its own new bundle through the key routes;
-3. then deletes the previous keys (`DELETE /kem/v1/account/rotation/previous-keys`), which takes what
+2. in a space with none (the server makes no new ones), an owner or admin seals the keys it holds to
+   its own new bundle through the key routes. A member who can't does not hold the replacement back
+   when another confirmed owner or admin can confirm them again, and the space is listed afterwards;
+   with nobody who can, the person is told to move its items to a new space first. A space that ever
+   had a chain on this device is never treated as one without.
+
+   In either kind of space, once the account's new bundle is in place and the account may edit, the
+   client **signs the space's manifest again** where the account had signed it, before it says the
+   spaces are moved ("Signed manifest", "A replaced key"). A browser that never saw the list takes it
+   only under the signer's current key, and an item signed under the replaced one counts there only
+   when such a list names it. The client therefore reads and keeps each space's manifest before the
+   install, while the old keys still check it: side by side, before it proves the password, and not
+   waiting long, since a code the person typed is good for a short while;
+3. when the replacement was made because someone may have a copy (the person said so, or a version 1
+   passkey copy opened the vault), replaces the space and collection keys of every space where the
+   account is Owner or Admin, as after removing a member: every key made before the chain took the
+   account's new keys, the marked ones included. For the other spaces it names each and says to ask
+   an owner to replace its keys. This can be finished later, like the other steps. Without that
+   reason the space keys stay, and the client says so;
+4. then deletes the previous keys (`DELETE /kem/v1/account/rotation/previous-keys`), which takes what
    the install takes: the password again, and the second step's proof, or with no password a
-   passkey's answer.
+   passkey's answer. It does so only when no key would be lost with them: every space and collection
+   key the account is entitled to and holds is sealed to its new bundle, or another confirmed member
+   can still open it.
+
+A key marked for replacement is not sealed again, and while the space key is marked nothing is. So a
+replacement does not start while the account is the only holder of a marked key, or, with the space
+key marked, of any key: the marked keys are replaced first.
 
 The previous keys are kept **only for an account that is in a space**, and an install is refused
 (`409 rotation-spaces-pending`) while an earlier rotation's are still kept: a `rekey` must be
@@ -665,8 +867,7 @@ one, so the `rekey` must follow the install before the account rotates again.
 Until then the member's confirmations are for the old key version, and "Member confirmation"
 applies: every other member sees "replaced their keys" and may compare the new fingerprint. A client
 that cannot do (1) and (2) must not rotate an account that is in a space; the server asks it to say
-so with `spacesHandled` and refuses with `409 spaces-need-rekey` otherwise. The web vault does not
-do it yet, and says so.
+so with `spacesHandled` and refuses with `409 spaces-need-rekey` otherwise.
 
 A write of an item to the account's own vault must name the account's current key version (`400`
 otherwise), in a single write and in a batch: a device that missed the rotation, or a replica
@@ -686,6 +887,23 @@ opens the vault with the new keys can finish the spaces: it opens `sealedPreviou
   the items in batches with progress; never send `R′`, a key or a plaintext. Show the new
   fingerprint afterwards.
 - Seal every wrap of `R′` before the install, and send no wrap of `R`.
+- Make a new Secret Key with the replacement, for an account that has one or is getting one: a new
+  OPAQUE record over the new auth secret, the `v3` wrap of `R′` under it, the new `sealedSecretKey`,
+  and a new emergency sheet. This is the default. It is fixed on when the replacement was offered
+  because a version 1 passkey copy opened the vault, or because the person says someone may have a
+  copy of the vault or of the server. Elsewhere the person may switch it off, told in one plain
+  sentence what that means: whoever opened the old vault key also has the Secret Key.
+- When someone may have a copy, replace the keys of the shared spaces too ("Spaces", step 3), and say
+  which spaces need an owner to do it. Otherwise say that shared spaces keep their keys.
+- After a change of password, say that if someone may have a copy, the vault key should be replaced
+  as well, and offer it. After a Secret Key is added to an existing account, offer it too: backups
+  made before stay only as strong as the password.
+- From the install on, nothing is an error that loses the new keys. Once the server took them, every
+  later problem (a cancelled prompt, no network, a refused proof) leaves the spaces pending with a
+  reason, and the new fingerprint, Recovery Kit and Secret Key are still shown. After the person
+  said the new sheet is kept and before the install, a refused proof (`403 proof-refused`) is asked
+  again, and giving up reports that nothing was installed, with the reason. While anything is
+  pending, offer to finish it or to drop the new key, and say which of the two dropping did.
 - On `409 rotation-incomplete`, read the plan again, stage the items it names and any new wrap, and
   install again; give up after five rounds.
 - After the install and before it commits to the new keys, seal again every value it keeps locally for
@@ -777,8 +995,8 @@ handed over, not something the box itself holds.
 
 ### Device-approval phrase
 
-A new device and the device approving it both show five words, so a person can see that the key
-about to receive the root key is the one the new device made.
+A new device shows five words, and the person types all five into the device approving it, so a
+person can see that the key about to receive the root key is the one the new device made.
 
 ```
 digest = SHA-256("kemlock approval v1" ‖ the new device's one-time kx1 public key (1600))
@@ -798,6 +1016,22 @@ phrase = the five words, lower case, joined by single spaces
   key it is about to seal to (the approving device). The server's `phrase` field is a cross-check
   only and is never shown, or a server could substitute a key and send matching words to both
   screens.
+- **The approving device never shows the words.** The person types all five from the new device's
+  screen, and the whole phrase is compared with the one it computed, ignoring case, accents and
+  spacing. Typing may complete a word from the public word list once at least three letters are
+  there, but no single word is ever marked right or wrong. Three wrong tries deny the request; the
+  tries belong to the request, not to the screen, and survive leaving it. A request whose one-time
+  key changes after it was first seen is denied at once. There is no button that approves without
+  typing the words.
+- **Approving needs proof of the person.** `POST /devices/approvals/{id}` with `approve` takes
+  `proof`, the shape an emergency approval takes, on a server that lists `approval-proof`; without it
+  the server answers `403 proof-required`. Denying needs none.
+- **The second step still applies.** When the account has one, `/auth/device/verify` answers with the
+  same second-step challenge a password sign-in does, before it gives any token.
+- A person can switch sign-in requests off (`allowDeviceRequests` in the profile, on by default;
+  switching it on needs a proof). To the device asking, off looks exactly like an email with no
+  account. The server records which device approved a new one (`approvedBy`), and the device list
+  shows it and offers to sign both out.
 
 - **The keys the new device ends up with are checked.** The phrase shows the box went to the key the
   new device made; nothing the new device holds shows that the root key inside is the account's, so a
@@ -829,7 +1063,10 @@ for several keys, one of them with a group that wraps the list.
 - The signed message is `m' = "kemlock/v1/sig1" ‖ lp(context) ‖ lp(message)`. The contexts are
   `"bundle"`, `"manifest"`, `"confirm"` and `"unchained-confirm"` ("Member confirmation"),
   `"key-box"` ("Signed key boxes"), `"space-chain"` ("Space chain"), `"item-write"` ("Signed item
-  writes") and `"first-password"` ("Proof for a first password").
+  writes") and `"first-password"` ("Proof for a first password"). `sig2`
+  ([sig2-pq-spec.md](./sig2-pq-spec.md)) signs under the same contexts, and under one more,
+  `"opaque2-server-key"`, with which a server's identity key signs its `opaque2` public key
+  ([opaque2-pq-spec.md](./opaque2-pq-spec.md)).
 - Signature: `ML-DSA-65.Sign(sk_m, m', ctx = empty) (3309) ‖ Ed25519.Sign(sk_e, m') (64)`,
   3373 bytes. ML-DSA signing may be hedged or deterministic; verifiers accept both.
 - Verification passes only when both verify over the same `m'`.
@@ -890,6 +1127,30 @@ client is ever given a bundle that does not prove its own key. People compare
 the fingerprint as 12 groups of 5 digits: group `i` (0 to 11) is
 `u40be(fingerprint[5i .. 5i+5]) mod 100000`, written with leading zeros, so the 60 digits use the
 first 60 of the 64 hash bytes.
+
+### Going back to older keys
+
+A server, or a copy of it restored from before the vault key was replaced, could serve an account's
+older keys: the ones someone who had a copy of them can read. Signatures don't show it, since the
+older bundle is genuine. So each client keeps, for each account, the highest key version it has seen
+and that bundle's fingerprint, in storage that outlives sign-out.
+
+- A served version below the mark, or the mark's version with another fingerprint, stops the client:
+  nothing is read, written or dropped. A screen says that the server went back to older keys, and
+  only the person's choice to go on replaces the mark.
+- The mark goes up when the client opens the account with a newer version, and is never lowered on
+  the server's word.
+- A first sign-in has no mark. The client shows the key version and fingerprint under Technical
+  details.
+- **One version.** A wrap of the root key opens only at its own key version, and the account's keys
+  answer and public bundle must be of that same version: with the Recovery Kit, a passkey, a
+  trusted-device copy and a reload alike. A mismatch is refused. A device approval's box names no key
+  version: there the keys answer and the bundle must agree with each other and with the private keys,
+  and what shows that they are the account's current ones is the comparison of the fingerprint.
+
+The limit of this: a browser that never saw the account has no mark, so it can't tell an older set
+that is complete and consistent (an old wrap with the keys and bundle of its version) from the
+current one. Comparing the fingerprint with another device does.
 
 ### Member confirmation
 
@@ -1171,6 +1432,18 @@ rules, so the Klavidor app and every older client keep working:
   keeps the keys it doesn't read (`extra`), and the server never sees a body at all.
 - A member that is empty is **left out**, not written as `[]`, `""` or `null`.
 
+### Padding
+
+The ciphertext is as long as the JSON plus a constant, and the server sees its length. Before a
+client seals a body it writes, it appends ASCII spaces to the JSON until its UTF-8 length is a
+multiple of 256 bytes (the smallest one not below the length: a JSON already that long gets
+nothing). Padding never takes a body past the server's usual limit of 1 MiB of ciphertext: a JSON of
+at most 1,048,548 bytes is padded to no more than that. A longer one is over that limit as it is and
+is padded to the next multiple like any other (a JSON of 1,048,549 bytes to 1,048,576). JSON allows
+the trailing spaces, so a reader changes nothing. Padding is the job of the layer that builds the
+JSON, never of the seal functions the vectors test. A body that is only moved (a re-encryption by a key replacement or a rotation) is carried over byte for byte, so an item
+written before is padded when a client next writes it.
+
 ### `links`
 
 Items linked to this one, as a list of `{ "id": "<item uuid>" }` sorted by `id` (lower-case
@@ -1421,11 +1694,36 @@ keeps one of them from freezing it.
   manifest of the highest counter it has verified and the ids it saw deleted, with the tombstone's
   revision. Only a deletion someone allowed made counts: one a verified list names, or a served
   tombstone the account wrote itself or whose write signature verifies, and never one the client
-  refused. A server can make a tombstone for any id, so its own is remembered of none, and a restore
+  refused. Of a space's list, a deletion counts only where the list's signer may edit the
+  collection the deleted item is served in (every collection of the space where the item, or its
+  collection, isn't served), or the client accepted that very deletion before. A server can make a tombstone for any id, so its own is remembered of none, and a restore
   is never taken for a reason to delete for it. A deleted id is **remembered for good**: once the server and the manifest have dropped
   its tombstone (after 180 days) nothing else says an old copy of the item was deleted. It refuses a
   lower counter, another manifest at the same counter, or none where it has seen one, and shows the
   person that it did.
+- **A replaced key.** A manifest is checked with the bundle its signer has now, so replacing the
+  vault key leaves every list the account signed unverifiable to a client that has no copy of it, and
+  it refuses the list. Such a list is **never** taken on the replaced key: whoever holds that key
+  could make one up with the server. It is signed again by a client that already holds it: one whose
+  accepted manifest is byte for byte the served one, whose account may edit the space, and where
+  either
+  - the signer is the account itself and the served signature does not check under the account's own
+    key (in a space with no chain too: the bytes are the ones accepted, so nothing is added); or
+  - the signer is another member who may still write, and the served signature does not check under
+    their current chain-recorded bundle and does under one the chain recorded for them before. A
+    space with no chain has no earlier bundles on record, so there only the signer's clients can.
+
+  It signs the next list as any other write (the same entries, a counter one higher, a `409`
+  answered as below, and nothing where another client has done it meanwhile), and not while the
+  space is held or its keys are marked. The replacing client does it at once ("Rotating the root
+  key", "Spaces"). A client signed out by a replacement made elsewhere can't open what it had
+  sealed, so it holds no copy and signs nothing.
+- **Who signed.** That is what the client itself checked, kept with its copy, never the name the
+  server sends with a list whose bytes it already holds. A copy kept before the signer was noted
+  gets it the next time a signature checks: for the account's own only under its current key, for
+  another member's under their current key or the one they left with. Where it can't be proven, the
+  list is nobody's: it is not signed again for its signer's sake, and a later write names, with no
+  copy, the entries the client has not taken in itself.
 - **Comparing.** Against the manifest it holds, an item served at a lower revision than its entry is
   *rolled back*; a live entry whose item is not served at all, not even as a tombstone, is *missing*
   (a member of a space is sent every envelope of it, so this holds there too); an id seen deleted that
@@ -1446,8 +1744,8 @@ keeps one of them from freezing it.
   checks").
 - **Writing.** After its own writes, and only then (but for the web vault's first list of the
   account's own vault: it has none yet, so it signs one before its first signed write, else a tab
-  closed between the two would leave an owner seen to sign with nothing naming its unsigned items,
-  every one held), a client signs the manifest it last accepted
+  closed between the two would leave its unsigned items with nothing naming them, and another device
+  would hold every one), a client signs the manifest it last accepted
   with items it was served taken in, at a counter one above the highest it knows (above the server's
   `currentCounter` when it answers 409, unless that is 2^32 above its own), and `PUT`s it. It takes in
   only live items whose envelope opened under its keys (the revision is sealed into the envelope, so
@@ -1458,7 +1756,15 @@ keeps one of them from freezing it.
   an entry for an item the server did not serve, never makes a deleted entry live, and takes in
   nothing for an id it flagged or saw deleted, so signing never makes a rollback, a hidden item
   or a resurrection permanent. A tombstone that is neither served nor remembered as seen is dropped,
-  so the manifest does not outgrow the server's size limit.
+  so the manifest does not outgrow the server's size limit. In a space the client signs an entry on
+  with its copy only where it took that copy in, or the signer of the list it comes from may edit the
+  item's collection; else it signs the entry blank, or the copy it took in instead. The copies it
+  remembers when one list takes another's place are held to the same, so what it did not sign does
+  not come back through them.
+  An entry for an item the client isn't served, or is served without its collection, is signed on as
+  it is only where the client accepted that copy, or the list's signer may edit every collection of
+  the space; else it is signed blank, and a deletion is left off.
+  Nothing is signed for a space before the client's first sync of it is complete.
 - **A deleted item served again.** At a revision above its tombstone's it was written since, or made
   up: it is taken like any item no list names (on its write signature, or held). At or below it,
   within 180 days of the deletion, it is *resurrected*. Later the id may have been made again from
@@ -1599,40 +1905,108 @@ owner is `422` `signature-required`. Nothing is stored.
 signature under the writer's bundle, taken as follows: the account's own `sig1` key for its own
 vault, never a bundle the server served; for a space, the bundle of a writer the space vouches for
 ("Using the state"), who must be allowed to write the item's collection and, when the client has
-accepted a copy of the item in another collection, that one too. The verdict is one of:
+accepted a copy of the item in another collection (it was moved), that one too. The verdict is one
+of:
 
-- `signed`: the signature verifies and the writer is allowed.
+- `signed`: the signature verifies and the writer is allowed now.
 - `unsigned`: none came.
-- `invalid`: one came and fails, or its writer isn't allowed, or `replaces` isn't `revision - 1`.
+- `invalid`: one came and fails, or `replaces` isn't `revision - 1`, or the space never gave the
+  writer edit on the item's own collection.
 - `unknown`: it can't be checked now: the vault is locked, the writer's bundle at that key version
-  isn't held, or the space doesn't vouch for the writer (a member who has left, say).
+  isn't held, or the space doesn't vouch for the writer. A signature that can't be checked is not a
+  signature.
 
-A client **takes a revision in** as the item's current one, or doesn't, by these rules, in this order.
-It keeps, per owner, the highest revision of each item it has seen with a valid signature (the
-**floor**: the revision, the ciphertext's hash and the deleted state), sealed in its local store so a
-reload or a fresh full sync still has it. It has **seen an owner sign** once it has a floor for that
-owner, or a `signed` revision of it in this session.
+A client **takes a revision in** as the item's current one, a deletion included, when one of these
+holds. Otherwise it **holds** it: the revision already held stays, this one is kept aside, named to
+the person and never dropped, and it is judged again at each sync.
 
-1. A revision lower than the one the client holds is never a change. One at the same revision
-   replaces it only when it is `signed` by a current writer (a sibling a federation picked). In a
-   space, a signed copy at the revision the list names, with another hash, is **held**, unless the
-   listed copy is served beside it ("A second copy in a space").
-2. An `invalid` revision is never taken in.
-3. A `signed` revision is taken in, unless it is below the item's floor, or live at or below a floor
-   that is a deletion, and the verified manifest does not list exactly it: that is an old copy served
-   again, or a deleted item come back, and it is **held**.
-4. An `unsigned` or `unknown` revision of the account's own vault is taken in while the client has
-   not seen it sign.
-5. An `unsigned` or `unknown` revision of an owner it has seen sign, and of any space, whether seen
-   sign or not (a new browser has seen nothing, and a server can leave every signature out),
-   tombstones included:
-   - below the item's floor, it is refused;
-   - `unsigned`, for an owner that is **signed-only** ("The signed-only flag"), it is refused;
-   - when it is the very copy the floor pins, or the verified manifest ("Signed manifest") lists
-     exactly it (revision, hash, deleted state), it is taken in;
-   - otherwise it is **held**: the revision already held stays, this one is kept aside and shown to the
-     person, and it is judged again at each sync, when a newer manifest, a member list that could not
-     be read before, or a space since trusted may vouch for it.
+1. **Signed.** The signature verifies with the writer's bundle of the key version it names, and:
+   - it names the key version the writer has now, and they may edit: the signature is enough;
+   - the writer replaced their keys since and may still edit: the verified manifest ("Signed
+     manifest") must also name exactly this revision and hash;
+   - the writer may no longer edit (demoted or removed): the manifest must name exactly this
+     revision and hash, and it counts for such a copy only when its own signer may edit the item's
+     collection now, and the one it was moved from.
+
+   "May edit" is asked of the item's collection and of the one it was moved from. A writer the chain
+   never gave edit on the item's own collection is refused; one who had it there and not on the
+   collection the item was moved from counts as one who may no longer edit. The former bundles of a
+   member of a space come from the space's chain (the ones before each `rekey`), those of the account
+   itself from its previous keys, never from the server's word alone. The apps keep no former public
+   key of their own account, so to them a signature of their own vault under an earlier key version
+   is one they can't check ("Deletions in the own vault", below).
+2. **Unsigned, and the owner is not signed-only** ("The signed-only flag"). The verified manifest
+   names exactly it (revision, hash, deleted state), and the manifest's signer may edit that
+   collection, or a manifest of someone who may has named that very copy to this client before (in
+   the account's own vault, the account itself). A signature that can't be checked counts as none.
+
+**Unsigned items of the own vault** are taken only when this device accepted that very copy before,
+or the verified manifest names exactly it (rule 2). A missing manifest changes nothing, also for a
+vault this device never saw signed. The client decides after the last page of a sync, never by the
+order the server sends things in. The rest is held, out of the vault's views, and one question covers
+all of it: how many there are and their names, that nothing shows they are the latest or complete,
+and that opening Klavidor once on a device that already has the vault settles it. When a manifest, a
+signature or an earlier record of the vault exists, the question also says that unsigned items are
+not expected here. "Keep all" writes them again, signed, in one run, and lists them.
+
+**Deletions in the own vault.** A deletion signed under an older key version is taken when the
+verified current manifest names exactly it, also when the vault is signed-only. A key replacement
+never brings a deleted item back, on a device that was off either.
+
+A revision the client sent itself, which it noted before sending it, is taken back as its own. The
+deletion of what a deleted collection held is taken too.
+
+**A held revision** is never written by itself. The person can write the copy accepted before once
+more, or be shown what the held one holds, be told that nothing has checked it, and write that one;
+unsigned items of the own vault can also be kept all at once, as above. Each is a new write, signed by
+the account. A held deletion of something the device never had is never shown.
+
+The web vault also offers, with the unsigned ones, a copy signed with a key its writer has replaced
+that no list names, of an item it never accepted: a browser new to a vault whose list was not signed
+again after a replacement holds such copies. They are shown to be read first, under a warning of
+their own (nothing shows that they are the latest, or who wrote them), and nothing signs them until
+the person says so.
+
+A client also keeps, per owner, the highest revision of each item it has seen with a valid signature
+(the **floor**: the revision, the ciphertext's hash and the deleted state), sealed in its local store
+so a reload or a fresh full sync still has it. Whatever the two rules say:
+
+- A revision lower than the one the client holds is never a change. One at the same revision
+  replaces it only when it is `signed` by a current writer (a sibling a federation picked). In a
+  space, a signed copy at the revision the list names, with another hash, is **held**, unless the
+  listed copy is served beside it ("A second copy in a space").
+- An `invalid` revision is never taken in.
+- A revision below the item's floor, or live at or below a floor that is a deletion, that the
+  verified manifest does not list exactly is an old copy served again, or a deleted item come back,
+  and is **held**. The very copy the floor pins is taken in again.
+- A device with no floor for an item takes a signed copy that no list names only above every
+  revision the lists have shown for it.
+- A lower revision that follows a key replacement is put aside and decided once the manifest is
+  verified: it is taken only when the item's key version went up to the current one and the list
+  names exactly it. The client then keeps the newer text it had and tells the person, who can save
+  it again.
+
+**Signing the list again.** A device that may edit a collection signs the manifest again when the
+served one's signer may not edit a collection in which the device holds accepted items or deletions
+that no current signature proves. A deletion this device accepted and a newer list leaves out stays
+accepted, and is listed again. So is a copy this device accepted that a list names older, or not at
+all, when its writer may no longer edit there and the device may (a client that never took it signed
+in between, say). One that may only view keeps showing its copy and signs nothing.
+
+This ends: a manifest is not signed again for an item that an earlier accepted manifest, signed by
+somebody who may edit there, already named unchanged. A client notes that proof with each item it
+accepts, and reads a space once from the start when it holds items it noted none for. "There" is
+the collection the item is served in and, where the client accepted it in another, that one too;
+the client notes the collection with the proof, and the proof stands for no other.
+There is one exception, so that a new device does not wait for ever. Where the current manifest's
+signer may not edit a collection that holds copies only a manifest can vouch for (unsigned ones, or
+ones by a writer who may no longer edit), a device that may edit there and accepted them signs the
+manifest again, at most once a day for each space on each device.
+
+**Before signed changes only.** Before a client turns the flag on ("The signed-only flag"), it writes
+again, signed, every unsigned item it accepted, and it refuses, naming what is left and who may edit
+it, while any remain: an item of a collection the account may not edit, one whose key waits to be
+replaced, one that is held, or one it can't open.
 
 **A second copy in a space.** Two people may write one item of a space at the same moment on two
 paired servers, each as the same revision. The servers agree on one head and keep the other version
@@ -1690,24 +2064,17 @@ the head is held.
 
 A revision under another owner than the item the client holds with that id never replaces or deletes
 it. A revision already taken in is never taken away by a later verdict. A held tombstone of an item the
-client neither holds nor knows as live (from its floor or the manifest) changes nothing, and is not
-shown.
+client never had changes nothing, and is not shown.
 
-**Why this lets the apps in and keeps a server out.** An app that can't sign an item still signs the
-manifest that lists what it wrote, with its account's `sig1` key. A server or a replica holds no such
-key, so it can't make either signature:
+**Why this lets the apps in and keeps a server out.** An older app that can't sign an item still
+signs the manifest that lists what it wrote, with its account's `sig1` key. A server or a replica
+holds no such key, so it can't make either signature:
 
 - it can't **roll an item back**: a revision below the floor is refused, and an older manifest has a
   lower counter than the one the client keeps;
 - it can't **delete** one: a tombstone it made is neither signed nor listed, so the item stays;
 - it can't **swap** one: the manifest names the ciphertext's hash, and the envelope opens only under
   its own id, revision, kind and owner.
-
-What is left open: a client that has never seen its own vault signed takes what it is served of it,
-so the signed manifest ("Signed manifest") is what notices a change there. A space's manifest may be signed by any
-member who may edit one of its collections, so such a member, working with the server, could have an
-unsigned change of another collection they hold the key of listed, and taken in; the server itself
-refuses that write. Signed-only closes it.
 
 The manifest keeper uses the verdict for deletions ("How a client uses it"): a tombstone whose
 signature verifies, by the account itself or by a member allowed to write the collection, is a
@@ -1741,7 +2108,8 @@ A blank entry names an item at a revision and vouches for no copy of it. A serve
 is rolled back and an item not served at all is missing, as for any entry; a copy at its revision or
 above is taken on the client's own accepted copy or on the write signature of a member who may write
 now, and held otherwise. A client that takes the item in signs its real hash in the next list; one
-that accepted a copy at that revision before keeps vouching for that copy. A held one stays blank, so
+that took that revision in before, or saw it named by a list whose signer may edit there, keeps
+vouching for that copy. A held one stays blank, so
 it drops off no list, and whoever may only view can read it. A tombstone only a former-signed list
 names counts for nothing: the next list carries the entry this browser accepted before, or none.
 
@@ -1768,13 +2136,20 @@ takes a former member's, and only as former-signed.
 
 ### The signed-only flag
 
-An older Klavidor client and the import tools can't sign. So the server keeps,
-per owner, a flag **signed-only**:
+The server keeps, per owner, a flag **signed-only**:
 
-- it is set only when the owner asks: `PUT /kem/v1/owners/{owner}/signed-writes` (`204`), by the
-  account for its own vault, or by an owner or admin of a space for that space. A signed write does
-  not set it, because the Klavidor app doesn't sign yet and one device that does must not lock out
-  the others. The same people clear it with `DELETE` on the same path, which asks for the password
+- a new owner has it from the start: the vault of an account registered with `secretKeyVersion: 2`,
+  and a space made with a chain. Every client that can sign in to such an account, or join such a
+  space, signs;
+- for an owner made before that, it is set only when the owner asks: `PUT
+  /kem/v1/owners/{owner}/signed-writes` (`204`), by the account for its own vault, or by an owner
+  or admin of a space for that space. A signed write does not set it: one device that signs must
+  not lock out an older one that can't. A client offers it once every device of the owner signs,
+  remembers a `true` it was told, and does not lower it on a server's word. It is not set while
+  live items of the owner carry no signature (`409 unsigned-items`, with their `count`): the
+  client saves them again, signed, first. Deletions without one don't count. The account reads the
+  flag of its own vault, and every confirmed member that of a space. The same people who set it
+  clear it with `DELETE` on the same path, which asks for the password
   again (the OPAQUE messages of a fresh login, and a fresh proof beside them when a second step is
   on), as erasing the account does, because clearing it lets a stolen session write what the
   account's keys never signed. Both are logged. Erasing the owner clears it too;
@@ -1784,8 +2159,12 @@ per owner, a flag **signed-only**:
   replicas hold it too, and drop it when the owner clears it at the home. Ask at the home: a flag
   set at a replica holds there only, until the home's record next says otherwise.
 
-**What stays unprotected.** A vault or space that no signing client has written is not
-signed-only, so a replica can still delete or roll back its items. And signing does not stop a
+**Owners made before this default.** A vault or space made before it becomes signed-only when its
+owner asks: the account for its vault, an owner or admin for a space. Ask once every device that
+writes there signs. Until the flag is set, this server takes unsigned changes for the owner from
+the servers it replicates with.
+
+**What signing leaves to other checks.** Signing does not stop a
 replica from **withholding** records, or from replaying an old signed revision *to a client that
 never saw a later one*; the manifest and "Sync cursor" are what notice those. A signer who has lost
 control of the account's keys can still write. For a space, a federation peer checks that the
@@ -1924,7 +2303,8 @@ decoder refuses `=`, `+`, `/`, a length ≡ 1 (mod 4), and text that doesn't enc
 
 ```
 m'        = "kemlock/v1/sig1" ‖ lp("space-chain") ‖ lp(record bytes)
-signature = sig1 signature of m' with the signer's private key            (3373 bytes)
+signature = signature of m' with the signer's private key
+            (`sig1`: 3373 bytes; `sig2`: 4691 bytes)
 ```
 
 The context `"space-chain"` joins the `sig1` contexts beside `"bundle"`, `"manifest"` and
@@ -1932,7 +2312,7 @@ The context `"space-chain"` joins the `sig1` contexts beside `"bundle"`, `"manif
 signature under them. The prefix of `m'` is `6b656d6c6f636b2f76312f73696731` `0000000b`
 `73706163652d636861696e`.
 
-The key that verifies a record is the `sig1` key of the bundle **the chain records** for `by` in the
+The key that verifies a record is the signing key of the bundle **the chain records** for `by` in the
 state just before the record ("Verification"), not the server's newest bundle for the account. The
 first record is verified with the bundle it carries.
 
@@ -1944,13 +2324,13 @@ and the `cosignature` by the key of the bundle the record installs.
 A signed record travels as its exact bytes, as "Wire forms of signed structures" says:
 
 ```json
-{"entry": "<base64url of the record bytes>", "signature": "<base64url of 3373 bytes>"}
-{"cosignature": "<base64url of 3373 bytes>", "entry": "…", "signature": "…"}      a rekey record
+{"entry": "<base64url of the record bytes>", "signature": "<base64url of the signature>"}
+{"cosignature": "<base64url of the signature>", "entry": "…", "signature": "…"}      a rekey record
 ```
 
 The first form has exactly those two members, and the second exactly those three, used for `rekey`
 and only for it. A client refuses an unknown member, a missing one, a `cosignature` on any other
-kind, and a signature that isn't 3373 bytes. A chain is a JSON array of these objects in ascending
+kind, and a signature that is neither 3373 nor 4691 bytes. A chain is a JSON array of these objects in ascending
 `seq`.
 
 ### Hash link
@@ -1980,7 +2360,7 @@ starts again from "First contact".
 | uuid, account id | string | As in "Encoding". |
 | hash | string, base64url | Exactly 32 bytes. |
 | bundle | string, base64url | The exact bytes of a public-key bundle, 3621 bytes ("Public-key bundle and fingerprint"). |
-| signature | string, base64url | Exactly 3373 bytes. |
+| signature | string, base64url | Exactly 3373 (`sig1`) or 4691 (`sig2`) bytes. |
 | statement | string, base64url | A member confirmation statement, exactly 134 bytes ("Member confirmation"). |
 | kx1 public key | string, base64url | Exactly 1600 bytes. |
 | key version | integer | From `1` to `2^32 - 1`. |
@@ -2454,7 +2834,8 @@ the chain already has (another Owner, or another tab, confirmed it); none left m
 The current record is `promotion`, and `promotionKey` is the key that verifies it (left out when
 the server holds none; a client of a server that sends no such field takes the home's key from
 `servers`). A space that moved more than once lists the records before it, oldest first (left out
-when there are none; a server keeps the last 8):
+when there are none; a server keeps the last 8). A person's vault lists them the same way, so that a
+device that missed a failover can check every move:
 
 ```json
 "earlierPromotions": [{"promotion": envelope, "serverId": uuid, "identityKey": key}]
@@ -2686,13 +3067,37 @@ once per space and device, before the device trusts the chain.
   can sign with that key. So the last one in a space, with nobody left to compare with, still opens
   it on a new device.
 - The creator's device made `create` itself and is its own anchor.
+- A device that opened the account's previous private keys after a key replacement ("Rotating the
+  root key") needs no comparison for a chain that is this account's alone: it signed every record,
+  with the previous key up to its `rekey` and the current one after, and no record names anyone
+  else. In a chain anyone else wrote or was ever added to, a signature of the previous key vouches
+  for nothing.
 
-So a client's answer is one of three, never a bare "none": **no comparison** (the creator's device, or
-an account whose own current key signed a record since), **compare with `P`**, or **pick an Owner**. "Pick an
+So a client's answer is one of three, never a bare "none": **no comparison** (the creator's device, an
+account whose own current key signed a record since, or a chain of this account alone under the
+previous key), **compare with `P`**, or **pick an Owner**. "Pick an
 Owner" also covers an account the chain doesn't have, a removed member, and a confirmed member nobody
 confirmed who isn't the creator; it is never read as "no comparison". Even for the first, the client
-checks that the bundle the chain records for its own account is the one it holds itself: a chain that
-records another one vouches for nothing, and the client treats it as the third answer.
+checks that the bundle the chain records for its own account is the one it holds itself, or, for a
+chain of this account alone, the previous one it opened: a chain that records any other vouches for
+nothing, and the client treats it as the third answer. Having no
+Owner to pick is not having been alone: a chain can name others who have all left, so a client never
+reads an empty list as **no comparison**.
+
+**The head a new device expects.** A device with no anchor can't tell from a chain alone that it is
+the whole one, and the previous-key case rests on a key that may be the one that was copied. So the
+synced set of chained spaces, which the account keeps in its own vault (`chainedSpaces`), also keeps
+each space's head, written whenever a device saves an anchor:
+
+```json
+"chainHeads": {"<space id>": {"epoch": 1, "seq": 12, "link": "<base64url of 32 bytes>"}}
+```
+
+A device with no anchor for a space refuses a chain that ends before that `seq` or has another link
+there. Two copies of the set keep, per space, the higher `epoch`, then the higher `seq`; a chain the
+person accepts after a server was restored, and a fence, replace the head. This covers the spaces a
+device has saved a head for, as far as the server serves the set: for another space, or when the set
+is withheld from a new device, what vouches for the chain is the rules above and the comparison.
 
 **What is confirmed.** The fingerprint `SHA-512("kemlock/v1/fingerprint" ‖ bundle)` of `P`'s bundle
 **as the verified chain records it at its head**, shown as the 12 groups of 5 digits or compared
@@ -2707,6 +3112,10 @@ storing an anchor, opening or sealing any key, account recovery enrolment, and s
 members, policies or notices as checked. For a new device of a member, before the space syncs. If the
 person taps "Not now", or the digits differ, the invitation stays unanswered, the device stores
 nothing, and the app says that a different fingerprint means someone else's key is in the way.
+
+What is accepted is the fingerprint that was compared, never a later reading of what is asked. When
+there is no Owner to compare with, the client says who else the chain names and goes on only on the
+person's own choice.
 
 **After.** The device stores its anchor at the head it compared against, and from then on only the
 fork, rollback and fence rules apply. When the chain later confirms this account, the device checks
@@ -2770,9 +3179,15 @@ made as a chain wherever the client can build one.
   and can't open stops the replacement; it is named held instead only when the person, told which
   items and that they can then only be deleted, says so, and never an item the client can open.
   Without that, one item nobody can open would keep a marked key in use for good.
+  In the web vault a copy the list names counts as listed only where the list's signer may edit the
+  item's collection, or a list of someone who may has named that copy before; one it only names is
+  judged as an unlisted write, on the signature of a member who may write now. The same rule says
+  what a list vouches for when a copy is taken in. What a browser kept from before it noted which
+  lists these were counts as named so.
 - **Manifest.** The space manifest at `/kem/v1/manifests/space:<id>` is accepted only from a signer the
   verified chain shows as `confirmed` with `edit` on at least one collection, and its `"manifest"`
-  signature is checked with that signer's chain-recorded bundle.
+  signature is checked with that signer's chain-recorded bundle. After a member's `rekey`, a list
+  they signed before is signed again by a client that holds it ("Signed manifest", "A replaced key").
 - **Policies and recovery** come from the chain's policy set. Account recovery enrolment seals the
   member's root key under the `"account-recovery"` context only to the chain's recovery key, only
   while `accountRecovery` is on, only after first contact, and only after the member agrees. The box's
@@ -3211,6 +3626,7 @@ link key K  = 32 random bytes
 send id     = a UUID version 4 the client chooses and sends when it makes the Send
 access id   = base64url(send id (16))                              22 characters
 link        = https://<host>/#/send/<access id>/<base64url(K)>     the key is 43 characters
+              https://<host>/#/send/<access id>/<base64url(K)>/2   a format 2 Send ("Password")
 ```
 
 `K` is 32 bytes, so the whole chain stays at 256 bits. The fragment is the only place `K` goes:
@@ -3281,19 +3697,67 @@ gives its plaintext size; the file carries no name.
 
 ### Password
 
-A Send may have a password. The client turns it into a proof with a slow hash bound to the Send:
+A Send may have a password. There are two formats. In both the client first turns the password into
+32 bytes with a slow hash bound to the Send:
 
 ```
-proof = Argon2id(NFC password as UTF-8, proof salt, m = 19456 KiB, t = 2, p = 1, L = 32)
+P = Argon2id(NFC password as UTF-8, proof salt, m = 19456 KiB, t = 2, p = 1, L = 32)
 ```
 
-The parameters are fixed here, so a recipient needs nothing from the server to derive the proof, and
-19 MiB runs on a phone. The proof is the `password` field, base64url of 32 bytes, when a Send is
-made or its password changed and on every access. The server never sees the password. It keeps a
-random 32-byte salt and `HMAC-SHA-256(salt, "kemlock/v1/send-password" ‖ proof)`, compares in
-constant time and counts wrong tries per Send (10 a minute, then doubling delays). The proof salt
-comes from `K`, so a copy of the database alone can't test guesses: it needs the link as well, and
-then each guess costs an Argon2id.
+The parameters are fixed here, so a recipient needs nothing from the server but the format to do
+its part, and 19 MiB runs on a phone.
+
+**Format 2** (`format: 2`), the one a new Send with a password uses on a server that lists the
+feature `send-2`. The password protects the contents as well as the download:
+
+```
+proof          = HKDF(ikm = P, salt = absent, info = "kemlock/v2/send-proof", L = 32)
+payload key v2 = HKDF(ikm = K (32) ‖ P (32), salt = absent, info = "kemlock/v2/send-payload", L = 32)
+aad            = "kemlock/v2/send-payload" ‖ send id (16) ‖ lp(kind)
+payload        = AES-256-GCM(payload key v2, nonce, payload JSON, aad)
+```
+
+A file Send's `KMA1` file is under `payload key v2` too. `proof salt`, `meta` and `sealedKey` are as
+in format 1; the link ends in `/2`. So the link alone opens nothing, and the server, which holds only an HMAC
+of `proof`, can't derive the payload key from what it stores even with the link: it would have to
+guess the password, one Argon2id each.
+
+- `format` is sent when a Send is made or its password set (absent = 1), only to a server that
+  lists the feature `send-2`. The server answers it with the Send, and both password refusals,
+  `send-password-required` and `send-wrong-password`, carry it.
+- A format 2 Send's password can only change together with a new `payload` (and, for a file, a new
+  upload), since the key comes from it. Its owner can't read or edit the payload without typing the
+  password; `meta` still opens without it. A change of format changes the link, so the owner shares
+  it again.
+
+**Format 1** (`format` absent), still served and opened: the payload key is the one of "Keys",
+and the proof is `P` itself.
+
+A client never picks format 1 for a password without saying so:
+
+- On a server that does not list `send-2`, the Send is made in format 1, and before it is made the
+  person reads, in plain words, that on this server the password only guards the download and is not
+  part of the encryption.
+- Adding a password to a text Send that has none, on a server with `send-2`, makes it format 2, so
+  its link changes: the client says so before, then shows the new link and offers to copy it. The
+  old link answers "This link is incomplete". For a file Send, the person deletes it and makes a new
+  one.
+
+**A recipient takes the format from the link, never from the server**, which could otherwise choose
+what it is sent:
+
+| Link | What the client sends | A `format` in an answer |
+| --- | --- | --- |
+| ends in `/2` | only the format 2 proof, `HKDF(P)`, never `P` | 1 is refused |
+| nothing after the key | only the format 1 proof, `P` | 2 is refused: the link is incomplete |
+| another last part | nothing: the link is of a newer version | |
+
+The proof is the `password` field, base64url of 32 bytes, when a Send is made or its password
+changed and on every access. The server never sees the password. It keeps a random 32-byte salt and
+`HMAC-SHA-256(salt, "kemlock/v1/send-password" ‖ proof)`, compares in constant time and counts wrong
+tries per Send (10 a minute, then doubling delays). The proof salt comes from `K`, so a copy of the
+database alone can't test guesses: it needs the link as well, and then each guess costs an
+Argon2id. A Send with no password is format 1: whoever has the link can open it.
 
 ### Sending an item
 
@@ -3339,7 +3803,8 @@ is a length `KMA1` chunks make, and its upload has the header and that length. I
 AAD, a key or a JSON field: only someone holding `K` can.
 
 `send.json` in test-vectors pins the keys, AADs, seals, wrap and proof of a note and of a file, and
-the changed ids, kinds, keys and key versions that must not open them.
+the changed ids, kinds, keys and key versions that must not open them. `send-v2.json` pins format 2:
+the Argon2id output, the proof, the payload key, the seals, the wrap, the file and the link.
 
 ## `opaque1`: OPAQUE configuration
 
@@ -3659,6 +4124,17 @@ mounted secret. Secrets the server must read are sealed as
 aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"token-signing-key"`,
 `"smtp-password"`.
 
+One key is derived from `server.key` and stored nowhere, so every replica has the same: the one that
+signs what the **connector page** (`/kem/v1/webauthn`, where the extension and the app run a passkey
+ceremony) may make a credential from. It is a P-256 key whose private scalar is
+`HMAC-SHA-256(server.key, "kemlock/v1/connector-signing-key")`, hashed with SHA-256 again while it
+is not a valid scalar. The server writes the creation options as bare JSON with `timeout` and
+`expiresAt` (Unix seconds, five minutes ahead) and signs `"kemlock/v1/webauthn-create-options\n" ‖`
+those bytes with ECDSA P-256 and SHA-256 (`r ‖ s`, 64 bytes), handing out both, base64url, as
+`connector`. The page carries the public key (the uncompressed point) and makes a credential only
+from options whose signature verifies and that have not run out, allowing ten minutes for a fast
+device clock.
+
 Secrets that belong to one account (its TOTP seed, the sealed lists and settings of its email
 and security-key methods, any stored YubiKey or Duo row that is kept but never used, and its
 recovery code) are sealed under the purpose
@@ -3670,6 +4146,16 @@ used for a sign-in (the TOTP seed) or written again (the other methods and the r
 short-lived states handed to a client (login states, challenges, setup and prompt states) keep a
 bare purpose: each carries its own expiry and the account it is for.
 
+The password records, wrapped vault keys and sealed copies of Secret Keys are kept sealed in their
+columns: `opaque_record`, `opaque2_record`, `wrapped_root_key` and `sealed_secret_key` of `users`,
+and the copies of them in `email_changes`. Each is sealed as above under the purpose
+`"column:<table>.<column>:<account id>"`, so it opens in no other row or column. The stored value is
+the eight bytes `00 4B 4C 53 45 41 4C 31` (a zero, then `KLSEAL1`) followed by the sealed form. A
+value without that marker was written before sealing: it is read as it is, and sealed at the next
+start. An empty value (the wrap of an account with no password) stays empty. A dump of the database
+without `server.key` therefore holds none of them in the clear, apart from what older copies still
+do (`docs/backups.md`).
+
 ## Web vault trust boundary
 
 The web vault splits into two execution contexts: the **page** (React UI, state, and API client)
@@ -3678,12 +4164,13 @@ and a dedicated module Web Worker (`web/src/crypto/worker.ts`) that owns `kemloc
 two talk only through typed, sequential `postMessage` requests (`web/src/crypto/protocol.ts`,
 `Ops` in `web/src/crypto/types.ts`), served one at a time.
 
-Every long-lived secret lives inside the worker and never enters the page's JavaScript heap:
+The vault's own code keeps every long-lived secret inside the worker, out of the page's
+JavaScript heap (what that does and doesn't stop is below):
 
 - **In WebAssembly memory (`Session`)**: the unlocked account's root key, user key, `item-wrap`
   key, private `kx1` and signing keys (`sig1` / `sig2`), opened space and collection keys, any
-  pending rotation keys, and temporary secrets (Argon2id master keys, 2SKD secret keys, OPAQUE
-  exchange states and export keys, one-time device-approval private keys, and opened emergency or
+  pending or just replaced rotation keys, the Secret Key, and temporary secrets (Argon2id master
+  keys, OPAQUE exchange states and export keys, one-time device-approval private keys, and opened emergency or
   approved root keys). Temporary secrets cross the boundary only as opaque 32-bit numeric handles
   into the worker's slot table. On `lock`, the worker clears every slot, unlocked key, and pending
   rotation (`Zeroizing` / `ZeroizeOnDrop`), frees the WebAssembly instance, and starts a fresh
@@ -3695,6 +4182,12 @@ Every long-lived secret lives inside the worker and never enters the page's Java
   inside the worker cannot export their raw key bytes; when sealing a device or tab copy of the
   root key, the root key bytes pass from WebAssembly directly into WebCrypto `AES-GCM` inside the
   worker and are zeroed in a `finally` block.
+- **The copy that survives a reload** of an open tab is sealed twice: by the worker under the tab's
+  reload key, then by the page (`web/src/app/reloadShare.ts`) as `nonce (12) ‖ AES-256-GCM(k, ..)`
+  with `k = HKDF-SHA256(share, salt empty, info "kemlock/v1/reload-share")`. The share is 32 random
+  bytes that only the server and the open page hold (`/kem/v1/session/reload-share`): the server
+  keeps it for three minutes, hands it out once and drops it at sign-out, the page renews it and
+  drops it at lock. So the files of a browser closed with the vault open stop opening it.
 - **Errors and passwords**: failures crossing out of the worker are reduced to three opaque codes
   (`locked`, `invalid`, `unavailable`), never internal panic strings or cryptographic details.
   Passwords passed as `Uint8Array` are transferred (`ArrayBuffer` transfer) to the worker and
@@ -3702,19 +4195,22 @@ Every long-lived secret lives inside the worker and never enters the page's Java
 
 ### What the page may ask the worker for
 
-- **Sign-in, registration and unlock**: derive Argon2id master keys as handles (within the bounds
-  the server enforces: 16 MiB–1 GiB memory, 2–10 iterations, 1–16 lanes, 16–64 byte salt) and 2SKD
-  auth secrets; run OPAQUE registration and login exchanges; create, unlock, and rewrap accounts
-  (v1 and 2SKD v2); wrap and open the root key with passkey PRF, Recovery Kit pieces,
-  device-approval boxes, or the browser's non-extractable device/tab AES-GCM keys; and mint DPoP
-  proofs (`typ: dpop+jwt`, `alg: ES256`) for API requests.
+- **Sign-in, registration and unlock**: derive Argon2id master keys as handles (at least 64 MiB,
+  3 passes and 4 lanes, at most 1 GiB, 10 passes and 16 lanes, 16–64 byte salt) and 2SKD auth
+  secrets; run OPAQUE registration and login exchanges; create accounts, with a Secret Key; unlock
+  and rewrap accounts of every form; seal and open the copy of the Secret Key for the person's
+  other devices; wrap and open the root key with passkey PRF and the Secret Key, Recovery
+  Kit pieces, device-approval boxes, or the browser's non-extractable device/tab AES-GCM keys; and
+  mint DPoP proofs (`typ: dpop+jwt`, `alg: ES256`) for API requests. The Secret Key is a handle
+  too; it leaves as formatted text only for the sheet and the person's own storage of it.
 - **Items, Sends and local browser state**: seal and open personal vault items (`kem1`), space
   items under opened collection keys, encrypted space/collection/group names and space security
   reports, Sends (payloads, metadata, `KMA1` files, password proofs, and wrapped link keys), and
   label-bound local browser blobs (`sealLocal` / `openLocal`, such as space chain anchors and
   pins). The few secrets shown once to the user—a Send's link key (which belongs in the share
-  URL's `#fragment`), Recovery Kit piece text, a TOTP enrolment secret, and a newly generated 2SKD
-  secret key string—leave WebAssembly only when those operations return them for display.
+  URL's `#fragment`), Recovery Kit piece text, a TOTP enrolment secret, and the Secret Key's text
+  leave WebAssembly only when those operations return them for display. Item JSON is padded
+  ("Padding") in the worker, before it is sealed.
 - **Verification and structured signing**: compute bundle fingerprints; verify bundle
   self-signatures, member confirmations, signed key boxes, manifests, and item writes; and produce
   signed canonical manifests, signed item-write statements rebuilt from structured fields, and
@@ -3723,11 +4219,14 @@ Every long-lived secret lives inside the worker and never enters the page's Java
   during this unlock (`verifySpaceChain`), record the user's first-contact fingerprint approval
   (`acceptFirstContact`), open space and collection keys through the verified chain
   (`openChainKey`), and build signed chain records (`newChainedSpace`, `buildChainRecords`,
-  `buildKeyReplacement`, `buildReseal`) from the worker's verified chain state.
+  `buildKeyReplacement`, `buildReseal`, `buildRekey`) from the worker's verified chain state.
 - **Rotation and sharing**: stage, commit, or abort a root-key rotation (re-sealing items, Sends,
-  local blobs, wraps, and recovery/emergency boxes under the pending key), seal the root key for
-  device approval, emergency access, or account recovery, and open a released emergency root key
-  behind a handle to read the grantor's personal items.
+  local blobs, wraps, the Secret Key's copy, and recovery/emergency boxes under the pending key).
+  After a commit the worker keeps the replaced private `kx1` and signing keys, until lock or until
+  told to forget them: they open the space keys still sealed to the old bundle, and the old signing
+  key signs the `rekey` record that moves each space to the new one, and the new one cosigns it.
+  Seal the root key for device approval, emergency access, or account recovery, and open a released
+  emergency root key behind a handle to read the grantor's personal items.
 
 ### What the worker never does
 
@@ -3769,14 +4268,22 @@ Every long-lived secret lives inside the worker and never enters the page's Java
     verified in that session, and `rotationStartWithSuite` refuses downgrading a `sig2` account
     back to `sig1`.
 
-**What the worker boundary does and does not stop.** Keeping keys in the worker prevents a bug or
-script in the page from exfiltrating raw long-lived keys for offline decryption after the session
-ends, forging arbitrary signatures outside the structured formats, or bypassing chain verification
-and read-only rules. It does **not** make an unlocked page safe against XSS on its own: script
-running in the page can still call the worker's legitimate API to read decrypted items or ask the
-worker to seal the root key where out-of-band fingerprint or phrase comparison happens in the UI
-(see "Root key boxes" above). Preventing untrusted script execution in the page is therefore the
-role of the browser delivery controls below.
+**What the worker boundary does and does not stop.** The worker limits accidents and leaks: a bug
+in the page can't print a key, and keys don't linger in the page's memory. It is
+**not** a barrier against hostile script running in the vault's origin. Such script can call
+everything the worker offers, so it reads decrypted items, and it can use what the origin keeps in
+IndexedDB and `sessionStorage` without the worker: the non-extractable keys there can't be exported,
+but any script of the origin can use them to decrypt the sealed device or tab copy of the root key.
+It can then take the root key away. Keeping untrusted script out is the job of the delivery controls
+below, and replacing the vault key is what to do after a script did run.
+
+**The server serves the web vault's code.** Every time the web vault opens, the browser runs what
+the server sends. A server that was taken over, or whoever runs it, can send code that records the
+password and reads the vault, and nothing above stops that: the headers come from the same server.
+The end-to-end encryption protects against a hostile server only for the app and the browser
+extension, which are installed once and don't take code from the server. Someone who doesn't trust
+the server, or the machine it runs on, should use those, and never type the master password into the
+web vault.
 
 ### What CSP, Trusted Types and response headers protect
 
@@ -3828,9 +4335,9 @@ role of the browser delivery controls below.
 
 ## Test vectors
 
-`test-vectors/` holds one JSON file per format, generated by `cargo run -p kemlock-crypto --bin
-kemlock-vectors` from fixed seeds, and checked by CI to regenerate byte for byte. Each file carries
+`test-vectors/` holds one JSON file per format, generated by `cargo run -p kemlock-crypto
+--features vectors --bin kemlock-vectors` from fixed seeds, and checked by CI to regenerate byte for byte. Each file carries
 its format version and a description, and `SHA256SUMS` lists them. The folder is CC0-1.0 so any
 client may copy it.
 
-Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key) and `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).
+Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key), `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give), `prf-wrap-v2.json` (the passkey wrap, version 2), `secret-key-copy.json` (the sealed copy of the Secret Key) and `send-v2.json` (Sends with a password, format 2); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).

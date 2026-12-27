@@ -13,6 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use kemlock_api_kem::dto::SignInLinksResponse;
 use kemlock_api_kem::dto::decode;
 use kemlock_api_kem::extract::{Body, DPOP_NONCE};
 use kemlock_api_kem::problem::rate_limited;
@@ -28,9 +29,10 @@ use kemlock_app::admin::{
 };
 use kemlock_app::admin::{AdminEvent, Missing};
 use kemlock_app::b64url;
-use kemlock_app::notices::{Notice, TwoStepRecoveredNotice};
-use kemlock_app::ports::TokenSigner;
+use kemlock_app::notices::{Notice, SecurityChange, SecurityChangeNotice, TwoStepRecoveredNotice};
+use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_app::spaces::SpaceRepo;
+use kemlock_app::sso::{SignInLinks, provider_of};
 use kemlock_app::sso::{SsoRepos, TxtLookup};
 use kemlock_domain::{CustomFieldId, FieldType, Owner, SpaceId, UserId};
 use serde::Deserialize;
@@ -205,12 +207,33 @@ where
 
     /// `GET /admin/v1/me`: the caller is an admin (anyone else gets 403), and how long a step-up
     /// token lasts.
-    async fn me(caller: Caller) -> Result<Json<MeResponse>, ApiError> {
+    async fn me(State(env): State<Self>, caller: Caller) -> Result<Json<MeResponse>, ApiError> {
+        let password_step_up = !env.api.holds_strong_factor(caller.actor.user).await?
+            && UserRepo::by_id(&env.api.store, caller.actor.user)
+                .await
+                .map_err(kemlock_app::AppError::from)?
+                .is_some_and(|user| user.opaque_record.is_some());
         json_ok(MeResponse {
             user_id: caller.actor.user.0,
             device_id: caller.actor.device.0,
             step_up_ttl_seconds: kemlock_app::admin::step_up::TOKEN_TTL.whole_seconds(),
+            password_step_up,
         })
+    }
+
+    /// Refuses the password as a step-up for an account that has a stronger second step.
+    async fn password_may_step_up(env: &Self, caller: &Caller) -> Result<(), ApiError> {
+        if env.api.holds_strong_factor(caller.actor.user).await? {
+            return Err(ApiError(
+                Problem::new(
+                    StatusCode::FORBIDDEN,
+                    "step-up-needs-second-step",
+                    "Use your second step",
+                )
+                .detail("confirm with your authenticator app, security key or passkey"),
+            ));
+        }
+        Ok(())
     }
 
     /// `POST /admin/v1/step-up/password/start`: the first message of the admin's own OPAQUE login,
@@ -227,6 +250,7 @@ where
             .sign_in
             .check(&ip_key(caller.ip), now)
             .map_err(rate_limited)?;
+        Self::password_may_step_up(&env, &caller).await?;
         let message = decode("request", &request.request)?;
         // Each start answered is a guess at the password until a right one follows, as at sign-in,
         // and counts for the address it came from.
@@ -252,6 +276,8 @@ where
         body: Body,
     ) -> Result<Json<StepUpResponse>, ApiError> {
         let request: StepUpFinishRequest = body.json()?;
+        // Asked again: a second step may have been turned on since the start.
+        Self::password_may_step_up(&env, &caller).await?;
         let now = env.now();
         let account = format!("stepup:{}", caller.actor.user);
         // Reserved before the password is looked at, so parallel guesses can't all pass the limit.
@@ -517,6 +543,97 @@ where
                     to: target.email,
                     at: env.api.crypto.now(),
                     by_admin: true,
+                }))
+                .await;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    fn sign_in_links(&self) -> SignInLinks<So, S, S> {
+        SignInLinks {
+            repos: self.rt.sso.clone(),
+            devices: self.api.store.clone(),
+            tokens: self.api.store.clone(),
+        }
+    }
+
+    /// `GET /admin/v1/users/{id}/sign-in-links`: the providers that sign in to the account.
+    async fn user_sign_in_links(
+        State(env): State<Self>,
+        _caller: Caller,
+        Path(id): Path<String>,
+    ) -> Result<Json<SignInLinksResponse>, ApiError> {
+        let links = env.sign_in_links();
+        let user = UserId(uuid(&id)?);
+        let listed = (links.list(user).await?, links.removed(user).await?);
+        json_ok(listed.into())
+    }
+
+    /// `DELETE /admin/v1/users/{id}/sign-in-links/{link}`: removes a link and signs out what it
+    /// signed in.
+    async fn user_sign_in_link_remove(
+        State(env): State<Self>,
+        writer: Writer,
+        Path((id, link)): Path<(String, String)>,
+    ) -> Result<StatusCode, ApiError> {
+        let user = UserId(uuid(&id)?);
+        let links = env.sign_in_links();
+        let provider = provider_of(&links.find(user, &link).await?.issuer);
+        links.remove(user, &link, env.api.crypto.now()).await?;
+        env.audit()
+            .record(
+                &writer.actor,
+                Some(writer.ip),
+                "admin.user.sign_in_link_removed",
+                Some(user.to_string()),
+                "removed a single sign-on link from an account",
+            )
+            .await;
+        env.api.hub.wake(Owner::User(user));
+        // The owner is told. The removal has happened, so nothing here fails the call.
+        if let Ok(Some(target)) = env.api.store.by_id(user).await {
+            env.api
+                .hub
+                .notices()
+                .send(Notice::SecurityChange(SecurityChangeNotice {
+                    to: target.email,
+                    at: env.api.crypto.now(),
+                    change: SecurityChange::SignInRemoved { provider },
+                }))
+                .await;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    /// `DELETE /admin/v1/users/{id}/sign-in-links/removed/{link}`: lets a removed link be made
+    /// again, at the next sign-in with it: for an owner who can't sign in to allow it.
+    async fn user_sign_in_link_allow(
+        State(env): State<Self>,
+        writer: Writer,
+        Path((id, link)): Path<(String, String)>,
+    ) -> Result<StatusCode, ApiError> {
+        let user = UserId(uuid(&id)?);
+        let links = env.sign_in_links();
+        let provider = provider_of(&links.find_removed(user, &link).await?.issuer);
+        links.allow_again(user, &link).await?;
+        env.audit()
+            .record(
+                &writer.actor,
+                Some(writer.ip),
+                "admin.user.sign_in_link_allowed",
+                Some(user.to_string()),
+                "allowed a removed single sign-on link of an account again",
+            )
+            .await;
+        // The owner is told. It is allowed already, so nothing here fails the call.
+        if let Ok(Some(target)) = env.api.store.by_id(user).await {
+            env.api
+                .hub
+                .notices()
+                .send(Notice::SecurityChange(SecurityChangeNotice {
+                    to: target.email,
+                    at: env.api.crypto.now(),
+                    change: SecurityChange::SignInAllowed { provider },
                 }))
                 .await;
         }
@@ -1360,6 +1477,18 @@ where
         .route("/admin/v1/users", get(h!(users_list)))
         .route("/admin/v1/users/{id}", delete(h!(user_delete)))
         .route("/admin/v1/users/{id}/sign-out", post(h!(user_sign_out)))
+        .route(
+            "/admin/v1/users/{id}/sign-in-links",
+            get(h!(user_sign_in_links)),
+        )
+        .route(
+            "/admin/v1/users/{id}/sign-in-links/{link}",
+            delete(h!(user_sign_in_link_remove)),
+        )
+        .route(
+            "/admin/v1/users/{id}/sign-in-links/removed/{link}",
+            delete(h!(user_sign_in_link_allow)),
+        )
         .route("/admin/v1/users/{id}/disable", post(h!(user_disable)))
         .route("/admin/v1/users/{id}/enable", post(h!(user_enable)))
         .route("/admin/v1/users/{id}/allow", post(h!(user_allow)))

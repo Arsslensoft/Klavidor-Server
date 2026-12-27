@@ -561,6 +561,19 @@ async fn two_factor(store: &SqlStore) {
         TwoFactorRepo::list(store, owner.id).await.expect("list"),
         vec![enabled.clone(), webauthn.clone()]
     );
+    // Turning a method on writes its date with it.
+    let confirmed = TwoFactor {
+        created_at: datetime!(2026-01-04 03:04:05 UTC),
+        ..enabled.clone()
+    };
+    assert_eq!(
+        TwoFactorRepo::replace_if_sealed(store, &enabled.sealed_secret, &confirmed).await,
+        Ok(true)
+    );
+    assert_eq!(
+        TwoFactorRepo::list(store, owner.id).await.expect("list"),
+        vec![confirmed, webauthn.clone()]
+    );
 
     // A TOTP step is accepted once, and only if it is newer than the last one accepted.
     let accept = |step: u64| TwoFactorRepo::accept_totp_step(store, owner.id, step);

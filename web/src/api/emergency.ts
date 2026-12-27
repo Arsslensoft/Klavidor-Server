@@ -1,6 +1,6 @@
 // Emergency access (crates/kemlock-api-kem/src/routes/emergency.rs): a contact the account's owner
 // names, the wait before they can ask, and the root key sealed to their kx1 key.
-import type { Api } from './client';
+import { type Api, KEYED_CALL_MS } from './client';
 import type { Proof } from './twoStep';
 
 export type EmergencyKind = 'view' | 'takeover';
@@ -95,6 +95,7 @@ export function createEmergencyApi(http: Http) {
         method: 'POST',
         path: `${grants}/${id}/confirm`,
         body: keyVersion === undefined ? { sealedKey } : { sealedKey, keyVersion },
+        timeoutMs: KEYED_CALL_MS,
       }),
     initiate: (id: string) => post(id, 'initiate'),
     /** Skips the wait and releases the key at once, so it takes a fresh proof. */

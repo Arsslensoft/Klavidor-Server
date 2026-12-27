@@ -64,6 +64,38 @@ export function mayHaveLanded(error: unknown): boolean {
   return !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
 }
 
+/**
+ * The same for a write that changes the account's keys, password, Secret Key or Recovery Kit, asked
+ * about a request that was sent. Here a 401 says nothing either way: a browser may send a request
+ * again by itself, and what refuses the second copy (the session the first one ended, the proof it
+ * used) is not what became of the first. A renewed session is the same. Only a refusal of the
+ * request itself says nothing was written.
+ */
+export function keysMayHaveChanged(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  // Too large is refused the same every time, also by a proxy that says no more than that.
+  if (error.status === 413) return false;
+  return !(error.slug !== 'unknown' && [400, 403, 409, 422, 429].includes(error.status));
+}
+
+/** Such a write was sent, and no answer says for certain whether it was carried out. */
+export class KeyWriteUnknownError extends Error {
+  constructor(cause: unknown) {
+    super('It is not known whether the change was made');
+    this.name = 'KeyWriteUnknownError';
+    this.cause = cause;
+  }
+}
+
+/**
+ * `error`, or {@link KeyWriteUnknownError} where the outcome is open. `account-changed` is open too:
+ * it can answer a second copy of the request itself.
+ */
+export function asKeyWriteError(error: unknown): unknown {
+  const open = keysMayHaveChanged(error) || isApiError(error, 'account-changed');
+  return open ? new KeyWriteUnknownError(error) : error;
+}
+
 /** Whether a request that failed may well get through later: the network, the server, or too many requests, not an answer. */
 export function isPassing(error: unknown): boolean {
   if (error instanceof ApiError) return error.status >= 500 || error.status === 408 || error.status === 429;

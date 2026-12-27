@@ -32,7 +32,8 @@ use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::{Limiter, ip_key};
 use crate::state::{Api, Crypto, Store};
 use axum::body::{Body as HttpBody, BodyDataStream, Bytes};
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -43,13 +44,15 @@ use futures_util::StreamExt;
 use kemlock_app::files::{BlobStore, BodyError, BodySource};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::sends::{
-    AccessSend, CreateSend, CreateSendInput, DeleteSend, GetSend, ListSends, SendPolicies,
-    SendRepo, SendsConfig, SendsError, UpdateSend, UpdateSendInput, UploadSendFile, access_id,
-    parse_access_id,
+    AccessSend, CreateSend, CreateSendInput, DeleteSend, GetSend, ListSends, MAX_SEND_PAGE,
+    SEND_READ_BATCH, SendPolicies, SendRepo, SendsConfig, SendsError, UpdateSend, UpdateSendInput,
+    UploadSendFile, access_id, parse_access_id,
 };
 use kemlock_crypto::{kma1, send as format};
-use kemlock_domain::UserId;
-use kemlock_domain::sends::{NewSend, SendFileFormat, SendId, SendKind, SendOptions, SendRecord};
+use kemlock_domain::sends::{
+    NewSend, SendFileFormat, SendFormat, SendId, SendKind, SendOptions, SendRecord,
+};
+use kemlock_domain::{Owner, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::IpAddr;
@@ -102,6 +105,9 @@ pub struct CreateSendRequest {
     pub deletion_at: i64,
     /// The password proof, exactly 32 bytes (base64url); absent for no password.
     pub password: Option<String>,
+    /// How the password is used: 1 (absent) guards the download only; 2 makes it part of the
+    /// content's key as well, and needs `password`. Send it only to a server listing `send-2`.
+    pub format: Option<u8>,
 }
 
 /// `PUT /sends/{id}`: the settings an owner may change. The Send's key, file and view count never
@@ -124,6 +130,11 @@ pub struct UpdateSendRequest {
     /// Takes the password away. Not together with `password`.
     #[serde(default)]
     pub remove_password: bool,
+    /// The format after the change, sent with a password change (with `removePassword`, 1). To
+    /// set, change or remove the password of a format 2 text Send, or to give a text Send a format
+    /// 2 password, send it with the content sealed again in `payload`. A format 2 file Send's
+    /// password can't change (`400 send-password-fixed`).
+    pub format: Option<u8>,
     /// The account's key version the client sealed `meta` and `payload` for. A change for a version
     /// that is no longer the account's is refused with `409 key-version-stale`; absent (an old
     /// client) is accepted without the check.
@@ -152,6 +163,8 @@ pub struct SendDto {
     pub payload: String,
     pub file: Option<SendFileDto>,
     pub has_password: bool,
+    /// 2 when the password is part of the content's key; 1 otherwise.
+    pub format: u8,
     pub max_access: Option<u32>,
     pub access_count: u32,
     pub hide_email: bool,
@@ -183,6 +196,7 @@ impl SendDto {
                 ready: f.ready,
             }),
             has_password: send.has_password(),
+            format: send.format().number(),
             max_access: send.max_access,
             access_count: send.access_count,
             hide_email: send.hide_email,
@@ -194,6 +208,22 @@ impl SendDto {
             upload_url: None,
         }
     }
+}
+
+/// `?limit=<1..100>` asks for one page, `&after=<id>` for the page that follows.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListQuery {
+    limit: Option<u32>,
+    after: Option<Uuid>,
+}
+
+/// One page of the list, in the order of the Sends' ids.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendPageDto {
+    pub sends: Vec<SendDto>,
+    /// What to pass as `after` for the next page; `null` on the last one.
+    pub next: Option<Uuid>,
 }
 
 /// The optional body of an access: a password proof.
@@ -213,6 +243,9 @@ pub struct AccessDto {
     pub kind: String,
     /// The note, or the file's name and size, sealed under the Send's key (base64url).
     pub payload: String,
+    /// 2 when the content's key is made from the password too. A recipient takes the format from
+    /// the link, and uses this only to notice a link that is incomplete.
+    pub format: u8,
     /// A file Send's size in bytes; `POST …/file` streams them.
     pub file_size: Option<u64>,
     pub expires_at: Option<i64>,
@@ -240,18 +273,26 @@ fn problem(config: &SendsConfig, error: SendsError) -> Problem {
             "A policy of one of your spaces forbids this",
         )
         .detail(detail),
-        SendsError::PasswordRequired => Problem::new(
+        SendsError::PasswordRequired(format) => Problem::new(
             StatusCode::UNAUTHORIZED,
             "send-password-required",
             "This Send needs a password",
         )
+        .with("format", json!(format.number()))
         .header(header::WWW_AUTHENTICATE, "KemlockSend"),
-        SendsError::WrongPassword => Problem::new(
+        SendsError::WrongPassword(format) => Problem::new(
             StatusCode::UNAUTHORIZED,
             "send-wrong-password",
             "The password is wrong",
         )
+        .with("format", json!(format.number()))
         .header(header::WWW_AUTHENTICATE, "KemlockSend"),
+        SendsError::PasswordFixed => Problem::new(
+            StatusCode::BAD_REQUEST,
+            "send-password-fixed",
+            "This file Send's password can't change",
+        )
+        .detail("make a new Send instead"),
         SendsError::Duplicate => Problem::new(
             StatusCode::CONFLICT,
             "already-exists",
@@ -379,6 +420,15 @@ fn sealed_key_part(text: &str) -> Result<Vec<u8>, Problem> {
         )));
     }
     Ok(bytes)
+}
+
+fn format_part(format: Option<u8>) -> Result<Option<SendFormat>, Problem> {
+    format
+        .map(|number| {
+            SendFormat::from_number(number)
+                .ok_or_else(|| Problem::bad_request("format must be 1 or 2"))
+        })
+        .transpose()
 }
 
 /// A password proof: the 32 bytes of the client's Argon2id.
@@ -804,6 +854,30 @@ where
             )?,
         };
         let password_proof = request.password.as_deref().map(proof_part).transpose()?;
+        let format = format_part(request.format)?.unwrap_or_default();
+        let sealed = (new.meta.len() + new.payload.len()) as u64;
+        let (vault, file_bytes) = match new.file {
+            Some((size, _)) => (0, sealed.saturating_add(size)),
+            None => (sealed, 0),
+        };
+        let _turn = crate::limits::gate(authed.actor.user).await;
+        // A Send that is stored already, asked for again after a lost answer, adds nothing.
+        let repeated = !sends
+            .list()
+            .load(&authed.actor, &[new.id])
+            .await
+            .map_err(|e| sends.problem(e))?
+            .is_empty();
+        if !repeated {
+            crate::limits::check_new_send(
+                &sends.0.api.store,
+                &sends.0.api.live,
+                authed.actor.user,
+                vault,
+                file_bytes,
+            )
+            .await?;
+        }
         let send = sends
             .create()
             .execute(
@@ -811,6 +885,7 @@ where
                 CreateSendInput {
                     send: new,
                     password_proof,
+                    format,
                 },
             )
             .await
@@ -827,17 +902,54 @@ where
         Ok(response)
     }
 
-    /// `GET /kem/v1/sends`.
+    /// `GET /kem/v1/sends`: every Send, newest first, or with `limit` one page of them.
     pub(crate) async fn handle_list(
         State(sends): State<Self>,
         SendAuthed(authed): SendAuthed,
-    ) -> Result<Json<Vec<SendDto>>, Problem> {
-        let listed = sends
-            .list()
-            .execute(&authed.actor)
-            .await
-            .map_err(|e| sends.problem(e))?;
-        Ok(Json(listed.iter().map(SendDto::of).collect()))
+        query: Result<Query<ListQuery>, QueryRejection>,
+    ) -> Result<Response, Problem> {
+        let Query(query) = query.map_err(|e| Problem::bad_request(e.body_text()))?;
+        let actor = authed.actor;
+        if let Some(limit) = query.limit {
+            if !(1..=MAX_SEND_PAGE).contains(&limit) {
+                return Err(Problem::bad_request("limit is an integer from 1 to 100"));
+            }
+            let page = sends
+                .list()
+                .page(&actor, query.after.map(SendId), limit)
+                .await
+                .map_err(|e| sends.problem(e))?;
+            return Ok(Json(SendPageDto {
+                sends: page.sends.iter().map(SendDto::of).collect(),
+                next: page.next.map(|id| id.0),
+            })
+            .into_response());
+        }
+        // Read and written a few at a time: all of an account's Sends at once can be very large.
+        let list = sends.list();
+        let ids = list.ids(&actor).await.map_err(|e| sends.problem(e))?;
+        let state = (Arc::new(list), Arc::new(actor), ids, 0);
+        Ok(crate::stream::json_list(
+            "[".to_owned(),
+            "]",
+            state,
+            |(list, actor, ids, done)| async move {
+                if done >= ids.len() {
+                    return Ok(None);
+                }
+                let end = ids.len().min(done + SEND_READ_BATCH);
+                let found = list
+                    .load(&actor, &ids[done..end])
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                let elements = found
+                    .iter()
+                    .map(|send| serde_json::to_string(&SendDto::of(send)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                Ok(Some((elements, (list, actor, ids, end))))
+            },
+        ))
     }
 
     /// `GET /kem/v1/sends/{id}`.
@@ -892,11 +1004,29 @@ where
                 request.deletion_at,
             )?,
             password_proof,
+            format: format_part(request.format)?,
         };
         let id = parse_id(&id)?;
         sends
             .refuse_change_to_copy(view, authed.actor.user, id)
             .await?;
+        let stored = sends
+            .list()
+            .load(&authed.actor, &[id])
+            .await
+            .map_err(|e| sends.problem(e))?;
+        if let Some(stored) = stored.first() {
+            let kept = input.payload.as_ref().unwrap_or(&stored.payload);
+            let grown = ((input.meta.len() + kept.len()) as u64)
+                .saturating_sub((stored.meta.len() + stored.payload.len()) as u64);
+            crate::limits::check_growth(
+                &sends.0.api.store,
+                &sends.0.api.live,
+                Owner::User(authed.actor.user),
+                grown,
+            )
+            .await?;
+        }
         let send = sends
             .update()
             .execute_at(&authed.actor, id, input, request.key_version)
@@ -939,6 +1069,7 @@ where
             .refuse_change_to_copy(view, authed.actor.user, id)
             .await?;
         let length = content_length(&headers)?;
+        crate::limits::server_has_room(&sends.0.api.live)?;
         let mut source = RequestBody(body.into_data_stream());
         let send = sends
             .upload()
@@ -971,6 +1102,7 @@ where
             id: access_id,
             kind: opened.kind.as_str().to_owned(),
             payload: b64(&opened.payload),
+            format: opened.format.number(),
             file_size: opened.file_size,
             expires_at: opened.expires_at.map(OffsetDateTime::unix_timestamp),
             deletion_at: opened.deletion_at.unix_timestamp(),
@@ -1096,7 +1228,11 @@ fn doc_create() {}
 #[utoipa::path(
     get, path = "/kem/v1/sends", tag = "sends",
     security(("dpop" = [])),
-    responses((status = 200, description = "The account's Sends, newest first", body = Vec<SendDto>))
+    params(
+        ("limit" = Option<u32>, Query, description = "1 to 100: answer one page, a `SendPageDto`, ordered by id"),
+        ("after" = Option<String>, Query, description = "With `limit`: the `next` of the page before"),
+    ),
+    responses((status = 200, description = "The account's Sends, newest first; with `limit`, `{sends, next}`", body = Vec<SendDto>))
 )]
 #[allow(dead_code)]
 fn doc_list() {}
@@ -1120,6 +1256,7 @@ fn doc_get() {}
     request_body = UpdateSendRequest,
     responses(
         (status = 200, description = "Changed", body = SendDto),
+        (status = 400, description = "`send-password-fixed`: a format 2 file Send's password can't be set, changed or removed. `invalid-request` otherwise", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the sealed key (create) or `keyVersion` (edit) is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "A policy of one of the owner's spaces forbids it", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "No such Send of this account", body = ProblemDoc, content_type = "application/problem+json"),
@@ -1207,6 +1344,7 @@ fn doc_download() {}
         UpdateSendRequest,
         SendFileDto,
         SendDto,
+        SendPageDto,
         AccessRequest,
         AccessDto
     ))
@@ -1265,10 +1403,14 @@ mod tests {
         let status = |e| problem(&config, e).status;
         assert_eq!(status(SendsError::NotFound), StatusCode::NOT_FOUND);
         assert_eq!(
-            status(SendsError::PasswordRequired),
+            status(SendsError::PasswordRequired(SendFormat::V1)),
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(status(SendsError::WrongPassword), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status(SendsError::WrongPassword(SendFormat::V2)),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status(SendsError::PasswordFixed), StatusCode::BAD_REQUEST);
         assert_eq!(status(SendsError::Policy("no")), StatusCode::FORBIDDEN);
         assert_eq!(status(SendsError::TooLarge), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(status(SendsError::AlreadyUploaded), StatusCode::CONFLICT);
@@ -1281,8 +1423,9 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         // A wrong password and a missing one carry a challenge, and the 500 hides its cause.
-        let required = problem(&config, SendsError::PasswordRequired);
+        let required = problem(&config, SendsError::PasswordRequired(SendFormat::V2));
         assert_eq!(required.headers.len(), 1);
+        assert_eq!(required.to_json()["format"], 2);
         let hidden = problem(&config, SendsError::Blob("/var/data/ab/cd".to_owned()));
         assert!(!hidden.to_json().to_string().contains("/var/data"));
     }

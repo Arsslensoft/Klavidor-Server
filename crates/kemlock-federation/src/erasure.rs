@@ -53,6 +53,8 @@ pub(crate) enum Taken {
     TooLarge,
     /// This hour's bytes of files from it are used up: it goes on later.
     Paused,
+    /// It holds files there is no room for here.
+    NoRoom,
 }
 
 /// What a replica answers when the vault's account lives on it (it is not a copy), so that no
@@ -293,7 +295,9 @@ impl<S: FedStore> Replica<S> {
         let files = self
             .copy_blobs(channel, peer, vault, until, MAX_FETCH, true)
             .await?;
-        Ok(if files.paused {
+        Ok(if files.no_room > 0 {
+            Taken::NoRoom
+        } else if files.paused {
             Taken::Paused
         } else if files.unfinished && Instant::now() >= until {
             Taken::Later
@@ -495,6 +499,7 @@ impl<S: FedStore> Replica<S> {
                 let why = match taken {
                     Taken::TooLarge => Kept::TooLarge,
                     Taken::Paused => Kept::Paused,
+                    Taken::NoRoom => Kept::NoRoom,
                     _ => Kept::Unsynced,
                 };
                 self.notes().kept.insert((peer, vault), why);

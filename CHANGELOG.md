@@ -10,6 +10,50 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Upgrading
+
+**Update the app and the browser extension on every device before the server** when an account has a
+Secret Key: app 0.2.2 and extension 0.12.13, and older ones, refuse to sign in to this server. Devices
+that are already signed in keep working. See "Upgrading" in
+[the self-hosting guide](docs/self-hosting.md#upgrading).
+
+### Added
+
+- **A Secret Key for every new account.** It opens the vault together with the master password and is on
+  the Emergency Sheet. Existing accounts can add one on the Security page.
+- **Replacing the vault key covers the whole account:** shared spaces, copies on paired servers, passkeys,
+  the Recovery Kit and, if wanted, a new Secret Key. Afterwards the page says what is left to do.
+- **The server key can live apart from the data,** in a file or a container secret, and can be replaced
+  with one command. See [the self-hosting guide](docs/self-hosting.md) and [docs/backups.md](docs/backups.md).
+- **Backups can be encrypted to a Klavidor backup key** as well as to an age key.
+- **Releases sign the web vault,** so that the extension can compare what a server serves with what was
+  released: [docs/web-integrity.md](docs/web-integrity.md).
+- Sign-in links to single sign-on can be listed and removed, by their owner and in the console.
+- Admins can limit how long a sign-in lasts.
+- [What to do after a break-in](docs/incident.md), step by step.
+
+### Changed
+
+- A new master password has to be hard to guess, and key derivation takes at least 64 MiB.
+- A Send's password is part of the key of its content.
+- New accounts and new spaces take signed writes only.
+- Comparing keys asks for groups picked at random. A sign-in on a new device is approved with all five of its words.
+- Approving a sign-in, making the first Recovery Kit, turning the web vault on and removing a single
+  sign-on link ask for a fresh proof. Older apps say the server refused.
+- A removed single sign-on link is not made again until its owner or an administrator allows it,
+  and until then nothing from that provider is linked to the account by email. Where a space requires
+  single sign-on, the only link can't be removed.
+- The server keeps free space on the disk, and limits what one account and one paired server can store.
+- A request that takes too long is answered 504, not 408, and a change of an account's keys runs to its
+  end even when the connection is lost. A sign-in made meanwhile waits for it.
+- Copies of the database that the server makes before an update are deleted after fourteen days.
+- Shared spaces keep showing their items on new devices after a member replaced their vault key: that
+  member's devices sign the spaces' lists again, and other editors' devices do where they couldn't.
+- An item that a browser can't confirm as genuine is kept aside for review instead of shown as usual,
+  and the page offers to keep it.
+- A save, an import or a sync that meets the server's request limit waits for up to 20 seconds, twice at
+  most, and goes on. It failed until now.
+
 ## [0.5.2] - 2026-12-26
 
 A fix release: update from 0.5.1 in place, after a backup, as before any update. When you run paired

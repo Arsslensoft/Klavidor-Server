@@ -10,18 +10,22 @@
 # Environment:
 #   REQUIRED_APPROVALS=1       approvals a pull request needs (the owner bypasses it, see below)
 #   REQUIRE_SIGNED_COMMITS=0   1 also requires signed (GPG or SSH) commits on main
+#   WEB_SIGNING_REVIEWER=iarsslen  who approves a use of the web-signing environment, when it has
+#                              no reviewer yet
 #
 # What it sets:
 #   1. security: private vulnerability reporting, Dependabot alerts and security updates, secret
 #      scanning with push protection;
 #   2. merging: squash only, auto-merge allowed, branches deleted once merged;
-#   3. Actions: a read-only default token, and Actions may approve pull requests (Dependabot's
-#      auto-merge workflow needs that);
-#   4. a ruleset on the default branch: pull request, approval (of the last push too), the required
+#   3. Actions: a read-only default token, and Actions may not approve or open pull requests (no
+#      workflow needs it: Dependabot's auto-merge approves with DEPENDABOT_APPROVE_TOKEN);
+#   4. a ruleset on the default branch: pull request, a code owner's approval (of the last push too), the required
 #      checks (`ci-ok`, `DCO`, the PR title, dependency review, gitleaks and CodeQL), linear history, no
 #      force push, no deletion;
 #   4b. a ruleset on version tags (v1.2.3 and 1.2.3): only admins may create, move or delete one,
 #      so a write token cannot cut a signed release from any commit;
+#   4c. the web-signing environment, which holds the keys that sign the web vault's manifest
+#      (docs/web-integrity.md): only version tags can use it, and a reviewer approves each use;
 #   5. the labels .github/labeler.yml and dependabot.yml use.
 #
 # The ruleset lets repository admins bypass it through a pull request only (never by pushing to
@@ -34,13 +38,14 @@ set -euo pipefail
 repo="Arsslensoft/Klavidor-Server"
 dry=0
 approvals="${REQUIRED_APPROVALS:-1}"
+reviewer="${WEB_SIGNING_REVIEWER:-iarsslen}"
 signed="${REQUIRE_SIGNED_COMMITS:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
     --repo) repo="${2:?--repo needs owner/name}"; shift 2 ;;
-    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "repo-settings: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -109,11 +114,11 @@ api PATCH "repos/$repo" <<'JSON' && ok set || warn "merge settings"
 JSON
 
 # --- 3. Actions --------------------------------------------------------------------------------
-step "Actions: a read-only default token that may approve pull requests"
+step "Actions: a read-only default token that may not approve pull requests"
 api PUT "repos/$repo/actions/permissions/workflow" <<'JSON' && ok set || warn "workflow permissions"
 {
   "default_workflow_permissions": "read",
-  "can_approve_pull_request_reviews": true
+  "can_approve_pull_request_reviews": false
 }
 JSON
 
@@ -141,7 +146,7 @@ ruleset="$(cat <<JSON
       "parameters": {
         "required_approving_review_count": $approvals,
         "dismiss_stale_reviews_on_push": true,
-        "require_code_owner_review": false,
+        "require_code_owner_review": true,
         "require_last_push_approval": true,
         "require_extra_approval_for_unattributed_changes": true,
         "required_review_thread_resolution": true,
@@ -216,6 +221,54 @@ if [ -n "$tag_existing" ]; then
 else
   echo "    creating the ruleset"
   printf '%s' "$tag_ruleset" | api POST "repos/$repo/rulesets" && ok created || warn "tag ruleset creation"
+fi
+
+# --- 4c. The environment that holds the web vault's signing keys -------------------------------
+# release.yml's `web-sign` job runs in it, on version tags only. The reviewers it has already are
+# kept. prevent_self_review stays off: with one maintainer, who pushes the tag approves it.
+step "Environment \"web-signing\": version tags only, with a reviewer"
+reviewers=""
+if [ "$dry" = 0 ]; then
+  reviewers="$(gh api "repos/$repo/environments/web-signing" \
+    --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[] | {type: .type, id: .reviewer.id}] | if length > 0 then tojson else empty end' 2>/dev/null)" || reviewers=""
+  if [ -z "$reviewers" ]; then
+    reviewer_id="$(gh api "users/$reviewer" --jq .id)" && reviewers="[{\"type\": \"User\", \"id\": $reviewer_id}]"
+  fi
+else
+  reviewers="[{\"type\": \"User\", \"id\": \"<id of $reviewer>\"}]"
+fi
+if [ -z "$reviewers" ]; then
+  warn "web-signing environment: no user $reviewer to review it"
+else
+  api PUT "repos/$repo/environments/web-signing" <<JSON && ok set || warn "web-signing environment"
+{
+  "wait_timer": 0,
+  "prevent_self_review": false,
+  "reviewers": $reviewers,
+  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
+}
+JSON
+  # The same tags release.yml starts on. No branch: a run on main cannot read the keys.
+  policies=""
+  if [ "$dry" = 0 ]; then
+    policies="$(gh api "repos/$repo/environments/web-signing/deployment-branch-policies" \
+      --jq '.branch_policies[] | "\(.type // "branch") \(.name)"' 2>/dev/null)" || policies=""
+  fi
+  for pattern in 'v*' '[0-9]*'; do
+    if printf '%s\n' "$policies" | grep -qxF -- "tag $pattern"; then
+      ok "tag policy $pattern is there"
+    else
+      printf '{ "name": "%s", "type": "tag" }' "$pattern" |
+        api POST "repos/$repo/environments/web-signing/deployment-branch-policies" && ok "tag policy $pattern" || warn "tag policy $pattern"
+    fi
+  done
+  # Any other policy lets one more ref use the keys: said, not removed
+  while IFS= read -r policy; do
+    case "$policy" in
+      '' | 'tag v*' | 'tag [0-9]*') ;;
+      *) echo "    WARNING: the web-signing environment can also be used by ${policy%% *} ${policy#* }: remove that policy in the repository's settings" >&2 ;;
+    esac
+  done <<<"$policies"
 fi
 
 # --- 5. Labels ---------------------------------------------------------------------------------

@@ -9,6 +9,8 @@
 //! - the five-minute purge of device-approval requests that expired a day ago
 //!   ([`PurgeApprovals`]);
 //! - the hourly purge of attachments no item names any more;
+//! - the five-minute watch for accounts with many unfinished password sign-ins
+//!   ([`watch_sign_ins_once`]);
 //! - the daily re-check of verified SSO domains: a proof whose DNS record is gone is taken back.
 //!
 //! The leases are released as soon as a run ends, so the next run never waits on one; a replica
@@ -19,8 +21,9 @@ use crate::files::Files;
 use kemlock_app::admin::Audit;
 use kemlock_app::devices::PurgeApprovals;
 use kemlock_app::emergency::ApproveDue;
-use kemlock_app::notices::Notices;
-use kemlock_app::ports::{ItemStore, StoreError};
+use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
+use kemlock_app::ports::{Clock, ItemStore, StoreError, UserRepo};
+use kemlock_app::second_step_guard::{START_CEILING, START_WINDOW_SECS, SecondStepGuard};
 use kemlock_app::sso::{DomainProofs, MISSING_RECORD_GRACE, Rechecked, SsoError};
 use kemlock_crypto::rand;
 use kemlock_notify::mail::AdminMail;
@@ -44,6 +47,10 @@ pub const PURGE_APPROVALS_LEASE: &str = "purge-device-approvals";
 pub const PURGE_FILES_LEASE: &str = "purge-orphan-files";
 /// The lease of the verified-domain re-check.
 pub const RECHECK_DOMAINS_LEASE: &str = "recheck-verified-domains";
+/// The lease of the watch on unfinished sign-ins.
+pub const WATCH_SIGN_INS_LEASE: &str = "watch-sign-in-starts";
+/// How often accounts with many unfinished sign-ins are looked for.
+pub const WATCH_SIGN_INS_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long a replica holds the purge lease: far more than a purge takes, so a crashed holder
 /// is only an obstacle until it lapses.
 const LEASE_TTL: time::Duration = time::Duration::hours(1);
@@ -181,6 +188,67 @@ pub async fn purge_approvals_once(
             }
             .execute()
             .await
+        },
+    )
+    .await
+}
+
+/// One run of the watch on unfinished sign-ins, under its lease: tells the owner of each account
+/// that has many, and the admins, at most once a day. `Ok(Some(n))` is how many it told of.
+pub async fn watch_sign_ins_once(
+    store: &SqlStore,
+    env: &ServerCrypto,
+    notices: &Notices,
+    mail: &AdminMail,
+    holder: &str,
+) -> Result<Option<u64>, JobError> {
+    under_lease(
+        store,
+        WATCH_SIGN_INS_LEASE,
+        holder,
+        SHORT_LEASE_TTL,
+        || async {
+            let now = env.now();
+            let over = store
+                .take_start_alerts(START_CEILING, now.unix_timestamp(), START_WINDOW_SECS)
+                .await?;
+            let audit = Audit {
+                events: store.clone(),
+                users: store.clone(),
+                mail: mail.clone(),
+                clock: env.clone(),
+            };
+            let mut told = 0_u64;
+            for id in over {
+                let Some(user) = UserRepo::by_id(store, id).await? else {
+                    continue;
+                };
+                tracing::warn!(user = %id.0, "many unfinished sign-ins for an account");
+                notices
+                    .send(Notice::SecurityChange(SecurityChangeNotice {
+                        to: user.email.clone(),
+                        at: now,
+                        change: SecurityChange::SignInGuesses,
+                    }))
+                    .await;
+                let summary = format!(
+                    "Many password sign-ins were started for {} in one day and not finished: \
+                     someone may be guessing the password",
+                    user.email.as_str(),
+                );
+                audit
+                    .record_by_server(
+                        "admin.account.sign_in_guesses",
+                        Some(id.0.to_string()),
+                        &summary,
+                    )
+                    .await;
+                told += 1;
+            }
+            store
+                .purge_starts(now.unix_timestamp().saturating_sub(START_WINDOW_SECS))
+                .await?;
+            Ok::<u64, StoreError>(told)
         },
     )
     .await
@@ -349,6 +417,13 @@ pub fn spawn_all(
     let files = Arc::new(files);
     let mut handles = vec![spawn_purge(store.clone())];
 
+    // Each replica prunes the copies of its own data folder, so there is no lease.
+    let s = store.clone();
+    handles.push(spawn_every(FIRST_RUN_AFTER, PURGE_EVERY, move || {
+        let s = s.clone();
+        async move { s.prune_database_copies().await }
+    }));
+
     let (s, e, n, h) = (store.clone(), env.clone(), notices.clone(), holder.clone());
     handles.push(spawn_every(FIRST_RUN_AFTER, APPROVE_DUE_EVERY, move || {
         let (s, e, n, h) = (s.clone(), e.clone(), n.clone(), h.clone());
@@ -371,6 +446,25 @@ pub fn spawn_all(
             async move {
                 let outcome = purge_approvals_once(&s, &e, &h).await;
                 report("approval purge", outcome, "purged expired device approvals");
+            }
+        },
+    ));
+
+    let (s, e, n, h) = (store.clone(), env.clone(), notices.clone(), holder.clone());
+    let mail = admin_mail.clone();
+    handles.push(spawn_every(
+        FIRST_RUN_AFTER,
+        WATCH_SIGN_INS_EVERY,
+        move || {
+            let (s, e, n, h) = (s.clone(), e.clone(), n.clone(), h.clone());
+            let mail = mail.clone();
+            async move {
+                let outcome = watch_sign_ins_once(&s, &e, &n, &mail, &h).await;
+                report(
+                    "sign-in watch",
+                    outcome,
+                    "told owners of accounts with many unfinished sign-ins",
+                );
             }
         },
     ));
@@ -676,6 +770,73 @@ mod tests {
                 .await
                 .expect("runs"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_person_is_mailed_once_about_many_unfinished_sign_ins() {
+        use kemlock_app::notices::{BoxFuture, Outbox};
+        use kemlock_domain::{Email, KdfParams, Role, User};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<Notice>>);
+        impl Outbox for Capture {
+            fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    self.0.lock().expect("lock").push(notice);
+                })
+            }
+        }
+
+        let store = store().await;
+        let env = crypto();
+        let outbox = Arc::new(Capture::default());
+        let notices = Notices::with_outbox(outbox.clone());
+        let now = env.now();
+        let sam = User {
+            id: UserId::random(),
+            email: Email::parse("sam@example.org").expect("email"),
+            name: None,
+            role: Role::User,
+            kdf: KdfParams::new_account([7; 16]),
+            opaque_record: None,
+            wrapped_root_key: Vec::new(),
+            public_bundle: Vec::new(),
+            bundle_signature: Vec::new(),
+            sealed_private_keys: Vec::new(),
+            key_version: 0,
+            security_stamp: uuid::Uuid::new_v4(),
+            created_at: now,
+            updated_at: now,
+        };
+        UserRepo::insert(&store, &sam).await.expect("sam");
+        for _ in 0..=START_CEILING {
+            store
+                .count_start(
+                    "sam@example.org",
+                    Some(sam.id),
+                    now.unix_timestamp(),
+                    START_WINDOW_SECS,
+                )
+                .await
+                .expect("counted");
+        }
+
+        for told in [1, 0] {
+            let run = watch_sign_ins_once(&store, &env, &notices, &AdminMail::default(), "me")
+                .await
+                .expect("runs");
+            assert_eq!(run, Some(told));
+        }
+        let sent = outbox.0.lock().expect("lock");
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Notice::SecurityChange(n)]
+                    if n.to == sam.email && n.change == SecurityChange::SignInGuesses
+            ),
+            "{sent:?}"
         );
     }
 

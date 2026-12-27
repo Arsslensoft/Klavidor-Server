@@ -299,7 +299,9 @@ bucket(b)    = SHA-256("kemlock/v1/fed/bucket" ‖ u8(b) ‖ for each leaf with 
 root         = SHA-256("kemlock/v1/fed/root" ‖ bucket(0) ‖ … ‖ bucket(255))
 ```
 
-The versions of a leaf are the item's head and its siblings, sorted by change key. Equal roots mean
+The versions of a leaf are the item's head and its siblings, sorted by change key, leaving out
+those of a personal vault under a key version older than the account's ("Replacing the vault key");
+an item with none left has no leaf. Equal roots mean
 the vault is in step; otherwise the buckets that differ are asked for as Leaves, the items whose
 digests differ or are missing are fetched, and the merge below decides what to keep. One Leaves answer
 carries at most 16,384 leaves; the buckets are asked for in several requests when they hold more.
@@ -355,8 +357,12 @@ head against older versions until a write that names it in its lineage replaces 
 **Records signed by a replaced key.** A record is checked with the key this server holds for its
 origin. When that fails, it is checked with the keys the origin used before and this server replaced
 (the history a rotation leaves, `past_keys`), and a past key counts only for a record dated up to the
-moment it was replaced plus 300 seconds, so a key that leaks after its replacement can't sign new
-changes. A record that no key of its origin verifies (a revoked or unpaired origin, a forgery, garbage)
+moment it was replaced plus 300 seconds. The date is the signer's own word, so such a record is also
+refused when its number is higher than the newest change held from that origin and it is dated more
+than 300 seconds before that change: a key that leaks after its replacement can't add changes at the
+end of its origin's log. A record that looks old is taken only when a server of the vault's set
+sends it, under the checks that server's own writes meet. Revoke a key that was replaced because it
+leaked: a revoked key verifies nothing. A record that no key of its origin verifies (a revoked or unpaired origin, a forgery, garbage)
 is left out and counted as refused, and the rest of the batch goes on: the cursor moves, so one such
 record can't hold every replica behind it. It is asked for again by a later comparison only when the
 origin's key is simply not known yet.
@@ -392,8 +398,11 @@ record checks, before it applies it:
    the home's records have arrived, and a pull that left such a record compares at once instead of
    waiting for the next round. A record refused for good (the signature doesn't verify, an unsigned
    change for a signed-only owner) is not retried at once, or each visit would fetch it again.
-2. **Without one.** If the receiver holds the owner as **signed-only** (the owner asked for it at that server) the record is refused. A signed record does not set
-   the flag.
+2. **Without one.** If the receiver holds the owner as **signed-only** (it has been so from the
+   start, or the owner asked for it) the record is refused. A signed record does not set the flag.
+   A new account with a version 2 Secret Key and a new chained space are signed-only from the start,
+   and the home publishes their flag like any other, so a replica can't change or delete their items
+   with a write no account signed.
 
 **The flag.** The owner's request for signed writes only (`docs/crypto.md`, "The signed-only flag")
 reaches the replicas as a home record of kind `signed-writes`, deterministic CBOR `{0: 1, 1: owner (17
@@ -439,9 +448,10 @@ change it accepted, as every earlier change of the item in its change log except
 holds as siblings at that moment, and signs it with the record. A version that is in another's
 lineage is **replaced**.
 
-Servers can't merge items, so they keep every version that nothing replaced. Of those, the **head**
-is the one with the highest revision, then the latest HLC time, then the higher origin id, then the
-higher sequence number. (The revision comes first so that a replay of an old revision with a late
+Servers can't merge items, so they keep every version that nothing replaced. A version of a personal
+vault sealed under a key version older than the account's replaces none that isn't, and is not kept
+beside one ("Replacing the vault key"). Of those kept, the **head** is the one with the highest
+revision, then the latest HLC time, then the higher origin id, then the higher sequence number. (The revision comes first so that a replay of an old revision with a late
 clock that leaves the head out of its lineage stays a sibling and never takes the head; two
 concurrent edits of one revision are still ordered by clock. A server that doesn't say
 `x-kemlock-signed-writes1` ranks by clock alone and may pick another head when revisions differ, so
@@ -544,15 +554,15 @@ check, which is why an admin does it, with a step-up token.
 **A space's chain follows with a `fence`.** The new home takes no record of a space's signed chain
 until an Owner's client confirms the move with a `fence` naming this record (docs/crypto.md,
 "`fence`"), one for each epoch the chain is behind, when the Owner asks it to. `/config` gives a
-device the current record as `promotion` and, for a space, the key that verifies it as
-`promotionKey` and the records before it as `earlierPromotions`, oldest first, each with the server
+device the current record as `promotion`, the key that verifies it as `promotionKey` and, for a
+person's vault as for a space, the records before it as `earlierPromotions`, oldest first, each with the server
 it made the home and that server's key. A key a rotation replaced after the record was signed is
 still given, and a revoked one never (docs/crypto.md, "`fence`", "Which key is given").
 
 **Promoting because the old home was broken into.** A promotion moves the vault, not the accounts:
 the old home stays paired, stays a replica, and stays the server that speaks for the accounts that
-began there, so it can still change their keys and devices on the servers that hold copies, through
-any other space it homes. If it can't be trusted any more, unpair it at each server as well.
+began there, their keys and devices among them. A server that was broken into must also be
+unpaired at each server.
 
 **Two homes.** When two admins promote before their servers hear of each other, both are home at
 the same epoch, and each refuses the other's home records. A server told of a second home for the
@@ -738,6 +748,15 @@ vault. A replica leaves out an entry whose item it doesn't hold in that vault, o
 another row (an attachment, or a Send's file) already holds, and never deletes a file another row
 holds when an erasure or an unpairing removes the rows of a vault.
 
+What a peer lists is held to the limits an upload is held to, whichever server is the home. No row is
+added for a file larger than this server takes, for one that would pass the owner's attachment
+limit or storage limit (`KEMLOCK_USER_STORAGE_LIMIT_MIB`) here, or past 1,000 files on an item or
+100,000 in a vault; and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
+at a later visit, or when it is first opened). While this server's disk is under
+`KEMLOCK_STORAGE_FREE_FLOOR_MIB`, no items or files are copied from its peers; copying goes on from
+where it stopped once there is room. Give the servers of a vault the same file, attachment and
+storage limits: a replica with a smaller one lacks the files above it.
+
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the
 Sends of the vault's owner in Send id order, 50 a page and about 1.5 MB at most; only a note, or a
@@ -747,8 +766,10 @@ sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 256 bytes 
 (absent for a note: `{0: blob id, 1: size in bytes, 2: "kma1" or "opaque"}`), 6 password (absent
 when none: `{0: salt, 1: hash}`, 32 bytes each), 7 view limit (absent for none), 8 view count,
 9 hide email, 10 disabled, 11 expires at (absent for none), 12 deletion at, 13 created at, 14
-revised at; times are Unix milliseconds. A receiver checks every length, that a file Send has a
-file and a note has none, and refuses unknown fields.
+revised at, 15 format (2, written only for a Send whose password is part of its content's key);
+times are Unix milliseconds. A receiver checks every length, that a file Send has a
+file and a note has none, and refuses unknown fields. A format 2 Send is listed only to a peer
+whose descriptor lists `x-kemlock-send-format1`: an older one would refuse the page it came in.
 
 **Sends are made at the home.** A new Send is taken only from the vault's current home: one that
 another server in the set introduces is left out, so that a replica can't make Sends in the account's
@@ -765,8 +786,11 @@ larger file gets its row only and is fetched from a peer the first time someone 
 MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
-visit, and the other Sends go on. A row already held takes the larger of the two view counts from any server in the vault's set, so
-a view limit used up at one server stays used up at the others. It takes a newer revision (the
+visit, and the other Sends go on. A row already held takes the larger of the two view counts, so
+a view limit used up at one server stays used up at the others: from any server in the vault's set for
+a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
+came from, and for 7 days after a promotion from a server that was the home, since no other server
+opens it. It takes a newer revision (the
 options and the password, never the owner, key or file) only from the server the copy came from or
 from the vault's current home, which a promotion moves. Any other server's revision, or any
 revision of a Send made here by a server that isn't its home, changes nothing: a server in the
@@ -818,7 +842,17 @@ There is no OPAQUE record, security stamp, role, two-step method or token in it,
 secret is shared, and a copy signs in only with a registered device key
 (`POST /kem/v1/auth/device-key/challenge` and `/verify`). A replica applies a record only when it is
 of the vault's current epoch and signed by its home; a copy never replaces an account that lives on
-the replica (same id or email: refused and logged). A record is applied only for an account that
+the replica (same id or email: refused and logged). A copy that came only through a space (the
+replica does not federate its personal vault) holds no email address there: it is stored with
+`<id>@shared-space-copy.invalid`, whatever address its record names. No answer carries that address,
+the field that would hold it is empty, and no mail is sent to it or names it; clients show the
+person's name. No server takes an address in that domain from a person or from another server. A copy an
+older version stored with the claimed address is given its set-aside one when the server starts,
+before it answers any request. An account an unpaired server's copy became keeps the address it had.
+Where that is a set-aside one, no mail reaches it and no form takes it: once an admin has allowed
+the account, the person signs in by a registered device and sets an address of their own.
+Where an admin looks up or invites an account that is another server's copy, the answer names that
+server (`server` in the lookup, `accountServer` in the invitation). A record is applied only for an account that
 belongs to its vault: the owner of a personal vault, or a confirmed member of a space as the
 replica already knows it (so the home publishes a space's own records before its members'
 accounts), and a copy follows the one server it came from: another home's record for it is
@@ -827,9 +861,12 @@ replica applies the member record it applies that account record again, and a sp
 an account record once more for a member whose latest one is older than the member's first record
 (homes made them in that order before). The home of an account's personal vault speaks for the
 account: it replaces a copy that came in through a space, and a space's home may not publish an
-account whose personal vault the replica federates. The copy's public-key bundle must verify under its own `sig1` key (an account with no
-keys yet has an empty one), as it must where the account lives: a record whose bundle doesn't is
-refused. A stale-epoch record is quarantined like any home-only write.
+account whose personal vault the replica federates. Where the copy came from a server that was
+never the home of that vault, the home's record replaces all of it, keys of a higher version
+included, with the bundle history and everything sealed to the other keys. The copy's public-key
+bundle must name the account and the record's key version and verify under its own `sig1` key (an
+account with no keys yet has an empty one), as it must where the account lives: a record whose
+bundle doesn't is refused. A stale-epoch record is quarantined like any home-only write.
 
 A copy carries at most 64 device registrations: where a server allows an account more, those used
 last go.
@@ -1358,6 +1395,33 @@ the new head's lineage and leaves any other beside it; with no body it drops tho
 below the head's. It refuses once the head has been sent to a peer. For a space's item the caller
 needs edit on its collection, checked again as they are dropped.
 
+`/config` needs no sign-in, so whoever knows the id of an account or a space learns the current
+servers of its vault and, from `earlierPromotions`, its former homes too: their ids, their identity
+keys and when each took over (the time in the signed record). It lists at most 8 earlier records for
+a vault, and one call asks about at most 32 vaults.
+
+### What a device does with a changed server list
+
+The app and the extension keep the list of the servers of the vault, and ask the person before they
+take a new address from it. A changed list is taken from the home the device already knows. A list
+read from a replica never adds a server.
+
+The question names the address the vault syncs with now, the address the vault is said to live at
+when the home moves, and every address the device didn't know. Nothing is sent to a new address
+until the person agrees, and a no leaves the old list as it was. In the app, closing the question or
+locking the vault is a no, and a change said no to is asked about again only after the next unlock.
+The extension keeps the question until it is answered and remembers a no.
+
+The home moves only with a promotion record that is signed by the new home under the identity key
+the device already had for it, names the device's home as the previous one and starts the next
+epoch, or follows from that home through the earlier records. The person is then asked. Where the
+device missed a move in between, so the new home can't be traced back to the one it knows, the
+question says so and tells the person to go on only if they know their server moved. A server that
+comes with another identity key than the one the device has for its address is refused without a
+question, as is a record that names another previous home.
+
+The web vault keeps no such list: it talks only to the server at the address it was opened at.
+
 ## What the console reads beyond the rows
 
 The federation screens of the web vault read more than the peer and vault rows. All of it is under
@@ -1483,6 +1547,64 @@ estimate that falls to nothing once the peer has caught up.
   forgets the markers kept for it.
 
 
+
+## Replacing the vault key
+
+A rotation of an account's root key (`docs/crypto.md`, "Rotating the root key") is made at the home
+of its personal vault, and only there. It is refused (`409 rotation-federated`) on a copy, on a
+server that stopped being the home, and for an account in a space whose home is another server,
+where the space's keys would have to move too.
+
+It reaches the other servers as ordinary records. The member account record carries the new wraps,
+bundle, sealed private keys and key version and overwrites the copy. The re-encrypted items are
+changes like any other, the manifest follows, and each Send's record brings the new wrap of its link
+key. A server that applies a higher key version also deletes what it kept that opens the old root
+key: passkey wraps, Recovery Kit, device copies, emergency and recovery boxes, a pending change of
+address, an answered device approval, and the staged rows and previous keys of a rotation. It also
+ends every session of the account there, in the same transaction: a device signs in again by its
+key. To keep a device from signing in by its key at the other servers, remove it at the home.
+
+What the other servers do meanwhile:
+
+| A server that | |
+| --- | --- |
+| is offline or slow | keeps the old copies until its next pull. The rotation's answer names it (`pendingReplicas`) |
+| accepted a write under the old keys before it got the new ones | sends it on. Nobody can open it, so it is not kept beside a version the current keys open, and the person is told (below) |
+| is promoted to home before it got the new keys | serves the older ones. Nothing it says makes a server that has the new keys take the older ones back: a key version only goes up. It can't be told what it never heard of, so a client keeps the highest key version it has seen and stops when served a lower one |
+| runs an older version (no `x-kemlock-rotation1` in its descriptor) | takes the new account record and items, keeps its own old wraps and the old wraps of Sends, and ranks by revision alone. The plan and the answer say so (`keepsOldCopies`) until it is updated |
+| is hostile | keeps the copies it was given. New keys for the account count only from its home, and a version under the old ones never takes a head here. Unpair it, and change the stored passwords if it was broken into |
+
+**What can't be kept.** A version of the person's vault sealed under an older key version than
+the account's opens for nobody. Where a version the current keys open is held, it never takes the
+head, however it is ranked and whatever it names in its lineage. The vault's home deletes it. A
+server that holds a copy keeps it aside, served to no device, so that the home still gets it, whoever
+visits whom first; a server that had taken both before it got the new keys does this when it gets
+them. What is left is deleted by the daily purge 30 days after it was noted, and not before 30 days
+after the keys were replaced. Its line stays in the change log, so it is not taken again. The purge
+judges by the key version of the account's own row, and deletes nothing of a vault in which nothing
+opens with those keys, or whose account row another server than its home last wrote.
+
+Each is noted once in the event log of the server that holds or gets it (`vault.change_not_kept`,
+with the item, the server that accepted the change and the key version), and for 90 days a sync and
+the rotation plan name them per server (`notKept`). A sync answers with that list even where no item
+changed since the cursor: the cursor of an answer that lists them says up to when. The hash trees
+leave such versions out, so two servers that have the same keys agree whether or not each has
+deleted them yet. A server that runs an older version keeps them, and reports the vault out of step
+until it is updated.
+
+**The same version, other keys.** A server promoted before it got the new keys can have the key
+replaced again, and then two servers hold different keys under one version. A server that is sent
+the other ones keeps what it has, deletes nothing, and writes `federation.account_keys_differ` to
+its event log, once for each version it holds. Before anything else, hand the vault back to the
+server whose keys the person uses (`docs/federation.md`, "Home epochs, promotion and the fence") and
+replace the vault key there once more: the next version is above both, and every server takes it. To
+avoid this, when a home is lost just after a replacement, promote a server that already has the new
+keys.
+
+A server that was taken out of a vault's set is told nothing more, and keeps what it had. An
+administrator's account that began on a server which later handed its vault away is never changed
+by the new home, so its old keys stay there. When such a server may have been broken into, change
+the stored passwords as well as the vault key.
 
 ## Not built yet
 

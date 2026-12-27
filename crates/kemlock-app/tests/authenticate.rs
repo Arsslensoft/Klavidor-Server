@@ -79,6 +79,19 @@ async fn a_changed_security_stamp_ends_every_session() {
 }
 
 #[tokio::test]
+async fn a_disabled_account_is_refused_whatever_its_stamp() {
+    let (world, user, tokens) = signed_in().await;
+    world.store.set_account_disabled(user, true);
+    assert_eq!(
+        world
+            .authenticate()
+            .execute(&tokens.access_token, JKT)
+            .await,
+        Err(AppError::SessionEnded("account-disabled"))
+    );
+}
+
+#[tokio::test]
 async fn a_token_of_a_device_that_was_signed_out_is_refused_at_once() {
     let (world, user, tokens) = signed_in().await;
     let SignedIn::Tokens(other) = sign_in_with(&world, EMAIL, &PASSWORD, device("Laptop"), "jkt-2")

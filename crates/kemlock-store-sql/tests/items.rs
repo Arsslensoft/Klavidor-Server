@@ -802,7 +802,8 @@ async fn a_signed_write_is_kept_with_the_item_and_does_not_set_the_flag() {
             .expect("flag")
     );
 
-    // The signature comes back on a sync, and a newer unsigned write replaces it.
+    // The signature comes back on a sync. An unsigned write is refused as it is written, whatever
+    // was read before it; once the owner takes unsigned writes again it replaces the signature.
     let page = ItemStore::changes_since(&store, &[owner], &VersionVector::new(), 10)
         .await
         .expect("a page");
@@ -811,8 +812,56 @@ async fn a_signed_write_is_kept_with_the_item_and_does_not_set_the_flag() {
             .iter()
             .any(|i| i.id == id && i.signature == Some(signature.clone()))
     );
+    assert_eq!(
+        ItemStore::put(&store, draft(id, owner, Some(1), 2)).await,
+        Err(StoreError::SignatureRequired { item: id })
+    );
+    let beside = ItemId::random();
+    let mut signed = draft(beside, owner, None, 2);
+    signed.signature = Some(signature.clone());
+    assert_eq!(
+        ItemStore::put_batch(&store, vec![signed, draft(id, owner, Some(1), 2)]).await,
+        Err(StoreError::SignatureRequired { item: id })
+    );
+    assert_eq!(ItemStore::get(&store, beside).await, Ok(None));
+    ItemStore::clear_signed_writes(&store, owner)
+        .await
+        .expect("cleared");
     let replaced = put(&store, draft(id, owner, Some(1), 2)).await;
     assert_eq!(replaced.signature, None);
+}
+
+#[tokio::test]
+async fn signed_writes_go_on_only_once_nothing_live_is_unsigned() {
+    let store = memory().await;
+    let writer = kemlock_domain::UserId::random();
+    let owner = kemlock_domain::Owner::User(writer);
+    let id = ItemId::random();
+    put(&store, draft(id, owner, None, 1)).await;
+    assert_eq!(
+        ItemStore::require_signed_writes_once_signed(&store, owner, MADE_AT).await,
+        Ok(1)
+    );
+    assert_eq!(
+        ItemStore::signed_writes_required(&store, owner).await,
+        Ok(false)
+    );
+
+    let mut signed = draft(id, owner, Some(1), 2);
+    signed.signature = Some(kemlock_domain::WriteSignature {
+        writer,
+        key_version: 1,
+        signature: vec![5; kemlock_domain::WriteSignature::SIGNATURE_LEN],
+    });
+    put(&store, signed).await;
+    assert_eq!(
+        ItemStore::require_signed_writes_once_signed(&store, owner, MADE_AT).await,
+        Ok(0)
+    );
+    assert_eq!(
+        ItemStore::signed_writes_required(&store, owner).await,
+        Ok(true)
+    );
 }
 
 #[tokio::test]

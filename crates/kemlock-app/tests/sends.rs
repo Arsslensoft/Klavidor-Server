@@ -20,7 +20,7 @@ use kemlock_app::sends::{
     parse_access_id,
 };
 use kemlock_domain::sends::{
-    NewSend, SendFileFormat, SendId, SendKind, SendLimits, SendOptions, SendRecord,
+    NewSend, SendFileFormat, SendFormat, SendId, SendKind, SendLimits, SendOptions, SendRecord,
 };
 use send_fakes::{FakeSendBlobs, FakeSends, FixedRules};
 use time::Duration;
@@ -163,6 +163,7 @@ impl Sends {
                 CreateSendInput {
                     send,
                     password_proof: None,
+                    format: Default::default(),
                 },
             )
             .await
@@ -176,6 +177,7 @@ impl Sends {
                 CreateSendInput {
                     send,
                     password_proof: Some(proof.to_vec()),
+                    format: Default::default(),
                 },
             )
             .await
@@ -199,6 +201,7 @@ fn update_input(options: SendOptions) -> UpdateSendInput {
         payload: None,
         options,
         password_proof: None,
+        format: Default::default(),
     }
 }
 
@@ -244,6 +247,7 @@ async fn a_send_id_is_taken_once() {
             CreateSendInput {
                 send: note,
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -263,6 +267,7 @@ async fn bad_options_are_refused_and_nothing_is_stored() {
             CreateSendInput {
                 send: note,
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -277,6 +282,7 @@ async fn bad_options_are_refused_and_nothing_is_stored() {
             CreateSendInput {
                 send: zero,
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -307,6 +313,7 @@ async fn the_password_is_kept_as_a_salted_hash_of_the_proof() {
             CreateSendInput {
                 send: s.note(),
                 password_proof: Some(Vec::new()),
+                format: Default::default(),
             },
         )
         .await;
@@ -421,6 +428,53 @@ async fn a_list_holds_the_accounts_own_sends_newest_first() {
     assert_eq!(ids, vec![second.id, first.id]);
 }
 
+#[tokio::test]
+async fn a_paged_list_holds_each_send_once_and_stops_at_the_byte_limit() {
+    let s = Sends::new();
+    let sam = s.user("sam@example.org").await;
+    let ann = s.user("ann@example.org").await;
+    let mut made = Vec::new();
+    for _ in 0..20 {
+        made.push(s.make(&sam, s.note()).await.id);
+    }
+    s.make(&ann, s.note()).await;
+    made.sort_by_key(|id| id.0);
+
+    let mut walked = Vec::new();
+    let mut after = None;
+    loop {
+        let page = s.list().page(&sam, after, 7).await.expect("a page");
+        assert!(page.sends.len() <= 7);
+        walked.extend(page.sends.iter().map(|x| x.id));
+        let Some(next) = page.next else {
+            break;
+        };
+        after = Some(next);
+    }
+    assert_eq!(walked, made);
+}
+
+#[tokio::test]
+async fn a_page_whose_sends_were_all_deleted_still_leads_to_the_next() {
+    let s = Sends::new();
+    let sam = s.user("sam@example.org").await;
+    let mut made = Vec::new();
+    for _ in 0..5 {
+        made.push(s.make(&sam, s.note()).await.id);
+    }
+    made.sort_by_key(|id| id.0);
+    s.sends.vanish_on_read(made[0]);
+    s.sends.vanish_on_read(made[1]);
+
+    let page = s.list().page(&sam, None, 2).await.expect("a page");
+    assert!(page.sends.is_empty());
+    assert_eq!(page.next, Some(made[1]));
+    let page = s.list().page(&sam, page.next, 5).await.expect("a page");
+    let ids: Vec<SendId> = page.sends.iter().map(|x| x.id).collect();
+    assert_eq!(ids, made[2..]);
+    assert_eq!(page.next, None);
+}
+
 // ---- policies ----
 
 #[tokio::test]
@@ -441,6 +495,7 @@ async fn always_show_the_senders_email_refuses_a_send_that_hides_it() {
             CreateSendInput {
                 send: hiding,
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -481,6 +536,7 @@ async fn remove_send_stops_making_and_changing_but_not_deleting() {
             CreateSendInput {
                 send: s.note(),
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -617,6 +673,7 @@ async fn a_file_over_the_limit_is_refused_when_the_send_is_made() {
             CreateSendInput {
                 send: s.file(1001, SendFileFormat::Kma1),
                 password_proof: None,
+                format: Default::default(),
             },
         )
         .await;
@@ -628,6 +685,7 @@ async fn a_file_over_the_limit_is_refused_when_the_send_is_made() {
                 CreateSendInput {
                     send: s.file(1000, SendFileFormat::Kma1),
                     password_proof: None,
+                    format: Default::default(),
                 },
             )
             .await
@@ -819,18 +877,18 @@ async fn a_password_is_asked_for_and_checked_without_counting_a_view() {
     assert_eq!(s.access().needs_password(&id).await, Ok(true));
     assert_eq!(
         s.access().execute(&id, None).await.err(),
-        Some(SendsError::PasswordRequired)
+        Some(SendsError::PasswordRequired(SendFormat::V1))
     );
     assert_eq!(
         s.access()
             .execute(&id, Some(b"proof-2".as_slice()))
             .await
             .err(),
-        Some(SendsError::WrongPassword)
+        Some(SendsError::WrongPassword(SendFormat::V1))
     );
     assert_eq!(
         s.access().execute(&id, Some(b"".as_slice())).await.err(),
-        Some(SendsError::WrongPassword)
+        Some(SendsError::WrongPassword(SendFormat::V1))
     );
     assert_eq!(s.sends.get(send.id).expect("stored").access_count, 0);
 
@@ -948,14 +1006,14 @@ async fn a_file_download_needs_the_password_and_a_note_has_no_download() {
     let id = access_id(send.id);
     assert_eq!(
         s.access().download(&id, None).await.err(),
-        Some(SendsError::PasswordRequired)
+        Some(SendsError::PasswordRequired(SendFormat::V1))
     );
     assert_eq!(
         s.access()
             .download(&id, Some(b"nope".as_slice()))
             .await
             .err(),
-        Some(SendsError::WrongPassword)
+        Some(SendsError::WrongPassword(SendFormat::V1))
     );
     assert_eq!(s.sends.get(send.id).expect("stored").access_count, 0);
     assert!(
@@ -1073,6 +1131,7 @@ async fn the_file_send_quota_counts_the_accounts_files_and_zero_is_off() {
                     CreateSendInput {
                         send,
                         password_proof: None,
+                        format: Default::default(),
                     },
                 )
                 .await

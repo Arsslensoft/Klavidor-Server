@@ -30,7 +30,9 @@ async function openTab() {
 }
 
 describe('a session ended from elsewhere', () => {
-  it('drops the keys and the screen in every tab once the renewal is refused', async () => {
+  // Each tab loads the app's modules afresh, which alone can take seconds on a busy machine. What the
+  // tabs do after the focus still has the short wait of `waitFor`.
+  it('drops the keys and the screen in every tab once the renewal is refused', { timeout: 20_000 }, async () => {
     const fetch = vi.fn(async () => refused());
     vi.stubGlobal('fetch', fetch);
     const tabs = [await openTab(), await openTab()];

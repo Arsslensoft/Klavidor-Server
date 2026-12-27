@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { plainNetwork } from './network';
+import { plainNetwork, shownNetwork } from './network';
 
 it.each([
   ['203.0.113.0/24', '203.0.113.x'],
@@ -11,4 +11,19 @@ it.each([
   ['', ''],
 ])('writes %s as %s', (ip, plain) => {
   expect(plainNetwork(ip)).toBe(plain);
+});
+
+it.each([
+  ['203.0.113.0/24', '203.0.113.x'],
+  ['2001:db8:1::/48', '2001:db8:1:x'],
+  ['2001:db8::1', '2001:db8::1'],
+  ['::ffff:203.0.113.7', '::ffff:203.0.113.7'],
+  ['203.0.113.7', '203.0.113.7'],
+  ['tulip anchor rover mint ladle', ''],
+  ['203.0.113.7 tulip', ''],
+  ['face:cabbage:decade::', ''],
+  ['unknown', ''],
+  ['', ''],
+])('shows %s only where it is an address', (ip, shown) => {
+  expect(shownNetwork(ip)).toBe(shown);
 });

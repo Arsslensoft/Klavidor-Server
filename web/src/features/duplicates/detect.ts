@@ -11,6 +11,7 @@
 //                the same PGP key
 //   certificate  same fingerprint            SSH, PGP key  same fingerprint
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import type { ItemData, VaultItem } from '@/features/vault/vault';
 import { readWebsites } from '@/features/vault/websites';
 import {

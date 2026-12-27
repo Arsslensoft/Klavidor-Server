@@ -264,6 +264,7 @@ impl Device {
             "userId": user.to_string(),
             "email": email,
             "name": "Load test",
+            "secretKeyVersion": 2,
             "upload": b64url::encode(&upload),
             "kdf": {
                 "memoryKib": 65536,
@@ -333,6 +334,46 @@ impl Device {
         }
         let tokens = Tokens::from_json(&finished_json["tokens"])?;
         Ok((tokens, started.elapsed + finished.elapsed))
+    }
+
+    /// Lets the account's vault take the unsigned writes a seed makes: a new account with a
+    /// Secret Key takes signed ones only until its owner says otherwise, with the password.
+    pub(crate) async fn allow_unsigned_writes(&self, email: &str, tokens: &Tokens) -> Result<()> {
+        let password = account_password(email);
+        let (state, request) = kemlock_crypto::opaque::client_login_start(&password)
+            .map_err(|e| format!("OPAQUE login start: {e}"))?;
+        let started = self
+            .send(
+                Method::POST,
+                "/kem/v1/auth/opaque/start",
+                None,
+                Some(&json!({"email": email, "request": b64url::encode(&request)})),
+            )
+            .await?;
+        if started.status != 200 {
+            return Err(started.error("opaque/start"));
+        }
+        let started_json = started.json()?;
+        let response = b64url::decode(&text(&started_json, "response")?)
+            .ok_or("opaque/start sent bad base64url")?;
+        let (finalization, _session_key, _export_key) =
+            kemlock_crypto::opaque::client_login_finish(state, &password, &response)
+                .map_err(|e| format!("OPAQUE login finish: {e}"))?;
+        let cleared = self
+            .send(
+                Method::DELETE,
+                &format!("/kem/v1/owners/user:{}/signed-writes", tokens.user_id),
+                Some(&tokens.access_token),
+                Some(&json!({
+                    "loginState": text(&started_json, "loginState")?,
+                    "finalization": b64url::encode(&finalization),
+                })),
+            )
+            .await?;
+        if cleared.status != 204 {
+            return Err(cleared.error("signed-writes"));
+        }
+        Ok(())
     }
 
     /// Trades a refresh token for new tokens. The old refresh token stops working.

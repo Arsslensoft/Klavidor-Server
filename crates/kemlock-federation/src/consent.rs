@@ -53,11 +53,16 @@ impl OfferTerms {
 /// table, or the admin's list, with them.
 pub const MAX_OFFERS_PER_PEER: usize = 256;
 
-/// Whether the account's bundle parses and carries a valid signature of its own `sig1` key.
+/// Whether the account's bundle parses, is the account's own at the key version the record says,
+/// and carries a valid signature of its own `sig1` key.
 fn bundle_is_signed(account: &MemberAccount) -> bool {
-    kemlock_crypto::bundle::Bundle::from_bytes(&account.public_bundle)
-        .and_then(|bundle| bundle.verify_self_signature(&account.bundle_signature))
-        .is_ok()
+    kemlock_crypto::bundle::Bundle::from_bytes(&account.public_bundle).is_ok_and(|bundle| {
+        bundle.account_id == *account.id.as_bytes()
+            && bundle.key_version == account.key_version
+            && bundle
+                .verify_self_signature(&account.bundle_signature)
+                .is_ok()
+    })
 }
 
 /// Whether every past bundle of the account is the account's own, at the key version it says, below
@@ -964,11 +969,11 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     /// A public-key bundle and its signature by its own key, as an account has.
-    fn signed_bundle() -> (Vec<u8>, Vec<u8>) {
+    fn signed_bundle(id: UserId) -> (Vec<u8>, Vec<u8>) {
         use kemlock_crypto::{bundle::Bundle, kx1, sig1};
         let key = sig1::SigningKey::from_bytes(&[5; 64]);
         let bundle = Bundle {
-            account_id: [1; 16],
+            account_id: *id.as_bytes(),
             key_version: 1,
             kx1_public: kx1::PublicKey::from_bytes(&[1; 1600]).expect("a key"),
             sig_public: crate::crypto::sign_public(&key).expect("a public key"),
@@ -978,7 +983,7 @@ mod tests {
     }
 
     fn account(id: UserId) -> MemberAccount {
-        let (public_bundle, bundle_signature) = signed_bundle();
+        let (public_bundle, bundle_signature) = signed_bundle(id);
         MemberAccount {
             id,
             email: "ada@example.org".to_owned(),
@@ -1163,6 +1168,13 @@ mod tests {
                 .expect("a signature")
         };
         r.apply_home_record(&record(vault, home, &swapped)).await;
+        // A bundle of another account, and one of another key version than the record says.
+        let mut another = account(owner);
+        (another.public_bundle, another.bundle_signature) = signed_bundle(UserId::random());
+        r.apply_home_record(&record(vault, home, &another)).await;
+        let mut higher = account(owner);
+        higher.key_version = 9;
+        r.apply_home_record(&record(vault, home, &higher)).await;
         assert!(r.store.applied_accounts().is_empty());
 
         // The real one, and an account with no keys yet, are taken.

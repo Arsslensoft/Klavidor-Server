@@ -1,24 +1,31 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApi } from '@/api/client';
-import { ApiError, NetworkError } from '@/api/errors';
+import { ApiError, NetworkError, SessionRenewedError } from '@/api/errors';
 import type { InstallRequest, RotationPlanDto, StagedItemDto } from '@/api/rotation';
 import type { ItemDto } from '@/api/types';
 import { createSession } from '@/app/session';
 import { startSessionCheck } from '@/app/sessionCheck';
+import { passwordLogin } from '@/features/auth/signIn';
+import { type SecretKeyStore, createSecretKeyStore, memoryBackend } from '@/features/secretKey/store';
 import { encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
+import { unsureNotes } from '@/lib/unsureNotes';
 import { makeBundleB64 } from '@/test/bundles';
 import { problem } from '@/test/render';
 import { crypto as fakeCrypto, fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
 import { SecretKeyRequiredError } from '@/lib/errors';
+import type { UnsureNotes } from '@/lib/unsureNotes';
 import { PasskeyError } from '@/lib/passkey';
 import { registerLocalStore } from '@/local/registry';
 import {
   RotationBlockedError,
   RotationCancelled,
   RotationPasswordError,
+  RotationPendingError,
   RotationProofSpentError,
+  RotationSupersededError,
   RotationUnknownError,
   type RotationDeps,
+  recoveryKeyIn,
   readdPasskeyUnlock,
   rotateKeys,
   rotationSession,
@@ -27,6 +34,8 @@ import { verifiedRotationContacts } from './useRotateKeys';
 
 const USER = '00000000-0000-4000-8000-000000000001';
 const DEVICE = '00000000-0000-4000-8000-0000000000d1';
+const EMAIL = 'sam@example.org';
+const secretKey = (n: number) => ['KL2', ...Array<string>(10).fill('00000'), String(n).padStart(5, '0')].join('-');
 const OWNER = `user:${USER}`;
 
 function plan(overrides: Partial<RotationPlanDto> = {}): RotationPlanDto {
@@ -112,7 +121,9 @@ function setup(overrides: { plans?: RotationPlanDto[]; pages?: ItemDto[][]; inst
       return { notModified: false as const, page: { items: page, cursor: 'c', more: false } };
     }),
   };
+  const secretKeys = createSecretKeyStore(memoryBackend());
   const deps: RotationDeps = {
+    secretKeys,
     api: api as unknown as RotationDeps['api'],
     sends: { list: vi.fn(async () => []) },
     crypto: fakeCrypto,
@@ -120,7 +131,7 @@ function setup(overrides: { plans?: RotationPlanDto[]; pages?: ItemDto[][]; inst
     deviceId: DEVICE,
     randomBytes: (n) => new Uint8Array(n).fill(7),
   };
-  return { api, deps, staged, installs, stagedItems };
+  return { api, deps, staged, installs, stagedItems, secretKeys };
 }
 
 describe('rotateKeys', () => {
@@ -137,6 +148,8 @@ describe('rotateKeys', () => {
     );
 
     expect(result).toMatchObject({ keyVersion: 2, kit: { kitId: 'NEWKIT22' } });
+    // The fingerprint of the new public key, which the person compares afterwards.
+    expect(result.fingerprint).toBe(await fakeCrypto.fingerprint(utf8(`bundle:${USER}:v2`)));
     expect(result.kit?.pieces).toHaveLength(3);
     expect(staged).toHaveLength(1);
     expect(staged[0]?.ids.sort()).toEqual([A, B]);
@@ -292,6 +305,21 @@ describe('rotateKeys', () => {
     expect(seen).toEqual(['NEWKIT22']);
   });
 
+  it('starts nothing while the last replacement is not finished', async () => {
+    const { deps, api } = setup({ plans: [plan({ previousKeys: { keyVersion: 1, sealed: 'c2VhbGVk' } })] });
+    await expect(
+      rotateKeys(deps, { email: 'sam@example.org', password: 'pw', makeKit: false }),
+    ).rejects.toBeInstanceOf(RotationPendingError);
+    expect(fakeCalls).not.toContain('rotationStart');
+    expect(api.stage).not.toHaveBeenCalled();
+  });
+
+  it('forgets the previous keys where nothing is left to move to the new ones', async () => {
+    const { deps } = setup();
+    await rotateKeys(deps, { email: 'sam@example.org', password: 'pw', makeKit: false });
+    expect(fakeCalls.indexOf('previousKeysForget')).toBeGreaterThan(fakeCalls.indexOf('rotationCommit'));
+  });
+
   it('says a federated account is not rotated here, before the worker starts', async () => {
     const { deps, api } = setup();
     api.plan.mockRejectedValue(
@@ -374,9 +402,15 @@ describe('rotateKeys', () => {
           throw new ApiError(500, { type: 'urn:kemlock:problem:internal', title: 'no' } as never);
         },
       });
-      await expect(rotateKeys(deps, { email: 'sam@example.org', password: 'pw', makeKit: false })).rejects.toBeInstanceOf(ApiError);
+      // A 500 doesn't say whether the keys were replaced.
+      await expect(rotateKeys(deps, { email: 'sam@example.org', password: 'pw', makeKit: false })).rejects.toBeInstanceOf(
+        RotationUnknownError,
+      );
       expect(reseal).not.toHaveBeenCalled();
+      // With no new kit or Secret Key, the sign-in names nothing to keep.
+      expect(unsureNotes.all()).toContainEqual({ email: 'sam@example.org', what: 'vaultKeyPlain' });
     } finally {
+      unsureNotes.clear('sam@example.org');
       remove();
     }
   });
@@ -636,6 +670,13 @@ describe('rotateKeys', () => {
     expect(result.removed.recovery).toBe(1);
   });
 
+  it('takes a space’s recovery key from the chain only for the record the enrolment names', () => {
+    const view = { recoveryKey: 'AQID', recoveryKeySeq: 4 };
+    expect(recoveryKeyIn(view, 4)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(recoveryKeyIn(view, 5)).toBeUndefined();
+    expect(recoveryKeyIn({}, 4)).toBeUndefined();
+  });
+
   it('asks nothing of a password an account without one does not have', async () => {
     const { api, deps, installs } = setup({ plans: [plan({ hasPassword: false })] });
     await rotateKeys(deps, { email: 'sam@example.org', password: '', makeKit: false });
@@ -688,70 +729,571 @@ describe('rotateKeys', () => {
     expect(fakeCalls).not.toContain('rotationCommit');
   });
 
-  it('says a wrong password, and drops what it staged', async () => {
+  it('says a wrong password before anything is made or asked of the person', async () => {
     const { deps, api } = setup();
     const failing = { ...fakeCrypto, opaqueLoginFinish: vi.fn(async () => Promise.reject(new Error('no'))) };
+    const confirmKit = vi.fn(async () => ({}));
     await expect(
-      rotateKeys({ ...deps, crypto: failing }, { email: 'sam@example.org', password: 'nope', makeKit: false }),
+      rotateKeys({ ...deps, crypto: failing, confirmKit }, { email: 'sam@example.org', password: 'nope', makeKit: true }),
     ).rejects.toBeInstanceOf(RotationPasswordError);
+    expect(fakeCalls).not.toContain('rotationStart');
+    expect(confirmKit).not.toHaveBeenCalled();
+    expect(api.stage).not.toHaveBeenCalled();
     expect(api.install).not.toHaveBeenCalled();
-    expect(api.abandon).toHaveBeenCalled();
   });
 
-  it('turns a 401 from the server into a wrong password', async () => {
+  it('does not read a 401 at the install as a refusal', async () => {
     const { deps } = setup({
       install: async () => {
         throw new ApiError(401, { type: 'urn:kemlock:problem:unauthorized', title: 'no' } as never);
       },
     });
     await expect(rotateKeys(deps, { email: 'sam@example.org', password: 'pw', makeKit: false })).rejects.toBeInstanceOf(
-      RotationPasswordError,
+      RotationUnknownError,
     );
   });
-  it('proves a 2SKD password and wraps the rotated root key under rotationWrapPasswordV2', async () => {
-    const { api, deps, installs } = setup();
-    Object.assign(api, {
-      preloginInfo: vi.fn(async () => ({
-        kdf: { memoryKib: 65536, iterations: 3, parallelism: 4, salt: encodeB64(new Uint8Array(16)) },
-        secretKeyVersion: 1,
-        opaqueEpoch: 1,
-      })),
-    });
+
+  it('proves a password that goes with a Secret Key and wraps the new root key with both', async () => {
+    const { deps, installs } = setup();
 
     const result = await rotateKeys(deps, {
-      email: 'sam@example.org',
+      email: EMAIL,
       password: 'correct horse',
-      secretKey: 'KL1-000000-000000-000000-000000-00000',
+      secretKey: secretKey(1),
       makeKit: false,
     });
 
     expect(result.keyVersion).toBe(2);
     expect(installs).toHaveLength(1);
-    expect(fromUtf8(decodeWrapped(installs[0]?.wrappedRootKey))).toContain('wrapped-v2:v2:');
-    expect(fakeCalls).toContain('derive2skdAuthSecret');
-    expect(fakeCalls).toContain('rotationWrapPasswordV2');
+    expect(fromUtf8(decodeWrapped(installs[0]?.wrappedRootKey))).toContain('wrapped-v3:v2:');
+    // A server that doesn't list `secret-key` is not sent the copy.
+    expect(installs[0]?.sealedSecretKey).toBeUndefined();
+    expect(fakeCalls).toContain('derive2skdAuthSecretV3');
     expect(fakeCalls).not.toContain('rotationWrapPassword');
-    expect(fakeCalls.indexOf('rotationCommit')).toBeGreaterThan(
-      fakeCalls.indexOf('rotationWrapPasswordV2'),
-    );
+    expect(fakeCalls.indexOf('rotationCommit')).toBeGreaterThan(fakeCalls.indexOf('rotationWrapPasswordV3'));
   });
 
-  it('aborts cleanly and reports SecretKeyRequiredError when a 2SKD account rotates without a Secret Key', async () => {
-    const { api, deps } = setup();
-    Object.assign(api, {
-      preloginInfo: vi.fn(async () => ({
-        kdf: { memoryKib: 65536, iterations: 3, parallelism: 4, salt: encodeB64(new Uint8Array(16)) },
-        secretKeyVersion: 1,
-        opaqueEpoch: 1,
-      })),
-    });
+  it('seals the copy of the Secret Key again under the new keys where the server takes one', async () => {
+    const { deps, installs } = setup();
+    deps.features = async () => ['secret-key'];
+
+    await rotateKeys(deps, { email: EMAIL, password: 'pw', secretKey: secretKey(1), makeKit: false });
+
+    expect(fromUtf8(decodeWrapped(installs[0]?.sealedSecretKey))).toContain('sealed-sk:v2:');
+    expect(installs[0]?.upload).toBeUndefined();
+  });
+
+  it('reports SecretKeyRequiredError, with nothing begun, when this browser needs the key and has none', async () => {
+    const { api, deps, secretKeys } = setup();
+    const used: SecretKeyStore = { ...secretKeys, find: async () => ({ used: true, known: true, mayBeWithout: false, shared: false }) };
 
     await expect(
-      rotateKeys(deps, { email: 'sam@example.org', password: 'correct horse', makeKit: false }),
+      rotateKeys({ ...deps, secretKeys: used }, { email: EMAIL, password: 'correct horse', makeKit: false }),
     ).rejects.toBeInstanceOf(SecretKeyRequiredError);
+    expect(api.install).not.toHaveBeenCalled();
+    expect(fakeCalls).not.toContain('rotationStart');
+  });
+});
+
+describe('rotateKeys with a new Secret Key', () => {
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  function withNewKey(install?: () => Promise<unknown>) {
+    const made = setup(install ? { install } : {});
+    made.deps.features = async () => ['secret-key', 'rotation-2'];
+    Object.assign(made.api, {
+      credentialsStart: vi.fn(async () => ({ response: encodeB64(utf8('resp')), ticket: 'ticket' })),
+    });
+    return made;
+  }
+  const input = { email: EMAIL, password: 'pw', secretKey: secretKey(1), newSecretKey: secretKey(2), makeKit: false };
+
+  it('installs a new password record, the wrap and the copy made with it, and keeps the key', async () => {
+    const { deps, installs, secretKeys } = withNewKey();
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await rotateKeys(deps, input);
+
+    expect(installs[0]).toMatchObject({ ticket: 'ticket', secretKeyVersion: 2, loginState: 'state' });
+    expect(installs[0]?.upload).toEqual(expect.any(String));
+    expect(installs[0]?.kdf).toMatchObject({ memoryKib: 65536 });
+    expect(fromUtf8(decodeWrapped(installs[0]?.wrappedRootKey))).toContain(secretKey(2).replace(/-/g, ''));
+    expect(fromUtf8(decodeWrapped(installs[0]?.sealedSecretKey))).toContain(secretKey(2).replace(/-/g, ''));
+    // Kept with the vault key version it goes with, so that a later replacement elsewhere is known.
+    expect(await secretKeys.find(EMAIL)).toMatchObject({ current: secretKey(2), version: 2 });
+  });
+
+  it('keeps the old key and drops the new one when the install is refused', async () => {
+    const { deps, secretKeys } = withNewKey(async () => {
+      throw refused();
+    });
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(ApiError);
+
+    const held = await secretKeys.find(EMAIL);
+    expect(held.current).toBe(secretKey(1));
+    expect(held.pending).toBeUndefined();
+  });
+
+  /** The notes for the sign-in, kept in the test. */
+  function noted() {
+    const held = new Map<string, string>();
+    const notes: UnsureNotes = {
+      raise: (email, what) => {
+        const before = held.get(email);
+        held.set(email, what);
+        return () => void (before === undefined ? held.delete(email) : held.set(email, before));
+      },
+      clear: (email) => void held.delete(email),
+      all: () => [],
+    };
+    return { held, notes };
+  }
+
+  const answered = (status: number, slug: string) =>
+    new ApiError(status, { type: `urn:kemlock:problem:${slug}`, title: slug } as never);
+
+  it.each([
+    ['a proof the browser sent twice, after a time limit', () => answered(401, 'invalid-dpop-proof')],
+    ['a token the first copy ended, whose renewal is refused', () => answered(401, 'session-ended')],
+    ['a session renewed for the second copy', () => new SessionRenewedError()],
+  ])('keeps both keys and notes it for the sign-in after %s', async (_, failure) => {
+    const { deps, secretKeys } = withNewKey(async () => {
+      throw failure();
+    });
+    const { held: said, notes } = noted();
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await expect(rotateKeys({ ...deps, unsure: notes }, input)).rejects.toBeInstanceOf(RotationUnknownError);
+
+    expect(await secretKeys.find(EMAIL)).toMatchObject({ current: secretKey(1), pending: secretKey(2) });
+    expect(said.get(EMAIL)).toBe('vaultKey');
+  });
+
+  it.each([
+    ['refused for its proof', () => answered(403, 'proof-refused')],
+    ['taken', undefined],
+  ])('leaves no note when the install is %s', async (_, failure) => {
+    const { deps, secretKeys } = withNewKey(
+      failure
+        ? async () => {
+            throw failure();
+          }
+        : undefined,
+    );
+    const { held: said, notes } = noted();
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await rotateKeys({ ...deps, unsure: notes }, input).catch(() => undefined);
+
+    expect(said.size).toBe(0);
+    expect((await secretKeys.find(EMAIL)).pending).toBeUndefined();
+  });
+
+  it('keeps both keys when the answer to the install never comes', async () => {
+    const { deps, secretKeys } = withNewKey(async () => {
+      throw new NetworkError(new Error('offline'));
+    });
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(RotationUnknownError);
+
+    const held = await secretKeys.find(EMAIL);
+    expect(held.current).toBe(secretKey(1));
+    expect(held.pending).toBe(secretKey(2));
+  });
+
+  it('leaves a password-only account signing in with its password when that answer never comes', async () => {
+    const { deps, secretKeys } = withNewKey(async () => {
+      throw new NetworkError(new Error('offline'));
+    });
+
+    await expect(rotateKeys(deps, { email: EMAIL, password: 'pw', newSecretKey: secretKey(2), makeKit: false })).rejects
+      .toBeInstanceOf(RotationUnknownError);
+
+    // The new key waits, and nothing says the account has one: the person may say it has none.
+    expect(await secretKeys.find(EMAIL)).toMatchObject({ pending: secretKey(2), mayBeWithout: true });
+    const login = await passwordLogin(deps, EMAIL, 'pw', undefined, { withoutKey: 'only' });
+    expect(login.secretKey).toBeUndefined();
+  });
+
+  it.each([
+    ['refuses', () => refused(), 1],
+    ['never answers', () => new NetworkError(new Error('offline')), 0],
+  ])('notes what a lost answer must not forget before the install, and takes it back only if the server %s', async (_, failure, takenBack) => {
+    const takeBack = vi.fn();
+    const sending = vi.fn(() => takeBack);
+    const { deps, api } = withNewKey(async () => {
+      expect(sending).toHaveBeenCalledWith(0);
+      throw failure();
+    });
+
+    await expect(rotateKeys({ ...deps, sending }, input)).rejects.toThrow();
+
+    expect(api.install).toHaveBeenCalledTimes(1);
+    expect(takeBack).toHaveBeenCalledTimes(takenBack);
+  });
+
+  it('keeps nothing of the new key when the server cannot start its password record', async () => {
+    const { deps, api, secretKeys } = withNewKey();
+    Object.assign(api, {
+      credentialsStart: vi.fn(async () => {
+        throw new NetworkError(new Error('offline'));
+      }),
+    });
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(NetworkError);
+
+    expect(api.install).not.toHaveBeenCalled();
+    expect(api.abandon).toHaveBeenCalled();
+    expect((await secretKeys.find(EMAIL)).pending).toBeUndefined();
+  });
+
+  it('is refused for a server that does not take one, before anything starts', async () => {
+    const { deps, api } = setup();
+    await expect(rotateKeys(deps, input)).rejects.toThrow('does not take');
+    expect(fakeCalls).not.toContain('rotationStart');
+    expect(api.stage).not.toHaveBeenCalled();
+  });
+});
+
+describe('the step right before the install', () => {
+  const problem = (status: number, slug: string) =>
+    new ApiError(status, { type: `urn:kemlock:problem:${slug}`, title: slug } as never);
+  const input = { email: EMAIL, password: 'pw', makeKit: false };
+  /** An install that throws these, one a call, and then takes the request. */
+  const refusing = (...errors: ApiError[]) => {
+    let calls = 0;
+    return async () => {
+      const error = errors[calls++];
+      if (error) throw error;
+      return { keyVersion: 2, tokens: null };
+    };
+  };
+
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  it('asks the proof after everything else, without a kit too, and again beside the same request', async () => {
+    const { deps, api, installs } = setup({ install: refusing(problem(403, 'proof-refused'), problem(429, 'too-many-requests')) });
+    const asked: Array<{ proof: boolean; refused?: unknown; staged: number }> = [];
+    const codes = ['111111', '222222', '333333'];
+    await rotateKeys(
+      {
+        ...deps,
+        confirmInstall: async (ask) => {
+          asked.push({ ...ask, staged: api.stage.mock.calls.length });
+          return { proof: codes[asked.length - 1] as string };
+        },
+      },
+      { ...input, askProof: true },
+    );
+    expect(asked[0]).toEqual({ proof: true, staged: 1 });
+    expect(asked[1]?.refused).toBeInstanceOf(ApiError);
+    expect(asked).toHaveLength(3);
+    expect(installs.map((request) => request.proof)).toEqual(codes);
+  });
+
+  it('says nothing of dropped versions once those agreed to are gone, and asks nothing more', async () => {
+    const { deps, installs } = setup({
+      plans: [plan({ conflicts: 1, conflictsSeen: 'A' }), plan({ conflicts: 0 })],
+      install: refusing(problem(409, 'rotation-conflicts')),
+    });
+    deps.features = async () => ['rotation-2'];
+    const confirmInstall = vi.fn(async () => ({}));
+
+    await rotateKeys({ ...deps, confirmInstall }, { ...input, dropConflicts: 1, dropConflictsSeen: 'A' });
+
+    expect(installs).toHaveLength(2);
+    expect(installs[0]).toMatchObject({ dropConflicts: true, dropConflictsSeen: 'A' });
+    expect(installs[1]).not.toHaveProperty('dropConflicts');
+    expect(installs[1]).not.toHaveProperty('dropConflictsSeen');
+    expect(confirmInstall).not.toHaveBeenCalled();
+  });
+
+  it('keeps the kit for a refusal of any kind that changed nothing', async () => {
+    for (const refusal of [problem(429, 'too-many-requests'), problem(403, 'proof-refused'), problem(409, 'account-changed')]) {
+      resetFakeCrypto();
+      await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+      const { deps, installs } = setup({ install: refusing(refusal) });
+      const confirmKit = vi.fn(async () => ({}));
+      await rotateKeys({ ...deps, confirmKit }, { ...input, makeKit: true });
+      expect(confirmKit).toHaveBeenCalledTimes(2);
+      expect(installs[1]?.kit).toEqual(installs[0]?.kit);
+    }
+  });
+
+  it('keeps a new Secret Key on offer where no proof is asked, and drops it only at the person\'s word', async () => {
+    const { deps, api } = setup({ install: refusing(problem(429, 'too-many-requests')) });
+    Object.assign(api, {
+      credentialsStart: vi.fn(async () => ({ response: encodeB64(utf8('resp')), ticket: 'ticket' })),
+    });
+    const confirmInstall = vi.fn(async (_ask: { proof: boolean; refused?: unknown }) => false as const);
+    await expect(
+      rotateKeys(
+        { ...deps, features: async () => ['rotation-2', 'secret-key'], confirmInstall },
+        { ...input, secretKey: secretKey(1), newSecretKey: secretKey(2) },
+      ),
+    ).rejects.toBeInstanceOf(RotationCancelled);
+    expect(confirmInstall).toHaveBeenCalledTimes(1);
+    expect(confirmInstall.mock.calls[0]?.[0].refused).toBeInstanceOf(ApiError);
+    expect(api.abandon).toHaveBeenCalled();
+  });
+
+  it('asks nothing and fails where there is nothing to keep', async () => {
+    const { deps } = setup({ install: refusing(problem(429, 'too-many-requests')) });
+    const confirmInstall = vi.fn(async () => ({}));
+    await expect(rotateKeys({ ...deps, confirmInstall }, input)).rejects.toBeInstanceOf(ApiError);
+    expect(confirmInstall).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing while more items wait to be chosen between than were agreed to', async () => {
+    const { deps } = setup({ plans: [plan({ conflicts: 2 })] });
+    await expect(rotateKeys(deps, { ...input, dropConflicts: 1 })).rejects.toMatchObject({ count: 2 });
+    expect(fakeCalls).not.toContain('rotationStart');
+  });
+
+  it('asks again when more items wait than were agreed to, and drops them only then', async () => {
+    const { deps, installs } = setup({
+      plans: [plan({ conflicts: 1 }), plan({ conflicts: 3 })],
+      install: refusing(problem(409, 'rotation-incomplete')),
+    });
+    const asked: Array<number | undefined> = [];
+    await rotateKeys(
+      {
+        ...deps,
+        features: async () => ['rotation-2'],
+        confirmInstall: async (ask) => {
+          asked.push(ask.conflicts);
+          return ask.conflicts ? { dropConflicts: ask.conflicts, proof: '222222' } : { proof: '111111' };
+        },
+      },
+      { ...input, dropConflicts: 1, askProof: true },
+    );
+    expect(asked).toContain(3);
+    expect(installs).toHaveLength(2);
+  });
+
+  it('stops without a way to ask when more items wait than were agreed to', async () => {
+    const { deps, installs } = setup({
+      plans: [plan({ conflicts: 1 }), plan({ conflicts: 3 })],
+      install: refusing(problem(409, 'rotation-incomplete')),
+    });
+    await expect(
+      rotateKeys({ ...deps, features: async () => ['rotation-2'] }, { ...input, dropConflicts: 1 }),
+    ).rejects.toMatchObject({ name: 'RotationConflictsError', count: 3 });
+    expect(installs).toHaveLength(1);
+  });
+
+  it.each([
+    ['the old keys still read, as before a first copy of the request commits', [plan(), plan()], true],
+    ['the keys are the ones this install sent', [plan(), plan({ keyVersion: 2, publicBundle: 'ours' })], true],
+    ['another device replaced them', [plan(), plan({ keyVersion: 2 })], false],
+  ])('reads the keys after a stale version: %s', async (name, plans, unknown) => {
+    const { deps, installs } = setup({ plans, install: refusing(problem(409, 'rotation-stale-version')) });
+    if (name.includes('this install sent')) {
+      const read = deps.api.plan;
+      deps.api.plan = vi.fn(async () => {
+        const now = await read();
+        return installs[0] ? { ...now, publicBundle: installs[0].publicBundle } : now;
+      });
+    }
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(unknown ? RotationUnknownError : RotationSupersededError);
+    expect(installs).toHaveLength(1);
+  });
+
+  it('stops when another device replaced the key meanwhile', async () => {
+    const { deps, installs } = setup({
+      plans: [plan(), plan({ keyVersion: 2 })],
+      install: refusing(problem(409, 'rotation-incomplete')),
+    });
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(RotationSupersededError);
+    expect(installs).toHaveLength(1);
+  });
+});
+
+describe('rotateKeys with replicas and conflicts', () => {
+  it('drops the versions the person agreed to, not as many others', async () => {
+    const named = setup({ plans: [plan({ conflicts: 1, conflictsSeen: 'first' })] });
+    const taking = { ...named.deps, features: async () => ['rotation-2'] };
+    await expect(
+      rotateKeys(taking, { email: EMAIL, password: 'pw', makeKit: false, dropConflicts: 1, dropConflictsSeen: 'other' }),
+    ).rejects.toMatchObject({ name: 'RotationConflictsError', count: 1 });
+    expect(named.installs).toHaveLength(0);
+    await rotateKeys(taking, {
+      email: EMAIL,
+      password: 'pw',
+      makeKit: false,
+      dropConflicts: 1,
+      dropConflictsSeen: 'first',
+    });
+    expect(named.installs[0]).toMatchObject({ dropConflicts: true, dropConflictsSeen: 'first' });
+  });
+
+  it('asks nothing more when versions only went away, and again for a new one', async () => {
+    const version = (n: number) => new Array<number>(8).fill(n);
+    const seen = (...of: number[]) => encodeB64(new Uint8Array(of.flatMap(version)));
+    const agreed = { email: EMAIL, password: 'pw', makeKit: false, dropConflicts: 2, dropConflictsSeen: seen(1, 2) };
+    const fewer = setup({ plans: [plan({ conflicts: 1, conflictsSeen: seen(2) })] });
+    await rotateKeys({ ...fewer.deps, features: async () => ['rotation-2'] }, agreed);
+    expect(fewer.installs[0]).toMatchObject({ dropConflicts: true, dropConflictsSeen: seen(1, 2) });
+
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+    const other = setup({ plans: [plan({ conflicts: 2, conflictsSeen: seen(2, 3) })] });
+    await expect(rotateKeys({ ...other.deps, features: async () => ['rotation-2'] }, agreed)).rejects.toMatchObject({
+      name: 'RotationConflictsError',
+    });
+    expect(other.installs).toHaveLength(0);
+  });
+
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  const replica = { serverId: 'r1', address: 'https://copy.example.org', keepsOldCopies: true };
+
+  it('says which servers still hold old copies', async () => {
+    const { deps } = setup({
+      install: async () => ({ keyVersion: 2, tokens: null, pendingReplicas: [replica] }),
+    });
+    deps.features = async () => ['rotation-2'];
+    const result = await rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false });
+    expect(result.pendingReplicas).toEqual([replica]);
+  });
+
+  it('asks to drop conflicting versions only of a server that takes it', async () => {
+    const old = setup();
+    await rotateKeys(old.deps, { email: EMAIL, password: 'pw', makeKit: false, dropConflicts: 1 });
+    expect(old.installs[0]?.dropConflicts).toBeUndefined();
+
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+    const taking = setup();
+    taking.deps.features = async () => ['rotation-2'];
+    await rotateKeys(taking.deps, { email: EMAIL, password: 'pw', makeKit: false, dropConflicts: 1 });
+    expect(taking.installs[0]?.dropConflicts).toBe(true);
+  });
+
+  it('leaves behind an item under an older key only at the person’s word, naming it first', async () => {
+    const stale = { ...item(B, 3), keyVersion: 0 };
+    const { deps, staged } = setup({ pages: [[item(A, 1), stale]] });
+    const reseal = deps.crypto.rotationResealItem;
+    deps.crypto = {
+      ...deps.crypto,
+      rotationResealItem: (given) => (given.id === B ? Promise.reject(new Error('does not open')) : reseal(given)),
+    };
+    await expect(rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false })).rejects.toMatchObject({
+      trouble: 'older',
+      items: [{ id: B, name: B }],
+    });
+    expect(staged).toEqual([]);
+    await rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false, goOnWithout: [B] });
+    expect(staged.map((s) => s.ids)).toEqual([[A]]);
+  });
+
+  it('stops at an item only labelled with an older key: it opens under the current one', async () => {
+    const relabelled = { ...item(B, 3), keyVersion: 0 };
+    const { deps, staged } = setup({ pages: [[item(A, 1), relabelled]] });
+    await expect(rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false })).rejects.toMatchObject({
+      trouble: 'behind',
+    });
+    expect(staged).toEqual([]);
+  });
+
+  it('stops before anything is written again while a sync would not take an item, or the list is behind', async () => {
+    const none = { list: true, behind: [], held: [], unreadable: [], name: (id: string) => `name of ${id}` };
+    for (const [found, trouble] of [
+      [{ ...none, list: false }, 'list'],
+      [{ ...none, behind: [{ id: B, name: 'Bank' }] }, 'behind'],
+      [{ ...none, held: [A] }, 'held'],
+      [{ ...none, unreadable: [A] }, 'unreadable'],
+    ] as const) {
+      const { deps, staged } = setup({ pages: [[item(A, 1)]] });
+      deps.checkItems = async () => ({ ...found, behind: [...found.behind], held: [...found.held], unreadable: [...found.unreadable] });
+      await expect(rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false })).rejects.toMatchObject({ trouble });
+      expect(staged).toEqual([]);
+    }
+  });
+
+  it('reads the items again before it calls one behind a list that may be newer than they are', async () => {
+    const none = { list: true, behind: [], held: [], unreadable: [], name: (id: string) => id };
+    const { deps } = setup({ pages: [[item(A, 1)]] });
+    const checked = vi.fn(async (_served: ItemDto[]) => ({ ...none, behind: [] as Array<{ id: string; name: string }> }));
+    checked.mockResolvedValueOnce({ ...none, behind: [{ id: A, name: 'Bank' }] });
+    deps.checkItems = checked;
+    await rotateKeys(deps, { email: EMAIL, password: 'pw', makeKit: false });
+    expect(checked.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('rotateKeys with passkeys that open the vault', () => {
+  const passkeys = [
+    { id: 'p1', credentialId: encodeB64(utf8('credential-1')) },
+    { id: 'p2', credentialId: encodeB64(utf8('credential-2')) },
+  ];
+  const input = { email: EMAIL, password: 'pw', secretKey: secretKey(1), makeKit: false };
+
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  /** The person uses the first passkey and goes on, or stops. */
+  function withPasskeys(go = true) {
+    const made = setup({ plans: [plan({ passkeys })] });
+    made.deps.features = async () => ['prf-wrap-2'];
+    const confirm = vi.fn<NonNullable<RotationDeps['passkeys']>['confirm']>(async (offered, touch) => {
+      if (offered[0]) await touch(offered[0]);
+      return go;
+    });
+    made.deps.passkeys = {
+      assert: vi.fn(async () => ({ credentialId: utf8('credential-1'), prfOutput: utf8('prf-output') })),
+      confirm,
+    };
+    return { ...made, confirm };
+  }
+
+  it('installs the copy of the passkey that was used, made with the Secret Key, and drops the other', async () => {
+    const { deps, installs } = withPasskeys();
+
+    const result = await rotateKeys(deps, input);
+
+    expect(installs[0]?.passkeys).toEqual([{ id: 'p1', wrappedKey: expect.any(String), wrapVersion: 2 }]);
+    const wrapped = fromUtf8(decodeWrapped(installs[0]?.passkeys?.[0]?.wrappedKey));
+    expect(wrapped).toContain('prf2');
+    expect(wrapped).toContain(secretKey(1).replace(/-/g, ''));
+    expect(installs[0]?.dropPasskeys).toEqual(['p2']);
+    expect(result.removed.passkeys).toEqual([passkeys[1]]);
+  });
+
+  it('installs nothing when the person stops at the passkeys', async () => {
+    const { api, deps } = withPasskeys(false);
+
+    await expect(rotateKeys(deps, input)).rejects.toBeInstanceOf(RotationCancelled);
+
     expect(api.install).not.toHaveBeenCalled();
     expect(api.abandon).toHaveBeenCalledOnce();
     expect(fakeCalls).toContain('rotationAbort');
+  });
+
+  it('asks for no passkey where the server takes no such copy, and removes them all', async () => {
+    const { deps, installs, confirm } = withPasskeys();
+    deps.features = async () => [];
+
+    await rotateKeys(deps, input);
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(installs[0]?.passkeys).toBeUndefined();
+    expect(installs[0]?.dropPasskeys).toEqual(['p1', 'p2']);
   });
 });
 
@@ -760,33 +1302,68 @@ function decodeWrapped(value: string | undefined): Uint8Array {
   return Uint8Array.from(bytes, (c) => c.charCodeAt(0));
 }
 
+describe('the account\'s copy of the Secret Key and the one held here', () => {
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  it('keeps the held key over an older copy, and says they differ before a passkey is asked for', async () => {
+    const { deps, secretKeys } = setup({
+      plans: [plan({ passkeys: [{ id: 'p1', credentialId: encodeB64(utf8('credential-1')) }] })],
+    });
+    await secretKeys.confirm(EMAIL, secretKey(2));
+    const confirm = vi.fn(async (_passkeys: unknown, _touch: unknown, _differs: boolean) => true);
+
+    const result = await rotateKeys(
+      {
+        ...deps,
+        features: async () => ['rotation-2', 'secret-key', 'prf-wrap-2'],
+        keptKey: async () => secretKey(1),
+        passkeys: { assert: vi.fn(), confirm },
+      },
+      { email: EMAIL, password: 'pw', makeKit: false },
+    );
+
+    expect(confirm).toHaveBeenCalledWith(expect.anything(), expect.anything(), true);
+    expect(result.keyDiffers).toBe(true);
+    expect((await secretKeys.find(EMAIL)).current).toBe(secretKey(2));
+  });
+});
+
 describe('readdPasskeyUnlock', () => {
   const CREDENTIAL = encodeB64(utf8('credential'));
+  const wrap = { wrappedKey: expect.any(String), keyVersion: 1, wrapVersion: 2 };
 
   beforeEach(async () => {
     resetFakeCrypto();
     await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
   });
 
-  it('touches only that passkey and keeps the new root key wrapped under its PRF output', async () => {
+  it('touches only that passkey and keeps the new root key wrapped under its PRF output and the Secret Key', async () => {
     const putPrf = vi.fn(async () => undefined);
     const assert = vi.fn(async () => ({ credentialId: utf8('credential'), prfOutput: utf8('prf-output') }));
-    await readdPasskeyUnlock({ api: { putPrf }, crypto: fakeCrypto, assert, randomBytes: (n) => new Uint8Array(n) }, { id: 'p1', credentialId: CREDENTIAL });
+    await readdPasskeyUnlock({ api: { putPrf }, crypto: fakeCrypto, secretKey: secretKey(1), assert, randomBytes: (n) => new Uint8Array(n) }, { id: 'p1', credentialId: CREDENTIAL });
     expect(assert).toHaveBeenCalledWith(
       expect.objectContaining({ allowCredentials: [{ type: 'public-key', id: CREDENTIAL }] }),
     );
-    expect(putPrf).toHaveBeenCalledWith('p1', { wrappedKey: expect.any(String), keyVersion: 1 }, undefined);
+    const made = ['prf2', 'prf-output', `sk:${secretKey(1).replace(/-/g, '')}`, 'credential'];
+    expect(putPrf).toHaveBeenCalledWith(
+      'p1',
+      { ...wrap, wrappedKey: encodeB64(utf8(JSON.stringify(made))) },
+      undefined,
+    );
   });
 
   it('sends the fresh proof it was given with the copy', async () => {
     const putPrf = vi.fn(async () => undefined);
     const assert = vi.fn(async () => ({ credentialId: utf8('credential'), prfOutput: utf8('prf-output') }));
     await readdPasskeyUnlock(
-      { api: { putPrf }, crypto: fakeCrypto, assert, randomBytes: (n) => new Uint8Array(n) },
+      { api: { putPrf }, crypto: fakeCrypto, secretKey: secretKey(1), assert, randomBytes: (n) => new Uint8Array(n) },
       { id: 'p1', credentialId: CREDENTIAL },
       '731904',
     );
-    expect(putPrf).toHaveBeenCalledWith('p1', { wrappedKey: expect.any(String), keyVersion: 1 }, '731904');
+    expect(putPrf).toHaveBeenCalledWith('p1', wrap, '731904');
   });
 
   it('refuses another passkey, or one that gives no PRF output', async () => {
@@ -795,7 +1372,7 @@ describe('readdPasskeyUnlock', () => {
     const none = vi.fn(async () => ({ credentialId: utf8('credential') }));
     for (const assert of [other, none]) {
       await expect(
-        readdPasskeyUnlock({ api: { putPrf }, crypto: fakeCrypto, assert }, { id: 'p1', credentialId: CREDENTIAL }),
+        readdPasskeyUnlock({ api: { putPrf }, crypto: fakeCrypto, secretKey: secretKey(1), assert }, { id: 'p1', credentialId: CREDENTIAL }),
       ).rejects.toBeInstanceOf(PasskeyError);
     }
     expect(putPrf).not.toHaveBeenCalled();
@@ -815,12 +1392,12 @@ describe('readdPasskeyUnlock', () => {
       return '731904';
     });
     await readdPasskeyUnlock(
-      { api: { putPrf }, crypto: fakeCrypto, assert, randomBytes: (n) => new Uint8Array(n) },
+      { api: { putPrf }, crypto: fakeCrypto, secretKey: secretKey(1), assert, randomBytes: (n) => new Uint8Array(n) },
       { id: 'p1', credentialId: CREDENTIAL },
       buildProof,
     );
     expect(order).toEqual(['assert', 'proof', 'putPrf']);
-    expect(putPrf).toHaveBeenCalledWith('p1', { wrappedKey: expect.any(String), keyVersion: 1 }, '731904');
+    expect(putPrf).toHaveBeenCalledWith('p1', wrap, '731904');
 
     // When the passkey touch fails or returns no PRF output, the proof builder is never called.
     const unused = vi.fn(async () => '731904');
@@ -829,6 +1406,7 @@ describe('readdPasskeyUnlock', () => {
         {
           api: { putPrf },
           crypto: fakeCrypto,
+          secretKey: secretKey(1),
           assert: vi.fn(async () => ({ credentialId: utf8('credential') })),
         },
         { id: 'p1', credentialId: CREDENTIAL },
@@ -838,3 +1416,65 @@ describe('readdPasskeyUnlock', () => {
     expect(unused).not.toHaveBeenCalled();
   });
 });
+
+describe('a replacement made because somebody may have a copy', () => {
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+  const input = { email: EMAIL, password: 'pw', makeKit: false, mayBeCopied: true };
+
+  it('is refused without a new Secret Key, judged by what this browser holds', async () => {
+    // A server that lists nothing still can't have the old key carried over.
+    const { deps, api, secretKeys } = setup();
+    await secretKeys.confirm(EMAIL, secretKey(1));
+
+    await expect(rotateKeys(deps, input)).rejects.toMatchObject({ reason: 'newKey' });
+
+    expect(fakeCalls).not.toContain('rotationStart');
+    expect(api.stage).not.toHaveBeenCalled();
+    expect(api.install).not.toHaveBeenCalled();
+  });
+
+  it('installs the new Secret Key’s copy alone for an account with no password', async () => {
+    const { deps, installs } = setup({ plans: [plan({ hasPassword: false })] });
+    deps.features = async () => ['secret-key'];
+
+    await rotateKeys(deps, { ...input, password: '', newSecretKey: secretKey(2) });
+
+    expect(fromUtf8(decodeWrapped(installs[0]?.sealedSecretKey))).toContain(secretKey(2).replace(/-/g, ''));
+    expect(installs[0]?.upload).toBeUndefined();
+    expect(installs[0]?.loginState).toBeUndefined();
+    expect(installs[0]?.wrappedRootKey).toBeUndefined();
+  });
+});
+
+describe('an item whose served key no longer opens', () => {
+  beforeEach(async () => {
+    resetFakeCrypto();
+    await fakeCrypto.unlock(USER, utf8(`wrapped:${USER}`), utf8('mk'), utf8('ek'));
+  });
+
+  it('is sealed again from the content this page still holds', async () => {
+    const damaged = { ...item(B, 3), ciphertext: encodeB64(utf8('damaged')) };
+    const { deps, staged } = setup({ pages: [[item(A, 1), damaged]] });
+    const json = '{"name":"held"}';
+    await rotateKeys(
+      {
+        ...deps,
+        checkItems: async () => ({
+          list: true,
+          behind: [],
+          held: [],
+          unreadable: [B],
+          name: (id) => id,
+          content: (id, revision) => (id === B && revision === 3 ? json : undefined),
+        }),
+      },
+      { email: EMAIL, password: 'pw', makeKit: false },
+    );
+    expect(staged.flatMap((batch) => batch.ids).sort()).toEqual([A, B]);
+    expect(fakeCalls).toContain('sealItem');
+  });
+});
+

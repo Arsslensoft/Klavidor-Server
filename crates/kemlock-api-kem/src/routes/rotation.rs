@@ -20,7 +20,7 @@ use super::profile::{account_of, other_devices, proof_needed, record};
 use super::reauth::reauthenticate;
 use super::two_step::{nonce_header, require_proof_via_api};
 use super::view::MaybeView;
-use crate::dto::{FreshProof, TokenResponse, decode};
+use crate::dto::{FreshProof, KdfDto, NotKeptDto, TokenResponse, decode};
 use crate::extract::{Authed, BatchBody, Body};
 use crate::openapi::ProblemDoc;
 use crate::problem::Problem;
@@ -32,13 +32,17 @@ use axum::{Extension, Json, Router, middleware};
 use kemlock_app::AppError;
 use kemlock_app::b64url;
 use kemlock_app::devices::KeyCopyRepo;
+use kemlock_app::federation_view::{CopyHolder, RotationReach};
 use kemlock_app::ports::{TokenSigner, UserRepo};
+use kemlock_app::profile::{Credentials, NewCredentials};
 use kemlock_app::rotation::{
     InstallRequest, Plan, Rotation, RotationError, RotationManifest, RotationStore, StagedItem,
 };
 use kemlock_domain::sends::SendId;
 use kemlock_domain::unlock::{GrantId, KeyProtection};
-use kemlock_domain::{ItemId, Owner, PasskeyId, Revision, SpaceId, UserId, WriteSignature};
+use kemlock_domain::{
+    ItemId, Owner, PasskeyId, PrfWrap, Revision, SpaceId, UserId, WriteSignature,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
@@ -76,7 +80,11 @@ impl From<RotationError> for Problem {
             ),
             RotationError::Federated => conflict(
                 "rotation-federated",
-                "This account's vault is federated: its keys can't be rotated while other servers hold it",
+                "This server can't replace the account's keys: they are another server's to replace",
+            ),
+            RotationError::Conflicts => conflict(
+                "rotation-conflicts",
+                "Some items have conflict versions that would be lost: settle them, or say to drop them",
             ),
             RotationError::AccountChanged => conflict(
                 "account-changed",
@@ -101,6 +109,8 @@ pub(crate) struct PasskeyHeld {
     id: Uuid,
     /// The WebAuthn credential id, base64url.
     credential_id: String,
+    /// The version of the wrap the server holds.
+    wrap_version: u8,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -184,7 +194,22 @@ pub(crate) struct PlanDto {
     items: ItemsHeld,
     /// How many spaces the account is a member of.
     spaces: u64,
+    /// The spaces without a chain where the account is a confirmed member.
+    unchained_spaces: Vec<UnchainedSpaceDto>,
     previous_keys: Option<PreviousKeysDto>,
+    /// Items with conflict versions, which a rotation would lose: the install is refused while
+    /// there are some, unless it says `dropConflicts`.
+    conflicts: u64,
+    /// Names the versions `conflicts` counts, base64url; there when it is above 0. Sent back as
+    /// `dropConflictsSeen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflicts_seen: Option<String>,
+    /// Other servers that hold copies of the account: each keeps the old ones until it has got
+    /// the new keys.
+    replicas: Vec<ReplicaDto>,
+    /// Changes made on other servers that could not be kept, per server, as a sync lists them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_kept: Vec<NotKeptDto>,
 }
 
 impl PlanDto {
@@ -199,6 +224,11 @@ impl PlanDto {
                 .passkeys
                 .iter()
                 .map(|(id, credential)| PasskeyHeld {
+                    wrap_version: if holdings.old_passkeys.contains(id) {
+                        1
+                    } else {
+                        PrfWrap::VERSION
+                    },
                     id: id.0,
                     credential_id: b64url::encode(credential),
                 })
@@ -250,10 +280,23 @@ impl PlanDto {
                 count: holdings.live_items.len(),
             },
             spaces: holdings.spaces,
+            unchained_spaces: holdings
+                .unchained_spaces
+                .iter()
+                .map(|(space, other_confirmer)| UnchainedSpaceDto {
+                    id: space.0,
+                    other_confirmer: *other_confirmer,
+                })
+                .collect(),
             previous_keys: plan.previous_keys.as_ref().map(|previous| PreviousKeysDto {
                 key_version: previous.key_version,
                 sealed: b64url::encode(&previous.sealed),
             }),
+            conflicts: holdings.conflicts,
+            conflicts_seen: (!holdings.conflict_versions.is_empty())
+                .then(|| b64url::encode(&holdings.conflict_versions.concat())),
+            replicas: Vec::new(),
+            not_kept: Vec::new(),
         }
     }
 }
@@ -318,6 +361,9 @@ pub(crate) struct DeviceCopyDto {
 pub(crate) struct PasskeyWrapDto {
     id: Uuid,
     wrapped_key: String,
+    /// The wrap's version: 2. Absent is 1, which is no longer stored.
+    #[serde(default)]
+    wrap_version: Option<u8>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -364,6 +410,19 @@ pub(crate) struct InstallRequestDto {
     sealed_previous_private_keys: String,
     /// The new root key's password wrap, 92 bytes; present exactly when the account has one.
     wrapped_root_key: Option<String>,
+    /// The Secret Key sealed under the new user key, 60 bytes, for the person's other devices.
+    #[serde(default)]
+    sealed_secret_key: Option<String>,
+    /// For a new Secret Key, all four of `upload`, `kdf`, `secretKeyVersion` and `ticket`, as
+    /// `PUT /account/password` takes them, with `wrappedRootKey` under the new credentials.
+    #[serde(default)]
+    upload: Option<String>,
+    #[serde(default)]
+    kdf: Option<KdfDto>,
+    #[serde(default)]
+    secret_key_version: Option<u8>,
+    #[serde(default)]
+    ticket: Option<String>,
     kit: Option<KitDto>,
     #[serde(default)]
     drop_kit: bool,
@@ -385,6 +444,15 @@ pub(crate) struct InstallRequestDto {
     /// The client moves the account's spaces to the new keys itself.
     #[serde(default)]
     spaces_handled: bool,
+    /// Drop the conflict versions held beside items of the vault, which the new keys could not
+    /// open (`conflicts` of the plan). Without it, a vault that has some is refused.
+    #[serde(default)]
+    drop_conflicts: bool,
+    /// `conflictsSeen` of the plan the person agreed to, with `dropConflicts`: where a version is
+    /// held now that it didn't name, the install is refused as `rotation-conflicts`. Versions it
+    /// named that are gone by now don't matter.
+    #[serde(default)]
+    drop_conflicts_seen: Option<String>,
     /// The signed manifest of the account's own vault as the install leaves it, in the form
     /// `PUT /manifests/{owner}` takes, signed by the new keys: stored in the same transaction.
     #[serde(default)]
@@ -410,6 +478,9 @@ pub(crate) struct RotatedDto {
     /// New tokens for the device that asked, bound to its DPoP key: the new security stamp ended
     /// the ones it held. Null when they could not be made: it signs in again.
     tokens: Option<TokenResponse>,
+    /// Other servers that have not got the new keys yet and still hold the old copies: at the
+    /// time of this answer, every server that holds a copy.
+    pending_replicas: Vec<ReplicaDto>,
 }
 
 fn rotation_id(text: &str) -> Result<[u8; 16], Problem> {
@@ -419,6 +490,37 @@ fn rotation_id(text: &str) -> Result<[u8; 16], Problem> {
 }
 
 impl InstallRequestDto {
+    /// The new password records and their ticket, when the request brings a new Secret Key.
+    fn new_secret_key(&self) -> Result<Option<(NewCredentials, Vec<u8>)>, Problem> {
+        match (
+            &self.upload,
+            &self.kdf,
+            self.secret_key_version,
+            &self.ticket,
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(upload), Some(kdf), Some(version), Some(ticket)) => Ok(Some((
+                NewCredentials {
+                    upload: decode("upload", upload)?,
+                    kdf: kdf.to_params()?,
+                    wrapped_root_key: self
+                        .wrapped_root_key
+                        .as_deref()
+                        .map(|wrap| decode("wrappedRootKey", wrap))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    secret_key_version: Some(version),
+                    auth_protocol_version: None,
+                    sealed_secret_key: None,
+                },
+                decode("ticket", ticket)?,
+            ))),
+            _ => Err(Problem::bad_request(
+                "a new Secret Key takes upload, kdf, secretKeyVersion and ticket together",
+            )),
+        }
+    }
+
     /// The request as the use case takes it, every value decoded.
     fn decoded(&self) -> Result<InstallRequest, Problem> {
         let kit = match &self.kit {
@@ -437,6 +539,13 @@ impl InstallRequestDto {
             None => None,
         };
         Ok(InstallRequest {
+            sealed_secret_key: self
+                .sealed_secret_key
+                .as_deref()
+                .map(|sealed| decode("sealedSecretKey", sealed))
+                .transpose()?,
+            // Checked against its ticket by the handler.
+            new_records: None,
             rotation: rotation_id(&self.rotation_id)?,
             from_version: self.from_version,
             to_version: self.to_version,
@@ -459,6 +568,9 @@ impl InstallRequestDto {
                 .passkeys
                 .iter()
                 .map(|p| {
+                    if p.wrap_version != Some(PrfWrap::VERSION) {
+                        return Err(Problem::from(AppError::PrfWrapVersion));
+                    }
                     Ok((
                         PasskeyId(p.id),
                         decode("passkeys.wrappedKey", &p.wrapped_key)?,
@@ -496,6 +608,25 @@ impl InstallRequestDto {
                 })
                 .collect::<Result<_, Problem>>()?,
             spaces_handled: self.spaces_handled,
+            drop_conflicts: self.drop_conflicts,
+            drop_conflicts_seen: match &self.drop_conflicts_seen {
+                Some(_) if !self.drop_conflicts => {
+                    return Err(Problem::bad_request(
+                        "dropConflictsSeen goes with dropConflicts",
+                    ));
+                }
+                Some(seen) => {
+                    let seen = decode("dropConflictsSeen", seen)?;
+                    let (versions, rest) = seen.as_chunks::<8>();
+                    if !rest.is_empty() {
+                        return Err(Problem::bad_request(
+                            "dropConflictsSeen is not a conflictsSeen",
+                        ));
+                    }
+                    Some(versions.to_vec())
+                }
+                None => None,
+            },
             manifest: match &self.manifest {
                 Some(sent) => Some(RotationManifest {
                     bytes: decode("manifest.manifest", &sent.manifest)?,
@@ -509,32 +640,60 @@ impl InstallRequestDto {
 
 // ---- federation ----
 
-/// Refuses an account whose vault is federated: a replica holds a copy of the account (its wraps and
-/// its ciphertext), or the personal vault has replicas. Another server's copies of the old root
-/// key's wraps and of the items can't be replaced from here, and an account that is itself a
-/// replica copy has no authority to rotate, unless this server became its home. A server with no
-/// federation answers nothing, so none is refused.
-async fn refuse_federated(view: &MaybeView, user: UserId) -> Result<(), Problem> {
-    let Some(view) = &view.0 else {
-        return Ok(());
-    };
-    let copied = view
-        .is_replica_account(user)
-        .await
-        .map_err(|e| Problem::from(AppError::from(e)))?
-        && !view
-            .became_home(user)
-            .await
-            .map_err(|e| Problem::from(AppError::from(e)))?;
-    let shared = view
-        .vault_servers(Owner::User(user))
-        .await
-        .map_err(|e| Problem::from(AppError::from(e)))?
-        .is_some();
-    if copied || shared {
-        return Err(RotationError::Federated.into());
+/// A space without a chain: whether someone else can confirm this member again after the keys are
+/// replaced.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnchainedSpaceDto {
+    id: Uuid,
+    /// Another confirmed owner or admin of the space is there.
+    other_confirmer: bool,
+}
+
+/// Another server that holds a copy of the account, of its vault or of a space it is in.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReplicaDto {
+    server_id: Uuid,
+    /// The base URL devices use; empty when this server holds none.
+    address: String,
+    /// The server runs an older version and keeps the old copies until it is updated.
+    keeps_old_copies: bool,
+}
+
+impl ReplicaDto {
+    fn list(holders: Vec<CopyHolder>) -> Vec<ReplicaDto> {
+        holders
+            .into_iter()
+            .map(|holder| ReplicaDto {
+                server_id: holder.server.0,
+                address: holder.address,
+                keeps_old_copies: holder.keeps_old_copies,
+            })
+            .collect()
     }
-    Ok(())
+}
+
+/// Refuses an account whose keys another server replaces: one this server holds a copy of, one
+/// whose home is elsewhere, and one in a space whose home is elsewhere, where its keys would have
+/// to move too. Answers the other servers that hold copies, which get the new keys by
+/// replication. A server with no federation refuses none and answers none.
+async fn reach(view: &MaybeView, user: UserId) -> Result<Vec<CopyHolder>, Problem> {
+    let Some(view) = &view.0 else {
+        return Ok(Vec::new());
+    };
+    let detail = match view
+        .rotation_reach(user)
+        .await
+        .map_err(|e| Problem::from(AppError::from(e)))?
+    {
+        RotationReach::Here(holders) => return Ok(holders),
+        RotationReach::AccountElsewhere => "the account's home is another server",
+        RotationReach::SpaceElsewhere => {
+            "a space the account is in has its home on another server: its keys can't move from here"
+        }
+    };
+    Err(Problem::from(RotationError::Federated).detail(detail))
 }
 
 // ---- wiring ----
@@ -555,7 +714,8 @@ where
         store: repos.0.clone(),
         env: api.crypto.clone(),
         push: api.hub.clone(),
-        notices: api.hub.notices(),
+        // Nothing waits for the mail server: the answer carries this device's new tokens.
+        notices: api.background_notices(),
         config: api.auth_config(),
     }
 }
@@ -564,21 +724,22 @@ where
 
 /// What the person must give before the account's keys change: its password again, and a fresh
 /// proof of the second step, or, with no password, a fresh answer of a passkey or security key.
-struct Gate<'a> {
-    password: Option<(&'a str, &'a str)>,
-    proof: Option<&'a FreshProof>,
+struct Gate {
+    password: Option<(String, String)>,
+    proof: Option<FreshProof>,
     passwordless: bool,
 }
 
 /// What is asked of the person, checked without spending anything: a missing part is said now.
-async fn gate<'a, S, P, K>(
+async fn gate<S, P, K>(
     api: &Api<S, P, K>,
+    authed: &Authed,
     user: UserId,
     passwordless: bool,
-    login_state: Option<&'a String>,
-    finalization: Option<&'a String>,
-    proof: Option<&'a FreshProof>,
-) -> Result<Gate<'a>, Problem>
+    login_state: Option<&String>,
+    finalization: Option<&String>,
+    proof: Option<&FreshProof>,
+) -> Result<Gate, Problem>
 where
     S: Store,
     P: Crypto,
@@ -588,17 +749,18 @@ where
         // With no password there is nothing to prove but a key in the person's hand: a session
         // alone must never replace the account's keys, so a fresh answer of a passkey or a
         // security key is required, whether or not a second step is on.
+        let detail =
+            "an account with no password needs a fresh answer of a passkey or security key";
         match proof {
             Some(proof @ FreshProof::Assertion(_)) => Some(proof),
-            _ => {
-                return Err(AppError::Invalid(
-                    "an account with no password needs a fresh answer of a passkey or security key",
-                )
-                .into());
+            Some(_) => {
+                let older = AppError::Invalid(detail);
+                return Err(super::two_step::proof_refused(authed, detail, older));
             }
+            None => return Err(AppError::Invalid(detail).into()),
         }
     } else {
-        proof_needed(api, user, proof).await?
+        proof_needed(api, authed, user, proof).await?
     };
     let password = if passwordless {
         None
@@ -606,28 +768,28 @@ where
         let (Some(login_state), Some(finalization)) = (login_state, finalization) else {
             return Err(AppError::Invalid("the password is needed").into());
         };
-        Some((login_state.as_str(), finalization.as_str()))
+        Some((login_state.clone(), finalization.clone()))
     };
     Ok(Gate {
         password,
-        proof,
+        proof: proof.cloned(),
         passwordless,
     })
 }
 
 /// Spends the password and the proof. With a second step on, the password alone is not enough: a
 /// stolen session and a guessed password must not replace the account's keys.
-async fn spend<S, P, K>(api: &Api<S, P, K>, authed: &Authed, gate: Gate<'_>) -> Result<(), Problem>
+async fn spend<S, P, K>(api: &Api<S, P, K>, authed: &Authed, gate: Gate) -> Result<(), Problem>
 where
     S: Store,
     P: Crypto,
     K: TokenSigner + Clone + 'static,
 {
-    if let Some((login_state, finalization)) = gate.password {
+    if let Some((login_state, finalization)) = &gate.password {
         let account = account_of(api, authed).await?;
         reauthenticate(api, authed, &account, login_state, finalization).await?;
     }
-    if let Some(proof) = gate.proof {
+    if let Some(proof) = &gate.proof {
         require_proof_via_api(api, authed, authed.actor.user, proof, !gate.passwordless).await?;
     }
     Ok(())
@@ -647,9 +809,19 @@ where
     K: TokenSigner + Clone + 'static,
     R: RotationStore + Clone + 'static,
 {
-    refuse_federated(&view, authed.actor.user).await?;
+    let holders = reach(&view, authed.actor.user).await?;
+    // Read once a change of the keys that is still running has ended.
+    api.settled(authed.actor.user).await?;
     let plan = rotation(&api, &repos).plan(authed.actor.user).await?;
     let mut dto = PlanDto::of(&plan);
+    dto.replicas = ReplicaDto::list(holders);
+    if let Some(view) = &view.0 {
+        let changes = view
+            .changes_not_kept(authed.actor.user)
+            .await
+            .map_err(AppError::from)?;
+        dto.not_kept = NotKeptDto::by_server(&changes);
+    }
     // The contacts as they are now: the page shows each one's fingerprint for the person to compare.
     for grant in &mut dto.emergency {
         let Some(grantee) = grant.grantee_id else {
@@ -684,7 +856,7 @@ where
     K: TokenSigner + Clone + 'static,
     R: RotationStore + Clone + 'static,
 {
-    refuse_federated(&view, authed.actor.user).await?;
+    reach(&view, authed.actor.user).await?;
     let request: StageRequest = body.json()?;
     let rotation_id = rotation_id(&request.rotation_id)?;
     let items = request
@@ -717,6 +889,20 @@ where
             })
         })
         .collect::<Result<Vec<_>, Problem>>()?;
+    let resealed: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let length = (item.ciphertext.len() + item.item_key.len()) as u64;
+            (item.id, length)
+        })
+        .collect();
+    crate::limits::check_resealed(
+        &api.store,
+        &api.live,
+        Owner::User(authed.actor.user),
+        &resealed,
+    )
+    .await?;
     let staged = rotation(&api, &repos)
         .stage(authed.actor.user, rotation_id, request.to_version, items)
         .await?;
@@ -757,6 +943,7 @@ where
     let account = account_of(&api, &authed).await?;
     let gated = gate(
         &api,
+        &authed,
         user,
         account.wrapped_root_key.is_empty(),
         dto.login_state.as_ref(),
@@ -782,15 +969,32 @@ where
     K: TokenSigner + Clone + 'static,
     R: RotationStore + Clone + 'static,
 {
-    refuse_federated(&view, authed.actor.user).await?;
+    let holders = reach(&view, authed.actor.user).await?;
     let dto: InstallRequestDto = body.json()?;
-    let request = dto.decoded()?;
+    let mut request = dto.decoded()?;
     let user = authed.actor.user;
+    if let Some((new, ticket)) = dto.new_secret_key()? {
+        let credentials = Credentials {
+            users: api.store.clone(),
+            repo: (),
+            auth: api.crypto.clone(),
+            seal: api.crypto.clone(),
+            env: api.crypto.clone(),
+            notices: api.hub.notices(),
+            config: api.auth_config(),
+        };
+        request.new_records = Some(
+            credentials
+                .rotated_records(user, new, &ticket, &authed.jkt)
+                .await?,
+        );
+    }
     let rotation = rotation(&api, &repos);
     // What can be known to be wrong is said before anything one-time is spent.
     let account = rotation.check(user, &request).await?;
     let gated = gate(
         &api,
+        &authed,
         user,
         account.wrapped_root_key.is_empty(),
         dto.login_state.as_ref(),
@@ -802,25 +1006,40 @@ where
     // and the proof are spent: another device's write makes the install incomplete, and that
     // must not burn a login state or a one-time code.
     rotation.precheck(&authed.actor, &request).await?;
-    spend(&api, &authed, gated).await?;
-    let after = rotation.install(&authed.actor, request).await?;
-    // The keys are rotated: nothing from here on can say they were not. The new security stamp
-    // ended every session, this device's too, so it gets new ones.
-    let tokens = other_devices(&api)
-        .renew(&authed.actor, &after, &authed.jkt)
-        .await;
-    record(
-        &api,
-        user,
-        Some(authed.actor.device),
-        "account.keys_rotated",
-        Some(format!("key version {}", after.key_version)),
-    )
-    .await;
-    Ok(Json(RotatedDto {
-        key_version: after.key_version,
-        tokens: tokens.map(|tokens| token_response(&tokens, api.now())),
-    }))
+    // From here on the install runs to its end, whatever becomes of the request, and the account's
+    // sign-ins wait for it, also while it waits for its turn.
+    api.clone()
+        .writing_keys(user, "rotation install", async move {
+            let rotation = self::rotation(&api, &repos);
+            // Staging looks at one request at a time: here is what they grow by together.
+            let _turn = crate::limits::gate(user).await;
+            if !api.live.storage_limits().is_unlimited() {
+                let staged = rotation.staged_lengths(user, request.rotation).await?;
+                crate::limits::check_resealed(&api.store, &api.live, Owner::User(user), &staged)
+                    .await?;
+            }
+            spend(&api, &authed, gated).await?;
+            let after = rotation.install(&authed.actor, request).await?;
+            // The keys are rotated: nothing from here on can say they were not. The new security
+            // stamp ended every session, this device's too, so it gets new ones.
+            let tokens = other_devices(&api)
+                .renew(&authed.actor, &after, &authed.jkt)
+                .await;
+            record(
+                &api,
+                user,
+                Some(authed.actor.device),
+                "account.keys_rotated",
+                Some(format!("key version {}", after.key_version)),
+            )
+            .await;
+            Ok::<_, Problem>(Json(RotatedDto {
+                key_version: after.key_version,
+                tokens: tokens.map(|tokens| token_response(&tokens, api.now())),
+                pending_replicas: ReplicaDto::list(holders),
+            }))
+        })
+        .await
 }
 
 /// The rotation routes. Merge the result into the main router, with the rotation store:
@@ -866,6 +1085,7 @@ where
     responses(
         (status = 200, description = "What the account holds that a rotation of its root key must cover", body = PlanDto),
         (status = 404, description = "The account has no keys yet", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -900,7 +1120,7 @@ fn doc_abandon() {}
         (status = 200, description = "The new root key is installed and every wrap of the old one is gone, in one transaction; every other session ended with the new security stamp", body = RotatedDto),
         (status = 400, description = "Something sent is malformed", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "`rotation-incomplete`, `rotation-stale-version`, `rotation-unsupported-items`, `spaces-need-rekey` or `account-changed`; nothing was written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`rotation-incomplete`, `rotation-stale-version`, `rotation-unsupported-items`, `spaces-need-rekey`, `rotation-conflicts`, `rotation-federated` or `account-changed`; nothing was written", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -931,6 +1151,9 @@ fn doc_previous_keys() {}
         GrantHeld,
         ContactOf,
         RecoveryHeld,
+        ReplicaDto,
+        UnchainedSpaceDto,
+        NotKeptDto,
         SendHeld,
         ItemsHeld,
         PreviousKeysDto,

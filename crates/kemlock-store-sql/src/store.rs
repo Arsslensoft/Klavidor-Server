@@ -1,14 +1,16 @@
 //! `SqlStore`: the handle every repository port is implemented on.
 
+use crate::column_seal::{Columns, UNSEALED};
 use crate::connect::{self, Pools, StoreOptions};
 use crate::error::StoreResult;
 use crate::lease;
 use crate::migrate;
 use kemlock_app::ports::{ServerInfo, StoreError};
-use kemlock_domain::ServerId;
 use kemlock_domain::privacy::Retention;
+use kemlock_domain::{ServerId, UserId};
 use sea_orm::DatabaseConnection;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// SQL storage for accounts, devices, tokens and the vault's items, on SQLite, PostgreSQL or
 /// MySQL. Cloning is cheap: clones share the pools.
@@ -46,6 +48,9 @@ impl std::fmt::Debug for SettingLookup {
     }
 }
 
+/// Each running write to an account's keys that this process marked: whose, and its name.
+pub(crate) type KeyWrites = Mutex<HashSet<(UserId, String)>>;
+
 #[derive(Debug)]
 struct Inner {
     /// Every write goes through here; on SQLite this pool holds a single connection.
@@ -53,6 +58,8 @@ struct Inner {
     /// Plain reads; on SQLite a pool of readers that never wait for a write.
     reader: DatabaseConnection,
     server_id: ServerId,
+    /// Seals the accounts' password records and wrapped keys, once the server has set it.
+    columns: OnceLock<Columns>,
     /// Applied over the saved retention settings each time they are read.
     retention_overlay: Overlay,
     /// The layered value of the few settings the store itself reads.
@@ -68,6 +75,8 @@ struct Inner {
     /// before and after, and on PostgreSQL and MySQL two transactions could each see two owners,
     /// each delete the other, and both commit. One server owns a database, as for `quota_gate`.
     owner_gate: tokio::sync::Mutex<()>,
+    /// The writes to accounts' keys this process is running ([`crate::key_writes`]).
+    key_writes: KeyWrites,
 }
 
 impl SqlStore {
@@ -90,11 +99,13 @@ impl SqlStore {
                 writer,
                 reader,
                 server_id,
+                columns: OnceLock::new(),
                 retention_overlay: Overlay::default(),
                 setting_overlay: SettingLookup::default(),
                 chain_states: crate::repo::ChainStates::default(),
                 quota_gate: tokio::sync::Mutex::new(()),
                 owner_gate: tokio::sync::Mutex::new(()),
+                key_writes: KeyWrites::default(),
             }),
         })
     }
@@ -186,10 +197,26 @@ impl SqlStore {
         self.inner.reader.ping().await.store()
     }
 
+    /// Removes the old database copies beside a SQLite database. For a running server, whose
+    /// migrations have run.
+    pub async fn prune_database_copies(&self) {
+        migrate::prune_copies(self.writer()).await;
+    }
+
     /// Closes the pools, letting SQLite checkpoint its WAL. Call it on shutdown.
     pub async fn close(&self) -> Result<(), StoreError> {
         self.inner.writer.close_by_ref().await.store()?;
         self.inner.reader.close_by_ref().await.store()
+    }
+
+    /// What the sealed columns are read and written with.
+    pub(crate) fn columns(&self) -> &Columns {
+        self.inner.columns.get().unwrap_or(&UNSEALED)
+    }
+
+    pub(crate) fn keep_columns(&self, columns: Columns) {
+        // The first seal counts: a second one would leave values written under two keys.
+        let _ = self.inner.columns.set(columns);
     }
 
     pub(crate) fn writer(&self) -> &DatabaseConnection {
@@ -208,6 +235,10 @@ impl SqlStore {
     /// Lock this around a space change that must leave the space a confirmed owner.
     pub(crate) async fn owner_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.owner_gate.lock().await
+    }
+
+    pub(crate) fn key_writes(&self) -> &KeyWrites {
+        &self.inner.key_writes
     }
 
     pub(crate) fn reader(&self) -> &DatabaseConnection {

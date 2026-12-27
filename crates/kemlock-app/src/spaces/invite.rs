@@ -46,7 +46,7 @@ impl<R: SpaceRepo, U: UserRepo, V: EventLog, C: Clock> InviteMember<R, U, V, C> 
         space: SpaceId,
         input: InviteInput,
     ) -> Result<Member, SpacesError> {
-        let email = Email::parse(&input.email)
+        let email = Email::parse_new(&input.email)
             .map_err(|_| SpacesError::Rule(SpaceError::Invalid("not an email address")))?;
         let state = load_open(&self.spaces, space).await?;
         // Who may invite is settled before the address is looked at, so that only someone who may

@@ -6,16 +6,19 @@
 //! device polls, then signs in through a challenge. The root key travels only as a `kx1` sealed
 //! box the server relays without opening.
 
+use super::auth::method_name;
 use super::guard;
-use crate::dto::{DeviceDto, TokenResponse, decode};
+use super::two_step::require_fresh_proof;
+use crate::dto::{DeviceDto, FreshProof, TokenResponse, decode};
 use crate::extract::{Authed, Body, Proof};
 use crate::openapi::ProblemDoc;
 use crate::problem::Problem;
 use crate::ratelimit::{Limiter, ip_key};
-use crate::signlog::token_ids;
+use crate::signlog::signed_in_ids;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use kemlock_app::devices::{
@@ -26,7 +29,7 @@ use kemlock_app::devices::{
 use kemlock_app::notices::Notices;
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::sso::RequireSso;
-use kemlock_app::{Sessions, TokenPair, b64url};
+use kemlock_app::{Sessions, SignedIn, TokenPair, b64url};
 use kemlock_domain::unlock::{ApprovalId, DeviceKeyCopy, KeyProtection};
 use kemlock_domain::{DeviceId, DeviceKind, Email, Owner};
 use serde::{Deserialize, Serialize};
@@ -185,6 +188,22 @@ pub(crate) struct ApprovalAnswerRequest {
     /// With `approve`: the root key sealed to the request's public key (docs/crypto.md, context
     /// `"device-approval"`), base64url. With `deny`: absent.
     pub(crate) sealed_key: Option<String>,
+    /// With `approve`: a fresh proof (the password, or with a second step on that step or a
+    /// security key's or passkey's answer). An account with nothing that can prove it needs a
+    /// sign-in of the last ten minutes instead. Denying needs none.
+    #[serde(default)]
+    pub(crate) proof: Option<FreshProof>,
+}
+
+/// `/auth/device/verify` for an account with a second step on: the approval is used up and no
+/// token is given until the step is passed, at the routes a password sign-in uses.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeviceSecondStepResponse {
+    /// `"two_factor_required"`.
+    pub(crate) status: String,
+    pub(crate) challenge: String,
+    pub(crate) methods: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -296,6 +315,7 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
             sso: RequireSso {
                 membership: self.store.clone(),
             },
+            steps: self.step_filter(),
         }
     }
 
@@ -396,10 +416,14 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         proof: Proof,
         Path(id): Path<String>,
     ) -> Result<Json<ApprovalPollResponse>, Problem> {
-        let polled = api
-            .poll_approval()
-            .execute(approval_id(&id)?, &proof.jkt)
-            .await?;
+        let id = approval_id(&id)?;
+        let mut polled = api.poll_approval().execute(id, &proof.jkt).await?;
+        // The sealed key is handed out as a change of the keys that is still running leaves it.
+        if let Poll::Approved { account, .. } = &polled
+            && api.settled(*account).await?
+        {
+            polled = api.poll_approval().execute(id, &proof.jkt).await?;
+        }
         let (status, sealed_key, account) = match polled {
             Poll::Pending => ("pending", None, None),
             Poll::Approved {
@@ -440,16 +464,30 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         State(api): State<Self>,
         proof: Proof,
         body: Body,
-    ) -> Result<Json<TokenResponse>, Problem> {
+    ) -> Result<Response, Problem> {
         let now = api.now();
         guard(&api.limits.sign_in, &ip_key(proof.ip), now)?;
         let request: DeviceVerifyRequest = body.json()?;
         let challenge = decode("challenge", &request.challenge)?;
+        if let Some(user) = api.device_sign_in().holder(&challenge).await? {
+            api.settled(user).await?;
+        }
         let verified = api.device_sign_in().verify(&challenge, &proof.jkt).await;
-        api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, token_ids))
+        api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, signed_in_ids))
             .await;
-        let tokens = verified?;
-        Ok(Json(token_response(&tokens, now)))
+        Ok(match verified? {
+            SignedIn::Tokens(tokens) => Json(token_response(&tokens, now)).into_response(),
+            SignedIn::SecondStep(step) => Json(DeviceSecondStepResponse {
+                status: "two_factor_required".to_owned(),
+                challenge: b64url::encode(&step.challenge),
+                methods: step
+                    .methods
+                    .into_iter()
+                    .map(|method| method_name(method).to_owned())
+                    .collect(),
+            })
+            .into_response(),
+        })
     }
 
     /// `GET /kem/v1/devices/approvals`: the account's pending requests.
@@ -476,6 +514,7 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
     ) -> Result<StatusCode, Problem> {
         let id = approval_id(&id)?;
         let request: ApprovalAnswerRequest = body.json()?;
+        let fresh = request.proof;
         let answer = match (request.decision.as_str(), request.sealed_key) {
             ("approve", Some(sealed_key)) => Answer::Approve {
                 sealed_key: decode("sealedKey", &sealed_key)?,
@@ -489,6 +528,14 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
             }
             _ => return Err(Problem::bad_request("decision must be approve or deny")),
         };
+        // Approving hands the vault to another device: a session alone can't.
+        if let Answer::Approve { sealed_key } = &answer {
+            guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+            api.answer_approval()
+                .check_approve(&authed.actor, id, sealed_key)
+                .await?;
+            require_fresh_proof(&api, &authed, fresh.as_ref()).await?;
+        }
         let approver_auth_time = OffsetDateTime::from_unix_timestamp(authed.auth_time)
             .unwrap_or(OffsetDateTime::UNIX_EPOCH);
         api.answer_approval()
@@ -562,12 +609,17 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         } else {
             body.json::<EndSessionRequest>()?.others
         };
+        let this = authed.actor.device;
         if others {
             api.end_session()
                 .execute_others(&authed.actor, authed.family, authed.auth_time)
                 .await?;
+            api.reload_shares
+                .drop_devices(authed.actor.user, |device| device != this);
         } else {
             api.end_session().execute(&authed.actor).await?;
+            api.reload_shares
+                .drop_devices(authed.actor.user, |device| device == this);
         }
         Ok(StatusCode::NO_CONTENT)
     }
@@ -582,6 +634,9 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         api.sign_out_device()
             .execute(&authed.actor, DeviceId(request.device_id))
             .await?;
+        api.reload_shares.drop_devices(authed.actor.user, |device| {
+            device == DeviceId(request.device_id)
+        });
         // The device that was signed out asks for changes at once, and learns that its session is over
         api.hub.wake(Owner::User(authed.actor.user));
         Ok(StatusCode::NO_CONTENT)
@@ -663,7 +718,10 @@ fn doc_device_request() {}
         ("id" = String, Path, description = "The request id"),
         ("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key"),
     ),
-    responses((status = 200, description = "The answer so far; only the key that made the request sees it", body = ApprovalPollResponse))
+    responses(
+        (status = 200, description = "The answer so far; only the key that made the request sees it", body = ApprovalPollResponse),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
 )]
 #[allow(dead_code)]
 fn doc_device_poll() {}
@@ -685,8 +743,9 @@ fn doc_device_challenge() {}
     params(("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key")),
     request_body = DeviceVerifyRequest,
     responses(
-        (status = 200, description = "Signed in; the approval is used up", body = TokenResponse),
+        (status = 200, description = "Signed in; the approval is used up. With a second step on, `status` is `two_factor_required` with a `challenge` and `methods` instead of tokens (`DeviceSecondStepResponse`)", body = TokenResponse),
         (status = 401, description = "The challenge is wrong, expired or used", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -708,6 +767,7 @@ fn doc_approvals_list() {}
     responses(
         (status = 204, description = "Answered"),
         (status = 400, description = "Expired, already answered, or a box of the wrong shape", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "Approving takes a fresh proof: `proof-required` (none came) or `proof-refused` (a wrong or used one)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "No such request for this account", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -806,6 +866,7 @@ fn doc_device_sign_out() {}
         DeviceChallengeRequest,
         DeviceChallengeResponse,
         DeviceVerifyRequest,
+        DeviceSecondStepResponse,
         PendingApprovalDto,
         ApprovalListResponse,
         ApprovalAnswerRequest,

@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { useRich, useT } from '@/i18n';
+import '@/i18n/tools';
 import { type Placement, offlineHomes } from '@/api/placement';
 import { buttonClass } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';

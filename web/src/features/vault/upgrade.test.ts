@@ -176,13 +176,14 @@ describe.each([
 });
 
 describe('a vault no list was ever signed for', () => {
-  it('holds nothing when the tab closes between the first signed write and its list', async () => {
+  it('holds what carries no signature, and takes the signed write whose list a closed tab never signed', async () => {
     const at = server(`user:${ACCOUNT}`);
     const first = await at.write(A, 1, 'a1');
     await at.write(B, 1, 'b1');
     const web = at.browser();
     await web.sync();
-    expect(web.names()).toEqual(['a1', 'b1']);
+    expect(web.names()).toEqual([]);
+    expect([...web.store.held.keys()].sort()).toEqual([A, B]);
 
     const edited = { ...(await at.write(A, 2, 'a2')), writer: ACCOUNT, writerKeyVersion: 1, writeSignature: 'c2ln' };
     at.items.set(A, first);
@@ -202,7 +203,7 @@ describe('a vault no list was ever signed for', () => {
 
     const next = at.browser();
     await next.sync();
-    expect(next.names()).toEqual(['a2', 'b1']);
-    expect(next.keeper.getWarning().items).toEqual([]);
+    expect(next.names()).toEqual(['a2']);
+    expect([...next.store.held.keys()]).toEqual([B]);
   });
 });

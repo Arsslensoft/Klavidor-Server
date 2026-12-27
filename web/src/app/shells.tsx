@@ -14,10 +14,12 @@ import { useKindCounts } from '@/features/vault/hooks';
 import { KIND_ORDER, kindIcon, kindPluralLabel } from '@/features/vault/kinds';
 import { OnlyWayInBanner } from '@/features/account/OnlyWayInBanner';
 import { RecoveryRequestBanner } from '@/features/account/RecoveryRequestBanner';
+import { SecretKeyBanner } from '@/features/secretKey/SecretKeyBanner';
 import { FailoverBanner } from '@/features/failover/Banner';
 import { useT } from '@/i18n';
 import { Icon, type IconName, Wordmark } from '@/ui/Icon';
 import { AccountMenu } from './AccountMenu';
+import { FirstKeysNotice, KeysInQuestion, useKeysStanding } from './KeysStanding';
 import { NewItemMenu } from './NewItemMenu';
 import { lockVault, signOut } from './actions';
 import { session } from './services';
@@ -94,6 +96,18 @@ function NavButton({ menu }: { menu: ReturnType<typeof useNavMenu> }) {
 }
 
 export function VaultShell() {
+  const state = useSessionState(session);
+  const standing = useKeysStanding();
+  // Locked, and still waiting for a last write: nothing of the vault stays on screen.
+  if (state.status === 'locked') return <PendingScreen />;
+  // Nothing of the vault is shown before its keys were looked at.
+  if (standing.state === 'checking') return <PendingScreen />;
+  if (standing.state !== 'clear') return <KeysInQuestion standing={standing} />;
+  return <OpenVaultShell />;
+}
+
+/** Mounted only while the keys are clear: whatever reads or syncs the vault starts in here. */
+function OpenVaultShell() {
   const t = useT();
   const navigate = useNavigate();
   const router = useRouter();
@@ -106,8 +120,6 @@ export function VaultShell() {
   const shown = (count: number) => (isKnown ? count : undefined);
   const menu = useNavMenu();
   const name = state.name?.trim() || state.email || '';
-  // Locked, and still waiting for a last write: nothing of the vault stays on screen.
-  if (state.status === 'locked') return <PendingScreen />;
   return (
     <div className="shell">
       <a className="sr" href="#main">
@@ -240,6 +252,8 @@ export function VaultShell() {
           <FailoverBanner />
           <RecoveryRequestBanner />
           <OnlyWayInBanner />
+          <SecretKeyBanner />
+          <FirstKeysNotice account={state.userId} />
           <Outlet />
         </main>
       </div>

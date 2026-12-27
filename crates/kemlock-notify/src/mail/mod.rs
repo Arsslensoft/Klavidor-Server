@@ -12,6 +12,7 @@ pub use smtp::{SmtpConfig, SmtpConfigError, SmtpMailer, SmtpSecurity};
 pub use template::{Branding, Rendered, render};
 
 use kemlock_app::notices::BoxFuture;
+use kemlock_domain::hide_set_aside;
 
 /// One mail, as text and HTML for the same message.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +21,23 @@ pub struct Mail {
     pub subject: String,
     pub text: String,
     pub html: String,
+}
+
+impl Mail {
+    /// What may be sent of this mail: none to an address a server made up for a copy of another
+    /// server's account, and no such address named in one that goes elsewhere.
+    pub(crate) fn without_set_aside(self) -> Option<Mail> {
+        if hide_set_aside(&self.to, "") != self.to {
+            return None;
+        }
+        let hide = |text: String| hide_set_aside(&text, "another server's account").into_owned();
+        Some(Mail {
+            to: self.to,
+            subject: hide(self.subject),
+            text: hide(self.text),
+            html: hide(self.html),
+        })
+    }
 }
 
 impl std::fmt::Debug for Mail {
@@ -112,5 +130,20 @@ mod tests {
         };
         assert!(!format!("{mail:?}").contains("123456"));
         assert_eq!(LogMailer.send(mail).await, Ok(()));
+    }
+
+    #[test]
+    fn nothing_is_mailed_to_or_about_a_made_up_address() {
+        let made_up = "0123456789abcdef0123456789abcdef@shared-space-copy.invalid";
+        let mail = |to: &str| Mail {
+            to: to.to_owned(),
+            subject: "A new member".to_owned(),
+            text: format!("{made_up} joined"),
+            html: format!("<p>{made_up} joined</p>"),
+        };
+        assert!(mail(made_up).without_set_aside().is_none());
+        let sent = mail("ada@example.com").without_set_aside().expect("sent");
+        assert_eq!(sent.text, "another server's account joined");
+        assert_eq!(sent.html, "<p>another server's account joined</p>");
     }
 }

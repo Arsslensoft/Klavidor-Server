@@ -7,7 +7,7 @@ import { createImportClient } from '@/import/client';
 import { ImportWorkerError } from '@/import/contract';
 import { manifestKeeper } from '@/manifest/instance';
 import { ME, SPACE, login, vaultItem } from '@/test/tools-fixtures';
-import { createFakeImportWorker, FAKE_EXPORT_PASSWORD } from '@/test/fake-import-worker';
+import { createFakeImportWorker } from '@/test/fake-import-worker';
 import { renderWithIntl } from '@/test/render';
 import {
   ImportExportScreen,
@@ -180,6 +180,8 @@ describe('Import', () => {
   });
 });
 
+const STRONG_PASSWORD = 'tarmac lantern pickle orbit';
+
 describe('Export', () => {
   it('lists the formats and turns a space\'s policy into a disabled box', () => {
     setup();
@@ -192,12 +194,21 @@ describe('Export', () => {
     expect(off).not.toBeChecked();
   });
 
-  it('needs a password of 8 characters for an encrypted export, then saves what the worker wrote', async () => {
+  it('refuses an export password that is easy to guess', async () => {
+    const { save } = setup();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('New export password'), 'passwordpassword');
+    await user.click(screen.getByRole('button', { name: 'Export' }));
+    expect(await screen.findByText(/That is too easy to guess/)).toBeInTheDocument();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('needs a password as strong as a master password, then saves what the worker wrote', async () => {
     const { save } = setup();
     const user = userEvent.setup();
     const button = screen.getByRole('button', { name: 'Export' });
     expect(button).toBeDisabled();
-    await user.type(screen.getByLabelText('New export password'), FAKE_EXPORT_PASSWORD);
+    await user.type(screen.getByLabelText('New export password'), STRONG_PASSWORD);
     expect(button).toBeEnabled();
     await user.click(button);
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -214,7 +225,7 @@ describe('Export', () => {
     const { save } = setup();
     const user = userEvent.setup();
     await user.click(screen.getByLabelText('Family, 1 item'));
-    await user.type(screen.getByLabelText('New export password'), FAKE_EXPORT_PASSWORD);
+    await user.type(screen.getByLabelText('New export password'), STRONG_PASSWORD);
     await user.click(screen.getByRole('button', { name: 'Export' }));
     await waitFor(() => expect(save).toHaveBeenCalled());
     const written = JSON.parse(new TextDecoder().decode(save.mock.calls[0]?.[0] as Uint8Array)) as { items: unknown[] };
@@ -262,7 +273,7 @@ describe('Export', () => {
     };
     const { save } = setup({ client: big });
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText('New export password'), FAKE_EXPORT_PASSWORD);
+    await user.type(screen.getByLabelText('New export password'), STRONG_PASSWORD);
     await user.click(screen.getByRole('button', { name: 'Export' }));
     expect(await screen.findByText(/This backup can't be restored whole: it has 3 items in 33 MB/)).toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();

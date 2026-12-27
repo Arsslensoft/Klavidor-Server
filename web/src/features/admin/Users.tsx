@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClie
 import { useMemo, useState } from 'react';
 import type { AdminInvite, AdminSpace, AdminUser, InviteIssued } from '@/api/admin';
 import { readEvery } from '@/app/readEvery';
-import { session } from '@/app/services';
+import { configQuery, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { type MessageId, useT } from '@/i18n';
 import { Button } from '@/ui/Button';
@@ -13,6 +13,7 @@ import { RowMenu, type RowMenuItem } from '@/ui/RowMenu';
 import { admin } from './client';
 import { relative } from './format';
 import { useReauth } from './reauth';
+import { SignInLinks } from './SignInLinks';
 import { ErrorNotice, LoadFailed, Loading, PageHead, SelectBox, TextBox } from './ui';
 
 export type UserAction = 'allow' | 'give-back' | 'sign-out' | 'disable' | 'enable' | 'reset-two-step' | 'erase' | 'cancel-erasure';
@@ -76,6 +77,7 @@ function UserRow({
   now,
   busy,
   onAction,
+  onSignInLinks,
 }: {
   user: AdminUser;
   /** The admin's own row: nothing there may cut them off or take their rights. */
@@ -83,6 +85,7 @@ function UserRow({
   now?: number | undefined;
   busy?: boolean | undefined;
   onAction: (action: UserAction, user: AdminUser) => void;
+  onSignInLinks?: ((user: AdminUser) => void) | undefined;
 }) {
   const t = useT();
   const who = user.name ?? user.email;
@@ -111,6 +114,15 @@ function UserRow({
               ]),
         item('erase', 'admin.users.erase', true),
       ];
+  if (onSignInLinks) {
+    // Before "Delete account", which stays last.
+    const at = items.findIndex((entry) => entry.id === 'erase');
+    items.splice(at === -1 ? items.length : at, 0, {
+      id: 'sign-in-links',
+      label: t('admin.users.signInLinks'),
+      onAction: () => onSignInLinks(user),
+    });
+  }
   return (
     <tr>
       <td>
@@ -218,6 +230,8 @@ export interface UsersViewProps {
   onInvite: (email: string) => Promise<boolean> | void;
   onInviteAction: (action: InviteAction, invite: AdminInvite) => void;
   onAction: (action: UserAction, user: AdminUser) => Promise<boolean> | void;
+  /** Opens an account's single sign-on links; absent where the server has none to list. */
+  onSignInLinks?: ((user: AdminUser) => void) | undefined;
   onChangeOwner: (space: AdminSpace, userId: string) => Promise<boolean> | void;
   /** The space whose last change of owner was only queued: its owners must sign it (a chained space). */
   ownerQueuedFor?: string | undefined;
@@ -336,6 +350,7 @@ export function UsersView(props: UsersViewProps) {
                     self={user.id === props.me}
                     now={now}
                     busy={props.busy}
+                    onSignInLinks={props.onSignInLinks}
                     onAction={(action, target) => {
                       if (action === 'enable' || action === 'cancel-erasure') props.onAction(action, target);
                       else setAsked({ action, user: target });
@@ -519,6 +534,8 @@ export default function Users() {
   const [issued, setIssued] = useState<InviteIssued | undefined>();
   const me = useSessionState(session).userId;
   const { guard, dialog } = useReauth(admin);
+  const config = useQuery(configQuery);
+  const [linksOf, setLinksOf] = useState<AdminUser | null>(null);
   const users = useInfiniteQuery({
     queryKey: ['admin', 'users', search],
     // Someone may be signing up with an invitation made here a moment ago.
@@ -616,12 +633,14 @@ export default function Users() {
         onInviteAction={(action, target) => inviteAct.mutate({ action, target })}
         onAction={(action, user) => act.mutateAsync({ action, user }).then(ok, failed)}
         onChangeOwner={(space, userId) => owner.mutateAsync({ space, userId }).then(ok, failed)}
+        onSignInLinks={config.data?.features?.includes('approval-proof') ? setLinksOf : undefined}
         ownerQueuedFor={ownerQueuedFor}
         hasMore={users.hasNextPage}
         onMore={() => void users.fetchNextPage()}
         busy={act.isPending || invite.isPending || inviteAct.isPending || owner.isPending}
         error={users.error ?? spaces.error ?? invites.error ?? act.error ?? invite.error ?? inviteAct.error ?? owner.error}
       />
+      {linksOf ? <SignInLinks user={linksOf} guard={guard} onClose={() => setLinksOf(null)} /> : null}
       {dialog}
     </>
   );

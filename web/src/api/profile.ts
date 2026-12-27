@@ -28,6 +28,10 @@ export interface ProfileDto {
   mail: boolean;
   /** `0` = v1 password-only, `>= 1` = 2SKD with a client Secret Key. */
   secretKeyVersion?: number;
+  /** Whether the account may sign in to the web vault. */
+  allowWebVault?: boolean;
+  /** Whether a new device may ask for approval; absent where the server has no such switch. */
+  allowDeviceRequests?: boolean;
 }
 
 /** What replaces the account's password record: made in the browser, in the worker. */
@@ -43,6 +47,10 @@ export interface NewCredential {
   kdf: KdfDto;
   /** The root key under the new master key and export key, base64url, 92 bytes. */
   wrappedRootKey: string;
+  /** 2 when the record is made with a Secret Key; left out, the account keeps what it has. */
+  secretKeyVersion?: 2;
+  /** The Secret Key's copy for the person's other devices, where the server takes one (`secret-key`). */
+  sealedSecretKey?: string;
 }
 
 export interface PasswordChange extends PasswordProof, NewCredential {
@@ -79,6 +87,9 @@ export function createProfileApi(http: Http) {
     /** A blank name clears it. Refused (403 `sso-managed`) when an identity provider owns it. */
     rename: (name: string) =>
       http.request<ProfileDto>({ method: 'PATCH', path: '/kem/v1/account/profile', body: { name } }),
+    /** Ways into the account. Turning one off is free; back on takes `proof`. */
+    setSignInChoices: (choices: { allowDeviceRequests?: boolean; allowWebVault?: boolean; proof?: Proof }) =>
+      http.request<ProfileDto>({ method: 'PATCH', path: '/kem/v1/account/profile', body: choices }),
     /**
      * OPAQUE registration, first answer: bound to the account's address, or, with `email`, to the
      * address it is about to have, and a ticket that the last call must carry back.
@@ -114,6 +125,12 @@ export function createProfileApi(http: Http) {
     requestEmailChange: (change: EmailChange) =>
       http.request<EmailChangeRequested>({ method: 'POST', path: '/kem/v1/account/email', body: change }),
     cancelEmailChange: () => http.send({ method: 'DELETE', path: '/kem/v1/account/email' }),
+    /**
+     * Keeps the Secret Key's copy on the account, for a server with `secret-key`. Replacing one
+     * takes a fresh `proof`.
+     */
+    putSecretKey: (copy: { sealedSecretKey: string; keyVersion: number; proof?: Proof }) =>
+      http.send({ method: 'PUT', path: '/kem/v1/account/secret-key', body: copy }),
     /** The link's token is the proof: no session needed. */
     confirmEmailChange: (token: string) =>
       http.request<{ email: string }>({

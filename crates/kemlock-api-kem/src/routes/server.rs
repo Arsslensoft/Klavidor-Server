@@ -73,22 +73,22 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 // A vault that isn't federated here is left out, not reported as missing.
                 if let Some(servers) = known {
                     let mut listed = VaultServersDto::from_view(&servers);
-                    if matches!(owner, Owner::Space(_)) {
-                        if let Some(record) = &servers.promotion {
-                            listed.promotion_key = view
-                                .promotion_key(owner, record)
-                                .await
-                                .map_err(|e| Problem::from(AppError::from(e)))?
-                                .map(|key| kemlock_app::b64url::encode(&key));
-                        }
-                        listed.earlier_promotions = view
-                            .earlier_promotions(owner)
+                    // For a person's vault as for a space: a device that missed a failover
+                    // checks every move since the home it knew.
+                    if let Some(record) = &servers.promotion {
+                        listed.promotion_key = view
+                            .promotion_key(owner, record)
                             .await
                             .map_err(|e| Problem::from(AppError::from(e)))?
-                            .iter()
-                            .map(EarlierPromotionDto::from_view)
-                            .collect();
+                            .map(|key| kemlock_app::b64url::encode(&key));
                     }
+                    listed.earlier_promotions = view
+                        .earlier_promotions(owner)
+                        .await
+                        .map_err(|e| Problem::from(AppError::from(e)))?
+                        .iter()
+                        .map(EarlierPromotionDto::from_view)
+                        .collect();
                     vaults.push(listed);
                 }
             }
@@ -110,23 +110,34 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             setup: setup.to_owned(),
             signups_allowed: api.live.signups_offered(),
             features: {
-                vec![
-                    "opaque".to_owned(),
-                    "opaque2".to_owned(),
-                    "sig2".to_owned(),
-                    "2skd".to_owned(),
-                    "sk2".to_owned(),
-                    "opaque-epochs".to_owned(),
-                    "passwordless".to_owned(),
-                    "dpop".to_owned(),
-                    "totp".to_owned(),
-                    "sync".to_owned(),
-                    "live".to_owned(),
-                    "manifest".to_owned(),
-                    "device-list".to_owned(),
-                    "account-keys".to_owned(),
-                    "sends".to_owned(),
+                let mut features: Vec<String> = [
+                    "opaque",
+                    "sig2",
+                    "2skd",
+                    "sk2",
+                    "opaque-epochs",
+                    "passwordless",
+                    "dpop",
+                    "totp",
+                    "sync",
+                    "live",
+                    "manifest",
+                    "device-list",
+                    "account-keys",
+                    "sends",
+                    "send-2",
+                    "secret-key",
+                    "prf-wrap-2",
+                    "approval-proof",
+                    "reload-share",
+                    "rotation-2",
                 ]
+                .map(str::to_owned)
+                .to_vec();
+                if api.live.allow_opaque2() {
+                    features.push("opaque2".to_owned());
+                }
+                features
             },
             vaults,
             opaque2_identity_key: api
@@ -149,6 +160,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 .merge_from(super::devices::document())
                 .merge_from(super::files::FilesDoc::openapi())
                 .merge_from(super::sso::SsoApiDoc::openapi())
+                .merge_from(super::reload_share::ReloadShareDoc::openapi())
                 .merge_from(super::spaces::openapi())
                 .merge_from(super::space_chain::openapi())
                 .merge_from(super::space_recovery::openapi())

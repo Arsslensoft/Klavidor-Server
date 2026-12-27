@@ -43,6 +43,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[exclude = "*.zst"]
 struct Dist;
 
+/// The signature of `web-manifest.json`, which a release adds to `web/dist` after the build
+/// (docs/web-integrity.md). On its own because it has no compressed copies; a build without it embeds
+/// nothing here, and the address answers 404.
+#[derive(RustEmbed)]
+#[folder = "../../web/dist"]
+#[include = "web-manifest.sig.json"]
+struct Signature;
+
+const SIGNATURE: &str = "web-manifest.sig.json";
+
 /// The Content-Security-Policy of every web vault response: scripts only from this server, plus
 /// `'wasm-unsafe-eval'` for the crypto worker's WebAssembly; no inline script, no `eval`; Trusted
 /// Types required, with the one policy `kemlock`. The one outside call is the breach check's
@@ -308,8 +318,12 @@ async fn file(name: &str, headers: &HeaderMap) -> Option<Response> {
             body_of(variant.data),
             hex(&variant.metadata.sha256_hash()),
         ),
-        None => match Dist::get(name) {
-            // A font or an image, embedded as it is.
+        None => match Dist::get(name).or_else(|| {
+            (name == SIGNATURE)
+                .then(|| Signature::get(SIGNATURE))
+                .flatten()
+        }) {
+            // A font, an image or the manifest's signature, embedded as it is.
             Some(original) => (
                 None,
                 body_of(original.data),
@@ -515,6 +529,37 @@ mod tests {
                 .expect("index")
                 .status(),
             StatusCode::NOT_MODIFIED
+        );
+    }
+
+    /// Present only in a signed release: then it goes out as it is, and otherwise the address is a
+    /// plain 404, not the app's page.
+    #[tokio::test]
+    async fn the_manifest_signature_is_served_as_it_is_or_not_at_all() {
+        let on_disk = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/dist/web-manifest.sig.json"
+        ));
+        let response = respond(
+            "/web-manifest.sig.json",
+            &headers(&[("accept-encoding", "gzip, br")]),
+        )
+        .await;
+        match on_disk {
+            Ok(signature) => {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+                assert_eq!(body(response).await, signature);
+            }
+            Err(_) => assert_eq!(response.status(), StatusCode::NOT_FOUND),
+        }
+        // Nothing else comes out of the signature's own folder listing.
+        assert_eq!(
+            Signature::iter()
+                .filter(|name| name.as_ref() != SIGNATURE)
+                .count(),
+            0
         );
     }
 

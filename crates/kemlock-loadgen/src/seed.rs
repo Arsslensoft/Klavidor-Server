@@ -68,6 +68,7 @@ async fn seed_one(
     }
     let (tokens, _took) = device.sign_in(&email).await?;
     let user_id = tokens.user_id.clone();
+    device.allow_unsigned_writes(&email, &tokens).await?;
 
     let mut item_ids = Vec::with_capacity(items);
     let mut writes = Vec::with_capacity(batch);

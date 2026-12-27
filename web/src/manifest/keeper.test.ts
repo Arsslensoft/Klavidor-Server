@@ -5,12 +5,19 @@ import type { ItemDto } from '@/api/types';
 import { CryptoError } from '@/crypto/types';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
 import { TOMBSTONE_HASH, type Manifest, ciphertextHash, decodeManifest, encodeManifest } from './format';
-import { NO_WARNING, VERIFY_EVERY_MS, createManifestKeeper } from './keeper';
-import { memoryRecordStore } from './records';
+import {
+  NO_WARNING,
+  UNREAD_AFTER_MS,
+  VERIFY_EVERY_MS,
+  createManifestKeeper,
+  CONFIRM_WITHIN_MS,
+} from './keeper';
+import { memoryRecordStore, parseManifestRecord } from './records';
 
 const ACCOUNT = '99999999-9999-4999-8999-999999999999';
 const OWN = `user:${ACCOUNT}`;
 const SPACE = 'space:44444444-4444-4444-8444-444444444444';
+const SPACE_ID = SPACE.slice('space:'.length);
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const C = '33333333-3333-4333-8333-333333333333';
@@ -84,12 +91,14 @@ function setup(
     spaceSigner?: (
       space: string,
       signer: string,
-      options?: { former?: boolean; manifest?: { holdsOne: boolean } },
+      options?: { former?: boolean; collection?: string; manifest?: { holdsOne: boolean }; every?: boolean },
     ) => Promise<Uint8Array | null>;
     spaces?: () => Promise<string[]>;
     held?: (space: string) => Promise<boolean>;
+    shown?: () => string[];
     uncompared?: (space: string) => Promise<boolean>;
     maxBytes?: number;
+    syncAgain?: () => void;
   } = {},
 ) {
   const stored = new Map<string, ManifestDto>();
@@ -121,6 +130,7 @@ function setup(
   };
   const records = memoryRecordStore();
   const timers: Array<() => void> = [];
+  const delays: number[] = [];
   let clock = 1_000_000;
   const keeper = createManifestKeeper({
     api,
@@ -131,9 +141,13 @@ function setup(
     ...(options.uncompared ? { uncompared: options.uncompared } : {}),
     ...(options.spaces ? { spaces: options.spaces } : {}),
     ...(options.held ? { held: options.held } : {}),
+    ...(options.shown ? { shown: options.shown } : {}),
     ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}),
+    ...(options.syncAgain ? { syncAgain: options.syncAgain } : {}),
     now: () => clock,
-    schedule: (run) => {
+    monotonic: () => clock,
+    schedule: (run, ms) => {
+      delays.push(ms);
       timers.push(run);
       return () => undefined;
     },
@@ -144,6 +158,7 @@ function setup(
     stored,
     records,
     timers,
+    delays,
     advance: (ms: number) => {
       clock += ms;
     },
@@ -390,7 +405,6 @@ describe('checking what the server serves against the manifest', () => {
 });
 
 describe('a space’s manifest', () => {
-  const SPACE_ID = SPACE.slice('space:'.length);
 
   it('is still read when its signer has since been taken out', async () => {
     // The member answers only for what they signed before.
@@ -423,7 +437,7 @@ describe('a space’s manifest', () => {
       spaceSigner: async (_space, _signer, options) => (member || options?.former ? utf8(MEMBER) : null),
     });
     run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries: [await listed(A, 1)] }, MEMBER));
-    await run.keeper.acceptedManifest(SPACE);
+    await run.sync([item(A, 1, undefined, SPACE)]);
     member = false;
     const next = [await listed(A, 1), await listed(B, 7)];
     run.stored.set(SPACE, served({ owner: SPACE, counter: 3, entries: next }, MEMBER));
@@ -483,7 +497,7 @@ describe('a space’s manifest', () => {
     const blank = { id: A, revision: 2, hash: TOMBSTONE_HASH, deleted: false };
     const run = setup({ spaceSigner: async () => utf8(MEMBER) });
     run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries: [await listed(A, 2)] }, MEMBER));
-    await run.keeper.acceptedManifest(SPACE);
+    await run.sync([item(A, 2, undefined, SPACE)]);
     run.stored.set(SPACE, served({ owner: SPACE, counter: 3, entries: [blank] }, MEMBER));
     expect((await run.keeper.acceptedManifest(SPACE))?.entries).toEqual([await listed(A, 2)]);
     // Read again, and after the signer's keys say no more: still the accepted copy.
@@ -517,6 +531,34 @@ describe('a space’s manifest', () => {
     await run.keeper.verify(true);
     await run.keeper.flush();
     expect(putBody(run.api).manifest).toEqual({ owner: SPACE, counter: 3, entries });
+  });
+
+  it('signs again at most once a day what an earlier list of an editor already named as it is', async () => {
+    let edits = true;
+    const spaceSigner = async (_space: string, signer: string, options?: { collection?: string }) => {
+      if (signer === ACCOUNT) return utf8(ACCOUNT);
+      return options?.collection !== undefined && !edits ? null : utf8(MEMBER);
+    };
+    const entries = [await listed(A, 1)];
+    const run = setup({ spaceSigner });
+    /** The other editor, who may not edit the item's collection, signs the list once more. */
+    const theirs = async (counter: number) => {
+      run.stored.set(SPACE, served({ owner: SPACE, counter, entries }, MEMBER));
+      await run.keeper.verify(true);
+      await run.keeper.flush();
+    };
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries }, MEMBER));
+    await run.sync([item(A, 1, undefined, SPACE)]);
+    // Its signer edits there no more, and still edits elsewhere: a new device needs the list again.
+    edits = false;
+    await theirs(2);
+    expect(run.api.put).toHaveBeenCalledTimes(1);
+    await theirs(4);
+    expect(run.api.put).toHaveBeenCalledTimes(1);
+    run.advance(24 * 3600 * 1000);
+    await theirs(5);
+    expect(run.api.put).toHaveBeenCalledTimes(2);
+    expect(putBody(run.api, 1).manifest).toEqual({ owner: SPACE, counter: 6, entries });
   });
 
   it('says a space waits to be compared, not that its list is wrong, and takes and signs nothing of it', async () => {
@@ -706,6 +748,475 @@ describe('a space’s manifest', () => {
     await blind.records.put(`${ACCOUNT}|${SPACE}`, record);
     await blind.sync([item(A, 2, 'one', SPACE)]);
     expect(blind.keeper.getWarning()).toBe(NO_WARNING);
+  });
+});
+
+describe('a space list signed with a key its signer has replaced', () => {
+  const EDITOR = MEMBER;
+  interface Held {
+    /** The key the served signature is made with. */
+    key?: string;
+    /** Whether this browser accepted the list before. */
+    record?: boolean;
+    /** Who the record says signed it; null for a record from before that was kept. */
+    recorded?: string | null;
+    /** Who the server says signed it. */
+    claimed?: string;
+    chained?: boolean;
+    /** Editors of the space who may not edit the collection of the items. */
+    elsewhere?: string[];
+    /** A second item, which the list names and this browser never opened. */
+    unopened?: boolean;
+    held?: () => Promise<boolean>;
+  }
+
+  /**
+   * The server holds a list by `signer`, under a key they have since replaced unless said, and
+   * `editors` may write the space. A space with no chain has no earlier bundles on record.
+   */
+  async function held(signer: string, editors: string[], over: Held = {}) {
+    const { key = `old:${signer}`, record = true, recorded = signer, claimed = signer, elsewhere = [] } = over;
+    const spaceSigner = Object.assign(
+      async (_space: string, who: string, options?: { collection?: string; every?: boolean }) =>
+        editors.includes(who) && !((options?.every || options?.collection !== undefined) && elsewhere.includes(who))
+          ? utf8(who)
+          : null,
+      over.chained === false ? {} : { pastBundles: (_space: string, who: string) => [utf8(`old:${who}`)] },
+    );
+    const run = setup({ spaceSigner, spaces: async () => [SPACE_ID], ...(over.held ? { held: over.held } : {}) });
+    const entries = [await listed(A, 1), ...(over.unopened ? [await listed(B, 1)] : [])];
+    const dto = { ...served({ owner: SPACE, counter: 2, entries }, key), signer: claimed };
+    run.stored.set(SPACE, dto);
+    if (record) {
+      const by = recorded === null ? {} : { signer: recorded };
+      const kept = { manifest: dto.manifest, counter: 2, deleted: {}, version: 2 as const, ...by };
+      await run.records.put(`${ACCOUNT}|${SPACE}`, kept);
+    }
+    const settle = async () => {
+      if (over.unopened) run.keeper.served(item(B, 1, undefined, SPACE), false);
+      await run.sync([item(A, 1, undefined, SPACE)]);
+      await run.keeper.flush();
+    };
+    /** A write of this browser's, after which the list is signed with what it may vouch for. */
+    const write = async () => {
+      await run.keeper.wrote([item(A, 2, undefined, SPACE)]);
+      await run.keeper.flush();
+      return putBody(run.api, run.api.put.mock.calls.length - 1).manifest?.entries;
+    };
+    return { ...run, entries, settle, write, dto };
+  }
+
+  /** What is signed for an item nothing here can vouch for: named, with no copy. */
+  const unvouchedB = async () => ({ ...(await listed(B, 1)), hash: TOMBSTONE_HASH });
+
+  it('is signed again where it was this account’s own, over what was accepted', async () => {
+    const run = await held(ACCOUNT, [ACCOUNT]);
+    await run.settle();
+    expect(putBody(run.api).manifest).toEqual({ owner: SPACE, counter: 3, entries: run.entries });
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+  });
+
+  it('is signed again by another editor when its signer replaced their key', async () => {
+    const run = await held(EDITOR, [EDITOR, ACCOUNT]);
+    await run.settle();
+    expect(putBody(run.api).manifest).toEqual({ owner: SPACE, counter: 3, entries: run.entries });
+  });
+
+  it('is left alone by one who may only read the space', async () => {
+    const run = await held(EDITOR, [EDITOR]);
+    await run.settle();
+    expect(run.api.put).not.toHaveBeenCalled();
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+  });
+
+  it('is left alone when no bundle of its signer checks the signature', async () => {
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], { key: 'nobody' });
+    await run.settle();
+    expect(run.api.put).not.toHaveBeenCalled();
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+  });
+
+  it('is not taken by a browser with no record of it', async () => {
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], { record: false });
+    await run.settle();
+    expect(run.keeper.getWarning().manifests).toEqual([{ owner: SPACE, problem: 'invalid' }]);
+    expect(await run.keeper.acceptedManifest(SPACE)).toBeNull();
+    expect(run.api.put).not.toHaveBeenCalled();
+  });
+
+  it('gains nothing when the accepted bytes come with a signature by another’s replaced key', async () => {
+    // Accepted as the member's; served as this account's, under a key this account replaced.
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], { claimed: ACCOUNT, key: `old:${ACCOUNT}`, unopened: true });
+    await run.settle();
+    await run.keeper.signAfterReplacement(SPACE);
+    expect(run.api.put).not.toHaveBeenCalled();
+    expect((await run.records.get(`${ACCOUNT}|${SPACE}`))?.signer).toBe(EDITOR);
+  });
+
+  it('signs on nothing its proven signer may not vouch for, whoever the server names', async () => {
+    const over = { claimed: ACCOUNT, key: `old:${ACCOUNT}`, unopened: true, elsewhere: [EDITOR] };
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], over);
+    await run.settle();
+    expect(await run.write()).toContainEqual(await unvouchedB());
+    // Nor does its own list bring the copy back.
+    expect((await run.keeper.acceptedManifest(SPACE))?.entries).toContainEqual(await unvouchedB());
+  });
+
+  it('keeps nothing of a list that a newer one takes the place of, unless it accepted it', async () => {
+    // The member may not edit the items' collection; another list of theirs only names B.
+    const over = { key: EDITOR, unopened: true, elsewhere: [EDITOR] };
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], over);
+    const newer = [await listed(A, 1), await unvouchedB()];
+    run.keeper.served(item(B, 1, undefined, SPACE), false);
+    await run.sync([item(A, 1, undefined, SPACE)]);
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 9, entries: newer }, EDITOR));
+    expect((await run.keeper.acceptedManifest(SPACE))?.entries).toContainEqual(await unvouchedB());
+    expect(await run.write()).toContainEqual(await unvouchedB());
+  });
+
+  it('gives a list’s word to a key replacement only where its signer may edit, or did once', async () => {
+    const viewer = await held(EDITOR, [EDITOR, ACCOUNT], { key: EDITOR, elsewhere: [EDITOR] });
+    const [entry] = viewer.entries;
+    expect(await (await viewer.keeper.acceptedList(SPACE)).vouches(entry!, [C])).toBe(false);
+
+    const editor = await held(EDITOR, [EDITOR, ACCOUNT], { key: EDITOR });
+    expect(await (await editor.keeper.acceptedList(SPACE)).vouches(entry!, [C])).toBe(true);
+
+    const key = `${ACCOUNT}|${SPACE}`;
+    const record = await viewer.records.get(key);
+    await viewer.records.put(key, { ...record!, proved: { [A]: `1:${entry!.hash}:0` } });
+    expect(await (await viewer.keeper.acceptedList(SPACE)).vouches(entry!, [C])).toBe(true);
+  });
+
+  it('takes a signer that can’t be proven for nobody, whose word signs nothing on', async () => {
+    const over = { recorded: null, claimed: ACCOUNT, key: `old:${ACCOUNT}`, unopened: true };
+    const run = await held(EDITOR, [EDITOR, ACCOUNT], over);
+    await run.settle();
+    await run.keeper.signAfterReplacement(SPACE);
+    expect(run.api.put).not.toHaveBeenCalled();
+    expect((await run.records.get(`${ACCOUNT}|${SPACE}`))?.signer).toBeUndefined();
+    expect(await run.write()).toContainEqual(await unvouchedB());
+  });
+
+  it('notes who signed a record that names nobody, while the signature still checks', async () => {
+    const own = await held(ACCOUNT, [ACCOUNT], { recorded: null, key: ACCOUNT });
+    await own.keeper.acceptedList(SPACE);
+    expect((await own.records.get(`${ACCOUNT}|${SPACE}`))?.signer).toBe(ACCOUNT);
+
+    const theirs = await held(EDITOR, [EDITOR, ACCOUNT], { recorded: null, key: EDITOR });
+    await theirs.settle();
+    expect((await theirs.records.get(`${ACCOUNT}|${SPACE}`))?.signer).toBe(EDITOR);
+  });
+
+  it('is healed in a space with no chain where it was this account’s own', async () => {
+    const own = await held(ACCOUNT, [ACCOUNT], { chained: false });
+    await own.settle();
+    expect(putBody(own.api).manifest).toEqual({ owner: SPACE, counter: 3, entries: own.entries });
+
+    // Another member's has no earlier bundle to be held against there.
+    const theirs = await held(EDITOR, [EDITOR, ACCOUNT], { chained: false });
+    await theirs.settle();
+    expect(theirs.api.put).not.toHaveBeenCalled();
+  });
+
+  it('is signed once, not again at the next check', async () => {
+    const run = await held(ACCOUNT, [ACCOUNT]);
+    await run.settle();
+    await run.keeper.verify(true);
+    await run.keeper.flush();
+    expect(run.api.put).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not signed by a browser that sees another has done it', async () => {
+    const first = await held(ACCOUNT, [ACCOUNT]);
+    const second = await held(ACCOUNT, [ACCOUNT]);
+    // One server for both.
+    second.api.get.mockImplementation(first.api.get);
+    second.api.put.mockImplementation(first.api.put);
+    await second.sync([item(A, 1, undefined, SPACE)]);
+    await first.settle();
+    await second.keeper.flush();
+    expect(second.api.put).not.toHaveBeenCalled();
+  });
+
+  it('is left as another browser signed it when the server refuses the second write', async () => {
+    const first = await held(ACCOUNT, [ACCOUNT]);
+    const late = await held(ACCOUNT, [ACCOUNT]);
+    late.api.get.mockImplementation(first.api.get);
+    late.api.put.mockImplementation(first.api.put);
+    await late.sync([item(A, 1, undefined, SPACE)]);
+    await first.settle();
+    // What it reads first is from before.
+    late.api.get.mockResolvedValueOnce(late.dto);
+    expect(await late.keeper.flush()).toBe(true);
+    expect(late.api.put).toHaveBeenCalledTimes(1);
+    expect(first.stored.get(SPACE)?.counter).toBe(3);
+  });
+
+  it('waits while the space is held, and while its keys wait to be replaced', async () => {
+    let blocked = true;
+    const run = await held(ACCOUNT, [ACCOUNT], { held: async () => blocked });
+    await run.settle();
+    await run.keeper.signAfterReplacement(SPACE);
+    expect(run.api.put).not.toHaveBeenCalled();
+
+    blocked = false;
+    run.api.put.mockRejectedValueOnce(
+      new ApiError(423, { type: 'urn:kemlock:problem:space-keys-pending', title: 'locked', status: 423 }),
+    );
+    expect(await run.keeper.flush()).toBe(false);
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+    expect(await run.keeper.flush()).toBe(true);
+    expect(run.stored.get(SPACE)?.counter).toBe(3);
+  });
+
+  it('is signed again right after this account replaced its keys, and only where it signed', async () => {
+    const own = await held(ACCOUNT, [ACCOUNT]);
+    own.keeper.markComplete();
+    expect(await own.keeper.signAfterReplacement(SPACE)).toBe(true);
+    expect(putBody(own.api).manifest).toEqual({ owner: SPACE, counter: 3, entries: own.entries });
+
+    const theirs = await held(EDITOR, [EDITOR, ACCOUNT]);
+    const viewer = await held(ACCOUNT, []);
+    const current = await held(ACCOUNT, [ACCOUNT], { key: ACCOUNT });
+    for (const run of [theirs, viewer, current]) {
+      run.keeper.markComplete();
+      await run.keeper.signAfterReplacement(SPACE);
+      expect(run.api.put).not.toHaveBeenCalled();
+    }
+  });
+
+  it('waits for the first sync where the keys were replaced before it was over', async () => {
+    const run = await held(ACCOUNT, [ACCOUNT]);
+    expect(await run.keeper.signAfterReplacement(SPACE)).toBe(false);
+    expect(run.api.put).not.toHaveBeenCalled();
+    run.keeper.served(item(A, 1, undefined, SPACE), true);
+    // The end of the sync itself starts the signing.
+    run.keeper.markComplete();
+    run.timers.at(-1)?.();
+    await vi.waitFor(() => expect(run.api.put).toHaveBeenCalled());
+    expect(putBody(run.api).manifest).toEqual({ owner: SPACE, counter: 3, entries: run.entries });
+  });
+
+  it('is kept to be signed when it cannot be stored right away', async () => {
+    const run = await held(ACCOUNT, [ACCOUNT]);
+    run.keeper.markComplete();
+    run.api.put.mockRejectedValueOnce(new Error('offline'));
+    expect(await run.keeper.signAfterReplacement(SPACE)).toBe(false);
+    expect(await run.keeper.flush()).toBe(true);
+    expect(run.stored.get(SPACE)?.counter).toBe(3);
+  });
+
+  it('is left to the next check when it cannot be read right away', async () => {
+    const run = await held(ACCOUNT, [ACCOUNT]);
+    run.api.get.mockRejectedValueOnce(new Error('offline'));
+    expect(await run.keeper.signAfterReplacement(SPACE)).toBe(false);
+    await run.keeper.flush();
+    expect(run.api.put).not.toHaveBeenCalled();
+    await run.settle();
+    expect(run.stored.get(SPACE)?.counter).toBe(3);
+  });
+});
+
+describe('a copy accepted here that a later list names older', () => {
+  const WRITER = '66666666-6666-4666-8666-666666666666';
+
+  /** A list by another editor naming revision 3, of an item `WRITER` saved as revision 4. */
+  async function outrun(over: { writerEdits?: boolean; accountEdits?: boolean; opened?: boolean } = {}) {
+    const { writerEdits = false, accountEdits = true, opened = true } = over;
+    const run = setup({
+      spaceSigner: async (_space, signer) => {
+        if (signer === WRITER) return writerEdits ? utf8(WRITER) : null;
+        if (signer === ACCOUNT) return accountEdits ? utf8(ACCOUNT) : null;
+        return utf8(MEMBER);
+      },
+    });
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries: [await listed(A, 3)] }, MEMBER));
+    const dto = { ...item(A, 4, undefined, SPACE), writer: WRITER, writerKeyVersion: 1, writeSignature: 'c2ln' };
+    run.keeper.served(dto, opened, 'signed');
+    await run.sync([]);
+    await run.keeper.flush();
+    return run;
+  }
+
+  it('is listed again, once, by one who may edit there, when its writer no longer may', async () => {
+    const run = await outrun();
+    expect(putBody(run.api).manifest?.entries).toEqual([await listed(A, 4)]);
+    await run.keeper.verify(true);
+    await run.keeper.flush();
+    expect(run.api.put).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not listed by a viewer, nor for a writer who can still list it, nor where it was not taken in', async () => {
+    for (const run of [
+      await outrun({ accountEdits: false }),
+      await outrun({ writerEdits: true }),
+      await outrun({ opened: false }),
+    ]) {
+      expect(run.api.put).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('a signer who may not edit everywhere', () => {
+  /** A collection `MEMBER` may edit; they may not edit the items' own, `C`. */
+  const D = '77777777-7777-4777-8777-777777777777';
+  const key = `${ACCOUNT}|${SPACE}`;
+  const editsD = async (_space: string, who: string, options?: { collection?: string; every?: boolean }) => {
+    if (who === ACCOUNT) return utf8(ACCOUNT);
+    const elsewhere = options?.collection !== undefined && options.collection !== D;
+    return options?.every || elsewhere ? null : utf8(MEMBER);
+  };
+  const blankB = async (revision: number) => ({ ...(await listed(B, revision)), hash: TOMBSTONE_HASH });
+
+  /** Their list of B, and a browser whose record of the space is `text`, as it was stored. */
+  async function recorded(extra: Record<string, unknown>) {
+    const entries = [await listed(B, 1)];
+    const dto = served({ owner: SPACE, counter: 2, entries }, MEMBER);
+    const run = setup({ spaceSigner: editsD });
+    run.stored.set(SPACE, dto);
+    const text = JSON.stringify({ manifest: dto.manifest, counter: 2, deleted: {}, ...extra });
+    await run.records.put(key, parseManifestRecord(text));
+    const vouches = async (entry: Awaited<ReturnType<typeof listed>>) => {
+      const list = await run.keeper.acceptedManifest(SPACE);
+      return run.keeper.listVouches(list!, C, entry);
+    };
+    return { ...run, entries, vouches };
+  }
+
+  it('keeps vouching for what an earlier version took in on their list, and notes it', async () => {
+    const run = await recorded({});
+    expect(await run.vouches(run.entries[0]!)).toBe(true);
+    // Another copy than the record vouched for gets nothing from it.
+    expect(await run.vouches(await listed(B, 2))).toBe(false);
+    await run.sync([item(B, 1, undefined, SPACE)]);
+    const written = await run.records.get(key);
+    expect(written?.version).toBe(2);
+    expect(written?.proved?.[B]).toBeDefined();
+  });
+
+  it('vouches after a reload only for what the record says was proven', async () => {
+    const copy = await listed(B, 1);
+    const proven = await recorded({ version: 2, proved: { [B]: `1:${copy.hash}:0:${C}` } });
+    expect(await proven.vouches(copy)).toBe(true);
+    const without = await recorded({ version: 2 });
+    expect(await without.vouches(copy)).toBe(false);
+    // Proven as an item of another collection than the one asked about.
+    const moved = await recorded({ version: 2, proved: { [B]: `1:${copy.hash}:0:${D}` } });
+    expect(await moved.vouches(copy)).toBe(false);
+  });
+
+  it('keeps what a former writer’s list of an earlier version vouched for', async () => {
+    const entries = [await listed(B, 1)];
+    const dto = served({ owner: SPACE, counter: 3, entries }, MEMBER);
+    const run = setup({
+      spaceSigner: async (_space, who, options) =>
+        who === ACCOUNT ? utf8(ACCOUNT) : options?.former ? utf8(MEMBER) : null,
+    });
+    run.stored.set(SPACE, dto);
+    const trusted = encodeB64(encodeManifest({ owner: SPACE, counter: 2, entries }));
+    const text = JSON.stringify({ manifest: dto.manifest, counter: 3, deleted: {}, byFormer: true, trusted });
+    await run.records.put(key, parseManifestRecord(text));
+    const found = await run.keeper.acceptedList(SPACE);
+    expect(found.byFormer).toBe(true);
+    expect(found.vouched).toEqual(entries);
+  });
+
+  it('takes no proof for a copy from a signer who may not edit where it was accepted', async () => {
+    const run = setup({ spaceSigner: editsD });
+    const entries = [await listed(A, 1), await listed(B, 6)];
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries }, MEMBER));
+    // Served as an item of D and not taken in: the copy accepted here sits in C.
+    run.keeper.served({ ...item(B, 6, undefined, SPACE), collectionId: D }, false, 'former', false, C);
+    await run.sync([item(A, 1, undefined, SPACE)]);
+    await run.keeper.flush();
+    await run.keeper.wrote([item(A, 2, undefined, SPACE)]);
+    await run.keeper.flush();
+    expect(putBody(run.api, run.api.put.mock.calls.length - 1).manifest?.entries).toContainEqual(await blankB(6));
+    expect((await run.records.get(key))?.proved?.[B]).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    'signs on an entry of an item not served to it only where they edit everywhere (%s)',
+    async (everywhere) => {
+      const run = setup({
+        spaceSigner: async (_space, who, options) =>
+          who === ACCOUNT ? utf8(ACCOUNT) : options?.every && !everywhere ? null : utf8(MEMBER),
+      });
+      const entries = [await listed(A, 1), await listed(B, 6)];
+      run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries }, MEMBER));
+      await run.sync([item(A, 1, undefined, SPACE)]);
+      await run.keeper.wrote([item(A, 2, undefined, SPACE)]);
+      await run.keeper.flush();
+      expect(putBody(run.api, run.api.put.mock.calls.length - 1).manifest?.entries).toContainEqual(
+        everywhere ? await listed(B, 6) : await blankB(6),
+      );
+    },
+  );
+
+  /** Their list saying B was deleted, synced and checked, then signed by a save of A here. */
+  async function deletedByTheirs(
+    also: ItemDto[],
+    options: { spaceSigner?: typeof editsD; record?: Record<string, unknown> } = {},
+  ) {
+    const run = setup({ spaceSigner: options.spaceSigner ?? editsD });
+    const dto = served({ owner: SPACE, counter: 2, entries: [await listed(A, 1), tomb(B, 6)] }, MEMBER);
+    run.stored.set(SPACE, dto);
+    if (options.record) {
+      const kept = { manifest: dto.manifest, counter: 2, deleted: {}, version: 2 as const, ...options.record };
+      await run.records.put(key, parseManifestRecord(JSON.stringify(kept)));
+    }
+    await run.sync([item(A, 1, undefined, SPACE), ...also]);
+    await run.keeper.flush();
+    await run.keeper.wrote([item(A, 2, undefined, SPACE)]);
+    await run.keeper.flush();
+    const signed = putBody(run.api, run.api.put.mock.calls.length - 1).manifest?.entries ?? [];
+    return { signed, deleted: (await run.records.get(key))?.deleted ?? {} };
+  }
+  const tombstone = (): ItemDto => {
+    const { ciphertext: _c, itemKey: _k, ...rest } = item(B, 6, undefined, SPACE);
+    return { ...rest, deleted: true };
+  };
+
+  it('leaves off, and remembers nothing of, a deletion they list of an item not served', async () => {
+    const run = await deletedByTheirs([]);
+    expect(run.signed).toEqual([await listed(A, 2)]);
+    expect(run.deleted[B]).toBeUndefined();
+  });
+
+  it('does the same where the deletion is served without its collection', async () => {
+    const { collectionId: _c, ...bare } = tombstone();
+    const run = await deletedByTheirs([bare]);
+    expect(run.signed).toEqual([await listed(A, 2)]);
+    expect(run.deleted[B]).toBeUndefined();
+  });
+
+  it('keeps a deletion listed by one who edits everywhere, and one proven before', async () => {
+    const editor = await deletedByTheirs([], { spaceSigner: async (_space, who) => utf8(who) });
+    expect(editor.signed).toContainEqual(tomb(B, 6));
+    expect(editor.deleted[B]?.revision).toBe(6);
+    // Accepted here while its signer could still edit there.
+    const proven = await deletedByTheirs([], { record: { proved: { [B]: `6:${TOMBSTONE_HASH}:1:${C}` } } });
+    expect(proven.signed).toContainEqual(tomb(B, 6));
+    expect(proven.deleted[B]?.revision).toBe(6);
+  });
+
+  it('signs no space’s list before the first sync is over, so nothing not yet arrived is blanked', async () => {
+    const run = setup({
+      spaceSigner: async (_space, who, options) =>
+        who === ACCOUNT ? utf8(ACCOUNT) : options?.every ? null : utf8(MEMBER),
+    });
+    const entries = [await listed(A, 1), await listed(B, 6)];
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 2, entries }, MEMBER));
+    run.keeper.served(item(A, 1, undefined, SPACE), true);
+    await run.keeper.wrote([item(A, 2, undefined, SPACE)]);
+    expect(await run.keeper.flush()).toBe(false);
+    expect(run.api.put).not.toHaveBeenCalled();
+    run.keeper.served(item(B, 6, undefined, SPACE), true);
+    run.keeper.markComplete();
+    run.timers.at(-1)?.();
+    await vi.waitFor(() => expect(run.api.put).toHaveBeenCalled());
+    expect(putBody(run.api).manifest?.entries).toEqual([await listed(A, 2), await listed(B, 6)]);
   });
 });
 
@@ -1286,5 +1797,291 @@ describe('after the account rotated its keys', () => {
     // The next sync serves the re-encrypted items, and the manifest the new key signed matches.
     await run.sync(moved);
     expect(run.keeper.getWarning()).toEqual(NO_WARNING);
+  });
+});
+
+/** One sync as `trackedApi` and the vault tell the keeper of it, and the check after it. */
+async function round(run: ReturnType<typeof setup>, items: ItemDto[]) {
+  const at = run.keeper.syncStarted();
+  run.keeper.syncAnswered(at, items);
+  for (const dto of items) run.keeper.served(dto, true);
+  run.keeper.markComplete();
+  await run.keeper.verify();
+}
+
+const flagged = (items: ReadonlyArray<{ id: string; verdict: string }>) => items.map(({ id, verdict }) => [id, verdict]);
+
+describe('a list read after the sync', () => {
+  const tracked = () => {
+    const syncAgain = vi.fn();
+    return { syncAgain, run: setup({ syncAgain, spaceSigner: async () => utf8(MEMBER) }) };
+  };
+  /** The server's list of `owner`, naming A at `revision`. */
+  async function lists(run: ReturnType<typeof setup>, owner: string, counter: number, revision: number) {
+    const entries = [await listed(A, revision)];
+    run.stored.set(owner, served({ owner, counter, entries }, owner === OWN ? ACCOUNT : MEMBER));
+  }
+  const copy = (revision: number, owner = OWN) => item(A, revision, undefined, owner);
+
+  it.each([OWN, SPACE])('says nothing of an item written between the two, once the next sync has it: %s', async (owner) => {
+    const { run, syncAgain } = tracked();
+    await lists(run, owner, 8, 2);
+    await round(run, [copy(1, owner)]);
+    expect(run.keeper.getWarning().items).toEqual([]);
+    expect(flagged(run.keeper.getWarning().unconfirmed ?? [])).toEqual([[A, 'rolled-back']]);
+    expect(syncAgain).toHaveBeenCalled();
+    await round(run, [copy(2, owner)]);
+    expect(run.keeper.getWarning()).toEqual(NO_WARNING);
+  });
+
+  it('names a server that holds an item back after the second sync, until it serves it', async () => {
+    const { run, syncAgain } = tracked();
+    await lists(run, OWN, 2, 2);
+    await round(run, [copy(1)]);
+    // Checked again with no sync since: nothing more is known.
+    await run.keeper.verify(true);
+    expect(run.keeper.getWarning().items).toEqual([]);
+    syncAgain.mockClear();
+    await round(run, []);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
+    expect(syncAgain).not.toHaveBeenCalled();
+    await round(run, []);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
+    await round(run, [copy(2)]);
+    expect(run.keeper.getWarning()).toEqual(NO_WARNING);
+  });
+
+  it('is not put off by a newer list at every check', async () => {
+    const { run } = tracked();
+    await lists(run, OWN, 2, 2);
+    await round(run, [copy(1)]);
+    await lists(run, OWN, 3, 3);
+    await round(run, []);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
+  });
+
+  describe('a wait the server cannot draw out', () => {
+    /** A sync that is refused, fails or runs out of time, as `trackedApi` tells it. */
+    const fail = (run: ReturnType<typeof setup>) => {
+      run.keeper.syncStarted();
+      run.keeper.syncFailed();
+    };
+    const said = (run: ReturnType<typeof setup>) => flagged(run.keeper.getWarning().items);
+    async function found() {
+      const { run } = tracked();
+      await lists(run, OWN, 2, 2);
+      await round(run, [copy(1)]);
+      expect(said(run)).toEqual([]);
+      expect(run.keeper.checking(OWN, A)).toBe(true);
+      return run;
+    }
+
+    it('says it at once when the sync for it fails', async () => {
+      const run = await found();
+      fail(run);
+      expect(said(run)).toEqual([[A, 'rolled-back']]);
+      expect(run.keeper.checking(OWN, A)).toBe(false);
+    });
+
+    it('forgets nothing of it at a sync from scratch, waiting or said', async () => {
+      const run = await found();
+      run.keeper.restart();
+      expect(run.keeper.checking(OWN, A)).toBe(true);
+      expect(run.keeper.getWarning().unconfirmed).toHaveLength(1);
+      expect(run.keeper.listed(OWN)).toBe(false);
+      fail(run);
+      run.keeper.restart();
+      expect(said(run)).toEqual([[A, 'rolled-back']]);
+    });
+
+    it('says it after a minute of this browser\'s clock where the sync never answers', async () => {
+      const run = await found();
+      run.keeper.syncStarted();
+      run.timers[run.delays.indexOf(CONFIRM_WITHIN_MS)]?.();
+      expect(said(run)).toEqual([[A, 'rolled-back']]);
+    });
+
+    it('says it when the list read after the sync fails', async () => {
+      const run = await found();
+      run.api.get.mockRejectedValueOnce(new Error('offline'));
+      await round(run, []);
+      expect(said(run)).toEqual([[A, 'rolled-back']]);
+    });
+
+    it('does not start the minute again for another revision, or after an answer that agreed', async () => {
+      const run = await found();
+      run.advance(30_000);
+      await lists(run, OWN, 3, 3);
+      await round(run, [copy(2)]);
+      expect(said(run)).toEqual([]);
+      run.advance(30_000);
+      await lists(run, OWN, 4, 4);
+      await round(run, [copy(3)]);
+      expect(said(run)).toEqual([[A, 'rolled-back']]);
+    });
+
+    it('waits anew for what is found long after everything agreed', async () => {
+      const run = await found();
+      await round(run, [copy(2)]);
+      expect(run.keeper.getWarning()).toEqual(NO_WARNING);
+      // Long enough that the next check reads every list again.
+      run.advance(VERIFY_EVERY_MS + 1);
+      await lists(run, OWN, 3, 3);
+      await round(run, []);
+      expect(said(run)).toEqual([]);
+      expect(run.keeper.checking(OWN, A)).toBe(true);
+    });
+  });
+
+  describe('a list the server never lets be read', () => {
+    const broken = () => {
+      const run = setup();
+      run.api.get.mockRejectedValue(new Error('500'));
+      return run;
+    };
+
+    it('is said after it failed twice', async () => {
+      const run = broken();
+      await round(run, [item(A, 1)]);
+      expect(run.keeper.getWarning().unread).toBeUndefined();
+      await round(run, []);
+      expect(run.keeper.getWarning().unread).toEqual([OWN]);
+    });
+
+    it('is said a while after it failed once, and no longer once it is read', async () => {
+      const run = broken();
+      await round(run, [item(A, 1)]);
+      run.timers[run.delays.indexOf(UNREAD_AFTER_MS)]?.();
+      expect(run.keeper.getWarning().unread).toEqual([OWN]);
+      run.api.get.mockResolvedValue(null);
+      await round(run, []);
+      expect(run.keeper.getWarning().unread).toBeUndefined();
+    });
+
+    it('holds an item served older than the list this browser accepted', async () => {
+      const run = setup();
+      run.stored.set(OWN, served({ owner: OWN, counter: 3, entries: [await listed(A, 3)] }));
+      await run.sync([item(A, 3)]);
+      run.keeper.reset();
+      run.api.get.mockRejectedValue(new Error('500'));
+      await round(run, [item(A, 2)]);
+      expect(run.keeper.checking(OWN, A)).toBe(true);
+    });
+
+    it('is said once a sync gets through again, one with nothing new too', async () => {
+      const run = broken();
+      await round(run, [item(A, 1)]);
+      run.keeper.syncStarted();
+      run.keeper.syncFailed();
+      // Unchanged since: the tracker names no items, and the check follows.
+      run.keeper.syncStarted();
+      run.keeper.markComplete();
+      await run.keeper.verify();
+      expect(run.keeper.getWarning().unread).toEqual([OWN]);
+    });
+
+    it('is said of a space the vault shows and the check\'s list leaves out, or holds', async () => {
+      for (const options of [{ spaces: async () => [] }, { spaces: async () => [SPACE.slice('space:'.length)], held: async () => true }]) {
+        const run = setup({ ...options, shown: () => [SPACE] });
+        await run.sync([item(A, 1, undefined, SPACE)]);
+        await run.keeper.verify();
+        expect(run.keeper.getWarning().unread).toEqual([SPACE]);
+      }
+    });
+
+    it('says nothing of a space that was really left', async () => {
+      let member = [SPACE.slice('space:'.length)];
+      let shown = [SPACE];
+      const run = setup({ spaces: async () => member, shown: () => shown });
+      await run.sync([item(A, 1, undefined, SPACE)]);
+      // By the person: the vault still shows it until its next sync.
+      member = [];
+      run.keeper.left(SPACE);
+      await run.keeper.verify(true);
+      await run.keeper.verify(true);
+      expect(run.keeper.getWarning().unread).toBeUndefined();
+      // By another: the sync after the check drops the items.
+      member = [SPACE.slice('space:'.length)];
+      await run.keeper.verify(true);
+      member = [];
+      await run.keeper.verify(true);
+      shown = [];
+      await run.keeper.verify();
+      run.timers[run.delays.lastIndexOf(UNREAD_AFTER_MS)]?.();
+      expect(run.keeper.getWarning().unread).toBeUndefined();
+    });
+
+    it('is not said where the syncs fail too', async () => {
+      const run = broken();
+      await round(run, [item(A, 1)]);
+      run.keeper.syncStarted();
+      run.keeper.syncFailed();
+      run.timers[run.delays.indexOf(UNREAD_AFTER_MS)]?.();
+      expect(run.keeper.getWarning().unread).toBeUndefined();
+    });
+  });
+
+  it('keeps what was said of a space the server stops listing, until the person leaves it', async () => {
+    let member = [SPACE.slice('space:'.length)];
+    const run = setup({ spaceSigner: async () => utf8(MEMBER), spaces: async () => member });
+    run.stored.set(SPACE, served({ owner: SPACE, counter: 3, entries: [await listed(A, 3)] }, MEMBER));
+    await run.sync([item(A, 2, undefined, SPACE)]);
+    member = [];
+    await run.keeper.verify(true);
+    await run.keeper.verify(true);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
+    run.keeper.left(SPACE);
+    expect(run.keeper.getWarning()).toEqual(NO_WARNING);
+  });
+
+  it('waits the same way for an item the list names and no sync sent', async () => {
+    const { run } = tracked();
+    await lists(run, OWN, 2, 1);
+    await round(run, []);
+    expect(run.keeper.getWarning().items).toEqual([]);
+    expect(flagged(run.keeper.getWarning().unconfirmed ?? [])).toEqual([[A, 'missing']]);
+    await round(run, []);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'missing']]);
+  });
+
+  it('takes a copy of a sync sent before this browser wrote for old, not for the server going back', async () => {
+    const { run } = tracked();
+    await lists(run, OWN, 2, 1);
+    await round(run, [copy(1)]);
+    const at = run.keeper.syncStarted();
+    await run.keeper.wrote([copy(2)]);
+    const old = copy(1);
+    run.keeper.syncAnswered(at, [old]);
+    run.keeper.served(old, true, 'signed');
+    run.keeper.rejected(old, 'older');
+    run.keeper.markComplete();
+    await run.keeper.verify(true);
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+    await run.keeper.flush();
+    expect(putBody(run.api).manifest?.entries).toEqual([await listed(A, 2)]);
+
+    // A sync sent after the write that serves the older copy is the server's doing: said at once.
+    await round(run, [copy(1)]);
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
+    // Served as written again, the warning goes.
+    await round(run, [copy(2)]);
+    expect(run.keeper.getWarning()).toBe(NO_WARNING);
+  });
+
+  it('holds back what a sync refused as older until another one has not brought the newer copy', async () => {
+    const { run, syncAgain } = tracked();
+    const old = copy(1);
+    const at = run.keeper.syncStarted();
+    run.keeper.syncAnswered(at, [old]);
+    run.keeper.served(old, false, 'signed');
+    run.keeper.rejected(old, 'older');
+    run.keeper.markComplete();
+    expect(run.keeper.getWarning().items).toEqual([]);
+    expect(syncAgain).toHaveBeenCalled();
+    run.keeper.syncStarted();
+    // The vault judges what it holds aside again at every sync.
+    run.keeper.rejected(old, 'older');
+    run.keeper.markComplete();
+    expect(flagged(run.keeper.getWarning().items)).toEqual([[A, 'rolled-back']]);
   });
 });

@@ -34,7 +34,7 @@ pub trait SendRepo: Send + Sync {
     ) -> impl Future<Output = Result<Result<(), QuotaRefusal>, StoreError>> + Send {
         async move {
             if let (Some(_), Some(file)) = (quota, send.file) {
-                let used = file_send_bytes(&self.sends_of(send.owner).await?);
+                let used = self.file_send_total(send.owner).await?;
                 if let Err(refusal) = check(quota, used, file.size) {
                     return Ok(Err(refusal));
                 }
@@ -65,6 +65,59 @@ pub trait SendRepo: Send + Sync {
         &self,
         owner: UserId,
     ) -> impl Future<Output = Result<Vec<SendRecord>, StoreError>> + Send;
+
+    /// What the owner's file Sends announced (see [`file_send_bytes`]). A store that can sum
+    /// without reading every Send does; the provided method reads them all.
+    fn file_send_total(
+        &self,
+        owner: UserId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move { Ok(file_send_bytes(&self.sends_of(owner).await?)) }
+    }
+
+    /// The ids of an account's Sends, newest first.
+    fn send_ids_of(
+        &self,
+        owner: UserId,
+    ) -> impl Future<Output = Result<Vec<SendId>, StoreError>> + Send {
+        async move { Ok(self.sends_of(owner).await?.iter().map(|s| s.id).collect()) }
+    }
+
+    /// At most `limit` ids of an account's Sends after `after`, in the order of the ids, which
+    /// does not move when a Send is edited or made between two pages.
+    fn send_ids_after(
+        &self,
+        owner: UserId,
+        after: Option<SendId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SendId>, StoreError>> + Send {
+        async move {
+            let mut ids: Vec<SendId> = self.sends_of(owner).await?.iter().map(|s| s.id).collect();
+            ids.sort_by_key(|id| id.0);
+            ids.retain(|id| after.is_none_or(|after| id.0 > after.0));
+            ids.truncate(limit as usize);
+            Ok(ids)
+        }
+    }
+
+    /// The owner's Sends among `ids`, in that order; one that is gone, or another's, is left out.
+    fn sends_by_ids(
+        &self,
+        owner: UserId,
+        ids: &[SendId],
+    ) -> impl Future<Output = Result<Vec<SendRecord>, StoreError>> + Send {
+        async move {
+            let mut found = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(send) = self.send_by_id(*id).await?
+                    && send.owner == owner
+                {
+                    found.push(send);
+                }
+            }
+            Ok(found)
+        }
+    }
 
     /// Writes what an owner may change: the name and notes, the content of a note, the password,
     /// the view limit, the two dates and the two switches, and the revision time. Never the owner,

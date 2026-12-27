@@ -18,9 +18,9 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::Response;
 use kemlock_backup::{
-    AgeIdentity, Attachments, BACKUP_PREFIX, DRILL_WORK, INSPECT_WORK, MacKey, Manifest,
+    Attachments, BACKUP_PREFIX, BackupIdentity, DRILL_WORK, INSPECT_WORK, MacKey, Manifest,
     RESTORE_WORK, UNFINISHED_RESTORE_FILE, archive_time, check_manifest_mac, create_private_file,
-    is_never_restored, is_restorable_config_name, is_restorable_data_file, parse_identity,
+    is_never_restored, is_restorable_config_name, is_restorable_data_file, parse_backup_identity,
     read_archive, verify_unpacked, work_folder,
 };
 use kemlock_store_sql::{SnapshotTable, SqlStore};
@@ -33,7 +33,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreOptions {
     pub archive: PathBuf,
-    /// The age identity file (`AGE-SECRET-KEY-1...`).
+    /// The identity file: a Klavidor backup key or an age one (`AGE-SECRET-KEY-1...`).
     pub identity: PathBuf,
     /// A copy of the `server.key` of the server that made the archive.
     pub server_key: Option<PathBuf>,
@@ -71,10 +71,10 @@ pub struct DrillReport {
     pub authenticated: bool,
 }
 
-fn read_identity(path: &Path) -> Result<AgeIdentity, String> {
+fn read_identity(path: &Path) -> Result<BackupIdentity, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("can't read the identity file {}: {e}", path.display()))?;
-    parse_identity(&text).map_err(|e| e.to_string())
+    parse_backup_identity(&text).map_err(|e| e.to_string())
 }
 
 /// What a restore does about an archive's authentication code.
@@ -819,6 +819,7 @@ pub async fn restore_check(
         log_level: "warn".to_owned(),
         log_format: LogFormat::Text,
         server_key: None,
+        server_key_file: None,
         trusted_proxies: Vec::new(),
         ip_header: None,
         ip_header_ignored: None,

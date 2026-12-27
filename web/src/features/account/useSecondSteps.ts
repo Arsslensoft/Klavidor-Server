@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createSecondStepsApi } from '@/api/twoStep';
 import { api } from '@/app/services';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { passkeysAvailable } from '@/lib/passkey';
 import type { SecondStepsProps } from './SecondStepsCard';
 import { useKeyProof } from './useKeyProof';

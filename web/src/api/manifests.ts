@@ -1,7 +1,7 @@
 // `GET` and `PUT /kem/v1/manifests/{owner}` (crates/kemlock-api-kem/src/routes/manifests.rs): the
 // signed manifest of an owner's items, where the owner is `user:<uuid>` (the account's own) or
 // `space:<uuid>`. Bytes are base64url; docs/crypto.md, "Signed manifest", says what they hold.
-import type { Api } from './client';
+import { type Api, KEYED_CALL_MS } from './client';
 import { isApiError } from './errors';
 
 export interface ManifestDto {
@@ -27,7 +27,12 @@ export function createManifestsApi(http: Http) {
     /** The latest manifest of an owner, or null when none was ever stored (404). */
     get: async (owner: string): Promise<ManifestDto | null> => {
       try {
-        return await http.request<ManifestDto>({ method: 'GET', path: `/kem/v1/manifests/${owner}` });
+        return await http.request<ManifestDto>({
+          method: 'GET',
+          path: `/kem/v1/manifests/${owner}`,
+          // A read that never answers would hold back every check after it.
+          timeoutMs: KEYED_CALL_MS,
+        });
       } catch (error) {
         if (isApiError(error) && error.status === 404) return null;
         throw error;

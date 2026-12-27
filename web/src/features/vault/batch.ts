@@ -14,6 +14,7 @@ import {
   sealFor,
   spaceOf,
   tombstone,
+  assertChecked,
 } from './vault';
 
 /**
@@ -31,6 +32,7 @@ export async function saveBatch(
 ): Promise<VaultItem[]> {
   // As `saveItem`: nothing goes back into a store that was emptied meanwhile.
   const epoch = store.epoch;
+  for (const item of removed) assertChecked(deps, item);
   const now = deps.now?.() ?? new Date();
   const newId = deps.newId ?? (() => globalThis.crypto.randomUUID());
   const saved: VaultItem[] = [];
@@ -38,6 +40,7 @@ export async function saveBatch(
   for (const input of inputs) {
     const { existing } = input;
     if (existing?.held) throw new ItemHeldError();
+    if (existing) assertChecked(deps, existing);
     const id = existing?.id ?? input.id ?? newId();
     const revision = existing ? existing.revision + 1 : 1;
     const owner = existing?.owner ?? input.owner;

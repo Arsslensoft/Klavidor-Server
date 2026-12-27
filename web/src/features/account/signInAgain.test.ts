@@ -16,3 +16,10 @@ describe('a sign-in that is too old', () => {
     expect(describeSignedWritesError(stale)).toEqual({ id: 'security.signed.signInAgain' });
   });
 });
+
+describe('turning signed writes on while the server holds unsigned items', () => {
+  it('says so', () => {
+    const refused = new ApiError(409, { type: 'urn:kemlock:problem:unsigned-items', title: 'unsigned' } as never);
+    expect(describeSignedWritesError(refused)).toEqual({ id: 'security.signed.unsignedItems' });
+  });
+});

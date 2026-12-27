@@ -124,6 +124,10 @@ the SHA-256. Only then does it stop the service, replace the binaries, start the
 Caddy. If the check fails, nothing is touched and the running version stays. The data is not
 touched, and the server copies its SQLite file before a migration.
 
+Before that, the script writes the helper again from the install script at the tag of the release
+that is installed (0.5.2 for an older one), never from a branch, so that a change on `main` can't
+change how a release is checked.
+
 Since 0.3.0 the server reads only `KEMLOCK_*` names, so a container installed before then has a
 `.env` with the old ones (`DOMAIN`, `ROCKET_PORT`, ...), and the server ignores them. The update
 renames them in `/opt/kemlock-server/.env`, keeping each value as it is. It does this whenever you

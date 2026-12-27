@@ -19,6 +19,11 @@ pub struct Version {
     pub revision: Revision,
     /// The versions this one replaced.
     pub lineage: Vec<ChangeKey>,
+    /// Sealed under keys its account has replaced (a server that had not got the new ones accepted
+    /// it). It opens for nobody: it is not held beside a version the current keys open, and
+    /// replaces none, whatever its revision and lineage. Not set by [`Version::of`]; the store
+    /// knows the account's keys.
+    pub stale: bool,
 }
 
 impl Version {
@@ -28,6 +33,7 @@ impl Version {
             hlc: record.change.hlc,
             revision: record.revision,
             lineage: record.lineage.clone(),
+            stale: false,
         }
     }
 
@@ -38,12 +44,18 @@ impl Version {
     /// takes the head from it, however late its clock: a replica that re-signs an old ciphertext as a
     /// new change that leaves the head out of its lineage can't roll the item back that way
     /// (docs/federation.md, "Rollback"). Concurrent edits of one revision are still ordered by clock.
-    fn rank(&self, by: Rank) -> (Revision, Hlc, ChangeKey) {
+    fn rank(&self, by: Rank) -> (bool, Revision, Hlc, ChangeKey) {
         let revision = match by {
             Rank::Clock => Revision(0),
             Rank::Revision => self.revision,
         };
-        (revision, self.hlc, self.key)
+        (!self.stale, revision, self.hlc, self.key)
+    }
+
+    /// Whether this version replaces `other`: it names it, and it is not one under replaced keys
+    /// naming one the current keys open.
+    fn replaces(&self, other: &Version) -> bool {
+        self.key != other.key && self.lineage.contains(&other.key) && (!self.stale || other.stale)
     }
 }
 
@@ -62,7 +74,7 @@ pub enum Rank {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Merge {
     /// Whether the new version is held after the merge. False for a duplicate, for a version
-    /// an held version already replaced, and for a rollback.
+    /// an held version already replaced, for a rollback and for one of [`unkept`](Self::unkept).
     pub kept: bool,
     /// The new version names the head in its lineage but has a revision no higher than the
     /// head's: a record that would roll the item back. It is not kept.
@@ -75,6 +87,9 @@ pub struct Merge {
     pub dropped: Vec<ChangeKey>,
     /// Whether the head is another version than before.
     pub head_changed: bool,
+    /// Versions under replaced keys, held or new, that are let go because a version the current
+    /// keys open is held. What they say is lost, so the store notes each for its person.
+    pub unkept: Vec<ChangeKey>,
 }
 
 /// Adds `incoming` to the versions `held` (the head and the siblings; at least the head), the head
@@ -92,16 +107,20 @@ pub fn merge_ranked(
 ) -> Merge {
     // A version replaces the head only at a higher revision (docs/federation.md, "Rollback"): a
     // replica that re-signs an old ciphertext as a new change naming the head can't roll it back.
+    // Revisions compare only between two versions on the same side of a key replacement: what
+    // opens with the current keys takes the head whatever revision a version under older ones
+    // reached, and one under older keys never takes it from a current one.
     let regressed = held_head.is_some_and(|head| {
         incoming.lineage.contains(&head)
-            && held
-                .iter()
-                .any(|v| v.key == head && v.revision >= incoming.revision)
+            && held.iter().any(|v| {
+                v.key == head && v.revision >= incoming.revision && v.stale == incoming.stale
+            })
     });
     let known = regressed
-        || held
-            .iter()
-            .any(|v| v.key == incoming.key || v.lineage.contains(&incoming.key));
+        || held.iter().any(|v| {
+            v.key == incoming.key
+                || (v.lineage.contains(&incoming.key) && (!v.stale || incoming.stale))
+        });
 
     let mut all: Vec<&Version> = held.iter().collect();
     if !known {
@@ -111,12 +130,16 @@ pub fn merge_ranked(
     let mut maximal: Vec<&Version> = all
         .iter()
         .copied()
-        .filter(|v| {
-            !all.iter()
-                .any(|w| w.key != v.key && w.lineage.contains(&v.key))
-        })
+        .filter(|v| !all.iter().any(|w| w.replaces(v)))
         .collect();
     maximal.sort_by_key(|v| std::cmp::Reverse(v.rank(rank)));
+
+    // Where one of them opens with the current keys, those that don't are let go.
+    let mut unkept = Vec::new();
+    if maximal.first().is_some_and(|v| !v.stale) {
+        unkept = maximal.iter().filter(|v| v.stale).map(|v| v.key).collect();
+        maximal.retain(|v| !v.stale);
+    }
 
     let dropped: Vec<ChangeKey> = held
         .iter()
@@ -126,12 +149,13 @@ pub fn merge_ranked(
     let head = maximal.first().map_or(incoming.key, |v| v.key);
     let siblings: Vec<ChangeKey> = maximal.iter().skip(1).map(|v| v.key).collect();
     Merge {
-        kept: !known,
+        kept: !known && !unkept.contains(&incoming.key),
         regressed,
         head,
         siblings,
         dropped,
         head_changed: held_head != Some(head),
+        unkept,
     }
 }
 
@@ -157,6 +181,7 @@ mod tests {
             hlc: Hlc(hlc),
             revision: Revision(revision),
             lineage: lineage.to_vec(),
+            stale: false,
         }
     }
 
@@ -170,6 +195,57 @@ mod tests {
         assert!(m.siblings.is_empty());
         assert_eq!(m.dropped, vec![base.key]);
         assert!(m.head_changed);
+    }
+
+    #[test]
+    fn a_version_under_replaced_keys_never_takes_the_head() {
+        let base = v(1, 1, 10, 1, &[]);
+        let rotated = v(1, 2, 20, 2, &[base.key]);
+        // Written later, twice, by a server that still had the old keys.
+        let mut old = v(2, 5, 30, 3, &[base.key]);
+        old.stale = true;
+        for rank in [Rank::Clock, Rank::Revision] {
+            let m = merge_ranked(
+                std::slice::from_ref(&rotated),
+                Some(rotated.key),
+                &old,
+                rank,
+            );
+            assert!(!m.kept);
+            assert_eq!(m.head, rotated.key);
+            assert!(m.siblings.is_empty());
+            assert_eq!(m.unkept, vec![old.key]);
+            // Held first, it goes when the new version arrives.
+            let m = merge_ranked(std::slice::from_ref(&old), Some(old.key), &rotated, rank);
+            assert!(m.kept);
+            assert_eq!(m.head, rotated.key);
+            assert!(m.siblings.is_empty());
+            assert_eq!(m.unkept, vec![old.key]);
+            // Made on top of the new one, it replaces nothing all the same.
+            let mut over = v(2, 6, 40, 3, &[rotated.key]);
+            over.stale = true;
+            let m = merge_ranked(
+                std::slice::from_ref(&rotated),
+                Some(rotated.key),
+                &over,
+                rank,
+            );
+            assert_eq!(m.head, rotated.key);
+            assert_eq!(m.unkept, vec![over.key]);
+            // The home saw what a replica wrote under the old keys, so its next write names it,
+            // at a revision that can be lower: it still takes the head.
+            let mut ahead = v(2, 7, 30, 6, &[base.key]);
+            ahead.stale = true;
+            let next = v(1, 8, 50, 3, &[rotated.key, ahead.key]);
+            let m = merge_ranked(std::slice::from_ref(&ahead), Some(ahead.key), &next, rank);
+            assert!(m.kept);
+            assert_eq!(m.head, next.key);
+            assert!(m.siblings.is_empty());
+            // Alone, it is all there is, and it stays.
+            let m = merge_ranked(&[], None, &old, rank);
+            assert_eq!(m.head, old.key);
+            assert!(m.kept && m.unkept.is_empty());
+        }
     }
 
     #[test]

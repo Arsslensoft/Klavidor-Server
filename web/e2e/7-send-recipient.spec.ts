@@ -2,7 +2,7 @@ import { type Page, expect, test } from '@playwright/test';
 import { expectAccessible, watchForCspProblems } from './helpers';
 import { signInAsAdmin } from './signin';
 
-// The recipient's side of a Send: a link `/#/send/<accessId>/<key>` opened by someone with no
+// The recipient's side of a Send: a link `/#/send/<accessId>/<key>[/2]` opened by someone with no
 // account. The key is in the fragment, so it must never appear in anything the page sends.
 
 const NOT_FOUND = {
@@ -19,7 +19,7 @@ async function makeLink(page: Page, fill: () => Promise<void>): Promise<string> 
   await fill();
   await page.getByRole('button', { name: 'Create link' }).click();
   const link = page.locator('.link-box');
-  await expect(link).toContainText(/\/#\/send\/[A-Za-z0-9_-]{22}\/[A-Za-z0-9_-]{43}$/);
+  await expect(link).toContainText(/\/#\/send\/[A-Za-z0-9_-]{22}\/[A-Za-z0-9_-]{43}(\/2)?$/);
   return ((await link.textContent()) ?? '').trim();
 }
 
@@ -43,7 +43,9 @@ test('a note with a password opens for someone with the link, and the key never 
     await page.getByLabel('Text', { exact: true }).fill('4 7 1 9, then the green button');
     await page.getByLabel('Password, optional').fill('swordfish');
   });
-  const key = link.split('/').pop() ?? '';
+  // A password that is part of the encryption is said in the link's last part.
+  expect(link).toMatch(/\/[A-Za-z0-9_-]{43}\/2$/);
+  const key = link.split('/').at(-2) ?? '';
   expect(key).toHaveLength(43);
 
   // Someone else: a new browser context holds no session and no storage.
@@ -70,6 +72,12 @@ test('a note with a password opens for someone with the link, and the key never 
 
   expect(leaks, 'the key appeared in a request').toEqual([]);
   expect(problems).toEqual([]);
+
+  // The same link without its last part asks for nothing and opens nothing.
+  const cut = await context.newPage();
+  await cut.goto(link.slice(0, -2));
+  await expect(cut.getByRole('heading', { name: 'This link is incomplete' })).toBeVisible({ timeout: 60_000 });
+  await expect(cut.getByLabel('Password', { exact: true })).toHaveCount(0);
   await context.close();
 });
 

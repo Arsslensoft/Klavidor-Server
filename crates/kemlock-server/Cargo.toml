@@ -61,9 +61,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
+# The free space left on the data folder's disk (disk.rs); already in the lock file through tempfile.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 age = "0.11.2"
 kemlock-domain.workspace = true
+# Paused time, for the request time limits.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

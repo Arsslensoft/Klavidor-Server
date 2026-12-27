@@ -1,5 +1,6 @@
 // The lines of a merge preview that say what is not put into the space's item (leftOut.ts).
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import type { LeftOut, LeftOutKind } from './leftOut';
 
 const LINES: Record<LeftOutKind, MessageId> = {

@@ -71,6 +71,14 @@
   ],
   packageRules: [
     {
+      // The dependency guard (.github/scripts/dependency-guard.mjs) waits 14 days, counted from the
+      // push date for Docker Hub's and gcr.io's images, from a crate's publication, and else from
+      // the day it first sees a version: proposed once a month, so that newer ones seldom replace a
+      // waiting pull request. An open one is still rebased, which the ruleset requires to merge it.
+      matchManagers: ['custom.regex'],
+      schedule: ['* * 1 * *'],
+    },
+    {
       // The toolchain and the image ship together
       matchDepNames: ['rust'],
       groupName: 'Rust',

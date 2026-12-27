@@ -182,3 +182,31 @@ describe('the owner signing api', () => {
     });
   });
 });
+
+describe('turning signed writes on where some items have no signature', () => {
+  it('writes each of them again first, then asks', async () => {
+    const { api, wiring } = deps();
+    const order: string[] = [];
+    vi.mocked(api.require).mockImplementation(async () => {
+      order.push('require');
+      return undefined;
+    });
+    await requireSignedWrites(wiring, USER, {
+      list: async () => [{ name: 'Bank', write: async () => void order.push('write') }],
+    });
+    expect(order).toEqual(['write', 'require']);
+  });
+
+  it('stays off, naming what is left, while one can’t be written again', async () => {
+    const { api, wiring } = deps();
+    await expect(
+      requireSignedWrites(wiring, USER, {
+        list: async () => [
+          { name: 'Bank', write: async () => undefined },
+          { name: 'Old note', write: () => Promise.reject(new Error('unreadable')) },
+        ],
+      }),
+    ).rejects.toEqual(expect.objectContaining({ names: ['Old note'] }));
+    expect(api.require).not.toHaveBeenCalled();
+  });
+});

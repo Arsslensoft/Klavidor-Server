@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { decodeB64, encodeB64, wipe } from './b64url';
 import { ApiErrorFixture } from './lib.fixture';
 import { CryptoError } from '@/crypto/types';
@@ -18,9 +18,9 @@ import {
   normaliseCode,
   normaliseSetupCode,
   serverBasicsResolverSchema,
-  setupAdminSchema,
   setupCodeSchema,
 } from './schemas';
+import { setupAdminSchema } from './newPasswordSchemas';
 import { NetworkError } from '@/api/errors';
 
 describe('base64url', () => {
@@ -76,7 +76,18 @@ describe('two-step code', () => {
 });
 
 describe('admin account', () => {
-  const good = { name: 'Sam', email: 'sam@example.co', password: 'a long enough password', confirm: 'a long enough password' };
+  const good = { name: 'Sam', email: 'sam@example.co', password: 'tarmac lantern pickle orbit', confirm: 'tarmac lantern pickle orbit' };
+
+  beforeAll(async () => {
+    await loadEstimator();
+  });
+
+  it('refuses a long password that is easy to guess', () => {
+    for (const password of ['passwordpassword', '123456789012']) {
+      const result = setupAdminSchema.safeParse({ ...good, password, confirm: password });
+      expect(result.success ? [] : result.error.issues.map((i) => i.message)).toContain('error.passwordWeak');
+    }
+  });
 
   it('accepts a complete form', () => {
     expect(setupAdminSchema.safeParse(good).success).toBe(true);
@@ -160,7 +171,10 @@ describe('server basics', () => {
 });
 
 describe('passwords', () => {
-  it('scores roughly, and never above fair, until the estimator has loaded', () => {
+  it('scores roughly, and never above fair, until the estimator has loaded', async () => {
+    // A new copy of the modules: tests above have loaded the estimator.
+    vi.resetModules();
+    const { passwordStrength } = await import('./password');
     expect(passwordStrength('')).toBe(0);
     expect(passwordStrength('aaaaaaaaaaaaaaaa')).toBe(0);
     expect(passwordStrength('abcdefgh')).toBe(1);

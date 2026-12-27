@@ -4,6 +4,7 @@
 // the person can tell apart, `fieldConflicts` lists them so the preview can ask which to keep.
 // Pure, like merge.ts.
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import type { ItemData, VaultItem } from '@/features/vault/vault';
 import { normaliseDocumentNumber } from './normalise';
 

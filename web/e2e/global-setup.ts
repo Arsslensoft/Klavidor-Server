@@ -59,6 +59,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       // The admin signs in with a two-step code in nearly every journey: more than an account is
       // given in 5 minutes. 30 is the most the setting takes.
       KEMLOCK_RATE_SECOND_STEP_CHALLENGES: process.env['KEMLOCK_RATE_SECOND_STEP_CHALLENGES'] ?? '30',
+      // Several journeys make an account of their own, all from one address.
+      KEMLOCK_RATE_REGISTER_PER_HOUR: process.env['KEMLOCK_RATE_REGISTER_PER_HOUR'] ?? '50',
       KEMLOCK_DATA_FOLDER: data,
       KEMLOCK_ADDRESS: '127.0.0.1',
       KEMLOCK_PORT: port,

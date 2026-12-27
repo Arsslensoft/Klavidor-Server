@@ -146,6 +146,47 @@ async fn a_replaced_server_key_is_refused_rather_than_silently_resetting_secrets
     assert!(error.to_string().contains("server.key"), "{error}");
 }
 
+#[tokio::test]
+async fn a_server_says_it_runs_and_does_not_start_during_a_key_rotation() {
+    let dir = TempDir::new("running");
+    let first = build(&config(&dir.0)).await.expect("the server builds");
+    assert_eq!(first.store.running_servers().await.expect("read").len(), 1);
+    first.alive.stop().await;
+    assert!(
+        first
+            .store
+            .running_servers()
+            .await
+            .expect("read")
+            .is_empty()
+    );
+
+    let hour = time::Duration::hours(1);
+    let claimed = first.store.claim_rotation("a rotation", hour, false).await;
+    assert!(claimed.expect("claimed"));
+    let error = build(&config(&dir.0)).await.expect_err("refused");
+    assert!(error.to_string().contains("rotation"), "{error}");
+    assert!(
+        first
+            .store
+            .running_servers()
+            .await
+            .expect("read")
+            .is_empty(),
+        "a server that didn't start doesn't count as running"
+    );
+    first
+        .store
+        .release_rotation("a rotation")
+        .await
+        .expect("released");
+    build(&config(&dir.0))
+        .await
+        .map(drop)
+        .expect("starts again");
+    first.store.close().await.expect("closes");
+}
+
 async fn get_text(router: &axum::Router, path: &str) -> (StatusCode, String) {
     let response = router
         .clone()

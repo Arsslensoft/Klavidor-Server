@@ -10,7 +10,8 @@
 //! (comma-separated ids of the Klavidor browser extensions that may take an SSO code),
 //! `KEMLOCK_FEDERATION_PROBE_SECONDS` (how often peers are probed, default 60, 0 is off),
 //! `KEMLOCK_SOURCE_URL` (where the source
-//! of the running code is offered, see `source`) and `KEMLOCK_SERVER_KEY` (see `keys`).
+//! of the running code is offered, see `source`) and `KEMLOCK_SERVER_KEY` or
+//! `KEMLOCK_SERVER_KEY_FILE` (see `keys`).
 //!
 //! The TOML file uses the lower-case names without the `KEMLOCK_` prefix: `domain`,
 //! `database_url`, `data_folder`, `address`, `port`,
@@ -50,6 +51,8 @@ pub enum ConfigError {
     File { path: String, message: String },
     #[error("the config file {path} isn't valid: {message}")]
     Toml { path: String, message: String },
+    #[error("can't use KEMLOCK_SERVER_KEY_FILE ({path}): {message}")]
+    KeyFile { path: String, message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +80,11 @@ pub struct Config {
     pub log_level: String,
     /// `KEMLOCK_LOG_FORMAT`, default text.
     pub log_format: LogFormat,
-    /// `KEMLOCK_SERVER_KEY`: the server key itself (hex or base64url), instead of the file.
+    /// `KEMLOCK_SERVER_KEY`, or what `KEMLOCK_SERVER_KEY_FILE` holds: the server key itself
+    /// (hex or base64url), instead of the data folder's file.
     pub server_key: Option<String>,
+    /// The file `KEMLOCK_SERVER_KEY_FILE` names, when the key comes from one.
+    pub server_key_file: Option<PathBuf>,
     /// `KEMLOCK_TRUSTED_PROXIES`: addresses, or blocks of them (`10.0.0.0/8`).
     pub trusted_proxies: Vec<Proxy>,
     /// `KEMLOCK_IP_HEADER`, when it is believed: `None` when it is unset, and also when it is set with
@@ -270,6 +276,27 @@ fn database_url(raw: &str) -> String {
 /// An environment lookup that treats an empty value as unset.
 fn lookup(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     env(name).filter(|v| !v.trim().is_empty())
+}
+
+/// `KEMLOCK_SERVER_KEY`, or the key in the file `KEMLOCK_SERVER_KEY_FILE` names: the 32 bytes
+/// themselves, as `server.key` holds them, or their text.
+fn server_key(env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, ConfigError> {
+    let text = lookup(env, "KEMLOCK_SERVER_KEY");
+    let Some(path) = lookup(env, "KEMLOCK_SERVER_KEY_FILE") else {
+        return Ok(text);
+    };
+    let failed = |message: String| ConfigError::KeyFile {
+        path: path.clone(),
+        message,
+    };
+    if text.is_some() {
+        return Err(failed(
+            "KEMLOCK_SERVER_KEY is set too: set one of the two".to_owned(),
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| failed(e.to_string()))?;
+    let key = crate::keys::server_key_from_file(&bytes).map_err(|e| failed(e.to_string()))?;
+    Ok(Some(kemlock_app::b64url::encode(&key)))
 }
 
 /// The settings' variables that `env` sets.
@@ -507,7 +534,8 @@ impl Config {
                 .or(file.log_level)
                 .unwrap_or_else(|| "info".to_owned()),
             log_format,
-            server_key: lookup(env, "KEMLOCK_SERVER_KEY"),
+            server_key: server_key(env)?,
+            server_key_file: lookup(env, "KEMLOCK_SERVER_KEY_FILE").map(PathBuf::from),
             trusted_proxies,
             ip_header,
             ip_header_ignored,
@@ -566,6 +594,30 @@ mod tests {
         assert_eq!(c.log_format, LogFormat::Text);
         assert_eq!(c.server_key, None);
         assert!(c.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn the_server_key_can_come_from_a_file() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let raw = dir.path().join("raw.key");
+        std::fs::write(&raw, [7_u8; 32]).expect("written");
+        let text = dir.path().join("text.key");
+        std::fs::write(&text, format!("{}\n", "07".repeat(32))).expect("written");
+        for path in [&raw, &text] {
+            let path = path.to_str().expect("a path");
+            let c = config(&[("KEMLOCK_SERVER_KEY_FILE", path)], None).expect("valid");
+            let key = c.server_key.expect("read");
+            assert_eq!(crate::keys::parse_server_key(&key).expect("a key"), [7; 32]);
+        }
+        let raw = raw.to_str().expect("a path");
+        let both = [
+            ("KEMLOCK_SERVER_KEY_FILE", raw),
+            ("KEMLOCK_SERVER_KEY", "1"),
+        ];
+        assert!(config(&both, None).is_err());
+        let missing = dir.path().join("none");
+        let missing = missing.to_str().expect("a path");
+        assert!(config(&[("KEMLOCK_SERVER_KEY_FILE", missing)], None).is_err());
     }
 
     #[test]

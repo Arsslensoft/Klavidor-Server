@@ -5,6 +5,8 @@
 #
 # A release is cut by hand (see the "chore: release" commits), and these files carry the version
 # outside Cargo.toml, so nothing else moves them:
+#   web/package.json                                       the release the web vault's manifest names
+#                                                          (docs/web-integrity.md).
 #   deploy/helm/kemlock-server/Chart.yaml                  appVersion is the image a plain
 #                                                          `helm install` pulls: it must be the
 #                                                          workspace version.
@@ -35,6 +37,7 @@ workspace=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
 chart_app=$(sed -n 's/^appVersion: "\([^"]*\)"$/\1/p' deploy/helm/kemlock-server/Chart.yaml)
 addon=$(sed -n 's/^version: "\([^"]*\)"$/\1/p' deploy/home-assistant/kemlock-server/config.yaml)
 # The add-on may pin either image name: up to 0.4.1 the image was published as kemlock-server only.
+web=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' web/package.json)
 pinned=$(sed -n -E 's#^FROM ghcr\.io/arsslensoft/(klavidor|kemlock)-server:([0-9][^@ ]*)@sha256:.*#\2#p' \
   deploy/home-assistant/kemlock-server/Dockerfile)
 
@@ -43,6 +46,11 @@ pinned=$(sed -n -E 's#^FROM ghcr\.io/arsslensoft/(klavidor|kemlock)-server:([0-9
 [ -n "$addon" ] || problem "no version found in deploy/home-assistant/kemlock-server/config.yaml"
 [ -n "$pinned" ] || problem "no pinned image tag found in deploy/home-assistant/kemlock-server/Dockerfile"
 [ "$fail" -eq 0 ] || exit 1
+
+# The web vault's signed manifest carries this version, and the release refuses to sign another one.
+if [ "$web" != "$workspace" ]; then
+  problem "web/package.json's version is ${web:-missing} but the workspace is $workspace"
+fi
 
 if [ "$chart_app" != "$workspace" ]; then
   problem "Chart.yaml appVersion is $chart_app but the workspace is $workspace: a plain helm install would pull the wrong image"

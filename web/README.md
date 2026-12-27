@@ -72,6 +72,10 @@ The passkey journey (`e2e/a-passkey.spec.ts`) runs with the others after the num
 Chromium's virtual authenticator with the PRF extension, so no key is needed: it makes a passkey
 that opens the vault, confirms an admin change with it, and signs in with it.
 
+The `f-` journeys (the Secret Key at sign-up and in a clean browser, wrong words on a sign-in request,
+replacing the vault key) each make an account of their own through an invitation (`e2e/account.ts`),
+so the admin stays as the other journeys expect it.
+
 The single sign-on journey (`e2e-sso/`) has its own config and server, because with a provider on
 the sign-in screen takes a different path for every email. It signs in through Keycloak:
 
@@ -89,6 +93,9 @@ It runs the setup journey first (SSO signs in as the admin it makes, found by em
   it again from that copy, with no approval;
 - the admin signs in from a new browser through Keycloak and Klavidor's second step, and another open
   browser approves it;
+- an account with a master password and no second step, which its first sign-in through Keycloak links,
+  removes that link: the next sign-in is refused, and works again once the link is allowed. The admin,
+  who has a second step, is never linked and has no section for links;
 - a third user, at protocol level, plays the device itself (`e2e/dpop.ts` signs the DPoP proofs) and
   checks that the tokens `sso/finish` gives work.
 

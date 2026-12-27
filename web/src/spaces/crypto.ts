@@ -16,6 +16,7 @@ import {
   type ConfirmationContext,
   type CryptoApi,
   CryptoError,
+  type FirstContactBasis,
   type NameKind,
   type SealHashEntry,
 } from '@/crypto/types';
@@ -190,7 +191,7 @@ export interface SpaceCrypto extends SharingCrypto {
   /** The view of the chain this unlock verified for a space, or null. */
   spaceChainView(spaceId: string): Promise<ChainView | null>;
   /** The person compared the fingerprint first contact asked for and it matched. */
-  acceptFirstContact(spaceId: string): Promise<void>;
+  acceptFirstContact(spaceId: string, on: FirstContactBasis): Promise<void>;
   /** Forgets the verified chain and its keys (a restored server, once the person accepted it). */
   forgetSpaceChain(spaceId: string): Promise<void>;
   /** Opens a key of a chained space ("space" or "collection:<uuid>") at the chain's current version. */
@@ -373,7 +374,7 @@ export function createSpaceCrypto(api: SpaceWorker): SpaceCrypto {
     spaceChainView: (spaceId) => api.spaceChainView(spaceId),
     sealLocal: (label, text) => api.sealLocal(label, text),
     openLocal: (label, sealed) => api.openLocal(label, sealed),
-    acceptFirstContact: (spaceId) => api.acceptFirstContact(spaceId),
+    acceptFirstContact: (spaceId, on) => api.acceptFirstContact(spaceId, on),
     forgetSpaceChain: (spaceId) => api.forgetSpaceChain(spaceId),
     openChainKey: ({ sealed, ...rest }) => api.openChainKey({ ...rest, sealed: encodeB64(sealed) }),
     verifyBundle: (bundle, signature) => api.verifyBundle(encodeB64(bundle), encodeB64(signature)),
