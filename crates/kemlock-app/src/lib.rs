@@ -11,6 +11,7 @@
 
 pub mod account_keys;
 pub mod admin;
+pub mod agents;
 pub mod authenticate;
 pub mod b64url;
 pub mod config;

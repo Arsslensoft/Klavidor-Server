@@ -16,9 +16,11 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use kemlock_app::push::Nudge;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Apple's production push host.
@@ -28,6 +30,8 @@ pub const SANDBOX_HOST: &str = "https://api.sandbox.push.apple.com";
 /// The Klavidor app's bundle id, which is the `apns-topic` unless `KEMLOCK_APNS_TOPIC` says
 /// otherwise.
 pub const DEFAULT_TOPIC: &str = "com.arsslensoft.kemlock";
+/// Fixed APNs localization key for Klavidor Agent Access approval alerts (`docs/agent-access.md` §6.4).
+pub const AGENT_ALERT_LOC_KEY: &str = "AGENT_REQUEST_WAITING";
 
 /// How long a signed token is reused. Apple refuses tokens older than an hour and asks that one
 /// is not renewed more often than every 20 minutes.
@@ -254,7 +258,10 @@ impl ApnsSender {
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("kemlock-server/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10));
         if base.starts_with("https://") {
             // Apple's API is HTTP/2 only.
             http = http.http2_prior_knowledge();
@@ -328,40 +335,150 @@ impl ApnsSender {
     /// [`send_sync`](Self::send_sync), saying what for.
     pub async fn send(&self, tokens: &[String], nudge: Nudge) -> SendOutcome {
         let kind = nudge.kind();
+        let payload = json!({"aps": {"content-available": 1}, "type": kind});
+        self.dispatch_all(
+            tokens,
+            ApnsMessage {
+                push_type: "background",
+                priority: "5",
+                expiration_sec: EXPIRATION_SECONDS,
+                collapse_id: kind.to_owned(),
+                payload,
+                retry_transient: false,
+            },
+        )
+        .await
+    }
+
+    /// Sends a time-sensitive APNs alert for a waiting Agent Access request (`docs/agent-access.md`
+    /// §6.4): `apns-push-type: alert`, `apns-priority: 10`, fixed `AGENT_REQUEST_WAITING` loc-key,
+    /// opaque random `apns-collapse-id`, zero account/target metadata, and 1 transient retry.
+    pub async fn send_agent_alert(
+        &self,
+        tokens: &[String],
+        collapse_id: &str,
+        expiration_sec: u32,
+    ) -> SendOutcome {
+        let payload = json!({
+            "aps": {
+                "alert": { "loc-key": AGENT_ALERT_LOC_KEY },
+                "sound": "default",
+                "interruption-level": "time-sensitive"
+            },
+            "kind": "agent_alert"
+        });
+        self.dispatch_all(
+            tokens,
+            ApnsMessage {
+                push_type: "alert",
+                priority: "10",
+                expiration_sec: i64::from(expiration_sec.clamp(1, 900)),
+                collapse_id: collapse_id.chars().take(64).collect(),
+                payload,
+                retry_transient: true,
+            },
+        )
+        .await
+    }
+
+    /// Sends a silent background wake when an Agent Access request is cancelled so the phone
+    /// dismisses the prompt silently without buzzing a second time (§6.4).
+    pub async fn send_agent_cancel(&self, tokens: &[String]) -> SendOutcome {
+        let payload = json!({
+            "aps": { "content-available": 1 },
+            "kind": "agent_cancel"
+        });
+        self.dispatch_all(
+            tokens,
+            ApnsMessage {
+                push_type: "background",
+                priority: "5",
+                expiration_sec: 300,
+                collapse_id: "agent_cancel".to_owned(),
+                payload,
+                retry_transient: false,
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_all(&self, tokens: &[String], message: ApnsMessage) -> SendOutcome {
+        let message = Arc::new(message);
         let mut outcome = SendOutcome::default();
         let mut bad_device_tokens = 0usize;
-        for chunk in tokens.chunks(PARALLEL) {
-            let bearer = match self.bearer_at(now()) {
-                Ok(bearer) => bearer,
-                Err(error) => {
-                    tracing::warn!(%error, "couldn't sign the Apple push token");
-                    return outcome;
+        if tokens.is_empty() {
+            return outcome;
+        }
+        let bearer = match self.bearer_at(now()) {
+            Ok(bearer) => Arc::new(bearer),
+            Err(error) => {
+                tracing::warn!(%error, "couldn't sign the Apple push token");
+                return outcome;
+            }
+        };
+
+        let permits = Arc::new(Semaphore::new(PARALLEL));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut sends = JoinSet::new();
+
+        let record = |done: Result<(String, Delivery), tokio::task::JoinError>,
+                      outcome: &mut SendOutcome,
+                      bad_device_tokens: &mut usize,
+                      stop: &AtomicBool| {
+            let Ok((token, delivery)) = done else {
+                return;
+            };
+            match delivery {
+                Delivery::Accepted => outcome.accepted += 1,
+                Delivery::Forget => outcome.rejected.push(token),
+                Delivery::Failed => {}
+                Delivery::WrongHost => *bad_device_tokens += 1,
+                Delivery::Stop => stop.store(true, Ordering::Release),
+            }
+        };
+
+        for token in tokens {
+            let permit = loop {
+                if stop.load(Ordering::Acquire) {
+                    break None;
+                }
+                tokio::select! {
+                    biased;
+                    Some(done) = sends.join_next(), if !sends.is_empty() => {
+                        record(done, &mut outcome, &mut bad_device_tokens, &stop);
+                    }
+                    acquired = permits.clone().acquire_owned() => {
+                        if stop.load(Ordering::Acquire) {
+                            break None;
+                        }
+                        break acquired.ok();
+                    }
                 }
             };
-            let mut sends = JoinSet::new();
-            for token in chunk {
-                let (sender, token, bearer) = (self.clone(), token.clone(), bearer.clone());
-                sends.spawn(async move {
-                    let delivery = sender.send_one(&token, &bearer, kind).await;
-                    (token, delivery)
-                });
-            }
-            let mut stop = false;
-            while let Some(done) = sends.join_next().await {
-                let Ok((token, delivery)) = done else {
-                    continue;
-                };
-                match delivery {
-                    Delivery::Accepted => outcome.accepted += 1,
-                    Delivery::Forget => outcome.rejected.push(token),
-                    Delivery::Failed => {}
-                    Delivery::WrongHost => bad_device_tokens += 1,
-                    Delivery::Stop => stop = true,
-                }
-            }
-            if stop {
+            let Some(permit) = permit else {
                 break;
-            }
+            };
+            let (sender, token, bearer, msg, stop_flag) = (
+                self.clone(),
+                token.clone(),
+                Arc::clone(&bearer),
+                Arc::clone(&message),
+                Arc::clone(&stop),
+            );
+            sends.spawn(async move {
+                let _permit = permit;
+                if stop_flag.load(Ordering::Acquire) {
+                    return (token, Delivery::Stop);
+                }
+                let delivery = sender.send_one(&token, &bearer, &msg).await;
+                if delivery == Delivery::Stop {
+                    stop_flag.store(true, Ordering::Release);
+                }
+                (token, delivery)
+            });
+        }
+        while let Some(done) = sends.join_next().await {
+            record(done, &mut outcome, &mut bad_device_tokens, &stop);
         }
         if bad_device_tokens > 0 {
             // Once per call, not per token.
@@ -374,66 +491,88 @@ impl ApnsSender {
         outcome
     }
 
-    async fn send_one(&self, token: &str, bearer: &str, kind: &'static str) -> Delivery {
+    async fn send_one(&self, token: &str, bearer: &str, msg: &ApnsMessage) -> Delivery {
         if !device_token(token) {
             return Delivery::Forget;
         }
         let inner = &self.inner;
-        let response = inner
-            .http
-            .post(format!("{}/3/device/{token}", inner.base))
-            .header("authorization", format!("bearer {bearer}"))
-            .header("apns-topic", &inner.config.topic)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-expiration", (now() + EXPIRATION_SECONDS).to_string())
-            // Pushes of one type waiting for a phone that is off become one.
-            .header("apns-collapse-id", kind)
-            .json(&json!({"aps": {"content-available": 1}, "type": kind}))
-            .send()
-            .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                tracing::warn!(error = %super::failure_text(error), "couldn't reach Apple's push service");
-                return Delivery::Failed;
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let response = inner
+                .http
+                .post(format!("{}/3/device/{token}", inner.base))
+                .header("authorization", format!("bearer {bearer}"))
+                .header("apns-topic", &inner.config.topic)
+                .header("apns-push-type", msg.push_type)
+                .header("apns-priority", msg.priority)
+                .header("apns-expiration", (now() + msg.expiration_sec).to_string())
+                .header("apns-collapse-id", &msg.collapse_id)
+                .json(&msg.payload)
+                .send()
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    if msg.retry_transient && attempt == 1 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    tracing::warn!(error = %super::failure_text(error), "couldn't reach Apple's push service");
+                    return Delivery::Failed;
+                }
+            };
+            let status = response.status().as_u16();
+            if status == 200 {
+                return Delivery::Accepted;
             }
-        };
-        let status = response.status().as_u16();
-        if status == 200 {
-            return Delivery::Accepted;
-        }
-        let reason = response
-            .json::<Reason>()
-            .await
-            .map(|r| r.reason)
-            .unwrap_or_default();
-        match (status, reason.as_str()) {
-            (410, _) | (400, "Unregistered") => Delivery::Forget,
-            (400, "BadDeviceToken") => Delivery::WrongHost,
-            (403, "ExpiredProviderToken") => {
-                // Sign a new one next time.
-                self.forget_bearer();
-                tracing::warn!("Apple says the push token expired; the server's clock may be off");
-                Delivery::Stop
+            let reason = response
+                .json::<Reason>()
+                .await
+                .map(|r| r.reason)
+                .unwrap_or_default();
+            if msg.retry_transient && attempt == 1 && matches!(status, 429 | 500..=599) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             }
-            (403, _) => {
-                tracing::warn!(
-                    %reason,
-                    "Apple refused the push key; check KEMLOCK_APNS_KEY_ID, KEMLOCK_APNS_TEAM_ID and that the key has push enabled"
-                );
-                Delivery::Stop
-            }
-            (429 | 503, _) => {
-                tracing::warn!(status, %reason, "Apple asks to slow down; no more pushes now");
-                Delivery::Stop
-            }
-            _ => {
-                tracing::warn!(status, %reason, "Apple didn't take a push");
-                Delivery::Failed
-            }
+            return match (status, reason.as_str()) {
+                (410, _) | (400, "Unregistered") => Delivery::Forget,
+                (400, "BadDeviceToken") => Delivery::WrongHost,
+                (403, "ExpiredProviderToken") => {
+                    // Sign a new one next time.
+                    self.forget_bearer();
+                    tracing::warn!(
+                        "Apple says the push token expired; the server's clock may be off"
+                    );
+                    Delivery::Stop
+                }
+                (403, _) => {
+                    tracing::warn!(
+                        %reason,
+                        "Apple refused the push key; check KEMLOCK_APNS_KEY_ID, KEMLOCK_APNS_TEAM_ID and that the key has push enabled"
+                    );
+                    Delivery::Stop
+                }
+                (429 | 503, _) => {
+                    tracing::warn!(status, %reason, "Apple asks to slow down; no more pushes now");
+                    Delivery::Stop
+                }
+                _ => {
+                    tracing::warn!(status, %reason, "Apple didn't take a push");
+                    Delivery::Failed
+                }
+            };
         }
     }
+}
+
+struct ApnsMessage {
+    push_type: &'static str,
+    priority: &'static str,
+    expiration_sec: i64,
+    collapse_id: String,
+    payload: serde_json::Value,
+    retry_transient: bool,
 }
 
 /// A config with a fresh key, for the dispatch tests.
@@ -710,13 +849,13 @@ mod tests {
         assert_eq!(outcome.accepted, 1);
         assert_eq!(seen.requests.lock().expect("lock").len(), 2, "no retry");
 
-        // Apple pushing back stops the rest: the second chunk of 16 is never sent.
+        // Apple pushing back stops launching remaining sends under the sliding semaphore.
         seen.requests.lock().expect("lock").clear();
         let mut many = vec!["f00429".to_owned()];
         many.extend((0..PARALLEL * 2).map(|i| format!("{:02x}", i + 1)));
         let outcome = sender.send_sync(&many).await;
         assert!(outcome.accepted < many.len());
-        assert!(seen.requests.lock().expect("lock").len() <= PARALLEL);
+        assert!(seen.requests.lock().expect("lock").len() < many.len());
     }
 
     #[tokio::test]

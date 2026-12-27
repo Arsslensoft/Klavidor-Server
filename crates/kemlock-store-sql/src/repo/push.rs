@@ -12,7 +12,8 @@ use crate::tables::items::{owner_from, owner_parts};
 use crate::tables::{live_nudges, push_tokens, settings};
 use kemlock_app::ports::StoreError;
 use kemlock_app::push::{
-    NudgeEntry, NudgeLog, PushCapReached, PushInstallation, PushRegistration, PushRepo,
+    FanoutEvent, FanoutLogEntry, NudgeEntry, NudgeLog, PushCapReached, PushInstallation,
+    PushRegistration, PushRepo,
 };
 use kemlock_domain::{DeviceId, Owner, UserId};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -240,6 +241,7 @@ impl NudgeLog for SqlStore {
     async fn nudges_since(&self, after: i64, limit: u32) -> Result<Vec<NudgeEntry>, StoreError> {
         live_nudges::Entity::find()
             .filter(live_nudges::Column::Id.gt(after))
+            .filter(live_nudges::Column::OwnerType.is_in([1_i16, 2_i16]))
             .order_by_asc(live_nudges::Column::Id)
             .limit(u64::from(limit))
             .all(self.reader())
@@ -251,6 +253,41 @@ impl NudgeLog for SqlStore {
                     id: row.id,
                     owner: owner_from(row.owner_type, row.owner_id)?,
                 })
+            })
+            .collect()
+    }
+
+    async fn append_event(&self, event: FanoutEvent) -> Result<i64, StoreError> {
+        let (owner_type, owner_id) = event.to_db_parts();
+        let inserted = live_nudges::Entity::insert(live_nudges::ActiveModel {
+            id: NotSet,
+            owner_type: Set(owner_type),
+            owner_id: Set(owner_id),
+            created_at: Set(utc(OffsetDateTime::now_utc())),
+        })
+        .exec(self.writer())
+        .await
+        .store()?;
+        Ok(inserted.last_insert_id)
+    }
+
+    async fn events_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<FanoutLogEntry>, StoreError> {
+        live_nudges::Entity::find()
+            .filter(live_nudges::Column::Id.gt(after))
+            .order_by_asc(live_nudges::Column::Id)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(|row| {
+                let event = FanoutEvent::from_db_parts(row.owner_type, row.owner_id)
+                    .ok_or_else(|| corrupt("live_nudges event type"))?;
+                Ok(FanoutLogEntry { id: row.id, event })
             })
             .collect()
     }

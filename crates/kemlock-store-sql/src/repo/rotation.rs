@@ -971,6 +971,11 @@ impl SqlStore {
             ));
         }
 
+        // Atomically revoke all Klavidor Agent Access runner tokens (leaving permanent tombstones)
+        // and purge all pairing slots, open requests, releases, and runner inbox rows in the same
+        // transaction as installing the new root key (`docs/agent-access.md` §3.2).
+        let _ = super::agents::revoke_account_in(txn, user, now).await?;
+
         // The staged rows have done their work.
         db(rotation_staged_items::Entity::delete_many()
             .filter(rotation_staged_items::Column::UserId.eq(user.0))

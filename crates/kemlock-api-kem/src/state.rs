@@ -30,11 +30,44 @@ use kemlock_app::{
     FirstRun, Platform, Prelogin, PutBatch, PutItem, Refresh, Register, Sessions, SetupCode,
     SetupState, SignIn, SyncDelta,
 };
-use kemlock_domain::{DeviceId, Email, Owner, UserId};
+use kemlock_domain::{DeviceId, Email, Owner, RunnerId, UserId};
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Live WebSocket authentication hook for `agent-runner` tokens on `/kem/v1/live`.
+pub trait RunnerLiveAuth: Send + Sync + std::fmt::Debug {
+    /// Verifies a runner access token hash + DPoP thumbprint at `now`, returning
+    /// `(runner_id, user_id, access_expires_at_unix)` if active, non-revoked, and account enabled.
+    fn authenticate_runner<'a>(
+        &'a self,
+        access_token_hash: [u8; 32],
+        jkt: &'a str,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, Option<(RunnerId, UserId, i64)>>;
+
+    /// Rechecks whether `runner_id` is still active and bound to `jkt`.
+    fn runner_is_live<'a>(
+        &'a self,
+        runner_id: RunnerId,
+        jkt: &'a str,
+    ) -> BoxFuture<'a, bool>;
+}
+
+/// Fast-path push notification hook for Agent Access events (bypasses 1s sync gather delay).
+pub trait AgentPushHook: Send + Sync + std::fmt::Debug {
+    fn notify_alert(
+        &self,
+        user: UserId,
+        target_devices: Vec<DeviceId>,
+        collapse_id: String,
+        expiration_sec: u32,
+    );
+    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>);
+    fn notify_lease_wake(&self, user: UserId, target_devices: Vec<DeviceId>);
+}
 
 /// Every repository port in one bound. `SqlStore` implements all of them. `PrivacyLog` is the
 /// sign-in log: every sign-in attempt on every route writes a row through it.
@@ -404,6 +437,12 @@ pub struct Inner<S, P, K> {
     /// which decide the methods a password or single sign-on sign-in lists. Set once by the
     /// server (`set_two_step_settings`); unset, every method that is on is listed.
     pub(crate) two_step_settings: std::sync::OnceLock<TwoStepSettings>,
+    /// Live WebSocket authenticator for `agent-runner` tokens on `/kem/v1/live`; set once by
+    /// `agents_router`.
+    pub(crate) runner_live_auth: std::sync::OnceLock<Arc<dyn RunnerLiveAuth>>,
+    /// Fast-path push hook for Agent Access alerts and silent cancels; set once by the server or
+    /// tests.
+    pub(crate) agent_push: std::sync::OnceLock<Arc<dyn AgentPushHook>>,
 }
 
 /// The API's shared state: cheap to clone, handed to every handler. `S` is the store, `P` the
@@ -502,7 +541,29 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             proofs: std::sync::OnceLock::new(),
             assertions: std::sync::OnceLock::new(),
             two_step_settings: std::sync::OnceLock::new(),
+            runner_live_auth: std::sync::OnceLock::new(),
+            agent_push: std::sync::OnceLock::new(),
         })))
+    }
+
+    /// Registers the runner token authenticator for `/kem/v1/live`. Set once by `agents_router`.
+    pub fn set_runner_live_auth(&self, auth: Arc<dyn RunnerLiveAuth>) {
+        let _ = self.runner_live_auth.set(auth);
+    }
+
+    /// The registered runner live authenticator, if `agents_router` has been wired.
+    pub(crate) fn runner_live_auth(&self) -> Option<Arc<dyn RunnerLiveAuth>> {
+        self.runner_live_auth.get().cloned()
+    }
+
+    /// Registers the fast-path push notification hook for Agent Access alerts and silent cancels.
+    pub fn set_agent_push(&self, push: Arc<dyn AgentPushHook>) {
+        let _ = self.agent_push.set(push);
+    }
+
+    /// The fast-path push hook, if configured.
+    pub(crate) fn agent_push(&self) -> Option<Arc<dyn AgentPushHook>> {
+        self.agent_push.get().cloned()
     }
 
     /// The server's notices, sent behind whatever asks for one: nothing waits for the mail

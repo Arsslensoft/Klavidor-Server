@@ -73,6 +73,7 @@ mod backend;
 mod error;
 mod wire;
 
+pub mod agent1;
 pub mod argon2id;
 pub mod bundle;
 pub mod confirm;

@@ -15,7 +15,9 @@ use super::{SendOutcome, webpush};
 use kemlock_app::push::{Nudge, PushKeys, check_unifiedpush_endpoint};
 use kemlock_domain::UserId;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -30,6 +32,7 @@ const MAX_IN_FLIGHT: usize = 32;
 const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
 
 /// How long a name lookup may take.
+#[cfg(test)]
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a connection may take to open, and how long a whole push may take. A distributor that
@@ -191,13 +194,16 @@ impl Subscription {
     }
 }
 
-/// Sends pushes to UnifiedPush endpoints. Cheap to clone.
+/// Sends pushes to UnifiedPush endpoints. Cheap to clone. Reuses a persistent pooled HTTP/2
+/// client with [`SsrfDnsResolver`] enforcing SSRF IP rules on every outbound connection.
 #[derive(Clone, Debug)]
 pub struct UnifiedPushSender {
     /// Allows `http` and non-public addresses, for tests that talk to a server on this machine.
     allow_local: bool,
     /// Also reaches private (LAN) addresses: the operator's own ntfy or Gotify.
     allow_private: bool,
+    /// Persistent pooled HTTP/2 client configured for the current SSRF policy.
+    http: Option<reqwest::Client>,
     /// Limits the sends in flight; clones share it.
     in_flight: Arc<Semaphore>,
     /// The same for each account with a send under way; clones share it.
@@ -211,10 +217,37 @@ impl Default for UnifiedPushSender {
 }
 
 impl UnifiedPushSender {
+    fn build_client(allow_local: bool, allow_private: bool) -> Option<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(SEND_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .user_agent(concat!("kemlock-server/", env!("CARGO_PKG_VERSION")))
+            // A redirect could lead to an address the checks never saw.
+            .redirect(reqwest::redirect::Policy::none())
+            // A proxy from HTTPS_PROXY or ALL_PROXY would resolve the name itself past our DNS check.
+            .no_proxy()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10));
+        if !allow_local {
+            builder = builder.dns_resolver(Arc::new(super::SsrfDnsResolver::with_private(
+                allow_private,
+            )));
+        }
+        match builder.build() {
+            Ok(client) => Some(client),
+            Err(error) => {
+                tracing::warn!(error = %super::failure_text(error), "couldn't build pooled UnifiedPush client");
+                None
+            }
+        }
+    }
+
     pub fn new() -> UnifiedPushSender {
         UnifiedPushSender {
             allow_local: false,
             allow_private: false,
+            http: Self::build_client(false, false),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             accounts: Arc::default(),
         }
@@ -240,6 +273,7 @@ impl UnifiedPushSender {
     /// A sender that also reaches private (LAN) addresses when `allow` is true.
     pub fn allowing_private(mut self, allow: bool) -> UnifiedPushSender {
         self.allow_private = allow;
+        self.http = Self::build_client(self.allow_local, allow);
         self
     }
 
@@ -249,6 +283,7 @@ impl UnifiedPushSender {
         UnifiedPushSender {
             allow_local: true,
             allow_private: false,
+            http: Self::build_client(true, false),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             accounts: Arc::default(),
         }
@@ -280,6 +315,137 @@ impl UnifiedPushSender {
     ) -> SendOutcome {
         self.send_bounded(Some(self.account_permits(account)), phones, nudge)
             .await
+    }
+
+    /// Sends a fast-path Agent Access alert to Android UnifiedPush endpoints (`docs/agent-access.md`
+    /// §6.4): empty body (zero metadata leak, strict RFC 8030 compatibility), `Urgency: high`,
+    /// `TTL: <expiration_sec>` (default 300), and 1 transient retry on `429`/`5xx`.
+    pub async fn send_agent_alert_for(
+        &self,
+        account: UserId,
+        endpoints: &[String],
+        expiration_sec: u32,
+    ) -> SendOutcome {
+        self.send_agent_empty(
+            account,
+            endpoints,
+            "high",
+            expiration_sec.clamp(1, 900).to_string(),
+            true,
+        )
+        .await
+    }
+
+    /// Sends a silent background UnifiedPush wake when an Agent Access request is cancelled or a
+    /// 7-day lease wake is requested (`Urgency: normal`, `TTL: 300`, empty body).
+    pub async fn send_agent_cancel_for(&self, account: UserId, endpoints: &[String]) -> SendOutcome {
+        self.send_agent_empty(account, endpoints, "normal", "300".to_owned(), false)
+            .await
+    }
+
+    async fn send_agent_empty(
+        &self,
+        account: UserId,
+        endpoints: &[String],
+        urgency: &'static str,
+        ttl: String,
+        retry_transient: bool,
+    ) -> SendOutcome {
+        let mut outcome = SendOutcome::default();
+        let mut sends = JoinSet::new();
+        let permits = self.account_permits(account);
+        for endpoint in endpoints {
+            let sender = self.clone();
+            let endpoint = endpoint.clone();
+            let permits = permits.clone();
+            let ttl = ttl.clone();
+            sends.spawn(async move {
+                let _own = permits.acquire().await.ok();
+                let _permit = sender.in_flight.acquire().await.ok();
+                let delivery = sender
+                    .send_one_empty(&endpoint, urgency, &ttl, retry_transient)
+                    .await;
+                (endpoint, delivery)
+            });
+        }
+        while let Some(done) = sends.join_next().await {
+            let Ok((endpoint, delivery)) = done else {
+                continue;
+            };
+            match delivery {
+                Delivery::Accepted => outcome.accepted += 1,
+                Delivery::Forget => outcome.rejected.push(endpoint),
+                Delivery::Failed => {}
+            }
+        }
+        outcome
+    }
+
+    fn check_literal_host(&self, url: &Url) -> Result<(), Delivery> {
+        match url.host() {
+            None => Err(Delivery::Forget),
+            Some(Host::Ipv4(ip)) => self.literal(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => self.literal(IpAddr::V6(ip)),
+            Some(Host::Domain(_)) => Ok(()),
+        }
+    }
+
+    async fn send_one_empty(
+        &self,
+        endpoint: &str,
+        urgency: &'static str,
+        ttl: &str,
+        retry_transient: bool,
+    ) -> Delivery {
+        let Some(url) = self.parse(endpoint) else {
+            return Delivery::Forget;
+        };
+        if let Err(delivery) = self.check_literal_host(&url) {
+            return delivery;
+        }
+        let Some(http) = &self.http else {
+            return Delivery::Failed;
+        };
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let response = http
+                .post(url.clone())
+                .header("TTL", ttl)
+                .header("Urgency", urgency)
+                .body(Vec::new())
+                .send()
+                .await;
+            match response.map(|r| r.status().as_u16()) {
+                Ok(200..=299) => return Delivery::Accepted,
+                Ok(404 | 410) => return Delivery::Forget,
+                Ok(status @ (429 | 500..=599)) if retry_transient && attempt == 1 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tracing::debug!(status, "retrying transient UnifiedPush agent alert failure");
+                    continue;
+                }
+                Ok(status) => {
+                    tracing::warn!(status, "a UnifiedPush endpoint didn't take an agent push");
+                    return Delivery::Failed;
+                }
+                Err(error) => {
+                    let text = super::failure_text(error);
+                    if text.contains(super::NON_PUBLIC_IP_ERR) {
+                        tracing::warn!(
+                            "didn't push to a UnifiedPush endpoint whose name resolves to a non-public \
+                             address (KEMLOCK_UNIFIEDPUSH_ALLOW_PRIVATE allows a private network)"
+                        );
+                        return Delivery::Failed;
+                    }
+                    if retry_transient && attempt == 1 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    tracing::warn!(error = %text, "couldn't reach a UnifiedPush endpoint");
+                    return Delivery::Failed;
+                }
+            }
+        }
     }
 
     fn account_permits(&self, account: UserId) -> Arc<Semaphore> {
@@ -339,12 +505,13 @@ impl UnifiedPushSender {
 
     /// The addresses to connect to, all public: `Ok(None)` for an address in the URL itself
     /// (nothing to pin), `Err` for a refusal.
+    #[cfg(test)]
     async fn addresses(&self, url: &Url) -> Result<Option<Vec<SocketAddr>>, Delivery> {
         let port = url.port_or_known_default().unwrap_or(443);
         match url.host() {
             None => Err(Delivery::Forget),
-            Some(Host::Ipv4(ip)) => self.literal(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => self.literal(IpAddr::V6(ip)),
+            Some(Host::Ipv4(ip)) => self.literal(IpAddr::V4(ip)).map(|()| None),
+            Some(Host::Ipv6(ip)) => self.literal(IpAddr::V6(ip)).map(|()| None),
             Some(Host::Domain(name)) => {
                 let found =
                     tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, port)))
@@ -372,20 +539,58 @@ impl UnifiedPushSender {
         }
     }
 
-    fn literal(&self, ip: IpAddr) -> Result<Option<Vec<SocketAddr>>, Delivery> {
+    fn literal(&self, ip: IpAddr) -> Result<(), Delivery> {
         if !self.may_reach(ip) {
             tracing::warn!("forgot a UnifiedPush endpoint on a non-public address");
             return Err(Delivery::Forget);
         }
-        Ok(None)
+        Ok(())
     }
 
     async fn send_one(&self, endpoint: &str, sealed: Option<Vec<u8>>) -> Delivery {
-        self.send_via(endpoint, sealed, |http| http).await
+        let Some(url) = self.parse(endpoint) else {
+            return Delivery::Forget;
+        };
+        if let Err(delivery) = self.check_literal_host(&url) {
+            return delivery;
+        }
+        let Some(http) = &self.http else {
+            return Delivery::Failed;
+        };
+        // The same headers whatever the push says.
+        let mut request = http
+            .post(url)
+            .header("TTL", TTL_SECONDS)
+            .header("Urgency", "normal");
+        if sealed.is_some() {
+            request = request.header("Content-Encoding", "aes128gcm");
+        }
+        let response = request.body(sealed.unwrap_or_default()).send().await;
+        match response.map(|r| r.status().as_u16()) {
+            Ok(200..=299) => Delivery::Accepted,
+            Ok(404 | 410) => Delivery::Forget,
+            Ok(status) => {
+                tracing::warn!(status, "a UnifiedPush endpoint didn't take a push");
+                Delivery::Failed
+            }
+            Err(error) => {
+                let text = super::failure_text(error);
+                if text.contains(super::NON_PUBLIC_IP_ERR) {
+                    tracing::warn!(
+                        "didn't push to a UnifiedPush endpoint whose name resolves to a non-public \
+                         address (KEMLOCK_UNIFIEDPUSH_ALLOW_PRIVATE allows a private network)"
+                    );
+                } else {
+                    tracing::warn!(error = %text, "couldn't reach a UnifiedPush endpoint");
+                }
+                Delivery::Failed
+            }
+        }
     }
 
     /// Sends to one endpoint; `tweak` changes the client's builder just before the proxy
     /// settings are cleared (a test adds a proxy to see it is not used).
+    #[cfg(test)]
     async fn send_via(
         &self,
         endpoint: &str,

@@ -555,6 +555,7 @@ fn doc_clear_signed_writes() {}
     params(
         ("since" = Option<String>, Query, description = "The cursor of the last sync; omit for a first sync"),
         ("limit" = Option<u32>, Query, description = "The most items to return, up to 500"),
+        ("excludeKinds" = Option<String>, Query, description = "Comma-separated item kinds to omit from the returned page (for example `agent-receipt-batch` in browser extensions); the cursor still advances past them"),
         ("Kemlock-Sync-Cursor" = Option<String>, Header, description = "The cursor, for one too long for the URL (it grows about 43 bytes per space). `since` wins when both are sent; `POST /kem/v1/sync` takes it in a JSON body instead"),
         ("If-None-Match" = Option<String>, Header, description = "The ETag of the last response, as an alternative to `since`"),
     ),
@@ -588,8 +589,9 @@ fn doc_sync_post() {}
     get, path = "/kem/v1/live", tag = "sync",
     security(("dpop" = [])),
     responses(
-        (status = 101, description = "A WebSocket that sends {\"type\":\"sync\"} when the account's items change. A web page, which can't set headers on a WebSocket, offers the subprotocols `kemlock-live`, `kemlock-access.` followed by its access token, and `kemlock-proof.` followed by its DPoP proof"),
-        (status = 429, description = "The account holds 16 sockets open already", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 101, description = "A WebSocket that sends `{\"type\":\"sync\"}` when an account's items change, or `{\"type\":\"agent_wake\"}` for an authenticated `agent-runner` token (`klv_ra_*`, scoped strictly to that runner's releases/controls/updates with 30-second Ping keepalives and instant push-revocation). A web page, which can't set headers on a WebSocket, offers the subprotocols `kemlock-live`, `kemlock-access.` followed by its access token, and `kemlock-proof.` followed by its DPoP proof"),
+        (status = 409, description = "Agent runner connected to a replica server (`home_server_required`)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "The account holds 16 sockets open already (or the runner holds 2 sockets open already)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

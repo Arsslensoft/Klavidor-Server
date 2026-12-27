@@ -3,6 +3,7 @@
 //! Everything here is plain data and pure functions, so use cases in
 //! `kemlock-app` can be tested without a database, a network or a clock.
 
+pub mod agents;
 pub mod attachment;
 pub mod change;
 pub mod custom_field;
@@ -33,7 +34,10 @@ pub use custom_field::{CustomField, CustomFieldError, FieldKinds, FieldType};
 pub use dedup::{DedupTag, Dismissal, DismissalId, DuplicateGroup, MatchingSettings, TagSet};
 pub use device::{BROWSER_DEVICE_TYPES, Device, DeviceKind, browser_name};
 pub use email_change::EmailChange;
-pub use ids::{CustomFieldId, DeviceId, ItemId, ServerId, SpaceId, UserId};
+pub use ids::{
+    AgentRequestId, ApproverId, ControlId, CustomFieldId, DeviceId, ItemId, NoticeId, RunnerId,
+    ServerId, SpaceId, UserId,
+};
 pub use item::{
     Item, ItemDraft, ItemError, ItemFormat, ItemKind, ItemLimits, ItemWrite, Revision, Sealed,
     WriteSignature,

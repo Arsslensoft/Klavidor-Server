@@ -52,7 +52,7 @@ pub(crate) fn statement_of(
 
 /// How many batches of signatures are checked at once: about one for each CPU, so a few large
 /// requests can't fill the blocking pool and starve everything else that uses it.
-fn verify_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
+pub(crate) fn verify_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     PERMITS

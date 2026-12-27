@@ -1,0 +1,404 @@
+//! Repository port (`AgentRepo`) and domain error types for Klavidor Agent Access.
+
+use crate::ports::StoreError;
+use kemlock_domain::agents::{
+    AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
+    EnrollPhoneSlot, PairedRunner, PairingSlot, PendingAgentRequest, RunnerApproverUpdate,
+    RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot, StagedRunnerTokens,
+};
+use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
+use std::future::Future;
+use time::OffsetDateTime;
+
+/// Errors raised by Agent Access repository and use-case operations.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AgentError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("agent access is not enabled for this account")]
+    NotEnabled,
+    #[error("agent access is already enabled for this account")]
+    AlreadyEnabled,
+    #[error("caller device is not an active enrolled approver")]
+    NotEnrolledApprover,
+    #[error("not found")]
+    NotFound,
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
+    #[error("expired")]
+    Gone,
+    #[error("too many open requests for this runner")]
+    TooManyOpenRequests,
+    #[error("too many queued controls for this runner")]
+    TooManyControls,
+    #[error("server capacity for ephemeral pairing slots reached")]
+    Overloaded,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Outcome of a runner polling `GET /kem/v1/agents/runner/requests/{requestId}`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ReleaseFetchOutcome {
+    /// Request is still open and awaiting an approver's decision (`202`).
+    Pending,
+    /// Request expired before an answer arrived (or transit grace elapsed) (`410`).
+    Expired,
+    /// Request was answered: raw exact `34,397 B` `release_box`, atomically deleted on read (`200`).
+    Released(Vec<u8>),
+    /// Unknown request id, already consumed, or belongs to another runner (`404`).
+    NotFound,
+}
+
+impl std::fmt::Debug for ReleaseFetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReleaseFetchOutcome::Pending => f.write_str("Pending"),
+            ReleaseFetchOutcome::Expired => f.write_str("Expired"),
+            ReleaseFetchOutcome::Released(bytes) => {
+                f.debug_tuple("Released").field(&bytes.len()).finish()
+            }
+            ReleaseFetchOutcome::NotFound => f.write_str("NotFound"),
+        }
+    }
+}
+
+/// Storage port for Klavidor Agent Access state, runners, pairing slots, ephemeral requests, and
+/// bounded runner/approver inboxes.
+pub trait AgentRepo: Send + Sync {
+    // ---- Account state & approvers ----
+
+    fn account_state(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<AgentAccountState>, StoreError>> + Send;
+
+    /// Fast boolean check whether Agent Access is enabled for `user` without loading the full
+    /// `approver_set_signed` BLOB.
+    fn is_account_enabled(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Enables Agent Access for `state.user` with initial epoch-1 `approvers`. Fails with
+    /// [`AgentError::AlreadyEnabled`] if already enabled.
+    fn enable_account(
+        &self,
+        state: &AgentAccountState,
+        approvers: &[ApproverBinding],
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    /// Disables Agent Access, permanently tombstoning all paired runners and purging all slots,
+    /// open requests, releases, notices, controls, approver boxes, and manifests. Returns the IDs
+    /// of runners revoked so live sockets can be closed immediately.
+    fn disable_account(
+        &self,
+        user: UserId,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<Vec<RunnerId>, StoreError>> + Send;
+
+    /// Returns the active enrolled `ApproverBinding` bound to `device_id` for `user`, if any.
+    fn active_approver_for_device(
+        &self,
+        user: UserId,
+        device_id: DeviceId,
+    ) -> impl Future<Output = Result<Option<ApproverBinding>, StoreError>> + Send;
+
+    /// Returns the authenticated `DeviceId`s of every active enrolled approver for `user`.
+    fn active_approver_devices(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, StoreError>> + Send;
+
+    /// Atomically advances the account's `ApproverSet` from `expected_epoch` to
+    /// `next_state.current_approver_epoch` (CAS), updates active/revoked approver bindings, and
+    /// enqueues sealed `ApproverSetBox`es for active runners.
+    fn update_approver_set(
+        &self,
+        user: UserId,
+        expected_epoch: u64,
+        next_state: &AgentAccountState,
+        next_approvers: &[ApproverBinding],
+        runner_boxes: &[RunnerApproverUpdate],
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    // ---- Phone-to-phone approver enrollment (`agent1/enroll-phone`) ----
+
+    fn create_enroll_slot(
+        &self,
+        slot: &EnrollPhoneSlot,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn get_enroll_slot(
+        &self,
+        user: UserId,
+        enroll_id: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<EnrollPhoneSlot>, StoreError>> + Send;
+
+    fn delete_enroll_slot(
+        &self,
+        user: UserId,
+        enroll_id: [u8; 32],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    // ---- QR pairing (`agent1/pair`) ----
+
+    fn create_pairing_slot(
+        &self,
+        slot: &PairingSlot,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn get_pairing_slot(
+        &self,
+        pairing_id: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<PairingSlot>, StoreError>> + Send;
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_pairing_slot(
+        &self,
+        pairing_id: [u8; 32],
+        runner_id: RunnerId,
+        dpop_jkt: &str,
+        commit_body: Vec<u8>,
+        runner_sig: Vec<u8>,
+        runner_mac: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<PairingSlot, AgentError>> + Send;
+
+    fn activate_pairing_slot(
+        &self,
+        user: UserId,
+        pairing_id: [u8; 32],
+        runner: &PairedRunner,
+        staged: &StagedRunnerTokens,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn claim_pairing_slot(
+        &self,
+        pairing_id: [u8; 32],
+        dpop_jkt: &str,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<StagedRunnerTokens, AgentError>> + Send;
+
+    // ---- Sequential Vaudenay 7-word SAS pairing (`agent1/pair/sas/*`) ----
+
+    fn create_sas_slot(
+        &self,
+        slot: &SasPairingSlot,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn get_sas_slot(
+        &self,
+        sas_id: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<SasPairingSlot>, StoreError>> + Send;
+
+    fn set_sas_phone_commit(
+        &self,
+        sas_id: [u8; 32],
+        user: UserId,
+        enrolling_approver_id: ApproverId,
+        c_phone: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<SasPairingSlot, AgentError>> + Send;
+
+    fn lock_sas_phone_commit(
+        &self,
+        sas_id: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<SasPairingSlot, AgentError>> + Send;
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_sas_runner_commit(
+        &self,
+        sas_id: [u8; 32],
+        runner_id: RunnerId,
+        dpop_jkt: &str,
+        commit_body: Vec<u8>,
+        runner_sig: Vec<u8>,
+        r_runner: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<SasPairingSlot, AgentError>> + Send;
+
+    fn set_sas_phone_reveal(
+        &self,
+        sas_id: [u8; 32],
+        user: UserId,
+        phone_init_body: Vec<u8>,
+        phone_sig: Vec<u8>,
+        r_phone: [u8; 32],
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<SasPairingSlot, AgentError>> + Send;
+
+    fn activate_sas_slot(
+        &self,
+        user: UserId,
+        sas_id: [u8; 32],
+        runner: &PairedRunner,
+        staged: &StagedRunnerTokens,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn claim_sas_slot(
+        &self,
+        sas_id: [u8; 32],
+        dpop_jkt: &str,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<StagedRunnerTokens, AgentError>> + Send;
+
+    // ---- Paired runners & DPoP tokens ----
+
+    fn runner_by_id(
+        &self,
+        runner_id: RunnerId,
+    ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
+
+    fn runner_by_access_hash(
+        &self,
+        access_hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
+
+    fn runner_by_refresh_hash(
+        &self,
+        refresh_hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
+
+    /// Atomically rotates a non-revoked runner's access and refresh token hashes.
+    /// Returns `Ok(None)` if the runner is revoked or `old_refresh_hash` no longer matches.
+    fn rotate_runner_tokens(
+        &self,
+        runner_id: RunnerId,
+        old_refresh_hash: [u8; 32],
+        new_access_hash: [u8; 32],
+        new_refresh_hash: [u8; 32],
+        new_access_expires_at: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
+
+    /// Permanently revokes `runner_id` (tombstone) and purges all pending requests, notices,
+    /// controls, approver boxes, and manifests for it. Returns `true` if the runner belonged to
+    /// `user`.
+    fn revoke_runner(
+        &self,
+        user: UserId,
+        runner_id: RunnerId,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    // ---- Ephemeral requests & atomic releases ----
+
+    fn create_request(
+        &self,
+        request: PendingAgentRequest,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn list_pending_requests_for_approver(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        now: OffsetDateTime,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ApproverPendingRequest>, StoreError>> + Send;
+
+    /// Atomic first-writer-wins release submission (`34,397 B`). Returns the target `RunnerId` on
+    /// success so the caller can wake the runner immediately.
+    fn submit_release(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        request_id: AgentRequestId,
+        release_box: Vec<u8>,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<RunnerId, AgentError>> + Send;
+
+    /// Runner fetches release status (`Pending`, `Expired`, `Released(bytes)` atomically deleted on
+    /// read, or `NotFound`).
+    fn take_release(
+        &self,
+        runner_id: RunnerId,
+        request_id: AgentRequestId,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<ReleaseFetchOutcome, StoreError>> + Send;
+
+    /// Runner cancels a pending request, deleting it so no phone can release it, and appends the
+    /// sealed `AgentNotice(cancel)` to the bounded notice inbox.
+    fn cancel_request(
+        &self,
+        runner_id: RunnerId,
+        request_id: AgentRequestId,
+        notice: AgentNoticeItem,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    // ---- Bounded runner-to-phone notice inbox ----
+
+    fn append_notice(
+        &self,
+        notice: AgentNoticeItem,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Returns up to `limit` (clamped `1..=100`) notices for `approver_id` strictly after `after`,
+    /// along with `has_more`.
+    fn list_notices_for_approver(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        limit: usize,
+        after: Option<NoticeId>,
+    ) -> impl Future<Output = Result<(Vec<ApproverNotice>, bool), StoreError>> + Send;
+
+    fn delete_notice(
+        &self,
+        user: UserId,
+        notice_id: NoticeId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    // ---- Runner control / approver-chain / manifest inbox ----
+
+    fn push_control(
+        &self,
+        item: RunnerControlItem,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn put_manifest(
+        &self,
+        manifest: RunnerManifest,
+    ) -> impl Future<Output = Result<(), AgentError>> + Send;
+
+    fn runner_inbox(
+        &self,
+        runner_id: RunnerId,
+    ) -> impl Future<Output = Result<RunnerInbox, StoreError>> + Send;
+
+    fn ack_control(
+        &self,
+        runner_id: RunnerId,
+        control_id: ControlId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    fn ack_approver_update(
+        &self,
+        runner_id: RunnerId,
+        approver_epoch: u64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    fn get_manifest(
+        &self,
+        runner_id: RunnerId,
+    ) -> impl Future<Output = Result<Option<RunnerManifest>, StoreError>> + Send;
+
+    /// Deletes up to `batch_limit` expired rows per ephemeral table (`agent_enroll_slots`,
+    /// `agent_pairing_slots`, `agent_sas_slots`, and expired/orphaned `agent_requests`). Returns
+    /// total rows removed.
+    fn purge_expired(
+        &self,
+        now: OffsetDateTime,
+        batch_limit: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+}

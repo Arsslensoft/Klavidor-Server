@@ -1062,9 +1062,13 @@ pub struct SyncQuery {
     pub since: Option<String>,
     /// The most items to return, up to 500.
     pub limit: Option<u32>,
+    /// Comma-separated item kinds to omit from the returned page (for example
+    /// `agent-receipt-batch` in browser extensions); the cursor still advances past them.
+    #[serde(default)]
+    pub exclude_kinds: Option<String>,
 }
 
-/// The body of `POST /kem/v1/sync`: the same two values as the query of the `GET`.
+/// The body of `POST /kem/v1/sync`: the same values as the query of the `GET`.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncBody {
@@ -1072,6 +1076,9 @@ pub struct SyncBody {
     pub since: Option<String>,
     /// The most items to return, up to 500.
     pub limit: Option<u32>,
+    /// Item kinds to omit from the returned page; the cursor still advances past them.
+    #[serde(default)]
+    pub exclude_kinds: Vec<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

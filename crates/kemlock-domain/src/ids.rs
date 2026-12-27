@@ -69,3 +69,23 @@ id_type!(
     /// A custom field an admin defined for the server's items.
     CustomFieldId
 );
+id_type!(
+    /// A paired `klavidor-agentd` runner instance.
+    RunnerId
+);
+id_type!(
+    /// An enrolled mobile approver identity inside an account's `ApproverSet`.
+    ApproverId
+);
+id_type!(
+    /// A single-use `AgentRequest` identifier.
+    AgentRequestId
+);
+id_type!(
+    /// A single-use `RunnerControl` identifier.
+    ControlId
+);
+id_type!(
+    /// A runner-to-phone `AgentNotice` identifier.
+    NoticeId
+);

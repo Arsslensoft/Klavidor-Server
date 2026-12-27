@@ -7,8 +7,7 @@
 
 use super::Sink;
 use kemlock_app::ports::StoreError;
-use kemlock_app::push::NudgeLog;
-use kemlock_domain::Owner;
+use kemlock_app::push::{FanoutEvent, NudgeLog};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +26,7 @@ pub(crate) async fn start<L: NudgeLog + 'static>(
     sink: Sink,
     poll_every: Duration,
     keep: Duration,
-) -> Result<(mpsc::UnboundedSender<Owner>, Vec<JoinHandle<()>>), StoreError> {
+) -> Result<(mpsc::UnboundedSender<FanoutEvent>, Vec<JoinHandle<()>>), StoreError> {
     let cursor = log.latest_nudge().await?;
     let mine = Arc::new(Mutex::new(HashSet::new()));
     let (tx, rx) = mpsc::unbounded_channel();
@@ -40,14 +39,14 @@ async fn publish_loop<L: NudgeLog>(
     log: Arc<L>,
     sink: Sink,
     mine: Arc<Mutex<HashSet<i64>>>,
-    mut queue: mpsc::UnboundedReceiver<Owner>,
+    mut queue: mpsc::UnboundedReceiver<FanoutEvent>,
 ) {
-    while let Some(owner) = queue.recv().await {
-        sink.owner(owner);
+    while let Some(event) = queue.recv().await {
+        sink.event(event);
         // Held across the append, so the poller either runs before the entry exists or finds
         // its id here.
         let mut remembered = mine.lock().await;
-        match log.append_nudge(owner).await {
+        match log.append_event(event).await {
             Ok(id) => {
                 if remembered.len() >= MAX_REMEMBERED {
                     remembered.clear();
@@ -55,7 +54,7 @@ async fn publish_loop<L: NudgeLog>(
                 remembered.insert(id);
             }
             Err(error) => {
-                tracing::warn!(%error, "couldn't append a nudge; other replicas catch up at their next sync");
+                tracing::warn!(%error, "couldn't append a fanout event; other replicas catch up at their next sync");
             }
         }
     }
@@ -76,12 +75,12 @@ async fn poll_loop<L: NudgeLog>(
         ticker.tick().await;
         loop {
             let mut remembered = mine.lock().await;
-            match log.nudges_since(cursor, PAGE).await {
+            match log.events_since(cursor, PAGE).await {
                 Ok(page) => {
                     for entry in &page {
                         cursor = entry.id;
                         if !remembered.remove(&entry.id) {
-                            sink.owner(entry.owner);
+                            sink.event(entry.event);
                         }
                     }
                     if page.len() < PAGE as usize {
@@ -110,7 +109,7 @@ mod tests {
     use super::super::testing::{Heard, eventually};
     use super::super::{Fanout, FanoutOptions, Transport};
     use super::*;
-    use kemlock_domain::UserId;
+    use kemlock_domain::{Owner, UserId};
     use kemlock_store_sql::SqlStore;
 
     fn options() -> FanoutOptions {
@@ -241,5 +240,28 @@ mod tests {
         store.append_nudge(owner()).await.expect("append");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(heard.owners().is_empty(), "a stopped replica hears nothing");
+    }
+
+    #[tokio::test]
+    async fn agent_runner_events_propagate_across_polling_replicas() {
+        let (_store, fa, a, _fb, b) = two_replicas(options()).await;
+        let u = UserId::random();
+        let r1 = kemlock_domain::RunnerId::random();
+        let r2 = kemlock_domain::RunnerId::random();
+        fa.publish(FanoutEvent::UserWs(u));
+        fa.publish(FanoutEvent::RunnerWake(r1));
+        fa.publish(FanoutEvent::RunnerRevoke(r2));
+        fa.publish(FanoutEvent::UserRunnersRevoke(u));
+        eventually(|| {
+            b.user_ws() == vec![u]
+                && b.runner_wakes() == vec![r1]
+                && b.runner_revokes() == vec![r2]
+                && b.user_runners_revokes() == vec![u]
+        })
+        .await;
+        assert_eq!(a.user_ws(), vec![u]);
+        assert_eq!(a.runner_wakes(), vec![r1]);
+        assert_eq!(a.runner_revokes(), vec![r2]);
+        assert_eq!(a.user_runners_revokes(), vec![u]);
     }
 }

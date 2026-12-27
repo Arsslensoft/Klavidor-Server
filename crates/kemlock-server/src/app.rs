@@ -199,6 +199,39 @@ impl std::fmt::Debug for Built {
     }
 }
 
+/// Adapts `kemlock_notify::push::AgentPushSender` to `kemlock_api_kem`'s fast-path push hook.
+#[derive(Debug)]
+struct ServerAgentPush(kemlock_notify::push::AgentPushSender);
+
+impl kemlock_api_kem::state::AgentPushHook for ServerAgentPush {
+    fn notify_alert(
+        &self,
+        user: kemlock_domain::UserId,
+        target_devices: Vec<kemlock_domain::DeviceId>,
+        collapse_id: String,
+        expiration_sec: u32,
+    ) {
+        self.0
+            .notify_alert(user, target_devices, collapse_id, expiration_sec);
+    }
+
+    fn notify_cancel(
+        &self,
+        user: kemlock_domain::UserId,
+        target_devices: Vec<kemlock_domain::DeviceId>,
+    ) {
+        self.0.notify_cancel(user, target_devices);
+    }
+
+    fn notify_lease_wake(
+        &self,
+        user: kemlock_domain::UserId,
+        target_devices: Vec<kemlock_domain::DeviceId>,
+    ) {
+        self.0.notify_lease_wake(user, target_devices);
+    }
+}
+
 /// Secrets for the API, derived from `server.key` so one file backs them all.
 pub(crate) fn derive_secrets(server_key: &[u8; 32]) -> ApiSecrets {
     ApiSecrets {
@@ -600,6 +633,8 @@ where
     api.background.carry(client_addr::carry_request_ip);
     // The second steps a sign-in lists are the ones this server can answer.
     api.set_two_step_settings(two_step.settings.clone());
+    // Fast-path push alerts and silent wakes for Klavidor Agent Access.
+    api.set_agent_push(Arc::new(ServerAgentPush(notifications.agent_push.clone())));
 
     // What the console saves takes effect: the environment, then the config file, then the saved
     // settings, read now and again when they change (`run` starts the watching).
@@ -744,6 +779,7 @@ where
             store.clone(),
         ))
         .merge(kemlock_api_kem::rotation_router(api.clone(), store.clone()))
+        .merge(kemlock_api_kem::agents_router(api.clone(), store.clone()))
         // /.well-known/security.txt, from the admin settings.
         .merge(crate::security_txt::router(
             kemlock_app::admin::Settings {
@@ -1025,6 +1061,7 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         api.crypto.clone(),
         server_files,
         api.hub.notices(),
+        api.hub.clone(),
     );
     let backups = crate::backups::spawn_backups(store.clone(), settings.clone(), layout);
     let lost = alive.lost();

@@ -41,6 +41,23 @@ impl SigSuite {
         }
     }
 
+    /// Canonical wire discriminant byte (`docs/agent-access.md` §2.1).
+    pub const fn to_wire_byte(self) -> u8 {
+        match self {
+            SigSuite::Sig1 => 0x01,
+            SigSuite::Sig2 => 0x02,
+        }
+    }
+
+    /// Parses a canonical wire discriminant byte (`0x01` = `sig1`, `0x02` = `sig2`).
+    pub const fn from_wire_byte(byte: u8) -> Result<SigSuite, Error> {
+        match byte {
+            0x01 => Ok(SigSuite::Sig1),
+            0x02 => Ok(SigSuite::Sig2),
+            _ => Err(Error::invalid()),
+        }
+    }
+
     pub const fn public_key_len(self) -> usize {
         match self {
             SigSuite::Sig1 => sig1::PUBLIC_KEY_LEN,

@@ -47,6 +47,12 @@ pub const PURGE_APPROVALS_LEASE: &str = "purge-device-approvals";
 pub const PURGE_FILES_LEASE: &str = "purge-orphan-files";
 /// The lease of the verified-domain re-check.
 pub const RECHECK_DOMAINS_LEASE: &str = "recheck-verified-domains";
+/// The lease of the Agent Access ephemeral slot/request garbage collector.
+pub const PURGE_AGENTS_LEASE: &str = "purge-agent-ephemeral";
+/// How often expired Agent Access pairing/enrollment slots and requests are purged.
+pub const PURGE_AGENTS_EVERY: Duration = Duration::from_secs(60);
+/// Maximum rows deleted per table per Agent Access GC pass.
+pub const PURGE_AGENTS_BATCH: u64 = 500;
 /// The lease of the watch on unfinished sign-ins.
 pub const WATCH_SIGN_INS_LEASE: &str = "watch-sign-in-starts";
 /// How often accounts with many unfinished sign-ins are looked for.
@@ -334,6 +340,27 @@ async fn tell_admins_of_domains(
     }
 }
 
+/// One run of the Agent Access ephemeral slot/request purge, under its lease: deletes bounded
+/// chunks of expired enrollment/pairing/SAS slots, expired unanswered requests, and expired
+/// released requests past the 15-second transit grace window.
+pub async fn purge_agents_once(
+    store: &SqlStore,
+    env: &ServerCrypto,
+    holder: &str,
+) -> Result<Option<u64>, JobError> {
+    under_lease(
+        store,
+        PURGE_AGENTS_LEASE,
+        holder,
+        SHORT_LEASE_TTL,
+        || async {
+            kemlock_app::agents::AgentRepo::purge_expired(store, env.now(), PURGE_AGENTS_BATCH)
+                .await
+        },
+    )
+    .await
+}
+
 /// One run of the orphaned-file purge, under its lease: removes the files no item names any more
 /// and the uploads that never finished. `Ok(Some(n))` is how many went.
 pub async fn purge_files_once(
@@ -488,6 +515,19 @@ pub fn spawn_all(
             }
         },
     ));
+
+    let (s, e, h) = (store.clone(), env.clone(), holder.clone());
+    handles.push(spawn_every(FIRST_RUN_AFTER, PURGE_AGENTS_EVERY, move || {
+        let (s, e, h) = (s.clone(), e.clone(), h.clone());
+        async move {
+            let outcome = purge_agents_once(&s, &e, &h).await;
+            report(
+                "agent ephemeral purge",
+                outcome,
+                "purged expired agent slots and requests",
+            );
+        }
+    }));
 
     let (s, f, h) = (store.clone(), files, holder);
     handles.push(spawn_every(FIRST_RUN_AFTER, PURGE_FILES_EVERY, move || {
@@ -862,12 +902,35 @@ mod tests {
             PURGE_LEASE,
             APPROVE_DUE_LEASE,
             PURGE_APPROVALS_LEASE,
+            PURGE_AGENTS_LEASE,
             PURGE_FILES_LEASE,
             RECHECK_DOMAINS_LEASE,
+            WATCH_SIGN_INS_LEASE,
         ];
         let distinct: std::collections::BTreeSet<_> = leases.iter().collect();
         assert_eq!(distinct.len(), leases.len());
         assert_eq!(APPROVE_DUE_EVERY, Duration::from_secs(3600));
         assert_eq!(PURGE_APPROVALS_EVERY, Duration::from_secs(300));
+        assert_eq!(PURGE_AGENTS_EVERY, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn the_agent_ephemeral_purge_runs_under_its_own_lease() {
+        let store = store().await;
+        let env = crypto();
+        assert_eq!(
+            purge_agents_once(&store, &env, "me").await.expect("runs"),
+            Some(0)
+        );
+        assert_eq!(
+            store
+                .try_lease(PURGE_AGENTS_LEASE, "other", SHORT_LEASE_TTL)
+                .await,
+            Ok(true)
+        );
+        assert_eq!(
+            purge_agents_once(&store, &env, "me").await.expect("runs"),
+            None
+        );
     }
 }

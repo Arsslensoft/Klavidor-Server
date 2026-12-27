@@ -57,6 +57,8 @@ struct Shared {
     /// server leaves it off; tests of the protocol turn it on.
     allow_opaque2: AtomicBool,
     allow_web_vault: AtomicBool,
+    /// `KEMLOCK_AGENT_ACCESS_1`: whether `/kem/v1/agents/*` is enabled on this server (default false).
+    agent_access_1: AtomicBool,
     /// Days a sign-in lasts (`max_session_days`); 0 is no limit.
     max_session_days: AtomicU32,
     invites: OnceLock<Arc<dyn InviteGate>>,
@@ -108,6 +110,7 @@ impl Live {
             require_2skd: AtomicBool::new(false),
             allow_opaque2: AtomicBool::new(false),
             allow_web_vault: AtomicBool::new(true),
+            agent_access_1: AtomicBool::new(false),
             max_session_days: AtomicU32::new(0),
             invites: OnceLock::new(),
         }))
@@ -135,6 +138,14 @@ impl Live {
 
     pub fn set_allow_web_vault(&self, allow: bool) {
         self.0.allow_web_vault.store(allow, Ordering::Relaxed);
+    }
+
+    pub fn agent_access_1(&self) -> bool {
+        self.0.agent_access_1.load(Ordering::Relaxed)
+    }
+
+    pub fn set_agent_access_1(&self, enabled: bool) {
+        self.0.agent_access_1.store(enabled, Ordering::Relaxed);
     }
 
     /// How long a sign-in lasts however much it is used, when there is a limit.

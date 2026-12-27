@@ -113,6 +113,7 @@ mod m20261226_000005_s1_send_format;
 mod m20261226_000006_s1_removed_identities;
 mod m20261226_010001_s2_column_seal;
 mod m20261226_010002_s3_removed_identity_allowed;
+mod m20261227_000001_agent_access;
 
 use sea_orm_migration::prelude::*;
 
@@ -231,6 +232,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000006_s1_removed_identities::Migration),
             Box::new(m20261226_010001_s2_column_seal::Migration),
             Box::new(m20261226_010002_s3_removed_identity_allowed::Migration),
+            Box::new(m20261227_000001_agent_access::Migration),
         ]
     }
 }

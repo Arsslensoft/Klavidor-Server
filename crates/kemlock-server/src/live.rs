@@ -308,6 +308,8 @@ pub struct Snapshot {
     /// Post-breach resilience policy settings (`resilience-spec.md`, Pillar 4).
     pub allow_web_vault: bool,
     pub max_session_days: u32,
+    /// Klavidor Agent Access feature flag (`KEMLOCK_AGENT_ACCESS_1`, default `false`).
+    pub agent_access_1: bool,
 }
 
 fn flag(view: &SettingView) -> bool {
@@ -456,6 +458,7 @@ impl Snapshot {
             space_chain_external_changes: text("space_chain_external_changes")?,
             allow_web_vault: flag(view("allow_web_vault")?),
             max_session_days: text("max_session_days")?.parse().unwrap_or(0),
+            agent_access_1: flag(view("agent_access_1")?),
         })
     }
 }
@@ -606,6 +609,7 @@ pub fn apply(snapshot: &Snapshot, live: &Live, limits: &Limits, mailer: &SwitchM
     limits.register.set_limit(snapshot.rate_register_per_hour);
     live.set_allow_web_vault(snapshot.allow_web_vault);
     live.set_max_session_days(snapshot.max_session_days);
+    live.set_agent_access_1(snapshot.agent_access_1);
     mailer.follow(snapshot);
 }
 

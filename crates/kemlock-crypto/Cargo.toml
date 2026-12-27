@@ -42,6 +42,11 @@ name = "kemlock-vectors"
 path = "src/bin/kemlock-vectors.rs"
 required-features = ["vectors"]
 
+[[bin]]
+name = "agent1-vectors"
+path = "src/bin/agent1-vectors.rs"
+required-features = ["vectors"]
+
 [dependencies]
 argon2.workspace = true
 opaque-ke.workspace = true

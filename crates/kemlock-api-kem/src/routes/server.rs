@@ -137,6 +137,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 if api.live.allow_opaque2() {
                     features.push("opaque2".to_owned());
                 }
+                if api.live.agent_access_1() {
+                    features.push("agent-access-1".to_owned());
+                }
                 features
             },
             vaults,
@@ -179,7 +182,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 .merge_from(super::recovery_kit::RecoveryKitApiDoc::openapi())
                 .merge_from(super::reports::ReportsApiDoc::openapi())
                 .merge_from(super::change_password::ChangePasswordApiDoc::openapi())
-                .merge_from(super::report_meta::ReportMetaApiDoc::openapi());
+                .merge_from(super::report_meta::ReportMetaApiDoc::openapi())
+                .merge_from(super::agents::document());
             // The answers every route can give, over the whole merged document.
             CommonAnswers.modify(&mut document);
             Bytes::from(serde_json::to_vec(&document).unwrap_or_default())

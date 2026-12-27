@@ -11,14 +11,24 @@ that holds an Apple key for the app its users run, and speaks the contract on th
 
 ## What the relay learns
 
-A push through the relay carries nothing but "sync now". The server has a second type of push,
-`approval` (a new device asks to sign in), which Apple's push and UnifiedPush carry; the relay's
-contract has only `sync`, so the server sends it `sync` for both. An iPhone reached through the
-relay therefore shows no notification for a sign-in request: it syncs, and shows the request once
-the app is open with the vault unlocked. The relay receives:
+A regular push through the relay carries nothing but "sync now". The server has a second vault
+push, `approval` (a new device asks to sign in), which Apple's push and UnifiedPush carry; the
+relay sends `sync` for both so it never learns that someone is signing in.
+
+When Klavidor Agent Access (`agent-access-1`) is enabled on an account without an operator APNs
+key, the server MAY send a third type, `agent_alert`, to wake enrolled iPhones with a visible
+time-sensitive alert (`AGENT_REQUEST_WAITING`). **Privacy / DPA notice:** when `agent_alert` is
+used through a push relay, the relay observes the timestamps and device tokens of `agent_alert`
+deliveries (though never the account, runner, agent, target host, action kind, or approve/deny
+outcome). Operators who prefer that no third-party relay see `agent_alert` timestamps should set
+their own Apple Push key (`KEMLOCK_APNS_*`) or rely on Android UnifiedPush.
+
+The relay receives:
 
 - an iPhone's push token and which service it is for (`apns`);
 - the server's installation id, and the installation key as a credential;
+- the push `type` (`sync` or `agent_alert`), plus optional opaque `collapseId` and `expirationSec`
+  for `agent_alert`;
 - the request's own metadata: the server's IP address and the time.
 
 It never receives an email, an account id, a device name, a space or an item. It can't tell which
@@ -88,8 +98,25 @@ Wakes devices. Basic authentication.
 }
 ```
 
-- `type` is `sync`, the only value. The server sends it for a sign-in request too, so the relay
-  never learns that someone is signing in.
+Or for Klavidor Agent Access (`agent-access-1`) approval alerts:
+
+```json
+{
+  "type": "agent_alert",
+  "collapseId": "9f2a...",
+  "expirationSec": 300,
+  "tokens": [
+    { "kind": "apns", "token": "..." }
+  ]
+}
+```
+
+- `type` is `"sync"` or `"agent_alert"`. The server sends `"sync"` for vault syncs, sign-in
+  requests, and `AgentCancel` silent dismissals.
+- `collapseId` (optional, `agent_alert` only): an opaque random ASCII string (1 to 64 characters)
+  forwarded as `apns-collapse-id` (never an account, runner, or request identifier).
+- `expirationSec` (optional, `agent_alert` only): lifetime in seconds (default `300`, max `900`),
+  forwarded as `apns-expiration: now + expirationSec`.
 - `kind` is `apns`. (`fcm` is gone: Klavidor uses no Firebase, and the server sends no token of that
   kind.) A token is 1 to 512 characters with no whitespace.
 - At most 500 tokens per call; the server sends larger sets in several calls.
@@ -105,14 +132,35 @@ report as unregistered or invalid; the server deletes them, so a reinstalled app
 forever. An `accepted` token isn't a delivery guarantee: the push is best effort, and an app that
 misses one syncs the next time it opens.
 
-The relay sends each device a data-only push, `{"type":"sync"}`, with the lowest priority that still
-wakes the app (APNs `content-available`), and the app then syncs through the
-server's API as usual. The push has no alert and no content.
+For `"type": "sync"`, the relay sends each device a data-only push, `{"type":"sync"}`, with the
+lowest priority that still wakes the app (`apns-push-type: background`, `apns-priority: 5`,
+`content-available: 1`), with no alert and no content.
+
+For `"type": "agent_alert"`, the relay sends each device a fixed high-priority alert with
+`apns-push-type: alert`, `apns-priority: 10`, `apns-expiration: now + expirationSec`,
+`apns-collapse-id: <collapseId>`, and exact body:
+
+```json
+{
+  "aps": {
+    "alert": { "loc-key": "AGENT_REQUEST_WAITING" },
+    "sound": "default",
+    "interruption-level": "time-sensitive"
+  },
+  "kind": "agent_alert"
+}
+```
+
+The payload contains zero account, runner, agent, or target metadata and offers no inline Approve
+action. The phone app fetches `/kem/v1/agents/requests` to inspect and cryptographically verify
+the request before prompting for biometrics.
 
 Errors: `400` for a malformed body, `401` for a bad credential, `413` for more than 500 tokens,
 `429` with `Retry-After` (per installation: 600 sends a minute, which a burst of writes never nears
 because the server gathers writes made within a second into one send), `5xx` for the relay's own
-trouble. On any failure the server logs it and drops that push; nothing queues.
+trouble. For `"type": "sync"`, any failure is logged and dropped without retry; for
+`"type": "agent_alert"`, the server performs 1 short transient retry on `429`/`5xx` before logging
+and dropping. Nothing queues across failures.
 
 ### `DELETE /v1/installations/{id}`
 
