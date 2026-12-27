@@ -37,6 +37,8 @@ that are already signed in keep working. See "Upgrading" in
 - A new master password has to be hard to guess, and key derivation takes at least 64 MiB.
 - A Send's password is part of the key of its content.
 - New accounts and new spaces take signed writes only.
+- A release's build provenance is checked with `gh attestation verify`, no longer with `slsa-verifier`:
+  [the self-hosting guide](docs/self-hosting.md#verify-what-you-downloaded) has the commands.
 - Comparing keys asks for groups picked at random. A sign-in on a new device is approved with all five of its words.
 - Approving a sign-in, making the first Recovery Kit, turning the web vault on and removing a single
   sign-on link ask for a fresh proof. Older apps say the server refused.

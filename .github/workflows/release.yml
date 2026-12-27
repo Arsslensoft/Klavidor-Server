@@ -1,8 +1,8 @@
 name: release
 
 # On a version tag: the multi-arch image (and the FIPS image), CycloneDX SBOMs, cosign keyless
-# signatures by digest, SLSA provenance (the SLSA generator and GitHub attestations), a syft SBOM
-# of the image, release binaries with checksums.
+# signatures by digest, build provenance (GitHub attestations), a syft SBOM of the image, release
+# binaries with checksums.
 # On main: the same image under the `edge` and `testing` tags, signed, with no GitHub release.
 #
 # The image is published twice on ghcr.io, under one digest, with the same tags, signatures and
@@ -220,7 +220,7 @@ jobs:
             KEMLOCK_GIT_COMMIT=${{ github.sha }}
             WITH_WEB=${{ env.WITH_WEB }}
           outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          # Provenance and SBOM come from the SLSA generator and cosign below, not BuildKit.
+          # Provenance and SBOM come from GitHub attestations and cosign below, not BuildKit.
           provenance: false
           sbom: false
       # The same build arguments, so every stage up to the binaries comes from the build above.
@@ -521,8 +521,6 @@ jobs:
       packages: write
       id-token: write # keyless signing: the Fulcio certificate is tied to this workflow's identity
       attestations: write # GitHub attestations of the provenance and the SBOM
-    outputs:
-      digest: ${{ needs.image.outputs.digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -602,8 +600,8 @@ jobs:
       # GitHub attestations, verifiable with `gh attestation verify oci://... --repo ...`: the
       # build provenance (the workflow run and commit that made the image) and an SPDX SBOM of
       # what is inside it, made by syft from the pushed image. They sit beside the cosign
-      # signature and the SLSA provenance below, and are stored in the registry. GitHub finds an
-      # attestation by digest, so `gh attestation verify` works for the old image name too.
+      # signature, and are stored in the registry. GitHub finds an attestation by digest, so
+      # `gh attestation verify` works for the old image name too.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.GHCR_IMAGE }}
@@ -683,32 +681,6 @@ jobs:
           done
           cosign sign --yes "$GHCR_IMAGE@$digest"
           cosign sign --yes "$GHCR_OLD_IMAGE@$digest"
-
-  # SLSA Build L3 provenance for the image: a hosted, isolated generator signs it, and no build
-  # step here can reach the signing secret.
-  provenance-image:
-    needs: [plan, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
-    permissions:
-      actions: read
-      id-token: write
-      packages: write
-    # The SLSA generator must be called by its release tag, not a commit SHA: the builder identity
-    # in the provenance is the tag, and slsa-verifier rejects a SHA. So this is the one tag here.
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
-    # One provenance per image name: it is stored beside the image it names.
-    strategy:
-      fail-fast: false
-      matrix:
-        image:
-          - ghcr.io/arsslensoft/klavidor-server
-          - ghcr.io/arsslensoft/kemlock-server
-    with:
-      image: ${{ matrix.image }}
-      digest: ${{ needs.publish.outputs.digest }}
-      registry-username: ${{ github.actor }}
-    secrets:
-      registry-password: ${{ secrets.GITHUB_TOKEN }}
 
   # The web vault, built once by the Dockerfile's `web` stage and embedded by every binary: the
   # images, the Linux archives and the native builds (whose runners so need no wasm-pack, binaryen
@@ -952,8 +924,6 @@ jobs:
       contents: write # the GitHub release
       id-token: write # keyless signing
       attestations: write # GitHub build provenance of the files in SHA256SUMS
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -998,12 +968,9 @@ jobs:
             printf '\n> The web vault of this release is not signed, so the browser extension cannot check it.\n' \
               >> notes/RELEASE_NOTES.md
           fi
-      - id: hash
+      - name: Checksums
         working-directory: dist
-        run: |
-          set -euo pipefail
-          sha256sum -- * > SHA256SUMS
-          echo "hashes=$(base64 -w0 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+        run: sha256sum -- * > SHA256SUMS
       - name: Attest the build provenance of every file
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -1028,18 +995,3 @@ jobs:
           flags=(--verify-tag --title "Klavidor Server ${TAG#v}" --notes-file notes/RELEASE_NOTES.md)
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" dist/* "${flags[@]}"
-
-  # SLSA Build L3 provenance for the files in SHA256SUMS; it attaches itself to the release.
-  provenance-binaries:
-    needs: assets
-    if: ${{ !cancelled() && needs.assets.result == 'success' }}
-    permissions:
-      actions: read
-      id-token: write
-      contents: write
-    # The SLSA generator must be called by its release tag, not a commit SHA: the builder identity
-    # in the provenance is the tag, and slsa-verifier rejects a SHA. So this is the one tag here.
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: ${{ needs.assets.outputs.hashes }}
-      upload-assets: true
