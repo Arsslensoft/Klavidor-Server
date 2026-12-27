@@ -638,7 +638,8 @@ packages list but not published yet.
 ## Release binaries
 
 Each release attaches `kemlock-<version>-<target>.tar.gz` (a `.zip` on Windows) for these targets,
-with a `SHA256SUMS` file, one cosign bundle per file, SLSA provenance and the SBOMs.
+with a `SHA256SUMS` file, one cosign bundle per file and the SBOMs. Their build
+provenance is kept by GitHub.
 
 | Level | Targets |
 |---|---|
@@ -968,17 +969,21 @@ cosign verify-attestation --type cyclonedx ghcr.io/arsslensoft/klavidor-server:1
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-SLSA Build L3 provenance for the image and for the files in `SHA256SUMS`, with
-[slsa-verifier](https://github.com/slsa-framework/slsa-verifier):
+The build provenance of the image and of the files in `SHA256SUMS` says which run of `release.yml`,
+at which commit, made them. The [GitHub CLI](https://cli.github.com) checks it, once signed in with
+`gh auth login`:
 
 ```bash
-digest=$(docker buildx imagetools inspect ghcr.io/arsslensoft/klavidor-server:1.4.2 --format '{{json .Manifest}}' | jq -r .digest)
-slsa-verifier verify-image "ghcr.io/arsslensoft/klavidor-server@$digest" \
-  --source-uri github.com/arsslensoft/klavidor-server --source-tag v1.4.2
-slsa-verifier verify-artifact kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz \
-  --provenance-path multiple.intoto.jsonl \
-  --source-uri github.com/arsslensoft/klavidor-server --source-tag v1.4.2
+gh attestation verify oci://ghcr.io/arsslensoft/klavidor-server:1.4.2 \
+  --repo Arsslensoft/Klavidor-Server --source-ref refs/tags/v1.4.2 \
+  --signer-workflow Arsslensoft/Klavidor-Server/.github/workflows/release.yml
+gh attestation verify kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz \
+  --repo Arsslensoft/Klavidor-Server --source-ref refs/tags/v1.4.2 \
+  --signer-workflow Arsslensoft/Klavidor-Server/.github/workflows/release.yml
 ```
+
+Releases up to 0.5.2 also carry provenance from the SLSA generator (`multiple.intoto.jsonl`, for
+`slsa-verifier`). Later ones don't: that generator can't be pinned to a commit, as every action here is.
 
 ### The web vault
 
