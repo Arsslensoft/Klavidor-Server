@@ -327,7 +327,7 @@ describe('shared spaces, servers and a new Secret Key', () => {
     const props = card({ impact: { ...impact, spaces: 2, conflicts: 1, replicas: ['https://copy.example.org'] } });
     await userEvent.click(screen.getByRole('button', { name: 'Replace vault key' }));
     expect(screen.getByText(/2 shared spaces move/)).toBeTruthy();
-    expect(screen.getByText(/copy\.example\.org/)).toBeTruthy();
+    expect(screen.getByText('copy.example.org', { exact: false })).toBeTruthy();
     await userEvent.type(screen.getByLabelText('Master password'), 'pw');
     expect(screen.getByRole('button', { name: 'Replace vault key now' })).toBeDisabled();
     await userEvent.click(screen.getByLabelText(/two versions waiting/));
