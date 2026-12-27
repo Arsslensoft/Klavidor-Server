@@ -22,16 +22,19 @@ use kemlock_api_fed::{
 };
 use kemlock_api_kem::extract::Authed;
 use kemlock_api_kem::{Api, JwsTokenSigner, Problem};
-use kemlock_app::admin::StepUp;
+use kemlock_app::admin::{Live, StepUp};
 use kemlock_app::federation_view::{
-    BoxFut, CancelOutcome, EarlierRecord, FederationView, PeerHealthView, PeerStatus, Resolution,
-    ResumeOutcome, ServerEntry, ServerRole, SharedView, SiblingSet, VaultServers, WaitingChanges,
+    BoxFut, CancelOutcome, CopyHolder, EarlierRecord, FederationView, NOT_KEPT_FOR, NotKept,
+    PeerHealthView, PeerStatus, Resolution, ResumeOutcome, RotationReach, ServerEntry, ServerRole,
+    SharedView, SiblingSet, VaultServers, WaitingChanges,
 };
 use kemlock_app::notices::SignInHint;
-use kemlock_app::ports::{Event, EventLog, ServerInfo, StoreError, Zeroizing};
+use kemlock_app::ports::{Event, EventLog, ItemStore, ServerInfo, StoreError, UserRepo, Zeroizing};
+use kemlock_app::spaces::SpaceRepo;
 use kemlock_crypto::seal::ServerSeal;
 use kemlock_domain::sends::SendId;
-use kemlock_domain::{DeviceId, ItemId, Owner, ServerId, UserId};
+use kemlock_domain::spaces::MemberState;
+use kemlock_domain::{DeviceId, Item, ItemId, Owner, ServerId, UserId};
 use kemlock_federation::blobs::{BlobFetcher, BlobFiles, StoreFiles};
 use kemlock_federation::home::Policy;
 use kemlock_federation::job::PeerBlobFetcher;
@@ -40,12 +43,14 @@ use kemlock_federation::net::Http;
 use kemlock_federation::outbox::Withholding;
 use kemlock_federation::ports::{PeerRepo, PeerState, ReplicaStore, VaultRepo};
 use kemlock_federation::sendsync::SendSync;
+use kemlock_federation::writes::ROTATION_CAPABILITY;
 use kemlock_federation::{
     Connector, FedAdminRepo, Federation, HealthConfig, HttpLink, MemberStore, PairingLink,
     Pairings, PeerRunner, Replica, ServerProfile, WsConnector, unix_now,
 };
 use kemlock_store_sql::SqlStore;
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -289,14 +294,18 @@ pub fn production(
 }
 
 /// What the engine asks the rest of this server, and tells it.
-pub struct Server<L, A> {
+pub struct Server<L, Q, A> {
+    /// The settings in force: the room on the disk and the storage limits of an account.
+    pub live: Live,
     /// The largest file this server takes, as it stands now.
     pub largest_file: L,
+    /// What an owner's attachments may add up to, as it stands now.
+    pub attachment_quota: Q,
     /// Told of a vault when changes to it arrived from a peer.
     pub on_arrival: A,
 }
 
-impl<L, A> std::fmt::Debug for Server<L, A> {
+impl<L, Q, A> std::fmt::Debug for Server<L, Q, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server").finish_non_exhaustive()
     }
@@ -313,6 +322,7 @@ pub fn wire<C, F>(
     files: Arc<dyn BlobFiles>,
     server: Server<
         impl Fn() -> u64 + Send + Sync + 'static,
+        impl Fn(Owner) -> Option<u64> + Send + Sync + 'static,
         impl Fn(Owner) + Send + Sync + 'static,
     >,
     gate: Arc<dyn AdminGate>,
@@ -339,6 +349,12 @@ where
         Replica::new(store.clone(), Arc::new(identity))
             .with_blob_files(files)
             .with_largest_file(server.largest_file)
+            .with_attachment_quota(server.attachment_quota)
+            .with_room({
+                let live = server.live.clone();
+                move || !live.storage_low()
+            })
+            .with_account_room(account_room(store.clone(), server.live))
             .with_on_arrival(server.on_arrival),
     );
     let (connector, link) = make(&replica)?;
@@ -392,6 +408,30 @@ where
         }),
         fetcher: Arc::new(PeerBlobFetcher::new(runner)),
     })
+}
+
+/// Whether the account that answers for an owner may keep a new file of so many bytes, by the
+/// rule an upload here is held to: its items, Sends and files, with those of each space it is in
+/// charge of. Where they can't be counted the file is not taken, and a later visit asks again.
+fn account_room(
+    store: SqlStore,
+    live: Live,
+) -> impl Fn(Owner, u64) -> BoxFut<'static, bool> + Send + Sync + 'static {
+    move |owner, bytes| -> BoxFut<'static, bool> {
+        let (store, limits) = (store.clone(), live.storage_limits());
+        Box::pin(async move {
+            if limits.is_unlimited() {
+                return true;
+            }
+            match store.storage_of(owner).await {
+                Ok(used) => used.is_none_or(|used| limits.takes(&used, 0, bytes)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "couldn't count what an account keeps");
+                    false
+                }
+            }
+        })
+    }
 }
 
 /// The kind of database `url` names (`postgres`, `sqlite`, `mysql`): what the console shows beside
@@ -474,6 +514,36 @@ impl<C: Connector + 'static> RunnerOps for PeerRunner<SqlStore, C> {
 struct View {
     replica: Arc<Replica<SqlStore>>,
     runner: Arc<dyn RunnerOps>,
+}
+
+impl View {
+    /// `versions` without those of a personal vault sealed under keys its account has since
+    /// replaced: no device of the account can open them.
+    async fn openable(&self, versions: Vec<Item>) -> Result<Vec<Item>, StoreError> {
+        let mut current = BTreeMap::new();
+        let mut out = Vec::with_capacity(versions.len());
+        for version in versions {
+            if let Owner::User(user) = version.owner
+                && version.ciphertext.is_some()
+            {
+                let at = match current.get(&user) {
+                    Some(at) => *at,
+                    None => {
+                        let at = UserRepo::by_id(self.replica.store(), user)
+                            .await?
+                            .map_or(0, |account| account.key_version);
+                        current.insert(user, at);
+                        at
+                    }
+                };
+                if version.key_version < at {
+                    continue;
+                }
+            }
+            out.push(version);
+        }
+        Ok(out)
+    }
 }
 
 impl FederationView for View {
@@ -608,7 +678,7 @@ impl FederationView for View {
     ) -> BoxFut<'a, Result<Vec<SiblingSet>, StoreError>> {
         Box::pin(async move {
             let versions = FedAdminRepo::siblings_of_owners(self.replica.store(), owners).await?;
-            Ok(SiblingSet::group(versions))
+            Ok(SiblingSet::group(self.openable(versions).await?))
         })
     }
 
@@ -618,6 +688,7 @@ impl FederationView for View {
             let mut sets = Vec::new();
             for item in FedAdminRepo::items_with_siblings(store, owner).await? {
                 let siblings = ReplicaStore::siblings(store, owner, item).await?;
+                let siblings = self.openable(siblings).await?;
                 if !siblings.is_empty() {
                     sets.push(SiblingSet { item, siblings });
                 }
@@ -634,6 +705,74 @@ impl FederationView for View {
     ) -> BoxFut<'_, Result<u64, StoreError>> {
         Box::pin(async move {
             ReplicaStore::resolve_siblings(self.replica.store(), owner, item, &resolution).await
+        })
+    }
+
+    fn changes_not_kept(&self, user: UserId) -> BoxFut<'_, Result<Vec<NotKept>, StoreError>> {
+        Box::pin(async move {
+            let store = self.replica.store();
+            let since = time::OffsetDateTime::now_utc() - NOT_KEPT_FOR;
+            let mut changes = store.changes_not_kept(user, since).await?;
+            let mut addresses = BTreeMap::new();
+            for change in &mut changes {
+                if let Entry::Vacant(slot) = addresses.entry(change.server) {
+                    let peer = PeerRepo::get_peer(store, change.server).await?;
+                    slot.insert(peer.and_then(|peer| peer.addresses.first().cloned()));
+                }
+                change.address = addresses.get(&change.server).cloned().flatten();
+            }
+            Ok(changes)
+        })
+    }
+
+    fn rotation_reach(&self, user: UserId) -> BoxFut<'_, Result<RotationReach, StoreError>> {
+        Box::pin(async move {
+            let store = self.replica.store();
+            let me = self.replica.server_id();
+            if self.is_replica_account(user).await? && !self.became_home(user).await? {
+                return Ok(RotationReach::AccountElsewhere);
+            }
+            let spaces = SpaceRepo::memberships(store, user)
+                .await?
+                .into_iter()
+                .filter(|m| matches!(m.state, MemberState::Accepted | MemberState::Confirmed))
+                .map(|m| Owner::Space(m.space));
+            let mut holders = BTreeMap::new();
+            for vault in std::iter::once(Owner::User(user)).chain(spaces) {
+                let Some(settings) = VaultRepo::get_vault(store, vault).await? else {
+                    continue;
+                };
+                if settings.policy != Policy::Federated {
+                    continue;
+                }
+                if settings.home != me {
+                    return Ok(match vault {
+                        Owner::User(_) => RotationReach::AccountElsewhere,
+                        Owner::Space(_) => RotationReach::SpaceElsewhere,
+                    });
+                }
+                for server in settings.order() {
+                    if server == me || holders.contains_key(&server) {
+                        continue;
+                    }
+                    let peer = PeerRepo::get_peer(store, server).await?;
+                    let follows = peer.as_ref().is_some_and(|peer| {
+                        peer.state == PeerState::Paired && peer.advertises(ROTATION_CAPABILITY)
+                    });
+                    let address = peer
+                        .and_then(|peer| peer.addresses.first().cloned())
+                        .unwrap_or_default();
+                    holders.insert(
+                        server,
+                        CopyHolder {
+                            server,
+                            address,
+                            keeps_old_copies: !follows,
+                        },
+                    );
+                }
+            }
+            Ok(RotationReach::Here(holders.into_values().collect()))
         })
     }
 
@@ -711,6 +850,20 @@ impl FederationView for View {
                 })
                 .await?;
             Ok(ResumeOutcome::Resumed)
+        })
+    }
+
+    fn account_home(&self, user: UserId) -> BoxFut<'_, Result<Option<String>, StoreError>> {
+        Box::pin(async move {
+            let store = self.replica.store();
+            let home = match MemberStore::account_home(store, user).await? {
+                Some(home) if home != self.replica.server_id() => home,
+                _ => return Ok(None),
+            };
+            let address = PeerRepo::get_peer(store, home)
+                .await?
+                .and_then(|home| home.addresses.first().cloned());
+            Ok(Some(address.unwrap_or_else(|| home.to_string())))
         })
     }
 
@@ -940,6 +1093,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kemlock_app::quota::StorageLimits;
 
     #[test]
     fn the_descriptor_carries_the_configured_operator_name() {
@@ -1056,6 +1210,22 @@ mod tests {
             view.sign_in_hint(UserId::random()).await,
             Ok(SignInHint::ThisServer)
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_of_a_peer_is_held_to_the_storage_limit_of_an_account() {
+        let store = SqlStore::connect("sqlite::memory:").await.expect("a store");
+        let live = Live::new(true);
+        let room = account_room(store, live.clone());
+        let owner = Owner::User(UserId::random());
+        live.set_storage_limits(StorageLimits {
+            total: Some(10),
+            vault: None,
+        });
+        assert!(room(owner, 10).await);
+        assert!(!room(owner, 11).await);
+        live.set_storage_limits(StorageLimits::default());
+        assert!(room(owner, 11).await);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::replicate::{Channel, FedStore, Replica};
 use bytes::Bytes;
 use kemlock_app::federation_view::BoxFut;
 use kemlock_app::files::{BlobError, BlobRead, BlobStore, BlobUpload, PresignedUrl};
+use kemlock_app::quota::check as fits_quota;
 use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, Owner, ServerId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,10 @@ use time::OffsetDateTime;
 
 /// Files larger than this are fetched the first time they are used, not with their item.
 pub const ON_DEMAND_THRESHOLD: u64 = 50 * 1024 * 1024;
+/// The most attachment rows one item holds here because a peer lists them.
+const MAX_LISTED_PER_ITEM: u64 = 1_000;
+/// The most attachment rows one vault holds here because a peer lists them.
+const MAX_LISTED_PER_VAULT: u64 = 100_000;
 /// The largest file a replica fetches into memory in one go.
 pub const MAX_FETCH: u64 = 512 * 1024 * 1024;
 
@@ -250,14 +255,18 @@ pub struct BlobReport {
     pub skipped: usize,
     /// Of those, the ones whose item this server holds no version of.
     pub gone: usize,
+    /// Entries left out, or files left unfetched, because there is no room for them here: a limit
+    /// on the owner's files, or on this server's storage.
+    pub no_room: usize,
     /// The listing stopped (its pages or its time ran out) before the end: the rest comes at the
     /// next visit, from where it stopped.
     pub unfinished: bool,
     /// Files the peer lists and doesn't hold: there is nothing to fetch.
     pub missing: usize,
-    /// Taking back only: files larger than this server takes.
+    /// Entries left out, and taking back also files left, for being larger than this server
+    /// takes.
     pub too_large: usize,
-    /// Taking back only: this hour's bytes from the peer are used up.
+    /// This hour's bytes from the peer are used up.
     pub paused: bool,
 }
 
@@ -604,6 +613,8 @@ impl<S: FedStore> Replica<S> {
         resume: bool,
     ) -> Result<BlobReport> {
         let mut report = BlobReport::default();
+        // The vault's rows and their bytes, read when the first new one is listed.
+        let mut usage: Option<(u64, u64)> = None;
         let mut after = self.store.blob_cursor(peer, vault).await?;
         for _ in 0..crate::message::MAX_PAGES_PER_VISIT {
             if Instant::now() >= until {
@@ -670,6 +681,27 @@ impl<S: FedStore> Replica<S> {
                         report.skipped += 1;
                         continue;
                     }
+                    // A row is this server's disk and the owner's quota to spend: what a peer
+                    // lists is held to the limits an upload here is held to.
+                    if entry.size > self.largest_file() {
+                        report.too_large += 1;
+                        continue;
+                    }
+                    let (rows, bytes) = match usage {
+                        Some(usage) => usage,
+                        None => self.store.attachment_usage(vault).await?,
+                    };
+                    usage = Some((rows, bytes));
+                    if rows >= MAX_LISTED_PER_VAULT
+                        || fits_quota(self.attachment_quota(vault), bytes, entry.size).is_err()
+                        || self.store.attachments_on_item(entry.item).await? >= MAX_LISTED_PER_ITEM
+                        || !self.account_takes(vault, entry.size).await
+                    {
+                        tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer was left out: there is no room for it here");
+                        report.no_room += 1;
+                        report.skipped += 1;
+                        continue;
+                    }
                     let added = self
                         .store
                         .add_replicated_attachment(&Attachment {
@@ -684,6 +716,7 @@ impl<S: FedStore> Replica<S> {
                         .await?;
                     if added {
                         report.rows += 1;
+                        usage = Some((rows + 1, bytes.saturating_add(entry.size)));
                     }
                 }
                 let present = match &self.files {
@@ -693,14 +726,9 @@ impl<S: FedStore> Replica<S> {
                 if present {
                     continue;
                 }
-                // What is taken back is taken because a peer lists it: held to this server's own
-                // limit on a file, and to so many bytes an hour.
-                let most = if resume {
-                    threshold.min(self.largest_file())
-                } else {
-                    threshold
-                };
-                if entry.size > most {
+                // The file is taken because a peer lists it: held to this server's own limit on
+                // a file, and to so many bytes an hour.
+                if entry.size > threshold.min(self.largest_file()) {
                     if resume {
                         report.too_large += 1;
                     } else {
@@ -708,12 +736,20 @@ impl<S: FedStore> Replica<S> {
                     }
                     continue;
                 }
-                if resume && !self.reserve_taken(peer, entry.size) {
+                let room = self.may_store_peer_data();
+                if !room || !self.reserve_taken(peer, entry.size) {
+                    report.no_room += usize::from(!room);
                     report.paused = true;
-                    report.unfinished = true;
-                    return Ok(report);
+                    if resume {
+                        report.unfinished = true;
+                        return Ok(report);
+                    }
+                    // The rows go on being listed: the file is fetched at a later visit, or
+                    // when someone first opens it.
+                    report.deferred += 1;
+                    continue;
                 }
-                match self
+                let fetched = self
                     .fetch_file_until(
                         channel,
                         vault,
@@ -722,8 +758,13 @@ impl<S: FedStore> Replica<S> {
                         Some(until),
                         resume.then_some(peer),
                     )
-                    .await
-                {
+                    .await;
+                // Where no part is kept, what didn't arrive whole isn't on the disk and isn't
+                // counted. Where one is, the fetch itself gives back what didn't come.
+                if !resume && !matches!(fetched, Ok(true)) {
+                    self.refund_taken(peer, entry.size);
+                }
+                match fetched {
                     Ok(true) => report.fetched += 1,
                     Ok(false) => {
                         // Out of time for it: it is fetched when someone first opens it.
@@ -954,6 +995,147 @@ mod tests {
             *log.0.lock().expect("log"),
             ["3", "2", "finished", "3", "aborted"]
         );
+    }
+
+    #[tokio::test]
+    async fn files_a_peer_lists_are_held_to_this_servers_limits() {
+        use crate::memory::MemoryStore;
+        use crate::message::BlobEntry;
+        use crate::suite::Suite;
+        use crate::testing::{draft, identity};
+        use kemlock_domain::{ItemId, UserId};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A disk that holds nothing yet and takes what it is given.
+        struct Empty;
+        impl BlobFiles for Empty {
+            fn read_chunk(
+                &self,
+                _blob: BlobId,
+                _offset: u64,
+                _len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async { Err(BlobError::NotFound) })
+            }
+            fn has(&self, _blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn store(
+                &self,
+                _blob: BlobId,
+                _data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        const NOW: u64 = 1_800_000_000;
+        let ia = identity(1, NOW, &Suite::IMPLEMENTED);
+        let ib = identity(2, NOW, &Suite::IMPLEMENTED);
+        let home = ia.server;
+        let low = Arc::new(AtomicBool::new(false));
+        let me = Replica::new(MemoryStore::new(ib.server), Arc::new(ib.clone()))
+            .with_blob_files(Arc::new(Empty))
+            .with_largest_file(|| 100)
+            .with_attachment_quota(|_| Some(150))
+            .with_take_back_budget(100)
+            .with_room({
+                let low = low.clone();
+                move || !low.load(Ordering::Relaxed)
+            })
+            // The account keeps no file of 7 bytes more.
+            .with_account_room(|_, size| Box::pin(async move { size != 7 }));
+        me.pin_peer(&ia.descriptor, NOW).await.expect("pin");
+        let vault = Owner::User(UserId::random());
+        me.accept_vault(vault, home, vec![ib.server])
+            .await
+            .expect("accept");
+        let item = ItemId::random();
+        me.store
+            .put(draft(item, vault, None, 1, 1_000))
+            .expect("an item");
+        let entry = |n: u128, size: u64| BlobEntry {
+            attachment: AttachmentId(uuid::Uuid::from_u128(n)),
+            item,
+            blob: BlobId::random(),
+            size,
+        };
+        let too_large = entry(1, 1 << 62);
+        let fits = entry(2, 90);
+        let over_quota = entry(3, 90);
+        let over_budget = entry(4, 50);
+        let account_full = entry(5, 7);
+        let mut channel = Canned(vec![
+            Response::Blobs {
+                vault,
+                entries: vec![
+                    too_large,
+                    fits.clone(),
+                    over_quota.clone(),
+                    over_budget.clone(),
+                    account_full,
+                ],
+                more: false,
+            },
+            Response::BlobChunk {
+                vault,
+                blob: fits.blob,
+                size: 90,
+                offset: 0,
+                data: vec![0; 90],
+            },
+        ]);
+
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("sync");
+        assert_eq!(
+            (report.too_large, report.skipped, report.no_room),
+            (1, 2, 2)
+        );
+        assert_eq!((report.rows, report.fetched, report.deferred), (2, 1, 1));
+        assert!(report.paused);
+        let held: Vec<AttachmentId> = me.store.attachments().iter().map(|a| a.id).collect();
+        assert_eq!(held, vec![fits.attachment, over_budget.attachment]);
+
+        // No room on the disk: the file is listed and not fetched.
+        low.store(true, Ordering::Relaxed);
+        let mut channel = Canned(vec![Response::Blobs {
+            vault,
+            entries: vec![entry(6, 5)],
+            more: false,
+        }]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("sync");
+        assert!(report.paused);
+        assert_eq!((report.rows, report.fetched, report.deferred), (1, 0, 1));
+        low.store(false, Ordering::Relaxed);
+
+        // An item takes only so many rows from a peer.
+        for n in 0..MAX_LISTED_PER_ITEM {
+            me.store.put_attachment(Attachment {
+                id: AttachmentId(uuid::Uuid::from_u128(1_000 + u128::from(n))),
+                item,
+                owner: vault,
+                blob: BlobId::random(),
+                size: 0,
+                status: AttachmentStatus::Ready,
+                created_at: OffsetDateTime::now_utc(),
+            });
+        }
+        let mut channel = Canned(vec![Response::Blobs {
+            vault,
+            entries: vec![entry(5, 1)],
+            more: false,
+        }]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("sync");
+        assert_eq!((report.rows, report.skipped), (0, 1));
     }
 
     #[tokio::test]

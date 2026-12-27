@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { itemName, vaultStore } from '@/features/vault/vault';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 // The manifest keeper plugs into the space deps here: what a key replacement writes is listed in
@@ -18,7 +19,7 @@ import { useRun } from '../account/useRun';
 import { signedInAccount } from './boxes';
 import { resealKeys } from './reseal';
 import { offersSso, spaceDeps } from './deps';
-import { acceptFirstContact } from './chain';
+import { ComparedKeysChanged, acceptFirstContact } from './chain';
 import { acceptRestored, putHeldBy } from '@/features/vault/hooks';
 import { NotStored } from '@/lib/errors';
 import { createRestoreSteps } from './restoreSteps';
@@ -61,10 +62,12 @@ import {
   sealPending,
   setGroupMembers,
   setPolicies,
+  memberName,
 } from './model';
 import { type ConfirmState, SpaceDetailView } from './SpaceDetailView';
 import { SpaceFiles } from './SpaceFiles';
 import { SpaceRules } from './SpaceRules';
+import { SpaceSignedWrites } from './SpaceSignedWrites';
 import { MemberNotVerified } from './verify';
 
 /** Why nothing about the people of a moved space changes yet, and what this account can do. */
@@ -80,10 +83,9 @@ function describeMove(move: SpaceMove): Described {
 /** A member whose keys weren't sealed to gets words of their own; everything else the account screens'. */
 function describeSpaceError(error: unknown): Described {
   if (error instanceof MemberNotVerified) {
-    return {
-      id: 'space.error.notVerified',
-      values: { name: error.member.name || error.member.email },
-    };
+    // An account of another server may come with no address: the sentence says so.
+    const name = error.member.name || error.member.email;
+    return name ? { id: 'space.error.notVerified', values: { name } } : { id: 'space.error.notVerifiedUnknown' };
   }
   if (error instanceof RestoreRefused) return { id: `space.restore.refused.${error.reason}` };
   if (error instanceof NotStored) return { id: 'manifest.restore.notStored' };
@@ -104,6 +106,7 @@ function describeSpaceError(error: unknown): Described {
   if (error instanceof ChainRefused) {
     return { id: 'space.error.chainRefused' };
   }
+  if (error instanceof ComparedKeysChanged) return { id: 'space.error.comparedChanged' };
   if (error instanceof AlreadyInSpace) return { id: 'space.error.alreadyIn' };
   if (error instanceof ChainConflict) return { id: 'space.error.chainConflict' };
   if (error instanceof ReplaceBlocked) {
@@ -283,7 +286,7 @@ export default function SpaceDetail() {
   function nameOf(user: string): string {
     const member = detail?.members.find((m) => m.user === user);
     if (member?.erased) return t('space.members.erased', { id: user.slice(0, 8) });
-    return member ? member.name || member.email : user;
+    return member ? memberName(member, t('space.members.unknownAddress')) : user;
   }
 
   async function startConfirm(member: MemberViewDto, mode: 'confirm' | 'pin' = 'confirm') {
@@ -348,12 +351,17 @@ export default function SpaceDetail() {
           if (detail) void confirmTheMove(detail);
         },
         invite: (input) => worked(() => inviteMember(spaceDeps, spaceId, input, detail)),
-        acceptFirstContact: () => {
+        acceptFirstContact: (compared) => {
           if (!detail) return;
           const restored = detail.trust?.kind === 'first-contact' && detail.trust.restored === true;
           void change(async () => {
             if (restored) await restoreSteps.putBy();
-            return acceptFirstContact(spaceDeps, spaceId, meIn(detail));
+            // With nothing compared, either nothing is asked (a space of one's own after a restore) or
+            // there is nobody to compare with and the person chose to go on.
+            const asked = detail.trust?.kind === 'first-contact' && detail.trust.view.firstContact !== undefined;
+            const without = asked ? ('nobody-to-compare' as const) : ('restored' as const);
+            const on = compared === undefined ? { without } : { fingerprint: compared };
+            return acceptFirstContact(spaceDeps, spaceId, meIn(detail), on);
           }).then((trust) => {
             // Its items open now that the space is trusted: sync at once, which tries them again
             // and checks the signed list against what is then held.
@@ -464,6 +472,7 @@ export default function SpaceDetail() {
             : Promise.resolve(false),
         leave: async () => {
           const done = !!detail && (await worked(() => leaveSpace(spaceDeps, detail)));
+          if (done && detail) manifestKeeper.left(`space:${detail.view.space.id}`);
           if (done) {
             retakeVault();
             if (stillHere()) void navigate({ to: '/spaces' });
@@ -493,7 +502,10 @@ export default function SpaceDetail() {
       }}
     />
     {detail && (detail.view.me.role === 'owner' || detail.view.me.role === 'admin') ? (
-      <SpaceFiles spaceId={spaceId} />
+      <>
+        <SpaceFiles spaceId={spaceId} />
+        <SpaceSignedWrites spaceId={spaceId} />
+      </>
     ) : null}
     {detail ? (
       <SpaceRules

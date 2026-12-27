@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSession } from '@/app/session';
 import { encodeB64, utf8 } from '@/lib/b64url';
+import { KeysMismatchError } from '@/lib/errors';
 import { crypto as fake, fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
 import { checkPieces, kitAccount, newestOnly, unlockWithKit } from './kitUnlock';
 
@@ -14,7 +15,9 @@ function setup(kit: object | null) {
   session.signedIn({ email: 'sam@example.co', userId: USER, deviceId: 'dev', admin: false });
   const deps = {
     kit: { show: vi.fn(async () => kit as never) },
-    api: { accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s' })) } as never,
+    api: {
+      accountKeys: vi.fn(async () => ({ keyVersion: 1, sealedPrivateKeys: 'c2s', publicBundle: encodeB64(utf8(`bundle:${USER}`)) })),
+    } as never,
     crypto: fake,
     session,
   };
@@ -62,6 +65,14 @@ describe('unlockWithKit', () => {
     const stale = setup({ ...KIT, current: false });
     expect(await unlockWithKit(stale.deps, USER, [piece(1), piece(2)])).toEqual({ status: 'stale' });
     expect(fakeCalls).not.toContain('kitOpenRoot');
+  });
+
+  it('refuses a wrap of another key version than the account keys, and lets go of the root key', async () => {
+    const { deps, session } = setup({ ...KIT, keyVersion: 2 });
+    await expect(unlockWithKit(deps, USER, [piece(1), piece(3)])).rejects.toBeInstanceOf(KeysMismatchError);
+    expect(fakeCalls).not.toContain('unlockWithRoot');
+    expect(fakeCalls).toContain('release');
+    expect(session.getState().status).not.toBe('unlocked');
   });
 
   it('stays shut when the pieces do not open the kit', async () => {

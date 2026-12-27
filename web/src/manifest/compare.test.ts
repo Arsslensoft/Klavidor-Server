@@ -293,3 +293,12 @@ describe('mergeEntries', () => {
     expect(sameEntries(base, [entry(A, 3)])).toBe(false);
   });
 });
+
+describe('a deletion a newer list leaves out', () => {
+  it('is listed again where this device had accepted it, and not otherwise', () => {
+    const served = new Map([[A, gone(3)]]);
+    expect(mergeEntries([], served, { [A]: { revision: 3, seenAt: 1_000 } }, NONE, 2_000)).toEqual([tomb(A, 3)]);
+    expect(mergeEntries([], served, {}, NONE, 2_000)).toEqual([]);
+    expect(mergeEntries([], served, { [A]: { revision: 2, seenAt: 1_000 } }, NONE, 2_000)).toEqual([]);
+  });
+});

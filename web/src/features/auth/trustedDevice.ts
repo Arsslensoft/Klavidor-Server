@@ -12,6 +12,7 @@ import type { Api } from '@/api/client';
 import type { Session } from '@/app/session';
 import type { CryptoPort } from '@/crypto-port';
 import { decodeB64 } from '@/lib/b64url';
+import { openWithRoot } from './openWithRoot';
 
 export interface TrustedDeviceDeps {
   devices: Pick<DevicesApi, 'keyCopy'>;
@@ -30,10 +31,8 @@ export async function unlockWithTrustedDevice(deps: TrustedDeviceDeps): Promise<
     if (!copy) return false;
     const keys = await deps.api.accountKeys();
     root = await deps.crypto.deviceCopyOpen(userId, deviceId, keys.keyVersion, decodeB64(copy.wrappedKey));
-    await deps.crypto.unlockWithRoot(userId, root, {
-      keyVersion: keys.keyVersion,
-      ...(keys.sealedPrivateKeys ? { sealedPrivateKeys: decodeB64(keys.sealedPrivateKeys) } : {}),
-    });
+    // The copy opens only at the version it was sealed for, which is the one asked for here.
+    await openWithRoot(deps.crypto, userId, root, keys.keyVersion, keys);
     root = undefined;
   } catch {
     if (root) await deps.crypto.release(root).catch(() => undefined);

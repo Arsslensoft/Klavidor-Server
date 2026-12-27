@@ -333,6 +333,35 @@ impl DeviceRepo for SqlStore {
         Ok(())
     }
 
+    async fn set_approved_by(
+        &self,
+        id: DeviceId,
+        approver: Option<DeviceId>,
+    ) -> Result<(), StoreError> {
+        devices::Entity::update_many()
+            .col_expr(
+                devices::Column::ApprovedBy,
+                Expr::value(approver.map(|approver| approver.0)),
+            )
+            .filter(devices::Column::Id.eq(id.0))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn approvals_of(&self, user: UserId) -> Result<Vec<(DeviceId, DeviceId)>, StoreError> {
+        Ok(devices::Entity::find()
+            .filter(devices::Column::UserId.eq(user.0))
+            .filter(devices::Column::ApprovedBy.is_not_null())
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .filter_map(|row| Some((DeviceId(row.id), DeviceId(row.approved_by?))))
+            .collect())
+    }
+
     async fn remove(&self, id: DeviceId) -> Result<(), StoreError> {
         self.delete_device(id, false).await
     }

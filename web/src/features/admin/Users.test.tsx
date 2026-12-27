@@ -354,3 +354,14 @@ describe('UsersView, a change of owner on a chained space', () => {
     expect(screen.queryByText(/is queued/)).not.toBeInTheDocument();
   });
 });
+
+describe('an account’s single sign-on links', () => {
+  it('are offered from the row menu where the server lists them', async () => {
+    const onSignInLinks = vi.fn();
+    view({ onSignInLinks });
+    const user = userEvent.setup();
+    await openMenu('Jordan Lee');
+    await user.click(screen.getByRole('menuitem', { name: 'Single sign-on links' }));
+    expect(onSignInLinks).toHaveBeenCalledWith(USERS[1]);
+  });
+});

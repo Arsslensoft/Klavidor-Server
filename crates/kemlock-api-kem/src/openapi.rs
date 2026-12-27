@@ -50,6 +50,9 @@ pub struct ProblemDoc {
     pub head: Option<serde_json::Value>,
     /// `rate-limited` (429): the seconds to wait, as in the `Retry-After` header.
     pub retry_after: Option<u64>,
+    /// `send-password-required` and `send-wrong-password` (401): the Send's `format`, which says how its
+    /// password is proved.
+    pub format: Option<u8>,
     /// `file-too-large` (413): the most bytes this server takes.
     pub max_size: Option<u64>,
     /// `stale-dedup-version` (409): the dedup key version the owner's tags are under.
@@ -241,7 +244,10 @@ fn doc_setup_finish() {}
 #[utoipa::path(
     post, path = "/kem/v1/auth/prelogin", tag = "auth",
     request_body = EmailRequest,
-    responses((status = 200, description = "The Argon2id settings and salt; a fake but stable answer for an unknown email", body = PreloginResponse))
+    responses(
+        (status = 200, description = "The Argon2id settings and salt; a fake but stable answer for an unknown email", body = PreloginResponse),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
 )]
 #[allow(dead_code)]
 fn doc_prelogin() {}
@@ -318,6 +324,7 @@ fn doc_resend_confirm_email() {}
     responses(
         (status = 200, description = "OPAQUE's credential response and the sealed login state", body = OpaqueStartResponse),
         (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -331,6 +338,7 @@ fn doc_opaque_start() {}
         (status = 200, description = "Signed in, or a second step is needed", body = SignInResponse),
         (status = 401, description = "Wrong credentials, or a DPoP error (use_dpop_nonce carries DPoP-Nonce)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many tries for the account: wait Retry-After seconds, then begin again at `opaque/start`. The login state sent is used up", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -365,6 +373,7 @@ fn doc_opaque2_register_finish() {}
     responses(
         (status = 200, description = "`opaque2` 3-KEM AKE server challenge (`ctE`, `ctC`, `sealedOprfAndEnvelope`, `serverMac`)", body = Opaque2LoginStartResponse),
         (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -378,6 +387,7 @@ fn doc_opaque2_login_start() {}
         (status = 200, description = "Signed in, or a second step is needed", body = SignInResponse),
         (status = 401, description = "Wrong credentials or MAC mismatch", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many tries for the account: wait Retry-After seconds, then begin again at `login/start`. The login state sent is used up", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -391,6 +401,7 @@ fn doc_opaque2_login_finish() {}
         (status = 200, description = "Signed in", body = TokenResponse),
         (status = 400, description = "`challenge-expired`: the sign-in took too long, start again from the first step; `invalid-request`: not a challenge this server made", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "`code-wrong`: wrong or used code; `unauthorized`: another device key, or the account has no authenticator app", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -422,7 +433,7 @@ fn doc_totp_enrol() {}
     request_body = TotpConfirmRequest,
     responses(
         (status = 204, description = "The method is enabled. The request carries a fresh `proof`: the master password while no second step is on, else a mailed code, a current code of the authenticator app, a security key's answer or the recovery code"),
-        (status = 400, description = "`code-wrong`: wrong code. Or the proof is missing or wrong; or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey), so a second step can only follow its first passkey", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "`code-wrong`: wrong code. Or the proof is missing (a wrong one answers `403 proof-refused`); or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey), so a second step can only follow its first passkey", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "No session", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -435,7 +446,7 @@ fn doc_totp_confirm() {}
     request_body = RecoveryCodeRequest,
     responses(
         (status = 200, description = "The recovery code; one is made first when the account has none. The request carries a fresh `proof` that is not the recovery code: a mailed code, a current code of the authenticator app, a security key's answer, or, while no second step is on, the master password as `{\"password\": {\"loginState\", \"finalization\"}}`", body = RecoveryCodeResponse),
-        (status = 400, description = "The proof is missing, wrong or has run out", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The proof is missing; a wrong, run out or used one answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many asks", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -498,10 +509,10 @@ fn doc_bundle_at() {}
 #[utoipa::path(
     get, path = "/kem/v1/owners/{owner}/signed-writes", tag = "items",
     security(("dpop" = [])),
-    params(("owner" = String, Path, description = "The account's own vault `user:<uuid>`, or a space `space:<uuid>` the caller owns or administers")),
+    params(("owner" = String, Path, description = "The account's own vault `user:<uuid>`, or a space `space:<uuid>` the caller is a confirmed member of")),
     responses(
         (status = 200, description = "Whether the owner takes signed writes only (docs/crypto.md, \"The signed-only flag\")", body = SignedWritesDto),
-        (status = 403, description = "Another account's vault, or a space the caller is neither owner nor admin of", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "Another account's vault", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "A space the caller is not a member of", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -516,6 +527,7 @@ fn doc_read_signed_writes() {}
         (status = 204, description = "The owner accepts signed writes only from now on (docs/crypto.md, \"The signed-only flag\"). Idempotent. Servers it replicates to learn it from the home server"),
         (status = 403, description = "Another account's vault, or a space the caller is neither owner nor admin of", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "A space the caller is not a member of", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`unsigned-items`: live items of the owner carry no signature; `count` says how many. A device that signs saves them again first", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -528,7 +540,7 @@ fn doc_signed_writes() {}
     request_body = ClearSignedWritesRequest,
     responses(
         (status = 204, description = "Unsigned writes are accepted again (docs/crypto.md, \"The signed-only flag\"). Idempotent. Needs the password, and a fresh proof when a second step is on; with no password, what deleting the account takes"),
-        (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing, wrong or spent; or `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing (a wrong or used one answers `403 proof-refused`); or `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Another account's vault, or a space the caller is neither owner nor admin of", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong passwords", body = ProblemDoc, content_type = "application/problem+json"),
@@ -589,7 +601,7 @@ fn doc_live() {}
     info(
         title = "Klavidor Server API",
         version = "1",
-        description = "The Klavidor API: OPAQUE sign-in, DPoP-bound tokens, items and sync, attachments, trusted devices, emergency access, single sign-on and spaces. Errors are RFC 9457 problem details."
+        description = "The Klavidor API: OPAQUE sign-in, DPoP-bound tokens, items and sync, attachments, trusted devices, emergency access, single sign-on and spaces. Errors are RFC 9457 problem details. A wrong, run out or used proof is `403 proof-refused` to a client that sends `x-kemlock-answers: proof-refused`; without the header it gets the `400` or `401` released apps and extensions know."
     ),
     paths(
         doc_config, doc_openapi, doc_webauthn_page, doc_webauthn_script, doc_webauthn_style, doc_setup_verify, doc_setup_finish, doc_prelogin, doc_methods,

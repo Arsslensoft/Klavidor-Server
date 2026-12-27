@@ -105,6 +105,14 @@ mod m20261223_040002_s4_member_removals;
 mod m20261223_050001_emergency_request_first_told;
 mod m20261223_p_060001_push_keys;
 mod m20261225_010001_manifest_outlives_signer;
+mod m20261226_000001_s1_secret_key_copy;
+mod m20261226_000002_s1_prf_wrap_version;
+mod m20261226_000003_s1_sign_in_approvals;
+mod m20261226_000004_s1_sign_in_starts;
+mod m20261226_000005_s1_send_format;
+mod m20261226_000006_s1_removed_identities;
+mod m20261226_010001_s2_column_seal;
+mod m20261226_010002_s3_removed_identity_allowed;
 
 use sea_orm_migration::prelude::*;
 
@@ -215,6 +223,14 @@ impl MigratorTrait for Migrator {
             Box::new(m20261223_050001_emergency_request_first_told::Migration),
             Box::new(m20261223_p_060001_push_keys::Migration),
             Box::new(m20261225_010001_manifest_outlives_signer::Migration),
+            Box::new(m20261226_000001_s1_secret_key_copy::Migration),
+            Box::new(m20261226_000002_s1_prf_wrap_version::Migration),
+            Box::new(m20261226_000003_s1_sign_in_approvals::Migration),
+            Box::new(m20261226_000004_s1_sign_in_starts::Migration),
+            Box::new(m20261226_000005_s1_send_format::Migration),
+            Box::new(m20261226_000006_s1_removed_identities::Migration),
+            Box::new(m20261226_010001_s2_column_seal::Migration),
+            Box::new(m20261226_010002_s3_removed_identity_allowed::Migration),
         ]
     }
 }

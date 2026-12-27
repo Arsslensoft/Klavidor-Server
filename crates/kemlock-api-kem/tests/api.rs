@@ -1956,6 +1956,55 @@ fn refresh_body(token: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn a_session_ends_at_the_longest_age_however_much_it_is_used() {
+    let app = App::new(true);
+    app.api.live.set_max_session_days(90);
+    let client = app.client();
+    let mut refresh_token = register_and_sign_in(&client, "sam@example.org")
+        .await
+        .refresh_token;
+    // Used every four weeks, inside the refresh token's own life.
+    for _ in 0..3 {
+        app.clock.advance(time::Duration::days(28));
+        let renewed = client
+            .post("/kem/v1/auth/token", refresh_body(&refresh_token))
+            .await;
+        assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+        refresh_token = Session::from_tokens(&renewed.json()).refresh_token;
+    }
+    app.clock.advance(time::Duration::days(7));
+    let ended = client
+        .post("/kem/v1/auth/token", refresh_body(&refresh_token))
+        .await;
+    assert_eq!(ended.status, StatusCode::UNAUTHORIZED, "{:?}", ended.json());
+    assert_eq!(ended.problem(), "session-ended");
+    assert_eq!(ended.json()["reason"], "expired");
+}
+
+#[tokio::test]
+async fn the_reload_share_is_answered_once() {
+    let (_app, client, session) = signed_in().await;
+    let uri = "/kem/v1/session/reload-share";
+    let put = client
+        .send(
+            "PUT",
+            uri,
+            Req {
+                access_token: Some(&session.access_token),
+                body: Some(json!({"share": b64(&[5u8; 32])})),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT, "{:?}", put.json());
+    let taken = client.get_authed(uri, &session.access_token).await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
+    assert_eq!(taken.json()["share"], b64(&[5u8; 32]));
+    let again = client.get_authed(uri, &session.access_token).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_refresh_proof_is_remembered_only_once_the_refresh_worked() {
     let app = App::new(true);
     let client = app.client();
@@ -2914,15 +2963,30 @@ async fn a_signed_write_is_stored_and_served_back_and_only_the_owners_ask_makes_
     .await;
     assert_eq!(unsigned.status, StatusCode::OK, "{:?}", unsigned.json());
 
-    // After the owner asks, it is refused, and a signed one is not.
+    // The owner can't ask while an item carries no signature.
+    let refused = signed_writes_call(&client, &session, "PUT", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.json()["type"], "urn:kemlock:problem:unsigned-items");
+    assert_eq!(refused.json()["count"], 1);
+    let again = put(
+        &client,
+        &session,
+        &id,
+        ("if-match", "2"),
+        signed_with(&key, &session.user_id, item_json(&session.user_id, &id, 3)),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+
+    // After the owner asks, an unsigned one is refused, and a signed one is not.
     let asked = signed_writes_call(&client, &session, "PUT", None).await;
     assert_eq!(asked.status, StatusCode::NO_CONTENT);
     let unsigned = put(
         &client,
         &session,
         &id,
-        ("if-match", "2"),
-        item_json(&session.user_id, &id, 3),
+        ("if-match", "3"),
+        item_json(&session.user_id, &id, 4),
     )
     .await;
     assert_eq!(unsigned.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -2934,8 +2998,8 @@ async fn a_signed_write_is_stored_and_served_back_and_only_the_owners_ask_makes_
         &client,
         &session,
         &id,
-        ("if-match", "2"),
-        signed_with(&key, &session.user_id, item_json(&session.user_id, &id, 3)),
+        ("if-match", "3"),
+        signed_with(&key, &session.user_id, item_json(&session.user_id, &id, 4)),
     )
     .await;
     assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
@@ -3159,7 +3223,7 @@ async fn turning_signed_writes_off_asks_for_the_password_again() {
     )
     .await;
     assert!(
-        wrong.status == StatusCode::BAD_REQUEST || wrong.status == StatusCode::UNAUTHORIZED,
+        wrong.status == StatusCode::FORBIDDEN || wrong.status == StatusCode::UNAUTHORIZED,
         "{:?}",
         wrong.json()
     );
@@ -3184,7 +3248,8 @@ async fn turning_signed_writes_off_asks_for_the_password_again() {
     );
     // The login state is good once.
     let replayed = signed_writes_call(&client, &session, "DELETE", Some(body)).await;
-    assert_eq!(replayed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.status, StatusCode::FORBIDDEN);
+    assert_eq!(replayed.problem(), "proof-refused");
     let again = reauth_body(&client).await;
     let again = signed_writes_call(&client, &session, "DELETE", Some(again)).await;
     assert_eq!(again.status, StatusCode::NO_CONTENT);
@@ -3308,7 +3373,7 @@ async fn a_login_state_that_signed_in_is_no_proof_of_the_password_afterwards() {
         .await;
     assert_eq!(
         replayed.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replayed.json()
     );
@@ -3353,4 +3418,88 @@ async fn a_finish_held_back_is_documented_to_begin_again() {
             .expect("a 429 answer");
         assert!(told.contains("begin again at"), "{path}: {told}");
     }
+}
+
+#[tokio::test]
+async fn unfinished_sign_ins_are_counted_over_all_addresses_and_told_once() {
+    use kemlock_app::second_step_guard::{START_CEILING, START_WINDOW_SECS, SecondStepGuard};
+    let app = App::new(true);
+    let client = app.client();
+    register_and_sign_in(&client, "sam@example.org").await;
+    // Starts that no password finishes, each from its own address.
+    let (_, request) =
+        kemlock_crypto::opaque::client_login_start(&[9u8; 32]).expect("client login start");
+    for n in 1..=40u8 {
+        let started = client
+            .send(
+                "POST",
+                "/kem/v1/auth/opaque/start",
+                Req {
+                    body: Some(json!({"email": "sam@example.org", "request": b64(&request)})),
+                    peer: Some(peer(n)),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{n}: none is refused");
+    }
+    let user = user_id_of(&app, "sam@example.org");
+    let told = app
+        .store
+        .take_start_alerts(START_CEILING, app.now(), START_WINDOW_SECS)
+        .await
+        .expect("the counts are read");
+    assert_eq!(told, vec![user]);
+    let again = app
+        .store
+        .take_start_alerts(START_CEILING, app.now(), START_WINDOW_SECS)
+        .await
+        .expect("the counts are read");
+    assert!(again.is_empty(), "once a day");
+    // The right password still signs in from an address never seen.
+    let ok = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(90)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+
+    // However many come at once, a start past the ceiling is only held back, never refused: a
+    // crowd can't keep the owner out of a new place.
+    let wait = std::time::Duration::from_secs(2);
+    app.api.limits.set_start_wait(wait);
+    app.api
+        .limits
+        .finish_gate
+        .set_interval(std::time::Duration::from_secs(1));
+    let start_from = |from: std::net::SocketAddr| {
+        client.send(
+            "POST",
+            "/kem/v1/auth/opaque/start",
+            Req {
+                body: Some(json!({"email": "sam@example.org", "request": b64(&request)})),
+                peer: Some(from),
+                ..Req::default()
+            },
+        )
+    };
+    // Each from a network of its own, where the owner never signed in.
+    let started = std::time::Instant::now();
+    let crowd = futures_util::future::join_all(
+        (100..124u8).map(|n| start_from(std::net::SocketAddr::from(([10, n, 0, 1], 40_000)))),
+    )
+    .await;
+    for reply in &crowd {
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    }
+    assert!(
+        started.elapsed() >= wait,
+        "held back: {:?}",
+        started.elapsed()
+    );
+    // The network the owner just signed in from is answered at once, whatever others start.
+    let started = std::time::Instant::now();
+    let known = start_from(peer(91)).await;
+    assert_eq!(known.status, StatusCode::OK, "{:?}", known.json());
+    assert!(
+        started.elapsed() < wait,
+        "not held back: {:?}",
+        started.elapsed()
+    );
 }

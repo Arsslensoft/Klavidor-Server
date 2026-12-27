@@ -166,6 +166,14 @@ if [ -n "$UPDATE" ]; then
   pct status "$UPDATE" | grep -q running || die "container $UPDATE isn't running"
   # A backup of the data first: the server also copies its SQLite file before a migration.
   pct exec "$UPDATE" -- bash -c "$(install_script)" _ "$REPO" "$VERSION"
+  # A container an earlier version of this script made left the settings readable by every user.
+  pct exec "$UPDATE" -- bash -c '
+    if getent group kemlock >/dev/null && [ -f /etc/kemlock/kemlock.env ]; then
+      chown root:kemlock /etc/kemlock /etc/kemlock/kemlock.env
+      chmod 0750 /etc/kemlock
+      chmod 0640 /etc/kemlock/kemlock.env
+    fi
+  '
   pct exec "$UPDATE" -- systemctl restart kemlock
   msg "done"
   exit 0
@@ -218,10 +226,12 @@ pct exec "$CTID" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractiv
 pct exec "$CTID" -- bash -c "$(install_script)" _ "$REPO" "$VERSION"
 
 msg "configuring the service"
+# The settings file holds passwords (mail, single sign-on): root and the service alone read it.
 pct exec "$CTID" -- bash -c '
-  useradd --system --home-dir /var/lib/kemlock --shell /usr/sbin/nologin kemlock 2>/dev/null || true
+  useradd --system --user-group --home-dir /var/lib/kemlock --shell /usr/sbin/nologin kemlock 2>/dev/null || true
   mkdir -p /etc/kemlock
-  chmod 0755 /etc/kemlock
+  chown root:kemlock /etc/kemlock
+  chmod 0750 /etc/kemlock
 '
 env_file="$(mktemp)"
 trap 'rm -f "$unit" "$env_file"' EXIT
@@ -231,7 +241,8 @@ trap 'rm -f "$unit" "$env_file"' EXIT
   echo "KEMLOCK_SIGNUPS_ALLOWED=false"
 } > "$env_file"
 pct push "$CTID" "$unit" /etc/systemd/system/kemlock.service
-pct push "$CTID" "$env_file" /etc/kemlock/kemlock.env
+pct push "$CTID" "$env_file" /etc/kemlock/kemlock.env --perms 0640
+pct exec "$CTID" -- chown root:kemlock /etc/kemlock/kemlock.env
 pct exec "$CTID" -- bash -c 'systemctl daemon-reload && systemctl enable --now kemlock'
 
 IP="$(pct exec "$CTID" -- bash -c "hostname -I | awk '{print \$1}'" | tr -d '\r\n')"

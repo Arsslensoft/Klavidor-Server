@@ -27,8 +27,11 @@ Environment=KEMLOCK_SIGNUPS_ALLOWED=false
 # Behind a proxy on this host, so real client addresses reach the rate limits:
 # Environment=KEMLOCK_IP_HEADER=X-Forwarded-For
 # Environment=KEMLOCK_TRUSTED_PROXIES=10.0.2.2
-# The server key, from a Podman secret instead of /data/server.key:
-# Secret=kemlock-server-key,type=env,target=KEMLOCK_SERVER_KEY
+# The server key, from a Podman secret instead of /data/server.key. A server that has data already
+# must get its own key: `podman secret create kemlock-server-key <its server.key>`, then delete
+# the file from the volume once a start with the secret works.
+# Secret=kemlock-server-key,type=mount,target=server.key,uid=65532,gid=65532,mode=0400
+# Environment=KEMLOCK_SERVER_KEY_FILE=/run/secrets/server.key
 
 ReadOnly=true
 # A stop waits for the requests in flight and for the mail still to send; Podman's default is 10 s.

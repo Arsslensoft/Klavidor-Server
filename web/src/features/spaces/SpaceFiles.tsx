@@ -8,6 +8,7 @@ import { itemName, vaultStore } from '@/features/vault/vault';
 import { readBack, unsentRestore, useCanWrite, useKept, useVault } from '@/features/vault/hooks';
 import { useFormatSize } from '@/features/vault/details/useFormatSize';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { manifestKeeper } from '@/manifest/instance';
 import { spaceWritesHeld } from '@/spaces/holds';
 import { Button } from '@/ui/Button';

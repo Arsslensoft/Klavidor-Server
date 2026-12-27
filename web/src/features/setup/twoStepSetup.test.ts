@@ -28,7 +28,11 @@ function deps() {
   const proof = vi.fn(async () => ({ password: { loginState: 'ls', finalization: 'fin' } }));
   const create = vi.fn(async () => ({ credential: { id: 'c' }, credentialId: new Uint8Array([1]) }));
   const value: TwoStepSetupDeps = {
-    passkeys: { passkeys, crypto: { prfWrapRoot: vi.fn() }, create },
+    passkeys: {
+      passkeys,
+      crypto: { prfWrapRootV2: vi.fn(), secretKeyV2Import: vi.fn(), release: vi.fn(async () => undefined) },
+      create,
+    },
     keys: { keys, create: vi.fn(async () => ({ id: 'k' })) },
     totpConfirm,
     proof,

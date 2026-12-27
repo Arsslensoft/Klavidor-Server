@@ -3,8 +3,8 @@
 // test/live/web_vault_test.dart of a kemlock-core checkout, run one step at a time, its device kept in a folder
 // between steps. KEMLOCK_CORE_DIR names that checkout (`dart pub get` run in it); without it this is skipped.
 //
-// The account is the setup admin's, so it runs after 1-setup. The second account registers from the phone's side:
-// the server's invitation link leads to /invite, which the web vault has no page for.
+// The account is the setup admin's, so it runs after 1-setup. The second account registers from the phone's side, so
+// its Secret Key is made there and handed to the browser journey.
 import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,8 +36,8 @@ const SYNC_WARNING = new RegExp(
     'changed at the same revision',
     'that (is|are) not (its|their) writer',
     'no longer edit',
-    '(has|have) no signature',
-    'saved without a signature',
+    "can't be confirmed as genuine",
+    "can't confirm that (it is|they are) genuine",
     'could not save the signed list',
   ].join('|'),
 );
@@ -67,12 +67,13 @@ const run = promisify(execFile);
 
 /** Runs one step of the phone whose device is in `folder`. */
 async function phone<T = Report>(folder: string, step: string, input: object = {}): Promise<T> {
-  const { baseURL, totpSecret, totpStep } = readState();
+  const { baseURL, totpSecret, totpStep, secretKey } = readState();
   const env = {
     ...process.env,
     KEMLOCK_URL: baseURL,
     KEMLOCK_EMAIL: ADMIN.email,
     KEMLOCK_PASSWORD: ADMIN.password,
+    KEMLOCK_SECRET_KEY: secretKey ?? '',
     KEMLOCK_TOTP_SECRET: totpSecret ?? '',
     KEMLOCK_TOTP_AFTER: String(totpStep ?? 0),
     KEMLOCK_STATE: folder,
@@ -204,7 +205,7 @@ async function download(page: Page, note: string, file: string): Promise<Buffer>
   await openItem(page, note);
   const button = page.getByRole('button', { name: `Download ${file}` });
   await expect(button).toBeEnabled({ timeout: 90_000 });
-  const started = page.waitForEvent('download');
+  const started = page.waitForEvent('download', { timeout: 60_000 });
   await button.click();
   return readFileSync(await (await started).path());
 }
@@ -224,10 +225,19 @@ async function ownFingerprint(page: Page): Promise<string[]> {
   return groups.allTextContents();
 }
 
-/** Compares the fingerprint on show with the other person's own, and types the group left out. */
+/** Compares the fingerprint on show with the other person's own, and types the groups left out. */
 async function matchFingerprint(page: Page, theirs: string[]): Promise<void> {
-  await expect(page.locator('.confirm-panel .fp')).toHaveText([...theirs.slice(0, -1), '?????'].join(' '));
-  await page.getByLabel('Type the last group of digits, which only their app shows').fill(theirs.at(-1) ?? '');
+  const boxes = page.getByLabel(/^Group \d+$/);
+  await expect(boxes).toHaveCount(4);
+  const asked: number[] = [];
+  for (const box of await boxes.all()) {
+    const label = await box.evaluate((input: HTMLInputElement) => input.labels?.[0]?.textContent ?? '');
+    const n = Number(label.replace('Group ', ''));
+    asked.push(n);
+    await box.fill(theirs[n - 1] ?? '');
+  }
+  const shown = theirs.map((group, i) => (asked.includes(i + 1) ? '\u2022'.repeat(group.length) : group));
+  await expect(page.locator('.confirm-panel .fp')).toHaveText(shown.join(' '));
   await page.getByRole('button', { name: 'It matches' }).click();
 }
 
@@ -250,11 +260,11 @@ async function inviteToServer(page: Page, email: string): Promise<string> {
   return token;
 }
 
-async function signInMember(browser: Browser): Promise<Page> {
+async function signInMember(browser: Browser, secretKey: string): Promise<Page> {
   const context = await browser.newContext({ baseURL: readState().baseURL });
   const page = await context.newPage();
   await stubPlacement(page);
-  await signInWithPassword(page, MEMBER.email, MEMBER.password);
+  await signInWithPassword(page, MEMBER.email, MEMBER.password, secretKey);
   await expect(page).toHaveURL(/\/vault$/, { timeout: 90_000 });
   return page;
 }
@@ -446,8 +456,8 @@ test('the web vault and kemlock-core read and write the same vault and space', a
 
     await test.step('d: a member writes, is made view-only, then removed, and the keys are replaced', async () => {
       const token = await inviteToServer(page, MEMBER.email);
-      await phone<unknown>(device, 'register', { ...MEMBER, invite: token });
-      const member = await signInMember(browser);
+      const registered = await phone<{ secretKey: string }>(device, 'register', { ...MEMBER, invite: token });
+      const member = await signInMember(browser, registered.secretKey);
       const memberProblems = watchForCspProblems(member);
 
       await openSpace(page);

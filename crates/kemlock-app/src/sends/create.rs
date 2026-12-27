@@ -3,14 +3,16 @@
 //! Both check the owner's space policies first: "Remove Send" refuses making or changing a Send,
 //! and "Always show the sender's email" refuses one that hides it.
 
-use super::ports::{SendPolicies, SendRepo, SendRules, file_send_bytes};
+use super::ports::{SendPolicies, SendRepo, SendRules};
 use super::{SendsConfig, SendsError, new_password, own_send, record};
 use crate::authenticate::Actor;
 use crate::platform::Platform;
 use crate::ports::EventLog;
 use crate::quota::check;
 use kemlock_domain::BlobId;
-use kemlock_domain::sends::{NewSend, PasswordChange, SendId, SendOptions, SendRecord};
+use kemlock_domain::sends::{
+    NewSend, PasswordChange, SendFormat, SendId, SendKind, SendOptions, SendRecord,
+};
 
 /// Refuses what the owner's policies forbid.
 fn check_rules(rules: SendRules, hide_email: bool) -> Result<(), SendsError> {
@@ -41,6 +43,8 @@ pub struct CreateSendInput {
     pub send: NewSend,
     /// The value the client derived from the password, when the Send has one.
     pub password_proof: Option<Vec<u8>>,
+    /// What the content's key is made from. Format 2 needs a password.
+    pub format: SendFormat,
 }
 
 impl<S: SendRepo, Q: SendPolicies, V: EventLog, E: Platform> CreateSend<S, Q, V, E> {
@@ -55,15 +59,18 @@ impl<S: SendRepo, Q: SendPolicies, V: EventLog, E: Platform> CreateSend<S, Q, V,
             self.policies.send_rules(actor.user).await?,
             input.send.options.hide_email,
         )?;
+        if input.format == SendFormat::V2 && input.password_proof.is_none() {
+            return Err(SendsError::Invalid("a format 2 Send needs a password"));
+        }
         let password = input
             .password_proof
             .as_deref()
-            .map(|proof| new_password(&self.env, proof))
+            .map(|proof| new_password(&self.env, proof, input.format))
             .transpose()?;
         if let Some((size, _)) = input.send.file {
             // What the account's file Sends hold already, in the bytes each announced.
             let used = if self.config.quota.is_some() {
-                file_send_bytes(&self.sends.sends_of(actor.user).await?)
+                self.sends.file_send_total(actor.user).await?
             } else {
                 0
             };
@@ -116,6 +123,9 @@ pub struct UpdateSendInput {
     pub options: SendOptions,
     /// `None` keeps the password, `Some(None)` removes it, `Some(Some(proof))` sets it.
     pub password_proof: Option<Option<Vec<u8>>>,
+    /// What the content's key is made from after the change; `None` is format 1 with a new
+    /// password. A change of the password of a format 2 Send must say it.
+    pub format: Option<SendFormat>,
 }
 
 impl<S: SendRepo, Q: SendPolicies, V: EventLog, E: Platform> UpdateSend<S, Q, V, E> {
@@ -144,10 +154,28 @@ impl<S: SendRepo, Q: SendPolicies, V: EventLog, E: Platform> UpdateSend<S, Q, V,
             self.policies.send_rules(actor.user).await?,
             input.options.hide_email,
         )?;
+        if input.password_proof.is_some()
+            && send.format() == SendFormat::V2
+            && input.format.is_none()
+            && send.kind == SendKind::Text
+        {
+            return Err(SendsError::Invalid(
+                "say the format of the new content with the password change",
+            ));
+        }
+        // What the Send is after the change, which a `format` given alone can't alter.
+        let after = match &input.password_proof {
+            None => send.format(),
+            Some(None) => SendFormat::V1,
+            Some(Some(_)) => input.format.unwrap_or_default(),
+        };
+        if input.format.is_some_and(|format| format != after) {
+            return Err(SendsError::Invalid("the format changes with the password"));
+        }
         let password = match input.password_proof {
             None => PasswordChange::Keep,
             Some(None) => PasswordChange::Remove,
-            Some(Some(proof)) => PasswordChange::Set(new_password(&self.env, &proof)?),
+            Some(Some(proof)) => PasswordChange::Set(new_password(&self.env, &proof, after)?),
         };
         let now = self.env.now();
         send.revise(input.meta, input.payload, input.options, password, now)?;

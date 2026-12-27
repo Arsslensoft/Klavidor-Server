@@ -22,6 +22,31 @@ use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+/// The asking device's name as a mail shows it. Whoever asks chose it and knows the request's
+/// words, so a name holding one of them, or letters that only look like plain ones, is left out.
+fn mail_name(name: &str, phrase: &str) -> String {
+    fn letters(text: &str) -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " .,'\u{2019}_()-".contains(c));
+    let shown = letters(name);
+    let reversed: String = shown.chars().rev().collect();
+    let quotes = phrase
+        .split(' ')
+        .map(letters)
+        .any(|word| !word.is_empty() && (shown.contains(&word) || reversed.contains(&word)));
+    if plain && !quotes {
+        name.to_owned()
+    } else {
+        "(name not shown)".to_owned()
+    }
+}
+
 /// The five-word phrase of a request's one-time public key. Every client computes the same one.
 pub fn phrase_for<H: Hasher>(hasher: &H, public_key: &[u8]) -> String {
     phrase_from_digest(&hasher.sha256(&phrase_input(public_key)))
@@ -173,6 +198,10 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
         let Some(user) = self.users.by_email(&email).await? else {
             return Ok(false);
         };
+        // Switched off by the person: answered as an email with no account is.
+        if !self.users.allow_device_requests(user.id).await? {
+            return Ok(false);
+        }
 
         let recent = self
             .approvals
@@ -232,6 +261,7 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             // account's open devices. Nobody is mailed either.
             return Ok(false);
         }
+        let shown_name = mail_name(&device_name, &answer.phrase);
         if held_back {
             // The first one held back in an hour tells the owner approvals are being
             // throttled, so a real request that was held back with the rest isn't a silence.
@@ -240,7 +270,7 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
                     .new_device(NewDeviceNotice {
                         to: user.email,
                         device_name: format!(
-                            "{device_name} (approval requests are being held back: this \
+                            "{shown_name} (approval requests are being held back: this \
                              account is getting a lot of them)"
                         ),
                         device_kind: request.device_kind,
@@ -263,7 +293,7 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             self.notices
                 .new_device(NewDeviceNotice {
                     to: user.email,
-                    device_name,
+                    device_name: shown_name,
                     device_kind: request.device_kind,
                     ip: request.ip.clone(),
                     at: now,
@@ -342,6 +372,31 @@ pub struct AnswerApproval<U, A, E, V> {
 }
 
 impl<U: UserRepo, A: ApprovalRepo, E: Platform, V: EventLog> AnswerApproval<U, A, E, V> {
+    /// Whether this approval would be taken: the box has its shape and the request is one the
+    /// account can still answer. Asked before a one-time proof is spent on it.
+    pub async fn check_approve(
+        &self,
+        actor: &Actor,
+        id: ApprovalId,
+        sealed_key: &[u8],
+    ) -> Result<(), AppError> {
+        if !sealed_key_len_ok(sealed_key.len()) {
+            return Err(AppError::Invalid("the sealed key has the wrong shape"));
+        }
+        let request = self
+            .approvals
+            .request(id)
+            .await?
+            .filter(|r| r.user == actor.user)
+            .ok_or(AppError::NotFound)?;
+        if !request.is_open(self.env.now()) {
+            return Err(AppError::Invalid(
+                "the request was already answered, or has expired",
+            ));
+        }
+        Ok(())
+    }
+
     /// Only a device of the account the request names can answer, and only once, before the
     /// request expires. A request of another account is `NotFound`. `approver_auth_time` is when
     /// the answering session originally signed in; on approval it is stored on the request so the
@@ -474,5 +529,27 @@ impl<A: ApprovalRepo, E: Platform> PurgeApprovals<A, E> {
     pub async fn execute(&self) -> Result<u64, AppError> {
         let before = self.env.now() - Duration::days(1);
         Ok(self.approvals.purge_requests(before).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mail_name;
+
+    #[test]
+    fn a_name_that_could_stand_for_the_words_is_left_out_of_a_mail() {
+        let phrase = "tulip anchor t-shirt mint ladle";
+        for name in ["Firefox on Linux", "Ada\u{2019}s laptop (work)"] {
+            assert_eq!(mail_name(name, phrase), name);
+        }
+        for name in [
+            "Chrome Tu lip",
+            "my tshirt",
+            "pilut",
+            "Chr\u{43e}me",
+            "type: anchor!",
+        ] {
+            assert_eq!(mail_name(name, phrase), "(name not shown)", "{name}");
+        }
     }
 }

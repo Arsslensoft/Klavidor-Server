@@ -7,7 +7,7 @@
 import type { ChainAnchor, ChainView } from '@/crypto/types';
 import type { ChainRestore, KeptRoster } from '@/spaces/anchors';
 import { holdSpaceWrites } from '@/spaces/holds';
-import { type ChainDeps, anchorStoreOf, atHome, restoresOf } from './chain';
+import { type ChainDeps, anchorStoreOf, atHome, rememberHead, restoresOf } from './chain';
 import { rosterOf } from './roster';
 
 /** The most restores kept for one space. */
@@ -167,6 +167,8 @@ export async function acceptRestoredChain(
     roster: rosterOf(view),
   });
   await anchorStoreOf(deps).drop(me, spaceId);
+  // The head the account's other devices are held to is now the shorter chain's.
+  void rememberHead(deps, me, spaceId, view, true);
 }
 
 /** Writes go on although a restore brought `members` back: the person chose to keep them. */

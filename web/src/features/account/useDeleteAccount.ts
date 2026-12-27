@@ -1,8 +1,11 @@
 import { isApiError } from '@/api/errors';
 import { createEraseAccountApi } from '@/api/eraseAccount';
 import { signOut } from '@/app/actions';
-import { api } from '@/app/services';
+import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
+import { secretKeys } from '@/features/secretKey/store';
+import '@/i18n/account';
+import { oldCopyNotes } from '@/lib/wrapMarks';
 import type { DeleteAccountProps } from './DeleteAccountCard';
 import { deleteAccount } from './deleteAccountModel';
 import { type Described, describeAccountError } from './errors';
@@ -51,13 +54,14 @@ export function useDeleteAccount(
               .catch(() => false)
           : Promise.resolve(false),
       erase: async (typed, password, proof, secretKey) => {
+        // Read before the deletion signs out.
+        const { userId } = session.getState();
         const done = await run(() =>
           deleteAccount(
             {
               api: {
                 erase: eraseApi.erase,
                 prelogin: api.prelogin,
-                ...(api.preloginInfo ? { preloginInfo: api.preloginInfo } : {}),
                 opaqueStart: api.opaqueStart,
               },
               crypto: vaultCrypto,
@@ -66,7 +70,12 @@ export function useDeleteAccount(
             { email, typed, password, secretKey, proof, secondStep, passwordless },
           ),
         );
-        if (done) onGone();
+        if (done) {
+          // There is no account left for the Secret Key kept here to open.
+          await secretKeys.forget(email).catch(() => undefined);
+          if (userId) oldCopyNotes.clear(userId);
+          onGone();
+        }
         return done === true;
       },
     },

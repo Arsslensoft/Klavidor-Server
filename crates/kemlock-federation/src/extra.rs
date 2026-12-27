@@ -609,6 +609,17 @@ pub trait BlobSync: Send + Sync {
         ready(Ok(None))
     }
 
+    /// How many attachment rows `owner` has, pending ones included, and what their sizes add up
+    /// to.
+    fn attachment_usage(&self, _owner: Owner) -> impl Future<Output = R<(u64, u64)>> + Send {
+        ready(Ok((0, 0)))
+    }
+
+    /// How many attachment rows `item` has.
+    fn attachments_on_item(&self, _item: ItemId) -> impl Future<Output = R<u64>> + Send {
+        ready(Ok(0))
+    }
+
     /// Stores a row for an attachment a peer holds, as ready. False when its id is taken.
     fn add_replicated_attachment(
         &self,

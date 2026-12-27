@@ -1,5 +1,6 @@
 //! `TwoFactorRepo` on `two_factor`.
 
+use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
 use crate::store::SqlStore;
@@ -129,6 +130,10 @@ impl TwoFactorRepo for SqlStore {
                 Expr::value(to.sealed_secret.clone()),
             )
             .col_expr(two_factor::Column::Enabled, Expr::value(to.enabled))
+            .col_expr(
+                two_factor::Column::CreatedAt,
+                Expr::value(utc(to.created_at)),
+            )
             .filter(two_factor::Column::UserId.eq(to.user.0))
             .filter(two_factor::Column::Method.eq(method))
             .filter(two_factor::Column::SealedSecret.eq(from.to_vec()))

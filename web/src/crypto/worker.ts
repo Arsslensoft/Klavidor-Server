@@ -1,6 +1,8 @@
 // The crypto worker: a dedicated Web Worker that loads the WebAssembly module and answers the
 // page's requests. Every key lives in this worker's WebAssembly memory (or, for DPoP, in a
-// non-extractable WebCrypto key); React and the rest of the page never read from it.
+// non-extractable WebCrypto key); React and the rest of the page never read from it. This keeps keys
+// out of the app's own state and logs. It does not stop a hostile script, which can send the worker
+// the same requests the app does.
 
 import { createDeviceWrap } from './devicewrap';
 import { createDpop } from './dpop';

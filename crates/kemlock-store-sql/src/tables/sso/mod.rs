@@ -2,5 +2,6 @@
 
 pub(crate) mod domains;
 pub(crate) mod identities;
+pub(crate) mod removed;
 pub(crate) mod sessions;
 pub(crate) mod settings;

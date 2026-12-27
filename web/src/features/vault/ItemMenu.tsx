@@ -9,6 +9,7 @@
 import { useId, useRef } from 'react';
 import { Menu, MenuItem, MenuTrigger, Popover, Separator, Text } from 'react-aria-components';
 import { useT } from '@/i18n';
+import '@/i18n/tools';
 import { Button } from '@/ui/Button';
 import { Icon, type IconName } from '@/ui/Icon';
 import '@/styles/item.css';

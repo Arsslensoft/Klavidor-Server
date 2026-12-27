@@ -20,12 +20,13 @@
 //! [`passkeys_router`].
 
 use super::attempts;
+use super::connector::{ConnectorOptions, sign_options};
 use super::guard;
 use super::new_device::announce;
 use super::profile::require_allowed;
 use super::two_step::{
-    Adding, ProofRequest, announce_change, has_password_or_step, methods_on, proof_steps,
-    require_proof, require_proof_to_add,
+    Adding, ProofRequest, announce_change, has_password_or_step, methods_on, proof_required,
+    proof_steps, require_proof, require_proof_to_add,
 };
 use crate::dto::{
     DeviceDto, FreshProof, KeyAssertion, PasswordAnswer, PasswordProof, TokenResponse, decode,
@@ -44,8 +45,8 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use kemlock_app::passkeys::{
-    FinishRegistration, KeyList, ManagePasskeys, PasskeySignIn, PasskeyStore, PasskeyVerifyInput,
-    SecurityKeyStep, SecurityKeys, WebAuthn,
+    ChallengeKind, FinishRegistration, KeyList, ManagePasskeys, PasskeySignIn, PasskeyStore,
+    PasskeyVerifyInput, SecurityKeyStep, SecurityKeys, WebAuthn,
 };
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::sso::{MembershipFacts, RequireSso};
@@ -124,6 +125,9 @@ pub(crate) struct PrfDto {
     pub(crate) wrapped_key: String,
     /// The account key version the wrap is for.
     pub(crate) key_version: u32,
+    /// How the key that wraps it is made from the PRF output: 1 or 2. Replace a 1 right after it
+    /// opens the vault, with `PUT /account/passkeys/{id}/prf`.
+    pub(crate) wrap_version: u8,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -144,6 +148,8 @@ pub(crate) struct CreationOptionsResponse {
     /// `PublicKeyCredentialCreationOptions` for `navigator.credentials.create`.
     #[schema(value_type = Object)]
     pub(crate) options: Value,
+    /// The same options signed, for a client that asks through the connector page.
+    pub(crate) connector: ConnectorOptions,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -155,6 +161,9 @@ pub(crate) struct PasskeyDto {
     pub(crate) prf: bool,
     /// The key version of that copy.
     pub(crate) prf_key_version: Option<u32>,
+    /// The version of the wrap, when there is a copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wrap_version: Option<u8>,
     pub(crate) created_at: String,
     pub(crate) last_used_at: Option<String>,
 }
@@ -166,6 +175,7 @@ impl PasskeyDto {
             name: passkey.name.clone(),
             prf: passkey.prf_wrap.is_some(),
             prf_key_version: passkey.prf_wrap.as_ref().map(|w| w.key_version),
+            wrap_version: passkey.prf_wrap.as_ref().map(|w| w.version),
             created_at: iso(passkey.created_at),
             last_used_at: passkey.last_used_at.map(iso),
         }
@@ -185,6 +195,9 @@ pub(crate) struct PrfBody {
     pub(crate) wrapped_key: String,
     /// Must be the account's current key version.
     pub(crate) key_version: u32,
+    /// The wrap's version: 2. Absent is 1, which is no longer stored.
+    #[serde(default)]
+    pub(crate) wrap_version: Option<u8>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -194,10 +207,15 @@ pub(crate) struct SetPrfRequest {
     pub(crate) wrapped_key: String,
     /// Must be the account's current key version.
     pub(crate) key_version: u32,
+    /// The wrap's version: 2. Absent is 1, which is no longer stored.
+    #[serde(default)]
+    pub(crate) wrap_version: Option<u8>,
     /// A fresh proof: needed when the passkey has a PRF copy already (replacing it would lock the
     /// owner out of unlocking with it), and for a first copy whenever the account has a master
     /// password or a second step on. The master password while no second step is on, else that
-    /// step or a mailed code. An account with neither stores a first copy without one.
+    /// step or a mailed code. An account with neither stores a first copy without one. None is
+    /// needed to replace a version 1 copy by a version 2 one from the session that signed in with
+    /// this passkey in the last ten minutes.
     pub(crate) proof: Option<FreshProof>,
 }
 
@@ -447,6 +465,42 @@ where
     }))
 }
 
+/// How long after a passkey sign-in its session may replace that passkey's old copy.
+const PRF_REWRAP_MINUTES: i64 = 10;
+
+/// What is kept of a passkey sign-in whose copy of the vault key has an old version.
+fn rewrap_state(passkey: PasskeyId, jkt: &str) -> Vec<u8> {
+    let mut state = passkey.0.as_bytes().to_vec();
+    state.extend_from_slice(jkt.as_bytes());
+    state
+}
+
+/// Whether the session is the one `passkey` signed in within the last ten minutes. Answers yes
+/// once.
+async fn signed_in_with<S, P, K, R, W, M>(
+    api: &Api<S, P, K>,
+    runtime: &PasskeyRuntime<R, W, M>,
+    authed: &Authed,
+    passkey: PasskeyId,
+) -> Result<bool, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: PasskeyStore,
+{
+    let held = runtime
+        .repos
+        .take_challenge(
+            authed.actor.user,
+            ChallengeKind::PrfRewrap,
+            api.crypto.now(),
+        )
+        .await
+        .map_err(AppError::from)?;
+    Ok(held == Some(rewrap_state(passkey, &authed.jkt)))
+}
+
 /// `POST /kem/v1/auth/passkey/verify`: the authenticator's answer, for tokens. A challenge is good
 /// once, right answer or wrong. Require SSO answers 403 `sso-required` for a member it binds.
 async fn handle_passkey_verify<S, P, K, R, W, M>(
@@ -471,6 +525,10 @@ where
     let flow = passkey_sign_in(&api, &runtime);
     // Only a genuine, fresh challenge is remembered as used, so made-up ones take no room.
     flow.check_challenge(&challenge)?;
+    // A change of the keys that is still running replaces the passkey's copy of them.
+    if let Some(user) = flow.holder(&response).await? {
+        api.settled(user).await?;
+    }
     match api.spend_open_state(proof.ip, &challenge, now) {
         Ok(true) => {}
         Ok(false) => {
@@ -480,6 +538,7 @@ where
         }
         Err(Full) => return Err(Problem::overloaded()),
     }
+    let jkt = proof.jkt.clone();
     let verified = flow
         .verify(PasskeyVerifyInput {
             challenge,
@@ -494,12 +553,32 @@ where
     .await;
     let signed = verified?;
     announce(&api, &signed.tokens, proof.ip).await;
+    if signed
+        .prf_wrap
+        .as_ref()
+        .is_some_and(|wrap| wrap.version < PrfWrap::VERSION)
+    {
+        // A failure here only means the copy is replaced with a fresh proof later.
+        let kept = runtime
+            .repos
+            .put_challenge(
+                signed.tokens.user,
+                ChallengeKind::PrfRewrap,
+                &rewrap_state(signed.passkey, &jkt),
+                api.crypto.now() + time::Duration::minutes(PRF_REWRAP_MINUTES),
+            )
+            .await;
+        if let Err(error) = kept {
+            tracing::warn!(%error, "couldn't note a passkey sign-in for its copy");
+        }
+    }
     Ok(Json(PasskeySignInResponse {
         tokens: token_response(&signed.tokens, now),
         passkey_id: signed.passkey.0,
         prf: signed.prf_wrap.map(|wrap| PrfDto {
             wrapped_key: b64url::encode(&wrap.wrapped_key),
             key_version: wrap.key_version,
+            wrap_version: wrap.version,
         }),
         key_version: signed.key_version,
     }))
@@ -547,7 +626,8 @@ where
     let options = manage(&api, &runtime)
         .start_registration(authed.actor.user)
         .await?;
-    Ok(Json(CreationOptionsResponse { options }))
+    let connector = sign_options(&api.options_key, &options, api.now())?;
+    Ok(Json(CreationOptionsResponse { options, connector }))
 }
 
 /// `POST /kem/v1/account/passkeys`: the browser's answer, and the passkey's name.
@@ -578,6 +658,7 @@ where
         Some(prf) => Some(PrfWrap {
             wrapped_key: decode("prf.wrappedKey", &prf.wrapped_key)?,
             key_version: prf.key_version,
+            version: prf.wrap_version.unwrap_or(1),
         }),
         None => None,
     };
@@ -704,16 +785,20 @@ where
     // step on, since a session alone shouldn't give a passkey a way to open the vault. Only an
     // account with neither (its passkeys are all it has) stores a first copy without one, and that
     // is written only where there is none (one step with the check, see `set_first_wrap`).
-    let replaces = manage(&api, &runtime)
+    let held = manage(&api, &runtime)
         .list(authed.actor.user)
         .await?
-        .iter()
-        .any(|passkey| passkey.id == id && passkey.prf_wrap.is_some());
+        .into_iter()
+        .find(|passkey| passkey.id == id)
+        .and_then(|passkey| passkey.prf_wrap);
+    let replaces = held.is_some();
+    let replaces_old = held.is_some_and(|wrap| wrap.version < PrfWrap::VERSION);
     let on = methods_on(&api, authed.actor.user).await?;
     let proof_needed = replaces || has_password_or_step(&api, authed.actor.user, &on).await?;
     let wrap = PrfWrap {
         wrapped_key: decode("wrappedKey", &request.wrapped_key)?,
         key_version: request.key_version,
+        version: request.wrap_version.unwrap_or(1),
     };
     if !proof_needed {
         manage(&api, &runtime)
@@ -726,13 +811,16 @@ where
     manage(&api, &runtime)
         .check_wrap(authed.actor.user, id, &wrap)
         .await?;
-    let proof = request
-        .proof
-        .as_ref()
-        .filter(|proof| !proof.is_blank())
-        .ok_or(AppError::Invalid(
-            "a fresh proof is needed to store or replace the PRF copy of a passkey",
-        ))?;
+    let proof = request.proof.as_ref().filter(|proof| !proof.is_blank());
+    // The session this passkey just opened the vault in may move its copy to the current version:
+    // it held the PRF output a moment ago.
+    if proof.is_none() && replaces_old && signed_in_with(&api, &runtime, &authed, id).await? {
+        manage(&api, &runtime)
+            .set_wrap(authed.actor.user, id, wrap)
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let proof = proof.ok_or_else(proof_required)?;
     require_proof(
         &api,
         &authed,
@@ -770,7 +858,8 @@ where
     let options = security_keys(&api, &runtime)
         .start_registration(authed.actor.user)
         .await?;
-    Ok(Json(CreationOptionsResponse { options }))
+    let connector = sign_options(&api.options_key, &options, api.now())?;
+    Ok(Json(CreationOptionsResponse { options, connector }))
 }
 
 /// `POST /kem/v1/account/two-factor/webauthn/confirm`: the browser's answer; the method is on.
@@ -963,6 +1052,7 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the answer is looked at.
     let user = step.challenge_user(&challenge)?;
+    api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(&api, user, now).await?;
     let finished = step.verify(&challenge, &response, &proof.jkt).await;
@@ -1213,6 +1303,7 @@ fn doc_passkey_options() {}
         (status = 400, description = "`challenge-expired`: the options are too old, ask for new ones; `invalid-request`: not a challenge this server made, or one already used", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "The challenge, key, credential, signature or counter is wrong", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "A space the account belongs to requires single sign-on (`sso-required`)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1243,7 +1334,7 @@ fn doc_passkey_registration_options() {}
     request_body = RegisterPasskeyRequest,
     responses(
         (status = 201, description = "The passkey is registered", body = PasskeyDto),
-        (status = 400, description = "The answer wasn't accepted, no registration is in progress, the PRF copy doesn't fit, or the fresh `proof` (the master password while no second step is on, else a mailed code, a current code of the authenticator app, the recovery code, or `{\"webauthn\": ...}`) is missing or wrong. An account with nothing to prove with needs none for its first passkey, on a session signed in within 5 minutes: else `sign-in-again`", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The answer wasn't accepted, no registration is in progress, the PRF copy doesn't fit, or the fresh `proof` (the master password while no second step is on, else a mailed code, a current code of the authenticator app, the recovery code, or `{\"webauthn\": ...}`) is missing (a wrong one answers `403 proof-refused`). An account with nothing to prove with needs none for its first passkey, on a session signed in within 5 minutes: else `sign-in-again`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "The credential is registered already, or `key-version-stale`: the PRF copy is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -1270,7 +1361,7 @@ fn doc_passkey_rename() {}
     request_body = ProofRequest,
     responses(
         (status = 204, description = "Deleted, with its PRF copy of the root key"),
-        (status = 400, description = "No fresh proof, or a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "No fresh proof; a wrong one answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "No such passkey on this account", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`last-way-in`: deleting this passkey would leave an account without a password or confirmed single sign-on identity with no way to sign in", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1285,7 +1376,7 @@ fn doc_passkey_delete() {}
     request_body = SetPrfRequest,
     responses(
         (status = 204, description = "Stored"),
-        (status = 400, description = "Not 92 bytes, or there is no fresh proof (or a wrong one) where one is needed: always, when the passkey has a PRF copy already or the account has a master password or a second step on", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "Not 92 bytes, or there is no fresh proof where one is needed: always, when the passkey has a PRF copy already or the account has a master password or a second step on. A wrong proof answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "No such passkey on this account", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1309,7 +1400,7 @@ fn doc_key_enrol() {}
     request_body = SecurityKeyConfirmRequest,
     responses(
         (status = 200, description = "The key is registered and the method is on. The request carries a fresh `proof`: the master password while no second step is on, else a mailed code, a current code of the authenticator app, the recovery code, or the answer of a security key or passkey as `{\"webauthn\": ...}`", body = SecurityKeysResponse),
-        (status = 400, description = "The answer wasn't accepted, no registration is in progress, or the fresh proof is missing or wrong; or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The answer wasn't accepted, no registration is in progress, or the fresh proof is missing (a wrong one answers `403 proof-refused`); or `add-passkey-first`: the account has nothing to prove it with yet (no password, no second step, no passkey)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1370,6 +1461,7 @@ fn doc_key_step_options() {}
         (status = 400, description = "`challenge-expired`: the sign-in took too long, start again from the first step; `invalid-request`: not a challenge this server made", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong, repeated or stale answer: a wrong one uses its challenge up", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong answers", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -1405,6 +1497,7 @@ fn doc_key_step() {}
         PrfBody,
         SetPrfRequest,
         CreationOptionsResponse,
+        ConnectorOptions,
         PasskeyDto,
         PasskeyListResponse,
         RegisterPasskeyRequest,

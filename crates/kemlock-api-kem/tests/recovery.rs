@@ -197,14 +197,14 @@ async fn confirming_the_authenticator_makes_a_recovery_code_a_signed_in_device_c
     let by_code = recovery_code(&first, &session, Some(&code)).await;
     assert_eq!(
         by_code.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         by_code.json()
     );
     let replayed = recovery_code(&first, &session, Some(&totp_now(&rig.app, &secret))).await;
     assert_eq!(
         replayed.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replayed.json()
     );
@@ -362,7 +362,8 @@ async fn the_master_password_shows_the_recovery_code_and_makes_one_on_the_first_
     rig.app.clock.advance(Duration::minutes(2));
     let proof = password_proof(&device, &PASSWORD, false).await;
     let wrong = recovery_code_with(&device, &session, proof).await;
-    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.json());
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.json());
+    assert_eq!(wrong.problem(), "proof-refused");
     assert!(wrong.json().get("code").is_none());
 
     // A login state is good once: the same proof again is refused.
@@ -371,12 +372,7 @@ async fn the_master_password_shows_the_recovery_code_and_makes_one_on_the_first_
     let first = recovery_code_with(&device, &session, proof.clone()).await;
     assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
     let replay = recovery_code_with(&device, &session, proof).await;
-    assert_eq!(
-        replay.status,
-        StatusCode::BAD_REQUEST,
-        "{:?}",
-        replay.json()
-    );
+    assert_eq!(replay.status, StatusCode::FORBIDDEN, "{:?}", replay.json());
 
     // A body that mixes the kinds of proof is not read as either.
     let mixed = recovery_code_with(
@@ -443,6 +439,44 @@ async fn making_or_showing_the_recovery_code_mails_the_owner() {
     rig.app.clock.advance(Duration::minutes(2));
     let proof = password_proof(&device, &PASSWORD, false).await;
     let wrong = recovery_code_with(&device, &session, proof).await;
-    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
     assert_eq!(shown().len(), 2);
+}
+
+/// The apps and extensions already out don't know `proof-refused`: they send no
+/// `x-kemlock-answers` and are answered as before, refused all the same.
+#[tokio::test]
+async fn a_client_released_before_proof_refused_gets_the_answers_it_knows() {
+    let rig = rig();
+    let mut device = rig.device();
+    device.released = true;
+    let session = register_and_sign_in(&device, EMAIL).await;
+
+    // A wrong password.
+    let proof = password_proof(&device, &PASSWORD, false).await;
+    let wrong = recovery_code_with(&device, &session, proof).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.json());
+    assert_eq!(wrong.problem(), "unauthorized");
+    assert!(wrong.json().get("code").is_none());
+
+    // A wrong code.
+    rig.app.clock.advance(Duration::minutes(2));
+    let wrong = recovery_code_with(&device, &session, json!("000000")).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.json());
+    assert_eq!(wrong.problem(), "invalid-request");
+    assert!(wrong.json().get("code").is_none());
+
+    // A login state used before.
+    rig.app.clock.advance(Duration::minutes(2));
+    let proof = password_proof(&device, &PASSWORD, true).await;
+    let first = recovery_code_with(&device, &session, proof.clone()).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    let replay = recovery_code_with(&device, &session, proof).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay.json()
+    );
+    assert_eq!(replay.problem(), "invalid-request");
 }

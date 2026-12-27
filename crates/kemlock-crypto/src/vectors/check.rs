@@ -24,7 +24,7 @@ use crate::{
     opaque::{self, OpaqueServer},
     opaque2::{self, ClientLogin2, ClientRegistration2, Opaque2ServerSetup},
     owner::Owner,
-    password_wrap, prf_wrap, private_keys, rotation, seal, sealed_box, send,
+    password_wrap, prf_wrap, private_keys, rotation, seal, sealed_box, secret_key_copy, send,
     sig::{SigPublicKey, SigSigningKey, SigSuite},
     sig1::{self, context::BUNDLE, context::MANIFEST},
     sig2,
@@ -841,12 +841,12 @@ fn opaque_file(doc: &Value) {
         )
         .expect("client finish");
         assert_eq!(ke3, bytes(login, "ke3"));
-        assert_eq!(client_session, bytes(login, "client_session_key"));
+        assert_eq!(*client_session, bytes(login, "client_session_key"));
         assert_eq!(login_export.as_slice(), bytes(login, "export_key"));
         let server_session =
             OpaqueServer::login_finish_with(&context, &state, &ke3).expect("server finish");
         assert_eq!(server_session, bytes(login, "server_session_key"));
-        assert_eq!(client_session, server_session);
+        assert_eq!(*client_session, server_session);
 
         // A wrong password and a wrong context fail.
         let (wrong_client, _) = opaque::client_login_start_with(
@@ -2190,8 +2190,9 @@ fn two_skd_wrap_file<B: Backend>(doc: &Value) {
         let version = u32::try_from(int(case, "key_version")).expect("u32");
         let wrapped = bytes(case, "wrapped");
 
-        let auth =
-            password_wrap::auth_secret_v2_in::<B>(&password_key, &secret_key, &salt).expect("auth");
+        let auth: [u8; 32] =
+            *password_wrap::auth_secret_v2_in::<B>(&password_key, &secret_key, &salt)
+                .expect("auth");
         assert_eq!(auth.as_slice(), bytes(case, "auth_secret"), "{}", B::NAME);
 
         let key =
@@ -2252,8 +2253,9 @@ fn two_skd_opaque_file<B: Backend>(doc: &Value) {
             ClientSecretKey::parse_in::<B>(s(case, "secret_key_formatted")).expect("sk1");
         assert_eq!(sk_parsed.as_bytes(), &secret_key);
 
-        let auth_secret =
-            password_wrap::auth_secret_v2_in::<B>(&password_key, &secret_key, &salt).expect("auth");
+        let auth_secret: [u8; 32] =
+            *password_wrap::auth_secret_v2_in::<B>(&password_key, &secret_key, &salt)
+                .expect("auth");
         assert_eq!(auth_secret.as_slice(), bytes(case, "auth_secret"));
 
         let random = &case["random_inputs"];
@@ -2329,8 +2331,8 @@ fn two_skd_opaque_file<B: Backend>(doc: &Value) {
         // Wrong secret_key fails OPAQUE login
         let mut wrong_sk = secret_key;
         wrong_sk[0] ^= 1;
-        let wrong_auth =
-            password_wrap::auth_secret_v2_in::<B>(&password_key, &wrong_sk, &salt).expect("wrong");
+        let wrong_auth: [u8; 32] =
+            *password_wrap::auth_secret_v2_in::<B>(&password_key, &wrong_sk, &salt).expect("wrong");
         let (bad_client, bad_ke1) = opaque::client_login_start_with(
             &mut ScriptedRng::new(vec![
                 wide("blind_login"),
@@ -2532,8 +2534,9 @@ fn two_skd_wrap_v3_file<B: Backend>(doc: &Value) {
         let version = u32::try_from(int(case, "key_version")).expect("u32");
         let wrapped = bytes(case, "wrapped");
 
-        let auth =
-            password_wrap::auth_secret_v3_in::<B>(&password_key, &secret_key, &salt).expect("auth");
+        let auth: [u8; 32] =
+            *password_wrap::auth_secret_v3_in::<B>(&password_key, &secret_key, &salt)
+                .expect("auth");
         assert_eq!(auth.as_slice(), bytes(case, "auth_secret"), "{}", B::NAME);
 
         let key =
@@ -2634,8 +2637,9 @@ fn opaque2_file<B: Backend>(doc: &Value) {
             ClientSecretKeyV2::parse_in::<B>(s(case, "secret_key_formatted")).expect("sk2");
         assert_eq!(sk_parsed.as_bytes(), &secret_key);
 
-        let auth_secret =
-            password_wrap::auth_secret_v3_in::<B>(&password_key, &secret_key, &salt).expect("auth");
+        let auth_secret: [u8; 32] =
+            *password_wrap::auth_secret_v3_in::<B>(&password_key, &secret_key, &salt)
+                .expect("auth");
         assert_eq!(auth_secret.as_slice(), bytes(case, "auth_secret"));
 
         let reg = &case["registration"];
@@ -2720,7 +2724,7 @@ fn opaque2_file<B: Backend>(doc: &Value) {
         let srv_session =
             Opaque2ServerSetup::login_finish(&server_state, &client_mac).expect("srv fin");
         assert_eq!(srv_session.as_slice(), bytes(login, "server_session_key"));
-        assert_eq!(srv_session, client_session);
+        assert_eq!(srv_session, *client_session);
 
         // Wrong auth_secret fails client_login_finish
         let mut wrong_auth = auth_secret;
@@ -2757,7 +2761,7 @@ fn opaque2_file<B: Backend>(doc: &Value) {
         assert_eq!(live_exp.as_slice(), bytes(login, "export_key"));
         let live_srv_sess =
             Opaque2ServerSetup::login_finish(&live_srv_state, &live_mac).expect("live srv");
-        assert_eq!(live_sess, live_srv_sess);
+        assert_eq!(*live_sess, live_srv_sess);
 
         let account: [u8; 16] = arr(case, "account_id");
         let version = u32::try_from(int(case, "key_version")).expect("u32");
@@ -2771,6 +2775,257 @@ fn opaque2_file<B: Backend>(doc: &Value) {
         )
         .expect("open v3 root");
         assert_eq!(opened_root.as_bytes().as_slice(), bytes(case, "root_key"));
+    }
+}
+
+fn prf_wrap_v2_file<B: Backend>(doc: &Value) {
+    for case in cases(doc) {
+        let name = s(case, "name");
+        let prf_output: [u8; 32] = arr(case, "prf_output");
+        let secret_key: [u8; 32] = arr(case, "secret_key");
+        let credential = bytes(case, "credential_id");
+        let account: [u8; 16] = arr(case, "account_id");
+        let root: [u8; 64] = arr(case, "root_key");
+        let version = u32::try_from(int(case, "key_version")).expect("u32");
+        let wrapped = bytes(case, "wrapped");
+        assert_eq!(wrapped.len(), prf_wrap::WRAPPED_LEN);
+        assert_eq!(
+            B::sha256(b"kemlock/v1/prf-salt").as_slice(),
+            bytes(case, "prf_salt"),
+            "{name}"
+        );
+
+        let mut ikm = prf_output.to_vec();
+        ikm.extend_from_slice(&secret_key);
+        let mut info = b"kemlock/v2/prf-wrap".to_vec();
+        lp(&mut info, &credential).expect("lp");
+        let mut wrap_key = [0u8; 32];
+        B::hkdf_sha256(&ikm, None, &info, &mut wrap_key).expect("hkdf");
+        assert_eq!(
+            wrap_key.as_slice(),
+            bytes(case, "wrap_key"),
+            "{} {name}",
+            B::NAME
+        );
+
+        let mut aad = b"kemlock/v2/root-wrap/prf".to_vec();
+        aad.extend_from_slice(&account);
+        aad.extend_from_slice(&version.to_be_bytes());
+        lp(&mut aad, &credential).expect("lp");
+        assert_eq!(aad, bytes(case, "aad"), "{name}");
+
+        let nonce: [u8; 12] = wrapped[..12].try_into().expect("nonce");
+        assert_eq!(
+            B::aes256gcm_open(&wrap_key, &nonce, &aad, &wrapped[12..]).expect("open"),
+            root,
+            "{} {name}",
+            B::NAME
+        );
+        assert_eq!(
+            B::aes256gcm_seal(&wrap_key, &nonce, &aad, &root).expect("seal"),
+            wrapped[12..]
+        );
+
+        let sk = ClientSecretKeyV2::from_bytes(&secret_key);
+        let opened =
+            prf_wrap::open_v2_in::<B>(&prf_output, &sk, &credential, &wrapped, &account, version)
+                .expect("open");
+        assert_eq!(opened.as_bytes(), &root, "{name}");
+        let other = ClientSecretKeyV2::from_bytes(&[0x5a; 32]);
+        assert!(
+            prf_wrap::open_v2_in::<B>(
+                &prf_output,
+                &other,
+                &credential,
+                &wrapped,
+                &account,
+                version
+            )
+            .is_err(),
+            "{name}: another Secret Key"
+        );
+        // The PRF output alone, as version 1 used it, opens nothing.
+        assert!(
+            prf_wrap::open_in::<B>(&prf_output, &credential, &wrapped, &account, version).is_err(),
+            "{name}: as version 1"
+        );
+    }
+}
+
+fn secret_key_copy_file<B: Backend>(doc: &Value) {
+    for case in cases(doc) {
+        let name = s(case, "name");
+        let root_key: [u8; 64] = arr(case, "root_key");
+        let account: [u8; 16] = arr(case, "account_id");
+        let secret_key: [u8; 32] = arr(case, "secret_key");
+        let version = u32::try_from(int(case, "key_version")).expect("u32");
+        let sealed = bytes(case, "sealed_secret_key");
+        assert_eq!(sealed.len(), 60, "{name}");
+
+        let mut user_key = [0u8; 32];
+        B::hkdf_sha256(&root_key, None, b"kemlock/v1/user", &mut user_key).expect("hkdf");
+        assert_eq!(user_key.as_slice(), bytes(case, "user_key"), "{name}");
+        let mut child_key = [0u8; 32];
+        B::hkdf_sha256(&user_key, None, b"kemlock/v1/secret-key", &mut child_key).expect("hkdf");
+        assert_eq!(child_key.as_slice(), bytes(case, "child_key"), "{name}");
+
+        let mut aad = b"kemlock/v1/secret-key".to_vec();
+        aad.extend_from_slice(&account);
+        aad.extend_from_slice(&version.to_be_bytes());
+        assert_eq!(aad, bytes(case, "aad"), "{name}");
+
+        let nonce: [u8; 12] = sealed[..12].try_into().expect("nonce");
+        assert_eq!(
+            B::aes256gcm_open(&child_key, &nonce, &aad, &sealed[12..]).expect("open"),
+            secret_key,
+            "{} {name}",
+            B::NAME
+        );
+        assert_eq!(
+            B::aes256gcm_seal(&child_key, &nonce, &aad, &secret_key).expect("seal"),
+            sealed[12..]
+        );
+
+        let root = RootKey::from_bytes(&root_key);
+        let opened =
+            secret_key_copy::open_in::<B>(&root, &sealed, &account, version).expect("open");
+        assert_eq!(opened.as_bytes(), &secret_key, "{name}");
+        assert_eq!(
+            opened.format_in::<B>(),
+            s(case, "secret_key_text"),
+            "{name}"
+        );
+        assert!(
+            secret_key_copy::open_in::<B>(&root, &sealed, &account, version + 1).is_err(),
+            "{name}"
+        );
+        assert!(
+            secret_key_copy::open_in::<B>(&root, &flip(sealed.clone(), 20), &account, version)
+                .is_err(),
+            "{name}"
+        );
+    }
+}
+
+fn send_v2_file<B: Backend>(doc: &Value) {
+    for case in cases(doc) {
+        let name = s(case, "name");
+        let kind = send::Kind::parse(s(case, "kind")).expect("a known kind");
+        let id: [u8; 16] = arr(case, "send_id");
+        let link_key = SecretKey::from_bytes(&arr(case, "link_key"));
+        let wrap_key = SecretKey::from_bytes(&arr(case, "wrap_key"));
+        let version = u32::try_from(int(case, "key_version")).expect("u32");
+        assert_eq!(s(case, "access_id"), b64url(&id), "{name}");
+        // The link says the format itself.
+        assert_eq!(
+            s(case, "link"),
+            format!(
+                "https://example.org/#/send/{}/{}/2",
+                b64url(&id),
+                b64url(link_key.as_bytes())
+            ),
+            "{name}"
+        );
+        let mut proof_info = b"kemlock/v1/send-proof".to_vec();
+        proof_info.extend_from_slice(&id);
+        let mut salt = [0u8; 16];
+        B::hkdf_sha256(link_key.as_bytes(), None, &proof_info, &mut salt).expect("hkdf");
+        assert_eq!(salt.as_slice(), bytes(case, "proof_salt"), "{name}");
+
+        let password_key: [u8; 32] = arr(case, "password_key");
+        let nfc = s(case, "password_nfc").as_bytes();
+        let hashed = argon2id::master_key(nfc, &salt, 19456, 2, 1).expect("argon2");
+        assert_eq!(*hashed, password_key, "{name}: Argon2id");
+        let derived = send::password_proof_in::<B>(&link_key, &id, s(case, "password"))
+            .expect("password key");
+        assert_eq!(*derived, password_key, "{name}");
+        let composed = send::password_proof_in::<B>(&link_key, &id, s(case, "password_nfc"))
+            .expect("password key");
+        assert_eq!(*composed, password_key, "{name}: NFC");
+
+        let mut proof = [0u8; 32];
+        B::hkdf_sha256(&password_key, None, b"kemlock/v2/send-proof", &mut proof).expect("hkdf");
+        assert_eq!(proof.as_slice(), bytes(case, "proof"), "{name}");
+        assert_ne!(proof, password_key, "{name}: the server is not given P");
+
+        let mut ikm = link_key.as_bytes().to_vec();
+        ikm.extend_from_slice(&password_key);
+        let mut payload_key = [0u8; 32];
+        B::hkdf_sha256(&ikm, None, b"kemlock/v2/send-payload", &mut payload_key).expect("hkdf");
+        assert_eq!(payload_key.as_slice(), bytes(case, "payload_key"), "{name}");
+
+        let kind_text = kind.as_str().as_bytes();
+        let mut aad = b"kemlock/v2/send-payload".to_vec();
+        aad.extend_from_slice(&id);
+        aad.extend_from_slice(&u32::try_from(kind_text.len()).expect("short").to_be_bytes());
+        aad.extend_from_slice(kind_text);
+        assert_eq!(aad, bytes(case, "payload_aad"), "{name}");
+
+        let json = s(case, "payload_json").as_bytes();
+        let payload = bytes(case, "payload");
+        let nonce: [u8; 12] = payload[..12].try_into().expect("nonce");
+        assert_eq!(
+            B::aes256gcm_open(&payload_key, &nonce, &aad, &payload[12..]).expect("open"),
+            json,
+            "{} {name}",
+            B::NAME
+        );
+        assert_eq!(
+            B::aes256gcm_seal(&payload_key, &nonce, &aad, json).expect("seal"),
+            payload[12..]
+        );
+        let opened = send::open_payload_v2_in::<B>(&link_key, &password_key, &id, kind, &payload)
+            .expect("payload");
+        assert_eq!(opened.as_slice(), json, "{name}");
+
+        // Neither the link alone, nor another password, nor format 1 opens it.
+        assert!(send::open_payload_in::<B>(&link_key, &id, kind, &payload).is_err());
+        assert!(
+            send::open_payload_v2_in::<B>(&link_key, &[0x5a; 32], &id, kind, &payload).is_err(),
+            "{name}"
+        );
+
+        let mut meta_info = b"kemlock/v1/send-meta".to_vec();
+        meta_info.extend_from_slice(&id);
+        meta_info.extend_from_slice(&version.to_be_bytes());
+        let mut meta_key = [0u8; 32];
+        B::hkdf_sha256(wrap_key.as_bytes(), None, &meta_info, &mut meta_key).expect("hkdf");
+        assert_eq!(meta_key.as_slice(), bytes(case, "meta_key"), "{name}");
+        let mut meta_aad = b"kemlock/v1/send-meta".to_vec();
+        meta_aad.extend_from_slice(&id);
+        meta_aad.extend_from_slice(&u32::try_from(kind_text.len()).expect("short").to_be_bytes());
+        meta_aad.extend_from_slice(kind_text);
+        assert_eq!(meta_aad, bytes(case, "meta_aad"), "{name}");
+        let mut key_aad = b"kemlock/v1/send-key".to_vec();
+        key_aad.extend_from_slice(&id);
+        key_aad.extend_from_slice(&version.to_be_bytes());
+        assert_eq!(key_aad, bytes(case, "key_aad"), "{name}");
+
+        let meta = bytes(case, "meta");
+        let nonce: [u8; 12] = meta[..12].try_into().expect("nonce");
+        assert_eq!(
+            B::aes256gcm_open(&meta_key, &nonce, &meta_aad, &meta[12..]).expect("open"),
+            s(case, "meta_json").as_bytes(),
+            "{name}"
+        );
+        let opened = send::open_meta_in::<B>(&wrap_key, &id, version, kind, &meta).expect("meta");
+        assert_eq!(opened.as_slice(), s(case, "meta_json").as_bytes(), "{name}");
+        let sealed_key = bytes(case, "sealed_key");
+        let (unwrapped, named) =
+            send::unwrap_link_key_in::<B>(&wrap_key, &sealed_key, &id).expect("sealed key");
+        assert_eq!(unwrapped.as_bytes(), link_key.as_bytes(), "{name}");
+        assert_eq!(named, version, "{name}");
+
+        if kind == send::Kind::File {
+            let plain = bytes(case, "file_plain");
+            let file = bytes(case, "file");
+            let key = SecretKey::from_bytes(&payload_key);
+            assert_eq!(
+                kma1::open_in::<B>(&key, &file).expect("file").as_slice(),
+                plain.as_slice(),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -2811,6 +3066,9 @@ pub(crate) fn check_on<B: Backend>(name: &str, doc: &Value) {
         "sk2" => sk2_file::<B>(doc),
         "2skd-wrap-v3" => two_skd_wrap_v3_file::<B>(doc),
         "opaque2" => opaque2_file::<B>(doc),
+        "prf-wrap-v2" => prf_wrap_v2_file::<B>(doc),
+        "secret-key-copy" => secret_key_copy_file::<B>(doc),
+        "send-v2" => send_v2_file::<B>(doc),
         "argon2id" | "opaque" => {}
         other => panic!("no check for {other}"),
     }

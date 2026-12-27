@@ -4,8 +4,9 @@
 //! The server's request layer wraps each request in [`with_request_ip`]; `SqlStore`'s `EventLog`
 //! reads [`request_ip`] when it writes an event and stores the address through the privacy port,
 //! which cuts it to its /24 or /48 (and keeps the whole one only while the admin's retention
-//! settings keep full addresses). Work that outlives the request, or runs on a task of its own, has
-//! no address: its events are written without one.
+//! settings keep full addresses). Work on a task of its own has no address, and its events are
+//! written without one, unless whoever spawned it took the address along, as the server does for
+//! the part of a request that runs to its end on one.
 
 use std::future::Future;
 use std::net::IpAddr;

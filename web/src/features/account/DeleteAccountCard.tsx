@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import { reveal } from '@/ui/reveal';
@@ -112,15 +114,18 @@ export function DeleteAccountCard({
             <TextInput label={t('security.delete.password')} type="password" value={password} onChange={setPassword} required placeholder={t('ph.masterPassword')} />
           )}
           {usesSecretKey && !passwordless ? (
-            <TextInput
-              label={t('password.secretKeyLabel')}
-              hint={t('password.secretKeyHint')}
-              value={secretKey}
-              onChange={setSecretKey}
-              mono
-              required
-              placeholder={t('ph.secretKey')}
-            />
+            <>
+              <TextInput
+                label={t('password.secretKeyLabel')}
+                hint={t('password.secretKeyHint')}
+                value={secretKey}
+                onChange={setSecretKey}
+                mono
+                required
+                placeholder={t('ph.secretKey')}
+              />
+              <SharedComputerCheck email={email} />
+            </>
           ) : null}
           {mails ? (
             <>

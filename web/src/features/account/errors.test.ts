@@ -25,6 +25,16 @@ describe('the words for a refused account change', () => {
   });
 });
 
+describe('a change that wants a fresh proof or a recent sign-in', () => {
+  it('says so on every screen, and never speaks of adding a passkey', () => {
+    for (const describeIt of [describeAccountError, describeKitError]) {
+      expect(describeIt(refused('proof-required'))).toEqual({ id: 'security.proofRequired' });
+      expect(describeIt(refused('sign-in-again'))).toEqual({ id: 'security.signInAgainFirst' });
+      expect(describeIt(refused('proof-refused'))).toEqual({ id: 'security.proofRefused' });
+    }
+  });
+});
+
 describe('a refused proof of a second step', () => {
   const invalid = (detail: string) =>
     new ApiError(400, { type: 'urn:kemlock:problem:invalid-request', title: 'x', status: 400, detail } as never);

@@ -5,7 +5,15 @@
 import { decodeB64 } from '@/lib/b64url';
 import { setStranded } from '@/lib/stranded';
 import type { CryptoPort } from '@/crypto-port';
-import { localReady, OtherAccountError, resealAgain, setKeyWatch, setResealFinisher } from '@/local/gate';
+import {
+  checkKeys,
+  clearStanding,
+  localReady,
+  OtherAccountError,
+  resealAgain,
+  setKeyWatch,
+  setResealFinisher,
+} from '@/local/gate';
 import { resealJournal } from '@/local/resealJournal';
 import { keepRootSealed, type PersistenceDeps } from './persistence';
 
@@ -78,10 +86,15 @@ export function wireKeys(deps: KeyWiringDeps): () => void {
     const now = session.getState();
     const opened = now.status === 'unlocked' && status !== 'unlocked';
     status = now.status;
+    if (now.status !== 'unlocked') clearStanding();
     const account = now.userId;
     if (!opened || !account) return;
     resealAgain();
-    void localReady(account).catch(() => undefined);
+    // The keys are looked at before anything of the vault is shown, then what was cut short is
+    // finished.
+    void checkKeys(account)
+      .then(() => localReady(account))
+      .catch(() => undefined);
   });
 
   return () => {

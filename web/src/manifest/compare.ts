@@ -49,10 +49,19 @@ export interface Served {
    * one the server or an app that can't sign made.
    */
   signed?: boolean;
+  /**
+   * Signed by a writer who may write it no more: like an unsigned copy, only a list vouches for it
+   * to a browser that hasn't accepted it.
+   */
+  former?: boolean;
   /** Signed by this account, on whichever device: its own to list when no manifest does. */
   mine?: boolean;
+  /** Who signed this copy, where the signature verified. */
+  writer?: string;
   /** For an item of a space: its collection and the key version it was served under. */
   collection?: string;
+  /** Of a copy not taken in: the collection the one accepted here sits in, where it is another. */
+  from?: string;
   keyVersion?: number;
   /** The copy taken in before this newer one, which is held: it stays the one listed. */
   kept?: { revision: number; hash: string };
@@ -286,7 +295,9 @@ export function mergeEntries(
     const listed = byId.get(id);
     const seen = deleted[id];
     if (item.deleted) {
-      if (!item.own && !item.signed && !listed?.deleted) continue;
+      // A deletion this device accepted stays accepted, and is listed again where a list left it out.
+      const accepted = listed === undefined && seen?.revision === item.revision && remembered(id);
+      if (!item.own && !item.signed && !listed?.deleted && !accepted) continue;
     } else {
       if (!item.opened && !item.own && !(unopened && item.signed && !listed)) continue;
       if (seen && !afterDeletion(item, listed, seen)) continue;

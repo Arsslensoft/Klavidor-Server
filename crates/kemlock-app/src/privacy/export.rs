@@ -14,13 +14,56 @@ use super::ports::{AccountData, PrivacyLog};
 use crate::b64url;
 use crate::error::AppError;
 use crate::ports::{Clock, Event, UserRepo};
-use kemlock_domain::UserId;
+use kemlock_domain::{Item, UserId};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// The format name inside the document, for whoever reads it later.
 pub const EXPORT_FORMAT: &str = "kemlock-account-export/1";
+
+const VAULT_NOTE: &str =
+    "Items are sealed on your devices; the server holds only this ciphertext and cannot read it.";
+
+/// The closing of an export written piece by piece, after its last vault item.
+pub const EXPORT_CLOSING: &str = "]}}";
+
+/// One vault item as the export lists it.
+pub fn export_item(item: &Item) -> Value {
+    json!({
+        "id": item.id.to_string(),
+        "kind": item.kind.as_str(),
+        "format": item.format.as_str(),
+        "revision": item.revision.0,
+        "keyVersion": item.key_version,
+        "ciphertext": item.ciphertext.as_deref().map(b64url::encode),
+        "itemKey": item.item_key.as_deref().map(b64url::encode),
+        "deletedAt": iso_opt(item.deleted_at),
+        "updatedAt": iso(item.updated_at),
+    })
+}
+
+/// Everything of an export but the vault's items, which [`AccountData::vault_page`] gives a few at
+/// a time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportHead {
+    document: Value,
+    pub file_name: String,
+}
+
+impl ExportHead {
+    /// The document's text up to its first vault item. The items follow, each the text of an
+    /// [`export_item`], with commas between them, then [`EXPORT_CLOSING`].
+    pub fn opening(&self) -> String {
+        let mut text = self.document.to_string();
+        // The document is an object with fields: the vault goes in before its closing brace.
+        text.pop();
+        text.push_str(",\"vault\":{\"note\":");
+        text.push_str(&Value::from(VAULT_NOTE).to_string());
+        text.push_str(",\"items\":[");
+        text
+    }
+}
 
 /// The export document and a file name to offer it under.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,18 +96,40 @@ pub struct ExportAccount<U, D, L, C> {
 }
 
 impl<U: UserRepo, D: AccountData, L: PrivacyLog, C: Clock> ExportAccount<U, D, L, C> {
-    /// Collects the record of `user`. `requested_by` is the account itself or the admin acting on
-    /// its request; either way the export is written to the event log.
+    /// Collects the record of `user`, the whole vault with it. `requested_by` is the account
+    /// itself or the admin acting on its request; either way the export is written to the event
+    /// log.
     pub async fn execute(
         &self,
         user: UserId,
         requested_by: Requester,
     ) -> Result<AccountExport, AppError> {
+        let ExportHead {
+            mut document,
+            file_name,
+        } = self.begin(user, requested_by).await?;
+        let vault = self.data.vault(user).await?;
+        document["vault"] = json!({
+            "note": VAULT_NOTE,
+            "items": vault.iter().map(export_item).collect::<Vec<_>>(),
+        });
+        Ok(AccountExport {
+            document,
+            file_name,
+        })
+    }
+
+    /// [`execute`](ExportAccount::execute) without the vault's items, for a caller that writes
+    /// them a few at a time.
+    pub async fn begin(
+        &self,
+        user: UserId,
+        requested_by: Requester,
+    ) -> Result<ExportHead, AppError> {
         let account = self.users.by_id(user).await?.ok_or(AppError::NotFound)?;
         let now = self.clock.now();
 
         let devices = self.data.devices(user).await?;
-        let vault = self.data.vault(user).await?;
         let memberships = self.data.memberships(user).await?;
         let two_factor = self.data.two_factor(user).await?;
         let events = self.log.events_of(user).await?;
@@ -128,20 +193,6 @@ impl<U: UserRepo, D: AccountData, L: PrivacyLog, C: Clock> ExportAccount<U, D, L
                 "keyVersion": m.key_version,
                 "sealedSpaceKey": m.sealed_space_key.as_deref().map(b64url::encode),
             })).collect::<Vec<_>>(),
-            "vault": {
-                "note": "Items are sealed on your devices; the server holds only this ciphertext and cannot read it.",
-                "items": vault.iter().map(|i| json!({
-                    "id": i.id.to_string(),
-                    "kind": i.kind.as_str(),
-                    "format": i.format.as_str(),
-                    "revision": i.revision.0,
-                    "keyVersion": i.key_version,
-                    "ciphertext": i.ciphertext.as_deref().map(b64url::encode),
-                    "itemKey": i.item_key.as_deref().map(b64url::encode),
-                    "deletedAt": iso_opt(i.deleted_at),
-                    "updatedAt": iso(i.updated_at),
-                })).collect::<Vec<_>>(),
-            },
         });
 
         let (actor, target) = match requested_by {
@@ -162,7 +213,7 @@ impl<U: UserRepo, D: AccountData, L: PrivacyLog, C: Clock> ExportAccount<U, D, L
             tracing::warn!(error = %e, "couldn't record an account export");
         }
 
-        Ok(AccountExport {
+        Ok(ExportHead {
             document,
             file_name: format!(
                 "kemlock-account-{}-{:04}{:02}{:02}.json",

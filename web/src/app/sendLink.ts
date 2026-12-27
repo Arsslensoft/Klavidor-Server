@@ -1,4 +1,4 @@
-// A Send's link, `/#/send/<accessId>/<key>`, carries the key that opens the Send in its fragment. A
+// A Send's link, `/#/send/<accessId>/<key>[/2]`, carries the key that opens the Send in its fragment. A
 // fragment stays in the address bar and in this tab's history entry, so the page takes the link out of
 // the address as soon as it has read it, and holds it here, in memory, for the page that opens the
 // Send. The address is left as the page's own, with no fragment. `replaceState` changes the tab's

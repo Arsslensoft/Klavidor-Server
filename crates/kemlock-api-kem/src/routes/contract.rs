@@ -91,6 +91,9 @@ pub(crate) struct DeviceListEntry {
     pub(crate) trusted: bool,
     /// When the device made that copy; absent when it holds none.
     pub(crate) trusted_since: Option<String>,
+    /// The device that approved this one's sign-in; absent when none did, or it is signed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approved_by: Option<Uuid>,
 }
 
 impl DeviceListEntry {
@@ -104,6 +107,7 @@ impl DeviceListEntry {
             current: e.current,
             trusted: e.trusted,
             trusted_since: e.trusted_since.and_then(rfc3339),
+            approved_by: e.approved_by.map(|device| device.0),
         }
     }
 }
@@ -128,6 +132,9 @@ pub(crate) struct AccountKeysResponse {
     pub(crate) bundle_signature: String,
     /// The exchange and signing private keys sealed under the user key, base64url.
     pub(crate) sealed_private_keys: String,
+    /// The Secret Key sealed under the user key for the person's other devices, when one is stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sealed_secret_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -238,6 +245,8 @@ where
         State(api): State<Self>,
         authed: Authed,
     ) -> Result<Json<AccountKeysResponse>, Problem> {
+        // Read once a change of the keys that is still running has ended.
+        api.settled(authed.actor.user).await?;
         let keys = api.account_keys().execute(authed.actor.user).await?;
         Ok(Json(AccountKeysResponse {
             key_version: keys.key_version,
@@ -246,6 +255,7 @@ where
             public_bundle: b64url::encode(&keys.public_bundle),
             bundle_signature: b64url::encode(&keys.bundle_signature),
             sealed_private_keys: b64url::encode(&keys.sealed_private_keys),
+            sealed_secret_key: keys.sealed_secret_key.map(|copy| b64url::encode(&copy)),
         }))
     }
 
@@ -258,20 +268,31 @@ where
     ) -> Result<Json<EnrolKeysResponse>, Problem> {
         guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
         let request: EnrolKeysRequest = body.json()?;
-        let key_version = api
-            .enrol_keys()
-            .execute(
-                &authed.actor,
-                EnrolKeysInput {
-                    public_bundle: decode("publicBundle", &request.public_bundle)?,
-                    bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
-                    sealed_private_keys: decode("sealedPrivateKeys", &request.sealed_private_keys)?,
-                    device_copy: decode("deviceCopy.wrappedKey", &request.device_copy.wrapped_key)?,
-                    protection: request.device_copy.protection,
-                },
-            )
-            .await?;
-        Ok(Json(EnrolKeysResponse { key_version }))
+        // Runs to its end, whatever becomes of the request.
+        api.clone()
+            .writing_keys(authed.actor.user, "key enrolment", async move {
+                let key_version = api
+                    .enrol_keys()
+                    .execute(
+                        &authed.actor,
+                        EnrolKeysInput {
+                            public_bundle: decode("publicBundle", &request.public_bundle)?,
+                            bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
+                            sealed_private_keys: decode(
+                                "sealedPrivateKeys",
+                                &request.sealed_private_keys,
+                            )?,
+                            device_copy: decode(
+                                "deviceCopy.wrappedKey",
+                                &request.device_copy.wrapped_key,
+                            )?,
+                            protection: request.device_copy.protection,
+                        },
+                    )
+                    .await?;
+                Ok::<_, Problem>(Json(EnrolKeysResponse { key_version }))
+            })
+            .await
     }
 }
 
@@ -341,6 +362,7 @@ fn doc_devices_list() {}
     responses(
         (status = 200, description = "The account's wrapped and public key material", body = AccountKeysResponse),
         (status = 404, description = "The account has no Klavidor keys yet", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

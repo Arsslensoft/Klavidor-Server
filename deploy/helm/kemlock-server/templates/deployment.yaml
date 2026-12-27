@@ -1,4 +1,5 @@
 {{- include "kemlock.validate" . -}}
+{{- $strategy := .Values.strategy | default (dict "type" "Recreate") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,17 +8,8 @@ metadata:
     {{- include "kemlock.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  {{- if eq (int .Values.replicaCount) 1 }}
-  # One writer on a ReadWriteOnce volume: stop the old pod before starting the new one.
   strategy:
-    type: Recreate
-  {{- else }}
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
-  {{- end }}
+    {{- toYaml $strategy | nindent 4 }}
   selector:
     matchLabels:
       {{- include "kemlock.selectorLabels" . | nindent 6 }}
@@ -74,9 +66,13 @@ spec:
               value: {{ .Values.logFormat | quote }}
             {{- /* Behind an ingress controller every client would look like the controller, so one
                    rate-limit budget and one connection allowance would be shared by all. With the
-                   ingress on, the header and the private ranges are trusted unless set. */}}
+                   ingress on, its header is read, from the controller's own network only: a pod
+                   that reaches the service directly can't name any address as its own. */}}
             {{- $header := .Values.ipHeader | default (ternary "X-Forwarded-For" "" .Values.ingress.enabled) }}
-            {{- $proxies := .Values.trustedProxies | default (ternary (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "fc00::/7") (list) .Values.ingress.enabled) }}
+            {{- $proxies := .Values.trustedProxies }}
+            {{- if and .Values.ingress.enabled (not $proxies) }}
+            {{- fail "with ingress.enabled, set trustedProxies to the network of your ingress controller's pods, such as --set 'trustedProxies={10.244.0.0/16}' (kubectl get pods -A -o wide shows their addresses)" }}
+            {{- end }}
             {{- if and $header (not $proxies) }}
             {{- fail "ipHeader is set but trustedProxies is empty: the header is believed only from the proxies listed there" }}
             {{- end }}
@@ -96,11 +92,8 @@ spec:
                   key: {{ .Values.database.existingSecretKey }}
             {{- end }}
             {{- if .Values.serverKey.existingSecret }}
-            - name: KEMLOCK_SERVER_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.serverKey.existingSecret }}
-                  key: {{ .Values.serverKey.existingSecretKey }}
+            - name: KEMLOCK_SERVER_KEY_FILE
+              value: /run/server-key/server.key
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -127,6 +120,11 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.serverKey.existingSecret }}
+            - name: server-key
+              mountPath: /run/server-key
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -139,6 +137,15 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 64Mi
+        {{- if .Values.serverKey.existingSecret }}
+        - name: server-key
+          secret:
+            secretName: {{ .Values.serverKey.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.serverKey.existingSecretKey }}
+                path: server.key
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

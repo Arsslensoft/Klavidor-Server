@@ -13,6 +13,7 @@ import '@/styles/lists.css';
 import { useHidesSecrets, useListedVault } from './hooks';
 import { ManifestNotice } from './ManifestNotice';
 import { UnlistedNotice } from './UnlistedNotice';
+import { NotKeptNotice } from './NotKeptNotice';
 import { RowCopy } from './ItemCopy';
 import { detailParts } from './itemDetails';
 import { type KeyFacts, useKeyFacts } from './keyFacts';
@@ -286,6 +287,7 @@ export default function Main() {
     <>
       <ManifestNotice />
       <UnlistedNotice />
+      <NotKeptNotice />
       <ItemListView
         kind={kind}
         vault={vault}

@@ -15,6 +15,8 @@ import type {
   KitPieceRead,
   KitProblem,
   OpaqueStateHandle,
+  ChainRekeyed,
+  PreviousKeys,
   SecretKeyProblem,
 } from '@/crypto/types';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
@@ -36,6 +38,8 @@ export interface NewAccountKeys {
   bundleSignature: Uint8Array;
   sealedPrivateKeys: Uint8Array;
   wrappedRootKey: Uint8Array;
+  /** An account made with a Secret Key: its copy of the key for the server. */
+  sealedSecretKey?: Uint8Array;
 }
 
 export interface SealInput {
@@ -150,12 +154,6 @@ export interface CryptoPort {
     masterKey: Uint8Array,
     response: Uint8Array,
   ): Promise<{ finalization: Uint8Array; exportKey: Uint8Array }>;
-  /** Makes the root key and the key bundle for a new account. */
-  newAccount(
-    accountId: string,
-    masterKey: Uint8Array,
-    exportKey: Uint8Array,
-  ): Promise<NewAccountKeys>;
   /**
    * Wraps the open account's root key under a new master key and OPAQUE export key (both made for
    * the new password, or the new address), for a change of either: the 92-byte wrap the server
@@ -174,30 +172,31 @@ export interface CryptoPort {
     exportKey: Uint8Array,
     options?: { keyVersion?: number; sealedPrivateKeys?: Uint8Array },
   ): Promise<void>;
-  /** Generates a 128-bit `sk1` Secret Key in the worker (`{handle, formatted}`). */
-  secretKeyGenerate(): Promise<{ handle: Uint8Array; formatted: string }>;
-  /** Checks a typed `KL1-...` Secret Key locally without storing it. */
-  secretKeyCheck(text: string): Promise<{ problem?: SecretKeyProblem }>;
-  /** Imports a typed `KL1-...` Secret Key into a worker handle. */
-  secretKeyImport(text: string): Promise<Uint8Array>;
-  /** Derives the 32-byte `v2` (2SKD) OPAQUE authentication secret in the worker. */
-  derive2skdAuthSecret(
+  /** Generates a 256-bit `sk2` Secret Key in the worker (`{handle, formatted}`). */
+  secretKeyV2Generate(): Promise<{ handle: Uint8Array; formatted: string }>;
+  /** Checks a typed `KL2-...` Secret Key locally without storing it. */
+  secretKeyV2Check(text: string): Promise<{ problem?: SecretKeyProblem }>;
+  /** Imports a typed `KL2-...` Secret Key into a worker handle. */
+  secretKeyV2Import(text: string): Promise<Uint8Array>;
+  /** Derives the 32-byte `v3` OPAQUE authentication secret in the worker. */
+  derive2skdAuthSecretV3(
     passwordKey: Uint8Array,
     secretKey: Uint8Array,
     salt: Uint8Array,
   ): Promise<Uint8Array>;
-  newAccountV2(
+  /** `newAccount` with the root key under the password and the Secret Key. */
+  newAccountSk2(
     accountId: string,
     passwordKey: Uint8Array,
     secretKey: Uint8Array,
     exportKey: Uint8Array,
   ): Promise<NewAccountKeys>;
-  rewrapRootV2(
+  rewrapRootV3(
     passwordKey: Uint8Array,
     secretKey: Uint8Array,
     exportKey: Uint8Array,
   ): Promise<Uint8Array>;
-  unlockV2(
+  unlockV3(
     accountId: string,
     wrappedRootKey: Uint8Array,
     passwordKey: Uint8Array,
@@ -205,6 +204,25 @@ export interface CryptoPort {
     exportKey: Uint8Array,
     options?: { keyVersion?: number; sealedPrivateKeys?: Uint8Array },
   ): Promise<void>;
+  /** The open account's copy of the Secret Key for the server (`sealedSecretKey`, 60 bytes). */
+  sealSecretKey(secretKey: Uint8Array): Promise<{ sealed: Uint8Array; keyVersion: number }>;
+  /** Opens a `sealedSecretKey` with the open account's keys; rejects what does not open. */
+  openSecretKey(sealed: Uint8Array): Promise<{ formatted: string }>;
+  /** `prfWrapRoot`, version 2: the wrap key takes the PRF output and the Secret Key. */
+  prfWrapRootV2(
+    prfOutput: Uint8Array,
+    credentialId: Uint8Array,
+    secretKey: Uint8Array,
+  ): Promise<{ wrappedKey: Uint8Array; keyVersion: number }>;
+  /** `prfOpenRoot` for a version 2 wrap. */
+  prfOpenRootV2(
+    prfOutput: Uint8Array,
+    credentialId: Uint8Array,
+    secretKey: Uint8Array,
+    accountId: string,
+    keyVersion: number,
+    wrapped: Uint8Array,
+  ): Promise<Uint8Array>;
   sealItem(input: SealInput): Promise<SealedItem>;
   openItem(input: OpenInput): Promise<string>;
   /** An RFC 9449 proof signed with the device's DPoP key, which never leaves the worker. */
@@ -227,6 +245,13 @@ export interface CryptoPort {
   /** A file as the `KMA1` file a file Send stores. */
   sealSendFile(linkKey: string, bytes: Uint8Array): Promise<Uint8Array>;
   openSendFile(linkKey: string, file: Uint8Array): Promise<Uint8Array>;
+  /** Format 2 (a Send with a password): the password's slow hash, as a handle to `release`. */
+  sendPasswordKey(id: string, linkKey: string, password: string): Promise<Uint8Array>;
+  sendProofV2(sendKey: Uint8Array): Promise<Uint8Array>;
+  sealSendV2(sendKey: Uint8Array, input: SealSendInput): Promise<SealedSend>;
+  openSendPayloadV2(sendKey: Uint8Array, input: OpenSendPartInput): Promise<string>;
+  sealSendFileV2(sendKey: Uint8Array, linkKey: string, bytes: Uint8Array): Promise<Uint8Array>;
+  openSendFileV2(sendKey: Uint8Array, linkKey: string, file: Uint8Array): Promise<Uint8Array>;
   /** A public bundle's fingerprint: 12 groups of 5 digits (docs/crypto.md). */
   fingerprint(publicBundle: Uint8Array): Promise<string>;
   /** Whether the signature is the bundle's own `sig1` signature. */
@@ -245,14 +270,6 @@ export interface CryptoPort {
     requestId: string,
     sealed: Uint8Array,
   ): Promise<Uint8Array>;
-  /**
-   * Wraps the open account's root key under a passkey's PRF output and raw credential id, for
-   * the server to keep (docs/crypto.md, "The passkey PRF wrap of the root key").
-   */
-  prfWrapRoot(
-    prfOutput: Uint8Array,
-    credentialId: Uint8Array,
-  ): Promise<{ wrappedKey: Uint8Array; keyVersion: number }>;
   /**
    * Opens a passkey's PRF wrap and keeps the root key in the worker; `unlockWithRoot` opens the
    * vault with the handle returned. Refuses another PRF output, credential, account or version.
@@ -391,10 +408,26 @@ export interface CryptoPort {
     secretKey: Uint8Array,
     exportKey: Uint8Array,
   ): Promise<Uint8Array>;
+  /** `rotationWrapPassword` for an account with a Secret Key. */
+  rotationWrapPasswordV3(
+    passwordKey: Uint8Array,
+    secretKey: Uint8Array,
+    exportKey: Uint8Array,
+  ): Promise<Uint8Array>;
+  /** The Secret Key's copy under the keys the pending rotation brings (`sealedSecretKey`). */
+  rotationSecretKeyCopySeal(secretKey: Uint8Array): Promise<Uint8Array>;
+  /** Opens the previous private keys a rotation left for its spaces. */
+  previousKeysOpen(sealed: Uint8Array, previousKeyVersion: number): Promise<PreviousKeys>;
+  previousKeysForget(): Promise<void>;
+  /** A chained space's `rekey` and `seal` records; none when nothing is left to do. */
+  buildRekey(spaceId: string, at: number): Promise<ChainRekeyed>;
+  /** The unlocked account's current `kx1` public key. */
+  ownExchangeKey(): Promise<Uint8Array>;
   /** The new root key under a passkey's PRF output, at the new key version. */
-  rotationPrfWrap(
+  rotationPrfWrapV2(
     prfOutput: Uint8Array,
     credentialId: Uint8Array,
+    secretKey: Uint8Array,
   ): Promise<{ wrappedKey: Uint8Array; keyVersion: number }>;
   /** A 2-of-3 Recovery Kit for the new root key. */
   rotationKitMake(): Promise<{
@@ -501,19 +534,6 @@ export function fromWorker(api: CryptoApi): CryptoPort {
       );
       return { finalization: decodeB64(done.finalization), exportKey: handleBytes(done.exportKey) };
     },
-    async newAccount(accountId, masterKey, exportKey) {
-      const made = await api.newAccount(
-        accountId,
-        handleOf<'master-key'>(masterKey),
-        handleOf<'export-key'>(exportKey),
-      );
-      return {
-        publicBundle: decodeB64(made.publicBundle),
-        bundleSignature: decodeB64(made.bundleSignature),
-        sealedPrivateKeys: decodeB64(made.sealedPrivateKeys),
-        wrappedRootKey: decodeB64(made.wrappedRootKey),
-      };
-    },
     async rewrapRoot(masterKey, exportKey) {
       return decodeB64(
         await api.rewrapRoot(handleOf<'master-key'>(masterKey), handleOf<'export-key'>(exportKey)),
@@ -532,25 +552,25 @@ export function fromWorker(api: CryptoApi): CryptoPort {
             : {}),
         },
       ),
-    async secretKeyGenerate() {
-      const made = await api.secretKeyGenerate();
+    async secretKeyV2Generate() {
+      const made = await api.secretKeyV2Generate();
       return { handle: handleBytes(made.handle), formatted: made.formatted };
     },
-    secretKeyCheck: (text) => api.secretKeyCheck(text),
-    async secretKeyImport(text) {
-      return handleBytes(await api.secretKeyImport(text));
+    secretKeyV2Check: (text) => api.secretKeyV2Check(text),
+    async secretKeyV2Import(text) {
+      return handleBytes(await api.secretKeyV2Import(text));
     },
-    async derive2skdAuthSecret(passwordKey, secretKey, salt) {
+    async derive2skdAuthSecretV3(passwordKey, secretKey, salt) {
       return handleBytes(
-        await api.derive2skdAuthSecret(
+        await api.derive2skdAuthSecretV3(
           handleOf<'master-key'>(passwordKey),
           handleOf<'secret-key'>(secretKey),
           encodeB64(salt),
         ),
       );
     },
-    async newAccountV2(accountId, passwordKey, secretKey, exportKey) {
-      const made = await api.newAccountV2(
+    async newAccountSk2(accountId, passwordKey, secretKey, exportKey) {
+      const made = await api.newAccountSk2(
         accountId,
         handleOf<'master-key'>(passwordKey),
         handleOf<'secret-key'>(secretKey),
@@ -561,19 +581,20 @@ export function fromWorker(api: CryptoApi): CryptoPort {
         bundleSignature: decodeB64(made.bundleSignature),
         sealedPrivateKeys: decodeB64(made.sealedPrivateKeys),
         wrappedRootKey: decodeB64(made.wrappedRootKey),
+        ...(made.sealedSecretKey ? { sealedSecretKey: decodeB64(made.sealedSecretKey) } : {}),
       };
     },
-    async rewrapRootV2(passwordKey, secretKey, exportKey) {
+    async rewrapRootV3(passwordKey, secretKey, exportKey) {
       return decodeB64(
-        await api.rewrapRootV2(
+        await api.rewrapRootV3(
           handleOf<'master-key'>(passwordKey),
           handleOf<'secret-key'>(secretKey),
           handleOf<'export-key'>(exportKey),
         ),
       );
     },
-    unlockV2: (accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) =>
-      api.unlockV2(
+    unlockV3: (accountId, wrappedRootKey, passwordKey, secretKey, exportKey, options) =>
+      api.unlockV3(
         accountId,
         encodeB64(wrappedRootKey),
         handleOf<'master-key'>(passwordKey),
@@ -586,6 +607,31 @@ export function fromWorker(api: CryptoApi): CryptoPort {
             : {}),
         },
       ),
+    async sealSecretKey(secretKey) {
+      const copy = await api.sealSecretKey(handleOf<'secret-key'>(secretKey));
+      return { sealed: decodeB64(copy.sealedSecretKey), keyVersion: copy.keyVersion };
+    },
+    openSecretKey: (sealed) => api.openSecretKey(encodeB64(sealed)),
+    async prfWrapRootV2(prfOutput, credentialId, secretKey) {
+      const wrap = await api.prfWrapRootV2(
+        encodeB64(prfOutput),
+        encodeB64(credentialId),
+        handleOf<'secret-key'>(secretKey),
+      );
+      return { wrappedKey: decodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion };
+    },
+    async prfOpenRootV2(prfOutput, credentialId, secretKey, accountId, keyVersion, wrapped) {
+      return handleBytes(
+        await api.prfOpenRootV2(
+          encodeB64(prfOutput),
+          encodeB64(credentialId),
+          handleOf<'secret-key'>(secretKey),
+          accountId,
+          keyVersion,
+          encodeB64(wrapped),
+        ),
+      );
+    },
     async sealItem(input) {
       const sealed = await api.sealItem(input);
       return {
@@ -626,6 +672,22 @@ export function fromWorker(api: CryptoApi): CryptoPort {
     },
     sealSendFile: (linkKey, bytes) => api.sealSendFile(linkKey, bytes),
     openSendFile: (linkKey, file) => api.openSendFile(linkKey, file),
+    async sendPasswordKey(id, linkKey, password) {
+      return handleBytes(await api.sendPasswordKey(id, linkKey, password));
+    },
+    async sendProofV2(sendKey) {
+      return decodeB64(await api.sendProofV2(handleOf<'send-key'>(sendKey)));
+    },
+    async sealSendV2(sendKey, input) {
+      const sealed = await api.sealSendV2(handleOf<'send-key'>(sendKey), input);
+      return { payload: decodeB64(sealed.payload), meta: decodeB64(sealed.meta) };
+    },
+    openSendPayloadV2: (sendKey, { sealed, ...address }) =>
+      api.openSendPayloadV2(handleOf<'send-key'>(sendKey), { ...address, sealed: encodeB64(sealed) }),
+    sealSendFileV2: (sendKey, linkKey, bytes) =>
+      api.sealSendFileV2(handleOf<'send-key'>(sendKey), linkKey, bytes),
+    openSendFileV2: (sendKey, linkKey, file) =>
+      api.openSendFileV2(handleOf<'send-key'>(sendKey), linkKey, file),
     fingerprint: (publicBundle) => api.fingerprint(encodeB64(publicBundle)),
     verifyBundle: (publicBundle, bundleSignature) =>
       api.verifyBundle(encodeB64(publicBundle), encodeB64(bundleSignature)),
@@ -646,10 +708,6 @@ export function fromWorker(api: CryptoApi): CryptoPort {
         encodeB64(sealed),
       );
       return handleBytes(root);
-    },
-    async prfWrapRoot(prfOutput, credentialId) {
-      const wrap = await api.prfWrapRoot(encodeB64(prfOutput), encodeB64(credentialId));
-      return { wrappedKey: decodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion };
     },
     async prfOpenRoot(prfOutput, credentialId, accountId, keyVersion, wrapped) {
       const root = await api.prfOpenRoot(
@@ -783,8 +841,31 @@ export function fromWorker(api: CryptoApi): CryptoPort {
         ),
       );
     },
-    async rotationPrfWrap(prfOutput, credentialId) {
-      const wrap = await api.rotationPrfWrap(encodeB64(prfOutput), encodeB64(credentialId));
+    async rotationWrapPasswordV3(passwordKey, secretKey, exportKey) {
+      return decodeB64(
+        await api.rotationWrapPasswordV3(
+          handleOf<'master-key'>(passwordKey),
+          handleOf<'secret-key'>(secretKey),
+          handleOf<'export-key'>(exportKey),
+        ),
+      );
+    },
+    async rotationSecretKeyCopySeal(secretKey) {
+      const made = await api.rotationSecretKeyCopySeal(handleOf<'secret-key'>(secretKey));
+      return decodeB64(made.sealedSecretKey);
+    },
+    previousKeysOpen: (sealed, previousKeyVersion) => api.previousKeysOpen(encodeB64(sealed), previousKeyVersion),
+    previousKeysForget: () => api.previousKeysForget(),
+    buildRekey: (spaceId, at) => api.buildRekey(spaceId, at),
+    async ownExchangeKey() {
+      return decodeB64(await api.ownExchangeKey());
+    },
+    async rotationPrfWrapV2(prfOutput, credentialId, secretKey) {
+      const wrap = await api.rotationPrfWrapV2(
+        encodeB64(prfOutput),
+        encodeB64(credentialId),
+        handleOf<'secret-key'>(secretKey),
+      );
       return { wrappedKey: decodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion };
     },
     async rotationSignManifest(manifest) {

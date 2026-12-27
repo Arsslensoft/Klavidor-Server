@@ -10,6 +10,7 @@ import {
   ApprovalRefused,
   type ApprovalProgress,
   type DeviceApprovalDeps,
+  answerSecondStep,
   signInWithAnotherDevice,
 } from './approvalFlow';
 
@@ -83,20 +84,68 @@ function setup(script: Script) {
     ),
   };
   const confirmFingerprint = vi.fn(async (_fingerprint: string, _signal: AbortSignal) => true);
+  const secondStep = vi.fn(
+    async (_challenge: string, _signal: AbortSignal): Promise<TokenResponse | undefined> => tokens,
+  );
+  const discard = vi.fn(async (_tokens: TokenResponse) => undefined);
   const deps: DeviceApprovalDeps = {
     approval,
     api,
     crypto,
     confirmFingerprint,
+    secondStep,
+    discard,
     session,
     device: () => ({ name: 'Web vault', kind: 'kemlock-web' }),
     wait: async () => undefined,
   };
-  return { deps, approval, api, session, confirmFingerprint, publicKey: () => publicKey };
+  return { deps, approval, api, session, confirmFingerprint, secondStep, discard, publicKey: () => publicKey };
 }
+
+describe('a second step answered late', () => {
+  it('signs its device out where the person gave up, and hands the tokens on where not', () => {
+    const resolve = vi.fn();
+    const discard = vi.fn(async () => undefined);
+    const abort = new AbortController();
+    answerSecondStep({ signal: abort.signal, resolve }, tokens, discard);
+    expect(resolve).toHaveBeenCalledWith(tokens);
+    expect(discard).not.toHaveBeenCalled();
+    abort.abort();
+    answerSecondStep({ signal: abort.signal, resolve }, tokens, discard);
+    expect(discard).toHaveBeenCalledWith(tokens);
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+});
 
 describe('signInWithAnotherDevice', () => {
   beforeEach(() => resetFakeCrypto());
+
+  const asks = async () => ({ status: 'two_factor_required' as const, challenge: 'step', methods: ['totp'] });
+
+  it('passes the account’s second step before it takes any token', async () => {
+    const run = setup({ polls: [approvedFor()] });
+    run.approval.verify.mockImplementationOnce(asks as never);
+    const seen: ApprovalProgress[] = [];
+    const outcome = await signInWithAnotherDevice(
+      run.deps,
+      'sam@example.co',
+      (progress) => seen.push(progress),
+      new AbortController().signal,
+    );
+    expect(outcome).toEqual({ status: 'signed-in', admin: false });
+    expect(seen).toContainEqual({ step: 'second-step', methods: ['totp'] });
+    expect(run.secondStep).toHaveBeenCalledWith('step', expect.anything());
+  });
+
+  it('signs nothing in where the second step is given up', async () => {
+    const run = setup({ polls: [approvedFor()] });
+    run.approval.verify.mockImplementationOnce(asks as never);
+    run.secondStep.mockResolvedValueOnce(undefined);
+    const outcome = await signInWithAnotherDevice(run.deps, 'sam@example.co', () => undefined, new AbortController().signal);
+    expect(outcome).toEqual({ status: 'cancelled' });
+    expect(run.session.getState().status).toBe('signed-out');
+    expect(run.session.tokenStore.get()).toBeUndefined();
+  });
 
   it('shows the phrase worked out from its own key, then opens the vault with the approved root key', async () => {
     const run = setup({ polls: [pending, pending, approvedFor()] });
@@ -149,6 +198,7 @@ describe('signInWithAnotherDevice', () => {
     expect(outcome.status).toBe('signed-in');
     expect(statusWhileComparing).toBe('locked');
     expect(run.session.getState().status).toBe('unlocked');
+    expect(run.discard).not.toHaveBeenCalled();
   });
 
   it('locks the worker and ends the session when the person says the fingerprints differ', async () => {
@@ -161,6 +211,8 @@ describe('signInWithAnotherDevice', () => {
     expect(fakeCalls).toContain('lock');
     expect(run.session.getState().status).toBe('signed-out');
     expect(run.session.tokenStore.get()).toBeUndefined();
+    // The server has a device for this sign-in, which does not stay on the account.
+    expect(run.discard).toHaveBeenCalledWith(tokens);
   });
 
   it("refuses keys that are not the bundle's the server serves, and asks nobody to compare", async () => {
@@ -216,6 +268,7 @@ describe('signInWithAnotherDevice', () => {
     expect(run.session.getState().status).toBe('signed-out');
     expect(run.session.tokenStore.get()).toBeUndefined();
     expect(isFakeLocked()).toBe(true);
+    expect(run.discard).toHaveBeenCalledOnce();
   });
 
   it('refuses a server whose phrase is not the one this key gives, and polls nothing', async () => {

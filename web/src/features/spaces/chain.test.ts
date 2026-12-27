@@ -6,6 +6,7 @@ import { type ChainedSpaceStore, memoryChainedSpaceStore } from '@/spaces/chaine
 import { NO_CHAIN, fakeSpaceCrypto } from '@/test/fake-space-crypto';
 import {
   type ChainDeps,
+  ComparedKeysChanged,
   acceptFirstContact,
   checkSpaceChain,
   openChainedKeys,
@@ -134,7 +135,11 @@ describe('checking a space’s chain', () => {
     expect(trust.kind).toBe('first-contact');
     expect(await anchors.load(ME, SPACE)).toBeUndefined();
 
-    const accepted = await acceptFirstContact(deps, SPACE, ME);
+    // Another fingerprint than the one the worker still asks about: nothing is accepted.
+    await expect(acceptFirstContact(deps, SPACE, ME, { fingerprint: '99999 00000' })).rejects.toBeInstanceOf(ComparedKeysChanged);
+    expect(crypto.calls).not.toContain(`acceptFirstContact:${SPACE}`);
+
+    const accepted = await acceptFirstContact(deps, SPACE, ME, { fingerprint: '12345 67890' });
     expect(accepted.kind).toBe('verified');
     expect(crypto.calls).toContain(`acceptFirstContact:${SPACE}`);
     expect((await anchors.load(ME, SPACE))?.seq).toBe(4);
@@ -304,7 +309,11 @@ describe('checking a space’s chain', () => {
   it('does not wait for the synced set to be written, and takes a failure to write it', async () => {
     const { deps } = setup(view());
     for (const remember of [() => new Promise<void>(() => undefined), () => Promise.reject(new Error('offline'))]) {
-      const chainedSpaces: ChainedSpaceStore = { load: () => Promise.resolve(new Set<string>()), remember };
+      const chainedSpaces: ChainedSpaceStore = {
+        ...memoryChainedSpaceStore(),
+        load: () => Promise.resolve(new Set<string>()),
+        remember,
+      };
       expect((await checkSpaceChain({ ...deps, chainedSpaces }, SPACE, ME)).kind).toBe('verified');
     }
   });
@@ -315,8 +324,8 @@ describe('checking a space’s chain', () => {
     const freshCrypto = fakeSpaceCrypto();
     freshCrypto.chain = NO_CHAIN;
     const brokenSync: ChainedSpaceStore = {
+      ...memoryChainedSpaceStore(),
       load: () => Promise.reject(new Error('sync offline')),
-      remember: () => Promise.resolve(),
     };
     expect(
       await checkSpaceChain(
@@ -505,5 +514,36 @@ describe('a space with a chain, loaded', () => {
     ).rejects.toBeInstanceOf(SpaceNotChecked);
     expect(api.confirm).not.toHaveBeenCalled();
     expect(crypto.calls.some((c) => c.startsWith('seal'))).toBe(false);
+  });
+});
+
+describe('the head a new device is held to', () => {
+  it('saves the head of a trusted chain for the account’s other devices', async () => {
+    const chainedSpaces = memoryChainedSpaceStore();
+    const { deps } = setup(view());
+    await checkSpaceChain({ ...deps, chainedSpaces }, SPACE, ME);
+    await vi.waitFor(async () => expect(await chainedSpaces.head(ME, SPACE)).toEqual({ epoch: 1, seq: 4, link: AT }));
+  });
+
+  it('refuses, with no anchor of its own, a chain that ends before the saved head or differs there', async () => {
+    for (const [saved, reason] of [
+      [{ epoch: 1, seq: 5, link: 'l5' }, 'rolled back'],
+      [{ epoch: 1, seq: 3, link: 'other' }, 'forked'],
+    ] as const) {
+      const chainedSpaces = memoryChainedSpaceStore();
+      await chainedSpaces.rememberHead(ME, SPACE, saved);
+      const { deps, anchors, crypto } = setup(view());
+      const forget = vi.spyOn(crypto, 'forgetSpaceChain');
+      expect(await checkSpaceChain({ ...deps, chainedSpaces }, SPACE, ME)).toEqual({ kind: 'unverified', reason, seq: null });
+      expect(forget).toHaveBeenCalledWith(SPACE);
+      expect(await anchors.load(ME, SPACE)).toBeUndefined();
+    }
+  });
+
+  it('takes a chain that goes on past the saved head', async () => {
+    const chainedSpaces = memoryChainedSpaceStore();
+    await chainedSpaces.rememberHead(ME, SPACE, { epoch: 1, seq: 2, link: 'l2' });
+    const { deps } = setup(view());
+    expect((await checkSpaceChain({ ...deps, chainedSpaces }, SPACE, ME)).kind).toBe('verified');
   });
 });

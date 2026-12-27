@@ -5,7 +5,7 @@
 use crate::ports::{Event, StoreError};
 use kemlock_domain::privacy::{Retention, SignInEntry, SignInOutcome, StoredEvent};
 use kemlock_domain::spaces::Member;
-use kemlock_domain::{BlobId, Device, DeviceId, Item, SpaceId, User, UserId};
+use kemlock_domain::{BlobId, Device, DeviceId, Item, SpaceId, User, UserId, VersionVector};
 use std::collections::BTreeSet;
 use std::future::{Future, ready};
 use std::net::IpAddr;
@@ -29,6 +29,17 @@ pub trait AccountData: Send + Sync {
     /// The account's own vault as stored: every item and tombstone it owns, ciphertext included.
     /// Items of spaces it belongs to are the space's, not the account's.
     fn vault(&self, user: UserId) -> impl Future<Output = Result<Vec<Item>, StoreError>> + Send;
+
+    /// The vault a page at a time: the items after `cursor` (start with an empty one), and the
+    /// cursor of the next page while there is one. The provided method gives it all at once.
+    fn vault_page(
+        &self,
+        user: UserId,
+        cursor: &VersionVector,
+    ) -> impl Future<Output = Result<(Vec<Item>, Option<VersionVector>), StoreError>> + Send {
+        let _ = cursor;
+        async move { Ok((self.vault(user).await?, None)) }
+    }
 
     /// The account's place in every space, in any state.
     fn memberships(

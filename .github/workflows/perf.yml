@@ -31,6 +31,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   OHA_VERSION: v1.17.0
+  # The SHA-256 of that release's oha-linux-amd64. Update it together with the version.
+  OHA_SHA256_AMD64: 85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2
 
 jobs:
   short:
@@ -52,6 +54,7 @@ jobs:
       - name: Install oha
         run: |
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o oha "https://github.com/hatoo/oha/releases/download/${OHA_VERSION}/oha-linux-${{ matrix.arch }}"
+          echo "$OHA_SHA256_AMD64  oha" | sha256sum -c -
           chmod +x oha
           sudo mv oha /usr/local/bin/oha
       # Main's last run on this runner type. A pull request reads the default branch's cache.

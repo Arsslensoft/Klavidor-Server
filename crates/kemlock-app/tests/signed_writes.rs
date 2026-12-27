@@ -67,6 +67,16 @@ async fn once_the_owner_asks_unsigned_writes_are_refused_and_it_can_be_undone() 
         .await
         .expect("a write");
 
+    // Not while an item carries no signature: a device would hold it back from then on.
+    assert_eq!(
+        setting(&world).execute(&who, Owner::User(user), true).await,
+        Err(AppError::UnsignedItems { count: 1 })
+    );
+    world
+        .put_item()
+        .execute(&who, signed(user, write(user, id, Some(1), 2)))
+        .await
+        .expect("signed again");
     setting(&world)
         .execute(&who, Owner::User(user), true)
         .await
@@ -74,17 +84,17 @@ async fn once_the_owner_asks_unsigned_writes_are_refused_and_it_can_be_undone() 
     assert_eq!(
         world
             .put_item()
-            .execute(&who, write(user, id, Some(1), 2))
+            .execute(&who, write(user, id, Some(2), 3))
             .await,
         Err(AppError::Item(ItemError::SignatureRequired))
     );
     assert_eq!(
-        world.put_item().execute(&who, delete(user, id, 1, 2)).await,
+        world.put_item().execute(&who, delete(user, id, 2, 3)).await,
         Err(AppError::Item(ItemError::SignatureRequired))
     );
     world
         .put_item()
-        .execute(&who, signed(user, delete(user, id, 1, 2)))
+        .execute(&who, signed(user, delete(user, id, 2, 3)))
         .await
         .expect("a signed delete is accepted");
 
@@ -169,7 +179,7 @@ async fn a_stale_write_to_a_signed_only_owner_is_a_conflict_before_it_is_a_missi
     let id = ItemId::random();
     world
         .put_item()
-        .execute(&who, write(user, id, None, 1))
+        .execute(&who, signed(user, write(user, id, None, 1)))
         .await
         .expect("a write");
     setting(&world)
@@ -219,9 +229,34 @@ async fn a_space_is_set_by_an_owner_or_admin_and_only_by_them() {
         set.execute(&actor(kim), owner, true).await,
         Err(AppError::NotFound)
     );
+    // Every confirmed member reads the setting; nobody else does.
+    assert_eq!(set.state(&actor(alex), owner).await, Ok(false));
+    assert_eq!(set.state(&actor(sam), owner).await, Ok(false));
+    assert_eq!(set.state(&actor(kim), owner).await, Err(AppError::NotFound));
+
+    // Not while an item of the space carries no signature.
+    let id = ItemId::random();
+    w.put_space_item()
+        .execute(&actor(sam), everyone, w.item_write(space, id, None, 1, 1))
+        .await
+        .expect("an unsigned item");
+    assert_eq!(
+        set.execute(&actor(sam), owner, true).await,
+        Err(AppError::UnsignedItems { count: 1 })
+    );
+    w.put_space_item()
+        .execute(
+            &actor(sam),
+            everyone,
+            signed(sam, w.item_write(space, id, Some(1), 2, 1)),
+        )
+        .await
+        .expect("signed again");
+
     set.execute(&actor(sam), owner, true)
         .await
         .expect("the owner asks");
+    assert_eq!(set.state(&actor(alex), owner).await, Ok(true));
     assert!(
         kemlock_app::ports::ItemStore::signed_writes_required(&w.world.store, owner)
             .await
@@ -230,4 +265,26 @@ async fn a_space_is_set_by_an_owner_or_admin_and_only_by_them() {
     set.execute(&actor(sam), owner, false)
         .await
         .expect("and clears it");
+}
+
+#[tokio::test]
+async fn an_unsigned_deletion_does_not_keep_the_setting_off() {
+    let world = World::new().with_signups();
+    let user = make_user(&world, "sam@example.org").await;
+    let who = actor(user);
+    let id = ItemId::random();
+    world
+        .put_item()
+        .execute(&who, write(user, id, None, 1))
+        .await
+        .expect("a write");
+    world
+        .put_item()
+        .execute(&who, delete(user, id, 1, 2))
+        .await
+        .expect("deleted, unsigned");
+    setting(&world)
+        .execute(&who, Owner::User(user), true)
+        .await
+        .expect("nothing live is unsigned");
 }

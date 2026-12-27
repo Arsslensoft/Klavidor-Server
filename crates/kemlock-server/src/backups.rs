@@ -17,12 +17,16 @@ use crate::config::Config;
 use crate::live::{Layered, SettingsWatch, Snapshot};
 use kemlock_app::admin::EnvSettings;
 use kemlock_app::admin::settings::{DEFINITIONS, KEY_PREFIX};
+use kemlock_app::ports::{OpaqueEpochRepo, Zeroizing};
 use kemlock_app::privacy::PrivacySettings;
+/// Makes a hybrid backup key, for `kemlock-cli backup keygen`.
+pub use kemlock_backup::new_backup_key;
 use kemlock_backup::{
     BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Destination, DestinationConfig, Kind,
     MacKey, S3Destination, STATUS_KEY, Schedule, Source, archive_time, create_backup, status_json,
 };
 use kemlock_blob::{Backend, BlobConfig};
+use kemlock_crypto::seal::ServerSeal;
 use kemlock_crypto::{hash, rand};
 use kemlock_store_sql::SqlStore;
 use std::collections::BTreeMap;
@@ -151,13 +155,73 @@ pub fn manifest_mac_key(server_key: &[u8; 32]) -> MacKey {
 }
 
 /// This server's key as it is now: `KEMLOCK_SERVER_KEY` when set, else the data folder's
-/// `server.key`; `None` when there is neither (or it isn't a key). It is read, never made.
-pub fn existing_server_key(config: &Config) -> Option<[u8; 32]> {
+/// `server.key`; `None` when there is neither. It is read, never made. A file that is there and
+/// can't be read is an error, not a missing key.
+pub fn server_key_of(config: &Config) -> Result<Option<[u8; 32]>, String> {
     if let Some(text) = &config.server_key {
-        return crate::keys::parse_server_key(text).ok();
+        return Ok(crate::keys::parse_server_key(text).ok());
     }
-    let bytes = std::fs::read(config.data_folder.join(crate::keys::SERVER_KEY_FILE)).ok()?;
-    <[u8; 32]>::try_from(bytes).ok()
+    let path = config.data_folder.join(crate::keys::SERVER_KEY_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => <[u8; 32]>::try_from(bytes)
+            .map(Some)
+            .map_err(|_| format!("{} isn't a server key: it is not 32 bytes", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("can't read {} as this user: {e}", path.display())),
+    }
+}
+
+/// [`server_key_of`] for what only looks whether there is a key to use.
+pub fn existing_server_key(config: &Config) -> Option<[u8; 32]> {
+    server_key_of(config).ok().flatten()
+}
+
+/// Whether `key` is the server key the database is sealed under: it opens something stored
+/// there, or nothing sealed is stored yet. One that opens something is taken as the key even if a
+/// row beside it doesn't, so that such a row can be put right.
+pub async fn key_opens_store(store: &SqlStore, key: &[u8; 32]) -> Result<bool, String> {
+    let seal = ServerSeal::new(key);
+    let mut sealed = false;
+    let epochs = store
+        .list_opaque_epochs()
+        .await
+        .map_err(|e| e.to_string())?;
+    for (meta, setup) in epochs {
+        if crate::adapters::open_opaque_epoch(&seal, meta.epoch, &setup).is_ok() {
+            return Ok(true);
+        }
+        sealed = true;
+    }
+    for (name, purpose) in crate::rotate::sealed_files() {
+        if let Some(copy) = store.shared_file(name).await.map_err(|e| e.to_string())? {
+            if seal.open(purpose, &copy).is_ok() {
+                return Ok(true);
+            }
+            sealed = true;
+        }
+    }
+    Ok(!sealed)
+}
+
+/// The server key a command works with: the one the configuration names or the data folder holds,
+/// checked against the database. A command never makes one.
+pub async fn checked_server_key(
+    config: &Config,
+    store: &SqlStore,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let key = Zeroizing::new(server_key_of(config)?.ok_or_else(|| {
+        "there is no server key here: give KEMLOCK_DATA_FOLDER, or KEMLOCK_SERVER_KEY or \
+         KEMLOCK_SERVER_KEY_FILE, as the server has them"
+            .to_owned()
+    })?);
+    if !key_opens_store(store, &key).await? {
+        return Err(
+            "this server key doesn't open what the database holds: give the one the server \
+             runs with"
+                .to_owned(),
+        );
+    }
+    Ok(key)
 }
 
 /// Where the server's files are: what goes into an archive besides the rows.
@@ -353,9 +417,14 @@ async fn keep_first_and_latest(url: &str, settings: &BackupSettings, pending: us
 /// server would write first is written first.
 pub async fn open_store(config: &Config) -> Result<SqlStore, String> {
     before_migration(config).await?;
-    SqlStore::connect(&config.database_url)
+    let store = SqlStore::connect(&config.database_url)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A command reads and writes accounts as the server does.
+    if let Some(key) = existing_server_key(config) {
+        store.set_column_seal(ServerSeal::new(&key));
+    }
+    Ok(store)
 }
 
 /// One backup now, with the retention period from the saved settings, and its outcome saved for
@@ -975,5 +1044,27 @@ mod tests {
             until(now, now - time::Duration::hours(1)),
             Duration::from_secs(1)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_sources(
+            &|name| (name == "KEMLOCK_DATA_FOLDER").then(|| data.clone()),
+            None,
+        )
+        .expect("a config");
+        assert_eq!(server_key_of(&config), Ok(None));
+        let path = dir.path().join(crate::keys::SERVER_KEY_FILE);
+        std::fs::write(&path, [1; 32]).expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("000");
+        // Root reads it all the same.
+        if std::fs::read(&path).is_err() {
+            let error = server_key_of(&config).expect_err("unreadable");
+            assert!(error.contains("can't read"), "{error}");
+        }
     }
 }

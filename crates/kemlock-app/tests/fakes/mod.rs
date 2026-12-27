@@ -7,9 +7,9 @@
 
 use kemlock_app::ports::{
     AccessClaims, ChangePage, Clock, CryptoError, DeviceRepo, EmailConfirmation, Event, EventLog,
-    ItemStore, Notifier, PasswordAuth, Random, RefreshToken, SecretSeal, ServerInfo, StoreError,
-    TokenRepo, TokenSigner, Totp, TwoFactor, TwoFactorMethod, TwoFactorRepo, TwoFactorWrite,
-    UserRepo, Zeroizing,
+    ItemStore, KeyWriteMarks, Notifier, PasswordAuth, Random, RefreshToken, SecretSeal, ServerInfo,
+    StoreError, TokenRepo, TokenSigner, Totp, TwoFactor, TwoFactorMethod, TwoFactorRepo,
+    TwoFactorWrite, UserRepo, Zeroizing,
 };
 use kemlock_app::privacy::{NewSignIn, PrivacyLog};
 use kemlock_app::register::{
@@ -52,8 +52,13 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The running writes to accounts' keys that are marked.
+    key_writes: HashSet<(UserId, String)>,
     restore_mark: Option<ServerId>,
     sso_sessions: Vec<kemlock_app::sso::SsoSession>,
+    device_approvers: HashMap<DeviceId, DeviceId>,
+    sign_in_starts: HashMap<String, Starts>,
+    sign_in_requests_off: HashSet<UserId>,
     users: HashMap<UserId, User>,
     devices: HashMap<DeviceId, Device>,
     tokens: HashMap<[u8; 32], RefreshToken>,
@@ -90,6 +95,7 @@ struct StoreInner {
     recovery: HashMap<UserId, Vec<u8>>,
     /// The accounts that may not sign in.
     disabled: HashSet<UserId>,
+    secret_key_copies: HashMap<UserId, kemlock_domain::SecretKeyCopy>,
     /// The accounts with at least one confirmed single sign-on identity.
     confirmed_sso: HashSet<UserId>,
     /// The accounts whose deletion is pending (the grace period), with when it is due.
@@ -142,6 +148,20 @@ impl FakeStore {
     /// Drops the account, as an erasure does.
     pub(crate) fn remove_user(&self, id: UserId) {
         self.lock().users.remove(&id);
+    }
+
+    /// What a credential write does with the stored copy of the Secret Key.
+    pub(crate) fn apply_copy(&self, id: UserId, copy: &kemlock_domain::CopyChange) {
+        let mut g = self.lock();
+        match copy {
+            kemlock_domain::CopyChange::Keep => {}
+            kemlock_domain::CopyChange::Set(copy) => {
+                g.secret_key_copies.insert(id, copy.clone());
+            }
+            kemlock_domain::CopyChange::Drop => {
+                g.secret_key_copies.remove(&id);
+            }
+        }
     }
 
     /// Disables or enables the account: `account_disabled` answers for it.
@@ -398,7 +418,31 @@ impl ServerInfo for FakeStore {
     }
 }
 
+impl KeyWriteMarks for FakeStore {
+    async fn mark_key_write(&self, user: UserId, write: &str) -> Result<(), StoreError> {
+        self.lock().key_writes.insert((user, write.to_owned()));
+        Ok(())
+    }
+
+    async fn keep_key_write(&self, _user: UserId, _write: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn unmark_key_write(&self, user: UserId, write: &str) -> Result<(), StoreError> {
+        self.forget_key_write(user, write);
+        Ok(())
+    }
+
+    fn forget_key_write(&self, user: UserId, write: &str) {
+        self.lock().key_writes.remove(&(user, write.to_owned()));
+    }
+}
+
 impl UserRepo for FakeStore {
+    async fn key_write_running(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self.lock().key_writes.iter().any(|(of, _)| *of == user))
+    }
+
     async fn by_id(&self, id: UserId) -> Result<Option<User>, StoreError> {
         Ok(self.lock().users.get(&id).cloned())
     }
@@ -425,6 +469,7 @@ impl UserRepo for FakeStore {
         &self,
         user: &User,
         resilience: kemlock_domain::UserResilience,
+        copy: Option<&kemlock_domain::SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         let mut g = self.lock();
         if g.users.contains_key(&user.id) || g.users.values().any(|u| u.email == user.email) {
@@ -432,6 +477,9 @@ impl UserRepo for FakeStore {
         }
         g.users.insert(user.id, user.clone());
         g.resilience.insert(user.id, resilience);
+        if let Some(copy) = copy {
+            g.secret_key_copies.insert(user.id, copy.clone());
+        }
         Ok(())
     }
 
@@ -439,6 +487,7 @@ impl UserRepo for FakeStore {
         &self,
         user: &User,
         resilience: kemlock_domain::UserResilience,
+        copy: Option<&kemlock_domain::SecretKeyCopy>,
         token_hash: [u8; 32],
         requested_at: OffsetDateTime,
         expires_at: OffsetDateTime,
@@ -449,6 +498,9 @@ impl UserRepo for FakeStore {
         }
         g.users.insert(user.id, user.clone());
         g.resilience.insert(user.id, resilience);
+        if let Some(copy) = copy {
+            g.secret_key_copies.insert(user.id, copy.clone());
+        }
         g.unconfirmed
             .insert(user.id, (token_hash, requested_at, expires_at));
         Ok(())
@@ -467,6 +519,36 @@ impl UserRepo for FakeStore {
 
     async fn count_admins(&self) -> Result<u64, StoreError> {
         Ok(self.lock().users.values().filter(|u| u.is_admin()).count() as u64)
+    }
+
+    async fn allow_device_requests(&self, id: UserId) -> Result<bool, StoreError> {
+        Ok(!self.lock().sign_in_requests_off.contains(&id))
+    }
+
+    async fn set_allow_device_requests(&self, id: UserId, allow: bool) -> Result<(), StoreError> {
+        let mut g = self.lock();
+        if allow {
+            g.sign_in_requests_off.remove(&id);
+        } else {
+            g.sign_in_requests_off.insert(id);
+        }
+        Ok(())
+    }
+
+    async fn sealed_secret_key(
+        &self,
+        id: UserId,
+    ) -> Result<Option<kemlock_domain::SecretKeyCopy>, StoreError> {
+        Ok(self.lock().secret_key_copies.get(&id).cloned())
+    }
+
+    async fn set_sealed_secret_key(
+        &self,
+        id: UserId,
+        copy: &kemlock_domain::SecretKeyCopy,
+    ) -> Result<(), StoreError> {
+        self.lock().secret_key_copies.insert(id, copy.clone());
+        Ok(())
     }
 
     async fn account_disabled(&self, id: UserId) -> Result<bool, StoreError> {
@@ -565,7 +647,8 @@ impl UserRepo for FakeStore {
 
 impl kemlock_app::FirstAdminRepo for FakeStore {
     async fn insert_first_admin(&self, user: &User) -> Result<(), StoreError> {
-        self.insert_first_admin_with_resilience(user, kemlock_domain::UserResilience::default())
+        let resilience = kemlock_domain::UserResilience::default();
+        self.insert_first_admin_with_resilience(user, resilience, None)
             .await
     }
 
@@ -573,6 +656,7 @@ impl kemlock_app::FirstAdminRepo for FakeStore {
         &self,
         user: &User,
         resilience: kemlock_domain::UserResilience,
+        copy: Option<&kemlock_domain::SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         if self.lock().first_admin_hangs {
             std::future::pending::<()>().await;
@@ -586,6 +670,9 @@ impl kemlock_app::FirstAdminRepo for FakeStore {
         }
         g.users.insert(user.id, user.clone());
         g.resilience.insert(user.id, resilience);
+        if let Some(copy) = copy {
+            g.secret_key_copies.insert(user.id, copy.clone());
+        }
         g.first_admin = Some(user.id);
         Ok(())
     }
@@ -642,6 +729,28 @@ impl DeviceRepo for FakeStore {
     async fn forget_sso_session(&self, id: DeviceId) -> Result<(), StoreError> {
         self.lock().sso_sessions.retain(|s| s.device != id);
         Ok(())
+    }
+
+    async fn set_approved_by(
+        &self,
+        id: DeviceId,
+        approver: Option<DeviceId>,
+    ) -> Result<(), StoreError> {
+        let mut g = self.lock();
+        match approver {
+            Some(approver) => g.device_approvers.insert(id, approver),
+            None => g.device_approvers.remove(&id),
+        };
+        Ok(())
+    }
+
+    async fn approvals_of(&self, user: UserId) -> Result<Vec<(DeviceId, DeviceId)>, StoreError> {
+        let approvers = self.lock().device_approvers.clone();
+        Ok(self
+            .devices_of(user)
+            .into_iter()
+            .filter_map(|device| Some((device.id, *approvers.get(&device.id)?)))
+            .collect())
     }
 }
 
@@ -885,6 +994,26 @@ impl RecoveryCodeRepo for FakeStore {
 }
 
 impl ItemStore for FakeStore {
+    /// The items alone: enough for the limits on growth.
+    async fn storage_of(
+        &self,
+        owner: Owner,
+    ) -> Result<Option<kemlock_app::quota::StorageUse>, StoreError> {
+        let bytes: usize = self
+            .lock()
+            .items
+            .values()
+            .filter(|i| i.owner == owner)
+            .map(|i| {
+                i.ciphertext.as_ref().map_or(0, Vec::len) + i.item_key.as_ref().map_or(0, Vec::len)
+            })
+            .sum();
+        Ok(Some(kemlock_app::quota::StorageUse {
+            vault_bytes: bytes as u64,
+            ..Default::default()
+        }))
+    }
+
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {
         Ok(self.lock().restore_mark)
     }
@@ -968,6 +1097,26 @@ impl ItemStore for FakeStore {
 
     async fn signed_writes_required(&self, owner: Owner) -> Result<bool, StoreError> {
         Ok(self.lock().signed_owners.contains(&owner))
+    }
+
+    async fn require_signed_writes_once_signed(
+        &self,
+        owner: Owner,
+        _at: OffsetDateTime,
+    ) -> Result<u64, StoreError> {
+        let mut g = self.lock();
+        if g.signed_owners.contains(&owner) {
+            return Ok(0);
+        }
+        let unsigned = g
+            .items
+            .values()
+            .filter(|i| i.owner == owner && i.ciphertext.is_some() && i.signature.is_none())
+            .count() as u64;
+        if unsigned == 0 {
+            g.signed_owners.insert(owner);
+        }
+        Ok(unsigned)
     }
 
     async fn require_signed_writes(
@@ -1809,6 +1958,7 @@ pub(crate) fn register_input(
         setup_grant,
         secret_key_version: 0,
         opaque_epoch: None,
+        sealed_secret_key: None,
     }
 }
 
@@ -2090,6 +2240,15 @@ impl kemlock_app::admin::SettingsRepo for FakeStore {
     }
 }
 
+/// One address's unfinished password sign-ins, as `sign_in_starts` keeps them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Starts {
+    user: Option<UserId>,
+    window_start: i64,
+    count: i64,
+    alerted_at: Option<i64>,
+}
+
 impl kemlock_app::second_step_guard::SecondStepGuard for FakeStore {
     async fn reserve_second_step(
         &self,
@@ -2127,5 +2286,60 @@ impl kemlock_app::second_step_guard::SecondStepGuard for FakeStore {
     async fn clear_step_up(&self, user: UserId) -> Result<(), StoreError> {
         self.lock().step_up.remove(&user);
         Ok(())
+    }
+
+    async fn count_start(
+        &self,
+        subject: &str,
+        user: Option<UserId>,
+        now: i64,
+        window_secs: i64,
+    ) -> Result<i64, StoreError> {
+        let mut g = self.lock();
+        let starts = g.sign_in_starts.entry(subject.to_owned()).or_default();
+        if starts.window_start <= now - window_secs {
+            starts.window_start = now;
+            starts.count = 0;
+        }
+        starts.user = user;
+        starts.count += 1;
+        Ok(starts.count)
+    }
+
+    async fn finish_start(&self, subject: &str) -> Result<(), StoreError> {
+        if let Some(starts) = self.lock().sign_in_starts.get_mut(subject) {
+            starts.count = (starts.count - 1).max(0);
+        }
+        Ok(())
+    }
+
+    async fn signed_in_from(&self, user: UserId, address: &str) -> Result<bool, StoreError> {
+        Ok(self.lock().sign_ins.iter().any(|entry| {
+            entry.user == Some(user)
+                && entry.ip.as_deref() == Some(address)
+                && entry.outcome == kemlock_domain::privacy::SignInOutcome::Success
+        }))
+    }
+
+    async fn take_start_alerts(
+        &self,
+        ceiling: i64,
+        now: i64,
+        window_secs: i64,
+    ) -> Result<Vec<UserId>, StoreError> {
+        let mut told = Vec::new();
+        for starts in self.lock().sign_in_starts.values_mut() {
+            let fresh = starts.window_start > now - window_secs;
+            let untold = starts.alerted_at.is_none_or(|at| at <= now - window_secs);
+            if fresh
+                && untold
+                && starts.count > ceiling
+                && let Some(user) = starts.user
+            {
+                starts.alerted_at = Some(now);
+                told.push(user);
+            }
+        }
+        Ok(told)
     }
 }

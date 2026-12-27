@@ -50,21 +50,6 @@ pub(crate) fn statement_of(
     })
 }
 
-/// Verifies the signature of every write that carries one, as the account `actor` made them: the
-/// writer is the actor, the key version is the one of the actor's registered bundle, and the
-/// signature verifies over the statement rebuilt from the write under that bundle's `sig1` key.
-/// A write without a signature is left to the use case, which knows whether the owner needs one.
-pub(crate) async fn verify_writes<U: UserRepo>(
-    users: &U,
-    actor: UserId,
-    writes: &[(&ItemWrite, Option<CollectionId>)],
-) -> Result<(), Problem> {
-    let Some(account) = signer_of(users, actor, writes).await? else {
-        return Ok(());
-    };
-    check_writes(&account, actor, writes)
-}
-
 /// How many batches of signatures are checked at once: about one for each CPU, so a few large
 /// requests can't fill the blocking pool and starve everything else that uses it.
 fn verify_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -79,18 +64,24 @@ fn verify_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-/// [`verify_writes`] for many writes into collections: the signatures are checked on a blocking
-/// thread, one after another, so a request of hundreds of them doesn't hold a runtime worker. The
-/// writes move into the task and come back, checked, so none is copied.
-pub(crate) async fn verify_writes_blocking<U: UserRepo>(
+/// Verifies the signature of every write that carries one, as the account `actor` made them: the
+/// writer is the actor, the key version is the one of the actor's registered bundle, and the
+/// signature verifies over the statement rebuilt from the write under that bundle's `sig1` key.
+/// A write without a signature is left to the use case, which knows whether the owner needs one.
+///
+/// Each write comes with the collection it names, or none. The signatures are checked on a
+/// blocking thread, one after another, so a request of hundreds of them doesn't hold a runtime
+/// worker. The writes move into the task and come back, checked, so none is copied.
+pub(crate) async fn verify_writes_blocking<U, C>(
     users: &U,
     actor: UserId,
-    writes: Vec<(CollectionId, ItemWrite)>,
-) -> Result<Vec<(CollectionId, ItemWrite)>, Problem> {
-    let refs: Vec<(&ItemWrite, Option<CollectionId>)> =
-        writes.iter().map(|(c, w)| (w, Some(*c))).collect();
-    let account = signer_of(users, actor, &refs).await?;
-    drop(refs);
+    writes: Vec<(C, ItemWrite)>,
+) -> Result<Vec<(C, ItemWrite)>, Problem>
+where
+    U: UserRepo,
+    C: Into<Option<CollectionId>> + Copy + Send + 'static,
+{
+    let account = signer_of(users, actor, &by_ref(&writes)).await?;
     let Some(account) = account else {
         return Ok(writes);
     };
@@ -102,11 +93,7 @@ pub(crate) async fn verify_writes_blocking<U: UserRepo>(
         .map_err(|_| Problem::from(AppError::Store("a signature check didn't start".to_owned())))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let checked = {
-            let refs: Vec<(&ItemWrite, Option<CollectionId>)> =
-                writes.iter().map(|(c, w)| (w, Some(*c))).collect();
-            check_writes(&account, actor, &refs)
-        };
+        let checked = check_writes(&account, actor, &by_ref(&writes));
         checked.map(|()| writes)
     })
     .await
@@ -115,6 +102,13 @@ pub(crate) async fn verify_writes_blocking<U: UserRepo>(
             "a signature check didn't finish".to_owned(),
         ))
     })?
+}
+
+fn by_ref<C>(writes: &[(C, ItemWrite)]) -> Vec<(&ItemWrite, Option<CollectionId>)>
+where
+    C: Into<Option<CollectionId>> + Copy,
+{
+    writes.iter().map(|(c, w)| (w, (*c).into())).collect()
 }
 
 /// The account `actor`, when some write carries a signature to check.

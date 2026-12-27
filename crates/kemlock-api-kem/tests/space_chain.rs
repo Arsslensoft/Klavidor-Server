@@ -252,6 +252,32 @@ async fn a_create_record_makes_the_space_and_the_chain_serves_it_back() {
 }
 
 #[tokio::test]
+async fn a_full_disk_refuses_a_new_space_and_leaves_the_others_working() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    rig.app.api.live.set_storage_low(true);
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+    let reply = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    let other = Uuid::new_v4();
+    let create = rig
+        .chain(other)
+        .create(&sam.person, *Uuid::new_v4().as_bytes());
+    let refused = sam.post(&uri(other), request(&[&create])).await;
+    assert_eq!(refused.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        problem_type(&refused),
+        "urn:kemlock:problem:server-storage-low"
+    );
+    rig.app.api.live.set_storage_low(false);
+    let taken = sam.post(&uri(other), request(&[&create])).await;
+    assert_eq!(taken.status, StatusCode::CREATED, "{:?}", taken.json());
+}
+
+#[tokio::test]
 async fn confirm_and_seal_after_the_invitee_accepted_make_a_member_with_a_key() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org", 1).await;
@@ -1707,6 +1733,27 @@ async fn a_space_that_takes_signed_writes_only_refuses_an_unsigned_rewrite() {
     let sam = rig.person("sam@example.org", 1).await;
     let (space, collection, mut chain, _) = make(&rig, &sam).await;
     let id = made_item(&sam, space, collection).await;
+    // The flag goes on only once nothing is unsigned: Sam saves the item again, signed.
+    let saved = signed_rewrite(
+        &sam,
+        space,
+        collection,
+        rewrite(space, collection, id, 1, 1),
+    );
+    let reply = sam
+        .client
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                access_token: Some(sam.session.access_token.as_str()),
+                headers: vec![("if-match", "1".to_owned())],
+                body: Some(saved["item"].clone()),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let asked = sam
         .call(
             "PUT",
@@ -1717,7 +1764,7 @@ async fn a_space_that_takes_signed_writes_only_refuses_an_unsigned_rewrite() {
     assert_eq!(asked.status, StatusCode::NO_CONTENT, "{:?}", asked.json());
 
     let keys = chain.rotate_collection(&sam.person, *collection.as_bytes(), 2, &[&sam.person]);
-    let bare = rewrite(space, collection, id, 1, 2);
+    let bare = rewrite(space, collection, id, 2, 2);
     let mut body = request(&[&keys]);
     body["writes"] = json!([bare.clone()]);
     let refused = sam.post(&uri(space), body).await;

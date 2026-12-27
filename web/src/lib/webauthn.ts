@@ -3,9 +3,9 @@
 // and the base64url wire shape are in `passkey.ts`; this is the flow on top, shared by first-run
 // setup and Account security, so neither repeats the PRF wrap step.
 //
-// The PRF output and the root key never leave the browser: only the wrap of the root key under the
-// PRF output goes to the server (docs/crypto.md, "The passkey PRF wrap of the root key").
-import type { PasskeyDto, PasskeysApi, SecurityKeyApi } from '@/api/passkeys';
+// The PRF output, the Secret Key and the root key never leave the browser: only the wrap of the root
+// key under the first two goes to the server (docs/crypto.md, "The passkey PRF wrap of the root key").
+import type { PasskeyDto, PasskeysApi, PrfWrapDto, SecurityKeyApi } from '@/api/passkeys';
 import type { Proof, WebauthnProof } from '@/api/twoStep';
 import type { CryptoPort } from '@/crypto-port';
 import { encodeB64, wipe } from './b64url';
@@ -17,6 +17,7 @@ import {
   encodeNewCredential,
   passkeysAvailable,
 } from './passkey';
+import { type WrapMarks, wrapMarks } from './wrapMarks';
 
 export { decodeB64 as fromBase64Url, encodeB64 as toBase64Url } from './b64url';
 export {
@@ -29,7 +30,13 @@ export {
 
 export interface RegisterPasskeyDeps {
   passkeys: Pick<PasskeysApi, 'creationOptions' | 'register'>;
-  crypto: Pick<CryptoPort, 'prfWrapRoot'>;
+  crypto: Pick<CryptoPort, 'prfWrapRootV2' | 'secretKeyV2Import' | 'release'>;
+  /**
+   * The account's Secret Key, when a copy of the vault key can be stored: undefined, or no such
+   * function, makes a passkey that signs in and does not open the vault.
+   */
+  secretKey?: () => Promise<string | undefined>;
+  marks?: WrapMarks;
   /** Defaults to `createPasskey`; tests pass a fake authenticator. */
   create?: typeof createPasskey;
 }
@@ -51,30 +58,37 @@ export interface PreparedPasskey {
 }
 
 /**
- * Asks the server for creation options and makes the credential, once. An authenticator that gives a
- * PRF output also gives a wrap of the open account's root key, which opens the vault at sign-in; the
- * output is wiped as soon as the wrap is made, so what is kept for a retry holds no secret. Storing it
- * (`register`) can be repeated when the server refuses a wrong proof, without touching the
- * authenticator again.
+ * Asks the server for creation options and makes the credential, once. With the account's Secret Key,
+ * an authenticator that gives a PRF output also gives a wrap of the open account's root key, which
+ * opens the vault at sign-in; the output is wiped as soon as the wrap is made, so what is kept for a
+ * retry holds no secret. Storing it (`register`) can be repeated when the server refuses a wrong
+ * proof, without touching the authenticator again.
  */
 export async function preparePasskey(deps: RegisterPasskeyDeps): Promise<PreparedPasskey> {
-  const options = await deps.passkeys.creationOptions();
-  const made = await (deps.create ?? createPasskey)(options);
-  let prf: { wrappedKey: string; keyVersion: number } | undefined;
+  // Together: the authenticator is asked soon after the press, which some browsers require.
+  const [options, secretKey] = await Promise.all([deps.passkeys.creationOptions(), deps.secretKey?.()]);
+  const made = await (deps.create ?? createPasskey)(options, secretKey !== undefined);
+  let prf: PrfWrapDto | undefined;
+  let handle: Uint8Array | undefined;
   try {
-    if (made.prfOutput) {
-      const wrap = await deps.crypto.prfWrapRoot(made.prfOutput, made.credentialId);
-      prf = { wrappedKey: encodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion };
+    if (made.prfOutput && secretKey !== undefined) {
+      handle = await deps.crypto.secretKeyV2Import(secretKey);
+      const wrap = await deps.crypto.prfWrapRootV2(made.prfOutput, made.credentialId, handle);
+      prf = { wrappedKey: encodeB64(wrap.wrappedKey), keyVersion: wrap.keyVersion, wrapVersion: 2 };
     }
   } finally {
     wipe(made.prfOutput);
+    if (handle) await deps.crypto.release(handle).catch(() => undefined);
   }
   return {
     register: async (name, source) => {
       const proof = await resolveProof(source);
-      return proof === undefined
-        ? deps.passkeys.register(name, made.credential, prf)
-        : deps.passkeys.register(name, made.credential, prf, proof);
+      const passkey =
+        proof === undefined
+          ? await deps.passkeys.register(name, made.credential, prf)
+          : await deps.passkeys.register(name, made.credential, prf, proof);
+      if (prf) (deps.marks ?? wrapMarks).note(made.credentialId);
+      return passkey;
     },
   };
 }

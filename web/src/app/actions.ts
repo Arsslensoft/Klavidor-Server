@@ -1,6 +1,7 @@
-import { type Tokens, createApi } from '@/api/client';
+import { type Tokens, createApi, tokensFromResponse } from '@/api/client';
 import { createDevicesApi } from '@/api/devices';
 import { ApiError } from '@/api/errors';
+import type { TokenResponse } from '@/api/types';
 import { clearCopiedSecret } from '@/lib/clipboard';
 import { forgetLoaded, beforeLeaving } from './forget';
 import { vaultCrypto } from '@/crypto-port';
@@ -117,6 +118,15 @@ function createDetachedDevicesApi(held: Tokens) {
     devices: createDevicesApi(detached),
     hasTokens: () => tokens !== undefined,
   };
+}
+
+/**
+ * Takes back a sign-in this page will not keep: the device it made is signed out, with the sign-in's
+ * own tokens and without touching the session of the page.
+ */
+export async function discardSignIn(tokens: TokenResponse): Promise<void> {
+  const { devices } = createDetachedDevicesApi(tokensFromResponse(tokens, Date.now()));
+  await devices.signOut(tokens.deviceId).catch(() => devices.endSession());
 }
 
 /**

@@ -56,6 +56,17 @@ export function decodeRequestOptions(options: Record<string, unknown>): PublicKe
   };
 }
 
+/**
+ * The extension results as they go to the server: of `prf`, only whether it is on. Its output opens
+ * the vault, so it stays in this browser (docs/crypto.md, "The passkey PRF wrap of the root key").
+ */
+function withoutPrfResults(results: unknown): Record<string, unknown> {
+  if (typeof results !== 'object' || results === null) return {};
+  const { prf, ...rest } = results as Record<string, unknown>;
+  const enabled = (prf as { enabled?: unknown } | undefined)?.enabled;
+  return typeof enabled === 'boolean' ? { ...rest, prf: { enabled } } : rest;
+}
+
 /** The credential as JSON, every buffer base64url (what `PublicKeyCredential.toJSON()` gives). */
 export function encodeCredential(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response as AuthenticatorAssertionResponse;
@@ -71,7 +82,7 @@ export function encodeCredential(credential: PublicKeyCredential): Record<string
       signature: encodeB64(new Uint8Array(response.signature)),
       ...(userHandle ? { userHandle: encodeB64(new Uint8Array(userHandle)) } : {}),
     },
-    clientExtensionResults: credential.getClientExtensionResults(),
+    clientExtensionResults: withoutPrfResults(credential.getClientExtensionResults()),
   };
 }
 
@@ -161,7 +172,11 @@ export function decodeCreationOptions(options: Record<string, unknown>): PublicK
 
 /** The new credential as JSON, every buffer base64url (`PublicKeyCredential.toJSON()`). */
 export function encodeNewCredential(credential: PublicKeyCredential): Record<string, unknown> {
-  if (typeof credential.toJSON === 'function') return credential.toJSON() as unknown as Record<string, unknown>;
+  // The browser's own JSON carries the PRF output too, as base64url, when it was asked for here.
+  if (typeof credential.toJSON === 'function') {
+    const json = credential.toJSON() as unknown as Record<string, unknown>;
+    return { ...json, clientExtensionResults: withoutPrfResults(json['clientExtensionResults']) };
+  }
   const response = credential.response as AuthenticatorAttestationResponse;
   return {
     id: credential.id,
@@ -173,7 +188,7 @@ export function encodeNewCredential(credential: PublicKeyCredential): Record<str
       clientDataJSON: encodeB64(new Uint8Array(response.clientDataJSON)),
       transports: typeof response.getTransports === 'function' ? response.getTransports() : [],
     },
-    clientExtensionResults: credential.getClientExtensionResults(),
+    clientExtensionResults: withoutPrfResults(credential.getClientExtensionResults()),
   };
 }
 
@@ -190,7 +205,11 @@ export interface NewPasskey {
  * for the PRF extension. An authenticator that does not evaluate it at creation but supports it
  * is asked once more for the output, with a challenge of our own that goes nowhere.
  */
-export async function createPasskey(options: Record<string, unknown>): Promise<NewPasskey> {
+export async function createPasskey(
+  options: Record<string, unknown>,
+  /** False where no copy of the vault key will be made: the authenticator is not asked again. */
+  output = true,
+): Promise<NewPasskey> {
   if (!passkeysAvailable() || typeof navigator.credentials.create !== 'function') {
     throw new PasskeyError('unavailable');
   }
@@ -215,7 +234,7 @@ export async function createPasskey(options: Record<string, unknown>): Promise<N
   const credentialId = new Uint8Array(made.rawId);
   let prfOutput = prfOutputOf(made);
   const enabled = (made.getClientExtensionResults() as { prf?: { enabled?: boolean } }).prf?.enabled;
-  if (!prfOutput && enabled) {
+  if (!prfOutput && enabled && output) {
     try {
       const answer = await getCredential(
         {

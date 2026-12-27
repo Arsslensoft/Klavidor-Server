@@ -4,10 +4,13 @@
 //   u8(1), u8(3), nonce(12), AES-256-GCM(non-extractable key, nonce, root key, aad), tag(16)
 //   aad = "kemlock/v1/root-wrap/device", account id (16), device id (16), u32be(key version)
 //
-// The AES key is made here, non-extractable, and kept in IndexedDB as a key object: nothing, this
-// script included, can read its bytes, so the copy the server keeps (PUT /kem/v1/devices/key-copy)
-// opens only in this browser. The root key passes through this module inside the worker and is
-// wiped after use; the page receives only the sealed copy.
+// The AES key is made here, non-extractable, and kept in IndexedDB as a key object: no script can
+// read its bytes, so the copy the server keeps (PUT /kem/v1/devices/key-copy) opens only in this
+// browser. The root key passes through this module inside the worker and is wiped after use.
+//
+// That limits accidents and what a copy of the browser's files or a memory leak gives away. It is no
+// barrier to a hostile script running in the page: such a script can use the key this origin holds,
+// and can ask the worker to open the vault and to seal the root key to a key of its choosing.
 import type { DeviceKeyStore } from './keystore';
 import { CryptoError } from './types';
 

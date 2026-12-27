@@ -70,6 +70,29 @@ struct AccountKeys {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Sk2AccountKeys {
+    #[serde(flatten)]
+    account: AccountKeys,
+    sealed_secret_key: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretKeyCopyOut {
+    sealed_secret_key: String,
+    key_version: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrfWrapV2Out {
+    wrapped_key: String,
+    key_version: u32,
+    wrap_version: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SealedOut {
     ciphertext: String,
     item_key: String,
@@ -119,13 +142,6 @@ struct KitPieceOut {
     index: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PrfWrapOut {
-    wrapped_key: String,
-    key_version: u32,
 }
 
 #[derive(Serialize)]
@@ -223,6 +239,14 @@ struct RotationCommitOut {
     fingerprint: String,
 }
 
+fn prf_wrap_v2_json(wrapped: &[u8], key_version: u32) -> Result<String, JsError> {
+    json(&PrfWrapV2Out {
+        wrapped_key: b64::encode(wrapped),
+        key_version,
+        wrap_version: 2,
+    })
+}
+
 /// An account id given as base64url of its 16 bytes.
 fn b64_id(text: &str) -> Result<[u8; 16], JsError> {
     b64::decode(text)
@@ -313,14 +337,6 @@ impl Vault {
         self.session.release(handle);
     }
 
-    /// Generates a fresh 128-bit `sk1` Secret Key, stores it in a handle, and returns
-    /// `{handle, formatted}` (`KL1-XXXXXX-...`).
-    #[wasm_bindgen(js_name = secretKeyGenerate)]
-    pub fn secret_key_generate(&mut self) -> Result<String, JsError> {
-        let (handle, formatted) = self.session.secret_key_generate().map_err(fail)?;
-        json(&SecretKeyOut { handle, formatted })
-    }
-
     /// Checks a typed `KL1-...` Secret Key locally without storing it: `{}` when valid, or
     /// `{problem: "format" | "checksum"}`.
     #[wasm_bindgen(js_name = secretKeyCheck)]
@@ -352,31 +368,6 @@ impl Vault {
         self.session
             .derive_2skd_auth_secret(password_key, secret_key, &salt)
             .map_err(fail)
-    }
-
-    /// Makes a `v2` (2SKD) account's keys, wrapping the root key under `password_key`,
-    /// `secret_key`, and `export_key`. Consumes `export_key`.
-    #[wasm_bindgen(js_name = newAccountV2)]
-    pub fn new_account_v2(
-        &mut self,
-        account_id: &str,
-        password_key: u32,
-        secret_key: u32,
-        export_key: u32,
-    ) -> Result<String, JsError> {
-        let account_id = ids::parse_uuid(account_id).map_err(fail)?;
-        let account = self
-            .session
-            .new_account_v2(&account_id, password_key, secret_key, export_key)
-            .map_err(fail)?;
-        json(&AccountKeys {
-            public_bundle: b64::encode(&account.public_bundle),
-            bundle_signature: b64::encode(&account.bundle_signature),
-            sealed_private_keys: b64::encode(&account.sealed_private_keys),
-            wrapped_root_key: b64::encode(&account.wrapped_root_key),
-            key_version: account.key_version,
-            fingerprint: account.fingerprint,
-        })
     }
 
     /// Opens a `v2` (2SKD) password wrap of the root key. Consumes `password_key` and `export_key`
@@ -515,6 +506,41 @@ impl Vault {
         res.map_err(fail)
     }
 
+    /// The Secret Key behind a handle as its `KL2-...` text, for the emergency sheet and the
+    /// device's own protected storage.
+    #[wasm_bindgen(js_name = secretKeyV2Format)]
+    pub fn secret_key_v2_format(&self, secret_key: u32) -> Result<String, JsError> {
+        self.session.secret_key_v2_format(secret_key).map_err(fail)
+    }
+
+    /// Whether two handles hold the same Secret Key.
+    #[wasm_bindgen(js_name = secretKeyV2Equals)]
+    pub fn secret_key_v2_equals(&self, a: u32, b: u32) -> Result<bool, JsError> {
+        self.session.secret_key_v2_equals(a, b).map_err(fail)
+    }
+
+    /// The open account's copy of the Secret Key for the server to keep:
+    /// `{sealedSecretKey, keyVersion}` (docs/crypto.md, "The copy for the person's other
+    /// devices").
+    #[wasm_bindgen(js_name = secretKeyCopySeal)]
+    pub fn secret_key_copy_seal(&self, secret_key: u32) -> Result<String, JsError> {
+        let (sealed, key_version) = self
+            .session
+            .secret_key_copy_seal(secret_key)
+            .map_err(fail)?;
+        json(&SecretKeyCopyOut {
+            sealed_secret_key: b64::encode(&sealed),
+            key_version,
+        })
+    }
+
+    /// Opens the server's copy of the Secret Key under the open account into a new handle.
+    #[wasm_bindgen(js_name = secretKeyCopyOpen)]
+    pub fn secret_key_copy_open(&mut self, sealed_secret_key: &str) -> Result<u32, JsError> {
+        let sealed = b64::decode(sealed_secret_key).map_err(fail)?;
+        self.session.secret_key_copy_open(&sealed).map_err(fail)
+    }
+
     /// Derives the 32-byte `v3` (`sk2`) `authSecret` (`HKDF-SHA512`) from `password_key`,
     /// `secret_key` (`sk2`), and `salt` (base64url), returning a handle usable in `opaque2*`.
     #[wasm_bindgen(js_name = derive2skdAuthSecretV3)]
@@ -623,38 +649,11 @@ impl Vault {
         })
     }
 
-    /// Makes a new `sig2` (`v2` bundle) account under a `v1` password-only wrap.
-    #[wasm_bindgen(js_name = newAccountSig2)]
-    pub fn new_account_sig2(
-        &mut self,
-        account_id: &str,
-        master: u32,
-        export_key: u32,
-    ) -> Result<String, JsError> {
-        let account_id = ids::parse_uuid(account_id).map_err(fail)?;
-        let account = self
-            .session
-            .new_account_with_suite(
-                &account_id,
-                master,
-                export_key,
-                kemlock_crypto::sig::SigSuite::Sig2,
-            )
-            .map_err(fail)?;
-        json(&AccountKeys {
-            public_bundle: b64::encode(&account.public_bundle),
-            bundle_signature: b64::encode(&account.bundle_signature),
-            sealed_private_keys: b64::encode(&account.sealed_private_keys),
-            wrapped_root_key: b64::encode(&account.wrapped_root_key),
-            key_version: account.key_version,
-            fingerprint: account.fingerprint,
-        })
-    }
-
-    /// Makes a `v3` (`sk2` + `sig2`) account's keys, wrapping the root key under `password_key`,
-    /// `secret_key` (`sk2`), and `export_key`. Consumes `export_key`.
-    #[wasm_bindgen(js_name = newAccountV3)]
-    pub fn new_account_v3(
+    /// Makes the keys of a new account with a Secret Key: `{publicBundle, bundleSignature,
+    /// sealedPrivateKeys, wrappedRootKey, keyVersion, fingerprint, sealedSecretKey}`. Consumes
+    /// `export_key`; keeps `password_key` and `secret_key`.
+    #[wasm_bindgen(js_name = newAccountSk2)]
+    pub fn new_account_sk2(
         &mut self,
         account_id: &str,
         password_key: u32,
@@ -662,17 +661,21 @@ impl Vault {
         export_key: u32,
     ) -> Result<String, JsError> {
         let account_id = ids::parse_uuid(account_id).map_err(fail)?;
-        let account = self
+        let made = self
             .session
-            .new_account_v3(&account_id, password_key, secret_key, export_key)
+            .new_account_sk2(&account_id, password_key, secret_key, export_key)
             .map_err(fail)?;
-        json(&AccountKeys {
-            public_bundle: b64::encode(&account.public_bundle),
-            bundle_signature: b64::encode(&account.bundle_signature),
-            sealed_private_keys: b64::encode(&account.sealed_private_keys),
-            wrapped_root_key: b64::encode(&account.wrapped_root_key),
-            key_version: account.key_version,
-            fingerprint: account.fingerprint,
+        let account = made.account;
+        json(&Sk2AccountKeys {
+            account: AccountKeys {
+                public_bundle: b64::encode(&account.public_bundle),
+                bundle_signature: b64::encode(&account.bundle_signature),
+                sealed_private_keys: b64::encode(&account.sealed_private_keys),
+                wrapped_root_key: b64::encode(&account.wrapped_root_key),
+                key_version: account.key_version,
+                fingerprint: account.fingerprint,
+            },
+            sealed_secret_key: b64::encode(&made.sealed_secret_key),
         })
     }
 
@@ -724,31 +727,6 @@ impl Vault {
             .rewrap_root_v3(password_key, secret_key, export_key)
             .map_err(fail)?;
         Ok(b64::encode(&wrapped))
-    }
-
-    /// Makes a new account's keys and returns the register route's fields as
-    /// `{publicBundle, bundleSignature, sealedPrivateKeys, wrappedRootKey, keyVersion,
-    /// fingerprint}`. Consumes the master and export handles.
-    #[wasm_bindgen(js_name = newAccount)]
-    pub fn new_account(
-        &mut self,
-        account_id: &str,
-        master: u32,
-        export_key: u32,
-    ) -> Result<String, JsError> {
-        let account_id = ids::parse_uuid(account_id).map_err(fail)?;
-        let account = self
-            .session
-            .new_account(&account_id, master, export_key)
-            .map_err(fail)?;
-        json(&AccountKeys {
-            public_bundle: b64::encode(&account.public_bundle),
-            bundle_signature: b64::encode(&account.bundle_signature),
-            sealed_private_keys: b64::encode(&account.sealed_private_keys),
-            wrapped_root_key: b64::encode(&account.wrapped_root_key),
-            key_version: account.key_version,
-            fingerprint: account.fingerprint,
-        })
     }
 
     /// Makes the keys of an account that has no password (single sign-on made it) and leaves it
@@ -822,7 +800,8 @@ impl Vault {
     }
 
     /// Seals an item for the server: `{ciphertext, itemKey, keyVersion}`. `owner` is
-    /// `user:<uuid>`, and must be the unlocked account.
+    /// `user:<uuid>`, and must be the unlocked account. The JSON is padded with spaces first
+    /// (docs/crypto.md, "Padding").
     #[wasm_bindgen(js_name = sealItem)]
     pub fn seal_item(
         &self,
@@ -836,7 +815,7 @@ impl Vault {
         let owner = ids::parse_owner(owner).map_err(fail)?;
         let sealed = self
             .session
-            .seal_item(&id, &owner, kind, revision, item_json.as_bytes())
+            .seal_item(&id, &owner, kind, revision, &session::padded(item_json))
             .map_err(fail)?;
         json(&SealedOut {
             ciphertext: b64::encode(&sealed.ciphertext),
@@ -998,6 +977,104 @@ impl Vault {
     pub fn send_open_file(&self, link_key: &str, file: &[u8]) -> Result<Vec<u8>, JsError> {
         let link_key = sends::parse_link_key(link_key).map_err(fail)?;
         let plain = sends::open_file(&link_key, file).map_err(fail)?;
+        Ok(plain.to_vec())
+    }
+
+    /// Runs Argon2id over a Send's password once and returns the handle the format 2 calls take.
+    /// This call wipes its copy of the password.
+    #[wasm_bindgen(js_name = sendPasswordKey)]
+    pub fn send_password_key(
+        &mut self,
+        id: &str,
+        link_key: &str,
+        mut password: String,
+    ) -> Result<u32, JsError> {
+        let result = sends::send_id(id).and_then(|id| {
+            let link_key = sends::parse_link_key(link_key)?;
+            self.session.send_password_key(&id, &link_key, &password)
+        });
+        password.zeroize();
+        result.map_err(fail)
+    }
+
+    /// The format 2 password proof the server checks, base64url.
+    #[wasm_bindgen(js_name = sendProofV2)]
+    pub fn send_proof_v2(&self, send_key: u32) -> Result<String, JsError> {
+        let password_key = self.session.send_password(send_key).map_err(fail)?;
+        let proof = sends::proof_v2(&password_key).map_err(fail)?;
+        Ok(b64::encode(proof.as_slice()))
+    }
+
+    /// As `sendSeal`, with the payload under the format 2 key: `{payload, meta}`.
+    #[wasm_bindgen(js_name = sendSealV2)]
+    pub fn send_seal_v2(
+        &self,
+        send_key: u32,
+        id: &str,
+        kind: &str,
+        link_key: &str,
+        payload_json: &str,
+        meta_json: &str,
+    ) -> Result<String, JsError> {
+        let id = sends::send_id(id).map_err(fail)?;
+        let kind = sends::kind(kind).map_err(fail)?;
+        let link_key = sends::parse_link_key(link_key).map_err(fail)?;
+        let password_key = self.session.send_password(send_key).map_err(fail)?;
+        let payload =
+            sends::seal_payload_v2(&id, kind, &link_key, &password_key, payload_json.as_bytes())
+                .map_err(fail)?;
+        let meta = self
+            .session
+            .seal_send_meta(&id, kind, meta_json.as_bytes())
+            .map_err(fail)?;
+        json(&SealedSend {
+            payload: b64::encode(&payload),
+            meta: b64::encode(&meta),
+        })
+    }
+
+    /// A format 2 Send's payload JSON, opened with the link key and the password key.
+    #[wasm_bindgen(js_name = sendOpenPayloadV2)]
+    pub fn send_open_payload_v2(
+        &self,
+        send_key: u32,
+        id: &str,
+        kind: &str,
+        link_key: &str,
+        payload: &str,
+    ) -> Result<String, JsError> {
+        let id = sends::send_id(id).map_err(fail)?;
+        let kind = sends::kind(kind).map_err(fail)?;
+        let link_key = sends::parse_link_key(link_key).map_err(fail)?;
+        let payload = b64::decode(payload).map_err(fail)?;
+        let password_key = self.session.send_password(send_key).map_err(fail)?;
+        sends::open_payload_v2(&id, kind, &link_key, &password_key, &payload).map_err(fail)
+    }
+
+    /// A file as the `KMA1` file a format 2 file Send stores.
+    #[wasm_bindgen(js_name = sendSealFileV2)]
+    pub fn send_seal_file_v2(
+        &self,
+        send_key: u32,
+        link_key: &str,
+        plain: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        let link_key = sends::parse_link_key(link_key).map_err(fail)?;
+        let password_key = self.session.send_password(send_key).map_err(fail)?;
+        sends::seal_file_v2(&link_key, &password_key, plain).map_err(fail)
+    }
+
+    /// The plaintext of a format 2 file Send's `KMA1` file.
+    #[wasm_bindgen(js_name = sendOpenFileV2)]
+    pub fn send_open_file_v2(
+        &self,
+        send_key: u32,
+        link_key: &str,
+        file: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        let link_key = sends::parse_link_key(link_key).map_err(fail)?;
+        let password_key = self.session.send_password(send_key).map_err(fail)?;
+        let plain = sends::open_file_v2(&link_key, &password_key, file).map_err(fail)?;
         Ok(plain.to_vec())
     }
 
@@ -1238,7 +1315,8 @@ impl Vault {
             .map_err(fail)
     }
 
-    /// Opens the vault with an approved root key (from `openApprovedKey`). With
+    /// Opens the vault with an approved root key (from `openApprovedKey`), or one opened from a
+    /// passkey or kit wrap, which `key_version` then has to be that wrap's. With
     /// `sealed_private_keys` it opens the `kx1` and `sig1` private keys too. With `public_bundle`
     /// (base64url, the account's bundle) it also requires those keys to be the bundle's, and
     /// refuses to unlock otherwise: the page passes it whenever the root key came from an
@@ -1275,23 +1353,6 @@ impl Vault {
             .map_err(fail)
     }
 
-    /// Wraps the open account's root key under a passkey's PRF output (base64url, 32 bytes) and
-    /// the credential's raw id (base64url): `{wrappedKey, keyVersion}`, for the server to keep
-    /// (docs/crypto.md, "The passkey PRF wrap of the root key").
-    #[wasm_bindgen(js_name = prfWrapRoot)]
-    pub fn prf_wrap_root(&self, prf_output: &str, credential_id: &str) -> Result<String, JsError> {
-        let prf = b64::decode(prf_output).map_err(fail)?;
-        let credential = b64::decode(credential_id).map_err(fail)?;
-        let (wrapped, key_version) = self
-            .session
-            .prf_wrap_root(&prf, &credential)
-            .map_err(fail)?;
-        json(&PrfWrapOut {
-            wrapped_key: b64::encode(&wrapped),
-            key_version,
-        })
-    }
-
     /// Wraps the open account's root key under a new master key and OPAQUE export key (the
     /// handles `masterKey` and `opaqueRegisterFinish` made), for a change of master password or
     /// of sign-in address: base64url of the 92-byte wrap, for the server to keep. The root key
@@ -1320,6 +1381,51 @@ impl Vault {
         let wrapped = b64::decode(wrapped).map_err(fail)?;
         self.session
             .prf_open_root_key(&prf, &credential, &account, key_version, &wrapped)
+            .map_err(fail)
+    }
+
+    /// Wraps the open account's root key under a passkey's PRF output and the Secret Key:
+    /// `{wrappedKey, keyVersion, wrapVersion: 2}`.
+    #[wasm_bindgen(js_name = prfWrapRootV2)]
+    pub fn prf_wrap_root_v2(
+        &self,
+        prf_output: &str,
+        credential_id: &str,
+        secret_key: u32,
+    ) -> Result<String, JsError> {
+        let prf = zeroize::Zeroizing::new(b64::decode(prf_output).map_err(fail)?);
+        let credential = b64::decode(credential_id).map_err(fail)?;
+        let (wrapped, key_version) = self
+            .session
+            .prf_wrap_root_v2(&prf, &credential, secret_key)
+            .map_err(fail)?;
+        prf_wrap_v2_json(&wrapped, key_version)
+    }
+
+    /// Opens a version 2 PRF wrap into a root key handle for `unlockWithRoot`.
+    #[wasm_bindgen(js_name = prfOpenRootV2)]
+    pub fn prf_open_root_v2(
+        &mut self,
+        prf_output: &str,
+        credential_id: &str,
+        secret_key: u32,
+        account_id: &str,
+        key_version: u32,
+        wrapped: &str,
+    ) -> Result<u32, JsError> {
+        let prf = zeroize::Zeroizing::new(b64::decode(prf_output).map_err(fail)?);
+        let credential = b64::decode(credential_id).map_err(fail)?;
+        let account = ids::parse_uuid(account_id).map_err(fail)?;
+        let wrapped = b64::decode(wrapped).map_err(fail)?;
+        self.session
+            .prf_open_root_key_v2(
+                &prf,
+                &credential,
+                secret_key,
+                &account,
+                key_version,
+                &wrapped,
+            )
             .map_err(fail)
     }
 
@@ -1418,7 +1524,7 @@ impl Vault {
                 &id,
                 kind,
                 revision,
-                item_json.as_bytes(),
+                &session::padded(item_json),
             )
             .map_err(fail)?;
         json(&SealedOut {
@@ -1919,7 +2025,8 @@ impl Vault {
     /// [{target, sealed}]}`: the space's live items as the server serves them, and, when the space
     /// key is replaced, its sealed names. Answers as `buildChainRecords` does, with `held` (the ids
     /// of the items this account can't re-write) and `writes` beside the records, or no records
-    /// when there is nothing this account can replace.
+    /// when there is nothing this account can replace. `"copied": true` in `replacement` replaces,
+    /// besides the marked keys, every key with `beforeRekey` in the view that this account may.
     #[wasm_bindgen(js_name = buildKeyReplacement)]
     pub fn build_key_replacement(
         &self,
@@ -1958,12 +2065,28 @@ impl Vault {
         self.session.space_chain_view(&space).map_err(fail)
     }
 
-    /// Says the person compared the fingerprint first contact asked for and it matched: the
-    /// chain is trusted, and the space's keys may be opened.
+    /// Trusts the chain held for a space, so its keys may be opened and sealed. Exactly one of
+    /// `fingerprint`, the one the person compared (spaces are ignored), and `without` says on what:
+    /// `"nobody-to-compare"` for a chain that names no Owner to compare with, after the person chose
+    /// to go on, and `"restored"` for a chain already trusted that the person accepted after a
+    /// restored server. Throws `invalid`, and changes nothing, when it doesn't fit the chain.
     #[wasm_bindgen(js_name = acceptFirstContact)]
-    pub fn accept_first_contact(&mut self, space_id: &str) -> Result<(), JsError> {
+    pub fn accept_first_contact(
+        &mut self,
+        space_id: &str,
+        fingerprint: Option<String>,
+        without: Option<String>,
+    ) -> Result<(), JsError> {
         let space = ids::parse_uuid(space_id).map_err(fail)?;
-        self.session.accept_first_contact(&space).map_err(fail)
+        let accepted = match (fingerprint.as_deref(), without.as_deref()) {
+            (Some(shown), None) => chain::Accepted::Compared(shown),
+            (None, Some("nobody-to-compare")) => chain::Accepted::NobodyToCompare,
+            (None, Some("restored")) => chain::Accepted::Restored,
+            _ => return Err(fail(Error::Invalid)),
+        };
+        self.session
+            .accept_first_contact(&space, accepted)
+            .map_err(fail)
     }
 
     /// Forgets the verified chain of a space and its keys, after the person accepted the shorter
@@ -2169,24 +2292,94 @@ impl Vault {
         Ok(b64::encode(&wrapped))
     }
 
-    /// The new root key wrapped under a passkey's PRF output and credential id:
-    /// `{wrappedKey, keyVersion}` at the new key version.
-    #[wasm_bindgen(js_name = rotationPrfWrap)]
-    pub fn rotation_prf_wrap(
+    /// The new root key wrapped under a password key, a Secret Key and an OPAQUE export key:
+    /// base64url of the 92-byte wrap. Consumes `password_key` and `export_key` on success.
+    #[wasm_bindgen(js_name = rotationWrapPasswordV3)]
+    pub fn rotation_wrap_password_v3(
+        &mut self,
+        password_key: u32,
+        secret_key: u32,
+        export_key: u32,
+    ) -> Result<String, JsError> {
+        let wrapped = self
+            .session
+            .rotation_wrap_password_v3(password_key, secret_key, export_key)
+            .map_err(fail)?;
+        Ok(b64::encode(&wrapped))
+    }
+
+    /// The copy of the Secret Key under the new keys: `{sealedSecretKey, keyVersion}`.
+    #[wasm_bindgen(js_name = rotationSecretKeyCopySeal)]
+    pub fn rotation_secret_key_copy_seal(&self, secret_key: u32) -> Result<String, JsError> {
+        let (sealed, key_version) = self
+            .session
+            .rotation_secret_key_copy_seal(secret_key)
+            .map_err(fail)?;
+        json(&SecretKeyCopyOut {
+            sealed_secret_key: b64::encode(&sealed),
+            key_version,
+        })
+    }
+
+    /// The new root key's passkey wrap: `{wrappedKey, keyVersion, wrapVersion: 2}`.
+    #[wasm_bindgen(js_name = rotationPrfWrapV2)]
+    pub fn rotation_prf_wrap_v2(
         &self,
         prf_output: &str,
         credential_id: &str,
+        secret_key: u32,
     ) -> Result<String, JsError> {
         let prf = zeroize::Zeroizing::new(b64::decode(prf_output).map_err(fail)?);
         let credential = b64::decode(credential_id).map_err(fail)?;
         let (wrapped, key_version) = self
             .session
-            .rotation_prf_wrap(&prf, &credential)
+            .rotation_prf_wrap_v2(&prf, &credential, secret_key)
             .map_err(fail)?;
-        json(&PrfWrapOut {
-            wrapped_key: b64::encode(&wrapped),
+        prf_wrap_v2_json(&wrapped, key_version)
+    }
+
+    /// Opens the pair from before a rotation, so this device can move the spaces:
+    /// `{keyVersion, fingerprint}` of that pair's bundle.
+    #[wasm_bindgen(js_name = previousKeysOpen)]
+    pub fn previous_keys_open(
+        &mut self,
+        sealed_previous_private_keys: &str,
+        previous_key_version: u32,
+    ) -> Result<String, JsError> {
+        let sealed = b64::decode(sealed_previous_private_keys).map_err(fail)?;
+        let (key_version, fingerprint) = self
+            .session
+            .previous_keys_open(&sealed, previous_key_version)
+            .map_err(fail)?;
+        json(&RotationCommitOut {
             key_version,
+            fingerprint,
         })
+    }
+
+    /// Drops the pair from before a rotation: the spaces have moved.
+    #[wasm_bindgen(js_name = previousKeysForget)]
+    pub fn previous_keys_forget(&mut self) {
+        self.session.previous_keys_forget();
+    }
+
+    /// The records that move a space to the account's new keys, as `buildChainRecords` answers;
+    /// a `rekey` carries `cosignature`.
+    #[wasm_bindgen(js_name = buildRekey)]
+    pub fn build_rekey(&self, space_id: &str, at: u32) -> Result<String, JsError> {
+        let space = ids::parse_uuid(space_id).map_err(fail)?;
+        let built = self
+            .session
+            .build_rekey(&space, u64::from(at))
+            .map_err(fail)?;
+        json(&built)
+    }
+
+    /// The account's current `kx1` public key, base64url.
+    #[wasm_bindgen(js_name = ownExchangeKey)]
+    pub fn own_exchange_key(&self) -> Result<String, JsError> {
+        let public = self.session.own_exchange_key().map_err(fail)?;
+        Ok(b64::encode(&public))
     }
 
     /// A new Recovery Kit for the new root key: `{kitId, pieces, wrappedKey, keyVersion}`.
@@ -2335,5 +2528,28 @@ mod tests {
         })
         .expect("json");
         assert_eq!(text, r#"{"finalization":"f","exportKey":4}"#);
+        let text = serde_json::to_string(&Sk2AccountKeys {
+            account: AccountKeys {
+                public_bundle: "b".into(),
+                bundle_signature: "s".into(),
+                sealed_private_keys: "p".into(),
+                wrapped_root_key: "w".into(),
+                key_version: 1,
+                fingerprint: "f".into(),
+            },
+            sealed_secret_key: "k".into(),
+        })
+        .expect("json");
+        assert_eq!(
+            text,
+            r#"{"publicBundle":"b","bundleSignature":"s","sealedPrivateKeys":"p","wrappedRootKey":"w","keyVersion":1,"fingerprint":"f","sealedSecretKey":"k"}"#
+        );
+        let text = serde_json::to_string(&PrfWrapV2Out {
+            wrapped_key: "w".into(),
+            key_version: 2,
+            wrap_version: 2,
+        })
+        .expect("json");
+        assert_eq!(text, r#"{"wrappedKey":"w","keyVersion":2,"wrapVersion":2}"#);
     }
 }

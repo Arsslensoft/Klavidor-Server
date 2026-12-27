@@ -22,6 +22,7 @@ use crate::sign_in::{SecondStep, SignedIn};
 use crate::sso::claims::{EmailTrust, amr_shows_mfa, email_domain, email_trust};
 use crate::sso::config::{SsoConfig, valid_verifier};
 use crate::sso::error::SsoError;
+use crate::sso::links::provider_of;
 use crate::sso::model::{CodeExchange, IdentityClaims, SsoIdentity, SsoSession, SsoSettings};
 use crate::sso::ports::{
     GroupSync, OidcProvider, SsoIdentityRepo, SsoSettingsRepo, VerifiedDomainRepo,
@@ -73,6 +74,9 @@ pub struct SsoSignedIn {
     /// Klavidor's own two-step check was skipped because the ID token's `amr` shows the provider
     /// did multi-factor authentication ("Via SSO").
     pub mfa_via_sso: bool,
+    /// The provider's host, when this sign-in linked it to an account that was already there: the
+    /// owner is told.
+    pub linked_to: Option<String>,
 }
 
 /// The link from a provider's subject to `user`, made now.
@@ -163,9 +167,19 @@ where
         let email = self.trusted_email(&settings, &claims).await?;
 
         // 3. The account: linked, linkable by email, or new.
-        let (user, new_account, amr_trusted) = self
+        let (user, new_account, amr_trusted, linked) = self
             .resolve_account(&settings, &claims, &email, now)
             .await?;
+        // A change of the account's keys or sign-in that is still running is waited out, and the
+        // session is made from what it left.
+        let user = if crate::key_writes::settled(&self.users, user.id).await? {
+            self.users
+                .by_id(user.id)
+                .await?
+                .ok_or(SsoError::Unauthorized)?
+        } else {
+            user
+        };
         // The provider has said who this is, so the account may be told it is disabled. Before the
         // identity is touched or the group rules apply: a disabled account changes nothing here.
         if self.users.account_disabled(user.id).await? {
@@ -244,6 +258,7 @@ where
                     subject: claims.subject.clone(),
                     session_id: claims.session_id.clone(),
                 }),
+                approval: None,
             };
             return Ok(SsoSignedIn {
                 outcome: SignedIn::SecondStep(SecondStep {
@@ -253,6 +268,7 @@ where
                 user: user.id,
                 new_account,
                 mfa_via_sso: false,
+                linked_to: linked.then(|| provider_of(&claims.issuer)),
             });
         }
 
@@ -271,7 +287,18 @@ where
             started_at: now,
         };
         // A session no logout could end is not one to hand out: a failed write fails the sign-in.
-        self.repos.record_sso_session(&started).await?;
+        // So does a link removed while this sign-in was under way.
+        match self.repos.record_sso_session(&started).await {
+            Ok(()) => {}
+            Err(StoreError::SignInRemoved) => {
+                return Err(SsoError::LinkRemoved {
+                    user: user.id,
+                    provider: provider_of(&claims.issuer),
+                    tell: false,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
         let tokens = self
             .sessions
             .issue(&user, &device, &input.jkt, None)
@@ -284,6 +311,7 @@ where
             user: user.id,
             new_account,
             mfa_via_sso: !rows.is_empty() && provider_did_mfa,
+            linked_to: linked.then(|| provider_of(&claims.issuer)),
         })
     }
 
@@ -298,7 +326,7 @@ where
         let email = claims
             .email
             .as_deref()
-            .and_then(|e| Email::parse(e).ok())
+            .and_then(|e| Email::parse_new(e).ok())
             .ok_or(SsoError::EmailNotVerified)?;
         match trust {
             EmailTrust::Verified => Ok(email),
@@ -332,7 +360,7 @@ where
         claims: &IdentityClaims,
         email: &Email,
         now: OffsetDateTime,
-    ) -> Result<(User, bool, bool), SsoError> {
+    ) -> Result<(User, bool, bool, bool), SsoError> {
         match self.find_or_make(settings, claims, email, now).await {
             Err(SsoError::App(AppError::Duplicate)) => {
                 self.find_or_make(settings, claims, email, now).await
@@ -347,7 +375,7 @@ where
         claims: &IdentityClaims,
         email: &Email,
         now: OffsetDateTime,
-    ) -> Result<(User, bool, bool), SsoError> {
+    ) -> Result<(User, bool, bool, bool), SsoError> {
         // Linked already: issuer and subject name the account, whatever the email says now.
         if let Some(identity) = self
             .repos
@@ -359,7 +387,16 @@ where
                 .by_id(identity.user)
                 .await?
                 .ok_or(SsoError::Unauthorized)?;
-            return Ok((user, false, identity.confirmed));
+            // A link made to an account that was already there stops standing in for its second
+            // step once one is turned on after the link.
+            let superseded = identity.linked_at > user.created_at
+                && self
+                    .two_factor
+                    .list(user.id)
+                    .await?
+                    .iter()
+                    .any(|t| t.enabled && t.created_at >= identity.linked_at);
+            return Ok((user, false, identity.confirmed && !superseded, false));
         }
 
         if settings.require_verified_domain && !self.domain_verified(email.as_str()).await? {
@@ -385,6 +422,21 @@ where
             if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
                 return Err(AppError::EmailNotConfirmed.into());
             }
+            // Once a link is removed, nothing of that provider is linked by email: a provider can
+            // give the same address a new subject. An identity the account has allowed again is
+            // the one exception, until it has signed in and the removal is forgotten. Any other
+            // sign-in isn't taken as the account's, second step or not.
+            if let Some(tell) = self
+                .repos
+                .removed_issuer_tried(user.id, &claims.issuer, &claims.subject, now)
+                .await?
+            {
+                return Err(SsoError::LinkRemoved {
+                    user: user.id,
+                    provider: provider_of(&claims.issuer),
+                    tell,
+                });
+            }
             // An account that has a second step is not linked here, and its second step is asked
             // at this sign-in and every one like it: nothing has shown this sign-in is the
             // account's owner, and a link stored before the second step passes would stay behind
@@ -398,7 +450,7 @@ where
                 .iter()
                 .any(|t| t.enabled);
             if owes_second_step {
-                return Ok((user, false, false));
+                return Ok((user, false, false, false));
             }
             // Server administrators without a second step are never auto-linked by email (M31): an
             // unlinked admin account with no 2FA challenge must not be taken over via an IdP
@@ -411,7 +463,7 @@ where
             self.sessions
                 .record("account.sso_linked", user.id, None)
                 .await;
-            return Ok((user, false, confirmed));
+            return Ok((user, false, confirmed, true));
         }
 
         if !settings.create_accounts {
@@ -424,7 +476,7 @@ where
         self.repos
             .insert_account_with_identity(&self.users, &user, &identity)
             .await?;
-        Ok((user, true, true))
+        Ok((user, true, true, false))
     }
 
     async fn link(

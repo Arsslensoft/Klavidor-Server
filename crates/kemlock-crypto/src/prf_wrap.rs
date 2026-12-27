@@ -13,6 +13,16 @@
 //! The credential id is the raw WebAuthn credential id. This is the layout `docs/crypto.md` fixes
 //! under "The passkey PRF wrap of the root key". The server stores the wrap as an opaque blob and
 //! never opens it.
+//!
+//! The functions above the `_v2` ones make and open **version 1**, which only opens wraps that
+//! exist. A client makes **version 2**, whose wrap key also takes the account's Secret Key, so the
+//! PRF output alone opens nothing:
+//!
+//! ```text
+//! wrap key = HKDF(ikm = PRF output (32) ‖ Secret Key (32), salt = absent,
+//!                 info = "kemlock/v2/prf-wrap" ‖ lp(credential id), L = 32)
+//! aad      = "kemlock/v2/root-wrap/prf" ‖ account id ‖ u32be(key version) ‖ lp(credential id)
+//! ```
 
 use zeroize::Zeroizing;
 
@@ -20,12 +30,15 @@ use crate::{
     Error, aead,
     backend::{Active, Backend},
     keys::{ROOT_KEY_LEN, RootKey, SecretKey},
+    sk2::{ClientSecretKeyV2, SECRET_KEY_LEN},
     wire::lp,
 };
 
 const SALT_LABEL: &[u8] = b"kemlock/v1/prf-salt";
 const WRAP_INFO: &[u8] = b"kemlock/v1/prf-wrap";
 const AAD_LABEL: &[u8] = b"kemlock/v1/root-wrap/prf";
+const WRAP_V2_INFO: &[u8] = b"kemlock/v2/prf-wrap";
+const AAD_V2_LABEL: &[u8] = b"kemlock/v2/root-wrap/prf";
 
 /// The length of a wrapped root key: nonce, 64 key bytes, tag.
 pub const WRAPPED_LEN: usize = ROOT_KEY_LEN + aead::OVERHEAD;
@@ -128,6 +141,124 @@ pub(crate) fn open_in<B: Backend>(
     Ok(RootKey::from_bytes(bytes))
 }
 
+// ---- version 2: the PRF output and the Secret Key ------------------------------------------------
+
+/// The key a version 2 wrap is made under, from the PRF output, the Secret Key and the credential's
+/// id.
+pub fn wrap_key_v2(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+) -> Result<SecretKey, Error> {
+    wrap_key_v2_in::<Active>(prf_output, secret_key, credential_id)
+}
+
+pub(crate) fn wrap_key_v2_in<B: Backend>(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+) -> Result<SecretKey, Error> {
+    let mut ikm = Zeroizing::new([0u8; 32 + SECRET_KEY_LEN]);
+    ikm[..32].copy_from_slice(prf_output);
+    ikm[32..].copy_from_slice(secret_key.as_bytes());
+    let mut info = Vec::with_capacity(WRAP_V2_INFO.len() + 4 + credential_id.len());
+    info.extend_from_slice(WRAP_V2_INFO);
+    lp(&mut info, credential_id)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    B::hkdf_sha256(&*ikm, None, &info, &mut *out)?;
+    Ok(SecretKey::from_bytes(&out))
+}
+
+/// The additional data of a version 2 wrap.
+pub fn aad_v2(
+    account_id: &[u8; 16],
+    key_version: u32,
+    credential_id: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(AAD_V2_LABEL.len() + 24 + credential_id.len());
+    out.extend_from_slice(AAD_V2_LABEL);
+    out.extend_from_slice(account_id);
+    out.extend_from_slice(&key_version.to_be_bytes());
+    lp(&mut out, credential_id)?;
+    Ok(out)
+}
+
+/// Wraps the root key, version 2: `nonce(12) ‖ ciphertext(64) ‖ tag(16)`.
+pub fn seal_v2(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+    root: &RootKey,
+    account_id: &[u8; 16],
+    key_version: u32,
+) -> Result<Vec<u8>, Error> {
+    seal_v2_in::<Active>(
+        prf_output,
+        secret_key,
+        credential_id,
+        root,
+        account_id,
+        key_version,
+    )
+}
+
+pub(crate) fn seal_v2_in<B: Backend>(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+    root: &RootKey,
+    account_id: &[u8; 16],
+    key_version: u32,
+) -> Result<Vec<u8>, Error> {
+    let key = wrap_key_v2_in::<B>(prf_output, secret_key, credential_id)?;
+    aead::seal::<B>(
+        key.as_bytes(),
+        &aad_v2(account_id, key_version, credential_id)?,
+        root.as_bytes(),
+    )
+}
+
+/// Opens a version 2 wrap. Fails for another PRF output, Secret Key, credential, account or key
+/// version, for a version 1 wrap and for any altered byte.
+pub fn open_v2(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+    wrapped: &[u8],
+    account_id: &[u8; 16],
+    key_version: u32,
+) -> Result<RootKey, Error> {
+    open_v2_in::<Active>(
+        prf_output,
+        secret_key,
+        credential_id,
+        wrapped,
+        account_id,
+        key_version,
+    )
+}
+
+pub(crate) fn open_v2_in<B: Backend>(
+    prf_output: &[u8; 32],
+    secret_key: &ClientSecretKeyV2,
+    credential_id: &[u8],
+    wrapped: &[u8],
+    account_id: &[u8; 16],
+    key_version: u32,
+) -> Result<RootKey, Error> {
+    if wrapped.len() != WRAPPED_LEN {
+        return Err(Error::invalid());
+    }
+    let key = wrap_key_v2_in::<B>(prf_output, secret_key, credential_id)?;
+    let plain = aead::open::<B>(
+        key.as_bytes(),
+        &aad_v2(account_id, key_version, credential_id)?,
+        wrapped,
+    )?;
+    let bytes: &[u8; ROOT_KEY_LEN] = plain.as_slice().try_into().map_err(|_| Error::invalid())?;
+    Ok(RootKey::from_bytes(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +316,53 @@ mod tests {
             assert!(open_in::<B>(&PRF, CREDENTIAL, &altered, &ACCOUNT, 1).is_err());
             assert!(open_in::<B>(&PRF, CREDENTIAL, &wrapped[1..], &ACCOUNT, 1).is_err());
         });
+    }
+
+    fn secret_key() -> ClientSecretKeyV2 {
+        ClientSecretKeyV2::from_bytes(&[0x2a; SECRET_KEY_LEN])
+    }
+
+    #[test]
+    fn version_2_takes_the_prf_output_and_the_secret_key() {
+        for_backends!(B => {
+            let root = RootKey::from_bytes(&[7u8; 64]);
+            let wrapped =
+                seal_v2_in::<B>(&PRF, &secret_key(), CREDENTIAL, &root, &ACCOUNT, 1)
+                    .expect("seal");
+            assert_eq!(wrapped.len(), WRAPPED_LEN);
+            let opened = open_v2_in::<B>(&PRF, &secret_key(), CREDENTIAL, &wrapped, &ACCOUNT, 1)
+                .expect("open");
+            assert_eq!(opened.as_bytes(), root.as_bytes(), "{}", B::NAME);
+
+            let mut ikm = [1u8; 64];
+            ikm[32..].copy_from_slice(&[0x2a; 32]);
+            let mut info = b"kemlock/v2/prf-wrap".to_vec();
+            info.extend_from_slice(&[0, 0, 0, 4, 9, 8, 7, 6]);
+            let mut expected = [0u8; 32];
+            B::hkdf_sha256(&ikm, None, &info, &mut expected).expect("hkdf");
+            let key = wrap_key_v2_in::<B>(&PRF, &secret_key(), CREDENTIAL).expect("key");
+            assert_eq!(key.as_bytes(), &expected, "{}", B::NAME);
+
+            let other = ClientSecretKeyV2::from_bytes(&[0x2b; SECRET_KEY_LEN]);
+            assert!(open_v2_in::<B>(&PRF, &other, CREDENTIAL, &wrapped, &ACCOUNT, 1).is_err());
+            assert!(
+                open_v2_in::<B>(&[2; 32], &secret_key(), CREDENTIAL, &wrapped, &ACCOUNT, 1)
+                    .is_err()
+            );
+            assert!(
+                open_v2_in::<B>(&PRF, &secret_key(), CREDENTIAL, &wrapped, &ACCOUNT, 2).is_err()
+            );
+            assert!(open_in::<B>(&PRF, CREDENTIAL, &wrapped, &ACCOUNT, 1).is_err());
+            let first = seal_in::<B>(&PRF, CREDENTIAL, &root, &ACCOUNT, 1).expect("seal");
+            assert!(
+                open_v2_in::<B>(&PRF, &secret_key(), CREDENTIAL, &first, &ACCOUNT, 1).is_err()
+            );
+        });
+        let mut expected = b"kemlock/v2/root-wrap/prf".to_vec();
+        expected.extend_from_slice(&ACCOUNT);
+        expected.extend_from_slice(&[0, 0, 0, 2]);
+        expected.extend_from_slice(&[0, 0, 0, 4, 9, 8, 7, 6]);
+        assert_eq!(aad_v2(&ACCOUNT, 2, CREDENTIAL).expect("aad"), expected);
     }
 
     #[test]

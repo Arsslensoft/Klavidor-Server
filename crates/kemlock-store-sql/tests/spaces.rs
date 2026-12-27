@@ -1059,6 +1059,53 @@ async fn a_batch_of_vault_and_space_items_is_stored_whole_or_not_at_all() {
 }
 
 #[tokio::test]
+async fn a_member_who_must_use_single_sign_on_keeps_the_only_link() {
+    use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo};
+    const ISSUER: &str = "https://idp.example.org";
+    const NOW: OffsetDateTime = datetime!(2026-12-01 10:00 UTC);
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+    for (user, subject) in [(sam.id, "sub-sam"), (ana.id, "sub-ana")] {
+        let identity = SsoIdentity {
+            issuer: ISSUER.to_owned(),
+            subject: subject.to_owned(),
+            user,
+            email: format!("{subject}@example.org"),
+            linked_at: NOW,
+            last_login_at: NOW,
+            confirmed: true,
+        };
+        SsoIdentityRepo::insert_identity(&store, &identity)
+            .await
+            .expect("links");
+    }
+    SpaceRepo::set_require_sso(&store, space, true)
+        .await
+        .expect("set");
+
+    // Ana has a password, which the space doesn't let her sign in with: the link is her way in.
+    assert_eq!(
+        store.remove_identity(ana.id, ISSUER, "sub-ana", NOW).await,
+        Err(StoreError::LastWayIn)
+    );
+    // The space's owner is exempt, as at sign-in.
+    assert!(
+        (store.remove_identity(sam.id, ISSUER, "sub-sam", NOW).await).is_ok(),
+        "an owner signs in with the password"
+    );
+    SpaceRepo::set_require_sso(&store, space, false)
+        .await
+        .expect("cleared");
+    assert!(
+        (store.remove_identity(ana.id, ISSUER, "sub-ana", NOW).await).is_ok(),
+        "without the policy the password is a way in"
+    );
+}
+
+#[tokio::test]
 async fn the_require_sso_policy_is_kept_per_space_and_binds_confirmed_members() {
     use kemlock_app::sso::{MembershipFacts, SpaceMembership};
     let store = memory().await;
@@ -1640,6 +1687,8 @@ async fn a_rotation_keeps_the_old_keys_for_an_account_in_a_space_and_waits_for_t
         .expect("read")
         .expect("account");
     let request = |from: u32| InstallRequest {
+        sealed_secret_key: None,
+        new_records: None,
         rotation: [7; 16],
         from_version: from,
         to_version: from + 1,
@@ -1659,6 +1708,8 @@ async fn a_rotation_keeps_the_old_keys_for_an_account_in_a_space_and_waits_for_t
         drop_recovery: Vec::new(),
         sends: Vec::new(),
         spaces_handled: true,
+        drop_conflicts: false,
+        drop_conflicts_seen: None,
         manifest: None,
     };
     let install = |before: &kemlock_domain::User, request: InstallRequest| {
@@ -1803,4 +1854,42 @@ async fn resolving_a_space_item_keeps_a_version_the_merge_had_not_seen() {
     let left = beside().await;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].revision, Revision(2));
+}
+
+/// An account answers for its own vault and for the spaces it has been an Owner of longest.
+#[tokio::test]
+async fn storage_is_counted_to_the_account_that_answers_for_it() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+    let own = Owner::User(sam.id);
+    store
+        .put(draft(ItemId::random(), own, None, 1))
+        .await
+        .expect("the item is stored");
+    store
+        .put(draft(ItemId::random(), Owner::Space(space), None, 1))
+        .await
+        .expect("the space's item is stored");
+
+    let counted = store
+        .storage_of(own)
+        .await
+        .expect("counted")
+        .expect("this store counts");
+    assert_eq!((counted.vault_bytes, counted.spaces), (200, 1));
+    // The space is charged to the same account, and a member is charged nothing for it.
+    let of_space = store
+        .storage_of(Owner::Space(space))
+        .await
+        .expect("counted");
+    assert_eq!(of_space, Some(counted));
+    let member = store
+        .storage_of(Owner::User(ana.id))
+        .await
+        .expect("counted")
+        .expect("this store counts");
+    assert_eq!((member.vault_bytes, member.spaces, member.sends), (0, 0, 0));
 }

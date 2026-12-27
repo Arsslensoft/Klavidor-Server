@@ -75,6 +75,10 @@ describe('the settings form', () => {
     expect(text('backup_recipient', age)).toBeUndefined();
     // What age-keygen makes since 1.3 unless told otherwise
     expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.ageRecipient');
+    // What `kemlock-cli backup keygen` prints; cut short it is nothing.
+    const long = (value: string) => errorOf({ ...SETTINGS[0]!, key: 'backup_recipient', kind: 'text', maxLength: 4000 }, value);
+    expect(long(`klavidor1-backup-${'A'.repeat(2134)}`)).toBeUndefined();
+    expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.ageRecipient');
     for (const good of ['backups', 'nas/b', '.hidden']) expect(text('backup_destination', good), good).toBeUndefined();
     for (const bad of ['/mnt/nas', '../up', 'a/../b', 'C:\\b', 's3://bucket']) expect(text('backup_destination', bad), bad).toBe('admin.settings.error.folder');
     expect(text('kemlock_push_relay_url', 'https://push.example.co')).toBeUndefined();
@@ -433,5 +437,35 @@ describe('the push relay switch', () => {
   it('can be turned off when it is on with no address left', () => {
     view({ settings: push('', 'true') });
     expect(relay()).toBeEnabled();
+  });
+});
+
+describe('the limits for one account and the longest sign-in', () => {
+  it('have words, and say what 0 means', () => {
+    const number = (key: string, value: string) =>
+      setting({ key, group: 'files', kind: 'int', min: 0, max: 1_000_000, default: value, value });
+    view({
+      settings: [
+        number('user_storage_limit_mib', '10240'),
+        number('user_vault_limit_mib', '1024'),
+        number('user_space_limit', '100'),
+        number('user_send_count_limit', '1000'),
+        number('storage_free_floor_mib', '512'),
+        setting({ key: 'max_session_days', group: 'security', kind: 'choice', choices: ['0', '90', '180'], default: '0', value: '0' }),
+      ],
+    });
+    for (const label of [
+      'Storage for one account',
+      'Vault items and notes for one account',
+      'Spaces for one account',
+      'Sends for one account',
+      'Disk space to keep free',
+    ]) {
+      expect(screen.getByRole('spinbutton', { name: new RegExp(`^${label}`) })).toHaveAccessibleDescription(/0 /);
+    }
+    const session = screen.getByRole('combobox', { name: 'Longest a sign-in lasts' });
+    for (const name of ['No limit', '90 days', '180 days']) {
+      expect(within(session).getByRole('option', { name })).toBeInTheDocument();
+    }
   });
 });

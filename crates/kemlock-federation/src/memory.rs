@@ -832,6 +832,15 @@ impl ReplicaStore for MemoryStore {
         let incoming_item = record
             .to_item()
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        // A version of a personal vault sealed under keys its account has since replaced.
+        let current = match record.owner {
+            Owner::User(user) => self
+                .extras()
+                .accounts_held
+                .get(&user)
+                .map_or(0, |account| account.key_version),
+            Owner::Space(_) => 0,
+        };
         let mut st = self.lock();
         let key = record.key();
         // Every change is applied once: one that is in the log, held or since replaced, is done.
@@ -864,14 +873,18 @@ impl ReplicaStore for MemoryStore {
                 hlc: item.change.hlc,
                 revision: item.revision,
                 lineage: st.lineage_of(item),
+                stale: item.ciphertext.is_some() && item.key_version < current,
             })
             .collect();
         let held_head = st.heads.get(&record.item).map(|h| ChangeKey::of(&h.change));
-        let m = merge_ranked(&held, held_head, &Version::of(record), rank);
+        let mut incoming = Version::of(record);
+        incoming.stale = record.ciphertext.is_some() && record.key_version < current;
+        let m = merge_ranked(&held, held_head, &incoming, rank);
         if m.regressed {
             return Ok(ApplyOutcome::Refused);
         }
-        if !m.kept {
+        let unkept = m.unkept.contains(&key);
+        if !m.kept && !unkept {
             return Ok(ApplyOutcome::Duplicate);
         }
 
@@ -910,6 +923,9 @@ impl ReplicaStore for MemoryStore {
         }
         let outcome = if m.head == key {
             ApplyOutcome::Applied
+        } else if unkept {
+            // In the log, so it is not taken again, and not held.
+            ApplyOutcome::Duplicate
         } else {
             ApplyOutcome::Sibling
         };
@@ -950,21 +966,31 @@ impl ReplicaStore for MemoryStore {
     }
 
     async fn leaves(&self, owner: Owner) -> Result<Vec<Leaf>, StoreError> {
+        // As the SQL store: what is under replaced keys is not compared.
+        let current = match owner {
+            Owner::User(user) => self
+                .extras()
+                .accounts_held
+                .get(&user)
+                .map_or(0, |account| account.key_version),
+            Owner::Space(_) => 0,
+        };
         let st = self.lock();
         let mut out: Vec<Leaf> = st
             .heads
             .values()
             .filter(|i| i.owner == owner)
-            .map(|i| {
+            .filter_map(|i| {
                 let versions: Vec<(ChangeKey, Revision)> = st
                     .versions_of(i.id)
                     .iter()
+                    .filter(|v| v.ciphertext.is_none() || v.key_version >= current)
                     .map(|v| (ChangeKey::of(&v.change), v.revision))
                     .collect();
-                Leaf {
+                (!versions.is_empty()).then(|| Leaf {
                     item: i.id,
                     digest: leaf_digest(i.id, &versions),
-                }
+                })
             })
             .collect();
         out.sort_by_key(|l| l.item);
@@ -1476,6 +1502,22 @@ impl crate::extra::BlobSync for MemoryStore {
             .iter()
             .find(|a| a.id == id)
             .cloned())
+    }
+
+    async fn attachment_usage(&self, owner: Owner) -> Result<(u64, u64), StoreError> {
+        Ok(self
+            .extras()
+            .attachments
+            .iter()
+            .filter(|a| a.owner == owner)
+            .fold((0, 0), |(rows, bytes): (u64, u64), a| {
+                (rows + 1, bytes.saturating_add(a.size))
+            }))
+    }
+
+    async fn attachments_on_item(&self, item: kemlock_domain::ItemId) -> Result<u64, StoreError> {
+        let extras = self.extras();
+        Ok(extras.attachments.iter().filter(|a| a.item == item).count() as u64)
     }
 
     async fn add_replicated_attachment(
@@ -2040,11 +2082,21 @@ impl SendSync for MemoryStore {
     ) -> Result<SendApply, StoreError> {
         // See the SQL store: only the vault's home may add a new Send, and the revision of an
         // existing Send follows the copy's server or the vault's home.
-        let from_home = self
+        let now = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .max(0)
+            .unsigned_abs();
+        let (from_home, was_home) = self
             .lock()
             .vaults
             .get(&Owner::User(send.owner))
-            .is_some_and(|v| v.policy == Policy::Federated && v.home == from);
+            .filter(|v| v.policy == Policy::Federated)
+            .map_or((false, false), |v| {
+                (
+                    v.home == from,
+                    crate::home::former_home_still_counts(v, from, now),
+                )
+            });
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
@@ -2060,7 +2112,9 @@ impl SendSync for MemoryStore {
         }
         let may_revise = copied_from == Some(from) || from_home;
         let newer = may_revise && send.revised_at > held.revised_at;
-        let more_views = send.access_count > held.access_count;
+        // A limited Send is opened at its home only: see the SQL store.
+        let more_views = send.access_count > held.access_count
+            && (may_revise || was_home || held.max_access.is_none());
         if newer {
             let (file, count) = (held.file, held.access_count);
             *held = SendRecord {

@@ -10,7 +10,7 @@
 
 use super::attempts;
 use super::guard;
-use super::two_step::{refuse_password_proof, require_proof_via_api};
+use super::two_step::{proof_refused, refuse_password_proof, require_proof_via_api};
 use crate::dto::{FreshProof, decode};
 use crate::extract::Authed;
 use crate::problem::Problem;
@@ -63,7 +63,7 @@ where
 {
     let proof = proof.filter(|p| !p.is_blank());
     if let Some(proof) = proof {
-        refuse_password_proof(proof)?;
+        refuse_password_proof(authed, proof)?;
     }
     let has_password = user.opaque_record.is_some()
         || UserRepo::opaque2_record(&api.store, user.id)
@@ -94,10 +94,13 @@ where
     };
     if has_passkey {
         let Some(proof @ FreshProof::Assertion(_)) = proof else {
-            return Err(AppError::Invalid(
-                "an account with no password needs a fresh answer of a passkey or security key",
-            )
-            .into());
+            let detail =
+                "an account with no password needs a fresh answer of a passkey or security key";
+            let missing = AppError::Invalid(detail);
+            return Err(match proof {
+                Some(_) => proof_refused(authed, detail, missing),
+                None => missing.into(),
+            });
         };
         return Ok(OwnerProof::Passkey(proof));
     }
@@ -172,12 +175,23 @@ where
     // Only a genuine, fresh login state made for this account gets as far as being counted or
     // remembered.
     api.sign_in()
-        .check_login_state_for(&login_state, user.email.as_str())?;
+        .check_login_state_for(&login_state, user.email.as_str())
+        .map_err(|error| match error {
+            AppError::Invalid(_) => proof_refused(
+                authed,
+                "the sign-in of the password has expired: ask for it again",
+                error,
+            ),
+            other => other.into(),
+        })?;
     // A login state finishes once, whether the password was right or not, and is spent before
     // the request takes a place in the account's line: a replayed one costs nobody anything.
     match api.spend_state(&login_state, api.now()) {
         Ok(true) => {}
-        Ok(false) => return Err(Problem::bad_request("the login state was already used")),
+        Ok(false) => {
+            let detail = "the login state was already used";
+            return Err(proof_refused(authed, detail, Problem::bad_request(detail)));
+        }
         Err(Full) => return Err(Problem::overloaded()),
     }
     // A wrong password counts against the account like a wrong sign-in does, from this address,
@@ -197,6 +211,6 @@ where
     }
     .execute(user.id, &login_state, &finalization, &authed.jkt)
     .await;
-    attempts::end_password_attempt(api, &attempt, &checked);
+    attempts::end_password_attempt(api, &attempt, &checked).await;
     Ok(checked?)
 }

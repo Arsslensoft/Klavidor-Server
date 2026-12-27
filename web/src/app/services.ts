@@ -2,6 +2,9 @@
 import { QueryClient, queryOptions } from '@tanstack/react-query';
 import { createApi } from '@/api/client';
 import { vaultCrypto } from '@/crypto-port';
+import { forgetKeysOnSignOut, secretKeys } from '@/features/secretKey/store';
+import { clearUnsureOnSignIn } from '@/lib/unsureNotes';
+import { createReloadShare } from './reloadShare';
 import { beforeAnotherTry, worthAnotherTry } from './retry';
 import { createSession, tabStorage } from './session';
 import { createTabSealer } from './tabSeal';
@@ -9,6 +12,11 @@ import { createTabSealer } from './tabSeal';
 // A reload of the tab keeps the person signed in, so the session lives in the tab's storage, its
 // tokens sealed under the tab's own key.
 export const session = createSession({ storage: tabStorage(), seal: createTabSealer(vaultCrypto) });
+
+// What the page holds of a Secret Key, on a shared computer the only copy, goes with the session.
+forgetKeysOnSignOut(session, secretKeys);
+// A sign-in that opens the vault settles what was not known of the account's keys.
+clearUnsureOnSignIn(session);
 
 // Only a reload of this tab, soon after the page left, takes the session back (see session.ts).
 window.addEventListener('pagehide', () => session.leaving());
@@ -37,6 +45,9 @@ export const api = createApi({
     sessionEndedHandler?.();
   },
 });
+
+/** The server's half of this tab's reload copy (reloadShare.ts): one for the page. */
+export const reloadShare = createReloadShare(api);
 
 export const queryClient = new QueryClient({
   defaultOptions: {

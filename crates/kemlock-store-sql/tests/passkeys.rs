@@ -87,6 +87,7 @@ async fn passkeys(store: &SqlStore) {
         prf_wrap: Some(PrfWrap {
             wrapped_key: vec![7; 92],
             key_version: 1,
+            version: 2,
         }),
         ..passkey(sam, "Phone", T0 + Duration::minutes(1))
     };
@@ -183,6 +184,7 @@ async fn passkeys(store: &SqlStore) {
     let wrap = PrfWrap {
         wrapped_key: vec![8; 92],
         key_version: 1,
+        version: 2,
     };
     PasskeyRepo::set_passkey_wrap(store, sam, first.id, Some(&wrap))
         .await
@@ -201,6 +203,7 @@ async fn passkeys(store: &SqlStore) {
     let other = PrfWrap {
         wrapped_key: vec![9; 92],
         key_version: 1,
+        version: 2,
     };
     assert_eq!(
         PasskeyRepo::set_passkey_wrap_if_unset(store, sam, first.id, &other).await,
@@ -499,6 +502,7 @@ async fn a_passwordless_vault_keeps_something_that_opens_it(store: &SqlStore) {
     let wrap = PrfWrap {
         wrapped_key: vec![7; 92],
         key_version: pwless.key_version,
+        version: 2,
     };
     PasskeyRepo::set_passkey_wrap(store, pwless.id, opener.id, Some(&wrap))
         .await
@@ -541,6 +545,7 @@ async fn concurrent_remove_password_and_delete_passkey(store: &SqlStore) {
         let prf_wrap = PrfWrap {
             wrapped_key: vec![0x5a; PrfWrap::WRAPPED_KEY_LEN],
             key_version: acct.key_version,
+            version: 2,
         };
         let pk1 = Passkey {
             prf_wrap: Some(prf_wrap.clone()),

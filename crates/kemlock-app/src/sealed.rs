@@ -4,8 +4,10 @@
 
 use crate::error::AppError;
 use crate::ports::{CryptoError, SecretSeal, Zeroizing};
+use crate::sso::SignInMethod;
 use kemlock_crypto::hash;
 use kemlock_domain::{DeviceId, DeviceKind, User, UserId};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// `SecretSeal` purpose of the OPAQUE login state (`opaque1`).
@@ -244,6 +246,15 @@ pub(crate) struct Challenge {
     /// The identity of that SSO sign-in, which the second step records its session under. Only
     /// ever set together with `via_sso`; a challenge sealed before the origin was kept has none.
     pub(crate) sso: Option<SsoOrigin>,
+    /// Set when the first step was another device's approval of this sign-in.
+    pub(crate) approval: Option<Approval>,
+}
+
+/// The session that approved a sign-in: the new one is marked with its device and is no fresher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Approval {
+    pub(crate) device: DeviceId,
+    pub(crate) signed_in_at: OffsetDateTime,
 }
 
 fn kind_code(kind: DeviceKind) -> u8 {
@@ -278,7 +289,8 @@ impl Challenge {
         // subject and `sid` it came from; version 1 (a challenge sealed before that, good for five
         // minutes at most) has no such byte and is read as a password's. A version 2 challenge
         // that ends after the flag (sealed before the origin was kept) has no origin.
-        w.u8(3);
+        // Version 4 is version 3 with the approving session at the end.
+        w.u8(if self.approval.is_some() { 4 } else { 3 });
         w.u64(self.expires_at.max(0) as u64);
         w.raw(self.user.as_bytes());
         w.raw(self.device.as_bytes());
@@ -298,13 +310,17 @@ impl Challenge {
                 None => w.u8(0),
             }
         }
+        if let Some(approval) = &self.approval {
+            w.raw(approval.device.as_bytes());
+            w.u64(approval.signed_in_at.unix_timestamp().max(0) as u64);
+        }
         w.0
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=4) {
             return None;
         }
         let expires_at = i64::try_from(r.u64()?).ok()?;
@@ -313,7 +329,7 @@ impl Challenge {
         let device_name = String::from_utf8(r.lp()?.to_vec()).ok()?;
         let device_kind = kind_from_code(r.u8()?)?;
         let jkt = String::from_utf8(r.lp()?.to_vec()).ok()?;
-        let stamp = if version == 3 { r.uuid()? } else { Uuid::nil() };
+        let stamp = if version >= 3 { r.uuid()? } else { Uuid::nil() };
         let via_sso = if version >= 2 {
             match r.u8()? {
                 0 => false,
@@ -340,6 +356,16 @@ impl Challenge {
         } else {
             None
         };
+        let approval = if version == 4 {
+            let device = DeviceId(r.uuid()?);
+            let at = i64::try_from(r.u64()?).ok()?;
+            Some(Approval {
+                device,
+                signed_in_at: OffsetDateTime::from_unix_timestamp(at).ok()?,
+            })
+        } else {
+            None
+        };
         r.done().then_some(Challenge {
             expires_at,
             user,
@@ -350,7 +376,19 @@ impl Challenge {
             stamp,
             via_sso,
             sso,
+            approval,
         })
+    }
+
+    /// The way the first step was made, for the checks Require SSO holds it to.
+    pub(crate) fn first_step(&self) -> SignInMethod {
+        if self.approval.is_some() {
+            SignInMethod::PhoneApproval
+        } else if self.via_sso {
+            SignInMethod::Sso
+        } else {
+            SignInMethod::Password
+        }
     }
 
     /// Refuses a challenge whose account has ended its sessions, or changed its password with
@@ -432,6 +470,7 @@ mod tests {
                 stamp: Uuid::from_u128(5),
                 via_sso: kind == DeviceKind::KemlockBrowser,
                 sso: None,
+                approval: None,
             };
             assert_eq!(Challenge::decode(&c.encode()), Some(c));
         }
@@ -449,6 +488,7 @@ mod tests {
             stamp: Uuid::from_u128(5),
             via_sso: false,
             sso: None,
+            approval: None,
         };
         let bytes = c.encode();
         assert_eq!(Challenge::decode(&bytes), Some(c));
@@ -467,6 +507,7 @@ mod tests {
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
+            approval: None,
         };
         assert_eq!(Challenge::decode(&c.encode()), Some(c));
         // A challenge sealed before the flag existed has version 1 and no last byte: a password's.
@@ -480,6 +521,7 @@ mod tests {
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
+            approval: None,
         };
         let mut old = sso.encode();
         old[0] = 1;
@@ -512,6 +554,7 @@ mod tests {
                 subject: "sub-1".into(),
                 session_id: Some("sid-1".into()),
             }),
+            approval: None,
         };
         let bytes = with_sid.encode();
         assert_eq!(bytes[0], 3);
@@ -532,6 +575,7 @@ mod tests {
                 subject: "sub-1".into(),
                 session_id: None,
             }),
+            approval: None,
         };
         assert_eq!(Challenge::decode(&without_sid.encode()), Some(without_sid));
 
@@ -546,6 +590,7 @@ mod tests {
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
+            approval: None,
         };
         assert_eq!(Challenge::decode(&flag_only.encode()), Some(flag_only));
     }

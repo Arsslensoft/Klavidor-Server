@@ -8,6 +8,7 @@
 // Only the fields the person's item holds for its kind go in: never ids, history, favorite,
 // pinned, timestamps, or any key this table does not name.
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import type { SendableKind } from '@/features/vault/kinds';
 import { itemNote } from '@/features/vault/members';
 import { readWebsites } from '@/features/vault/websites';

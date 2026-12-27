@@ -1,11 +1,12 @@
 //! kemlock-cli: migrate, healthcheck, reset-admin, backup, restore, forget-key-copy,
-//! opaque-epoch.
+//! opaque-epoch, server-key.
 //!
 //! It reads the same configuration as the server (environment, then the TOML file), so
 //! `kemlock-cli migrate` and the container's `HEALTHCHECK` need nothing more.
 
 mod backup_cmd;
 mod opaque_epoch_cmd;
+mod server_key_cmd;
 
 use kemlock_server::Config;
 use kemlock_server::healthcheck::healthy;
@@ -24,7 +25,10 @@ commands:
                  start over with a new first admin: demotes every admin, then the next start
                  prints a new setup code (needs --yes); with --promote <email>, that existing
                  account (it needs a confirmed two-step method) becomes the admin instead
-  backup [--to <folder|s3://bucket/prefix>] [--recipient <age1...>] [--allow-unauthenticated]
+  backup keygen <identity-file>
+                 make a backup key: writes the secret half to a new file and prints the public half
+                 for KEMLOCK_BACKUP_RECIPIENT
+  backup [--to <folder|s3://bucket/prefix>] [--recipient <key>] [--allow-unauthenticated]
                  take an encrypted backup now (settings: KEMLOCK_BACKUP_*); server.key is never in it;
                  without a readable server.key it refuses, unless --allow-unauthenticated
   restore <archive> --identity <file> [--server-key <file>] [--allow-unauthenticated] --yes
@@ -46,20 +50,28 @@ commands:
                  key stops every password working: put those back from a backup instead
   opaque-epoch <list | rotate | purge <epoch> --yes>
                  inspect, rotate or purge server OPRF epochs (zero-downtime lazy re-keying)
+  server-key rotate (--dry-run | --yes) [--new-key-file <path>] [--force]
+                 replace server.key and seal everything under the new one (stop every server
+                 first; --force goes on past one that was killed and still counts as running);
+                 run it again if it stops half way. With the key from
+                 KEMLOCK_SERVER_KEY or KEMLOCK_SERVER_KEY_FILE, --new-key-file says where the new
+                 key is written (made if missing); point the server at it afterwards
   help           show this text
 
 The commands read the server's configuration: KEMLOCK_DATABASE_URL, KEMLOCK_DATA_FOLDER, KEMLOCK_PORT and the
-optional TOML file (KEMLOCK_CONFIG), and KEMLOCK_SERVER_KEY.";
+optional TOML file (KEMLOCK_CONFIG), and KEMLOCK_SERVER_KEY or KEMLOCK_SERVER_KEY_FILE.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Migrate,
     Healthcheck,
     ResetAdmin { yes: bool, promote: Option<String> },
+    BackupKeygen { file: String },
     Backup(backup_cmd::BackupArgs),
     Restore(backup_cmd::RestoreArgs),
     ForgetKeyCopy { file: String, yes: bool },
     OpaqueEpoch(opaque_epoch_cmd::OpaqueEpochArgs),
+    ServerKey(server_key_cmd::ServerKeyArgs),
     Help,
 }
 
@@ -96,10 +108,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::ResetAdmin { yes, promote })
         }
+        "backup" if rest.first().is_some_and(|a| a == "keygen") => match &rest[1..] {
+            [file] => Ok(Command::BackupKeygen { file: file.clone() }),
+            _ => Err("backup keygen takes one new file name".to_owned()),
+        },
         "backup" => backup_cmd::parse_backup(rest).map(Command::Backup),
         "restore" => backup_cmd::parse_restore(rest).map(Command::Restore),
         "forget-key-copy" => parse_forget_key_copy(rest),
         "opaque-epoch" => opaque_epoch_cmd::parse_args(rest).map(Command::OpaqueEpoch),
+        "server-key" => server_key_cmd::parse_args(rest).map(Command::ServerKey),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -305,6 +322,10 @@ async fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // A new key needs nothing of the server's configuration, so it can be made anywhere.
+    if let Command::BackupKeygen { file } = &command {
+        return ExitCode::from(backup_cmd::keygen(std::path::Path::new(file)));
+    }
     let config = match Config::load() {
         Ok(config) => config,
         Err(e) => {
@@ -328,7 +349,8 @@ async fn main() -> ExitCode {
             ExitCode::from(forget_key_copy(&config, &file, yes).await)
         }
         Command::OpaqueEpoch(args) => ExitCode::from(opaque_epoch_cmd::run(&config, args).await),
-        Command::Help => ExitCode::SUCCESS,
+        Command::ServerKey(args) => ExitCode::from(server_key_cmd::run(&config, args).await),
+        Command::BackupKeygen { .. } | Command::Help => ExitCode::SUCCESS,
     }
 }
 
@@ -360,6 +382,18 @@ mod tests {
                 promote: None
             })
         );
+    }
+
+    #[test]
+    fn backup_keygen_takes_one_file() {
+        assert_eq!(
+            parse(&args(&["backup", "keygen", "backup.key"])),
+            Ok(Command::BackupKeygen {
+                file: "backup.key".to_owned()
+            })
+        );
+        assert!(parse(&args(&["backup", "keygen"])).is_err());
+        assert!(parse(&args(&["backup", "keygen", "a", "b"])).is_err());
     }
 
     #[test]

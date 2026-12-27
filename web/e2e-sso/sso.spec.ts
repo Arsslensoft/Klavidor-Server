@@ -1,10 +1,11 @@
-import { type Page, expect, test } from '@playwright/test';
+import { type Browser, type Page, expect, test } from '@playwright/test';
 import { DpopClient, pkce } from '../e2e/dpop';
+import { fingerprintGroups, matchGroups, newAccount, shownWords, typeWords } from '../e2e/account';
 import { freshCode } from '../e2e/helpers';
-import { chooseFromAccountMenu, enterCode } from '../e2e/signin';
+import { chooseFromAccountMenu, enterCode, fillSecretKey, nextCode, signInAsAdmin } from '../e2e/signin';
 import { ADMIN, readState, saveState } from '../e2e/state';
 
-// Single sign-on against Keycloak (deploy/e2e/compose.yml; its realm has the two users below). The
+// Single sign-on against Keycloak (deploy/e2e/compose.yml; its realm has the users below). The
 // server was started with the KEMLOCK_SSO_* variables of deploy/e2e/server.env, and the setup journey has
 // made the admin sam@example.co, who is also a user in the realm: the SSO sign-in finds the account
 // by its verified email.
@@ -12,12 +13,16 @@ import { ADMIN, readState, saveState } from '../e2e/state';
 // SSO says who is signing in and holds no vault key. A new account makes its keys in the browser,
 // which keeps its own copy of the root key and opens the vault with it at the next sign-in; a new
 // browser of an existing account opens the vault the way it does after any sign-in without a
-// password: another device approves it.
+// password: another device approves it. A browser of an account with a master password may also ask
+// for that approval instead of typing it.
 
 const KEYCLOAK = 'http://localhost:8180';
 const SAM = { username: 'sam.rivera', password: 'sso-user-password' };
 const NEW_USER = { username: 'new.user', password: 'sso-user-password', email: 'new.user@example.co' };
 const PROTO_USER = { username: 'proto.user', password: 'sso-user-password' };
+// Gets an account here with a master password and no second step, which single sign-on links by email.
+const LINKED_USER = { username: 'linked.user', password: 'sso-user-password', email: 'linked.user@example.co' };
+const LINKED_MASTER_PASSWORD = 'a long pass phrase for the linked account';
 
 interface FinishBody {
   status: string;
@@ -175,6 +180,7 @@ test('an SSO user signs in from the web vault and another device opens the vault
   await page.getByRole('button', { name: 'Use my master password' }).click();
   await expect(page).toHaveURL(/\/sign-in\/password/);
   await page.getByLabel('Master password').fill(ADMIN.password);
+  await fillSecretKey(page, ADMIN.email);
   await page.getByRole('button', { name: 'Open the vault' }).click();
   await enterCode(page);
   await expect(page).toHaveURL(/\/vault$/, { timeout: 60_000 });
@@ -198,29 +204,97 @@ test('an SSO user signs in from the web vault and another device opens the vault
   await fresh.getByRole('button', { name: 'Open the vault' }).click();
   saveState({ totpStep: step });
 
-  // No master password: the vault key comes from the open device, which the phrase proves is ours.
-  await expect(fresh).toHaveURL(/\/sign-in\/device/, { timeout: 60_000 });
-  const phrase = fresh.getByLabel('The words on this screen');
-  await expect(phrase).toHaveText(/^[a-z-]+( [a-z-]+){4}$/, { timeout: 60_000 });
-  const words = ((await phrase.textContent()) ?? '').trim();
+  // The account has a master password, so this browser is offered it; the other way in is the open
+  // device, whose approval is proved by the words this one shows.
+  await expect(fresh).toHaveURL(/\/unlock/, { timeout: 60_000 });
+  await fresh.getByRole('button', { name: /Approve on another device/ }).click();
+  await expect(fresh).toHaveURL(/\/sign-in\/device/);
+  const words = await shownWords(fresh);
 
   await chooseFromAccountMenu(page, 'Devices & apps');
-  const approver = page.getByLabel("The phrase worked out from the request's key");
-  await expect(approver.first()).toHaveText(words, { timeout: 60_000 });
   // The fingerprint this device shows, which the new browser asks some groups of before it opens
-  const shown = page.getByRole('region', { name: "Your account's key fingerprint" }).locator('.fp-digits');
-  await expect(shown).toHaveCount(12);
-  const groups = await shown.allTextContents();
-  await page.getByRole('button', { name: /^Approve / }).first().click();
+  const groups = await fingerprintGroups(page);
+  const request = page.locator('section.approval');
+  await typeWords(request, words);
+  await expect(page.getByText(words.join(' '))).toHaveCount(0);
+  const approve = request.getByRole('button', { name: /^Approve / });
+  await approve.click();
+  await request.getByRole('textbox', { name: /code/i }).fill(await nextCode());
+  await approve.click();
 
-  await expect(fresh.getByText('Type the hidden groups as your other device shows them')).toBeVisible({ timeout: 60_000 });
-  for (const input of await fresh.getByLabel(/^Group \d+$/).all()) {
-    const asked = await input.evaluate((element) => (element as HTMLInputElement).labels?.[0]?.textContent ?? '');
-    await input.fill(groups[Number(asked.replace('Group ', '')) - 1] ?? '');
-  }
-  await fresh.getByRole('button', { name: 'They are the same' }).click();
+  // The account has a second step: the approved device passes it before it is given anything.
+  await enterCode(fresh);
+  await matchGroups(fresh, groups);
 
   await expect(fresh).toHaveURL(/\/vault$/, { timeout: 90_000 });
   await expect(fresh.getByRole('button', { name: 'New item' })).toBeVisible();
   await context.close();
+});
+
+/** Signs in over SSO in a browser of its own, with no session, and closes it once `after` has looked. */
+async function overSso(browser: Browser, after: (page: Page) => Promise<void>): Promise<void> {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await withoutPlacement(page);
+  await chooseEmail(page, LINKED_USER.email);
+  await page.getByRole('button', { name: 'Sign in with Keycloak' }).click();
+  await page.waitForURL(`${KEYCLOAK}/**`, { timeout: 60_000 });
+  await keycloakLogin(page, LINKED_USER);
+  await after(page);
+  await context.close();
+}
+
+/** Signed in by the provider: the vault still waits for the account's master password. */
+async function signedIn(page: Page): Promise<void> {
+  await expect(page).toHaveURL(/\/unlock/, { timeout: 60_000 });
+}
+
+test('a removed single sign-on link signs nobody in until it is allowed again', async ({ page, browser }) => {
+  test.setTimeout(600_000);
+  await withoutPlacement(page);
+  await signInAsAdmin(page);
+
+  // Sam's account has a second step, so it is signed in by email each time and never linked: the
+  // Security page has no section for links.
+  const listed = page.waitForResponse((response) => new URL(response.url()).pathname === '/kem/v1/account/sign-in-links');
+  await chooseFromAccountMenu(page, 'Security');
+  expect(await (await listed).json()).toEqual({ links: [], removed: [] });
+  await expect(page.getByRole('region', { name: 'Single sign-on links' })).toHaveCount(0);
+
+  // An account with a master password and no second step, linked by its first sign-in over SSO.
+  const account = await newAccount(page, browser, 'linked', LINKED_MASTER_PASSWORD, LINKED_USER.email);
+  const mine = account.page;
+  await withoutPlacement(mine);
+  await overSso(browser, signedIn);
+
+  await chooseFromAccountMenu(mine, 'Security');
+  const links = mine.getByRole('region', { name: 'Single sign-on links' });
+  await expect(links).toContainText(`${LINKED_USER.email} at localhost:8180`);
+
+  // Removing it asks a proof: with no second step, the master password. This browser signed in with
+  // that password, so it stays signed in when the sessions the link started end.
+  await links.getByRole('button', { name: 'Remove link' }).click();
+  await links.getByLabel('Your master password, to prove it is you').fill(LINKED_MASTER_PASSWORD);
+  await links.getByRole('button', { name: 'Remove link' }).click();
+  await expect(links.getByRole('button', { name: 'Allow again' })).toBeVisible({ timeout: 60_000 });
+  await expect(links.getByRole('button', { name: 'Remove link' })).toHaveCount(0);
+
+  await overSso(browser, async (refused) => {
+    await expect(refused.getByRole('alert')).toContainText('does not link single sign-on', { timeout: 60_000 });
+  });
+
+  // Allowed again, with a proof: the next sign-in links it.
+  await links.getByRole('button', { name: 'Allow again' }).click();
+  await links.getByLabel('Your master password, to prove it is you').fill(LINKED_MASTER_PASSWORD);
+  await links.getByRole('button', { name: 'Allow again' }).click();
+  await expect(mine.getByRole('button', { name: 'Allow again' })).toHaveCount(0, { timeout: 60_000 });
+
+  await overSso(browser, signedIn);
+  // The page reads the list again once its last answer is old enough.
+  await expect(async () => {
+    await chooseFromAccountMenu(mine, 'Profile');
+    await chooseFromAccountMenu(mine, 'Security');
+    await expect(links.getByRole('button', { name: 'Remove link' })).toBeVisible({ timeout: 3_000 });
+  }).toPass({ timeout: 60_000 });
+  await account.context.close();
 });

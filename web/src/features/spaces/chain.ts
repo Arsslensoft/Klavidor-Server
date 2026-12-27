@@ -19,7 +19,14 @@ import type {
   SpaceViewDto,
   SpacesApi,
 } from '@/api/spaces';
-import type { ChainAnchor, ChainAnchorPromotion, ChainMember, ChainView } from '@/crypto/types';
+import {
+  type ChainAnchor,
+  type ChainAnchorPromotion,
+  type ChainMember,
+  type ChainView,
+  CryptoError,
+  type FirstContactBasis,
+} from '@/crypto/types';
 import { decodeB64 } from '@/lib/b64url';
 import {
   type AnchorStore,
@@ -93,6 +100,27 @@ async function updateMemory(
   const next = change(await store.load(me, spaceId));
   await store.save(me, spaceId, next);
   return next;
+}
+
+/**
+ * Saves the trusted chain's head in the account's synced settings, for its devices that have no
+ * anchor. `replace` puts it where a higher one is held: after a fence, or a restored server the
+ * person accepted. Never throws and is not waited for, like `rememberChained`.
+ */
+export async function rememberHead(
+  deps: ChainDeps,
+  me: string,
+  spaceId: string,
+  view: ChainView,
+  replace = false,
+): Promise<void> {
+  if (!deps.chainedSpaces || !view.head) return;
+  const { seq, link } = view.head;
+  try {
+    await deps.chainedSpaces.rememberHead(me, spaceId, { epoch: view.epoch, seq, link }, replace);
+  } catch {
+    // A later check saves it.
+  }
 }
 
 /** Whether the chain `view` is of holds the record a restore gave up. */
@@ -268,9 +296,11 @@ export async function checkSpaceChain(
   deps: ChainDeps,
   spaceId: string,
   me: string,
+  /** `again` reads and verifies the whole chain, whatever this unlock already holds of it. */
+  options: { again?: boolean } = {},
 ): Promise<SpaceTrust> {
   try {
-    const held = await deps.crypto.spaceChainView(spaceId);
+    const held = options.again ? undefined : await deps.crypto.spaceChainView(spaceId);
     if (held?.chained && held.head) {
       const { seq, link } = held.head;
       const now = await deps.api.headOf?.(spaceId);
@@ -281,6 +311,7 @@ export async function checkSpaceChain(
         const memory = await restoresOf(deps).load(me, spaceId);
         if (!memory.uncompared) await keepHeldAnchor(deps, me, spaceId, held);
         void rememberChained(deps, me, spaceId);
+        if (held.trusted && !memory.uncompared) void rememberHead(deps, me, spaceId, held);
         return await settle(deps, me, spaceId, held, memory);
       }
     }
@@ -343,6 +374,18 @@ export async function checkSpaceChain(
           }
         : { kind: 'unverified', reason: 'forked', seq: null };
     }
+    // With no anchor of its own, the chain is held to the head the account's devices saved: one
+    // that ends before it, or is another one there, is refused. A restore the person accepted here
+    // is checked against what they accepted, above.
+    if (verdict.chained && !anchor && !accepted && deps.chainedSpaces) {
+      const saved = await deps.chainedSpaces.head(me, spaceId);
+      if (saved && verdict.links[saved.seq] !== saved.link) {
+        await deps.crypto.forgetSpaceChain(spaceId);
+        await store.markSeen(me, spaceId);
+        const shorter = verdict.links.length <= saved.seq;
+        return { kind: 'unverified', reason: shorter ? 'rolled back' : 'forked', seq: null };
+      }
+    }
     if (verdict.chained) {
       await store.markSeen(me, spaceId);
       void rememberChained(deps, me, spaceId);
@@ -363,6 +406,7 @@ export async function checkSpaceChain(
     const next = trusted ? anchorOf(verdict, anchor) : undefined;
     if (next) {
       await store.save(me, spaceId, next, verdict.divergence !== undefined);
+      void rememberHead(deps, me, spaceId, verdict, verdict.divergence !== undefined);
       const roster = rosterFor(verdict, kept.roster);
       if (roster && roster.head.link !== kept.roster?.head.link) {
         // Not over a restore accepted while this check ran: its roster is the one it kept.
@@ -392,17 +436,33 @@ export async function acceptFirstContact(
   deps: ChainDeps,
   spaceId: string,
   me: string,
+  /** What the person judged: the worker trusts its chain only where this fits it. */
+  on: FirstContactBasis,
 ): Promise<SpaceTrust> {
-  await deps.crypto.acceptFirstContact(spaceId);
+  try {
+    await deps.crypto.acceptFirstContact(spaceId, on);
+  } catch (error) {
+    // The worker holds another chain than the one judged, and has trusted nothing.
+    if (error instanceof CryptoError && error.code === 'invalid') throw new ComparedKeysChanged();
+    throw error;
+  }
   const view = await deps.crypto.spaceChainView(spaceId);
   if (!view?.chained) return { kind: 'unverified', reason: 'unreachable', seq: null };
   const anchor = anchorOf(view);
   if (anchor) await anchorStoreOf(deps).save(me, spaceId, anchor);
-  const compared = await updateMemory(deps, me, spaceId, (latest) => {
+  const memory = await updateMemory(deps, me, spaceId, (latest) => {
     const roster = rosterFor(view, latest.roster);
     return { restores: latest.restores, ...(roster ? { roster } : {}) };
   });
-  return settle(deps, me, spaceId, view, compared);
+  return settle(deps, me, spaceId, view, memory);
+}
+
+/** The keys that would be trusted are no longer the ones the person compared. */
+export class ComparedKeysChanged extends Error {
+  constructor() {
+    super('the keys changed after they were compared');
+    this.name = 'ComparedKeysChanged';
+  }
 }
 
 /** What a space is called in one of its keys' lists: the key of the space or of a collection. */

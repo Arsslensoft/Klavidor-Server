@@ -18,6 +18,7 @@ use crate::tables::{
     changes, erased_owners, items, server_meta, signed_writes, sync_horizon, users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
+use kemlock_app::quota::StorageUse;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, VersionVector,
@@ -25,8 +26,8 @@ use kemlock_domain::{
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Select, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
@@ -40,6 +41,10 @@ const MAX_BATCH: usize = 500;
 const GROUPS_PER_QUERY: usize = 100;
 
 impl ItemStore for SqlStore {
+    async fn storage_of(&self, owner: Owner) -> Result<Option<StorageUse>, StoreError> {
+        self.count_storage(owner).await
+    }
+
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {
         crate::restore_mark::read(self.reader()).await
     }
@@ -350,6 +355,39 @@ impl ItemStore for SqlStore {
             .is_some())
     }
 
+    async fn require_signed_writes_once_signed(
+        &self,
+        owner: Owner,
+        at: OffsetDateTime,
+    ) -> Result<u64, StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        let marked = async {
+            // The lock every write takes: none lands between the count and the mark.
+            lock_meta(&txn).await?;
+            if signed_only_in(&txn, owner).await? {
+                return Ok(0);
+            }
+            let unsigned = unsigned_live_in(&txn, owner).await?;
+            if unsigned == 0 {
+                mark_signed_only(&txn, owner, at).await?;
+            }
+            Ok::<u64, StoreError>(unsigned)
+        }
+        .await;
+        match marked {
+            Ok(unsigned) => {
+                txn.commit().await.store()?;
+                Ok(unsigned)
+            }
+            Err(err) => {
+                if let Err(rollback) = txn.rollback().await {
+                    tracing::warn!(%rollback, "rollback after a failed signed-only mark failed");
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn require_signed_writes(
         &self,
         owner: Owner,
@@ -460,7 +498,12 @@ impl SqlStore {
             return Ok(Vec::new());
         }
         let txn = self.writer().begin().await.store()?;
-        match write_in(&txn, self.origin(), drafts).await {
+        let written = async {
+            refuse_unsigned(&txn, &drafts).await?;
+            write_in(&txn, self.origin(), drafts).await
+        }
+        .await;
+        match written {
             Ok(stored) => {
                 txn.commit().await.store()?;
                 Ok(stored)
@@ -475,6 +518,35 @@ impl SqlStore {
             }
         }
     }
+}
+
+/// Refuses a `kem1` write with no signature for an owner that takes signed writes only, in the
+/// write's own transaction: the use case asked before it, and the flag may have gone on since.
+/// Takes the `server_meta` lock, which turning the flag on holds too. The paths that write
+/// unsigned versions on purpose (a key replacement of a space without a chain) don't ask.
+pub(super) async fn refuse_unsigned(
+    txn: &DatabaseTransaction,
+    drafts: &[ItemDraft],
+) -> Result<(), StoreError> {
+    lock_meta(txn).await?;
+    let mut asked = BTreeMap::new();
+    for draft in drafts {
+        if draft.format != ItemFormat::Kem1 || draft.signature.is_some() {
+            continue;
+        }
+        let required = match asked.get(&draft.owner) {
+            Some(required) => *required,
+            None => {
+                let required = signed_only_in(txn, draft.owner).await?;
+                asked.insert(draft.owner, required);
+                required
+            }
+        };
+        if required {
+            return Err(StoreError::SignatureRequired { item: draft.id });
+        }
+    }
+    Ok(())
 }
 
 /// The body of a write transaction.
@@ -633,6 +705,27 @@ pub(super) async fn signed_only_in<C: sea_orm::ConnectionTrait>(
         .is_some())
 }
 
+/// The live items of `owner` that carry no signature, of those a device is served.
+pub(super) async fn unsigned_live_in<C: ConnectionTrait>(
+    db: &C,
+    owner: Owner,
+) -> Result<u64, StoreError> {
+    let (owner_type, owner_id) = items::owner_parts(owner);
+    // 0 for a space: the filter on the key version then takes every item.
+    let current = super::federation::current_key_version(db, owner).await?;
+    items::Entity::find()
+        .filter(items::Column::OwnerType.eq(owner_type))
+        .filter(items::Column::OwnerId.eq(owner_id))
+        .filter(items::Column::Format.eq(ItemFormat::Kem1.as_str()))
+        .filter(items::Column::Ciphertext.is_not_null())
+        .filter(items::Column::WriteSig.is_null())
+        .filter(items::Column::KeyVersion.gte(current))
+        .filter(not_held())
+        .count(db)
+        .await
+        .store()
+}
+
 /// Marks `owner` as accepting signed writes only (docs/crypto.md, "Signed item writes"), once. The
 /// caller holds the `server_meta` lock, so two writers can't both insert the row.
 pub(super) async fn mark_signed_only(
@@ -762,6 +855,46 @@ async fn write_over(
     Ok(item)
 }
 
+/// Records that changes of `origin` up to `max_seq` have been purged from the vault of an owner.
+pub(super) async fn raise_horizon(
+    txn: &DatabaseTransaction,
+    owner_type: i16,
+    owner_id: Uuid,
+    origin: Uuid,
+    max_seq: i64,
+) -> Result<(), StoreError> {
+    let horizon = sync_horizon::Entity::find_by_id((owner_type, owner_id, origin))
+        .one(txn)
+        .await
+        .store()?;
+    match horizon {
+        Some(row) if row.purged_through >= max_seq => {}
+        Some(_) => {
+            sync_horizon::Entity::update_many()
+                .col_expr(sync_horizon::Column::PurgedThrough, Expr::value(max_seq))
+                .filter(sync_horizon::Column::OwnerType.eq(owner_type))
+                .filter(sync_horizon::Column::OwnerId.eq(owner_id))
+                .filter(sync_horizon::Column::Origin.eq(origin))
+                .exec(txn)
+                .await
+                .store()?;
+        }
+        None => {
+            let fresh = sync_horizon::ActiveModel {
+                owner_type: Set(owner_type),
+                owner_id: Set(owner_id),
+                origin: Set(origin),
+                purged_through: Set(max_seq),
+            };
+            sync_horizon::Entity::insert(fresh)
+                .exec(txn)
+                .await
+                .store()?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes tombstones deleted before `before` and records, per owner and origin, the highest
 /// sequence number purged, so a cursor of that owner older than that knows it must start a full
 /// sync.
@@ -769,6 +902,10 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
     // The same lock every write takes first, so on PostgreSQL and MySQL a purge never runs
     // between a writer's read of a row and its update of it (and the other way round).
     lock_meta(txn).await?;
+    // With them, the versions under replaced keys that have waited their time.
+    let unkept =
+        super::unkept::purge_unkept(txn, OffsetDateTime::now_utc() - super::unkept::HELD_FOR)
+            .await?;
     let old = Condition::all()
         .add(items::Column::DeletedAt.is_not_null())
         .add(items::Column::DeletedAt.lt(utc(before)));
@@ -788,39 +925,11 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
         .await
         .store()?;
     if highest.is_empty() {
-        return Ok(0);
+        return Ok(unkept);
     }
 
     for (owner_type, owner_id, origin, max_seq) in highest {
-        let horizon = sync_horizon::Entity::find_by_id((owner_type, owner_id, origin))
-            .one(txn)
-            .await
-            .store()?;
-        match horizon {
-            Some(row) if row.purged_through >= max_seq => {}
-            Some(_) => {
-                sync_horizon::Entity::update_many()
-                    .col_expr(sync_horizon::Column::PurgedThrough, Expr::value(max_seq))
-                    .filter(sync_horizon::Column::OwnerType.eq(owner_type))
-                    .filter(sync_horizon::Column::OwnerId.eq(owner_id))
-                    .filter(sync_horizon::Column::Origin.eq(origin))
-                    .exec(txn)
-                    .await
-                    .store()?;
-            }
-            None => {
-                let fresh = sync_horizon::ActiveModel {
-                    owner_type: Set(owner_type),
-                    owner_id: Set(owner_id),
-                    origin: Set(origin),
-                    purged_through: Set(max_seq),
-                };
-                sync_horizon::Entity::insert(fresh)
-                    .exec(txn)
-                    .await
-                    .store()?;
-            }
-        }
+        raise_horizon(txn, owner_type, owner_id, origin, max_seq).await?;
     }
 
     let deleted = items::Entity::delete_many()
@@ -828,7 +937,7 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
         .exec(txn)
         .await
         .store()?;
-    Ok(deleted.rows_affected)
+    Ok(unkept + deleted.rows_affected)
 }
 
 /// `SELECT 1 FROM space_held_items WHERE space_held_items.item_id = items.id`: the item at hand is

@@ -1,5 +1,5 @@
 // What a Send is made of, in the browser: docs/crypto.md, "Sends". The link carries the key after the
-// `#`, which a browser never sends to a server: https://host/#/send/<accessId>/<key>. The crypto
+// `#`, which a browser never sends to a server: https://host/#/send/<accessId>/<key>[/2]. The crypto
 // worker makes every seal, so this file only decides what goes into them and what the server is sent.
 //
 //   key       K, 32 random bytes (the worker makes it), base64url in the link
@@ -9,9 +9,12 @@
 //   meta      {"name","notes"}, the owner's list entry, sealed under a key from the account's item-wrap
 //             key, never from K, so a link holder cannot read it
 //   sealedKey K under the account's item-wrap key: u32be(key version) and its seal, 64 bytes
-//   password  the 32-byte Argon2id proof bound to K and the id, never the password
+//   password  a 32-byte proof bound to K and the id, never the password
 //   file      the KMA1 file of the bytes under the payload key, uploaded with PUT …/file
-import type { CreateSendRequest, SendKind } from '@/api/sends';
+//
+// With a password and a server that lists `send-2`, a Send is format 2: the password's slow hash
+// goes into the payload key too, so the link alone opens nothing.
+import type { CreateSendRequest, SendFormat, SendKind } from '@/api/sends';
 import type { CryptoPort } from '@/crypto-port';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 
@@ -41,7 +44,16 @@ export interface SendInput {
 /** The worker operations a Send needs. */
 export type SendCrypto = Pick<
   CryptoPort,
-  'sendNewKey' | 'sealSend' | 'wrapSendKey' | 'sendProof' | 'sealSendFile'
+  | 'sendNewKey'
+  | 'sealSend'
+  | 'wrapSendKey'
+  | 'sendProof'
+  | 'sealSendFile'
+  | 'sendPasswordKey'
+  | 'sendProofV2'
+  | 'sealSendV2'
+  | 'sealSendFileV2'
+  | 'release'
 >;
 
 export interface MadeSend {
@@ -54,8 +66,9 @@ export interface MadeSend {
   upload: Uint8Array | null;
 }
 
-export function sendLink(origin: string, accessId: string, key: string): string {
-  return `${origin}/#/send/${accessId}/${key}`;
+/** The link of a Send. A format 2 one says so in its last part, which the recipient goes by. */
+export function sendLink(origin: string, accessId: string, key: string, format?: SendFormat): string {
+  return `${origin}/#/send/${accessId}/${key}${format === 2 ? '/2' : ''}`;
 }
 
 /** A version 4 UUID, which is what the server accepts as a Send's id. */
@@ -69,7 +82,7 @@ export function newSendId(): string {
  */
 export async function makeSend(
   input: SendInput,
-  deps: { crypto: SendCrypto },
+  deps: { crypto: SendCrypto; format2?: boolean },
   now: Date = new Date(),
 ): Promise<MadeSend> {
   if (
@@ -83,30 +96,35 @@ export async function makeSend(
   const id = newSendId();
   const key = await worker.sendNewKey();
 
-  let payloadJson: string;
-  let upload: Uint8Array | null = null;
-  if (input.kind === 'file') {
-    const file = input.file;
-    if (!file) throw new Error('a file Send needs a file');
-    if (file.bytes.length > MAX_FILE_BYTES) throw new Error('the file is over the limit');
-    upload = await worker.sealSendFile(key, file.bytes);
-    payloadJson = JSON.stringify({ name: file.name, mime: file.mime, size: file.bytes.length });
-  } else {
-    payloadJson = JSON.stringify({ name: input.name, text: input.text ?? '' });
-  }
-  const metaJson = JSON.stringify({ name: input.name, notes: input.notes ?? '' });
-  const sealed = await worker.sealSend({ id, kind: input.kind, linkKey: key, payloadJson, metaJson });
-  if (sealed.payload.length > MAX_PAYLOAD_BYTES) throw new Error('the text is over the limit');
-  const sealedKey = await worker.wrapSendKey(id, key);
-  const password =
-    input.password && input.password !== ''
-      ? encodeB64(await worker.sendProof(id, key, input.password))
-      : null;
-  return {
-    id,
-    key,
-    upload,
-    request: {
+  const password = input.password ?? '';
+  // Format 2 only where the server takes it; with no password there is only format 1.
+  const passwordKey =
+    password !== '' && deps.format2 ? await worker.sendPasswordKey(id, key, password.normalize('NFC')) : null;
+  try {
+    let payloadJson: string;
+    let upload: Uint8Array | null = null;
+    if (input.kind === 'file') {
+      const file = input.file;
+      if (!file) throw new Error('a file Send needs a file');
+      if (file.bytes.length > MAX_FILE_BYTES) throw new Error('the file is over the limit');
+      upload = passwordKey
+        ? await worker.sealSendFileV2(passwordKey, key, file.bytes)
+        : await worker.sealSendFile(key, file.bytes);
+      payloadJson = JSON.stringify({ name: file.name, mime: file.mime, size: file.bytes.length });
+    } else {
+      payloadJson = JSON.stringify({ name: input.name, text: input.text ?? '' });
+    }
+    const metaJson = JSON.stringify({ name: input.name, notes: input.notes ?? '' });
+    const parts = { id, kind: input.kind, linkKey: key, payloadJson, metaJson };
+    const sealed = passwordKey ? await worker.sealSendV2(passwordKey, parts) : await worker.sealSend(parts);
+    if (sealed.payload.length > MAX_PAYLOAD_BYTES) throw new Error('the text is over the limit');
+    const sealedKey = await worker.wrapSendKey(id, key);
+    const proof = passwordKey
+      ? encodeB64(await worker.sendProofV2(passwordKey))
+      : password !== ''
+        ? encodeB64(await worker.sendProof(id, key, password))
+        : null;
+    const request: CreateSendRequest = {
       id,
       kind: input.kind,
       meta: encodeB64(sealed.meta),
@@ -118,9 +136,13 @@ export async function makeSend(
       disabled: false,
       expiresAt: null,
       deletionAt: Math.floor(now.getTime() / 1000) + input.deleteAfterDays * 86_400,
-      password,
-    },
-  };
+      password: proof,
+      ...(passwordKey ? { format: 2 as const } : {}),
+    };
+    return { id, key, upload, request };
+  } finally {
+    if (passwordKey) await worker.release(passwordKey);
+  }
 }
 
 /** What the owner's list needs of a Send: its name and the key that rebuilds its link. */

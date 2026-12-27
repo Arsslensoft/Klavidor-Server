@@ -50,9 +50,13 @@ impl From<StoreError> for SpacesError {
             StoreError::ItemTaken { item } => SpacesError::ItemTaken { item },
             StoreError::NotFound => SpacesError::NotFound,
             StoreError::StaleKeyVersion { current } => SpacesError::StaleAccountKeys { current },
+            StoreError::SignatureRequired { item } => {
+                SpacesError::from_item(item, ItemError::SignatureRequired)
+            }
             StoreError::Space(rule) => SpacesError::Rule(rule),
             StoreError::EmailChangeStale
             | StoreError::LastWayIn
+            | StoreError::SignInRemoved
             | StoreError::PasswordlessNotReady => SpacesError::Store(e.to_string()),
             StoreError::Backend(message) if message == super::ports::OWNER_REQUIRED => {
                 SpacesError::Rule(SpaceError::LastOwner)

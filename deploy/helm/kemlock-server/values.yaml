@@ -9,6 +9,13 @@
 # How many pods. Above 1 needs database.type=postgres, blob.type=s3 and serverKey.existingSecret.
 replicaCount: 1
 
+# How an upgrade replaces the pods. Recreate stops every pod before a new one starts, so that no
+# older server runs on the database beside a newer one. With several replicas,
+# type: RollingUpdate (rollingUpdate: {maxUnavailable: 0, maxSurge: 1}) keeps serving during an
+# upgrade; use it only for a release whose notes allow it.
+strategy:
+  type: Recreate
+
 image:
   repository: ghcr.io/arsslensoft/klavidor-server
   # Empty means the chart's appVersion. Pin a digest in production: tag: "1.4.2@sha256:...".
@@ -28,10 +35,9 @@ logFormat: text
 
 # Real client addresses behind an ingress controller: the header to trust, and the addresses it
 # is trusted from (the controller's pod or node network, as addresses or blocks such as
-# 10.244.0.0/16). Rate limits and connection caps count by this address. With ingress.enabled and
-# nothing set here, X-Forwarded-For is trusted from the private ranges (10.0.0.0/8, 172.16.0.0/12,
-# 192.168.0.0/16, fc00::/7); name your controller's network to narrow that. Setting ipHeader
-# without trustedProxies, with the ingress off, is refused.
+# 10.244.0.0/16). Rate limits and connection caps count by this address. With ingress.enabled,
+# trustedProxies is required and X-Forwarded-For is the header read unless ipHeader names another.
+# Setting ipHeader without trustedProxies is refused.
 ipHeader: ""
 trustedProxies: []
 
@@ -47,7 +53,8 @@ database:
 # The server key unseals the server's secrets and must be the same on every replica. Empty on a
 # single replica with a volume: the server makes server.key in /data on first start (back it up
 # apart from the data). With several replicas, or persistence off, make a Secret holding the key
-# (hex or base64url) and name it here. The other keys are shared through the database.
+# (hex or base64url) and name it here; it is mounted as a file (KEMLOCK_SERVER_KEY_FILE, which
+# needs a server image as new as this chart). The other keys are shared through the database.
 serverKey:
   existingSecret: ""
   existingSecretKey: server-key

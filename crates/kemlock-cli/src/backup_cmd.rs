@@ -8,6 +8,7 @@
 //! kemlock-cli restore --check <archive> --identity <file> --server-key <file> [--record]
 //!                      [--allow-unauthenticated]
 //! kemlock-cli restore --pre-migration <version> --yes
+//! kemlock-cli backup keygen <identity-file>
 //! ```
 //!
 //! `backup` takes one backup now with the server's backup settings (`KEMLOCK_BACKUP_*`), the
@@ -18,19 +19,24 @@
 //! server made before an upgrade.
 
 use kemlock_server::Config;
-use kemlock_server::backups::{layout, open_store, run_backup, settings_from_env};
+use kemlock_server::backups::{
+    key_opens_store, layout, new_backup_key, open_store, run_backup, server_key_of,
+    settings_from_env,
+};
 use kemlock_server::restore::{
     DRILL_KEY, RestoreOptions, drill_json, inspect_archive, restore, restore_check,
     restore_pre_migration,
 };
-use std::path::PathBuf;
+use kemlock_store_sql::SqlStore;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackupArgs {
     /// A folder or `s3://bucket/prefix`, instead of `KEMLOCK_BACKUP_DEST`.
     pub(crate) to: Option<String>,
-    /// An age public key, instead of `KEMLOCK_BACKUP_RECIPIENT`.
+    /// A public key, instead of `KEMLOCK_BACKUP_RECIPIENT`.
     pub(crate) recipient: Option<String>,
     /// Writes the archive without an authentication code when the server key can't be read.
     pub(crate) allow_unauthenticated: bool,
@@ -179,6 +185,62 @@ fn without_server_key(
     }
 }
 
+/// `backup keygen`: a new backup key, its secret half written to `path`, which must not exist yet,
+/// readable by its owner alone.
+pub(crate) fn keygen(path: &Path) -> u8 {
+    let (file, recipient) = match new_backup_key() {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("kemlock-cli: {e}");
+            return 1;
+        }
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(path).and_then(|mut out| {
+        out.write_all(file.as_bytes())?;
+        out.sync_all()
+    });
+    if let Err(e) = written {
+        eprintln!("kemlock-cli: can't write {}: {e}", path.display());
+        return 1;
+    }
+    println!(
+        "wrote the secret half to {}. Keep it away from this server and its backups: without it \
+         no archive can be opened.",
+        path.display()
+    );
+    println!("set KEMLOCK_BACKUP_RECIPIENT to:\n{recipient}");
+    0
+}
+
+/// Why no archive is made now: one authenticated with another key is one a restore refuses, and
+/// one read while the key is being replaced holds some of it under each.
+async fn fit_for_backup(config: &Config, store: &SqlStore) -> Result<(), String> {
+    if let Some(key) = server_key_of(config)?
+        && matches!(key_opens_store(store, &key).await, Ok(false))
+    {
+        return Err(
+            "this server key doesn't open what the database holds: give the one the server \
+             runs with"
+                .to_owned(),
+        );
+    }
+    if store
+        .rotation_under_way()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("a server key rotation is under way on this database".to_owned());
+    }
+    Ok(())
+}
+
 /// `kemlock-cli backup`.
 pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 {
     let settings = settings_from_env(
@@ -196,6 +258,11 @@ pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 
             return 2;
         }
     };
+    // A key that is there and can't be read is not a missing one.
+    if let Err(e) = server_key_of(config) {
+        eprintln!("kemlock-cli: {e}");
+        return 2;
+    }
     let layout = match layout(config) {
         Ok(layout) => layout,
         Err(e) => {
@@ -218,6 +285,11 @@ pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 
             return 1;
         }
     };
+    if let Err(e) = fit_for_backup(config, &store).await {
+        let _ = store.close().await;
+        eprintln!("kemlock-cli: {e}");
+        return 1;
+    }
     let outcome = run_backup(&store, &settings, &layout).await;
     let _ = store.close().await;
     match outcome {
@@ -509,5 +581,28 @@ mod tests {
             need(&Some("x".to_owned()), "--identity <file>"),
             Ok(PathBuf::from("x"))
         );
+    }
+
+    #[tokio::test]
+    async fn no_archive_is_made_while_the_server_key_is_replaced() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_sources(
+            &|name| (name == "KEMLOCK_DATA_FOLDER").then(|| data.clone()),
+            None,
+        )
+        .expect("a config");
+        let store = open_store(&config).await.expect("a store");
+        assert_eq!(fit_for_backup(&config, &store).await, Ok(()));
+        let hour = time::Duration::hours(1);
+        assert!(
+            store
+                .claim_rotation("a rotation", hour, false)
+                .await
+                .expect("claimed")
+        );
+        let refused = fit_for_backup(&config, &store).await.expect_err("refused");
+        assert!(refused.contains("rotation"), "{refused}");
+        store.close().await.expect("closed");
     }
 }

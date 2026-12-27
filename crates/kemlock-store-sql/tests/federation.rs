@@ -6,12 +6,13 @@ mod common;
 
 use common::{draft, memory, put, user_owner};
 use kemlock_app::federation_view::{Resolution, SiblingSet};
-use kemlock_app::ports::{ItemStore, StoreError};
+use kemlock_app::ports::{Event, EventLog, ItemStore, StoreError, UserRepo};
 use kemlock_app::spaces::{EarlierPromotion, SpaceChainRepo};
 use kemlock_domain::{ChangeId, Hlc, ItemId, Owner, Revision, ServerId, SpaceId, VersionVector};
 use kemlock_federation::change::ChangeRecord;
-use kemlock_federation::extra::{FedAdminRepo, OfferWrite};
+use kemlock_federation::extra::{FedAdminRepo, MemberStore, OfferWrite};
 use kemlock_federation::home::{HomeRecord, PromotionRecord, VaultFederation};
+use kemlock_federation::members::MemberAccount;
 use kemlock_federation::ports::{
     ApplyOutcome, HomeStatus, LogSwitches, Peer, PeerRepo, PeerState, ReplicaStore,
     StoredHomeRecord, VaultRepo,
@@ -307,6 +308,284 @@ async fn a_version_of_a_space_keeps_the_collection_its_record_names_and_exports_
         .await
         .expect("export");
     assert!(page.entries.iter().all(|e| e.collection.is_none()));
+}
+
+/// An account that has replaced its keys takes no head from a version sealed under the old
+/// ones, however high its revision: the account's home lets it go and notes it. Where that version
+/// is all there is of an item, it is stored.
+#[tokio::test]
+async fn a_version_under_replaced_keys_never_takes_the_head() {
+    // `behind` has not got the new keys; `current` has.
+    let behind = memory().await;
+    let current = memory().await;
+    let mut sam = common::user(&common::unique_email("keys"));
+    for store in [&behind, &current] {
+        UserRepo::insert(store, &sam).await.expect("insert");
+    }
+    let owner = Owner::User(sam.id);
+    let id = ItemId::random();
+    put(&behind, draft(id, owner, None, 1)).await;
+    apply_all(&current, &records_of(&behind, owner).await).await;
+
+    sam.key_version = 2;
+    sam.updated_at = time::OffsetDateTime::now_utc();
+    UserRepo::update(&current, &sam).await.expect("new keys");
+    let mut rotated = draft(id, owner, Some(1), 2);
+    rotated.key_version = 2;
+    put(&current, rotated).await;
+    // Two edits under the old keys, so the higher revision.
+    put(&behind, draft(id, owner, Some(1), 2)).await;
+    put(&behind, draft(id, owner, Some(2), 3)).await;
+
+    let late = records_of(&behind, owner).await;
+    assert_eq!(
+        apply_all(&current, &late).await,
+        vec![ApplyOutcome::Duplicate]
+    );
+    let head = ItemStore::get(&current, id)
+        .await
+        .expect("get")
+        .expect("item");
+    assert_eq!((head.revision, head.key_version), (Revision(2), 2));
+    assert!(
+        ReplicaStore::siblings(&current, owner, id)
+            .await
+            .expect("siblings")
+            .is_empty()
+    );
+    // Offered again, it is in the log already: noted once.
+    apply_all(&current, &late).await;
+    let notes = current
+        .changes_not_kept(sam.id, time::OffsetDateTime::UNIX_EPOCH)
+        .await
+        .expect("notes");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].item, notes[0].server),
+        (id, ReplicaStore::server_id(&behind))
+    );
+
+    // A new item under the old keys is all there is of it: held and noted.
+    let alone = ItemId::random();
+    put(&behind, draft(alone, owner, None, 1)).await;
+    apply_all(&current, &records_of(&behind, owner).await).await;
+    let cutoff = time::OffsetDateTime::now_utc() - Duration::days(30);
+    assert_eq!(ItemStore::purge_tombstones(&current, cutoff).await, Ok(0));
+    assert!(
+        ItemStore::get(&current, alone)
+            .await
+            .expect("get")
+            .is_some()
+    );
+    let lost: std::collections::HashSet<ItemId> = current
+        .changes_not_kept(sam.id, time::OffsetDateTime::UNIX_EPOCH)
+        .await
+        .expect("notes")
+        .into_iter()
+        .map(|n| n.item)
+        .collect();
+    assert_eq!(lost, std::collections::HashSet::from([id, alone]));
+}
+
+#[tokio::test]
+async fn a_version_nobody_can_open_goes_30_days_after_it_was_noted() {
+    let store = memory().await;
+    let mut sam = common::user(&common::unique_email("purged-keys"));
+    UserRepo::insert(&store, &sam).await.expect("insert");
+    let owner = Owner::User(sam.id);
+    let (kept, alone) = (ItemId::random(), ItemId::random());
+    put(&store, draft(kept, owner, None, 1)).await;
+    put(&store, draft(alone, owner, None, 1)).await;
+    // The keys were replaced 31 days ago, and `kept` written under the new ones.
+    let now = time::OffsetDateTime::now_utc();
+    sam.key_version = 2;
+    sam.updated_at = now - Duration::days(31);
+    UserRepo::update(&store, &sam).await.expect("new keys");
+    let mut rotated = draft(kept, owner, Some(1), 2);
+    rotated.key_version = 2;
+    put(&store, rotated).await;
+
+    // It is noted first: nothing goes that the person was not told of 30 days before.
+    let cutoff = now - Duration::days(30);
+    assert_eq!(ItemStore::purge_tombstones(&store, cutoff).await, Ok(0));
+    EventLog::record(
+        &store,
+        Event {
+            actor: Some(sam.id),
+            device: None,
+            action: "vault.change_not_kept",
+            target: Some(format!(
+                "item:{} server:{} key:1",
+                alone.0,
+                ReplicaStore::server_id(&store).0
+            )),
+            at: now - Duration::days(31),
+        },
+    )
+    .await
+    .expect("an older note");
+    assert_eq!(ItemStore::purge_tombstones(&store, cutoff).await, Ok(1));
+    assert_eq!(ItemStore::get(&store, alone).await, Ok(None));
+    assert!(ItemStore::get(&store, kept).await.expect("get").is_some());
+}
+
+/// A server that got another key set's bundle before the account's own server spoke keeps it in
+/// the history. It says nothing about which of the account's items open.
+#[tokio::test]
+async fn a_bundle_left_by_another_server_deletes_nothing() {
+    let store = memory().await;
+    let mut sam = common::user(&common::unique_email("leftover-bundle"));
+    UserRepo::insert(&store, &sam).await.expect("insert");
+    let owner = Owner::User(sam.id);
+    let id = ItemId::random();
+    put(&store, draft(id, owner, None, 1)).await;
+    // As 0.5.2 left it: a space's home said version 9, and the account's own record replaced
+    // the row afterwards.
+    let own = sam.public_bundle.clone();
+    let now = time::OffsetDateTime::now_utc();
+    sam.key_version = 9;
+    sam.public_bundle = vec![9; 5000];
+    sam.updated_at = now - Duration::days(60);
+    UserRepo::update(&store, &sam)
+        .await
+        .expect("what the space said");
+    sam.key_version = 1;
+    sam.public_bundle = own;
+    UserRepo::update(&store, &sam).await.expect("its own keys");
+
+    let cutoff = now - Duration::days(30);
+    assert_eq!(ItemStore::purge_tombstones(&store, cutoff).await, Ok(0));
+    assert!(ItemStore::get(&store, id).await.expect("get").is_some());
+}
+
+#[tokio::test]
+async fn a_deletion_stands_beside_a_change_made_under_the_old_keys() {
+    let behind = memory().await;
+    let current = memory().await;
+    let mut sam = common::user(&common::unique_email("deleted-keys"));
+    for store in [&behind, &current] {
+        UserRepo::insert(store, &sam).await.expect("insert");
+    }
+    let owner = Owner::User(sam.id);
+    let id = ItemId::random();
+    put(&behind, draft(id, owner, None, 1)).await;
+    apply_all(&current, &records_of(&behind, owner).await).await;
+
+    sam.key_version = 2;
+    UserRepo::update(&current, &sam).await.expect("new keys");
+    let mut deletion = draft(id, owner, Some(1), 2);
+    deletion.key_version = 2;
+    deletion.ciphertext = None;
+    deletion.item_key = None;
+    deletion.deleted_at = Some(deletion.updated_at);
+    put(&current, deletion).await;
+    put(&behind, draft(id, owner, Some(1), 2)).await;
+
+    apply_all(&current, &records_of(&behind, owner).await).await;
+    let head = ItemStore::get(&current, id)
+        .await
+        .expect("get")
+        .expect("item");
+    assert_eq!((head.revision, head.ciphertext), (Revision(2), None));
+    assert!(
+        ReplicaStore::siblings(&current, owner, id)
+            .await
+            .expect("siblings")
+            .is_empty()
+    );
+    let notes = current
+        .changes_not_kept(sam.id, time::OffsetDateTime::UNIX_EPOCH)
+        .await
+        .expect("notes");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].item, id);
+}
+
+/// A replica that took a current version and one under the old keys before it got the new ones
+/// keeps the old one aside once it has them, so the home still gets it and notes it too.
+#[tokio::test]
+async fn a_replica_keeps_the_old_version_aside_until_the_home_has_it() {
+    let behind = memory().await;
+    let current = memory().await;
+    let replica = memory().await;
+    let mut sam = common::user(&common::unique_email("late-keys"));
+    for store in [&behind, &current] {
+        UserRepo::insert(store, &sam).await.expect("insert");
+    }
+    let owner = Owner::User(sam.id);
+    let home = ReplicaStore::server_id(&current);
+    let mut account = MemberAccount {
+        id: sam.id,
+        email: sam.email.as_str().to_owned(),
+        name: None,
+        kdf: sam.kdf.clone(),
+        wrapped_root_key: sam.wrapped_root_key.clone(),
+        public_bundle: sam.public_bundle.clone(),
+        bundle_signature: sam.bundle_signature.clone(),
+        sealed_private_keys: sam.sealed_private_keys.clone(),
+        key_version: 1,
+        created_at: 0,
+        updated_at: 0,
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    replica
+        .apply_member_account(owner, home, &account)
+        .await
+        .expect("the copy");
+    let me = ReplicaStore::server_id(&replica);
+    replica
+        .put_vault(&VaultFederation::federated(owner, home, vec![me]))
+        .await
+        .expect("settings");
+
+    let id = ItemId::random();
+    put(&behind, draft(id, owner, None, 1)).await;
+    apply_all(&current, &records_of(&behind, owner).await).await;
+    sam.key_version = 2;
+    UserRepo::update(&current, &sam).await.expect("new keys");
+    let mut rotated = draft(id, owner, Some(1), 2);
+    rotated.key_version = 2;
+    put(&current, rotated).await;
+    put(&behind, draft(id, owner, Some(1), 2)).await;
+
+    apply_all(&replica, &records_of(&current, owner).await).await;
+    apply_all(&replica, &records_of(&behind, owner).await).await;
+    assert_eq!(
+        ReplicaStore::siblings(&replica, owner, id)
+            .await
+            .expect("siblings")
+            .len(),
+        1
+    );
+    account.key_version = 2;
+    account.public_bundle = vec![6; 5000];
+    account.updated_at = 1;
+    replica
+        .apply_member_account(owner, home, &account)
+        .await
+        .expect("the new keys");
+    let aside = ReplicaStore::siblings(&replica, owner, id)
+        .await
+        .expect("siblings");
+    assert_eq!(aside.len(), 1);
+    assert_eq!(aside[0].key_version, 1);
+    let head = ItemStore::get(&replica, id)
+        .await
+        .expect("get")
+        .expect("item");
+    assert_eq!(head.key_version, 2);
+
+    apply_all(&current, &records_of(&replica, owner).await).await;
+    let notes = current
+        .changes_not_kept(sam.id, time::OffsetDateTime::UNIX_EPOCH)
+        .await
+        .expect("notes");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].item, notes[0].server),
+        (id, ReplicaStore::server_id(&behind))
+    );
 }
 
 #[tokio::test]

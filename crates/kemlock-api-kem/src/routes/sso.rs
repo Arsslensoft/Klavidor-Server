@@ -13,21 +13,27 @@
 
 use super::guard;
 use super::new_device::announce;
-use crate::dto::{DeviceDto, TokenResponse};
-use crate::extract::{Body, ClientIp, DPOP_NONCE, Proof};
+use super::profile::record;
+use super::two_step::require_fresh_proof;
+use crate::dto::{
+    DeviceDto, FreshProof, RemovedSignInLinkDto, SignInLinkDto, SignInLinksResponse, TokenResponse,
+};
+use crate::extract::{Authed, Body, ClientIp, DPOP_NONCE, Proof};
 use crate::openapi::ProblemDoc;
 use crate::problem::Problem;
 use crate::ratelimit::{Limiter, ip_key};
 use crate::signlog::signed_in_ids;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use kemlock_app::ports::{TokenSigner, TwoFactorMethod};
+use kemlock_app::notices::{Notice, SecurityChange, SecurityChangeNotice};
+use kemlock_app::ports::{TokenSigner, TwoFactorMethod, UserRepo};
+use kemlock_app::sso::SignInLinks;
 use kemlock_app::sso::config::APP_REDIRECT;
 use kemlock_app::sso::{
     CallbackInput, FinishInput, GroupSync, OidcProvider, SsoCallback, SsoConfig, SsoError,
@@ -35,6 +41,7 @@ use kemlock_app::sso::{
 };
 use kemlock_app::{Sessions, SignedIn, TokenPair};
 use kemlock_domain::DeviceKind;
+use kemlock_domain::{Owner, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -177,6 +184,10 @@ impl From<SsoError> for Problem {
             SsoError::LinkingNotAllowed => forbidden(
                 "sso-linking-off",
                 "An account with this email exists and linking by email is off",
+            ),
+            SsoError::LinkRemoved { .. } => forbidden(
+                "sso-linking-off",
+                "A sign-in from this provider was removed from the account, which hasn't allowed it again",
             ),
             SsoError::NoAccount => forbidden(
                 "sso-no-account",
@@ -377,8 +388,31 @@ where
         signed_in_ids(&signed.outcome)
     }))
     .await;
+    if let Err(SsoError::LinkRemoved {
+        user,
+        provider,
+        tell: true,
+    }) = &finished
+    {
+        tell_owner(
+            &api,
+            *user,
+            SecurityChange::SignInRefused {
+                provider: provider.clone(),
+            },
+        )
+        .await;
+    }
     let signed_in = finished?;
     let (new_account, mfa_via_sso) = (signed_in.new_account, signed_in.mfa_via_sso);
+    if let Some(provider) = signed_in.linked_to.clone() {
+        tell_owner(
+            &api,
+            signed_in.user,
+            SecurityChange::SignInLinked { provider },
+        )
+        .await;
+    }
     if let SignedIn::Tokens(tokens) = &signed_in.outcome {
         announce(&api, tokens, proof.ip).await;
     }
@@ -405,6 +439,151 @@ where
             mfa_via_sso,
         },
     }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UnlinkRequest {
+    /// A fresh proof, as removing a second step takes.
+    pub(crate) proof: Option<FreshProof>,
+}
+
+fn sign_in_links<S, P, K, R, O, G>(
+    api: &Api<S, P, K>,
+    runtime: &SsoRuntime<R, O, G>,
+) -> SignInLinks<R, S, S>
+where
+    S: Store,
+    R: SsoRepos,
+{
+    SignInLinks {
+        repos: runtime.repos.clone(),
+        devices: api.store.clone(),
+        tokens: api.store.clone(),
+    }
+}
+
+/// `GET /kem/v1/account/sign-in-links`: the providers that sign in to this account.
+async fn handle_links<S, P, K, R, O, G>(
+    State(api): State<Api<S, P, K>>,
+    Extension(runtime): Extension<Arc<SsoRuntime<R, O, G>>>,
+    authed: Authed,
+) -> Result<Json<SignInLinksResponse>, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SsoRepos,
+    O: OidcProvider + Clone + 'static,
+    G: GroupSync + Clone + 'static,
+{
+    let links = sign_in_links(&api, &runtime);
+    let user = authed.actor.user;
+    let listed = (links.list(user).await?, links.removed(user).await?);
+    Ok(Json(listed.into()))
+}
+
+/// `DELETE /kem/v1/account/sign-in-links/{id}`: removes a link and signs out what it signed in.
+async fn handle_unlink<S, P, K, R, O, G>(
+    State(api): State<Api<S, P, K>>,
+    Extension(runtime): Extension<Arc<SsoRuntime<R, O, G>>>,
+    authed: Authed,
+    Path(id): Path<String>,
+    body: Body,
+) -> Result<StatusCode, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SsoRepos,
+    O: OidcProvider + Clone + 'static,
+    G: GroupSync + Clone + 'static,
+{
+    let proof = if body.is_empty() {
+        None
+    } else {
+        body.json::<UnlinkRequest>()?.proof
+    };
+    guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+    let user = authed.actor.user;
+    let links = sign_in_links(&api, &runtime);
+    // Before the proof: a one-time code isn't spent on a link that isn't there.
+    links.find(user, &id).await?;
+    require_fresh_proof(&api, &authed, proof.as_ref()).await?;
+    links.remove(user, &id, api.crypto.now()).await?;
+    record(
+        &api,
+        user,
+        Some(authed.actor.device),
+        "account.sso_unlinked",
+        None,
+    )
+    .await;
+    api.hub.wake(Owner::User(user));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /kem/v1/account/sign-in-links/removed/{id}`: lets a removed link be made again, at the
+/// next sign-in with it.
+async fn handle_allow_again<S, P, K, R, O, G>(
+    State(api): State<Api<S, P, K>>,
+    Extension(runtime): Extension<Arc<SsoRuntime<R, O, G>>>,
+    authed: Authed,
+    Path(id): Path<String>,
+    body: Body,
+) -> Result<StatusCode, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SsoRepos,
+    O: OidcProvider + Clone + 'static,
+    G: GroupSync + Clone + 'static,
+{
+    let proof = if body.is_empty() {
+        None
+    } else {
+        body.json::<UnlinkRequest>()?.proof
+    };
+    guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+    let user = authed.actor.user;
+    let links = sign_in_links(&api, &runtime);
+    // Before the proof: a one-time code isn't spent on a link that isn't there.
+    links.find_removed(user, &id).await?;
+    require_fresh_proof(&api, &authed, proof.as_ref()).await?;
+    links.allow_again(user, &id).await?;
+    record(
+        &api,
+        user,
+        Some(authed.actor.device),
+        "account.sso_allowed_again",
+        None,
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Mails the owner of a change, or a try, at how a provider signs in to the account.
+async fn tell_owner<S, P, K>(api: &Api<S, P, K>, user: UserId, change: SecurityChange)
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    match UserRepo::by_id(&api.store, user).await {
+        Ok(Some(account)) => {
+            api.hub
+                .notices()
+                .send(Notice::SecurityChange(SecurityChangeNotice {
+                    to: account.email,
+                    at: api.crypto.now(),
+                    change,
+                }))
+                .await;
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "couldn't tell an owner about a sign-in link"),
+    }
 }
 
 /// `POST /kem/v1/auth/sso/backchannel-logout`: the provider tells the server a person's session
@@ -508,6 +687,18 @@ where
             "/kem/v1/auth/sso/backchannel-logout",
             post(handle_backchannel_logout::<S, P, K, R, O, G>),
         )
+        .route(
+            "/kem/v1/account/sign-in-links",
+            get(handle_links::<S, P, K, R, O, G>),
+        )
+        .route(
+            "/kem/v1/account/sign-in-links/{id}",
+            delete(handle_unlink::<S, P, K, R, O, G>),
+        )
+        .route(
+            "/kem/v1/account/sign-in-links/removed/{id}",
+            delete(handle_allow_again::<S, P, K, R, O, G>),
+        )
         .layer(Extension(Arc::new(runtime)))
         .layer(middleware::from_fn_with_state(
             api.clone(),
@@ -566,6 +757,7 @@ fn doc_sso_callback() {}
         (status = 200, description = "Signed in, or a second step is needed", body = FinishResponse),
         (status = 401, description = "The verifier or the device key isn't the one that started, or the provider's token was refused", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "The email isn't verified, or no account may be made", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -582,6 +774,45 @@ fn doc_sso_finish() {}
 #[allow(dead_code)]
 fn doc_sso_backchannel_logout() {}
 
+#[utoipa::path(
+    get, path = "/kem/v1/account/sign-in-links", tag = "sso",
+    security(("dpop" = [])),
+    responses((status = 200, description = "The providers that sign in to the account", body = SignInLinksResponse))
+)]
+#[allow(dead_code)]
+fn doc_sign_in_links() {}
+
+#[utoipa::path(
+    delete, path = "/kem/v1/account/sign-in-links/{id}", tag = "sso",
+    security(("dpop" = [])),
+    params(("id" = String, Path, description = "The link's id")),
+    request_body = Option<UnlinkRequest>,
+    responses(
+        (status = 204, description = "Removed; the devices it signed in are signed out"),
+        (status = 403, description = "A fresh proof is needed", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "The account has no such link", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "It is the only way into the account", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries from this address", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_unlink() {}
+
+#[utoipa::path(
+    delete, path = "/kem/v1/account/sign-in-links/removed/{id}", tag = "sso",
+    security(("dpop" = [])),
+    params(("id" = String, Path, description = "The removed link's id")),
+    request_body = Option<UnlinkRequest>,
+    responses(
+        (status = 204, description = "Allowed: the next sign-in with it may link it again"),
+        (status = 403, description = "A fresh proof is needed, or the one sent was refused", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "The account removed no such link", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries from this address", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_allow_again() {}
+
 /// The OpenAPI paths of the SSO routes, for the server to merge into `/kem/v1/openapi.json`.
 #[derive(Debug, OpenApi)]
 #[openapi(
@@ -590,7 +821,10 @@ fn doc_sso_backchannel_logout() {}
         doc_sso_open,
         doc_sso_callback,
         doc_sso_finish,
-        doc_sso_backchannel_logout
+        doc_sso_backchannel_logout,
+        doc_sign_in_links,
+        doc_unlink,
+        doc_allow_again
     ),
     components(schemas(
         ProblemDoc,
@@ -599,7 +833,12 @@ fn doc_sso_backchannel_logout() {}
         FinishRequest,
         FinishResponse,
         DeviceDto,
-        TokenResponse
+        TokenResponse,
+        SignInLinksResponse,
+        SignInLinkDto,
+        RemovedSignInLinkDto,
+        UnlinkRequest,
+        FreshProof
     ))
 )]
 pub struct SsoApiDoc;

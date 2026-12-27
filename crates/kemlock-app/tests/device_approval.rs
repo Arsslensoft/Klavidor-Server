@@ -745,7 +745,7 @@ async fn an_approved_device_inherits_its_approvers_auth_time() {
         .challenge(requested.id, NEW_JKT)
         .await
         .expect("challenge");
-    let tokens = sign_in.verify(&challenge, NEW_JKT).await.expect("signs in");
+    let tokens = tokens_of(sign_in.verify(&challenge, NEW_JKT).await.expect("signs in"));
 
     let claims = world
         .signer
@@ -797,7 +797,7 @@ async fn a_fresh_approvers_auth_time_carries_into_the_approved_device() {
         .challenge(requested.id, NEW_JKT)
         .await
         .expect("challenge");
-    let tokens = sign_in.verify(&challenge, NEW_JKT).await.expect("signs in");
+    let tokens = tokens_of(sign_in.verify(&challenge, NEW_JKT).await.expect("signs in"));
 
     let claims = world
         .signer
@@ -837,7 +837,7 @@ async fn a_pre_migration_approval_without_approver_auth_time_is_never_fresh() {
         .challenge(requested.id, NEW_JKT)
         .await
         .expect("challenge");
-    let tokens = sign_in.verify(&challenge, NEW_JKT).await.expect("signs in");
+    let tokens = tokens_of(sign_in.verify(&challenge, NEW_JKT).await.expect("signs in"));
 
     let claims = world
         .signer

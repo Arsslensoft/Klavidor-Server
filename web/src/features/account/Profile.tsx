@@ -1,10 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
 import { tokensFromResponse } from '@/api/client';
 import { createProfileApi } from '@/api/profile';
 import { createSecondStepsApi } from '@/api/twoStep';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
+import { serverFeatures } from '@/features/secretKey/browser';
 import { rememberAddress } from '@/lib/device';
 import { useT } from '@/i18n';
 import { ErrorText } from '@/ui/ErrorText';
@@ -15,7 +17,9 @@ import { describeProfileError } from './profileErrors';
 import { type ProfileDeps, changePassword, requestEmailChange } from './profileModel';
 import { ProofMailProvider } from './proofMail';
 import { useKeyProof } from './useKeyProof';
+import { REPLACE_KEY_HASH } from './ReplaceKeyPrompt';
 import { useRun } from './useRun';
+import { asksForSecretKey, useSecretKeyState } from './useSecretKeyCard';
 import { useCanMail } from './useWireProof';
 
 const profileApi = createProfileApi(api);
@@ -40,16 +44,17 @@ const deps: ProfileDeps = {
     },
     requestEmailChange: profileApi.requestEmailChange,
     prelogin: api.prelogin,
-    ...(api.preloginInfo ? { preloginInfo: api.preloginInfo } : {}),
     opaqueStart: api.opaqueStart,
   },
   crypto: vaultCrypto,
+  features: serverFeatures,
 };
 
 /** Profile (`/profile`): the name, the address and the master password of the signed-in account. */
 export default function Profile() {
   const t = useT();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const query = useQuery({ queryKey: profileKey, queryFn: () => profileApi.get() });
   const identity = useRun(describeProfileError);
   const password = useRun(describeProfileError);
@@ -60,6 +65,7 @@ export default function Profile() {
   const [passwordNotice, setPasswordNotice] = useState<PasswordNotice | undefined>();
   const canMail = useCanMail();
   const profile = query.data;
+  const secretKeyState = useSecretKeyState(profile?.email ?? '', profile?.hasPassword);
 
   if (query.isPending) {
     return (
@@ -88,6 +94,7 @@ export default function Profile() {
     <ProofMailProvider value={canMail}>
     <ProfileView
       profile={current}
+      asksSecretKey={asksForSecretKey(secretKeyState.data, current.secretKeyVersion)}
       busy={identity.pending || password.pending}
       identityNotice={identityNotice}
       identityError={identity.error}
@@ -96,6 +103,7 @@ export default function Profile() {
       identityKeyProof={identityKeyProof}
       passwordKeyProof={passwordKeyProof}
       actions={{
+        replaceKey: () => void navigate({ to: '/security', hash: REPLACE_KEY_HASH }),
         // Mail may be off or out of reach: then an authenticator code or the recovery code is the
         // proof, so a failed request is not an error on the screen.
         askProof: () =>

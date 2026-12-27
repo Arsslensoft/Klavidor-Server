@@ -18,26 +18,28 @@ use axum::Router;
 use axum::http::StatusCode;
 use chain_kit::{Chain, Person as Keys, request as chain_request};
 use common::{
-    App, Client, PASSWORD, Req, Session, b64, register_and_sign_in, register_and_sign_in_with,
-    unb64,
+    App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, register_and_sign_in,
+    register_and_sign_in_with, sign_in_reply, test_device, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{RotationApiDoc, rotation_router, space_chain_router, spaces_router};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
-use kemlock_app::ports::{StoreError, UserRepo};
+use kemlock_app::ports::{DeviceRepo, KeyWriteMarks, StoreError, UserRepo};
 use kemlock_app::rotation::{
     Holdings, Install, Installed, PreviousKeys, ResetGrant, RotationError, RotationStore,
     StagedItem, check_install,
 };
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::unlock::{EmergencyState, GrantId};
-use kemlock_domain::{ItemId, Owner, PasskeyId, Revision, UserId};
+use kemlock_domain::{DeviceId, ItemId, Owner, PasskeyId, Revision, UserId};
 use serde_json::{Value, json};
 use space_fakes::FakeSpaces;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use utoipa::OpenApi;
 use uuid::Uuid;
 
@@ -50,6 +52,9 @@ fn next_peer() -> SocketAddr {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     SocketAddr::from(([10, 2, (n >> 8) as u8, (n & 0xff) as u8], 5000))
 }
+
+/// "Got there", then "go on".
+type Pause = (Arc<Notify>, Arc<Notify>);
 
 /// A rotation store over the fake account store: what the account holds is set by the test, the
 /// install runs `check_install` and writes the account.
@@ -65,6 +70,10 @@ struct FakeRotation {
     kept: Arc<Mutex<Option<PreviousKeys>>>,
     /// The manifest the last install was asked to store.
     manifest: Arc<Mutex<Option<SignedManifest>>>,
+    /// The lengths of the staged items, as a test sets them.
+    staged: Arc<Mutex<Vec<(ItemId, u64)>>>,
+    /// Stops an install once it is written: the first says it got there, the second lets it end.
+    pause: Arc<Mutex<Option<Pause>>>,
 }
 
 impl FakeRotation {
@@ -79,6 +88,15 @@ impl FakeRotation {
 impl RotationStore for FakeRotation {
     async fn holdings(&self, _user: UserId) -> Result<Holdings, StoreError> {
         Ok(self.held())
+    }
+
+    async fn staged_lengths(
+        &self,
+        _user: UserId,
+        _rotation: [u8; 16],
+        _since: OffsetDateTime,
+    ) -> Result<Vec<(ItemId, u64)>, StoreError> {
+        Ok(self.staged.lock().expect("lock").clone())
     }
 
     async fn stage(
@@ -117,6 +135,11 @@ impl RotationStore for FakeRotation {
         });
         *self.installs.lock().expect("lock") += 1;
         *self.manifest.lock().expect("lock") = install.manifest;
+        let pause = self.pause.lock().expect("lock").clone();
+        if let Some((written, go)) = pause {
+            written.notify_one();
+            go.notified().await;
+        }
         Ok(Installed {
             change: None,
             reset_grants: self.reset_grants.lock().expect("lock").clone(),
@@ -160,6 +183,8 @@ fn fake_rotation(app: &App) -> FakeRotation {
         snapshots: Arc::new(Mutex::new(0)),
         kept: Arc::new(Mutex::new(None)),
         manifest: Arc::new(Mutex::new(None)),
+        staged: Arc::new(Mutex::new(Vec::new())),
+        pause: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -408,6 +433,48 @@ async fn the_plan_says_what_the_account_holds() {
 }
 
 #[tokio::test]
+async fn an_install_drops_only_the_conflict_versions_the_plan_named() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let plan = sam.call("GET", "/kem/v1/account/rotation", None).await;
+    assert!(plan.json().get("conflictsSeen").is_none());
+    *rig.repo.holdings.lock().expect("lock") = Holdings {
+        conflicts: 2,
+        conflict_versions: vec![[7; 8], [9; 8]],
+        ..Holdings::default()
+    };
+    let plan = sam.call("GET", "/kem/v1/account/rotation", None).await;
+    let named = [[7u8; 8], [9; 8]].concat();
+    assert_eq!(plan.json()["conflictsSeen"], b64(&named));
+
+    for (dropping, seen, status) in [
+        (false, b64(&named), StatusCode::BAD_REQUEST),
+        (true, b64(&named[..15]), StatusCode::BAD_REQUEST),
+        (true, b64(&[8; 8]), StatusCode::CONFLICT),
+        // One held now was not shown.
+        (true, b64(&[7; 8]), StatusCode::CONFLICT),
+        // Both were shown, and a third that is gone meanwhile.
+        (
+            true,
+            b64(&[[7u8; 8], [8; 8], [9; 8]].concat()),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut body = sam.install_body().await;
+        body["dropConflicts"] = json!(dropping);
+        body["dropConflictsSeen"] = json!(seen);
+        let reply = sam
+            .call("POST", "/kem/v1/account/rotation", Some(body))
+            .await;
+        assert_eq!(reply.status, status, "{:?}", reply.body);
+        if status == StatusCode::CONFLICT {
+            assert_eq!(reply.problem(), "rotation-conflicts");
+        }
+    }
+    assert_eq!(*rig.repo.installs.lock().expect("lock"), 1);
+}
+
+#[tokio::test]
 async fn an_install_needs_the_password_and_every_wrap_named() {
     let rig = rig();
     let sam = rig.person().await;
@@ -549,7 +616,8 @@ async fn an_install_replaces_the_keys_and_ends_every_other_session() {
     assert_eq!(account.sealed_private_keys, vec![0x22u8; 189]);
     assert_eq!(*rig.repo.installs.lock().expect("lock"), 1);
 
-    // The account is told, by mail, with no key in it.
+    // The account is told, by mail, with no key in it. The mail goes out behind the answer.
+    rig.app.api.background.drain().await;
     {
         let mails = rig.mailbox.0.lock().expect("the lock");
         assert!(
@@ -563,6 +631,61 @@ async fn an_install_replaces_the_keys_and_ends_every_other_session() {
     // The token the device held ended with the old security stamp.
     let old = sam.call("GET", "/kem/v1/account/rotation", None).await;
     assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_install_whose_connection_drops_once_written_still_signs_devices_out_and_tells() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let mut client = Client::new(
+        rig.router.clone(),
+        rig.app.clock.clone(),
+        DpopSigner::es256(),
+    );
+    client.peer = Some(next_peer());
+    let signed = sign_in_reply(&client, EMAIL, test_device()).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    let signed = signed.json();
+    assert_eq!(signed["status"], "signed_in", "{signed}");
+    let other = DeviceId(
+        Session::from_tokens(&signed["tokens"])
+            .device_id
+            .parse()
+            .expect("a device id"),
+    );
+    rig.mailbox.0.lock().expect("the lock").clear();
+
+    let (written, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *rig.repo.pause.lock().expect("lock") = Some((written.clone(), go.clone()));
+    let body = sam.install_body().await;
+    // The page closes, or the time limit passes, once the new keys are written.
+    tokio::select! {
+        reply = sam.call("POST", "/kem/v1/account/rotation", Some(body)) => {
+            panic!("the install isn't over yet: {}", reply.status)
+        }
+        () = written.notified() => {}
+    }
+    go.notify_one();
+    rig.app.api.background.drain().await;
+
+    let device = DeviceRepo::get(&rig.app.store, other)
+        .await
+        .expect("a read");
+    assert!(device.is_none(), "the other device is signed out");
+    let mails = rig.mailbox.0.lock().expect("the lock");
+    assert!(
+        mails
+            .iter()
+            .any(|notice| matches!(notice, Notice::KeysRotated(n) if n.to.as_str() == EMAIL)),
+        "{mails:?}"
+    );
+    assert!(
+        rig.app
+            .store
+            .events()
+            .iter()
+            .any(|event| event.action == "account.keys_rotated")
+    );
 }
 
 #[tokio::test]
@@ -592,6 +715,7 @@ async fn the_grantor_of_a_grant_the_install_reset_is_mailed_to_confirm_the_conta
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
 
+    rig.app.api.background.drain().await;
     let mails = rig.mailbox.0.lock().expect("the lock");
     let told: Vec<_> = mails
         .iter()
@@ -613,6 +737,78 @@ async fn the_grantor_of_a_grant_the_install_reset_is_mailed_to_confirm_the_conta
 }
 
 #[tokio::test]
+async fn a_sign_in_waits_for_an_install_that_is_still_running() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let running = async || {
+        UserRepo::key_write_running(&rig.app.store, sam.id)
+            .await
+            .expect("a read")
+    };
+    let (written, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *rig.repo.pause.lock().expect("lock") = Some((written.clone(), go.clone()));
+    let body = sam.install_body().await;
+    // The answer is lost while the install still runs.
+    tokio::select! {
+        reply = sam.call("POST", "/kem/v1/account/rotation", Some(body)) => {
+            panic!("the install isn't over yet: {}", reply.status)
+        }
+        () = written.notified() => {}
+    }
+    assert!(running().await);
+
+    let mut client = Client::new(
+        rig.router.clone(),
+        rig.app.clock.clone(),
+        DpopSigner::es256(),
+    );
+    client.peer = Some(next_peer());
+    let mut sign_in = std::pin::pin!(sign_in_reply(&client, EMAIL, test_device()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut sign_in)
+            .await
+            .is_err(),
+        "answered beside a running install"
+    );
+    go.notify_one();
+    let signed = sign_in.await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    rig.app.api.background.drain().await;
+    assert!(!running().await);
+}
+
+#[tokio::test]
+async fn a_write_that_outlasts_the_wait_is_answered_account_busy() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let plan = async || sam.call("GET", "/kem/v1/account/rotation", None).await;
+    // Only the account's own writes make it wait.
+    rig.app
+        .store
+        .mark_key_write(UserId(Uuid::new_v4()), "another account's")
+        .await
+        .expect("marked");
+    assert_eq!(plan().await.status, StatusCode::OK);
+
+    rig.app
+        .store
+        .mark_key_write(sam.id, "elsewhere")
+        .await
+        .expect("marked");
+    let busy = plan().await;
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.problem(), "account-busy");
+    assert_eq!(busy.header("retry-after"), Some("60"));
+
+    rig.app
+        .store
+        .unmark_key_write(sam.id, "elsewhere")
+        .await
+        .expect("unmarked");
+    assert_eq!(plan().await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_install_that_resets_no_grant_mails_no_grantor() {
     let rig = rig();
     let sam = rig.person().await;
@@ -624,6 +820,7 @@ async fn an_install_that_resets_no_grant_mails_no_grantor() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    rig.app.api.background.drain().await;
     let mails = rig.mailbox.0.lock().expect("the lock");
     assert!(
         !mails
@@ -836,9 +1033,41 @@ struct FakeFed {
     /// The copy this server became the home of.
     adopted: std::sync::atomic::AtomicBool,
     shared: std::sync::atomic::AtomicBool,
+    /// The vault's home is here and another server holds a copy.
+    held_elsewhere: std::sync::atomic::AtomicBool,
+    /// The account is in a space homed on another server.
+    space_elsewhere: std::sync::atomic::AtomicBool,
 }
 
 impl kemlock_app::federation_view::FederationView for FakeFed {
+    fn rotation_reach(
+        &self,
+        _user: UserId,
+    ) -> kemlock_app::federation_view::BoxFut<
+        '_,
+        Result<kemlock_app::federation_view::RotationReach, StoreError>,
+    > {
+        use kemlock_app::federation_view::{CopyHolder, RotationReach};
+        Box::pin(async move {
+            if self.held_elsewhere.load(Ordering::Relaxed) {
+                return Ok(RotationReach::Here(vec![CopyHolder {
+                    server: kemlock_domain::ServerId::random(),
+                    address: "https://replica.example.org".to_owned(),
+                    keeps_old_copies: true,
+                }]));
+            }
+            let copy =
+                self.replica.load(Ordering::Relaxed) && !self.adopted.load(Ordering::Relaxed);
+            Ok(if self.space_elsewhere.load(Ordering::Relaxed) {
+                RotationReach::SpaceElsewhere
+            } else if copy || self.shared.load(Ordering::Relaxed) {
+                RotationReach::AccountElsewhere
+            } else {
+                RotationReach::Here(Vec::new())
+            })
+        })
+    }
+
     fn vault_servers(
         &self,
         vault: kemlock_domain::Owner,
@@ -890,6 +1119,47 @@ impl kemlock_app::federation_view::FederationView for FakeFed {
     ) -> kemlock_app::federation_view::BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async move { Ok(self.adopted.load(Ordering::Relaxed)) })
     }
+}
+
+#[tokio::test]
+async fn a_home_with_replicas_rotates_and_names_the_servers_still_holding_old_copies() {
+    let rig = rig();
+    let fed = Arc::new(FakeFed::default());
+    let view: kemlock_app::federation_view::SharedView = fed.clone();
+    let router = rig.router.clone().layer(axum::Extension(view));
+    let mut client = Client::new(router, rig.app.clock.clone(), DpopSigner::es256());
+    client.peer = Some(next_peer());
+    let session = register_and_sign_in(&client, EMAIL).await;
+    let id = UserId(session.user_id.parse().expect("a user id"));
+    let sam = Person {
+        client,
+        session,
+        id,
+    };
+
+    // A space whose home is another server: its keys can't move from here.
+    fed.space_elsewhere.store(true, Ordering::Relaxed);
+    let refused = sam.call("GET", "/kem/v1/account/rotation", None).await;
+    assert_eq!(refused.problem(), "rotation-federated");
+    fed.space_elsewhere.store(false, Ordering::Relaxed);
+
+    fed.held_elsewhere.store(true, Ordering::Relaxed);
+    let plan = sam.call("GET", "/kem/v1/account/rotation", None).await;
+    assert_eq!(plan.status, StatusCode::OK, "{:?}", plan.body);
+    assert_eq!(plan.json()["replicas"][0]["keepsOldCopies"], true);
+
+    let install = sam
+        .call(
+            "POST",
+            "/kem/v1/account/rotation",
+            Some(sam.install_body().await),
+        )
+        .await;
+    assert_eq!(install.status, StatusCode::OK, "{:?}", install.body);
+    assert_eq!(
+        install.json()["pendingReplicas"][0]["address"],
+        "https://replica.example.org"
+    );
 }
 
 #[tokio::test]
@@ -989,7 +1259,10 @@ async fn an_account_with_no_password_needs_a_passkey_answer_not_a_session() {
         body.as_object_mut().expect("object").remove(field);
     }
     // A session alone, a mailed code, and a recovery code are not enough.
-    for proof in [None, Some(json!("123456"))] {
+    for (proof, status) in [
+        (None, StatusCode::BAD_REQUEST),
+        (Some(json!("123456")), StatusCode::FORBIDDEN),
+    ] {
         let mut attempt = body.clone();
         if let Some(proof) = proof {
             attempt["proof"] = proof;
@@ -997,7 +1270,10 @@ async fn an_account_with_no_password_needs_a_passkey_answer_not_a_session() {
         let reply = sam
             .call("POST", "/kem/v1/account/rotation", Some(attempt))
             .await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+        assert_eq!(reply.status, status, "{:?}", reply.body);
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(reply.problem(), "proof-refused");
+        }
     }
     // An answer that is no assertion of this account's passkey is refused too, and nothing is written.
     body["proof"] = json!({"webauthn": {"id": "AAAA"}});
@@ -1032,4 +1308,61 @@ async fn the_sealed_private_keys_are_exactly_the_size_the_format_makes() {
         );
     }
     assert_eq!(rig.app.store.user(sam.id).expect("user").key_version, 1);
+}
+
+#[tokio::test]
+async fn a_staged_item_cannot_grow_past_what_an_edit_could() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let id = new_item_id();
+    let item = item_json(&sam.id.0.to_string(), &id, 1);
+    let stored = sam
+        .client
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                access_token: Some(&sam.session.access_token),
+                headers: vec![("if-none-match", "*".to_owned())],
+                body: Some(item),
+                peer: Some(next_peer()),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(124),
+        });
+    let staged = |ciphertext: usize| {
+        json!({"rotationId": b64(&[7u8; 16]), "toVersion": 2, "items": [{
+            "id": id,
+            "baseRevision": 1,
+            "ciphertext": b64(&vec![1; ciphertext]),
+            "itemKey": b64(&[2; 60]),
+        }]})
+    };
+
+    let refused = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged(1000)))
+        .await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+    let taken = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged(64)))
+        .await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
+
+    // What many requests staged is added up when it is installed.
+    let item = kemlock_domain::ItemId(id.parse().expect("an id"));
+    *rig.repo.staged.lock().expect("lock") = vec![(item, 100_000)];
+    let body = sam.install_body().await;
+    let refused = sam
+        .call("POST", "/kem/v1/account/rotation", Some(body))
+        .await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+    assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
 }

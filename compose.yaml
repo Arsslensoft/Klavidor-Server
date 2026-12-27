@@ -18,16 +18,31 @@ services:
     environment:
       KEMLOCK_DOMAIN: https://vault.example.com
       KEMLOCK_SIGNUPS_ALLOWED: "false"
-      # The reverse proxy on this host reaches the container from the bridge network's gateway, an
-      # address in 172.16.0.0/12, so without these two every client looks like the proxy: all of
-      # them share one rate-limit budget and one connection allowance. Narrow the block to your
-      # network's gateway (`docker network inspect`) if other containers share it. Have the proxy
-      # drop any X-Forwarded-For the client sent (deploy/proxy/ does). If you publish the port
-      # beyond 127.0.0.1 (below), trust the proxy's own address only: a client that reaches the port
-      # directly may otherwise name any address as its own.
+      # The reverse proxy on this host reaches the container from the gateway of the network below,
+      # so without these two every client looks like the proxy: all of them share one rate-limit
+      # budget and one connection allowance. Only that one address is believed. Have the proxy
+      # drop any X-Forwarded-For the client sent (deploy/proxy/ does). If your proxy runs in a
+      # container or on another machine, put its own address here instead. Rootless Docker and
+      # Docker Desktop may have it arrive from another address than the gateway; put the one it
+      # does arrive from.
       KEMLOCK_IP_HEADER: X-Forwarded-For
-      KEMLOCK_TRUSTED_PROXIES: 172.16.0.0/12
+      KEMLOCK_TRUSTED_PROXIES: 10.213.57.1
+      # Keep the server key apart from the data (docs/self-hosting.md, "Keep server.key apart"):
+      # move ./kemlock-data/server.key to ./secrets/server.key, give it to the container's user
+      # (chown 65532), then uncomment this line and the volume below. A new install may make its
+      # own first: openssl rand -hex 32 > secrets/server.key
+      # KEMLOCK_SERVER_KEY_FILE: /run/secrets/server.key
     volumes:
       - ./kemlock-data:/data
+      # - ./secrets/server.key:/run/secrets/server.key:ro
     ports:
       - 127.0.0.1:8080:8080
+
+# A fixed subnet, so that the gateway the proxy arrives from is known (KEMLOCK_TRUSTED_PROXIES
+# above). If it is in use already, change both.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.213.57.0/24
+          gateway: 10.213.57.1

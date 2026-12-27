@@ -20,16 +20,17 @@ use axum::http::{Request, StatusCode};
 use kemlock_api_fed::{Duplex, FedState, serve_session};
 use kemlock_api_kem::testing::{DpopSigner, ProofClaims};
 use kemlock_app::admin::{AdminUserRepo, Allowed};
-use kemlock_app::b64url;
 use kemlock_app::dedup::TagStore;
 use kemlock_app::federation_view::BoxFut;
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{DeviceRepo, Event, EventLog, ItemStore, UserRepo};
 use kemlock_app::privacy::AccountEraser;
 use kemlock_app::register::WRAPPED_ROOT_KEY_LEN;
+use kemlock_app::rotation::{Install, InstallRequest, RotationStore, StagedItem};
 use kemlock_app::sends::SendRepo;
 use kemlock_app::spaces::{SpaceChanges, SpaceFacts, SpaceRepo};
 use kemlock_app::sso::MembershipFacts;
+use kemlock_app::{Sessions, b64url};
 use kemlock_crypto::sig1;
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::sends::{SendId, SendKind, SendRecord};
@@ -649,20 +650,8 @@ async fn three_servers_pair_replicate_fail_over_promote_and_fence() {
     // ---- a vault at A, with a member, a device and three items ----
     let phone_key = Arc::new(DpopSigner::es256());
     let user = User {
-        id: UserId::random(),
-        email: Email::parse("ada@example.org").expect("an email"),
         name: Some("Ada".to_owned()),
-        role: Role::User,
-        kdf: KdfParams::new_account([1; 16]),
-        opaque_record: Some(vec![7; 96]),
-        wrapped_root_key: vec![1; 80],
-        public_bundle: signed_bundle().0,
-        bundle_signature: signed_bundle().1,
-        sealed_private_keys: vec![4; 120],
-        key_version: 1,
-        security_stamp: Uuid::new_v4(),
-        created_at: OffsetDateTime::now_utc(),
-        updated_at: OffsetDateTime::now_utc(),
+        ..new_user("ada@example.org")
     };
     let owner = Owner::User(user.id);
     UserRepo::insert(a.store(), &user).await.expect("a user");
@@ -1018,24 +1007,18 @@ async fn three_servers_pair_replicate_fail_over_promote_and_fence() {
 
 // ---- a space: roles, keys and policies are home-only ----
 
-/// A public-key bundle and its signature by its own key: a federated copy of an account is kept
-/// only when the bundle verifies.
-fn signed_bundle() -> (Vec<u8>, Vec<u8>) {
-    use kemlock_crypto::bundle::Bundle;
-    use kemlock_crypto::{kx1, sig1};
+/// `user` as the account `id`, with a bundle of its own that names that id: a federated copy of an
+/// account is kept only when its bundle is the account's own, so a server that claims another's id
+/// has to make one.
+fn under_id(mut user: User, id: UserId) -> User {
     let key = sig1::SigningKey::from_bytes(&[5; 64]);
-    let bundle = Bundle {
-        account_id: [1; 16],
-        key_version: 1,
-        kx1_public: kx1::PublicKey::from_bytes(&[1; 1600]).expect("a key"),
-        sig_public: key.public_key().expect("a public key").into(),
-    };
-    let signature = bundle.sign(&key).expect("a signature");
-    (bundle.to_bytes(), signature)
+    user.id = id;
+    (user.public_bundle, user.bundle_signature) = bundle_of(id, 1, &key);
+    user
 }
 
 fn new_user(email: &str) -> User {
-    User {
+    let user = User {
         id: UserId::random(),
         email: Email::parse(email).expect("an email"),
         name: None,
@@ -1043,14 +1026,16 @@ fn new_user(email: &str) -> User {
         kdf: KdfParams::new_account([1; 16]),
         opaque_record: Some(vec![7; 96]),
         wrapped_root_key: vec![1; 80],
-        public_bundle: signed_bundle().0,
-        bundle_signature: signed_bundle().1,
+        public_bundle: Vec::new(),
+        bundle_signature: Vec::new(),
         sealed_private_keys: vec![4; 120],
         key_version: 1,
         security_stamp: Uuid::new_v4(),
         created_at: OffsetDateTime::now_utc(),
         updated_at: OffsetDateTime::now_utc(),
-    }
+    };
+    let id = user.id;
+    under_id(user, id)
 }
 
 fn vault_space(vault: Owner) -> SpaceId {
@@ -1412,8 +1397,7 @@ async fn a_space_planted_with_require_sso_does_not_bind_an_account_that_lives_he
     // share) in a space of its own that requires SSO and allows one space.
     let victim = new_user("victim@example.org");
     UserRepo::insert(b.store(), &victim).await.expect("a user");
-    let mut shadow = new_user("shadow@example.org");
-    shadow.id = victim.id;
+    let shadow = under_id(new_user("shadow@example.org"), victim.id);
     UserRepo::insert(a.store(), &shadow).await.expect("a user");
     let owner = new_user("grace@example.org");
     UserRepo::insert(a.store(), &owner)
@@ -2131,8 +2115,7 @@ async fn a_former_home_cannot_have_another_spaces_member_published() {
 
     // B, which only knows the member's id, lists them in a space of its own that C replicates.
     let owner = new_user("owner@example.org");
-    let mut fake = new_user("fake@example.org");
-    fake.id = member.id;
+    let mut fake = under_id(new_user("fake@example.org"), member.id);
     fake.sealed_private_keys = vec![8; 120];
     for user in [&owner, &fake] {
         UserRepo::insert(b.store(), user).await.expect("an account");
@@ -2850,7 +2833,11 @@ async fn a_replica_cannot_delete_or_replay_what_the_account_signed() {
     b.visit(&a).await;
     assert_eq!(b.items(owner).await.len(), 2);
 
-    // B's server turns hostile. It signs, as a server, a tombstone for an item no device deleted.
+    // B's server turns hostile: its own database checks nothing any more. It signs, as a server,
+    // a tombstone for an item no device deleted.
+    ItemStore::clear_signed_writes(b.store(), owner)
+        .await
+        .expect("B drops its own check");
     let now = OffsetDateTime::now_utc();
     ItemStore::put(
         b.store(),
@@ -2879,6 +2866,9 @@ async fn a_replica_cannot_delete_or_replay_what_the_account_signed() {
     assert_eq!(held.revision, Revision(1));
 
     // It replays an old signed ciphertext as a new change: not applied either.
+    ItemStore::clear_signed_writes(b.store(), owner)
+        .await
+        .expect("B drops its own check");
     ItemStore::put(b.store(), draft_with(two, owner, Some(1), 2, 6_000, 0x77))
         .await
         .expect("a hostile revision");
@@ -3038,7 +3028,7 @@ async fn first_password(phone: &Phone, token: &str, key: &sig1::SigningKey) -> S
         memory_kib: 65536,
         iterations: 3,
         parallelism: 4,
-        secret_key_version: 0,
+        secret_key_version: 2,
         auth_protocol_version: 1,
     });
     let signature = key
@@ -3050,6 +3040,7 @@ async fn first_password(phone: &Phone, token: &str, key: &sig1::SigningKey) -> S
         "wrappedRootKey": b64url::encode(&wrapped),
         "ticket": b64url::encode(&ticket),
         "keyProof": b64url::encode(&signature),
+        "secretKeyVersion": 2,
     });
     phone
         .send(
@@ -3384,4 +3375,252 @@ async fn a_given_back_account_takes_what_its_server_said_while_it_was_kept() {
         .any(|m| m.user == member.id);
     assert!(in_space, "back in the space");
     Phone::new(&b, &tablet_key).sign_in(tablet.id).await;
+}
+
+/// The vault key replaced at the home while its replica holds a write under the old one, and the
+/// home is the first to visit.
+#[tokio::test]
+async fn a_change_under_a_replaced_key_is_told_of_when_the_home_visits_first() {
+    replaced_key_between_two_servers("keys-home", false).await;
+}
+
+/// The same, where the replica takes the new keys before the home has its write.
+#[tokio::test]
+async fn a_change_under_a_replaced_key_is_told_of_when_the_replica_visits_first() {
+    replaced_key_between_two_servers("keys-replica", true).await;
+}
+
+async fn replaced_key_between_two_servers(name: &str, replica_first: bool) {
+    let fabric = Arc::new(Fabric::default());
+    let a = Node::new(&format!("{name}-a"), &fabric).await;
+    let b = Node::new(&format!("{name}-b"), &fabric).await;
+    pair(&a, &b).await;
+    let user = account_with_keys("kim@example.org", &sig1::SigningKey::from_bytes(&[5; 64]));
+    UserRepo::insert(a.store(), &user).await.expect("a user");
+    let owner = Owner::User(user.id);
+    let id = ItemId::random();
+    ItemStore::put(a.store(), draft(id, owner, None, 1, 1_000))
+        .await
+        .expect("an item");
+    a.facade
+        .set_policy(owner, Policy::Federated, vec![b.id])
+        .await
+        .expect("the home federates its vault");
+    a.visit(&b).await;
+    b.facade.accept_offer(owner).await.expect("B accepts");
+    a.visit(&b).await;
+    b.visit(&a).await;
+    assert_eq!(b.items(owner).await.len(), 1);
+
+    // What a replacement at A would leave behind, as a device there is told it.
+    let key = Arc::new(DpopSigner::es256());
+    let device = phone_of(&a, user.id, &key).await;
+    let phone = Phone::new(&a, &key);
+    let token = signed_in(&a, user.id, device).await;
+    let plan = phone
+        .send("GET", "/kem/v1/account/rotation", Some(&token), &[], None)
+        .await;
+    assert_eq!(plan.status, StatusCode::OK, "{:?}", plan.json());
+    let replicas = plan.json()["replicas"].clone();
+    assert_eq!(replicas.as_array().expect("replicas").len(), 1);
+    assert_eq!(replicas[0]["serverId"], b.id.0.to_string());
+    assert_eq!(replicas[0]["keepsOldCopies"], false);
+
+    // B takes a write of the item, and the keys are replaced at A before A has it.
+    ItemStore::put(b.store(), draft(id, owner, Some(1), 2, 2_000))
+        .await
+        .expect("a write at the replica");
+    let before = UserRepo::by_id(a.store(), user.id)
+        .await
+        .expect("a read")
+        .expect("the account");
+    let (rotation, now) = ([3; 16], OffsetDateTime::now_utc());
+    let since = now - time::Duration::hours(1);
+    let staged = StagedItem {
+        id,
+        base_revision: Revision(1),
+        ciphertext: vec![0x77; 60],
+        item_key: vec![0x66; 60],
+        signature: None,
+    };
+    RotationStore::stage(a.store(), user.id, rotation, vec![staged], now, since)
+        .await
+        .expect("staged");
+    let (public_bundle, bundle_signature) =
+        bundle_of(user.id, 2, &sig1::SigningKey::from_bytes(&[6; 64]));
+    let request = InstallRequest {
+        sealed_secret_key: None,
+        new_records: None,
+        rotation,
+        from_version: 1,
+        to_version: 2,
+        public_bundle,
+        bundle_signature,
+        sealed_private_keys: vec![10; 189],
+        sealed_previous_private_keys: vec![11; 189],
+        wrapped_root_key: Some(vec![12; 92]),
+        kit: None,
+        drop_kit: true,
+        device_copy: None,
+        passkeys: Vec::new(),
+        drop_passkeys: Vec::new(),
+        emergency: Vec::new(),
+        drop_emergency: Vec::new(),
+        recovery: Vec::new(),
+        drop_recovery: Vec::new(),
+        sends: Vec::new(),
+        spaces_handled: false,
+        drop_conflicts: false,
+        drop_conflicts_seen: None,
+        manifest: None,
+    };
+    let after = User {
+        public_bundle: request.public_bundle.clone(),
+        bundle_signature: request.bundle_signature.clone(),
+        sealed_private_keys: request.sealed_private_keys.clone(),
+        wrapped_root_key: vec![12; 92],
+        key_version: 2,
+        security_stamp: Uuid::new_v4(),
+        updated_at: now + time::Duration::seconds(1),
+        ..before.clone()
+    };
+    RotationStore::install(
+        a.store(),
+        Install {
+            request,
+            before,
+            after,
+            device: DeviceId::random(),
+            now,
+            staged_since: since,
+            manifest: None,
+        },
+    )
+    .await
+    .expect("the install");
+
+    for _ in 0..2 {
+        if replica_first {
+            b.visit(&a).await;
+            a.visit(&b).await;
+        } else {
+            a.visit(&b).await;
+            b.visit(&a).await;
+        }
+    }
+    let there = UserRepo::by_id(b.store(), user.id)
+        .await
+        .expect("a read")
+        .expect("the copy");
+    assert_eq!(there.key_version, 2);
+    for node in [&a, &b] {
+        let items = node.items(owner).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key_version, 2);
+        assert_eq!(items[0].ciphertext, Some(vec![0x77; 60]));
+    }
+    // The person is told of the change that was let go, at the home and at the replica.
+    for node in [&a, &b] {
+        let told = node
+            .store()
+            .changes_not_kept(user.id, OffsetDateTime::UNIX_EPOCH)
+            .await
+            .expect("a read");
+        assert!(
+            told.iter().any(|n| n.item == id && n.server == b.id),
+            "{}: {told:?}",
+            node.domain
+        );
+    }
+}
+
+/// An access token for `device` of an account that lives at `node`, as a sign-in leaves it. The
+/// device key alone signs in only a copy of an account.
+async fn signed_in(node: &Node, user: UserId, device: DeviceId) -> String {
+    let api = &node.built.api;
+    let user = UserRepo::by_id(node.store(), user)
+        .await
+        .expect("a read")
+        .expect("the account");
+    let device = DeviceRepo::get(node.store(), device)
+        .await
+        .expect("a read")
+        .expect("the device");
+    let jkt = device.dpop_jkt.clone().expect("a key");
+    Sessions {
+        devices: api.store.clone(),
+        tokens: api.store.clone(),
+        signer: api.signer.clone(),
+        env: api.crypto.clone(),
+        events: api.store.clone(),
+        two_factor: api.store.clone(),
+        config: api.config.auth,
+    }
+    .issue(&user, &device, &jkt, None)
+    .await
+    .expect("a session")
+    .access_token
+}
+
+/// A device of `user` at `node` that signs in with `key`.
+async fn phone_of(node: &Node, user: UserId, key: &Arc<DpopSigner>) -> DeviceId {
+    let device = Device {
+        id: DeviceId::random(),
+        user,
+        name: "Phone".to_owned(),
+        kind: DeviceKind::KemlockAndroid,
+        dpop_jkt: Some(key.thumbprint()),
+        created_at: OffsetDateTime::now_utc(),
+        last_seen_at: OffsetDateTime::now_utc(),
+    };
+    DeviceRepo::upsert(node.store(), &device)
+        .await
+        .expect("a device");
+    device.id
+}
+
+/// A version under keys the account has since replaced is offered to no device as a conflict.
+#[tokio::test]
+async fn a_conflict_version_under_replaced_keys_is_not_listed() {
+    let fabric = Arc::new(Fabric::default());
+    let a = Node::new("conflict-a", &fabric).await;
+    let b = Node::new("conflict-b", &fabric).await;
+    pair(&a, &b).await;
+    let mut user = account_with_keys("lee@example.org", &sig1::SigningKey::from_bytes(&[5; 64]));
+    UserRepo::insert(a.store(), &user).await.expect("a user");
+    let owner = Owner::User(user.id);
+    let id = ItemId::random();
+    ItemStore::put(a.store(), draft(id, owner, None, 1, 1_000))
+        .await
+        .expect("an item");
+    a.facade
+        .set_policy(owner, Policy::Federated, vec![b.id])
+        .await
+        .expect("the home federates its vault");
+    a.visit(&b).await;
+    b.facade.accept_offer(owner).await.expect("B accepts");
+    a.visit(&b).await;
+    b.visit(&a).await;
+    // Both change the item before either hears of the other's change.
+    ItemStore::put(b.store(), draft(id, owner, Some(1), 2, 2_000))
+        .await
+        .expect("a write at the replica");
+    ItemStore::put(a.store(), draft(id, owner, Some(1), 2, 3_000))
+        .await
+        .expect("a write at the home");
+    a.visit(&b).await;
+
+    let key = Arc::new(DpopSigner::es256());
+    let device = phone_of(&a, user.id, &key).await;
+    let phone = Phone::new(&a, &key);
+    let token = signed_in(&a, user.id, device).await;
+    let listed = |sync: Value| sync["siblings"].as_array().expect("siblings").len();
+    assert_eq!(listed(phone.sync(&token).await), 1);
+
+    (user.public_bundle, user.bundle_signature) =
+        bundle_of(user.id, 2, &sig1::SigningKey::from_bytes(&[6; 64]));
+    user.key_version = 2;
+    user.updated_at = OffsetDateTime::now_utc();
+    UserRepo::update(a.store(), &user).await.expect("new keys");
+    assert_eq!(listed(phone.sync(&token).await), 0);
 }

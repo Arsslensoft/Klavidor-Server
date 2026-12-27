@@ -1,17 +1,18 @@
 //! Signed item writes (docs/crypto.md, "Signed item writes"): the per-owner **signed-only** flag
 //! and the rule it gives the write use cases.
 //!
-//! Once an owner asked (the account for its vault, an owner or admin for a space), this server
-//! refuses an unsigned `kem1` write for it. A signed write does not set it: the Klavidor app does not
-//! sign yet, and a vault one of its devices writes would be locked out by the first signed write of
-//! another. The default will change once the app signs. The cryptographic check of a signature is done where the
-//! writer's bundle is read (the API layer), because this crate has no crypto of its own; the
-//! flag's rule is here so every route that writes items, and the key replacement that rewrites
-//! them, applies the same one.
+//! Once the flag is on, this server refuses an unsigned `kem1` write for the owner. New accounts
+//! with a Secret Key and new chained spaces start with it on; for an older owner the account (its
+//! vault) or an owner or admin (a space) asks, once every item is signed. A signed write does not
+//! set it, as not every device that writes an older owner may sign. The cryptographic check of a
+//! signature is done where the writer's bundle is read (the API layer), because this crate has no
+//! crypto of its own; the flag's rule is here so every route that writes items, and the key
+//! replacement that rewrites them, applies the same one.
 
 use crate::authenticate::Actor;
 use crate::error::AppError;
 use crate::ports::{Clock, Event, EventLog, ItemStore, StoreError};
+use kemlock_domain::spaces::SpaceRole;
 use kemlock_domain::{ItemDraft, ItemFormat, Owner};
 use std::collections::BTreeMap;
 
@@ -47,8 +48,9 @@ pub(crate) async fn refuses_unsigned_once<I: ItemStore>(
     Ok(required)
 }
 
-/// Turns the signed-only flag of an owner on or off (docs/crypto.md, "The signed-only flag"): the
-/// account's own vault, or a space by a confirmed owner or admin of it. Both are logged. Turning it
+/// Reads the signed-only flag of an owner, or turns it on or off (docs/crypto.md, "The signed-only
+/// flag"): the account's own vault, or a space, which every confirmed member reads and an owner or
+/// admin changes. Both changes are logged. Turning it
 /// off is the step that needs a fresh proof of the person, which the route asks before it gets here.
 #[derive(Debug)]
 pub struct SetSignedWrites<I, R, V, C> {
@@ -59,37 +61,41 @@ pub struct SetSignedWrites<I, R, V, C> {
 }
 
 impl<I: ItemStore, R: crate::spaces::SpaceRepo, V: EventLog, C: Clock> SetSignedWrites<I, R, V, C> {
-    /// Whether `actor` may set or clear the flag of `owner`: `NotFound` for a space the actor isn't
-    /// a confirmed member of, and `Forbidden` for another person's vault and for a member who is
-    /// neither owner nor admin. The route asks it before it spends the password.
-    pub async fn check(&self, actor: &Actor, owner: Owner) -> Result<(), AppError> {
+    /// The part `actor` has in `owner`: `None` for the actor's own vault, or the role of a
+    /// confirmed member of the space. `NotFound` for a space the actor isn't a confirmed member
+    /// of, `Forbidden` for another person's vault.
+    async fn part(&self, actor: &Actor, owner: Owner) -> Result<Option<SpaceRole>, AppError> {
         match owner {
-            Owner::User(user) if user == actor.user => {}
-            Owner::User(_) => return Err(AppError::Forbidden),
+            Owner::User(user) if user == actor.user => Ok(None),
+            Owner::User(_) => Err(AppError::Forbidden),
             Owner::Space(space) => {
                 let state = self.spaces.load(space).await?.ok_or(AppError::NotFound)?;
                 let member = state
                     .confirmed_actor(actor.user)
                     .map_err(|_| AppError::NotFound)?;
-                if !matches!(
-                    member.role,
-                    kemlock_domain::spaces::SpaceRole::Owner
-                        | kemlock_domain::spaces::SpaceRole::Admin
-                ) {
-                    return Err(AppError::Forbidden);
-                }
+                Ok(Some(member.role))
             }
         }
-        Ok(())
     }
 
-    /// Whether the owner takes signed writes only, for whoever [`Self::check`] allows.
+    /// Whether `actor` may set or clear the flag of `owner`: the account for its own vault, an
+    /// owner or admin for a space. The route asks it before it spends the password.
+    pub async fn check(&self, actor: &Actor, owner: Owner) -> Result<(), AppError> {
+        match self.part(actor, owner).await? {
+            None | Some(SpaceRole::Owner | SpaceRole::Admin) => Ok(()),
+            Some(_) => Err(AppError::Forbidden),
+        }
+    }
+
+    /// Whether the owner takes signed writes only: the account may ask about its own vault, and
+    /// every confirmed member about a space, since each device checks what it is served by it.
     pub async fn state(&self, actor: &Actor, owner: Owner) -> Result<bool, AppError> {
-        self.check(actor, owner).await?;
+        self.part(actor, owner).await?;
         Ok(self.items.signed_writes_required(owner).await?)
     }
 
-    /// Sets (`required`) or clears the flag, when [`Self::check`] allows it.
+    /// Sets (`required`) or clears the flag, when [`Self::check`] allows it. It is not set while
+    /// live items of the owner carry no signature: a device would hold them back from then on.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -99,7 +105,13 @@ impl<I: ItemStore, R: crate::spaces::SpaceRepo, V: EventLog, C: Clock> SetSigned
         self.check(actor, owner).await?;
         let now = self.clock.now();
         if required {
-            self.items.require_signed_writes(owner, now).await?;
+            let count = self
+                .items
+                .require_signed_writes_once_signed(owner, now)
+                .await?;
+            if count > 0 {
+                return Err(AppError::UnsignedItems { count });
+            }
         } else {
             self.items.clear_signed_writes(owner).await?;
         }

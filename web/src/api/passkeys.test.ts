@@ -38,11 +38,18 @@ describe('the passkeys API', () => {
     await api.putPrf('pk1', { wrappedKey: 'AQID', keyVersion: 2 });
     await api.putPrf('pk1', { wrappedKey: 'AQID', keyVersion: 3 }, { webauthn: { id: 'k' } });
     expect(h.send.mock.calls.map(([c]) => c)).toEqual([
-      { method: 'PUT', path: '/kem/v1/account/passkeys/pk1/prf', body: { wrappedKey: 'AQID', keyVersion: 2 } },
+      // Made while the keys are held, each has a time limit.
+      {
+        method: 'PUT',
+        path: '/kem/v1/account/passkeys/pk1/prf',
+        body: { wrappedKey: 'AQID', keyVersion: 2 },
+        timeoutMs: 30_000,
+      },
       {
         method: 'PUT',
         path: '/kem/v1/account/passkeys/pk1/prf',
         body: { wrappedKey: 'AQID', keyVersion: 3, proof: { webauthn: { id: 'k' } } },
+        timeoutMs: 30_000,
       },
     ]);
   });

@@ -297,6 +297,7 @@ function mergedSettings(served: ItemData, entry: Unsent): ItemData | undefined {
     settings.listRefresh,
     settings.oldPasswordDays,
     settings.chainedSpaces,
+    settings.chainHeads,
   ];
   return same(said(both), said(there)) ? undefined : settingsBody(both);
 }

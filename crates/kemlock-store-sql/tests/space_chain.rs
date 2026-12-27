@@ -10,7 +10,7 @@ mod common;
 mod chain_kit;
 
 use chain_kit::{Chain, Person, Step};
-use common::{draft, memory, put, tombstone};
+use common::{memory, put};
 use kemlock_app::ports::{Clock, ItemStore, StoreError};
 use kemlock_app::spaces::chain_project::{Batch, project};
 use kemlock_app::spaces::{
@@ -127,6 +127,11 @@ async fn chained(store: &SqlStore) -> (SpaceId, UserId, ChainHead) {
         .await
         .expect("the append");
     assert_eq!(outcome, AppendOutcome::Appended(head(&first)));
+    assert_eq!(
+        ItemStore::signed_writes_required(store, Owner::Space(space)).await,
+        Ok(true),
+        "a space made now takes signed writes only"
+    );
     (space, sam, head(&first))
 }
 
@@ -632,6 +637,31 @@ async fn a_held_item_is_left_out_of_every_sync_read_until_it_is_released() {
         .await
         .expect("changes");
     assert_eq!(ids(&page.items), vec![mine.id]);
+}
+
+/// A write as a member's app sends it to a chained space, which takes signed writes only: signed.
+/// The store doesn't check what the signature says.
+fn draft(id: ItemId, owner: Owner, expected: Option<u64>, revision: u64) -> ItemDraft {
+    signed(common::draft(id, owner, expected, revision))
+}
+
+fn tombstone(
+    id: ItemId,
+    owner: Owner,
+    expected: Option<u64>,
+    revision: u64,
+    at: OffsetDateTime,
+) -> ItemDraft {
+    signed(common::tombstone(id, owner, expected, revision, at))
+}
+
+fn signed(mut draft: ItemDraft) -> ItemDraft {
+    draft.signature = Some(kemlock_domain::WriteSignature {
+        writer: UserId(Uuid::nil()),
+        key_version: 1,
+        signature: vec![5; kemlock_domain::WriteSignature::SIGNATURE_LEN],
+    });
+    draft
 }
 
 /// Stores a write of a space item into `collection`, as the use case does once it has accepted it.
@@ -1373,4 +1403,30 @@ async fn an_append_that_deletes_a_collection_with_a_live_item_stores_nothing() {
             .expect("links"),
         vec![(item.id, id)]
     );
+}
+
+#[tokio::test]
+async fn an_unsigned_write_to_a_signed_only_space_is_refused_as_it_is_written() {
+    // The use case asked before the write; the store asks again in the write's transaction.
+    let store = memory().await;
+    let space = SpaceId(Uuid::new_v4());
+    let sam = UserId(Uuid::new_v4());
+    let collection = CollectionId(Uuid::new_v4());
+    let sam_keys = Person::new(*sam.0.as_bytes(), 1);
+    let mut real = Real::new(space);
+    let create = real.chain.create(&sam_keys, *collection.as_bytes());
+    real.store(&store, &[create]).await;
+
+    let id = ItemId::random();
+    let unsigned = under(common::draft(id, Owner::Space(space), None, 1), 1);
+    let refused = Err(StoreError::SignatureRequired { item: id });
+    assert_eq!(
+        SpaceRepo::put_item(&store, sam, unsigned.clone(), collection).await,
+        refused
+    );
+    assert_eq!(
+        SpaceRepo::put_items(&store, sam, vec![(unsigned, Some(collection))]).await,
+        Err(StoreError::SignatureRequired { item: id })
+    );
+    assert_eq!(ItemStore::get(&store, id).await, Ok(None));
 }

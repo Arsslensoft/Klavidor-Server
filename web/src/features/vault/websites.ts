@@ -4,6 +4,7 @@
 // lists the hosts. The web vault's own `urls` is kept in step so older readers still see them.
 // Reading tolerates any of the three.
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import { normaliseWebsite } from '@/features/reports/sites';
 import { hostOfWebsite, registrableDomain } from '@/lib/psl';
 import type { ItemData } from './vault';

@@ -17,17 +17,21 @@
 
 mod backup;
 mod bind_secrets;
+mod column_seal;
 mod connect;
 mod convert;
 mod error;
 mod fanout;
+mod key_writes;
 mod lease;
 mod migrate;
 mod migration;
 mod owner_lock;
 mod repo;
 mod request_ip;
+mod reseal;
 mod restore_mark;
+mod running;
 mod store;
 mod tables;
 
@@ -43,5 +47,6 @@ pub use migrate::{
 pub use owner_lock::AccountHold;
 pub use repo::shared_files::forget_shared_files;
 pub use request_ip::{request_ip, with_request_ip};
+pub use reseal::{ResealError, ResealPurposes, ResealReport};
 pub use restore_mark::mark_restored_at;
 pub use store::SqlStore;

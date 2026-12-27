@@ -13,8 +13,8 @@ use kemlock_app::notices::{
     AccountDeletedNotice, EmailChangeNotice, EmailChangeRequestedNotice, EmailChangedNotice,
     EmailTakenNotice, EmergencyContactRekeyedNotice, InvitationNotice, KeysRotatedNotice, Notice,
     PasswordChangedNotice, ProtectedActionNotice, RecoveryCodeShownNotice, ReportsEmailProofNotice,
-    SignInHint, SignupVerifyNotice, TwoStepChangedNotice, TwoStepCodeNotice,
-    TwoStepRecoveredNotice,
+    SecurityChange, SecurityChangeNotice, SignInHint, SignupVerifyNotice, TwoStepChangedNotice,
+    TwoStepCodeNotice, TwoStepRecoveredNotice,
 };
 use kemlock_domain::DeviceKind;
 use time::macros::format_description;
@@ -679,6 +679,116 @@ fn emergency_contact_rekeyed(notice: &EmergencyContactRekeyedNotice, brand: &Bra
     )
 }
 
+fn security_change(notice: &SecurityChangeNotice, brand: &Branding) -> Rendered {
+    let at = when(notice.at);
+    let (subject, lead, advice) = match &notice.change {
+        SecurityChange::SignInGuesses => (
+            format!("Many sign-in attempts on your {} account", brand.app_name),
+            format!(
+                "By {at}, many sign-ins with a password had been started for your account in one \
+                 day and not finished. Someone may be guessing your password."
+            ),
+            "Your own devices sign in as before. Use a long password you use nowhere else and \
+             turn two-step login on. If your account has no Secret Key yet, adding one makes \
+             guessing your password useless.",
+        ),
+        SecurityChange::WebVaultAllowed => (
+            format!(
+                "The web vault was turned on for your {} account",
+                brand.app_name
+            ),
+            format!("On {at}, signing in to your account from a web browser was turned on again."),
+            "If this was you, there is nothing to do. If it wasn't, someone is signed in to your \
+             account: turn it off, change your password and check your devices.",
+        ),
+        SecurityChange::RecoveryKitMade => (
+            format!(
+                "A Recovery Kit was made for your {} account",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, a Recovery Kit was made for your account. Whoever holds it can get back \
+                 into the account."
+            ),
+            "If this was you, keep the kit somewhere safe. If it wasn't, someone is signed in to \
+             your account: replace the kit, change your password and check your devices.",
+        ),
+        SecurityChange::SecretKeyCopied => (
+            format!(
+                "A copy of your Secret Key was saved in your {} account",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, a signed-in device saved a locked copy of your Secret Key, for your other \
+                 devices to use. The server can't open it."
+            ),
+            "If this was you, there is nothing to do. If it wasn't, someone is signed in to your \
+             account: change your password and check your devices.",
+        ),
+        SecurityChange::EmergencyContactConfirmed { contact } => (
+            format!(
+                "An emergency contact was confirmed for your {} account",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, {} was confirmed as an emergency contact for your account. They can ask \
+                 for access, which you can refuse during the waiting time.",
+                plain(contact)
+            ),
+            "If this was you, there is nothing to do. If it wasn't, remove the contact, change \
+             your password and check your devices.",
+        ),
+        SecurityChange::SignInLinked { provider } => (
+            format!("A sign-in was linked to your {} account", brand.app_name),
+            format!(
+                "On {at}, single sign-on with {} was linked to your account: it can now sign in \
+                 to it.",
+                plain(provider)
+            ),
+            "If this was you, there is nothing to do. If it wasn't, remove it under your \
+             account's sign-in links and tell your administrator.",
+        ),
+        SecurityChange::SignInAllowed { provider } => (
+            format!(
+                "A removed sign-in of your {} account was allowed again",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, an administrator allowed single sign-on with {} for your account \
+                 again. It is linked the next time someone signs in with it.",
+                plain(provider)
+            ),
+            "If you didn't ask for this, remove the link once it appears and ask your \
+             administrator.",
+        ),
+        SecurityChange::SignInRemoved { provider } => (
+            format!("A sign-in was removed from your {} account", brand.app_name),
+            format!(
+                "On {at}, an administrator removed single sign-on with {} from your account. The \
+                 devices it had signed in are signed out.",
+                plain(provider)
+            ),
+            "To use it again, allow it under your account's sign-in links, or ask your \
+             administrator.",
+        ),
+        SecurityChange::SignInRefused { provider } => (
+            format!(
+                "A removed sign-in was tried on your {} account",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, someone tried to sign in to your account with single sign-on through {}, \
+                 which had been removed from it. It was refused.",
+                plain(provider)
+            ),
+            "If this was you and you want to use it again, allow it under your account's sign-in \
+             links. If it wasn't, tell your administrator.",
+        ),
+    };
+    let body = Body::new(&[&lead, advice]);
+    finish(notice.to.as_str(), subject, &body, brand)
+}
+
 /// Writes a notice out as a mail.
 pub fn render(notice: &Notice, brand: &Branding) -> Rendered {
     match notice {
@@ -701,6 +811,7 @@ pub fn render(notice: &Notice, brand: &Branding) -> Rendered {
         Notice::EmergencyContactRekeyed(n) => emergency_contact_rekeyed(n, brand),
         Notice::SignupVerify(n) => signup_verify(n, brand),
         Notice::AccountDeleted(n) => account_deleted(n, brand),
+        Notice::SecurityChange(n) => security_change(n, brand),
     }
 }
 

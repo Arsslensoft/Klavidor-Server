@@ -4,6 +4,7 @@
 use crate::background::Background;
 use crate::dpop::DpopVerifier;
 use crate::live::LiveHub;
+use crate::problem::Problem;
 use crate::ratelimit::{Limiter, Proxy};
 use crate::replay::{Full, TimedSet};
 use kemlock_app::admin::{AccountErasure, AdminError, InviteGate, InviteTicket, Live};
@@ -11,8 +12,8 @@ use kemlock_app::dedup::TagStore;
 use kemlock_app::devices::{DeviceUseRepo, RecordDeviceUse, USE_GRANULARITY};
 use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
 use kemlock_app::ports::{
-    DeviceRepo, EventLog, ItemStore, PasswordAuth, SecretSeal, ServerInfo, TokenRepo, TokenSigner,
-    Totp, TwoFactorRepo, UserRepo,
+    DeviceRepo, EventLog, ItemStore, KeyWriteMarks, PasswordAuth, SecretSeal, ServerInfo,
+    TokenRepo, TokenSigner, Totp, TwoFactorRepo, UserRepo,
 };
 use kemlock_app::privacy::PrivacyLog;
 use kemlock_app::reports::SERVER_LOOKUPS_PER_MINUTE;
@@ -39,6 +40,7 @@ use uuid::Uuid;
 /// sign-in log: every sign-in attempt on every route writes a row through it.
 pub trait Store:
     UserRepo
+    + KeyWriteMarks
     + FirstAdminRepo
     + DeviceRepo
     + TokenRepo
@@ -61,6 +63,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: UserRepo
+        + KeyWriteMarks
         + FirstAdminRepo
         + DeviceRepo
         + TokenRepo
@@ -175,6 +178,9 @@ pub struct ApiSecrets {
     pub prelogin: [u8; 32],
     /// Keys DPoP server nonces.
     pub dpop_nonce: [u8; 32],
+    /// Signs the creation options the connector page takes. One for every replica, since one
+    /// may sign what another's page checks.
+    pub connector: [u8; 32],
 }
 
 impl std::fmt::Debug for ApiSecrets {
@@ -211,6 +217,9 @@ pub struct Limits {
     /// others wait their turn and a right password is only later, never refused (see
     /// `finish_gate`). In memory, per replica.
     pub finish_gate: crate::finish_gate::PasswordGate,
+    /// How long, in milliseconds, a sign-in's start is held back once its address has many
+    /// unfinished ones and the source never signed in to it. Nothing is refused for them.
+    pub start_wait_ms: std::sync::atomic::AtomicU64,
     /// Second-step attempts per account, 5 in 15 minutes, then doubling delays, whichever address
     /// or challenge they come from. The limit and window the Klavidor API's second steps count
     /// under in the store (`SecondStepGuard`); the counts in this limiter's own memory are the
@@ -279,6 +288,23 @@ pub struct Limits {
     pub emergency_initiate: Limiter,
 }
 
+impl Limits {
+    /// The wait of [`Limits::start_wait_ms`].
+    pub fn start_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.start_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Changes it (for tests that start many sign-ins).
+    pub fn set_start_wait(&self, wait: std::time::Duration) {
+        let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.start_wait_ms
+            .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
@@ -288,6 +314,9 @@ impl Default for Limits {
             account_slow: Limiter::new(10, 900),
             account_cap: Limiter::new(100, 3600),
             finish_gate: crate::finish_gate::PasswordGate::default(),
+            start_wait_ms: std::sync::atomic::AtomicU64::new(
+                crate::routes::attempts::MAX_SLOWDOWN_SECS * 1000,
+            ),
             second_step: Limiter::new(5, 900),
             step_up: Limiter::new(5, 900),
             proof: Limiter::new(120, 60),
@@ -359,6 +388,10 @@ pub struct Inner<S, P, K> {
     /// (Space, invitee) pairs whose invitation was mailed in the last 10 minutes, whichever way
     /// it was made: inviting, removing and inviting again mails once, as a resend does.
     pub(crate) invited_mails: TimedSet,
+    /// Signs the creation options the connector page takes; its public half is on that page.
+    pub(crate) options_key: kemlock_crypto::p256::SigningKey,
+    /// The web pages' reload shares, in memory only.
+    pub(crate) reload_shares: crate::routes::reload_share::ReloadShares,
     /// How the routes that live beside the main router's (the authenticator app's, the recovery
     /// code's) check a mailed proof: set by `two_step_router`, which holds the store of codes.
     /// Unset, only what needs no store proves it.
@@ -441,6 +474,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         config: ApiConfig,
         secrets: ApiSecrets,
     ) -> Result<Self, String> {
+        let options_key = kemlock_crypto::p256::SigningKey::from_seed(&secrets.connector);
         let dpop = DpopVerifier::new(&config.domain, secrets.dpop_nonce)?;
         // A state is remembered for as long as it could still be valid, and a minute more.
         let states_ttl = config.auth.challenge_ttl.whole_seconds() + 60;
@@ -463,6 +497,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             recorded_use: TimedSet::new(USE_GRANULARITY.whole_seconds(), MAX_USED_STATES),
             resent_invitations: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),
             invited_mails: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),
+            options_key,
+            reload_shares: Default::default(),
             proofs: std::sync::OnceLock::new(),
             assertions: std::sync::OnceLock::new(),
             two_step_settings: std::sync::OnceLock::new(),
@@ -481,6 +517,26 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             let hub = self.hub.clone();
             move |user, nudge| hub.wake_for(Owner::User(user), nudge)
         })
+    }
+
+    /// Runs a write to an account's keys, sign-in or Recovery Kit to its end: in a task of its
+    /// own, which neither a dropped connection nor the time limit cancels. Half of such a write,
+    /// or one whose devices are never told, is worse than a late answer. A stopping server waits
+    /// for it with its other background work, up to 65 seconds after it was asked to stop. One
+    /// still running then (an install can take minutes) is dropped: its transaction is whole or
+    /// not there at all, but the mail, the event and the cleaning of device rows that follow a
+    /// commit may be lost.
+    pub(crate) async fn to_its_end<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        work: impl Future<Output = Result<T, Problem>> + Send + 'static,
+    ) -> Result<T, Problem> {
+        match self.background.finish_for_request(name, work).await {
+            Some(answer) => answer,
+            // It panicked, and the panic is already reported: the connection ends as it does
+            // when a handler panics.
+            None => std::panic::resume_unwind(Box::new(name)),
+        }
     }
 
     /// `erasure`, run in the server's background tasks and only waited for: a request that is
@@ -522,8 +578,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         AuthConfig {
             signups_allowed: self.live.signups_allowed(),
             signups_verify: self.live.signups_verify(),
-            require_2skd: self.live.require_2skd(),
+            require_2skd: self.config.auth.require_2skd || self.live.require_2skd(),
             allow_web_vault: self.live.allow_web_vault(),
+            max_session_age: self.live.max_session_age(),
             ..self.config.auth
         }
     }
@@ -761,6 +818,12 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             return false;
         };
         if account.security_stamp != security_stamp {
+            return false;
+        }
+        if !matches!(
+            UserRepo::account_disabled(&self.store, user).await,
+            Ok(false)
+        ) {
             return false;
         }
         let Ok(Some(registered)) = DeviceRepo::get(&self.store, device).await else {

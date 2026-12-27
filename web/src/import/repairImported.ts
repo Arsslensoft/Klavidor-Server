@@ -283,7 +283,9 @@ export async function vaultAsSigned(keeper: RepairKeeper, owner: string): Promis
   const warning = keeper.getWarning();
   return (
     !warning.manifests.some((entry) => entry.owner === owner) &&
-    !warning.items.some((entry) => entry.owner === owner && WENT_BACK.has(entry.verdict))
+    ![...warning.items, ...(warning.unconfirmed ?? [])].some(
+      (entry) => entry.owner === owner && WENT_BACK.has(entry.verdict),
+    )
   );
 }
 

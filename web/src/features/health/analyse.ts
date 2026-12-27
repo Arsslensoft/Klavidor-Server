@@ -3,6 +3,7 @@
 // (exposed, reused, weak, unsecured, no two-step, compromised sites) are the report engine's:
 // features/reports/engine.ts.
 import type { MessageId } from '@/i18n';
+import '@/i18n/tools';
 import { warningsForVaultKeyItem } from '@/features/vault/keyWarnings';
 import { type VaultItem, itemName } from '@/features/vault/vault';
 

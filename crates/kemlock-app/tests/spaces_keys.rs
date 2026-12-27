@@ -1053,6 +1053,14 @@ async fn a_replacement_lands_new_keys_names_and_items_as_one_transaction() {
             .iter()
             .any(|e| e.action == "space.keys.replace")
     );
+    // Each collection whose items were rewritten is named.
+    let everyone = format!("{}/{}: ", c.space, c.everyone);
+    assert!(c.w.world.store.events().iter().any(|e| {
+        e.action == "space.keys.replace"
+            && e.target
+                .as_deref()
+                .is_some_and(|t| t.starts_with(&everyone))
+    }));
 
     // Writes resume, under the new key only.
     c.put(c.ana, c.everyone, ItemId::random(), None, 1, 2)

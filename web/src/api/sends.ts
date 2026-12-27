@@ -16,6 +16,9 @@ import type { Api, FeatureCall } from './client';
 
 export type SendKind = 'text' | 'file';
 
+/** How a password goes into a Send: 2 puts it into the payload key too. Absent means 1. */
+export type SendFormat = 1 | 2;
+
 /** The bytes of a file Send, announced when the Send is made. */
 export interface NewFileDto {
   /** The exact length of the `KMA1` file that will be uploaded, header and tags included. */
@@ -45,8 +48,10 @@ export interface CreateSendRequest {
   expiresAt?: number | null | undefined;
   /** When the Send is deleted (Unix seconds): at most 30 days ahead. */
   deletionAt: number;
-  /** The password proof, 32 bytes of the client's Argon2id (base64url); absent for no password. */
+  /** The password proof, 32 bytes (base64url); absent for no password. */
   password?: string | null | undefined;
+  /** 2 with a password, only to a server that lists `send-2`. */
+  format?: SendFormat | undefined;
 }
 
 /** `PUT /kem/v1/sends/{id}`: the settings an owner may change. The key and the file never do. */
@@ -88,6 +93,8 @@ export interface SendDto {
   payload: string;
   file: SendFileDto | null;
   hasPassword: boolean;
+  /** Absent from a server without `send-2`: 1. */
+  format?: SendFormat | undefined;
   maxAccess: number | null;
   accessCount: number;
   hideEmail: boolean;
@@ -112,6 +119,7 @@ export interface AccessDto {
   kind: SendKind;
   /** The note, or the file's name and size, sealed under the Send's key. */
   payload: string;
+  format?: SendFormat | undefined;
   /** A file Send's size in bytes. */
   fileSize: number | null;
   expiresAt: number | null;

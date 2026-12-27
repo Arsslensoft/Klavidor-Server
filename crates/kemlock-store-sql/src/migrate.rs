@@ -59,7 +59,7 @@ pub(crate) async fn run(db: &DatabaseConnection) -> Result<(), StoreError> {
         migrated = clear_copy_mark(db).await;
     }
     if migrated.is_ok() {
-        prune_after_migration(db).await;
+        prune_copies(db).await;
     }
     if let Err(err) = lease::release(db, LOCK_NAME, &holder).await {
         tracing::warn!(%err, "could not release the migration lock; it expires on its own");
@@ -227,47 +227,33 @@ pub fn pre_migration_path(database_file: &Path) -> std::path::PathBuf {
         .join(format!("pre-{}.sqlite3", env!("CARGO_PKG_VERSION")))
 }
 
-/// How many pre-migration copies are always kept, newest first, whatever their age: the one just
-/// made and the ones of the upgrades before it, so a rollback of the last three upgrades is
-/// possible.
-pub(crate) const KEEP_PRE_MIGRATION_COPIES: usize = 3;
-/// How long a copy beyond those, or a database a rollback moved aside, is kept.
-const OLD_COPY_MAX_AGE: StdDuration = StdDuration::from_secs(30 * 24 * 60 * 60);
+/// How long a copy made before a migration, or a database a rollback moved aside, is kept.
+const OLD_COPY_MAX_AGE: StdDuration = StdDuration::from_secs(14 * 24 * 60 * 60);
 
-/// Removes the pre-migration copies nothing needs any more from `folder` (`<data>/backups`): each
-/// is the whole database in plain, so they are not kept for ever. The newest
-/// [`KEEP_PRE_MIGRATION_COPIES`] stay; of the others, and of the `replaced-*` databases a
-/// `restore --pre-migration` moved aside, those last written more than [`OLD_COPY_MAX_AGE`] before
-/// `now` go, with their `-wal` and `-shm` files. Returns how many files went. A file that can't
-/// be read or removed is left and logged.
+/// Removes the old database copies from `folder` (`<data>/backups`): each is the whole database
+/// as it was, so they are not kept for ever. The `pre-*` copies made before migrations and the
+/// `replaced-*` databases a `restore --pre-migration` moved aside go once they were last written
+/// more than [`OLD_COPY_MAX_AGE`] before `now`, with their `-wal` and `-shm` files. Returns how
+/// many files went. A file that can't be read or removed is left and logged.
 pub(crate) fn prune_old_copies(folder: &Path, now: std::time::SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
     };
-    let mut pre: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
-    let mut replaced: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        if name.starts_with("pre-") && name.ends_with(".sqlite3") {
-            pre.push((modified, entry.path()));
-        } else if name.starts_with("replaced-") && name.ends_with(".sqlite3") {
-            replaced.push((modified, entry.path()));
-        }
-    }
-    pre.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let doomed = pre
-        .into_iter()
-        .skip(KEEP_PRE_MIGRATION_COPIES)
-        .chain(replaced)
-        .filter(|(modified, _)| {
-            now.duration_since(*modified)
-                .is_ok_and(|age| age > OLD_COPY_MAX_AGE)
-        });
+    let doomed: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_copy = (name.starts_with("pre-") || name.starts_with("replaced-"))
+                && name.ends_with(".sqlite3");
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            let old = now
+                .duration_since(modified)
+                .is_ok_and(|age| age > OLD_COPY_MAX_AGE);
+            (is_copy && old).then(|| entry.path())
+        })
+        .collect();
     let mut removed = 0;
-    for (_, path) in doomed {
+    for path in doomed {
         for suffix in ["", "-wal", "-shm"] {
             let mut name = path.clone().into_os_string();
             name.push(suffix);
@@ -286,8 +272,9 @@ pub(crate) fn prune_old_copies(folder: &Path, now: std::time::SystemTime) -> usi
     removed
 }
 
-/// After a migration that worked, prunes the old copies beside a SQLite database.
-async fn prune_after_migration(db: &DatabaseConnection) {
+/// Prunes the old copies beside a SQLite database. Only for a database whose migrations have
+/// run: an upgrade that has not finished still needs its copy, however old.
+pub(crate) async fn prune_copies(db: &DatabaseConnection) {
     if db.get_database_backend() != DbBackend::Sqlite {
         return;
     }
@@ -553,6 +540,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_of_0_5_2_upgrades_also_after_stopping_half_way() {
+        use crate::store::SqlStore;
+        use crate::tables::users;
+        use kemlock_app::ports::UserRepo;
+        use kemlock_domain::{Email, KdfParams, Role, User, UserId};
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            (folder.path().join("db.sqlite3").to_string_lossy()).replace('\\', "/")
+        );
+        // The schema of 0.5.2: every migration it shipped with, which are those before these.
+        let released = Migrator::migrations()
+            .iter()
+            .position(|m| m.name().starts_with("m20261226"))
+            .expect("the migrations since");
+        let db = crate::connect::raw(&url).await.expect("opens");
+        Migrator::up(&db, Some(u32::try_from(released).expect("a count")))
+            .await
+            .expect("the schema of the release");
+        let at = OffsetDateTime::from_unix_timestamp(1_780_000_000).expect("a time");
+        let user = User {
+            id: UserId::random(),
+            email: Email::parse("ada@example.org").expect("an address"),
+            name: Some("Ada".to_owned()),
+            role: Role::User,
+            kdf: KdfParams::new_account([7; 16]),
+            opaque_record: Some(vec![1; 192]),
+            wrapped_root_key: vec![4; 60],
+            public_bundle: vec![5; 80],
+            bundle_signature: vec![6; 70],
+            sealed_private_keys: vec![8; 90],
+            key_version: 1,
+            security_stamp: Uuid::new_v4(),
+            created_at: at,
+            updated_at: at,
+        };
+        let row = users::active(&user, &crate::column_seal::UNSEALED).expect("a row");
+        users::Entity::insert(row)
+            .exec(&db)
+            .await
+            .expect("an account of the release");
+        // Stopped inside the first new migration: MySQL keeps what it had already changed, and
+        // the migration isn't recorded.
+        db.execute_unprepared("ALTER TABLE users ADD COLUMN sealed_secret_key blob NULL")
+            .await
+            .expect("half a migration");
+        db.close().await.expect("closes");
+
+        let store = SqlStore::connect(&url).await.expect("upgrades");
+        let kept = UserRepo::by_id(&store, user.id).await.expect("reads");
+        assert_eq!(kept.map(|u| u.email), Some(user.email.clone()));
+        assert_eq!(store.sealed_secret_key(user.id).await, Ok(None));
+        store.close().await.expect("closes");
+
+        // Stopped after the changes and before their records: all of them run again.
+        let db = crate::connect::raw(&url).await.expect("opens");
+        db.execute_unprepared(
+            "DELETE FROM seaql_migrations WHERE version LIKE 'm20261226\\_%\\_s1\\_%' ESCAPE '\\'",
+        )
+        .await
+        .expect("forgets");
+        db.close().await.expect("closes");
+        let store = SqlStore::connect(&url).await.expect("runs them again");
+        let kept = UserRepo::by_id(&store, user.id).await.expect("reads");
+        assert_eq!(kept.map(|u| u.email), Some(user.email));
+    }
+
+    #[tokio::test]
     async fn a_copy_is_kept_once_its_upgrade_got_further_and_made_again_when_it_did_not() {
         let folder = tempfile::tempdir().expect("a folder");
         let database = folder.path().join("db.sqlite3");
@@ -614,14 +670,14 @@ mod tests {
     }
 
     #[test]
-    fn old_copies_go_and_the_newest_three_and_the_recent_stay() {
+    fn copies_older_than_two_weeks_go_and_the_recent_stay() {
         let folder = tempfile::tempdir().expect("a folder");
         let at = |name: &str| folder.path().join(name);
         touch_old(&at("pre-1.0.sqlite3"), 200);
-        touch_old(&at("pre-1.1.sqlite3"), 120);
-        touch_old(&at("pre-1.2.sqlite3"), 90);
-        touch_old(&at("pre-1.3.sqlite3"), 60);
-        touch_old(&at("pre-1.4.sqlite3"), 50);
+        touch_old(&at("pre-1.1.sqlite3"), 30);
+        touch_old(&at("pre-1.2.sqlite3"), 15);
+        touch_old(&at("pre-1.3.sqlite3"), 13);
+        touch_old(&at("pre-1.4.sqlite3"), 1);
         // A rollback moved a database aside long ago, with its journal; another only last week.
         touch_old(&at("replaced-1.sqlite3"), 45);
         touch_old(&at("replaced-1.sqlite3-wal"), 45);
@@ -630,19 +686,17 @@ mod tests {
 
         let removed = prune_old_copies(folder.path(), std::time::SystemTime::now());
 
-        // The three newest copies stay even though they are old; the two before them are over 30
-        // days old and go. The old replaced database goes with its journal; the recent one stays.
-        assert_eq!(removed, 4);
+        assert_eq!(removed, 5);
         for gone in [
             "pre-1.0.sqlite3",
             "pre-1.1.sqlite3",
+            "pre-1.2.sqlite3",
             "replaced-1.sqlite3",
             "replaced-1.sqlite3-wal",
         ] {
             assert!(!at(gone).exists(), "{gone}");
         }
         for kept in [
-            "pre-1.2.sqlite3",
             "pre-1.3.sqlite3",
             "pre-1.4.sqlite3",
             "replaced-2.sqlite3",
@@ -664,30 +718,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_three_old_copies_are_kept_and_nothing_else_is_touched() {
+    fn only_database_copies_are_touched() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let now = std::time::SystemTime::now();
-        // All older than the 30 days a copy beyond the newest three is kept for.
-        for (age_days, name) in [
-            (45, "pre-0.1.1.sqlite3"),
-            (44, "pre-0.1.2.sqlite3"),
-            (43, "pre-0.1.3.sqlite3"),
-            (42, "pre-0.1.4.sqlite3"),
-            (41, "pre-0.1.5.sqlite3"),
-        ] {
-            let path = dir.path().join(name);
-            let file = std::fs::File::create(&path).expect("a copy");
-            file.set_modified(now - std::time::Duration::from_secs(age_days * 86_400))
-                .expect("an age");
-        }
-        std::fs::write(
-            dir.path().join("kemlock-premigration-0.1.4.tar.zst.age"),
-            b"x",
-        )
-        .expect("an archive");
-        std::fs::write(dir.path().join("notes.txt"), b"x").expect("a file");
+        touch_old(&dir.path().join("pre-0.1.1.sqlite3"), 45);
+        touch_old(
+            &dir.path().join("kemlock-premigration-0.1.4.tar.zst.age"),
+            45,
+        );
+        touch_old(&dir.path().join("notes.txt"), 45);
 
-        assert_eq!(prune_old_copies(dir.path(), now), 2);
+        assert_eq!(prune_old_copies(dir.path(), now), 1);
 
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .expect("a folder")
@@ -697,15 +738,7 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            [
-                "kemlock-premigration-0.1.4.tar.zst.age",
-                "notes.txt",
-                "pre-0.1.3.sqlite3",
-                "pre-0.1.4.sqlite3",
-                "pre-0.1.5.sqlite3",
-            ]
+            ["kemlock-premigration-0.1.4.tar.zst.age", "notes.txt"]
         );
-        // Nothing more to remove now: the three that are left are the ones always kept.
-        assert_eq!(prune_old_copies(dir.path(), now), 0);
     }
 }

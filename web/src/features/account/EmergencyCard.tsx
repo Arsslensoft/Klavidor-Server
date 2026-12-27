@@ -1,11 +1,12 @@
 import { type FormEvent, type ReactNode, useState } from 'react';
 import type { EmergencyKind, GrantViewDto } from '@/api/emergency';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import type { Fingerprint } from '@/sharing/bundle';
 import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Notice } from '@/ui/Notice';
-import { FingerprintToCompare, TypeLastGroup } from '@/ui/TypeLastGroup';
+import { CompareGroups } from '@/ui/CompareGroups';
 import { reveal } from '@/ui/reveal';
 import '@/styles/account.css';
 import { TextInput } from './controls';
@@ -98,8 +99,8 @@ export function EmergencyCard({
   }
 
   const fp = confirming?.fingerprint;
-  // "Matches" opens once the last group has been typed as the contact's own app shows it.
-  const [typedRight, setTypedRight] = useState(false);
+  // "Matches" opens once the hidden groups have been typed as the contact's own app shows them.
+  const [matched, setMatched] = useState('');
   const contactName = confirming?.view.grant.granteeEmail ?? '';
 
   return (
@@ -132,20 +133,19 @@ export function EmergencyCard({
             <Notice tone="error" live>
               <p>{t('space.confirm.unreadable', { name: contactName })}</p>
             </Notice>
+          ) : !fp.consistent ? (
+            <Notice tone="error" live>
+              <p>{t('space.confirm.inconsistent')}</p>
+            </Notice>
           ) : (
-            <>
-              <FingerprintToCompare
-                fingerprint={fp.text}
-                label={t('space.confirm.fingerprintLabel', { name: contactName })}
-              />
-              {!fp.consistent ? (
-                <Notice tone="error" live>
-                  <p>{t('space.confirm.inconsistent')}</p>
-                </Notice>
-              ) : (
-                <TypeLastGroup key={fp.text} fingerprint={fp.text} onMatch={setTypedRight} />
-              )}
-            </>
+            <CompareGroups
+              key={`${confirming.view.grant.id} ${fp.text}`}
+              fingerprint={fp.text}
+              onMatch={setMatched}
+              label={t('space.confirm.fingerprintLabel', { name: contactName })}
+              prompt={t('fingerprint.typeGroups')}
+              wrong={t('fingerprint.groupsWrong')}
+            />
           )}
           {!cryptoAvailable ? (
             <Notice tone="warn">
@@ -156,7 +156,7 @@ export function EmergencyCard({
             <Button onPress={actions.cancelConfirm}>{t('space.confirm.notNow')}</Button>
             <Button
               variant="primary"
-              isDisabled={busy || !fp || !fp.consistent || !typedRight || !cryptoAvailable}
+              isDisabled={busy || !fp || !fp.consistent || matched !== fp.text || !cryptoAvailable}
               onPress={actions.confirm}
             >
               {t('space.confirm.matches')}

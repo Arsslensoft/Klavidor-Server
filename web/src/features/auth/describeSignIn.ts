@@ -1,8 +1,26 @@
 // The words for a sign-in that did not go through, for the screens that ask an authenticator.
 import { isApiError } from '@/api/errors';
-import { type Described, describeError } from '@/lib/errors';
+import {
+  CredentialsError,
+  type Described,
+  SecretKeyInvalidError,
+  SecretKeyRequiredError,
+  describeError,
+} from '@/lib/errors';
 import { PasskeyError, SecurityKeyRejectedError } from '@/lib/passkey';
 import { NoSignInWaiting } from './signIn';
+
+/**
+ * Whether the password form is to show the Secret Key box for another try: one is needed, was
+ * mistyped, or may be why the password was refused.
+ */
+export function asksForSecretKey(error: unknown): boolean {
+  return (
+    error instanceof SecretKeyRequiredError ||
+    error instanceof SecretKeyInvalidError ||
+    (error instanceof CredentialsError && error.tried !== undefined)
+  );
+}
 
 /** Whether the server calls the sign-in's challenge too old, or there is none waiting here. */
 export function challengeExpired(error: unknown): boolean {

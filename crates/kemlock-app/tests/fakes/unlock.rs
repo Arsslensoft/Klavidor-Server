@@ -31,6 +31,8 @@ struct UnlockInner {
     grants: HashMap<GrantId, EmergencyGrant>,
     told: HashMap<GrantId, OffsetDateTime>,
     first_told: HashMap<GrantId, OffsetDateTime>,
+    /// An account whose sessions end as the next sign-in request of it is used.
+    ends_sessions_at_use: Option<UserId>,
 }
 
 impl UnlockInner {
@@ -62,6 +64,12 @@ impl UnlockState {
 }
 
 impl FakeStore {
+    /// The account's sessions end, as a password change does it, right after its next approval is
+    /// used up.
+    pub(crate) fn end_sessions_when_an_approval_is_used(&self, user: UserId) {
+        self.unlock.lock().ends_sessions_at_use = Some(user);
+    }
+
     pub(crate) fn auth_request(&self, id: ApprovalId) -> Option<AuthRequest> {
         self.unlock.lock().requests.get(&id).cloned()
     }
@@ -142,14 +150,21 @@ impl ApprovalRepo for FakeStore {
         request: &AuthRequest,
         from: ApprovalState,
     ) -> Result<bool, StoreError> {
-        let mut g = self.unlock.lock();
-        match g.requests.get_mut(&request.id) {
-            Some(stored) if stored.state == from => {
-                *stored = request.clone();
-                Ok(true)
+        let ended = {
+            let mut g = self.unlock.lock();
+            match g.requests.get_mut(&request.id) {
+                Some(stored) if stored.state == from => *stored = request.clone(),
+                _ => return Ok(false),
             }
-            _ => Ok(false),
+            g.ends_sessions_at_use
+                .take_if(|user| request.state == ApprovalState::Consumed && *user == request.user)
+        };
+        if let Some(user) = ended
+            && let Some(row) = self.lock().users.get_mut(&user)
+        {
+            row.security_stamp = uuid::Uuid::from_u128(0x5e55);
         }
+        Ok(true)
     }
 
     async fn requests_since(
@@ -538,6 +553,15 @@ pub(crate) fn device_sign_in(world: &World) -> FakeDeviceSignIn {
         sso: RequireSso {
             membership: world.store.clone(),
         },
+        steps: kemlock_app::two_step::StepFilter::everything(),
+    }
+}
+
+/// The tokens of a sign-in that owed no second step.
+pub(crate) fn tokens_of(signed_in: kemlock_app::sign_in::SignedIn) -> kemlock_app::TokenPair {
+    match signed_in {
+        kemlock_app::sign_in::SignedIn::Tokens(tokens) => tokens,
+        kemlock_app::sign_in::SignedIn::SecondStep(_) => panic!("a second step is owed"),
     }
 }
 

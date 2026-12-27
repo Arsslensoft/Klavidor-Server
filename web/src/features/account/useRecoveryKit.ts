@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { createRecoveryKitApi } from '@/api/recoveryKit';
-import { api } from '@/app/services';
+import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { describeKitError } from './errors';
 import type { RecoveryKitProps } from './RecoveryKitCard';
@@ -13,7 +13,7 @@ import { useCanMail, useWireProof } from './useWireProof';
 const kitApi = createRecoveryKitApi(api);
 
 /** The Recovery Kit row of Account security: what the server holds, and the steps that change it. */
-export function useRecoveryKit(secondStepOn: boolean, hasPassword?: boolean) {
+export function useRecoveryKit(secondStepOn: boolean, hasPassword?: boolean, takesProof = false) {
   const queryClient = useQueryClient();
   const kit = useQuery({ queryKey: ['security', 'recovery-kit'], queryFn: () => kitApi.show() });
   const { run, pending, error, clearError } = useRun(describeKitError);
@@ -22,6 +22,10 @@ export function useRecoveryKit(secondStepOn: boolean, hasPassword?: boolean) {
   const canMail = useCanMail();
   const [making, setMaking] = useState<PendingKit | null>(null);
   const [mismatch, setMismatch] = useState(false);
+
+  // A server with `approval-proof` asks a proof for the first kit too, of an account that has
+  // anything to prove with; an account with nothing relies on a sign-in of the last few minutes.
+  const firstProof = takesProof && !(hasPassword === false && !secondStepOn && keyProof === undefined);
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['security', 'recovery-kit'] });
 
@@ -32,10 +36,11 @@ export function useRecoveryKit(secondStepOn: boolean, hasPassword?: boolean) {
     secondStepOn,
     hasPassword,
     keyProof,
+    firstProof,
     actions: {
       start: async () => {
         setMismatch(false);
-        const made = await run(() => makeKit(vaultCrypto));
+        const made = await run(() => makeKit(vaultCrypto, session.getState().userId ?? undefined));
         if (made) setMaking(made);
       },
       cancel: () => {
@@ -60,7 +65,13 @@ export function useRecoveryKit(secondStepOn: boolean, hasPassword?: boolean) {
           return false;
         }
         setMismatch(false);
-        const kept = await run(async () => keepKit(kitApi, making, proof === undefined ? undefined : await wire(proof)));
+        const first = !kit.data;
+        const kept = await run(async () => {
+          // The proof is made before the keys are held: a security key is waited for in it.
+          const wired = proof === undefined ? undefined : await wire(proof);
+          const { userId, email } = session.getState();
+          return keepKit(kitApi, making, wired, first, userId ?? undefined, email ? { email } : undefined);
+        });
         await refresh();
         if (kept) setMaking(null);
         return kept !== undefined;

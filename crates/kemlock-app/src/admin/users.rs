@@ -405,7 +405,7 @@ where
         ip: Option<IpAddr>,
         email: &str,
     ) -> Result<InviteIssued, AdminError> {
-        let email = Email::parse(email)
+        let email = Email::parse_new(email)
             .map_err(|_| AdminError::Invalid("that isn't an email address".to_owned()))?;
         if self.store.by_email(&email).await?.is_some() {
             return Err(AdminError::State("an account with that email exists"));

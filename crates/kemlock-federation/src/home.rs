@@ -332,6 +332,21 @@ pub fn keep_earlier(earlier: &mut Vec<Vec<u8>>, previous: Option<&[u8]>, next: O
     }
 }
 
+/// How long after a promotion a former home's view counts of a limited Send are still taken: what
+/// it counted before the move has reached the new home by then, and after it only the present home
+/// opens the Send.
+pub const VIEWS_SETTLE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Whether `from` was the home of `vault` before a promotion that is still settling at `now`.
+pub fn former_home_still_counts(vault: &VaultFederation, from: ServerId, now: u64) -> bool {
+    vault.home_history.iter().any(|(_, was)| *was == from)
+        && vault
+            .promotion
+            .as_deref()
+            .and_then(|record| peek_promotion(record).ok())
+            .is_some_and(|p| now <= p.issued_at.saturating_add(VIEWS_SETTLE_SECS))
+}
+
 /// The vault after a promotion, or why this server refuses it.
 ///
 /// The record must be for this vault and the next epoch, name the home we know as the previous
@@ -628,6 +643,35 @@ mod tests {
         // Its own past, and the next step from the home here, are no second home.
         assert!(!rivals(&at_d, &record(c, 2, a)));
         assert!(!rivals(&at_b, &record(c, 3, b)));
+    }
+
+    #[test]
+    fn a_former_home_counts_only_while_the_promotion_settles() {
+        let w = world();
+        let (a, b, c) = (w.ids[0], w.ids[1], w.ids[2]);
+        let record = PromotionRecord {
+            vault: w.vault.owner,
+            epoch: 2,
+            new_home: b,
+            previous_home: a,
+            issued_at: 1_000,
+            replicas: vec![c, a],
+        };
+        let mut vault = w.vault.clone();
+        vault.home = b;
+        vault.home_history = vec![(1, a)];
+        vault.promotion = Some(record.sign(&w.keys[1]).expect("signed").encode());
+        assert!(former_home_still_counts(
+            &vault,
+            a,
+            1_000 + VIEWS_SETTLE_SECS
+        ));
+        assert!(!former_home_still_counts(
+            &vault,
+            a,
+            1_001 + VIEWS_SETTLE_SECS
+        ));
+        assert!(!former_home_still_counts(&vault, c, 1_000));
     }
 
     fn world() -> World {

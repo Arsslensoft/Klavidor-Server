@@ -15,6 +15,7 @@ import {
   keepDeleted,
   keepOldCopy,
   keepUnlisted,
+  signedBefore,
 } from './repair';
 import { type VaultDeps, VaultStore, syncVault } from './vault';
 
@@ -73,6 +74,20 @@ function setup(served: ItemDto[]) {
   return { store, deps, batches, puts };
 }
 
+describe('whether unsigned items are expected', () => {
+  it('not once the vault was seen signed, is listed, or is remembered from before', async () => {
+    const fresh = setup([await sealed(A, 1)]);
+    await syncVault(fresh.deps, fresh.store);
+    expect(await signedBefore(fresh.deps, fresh.store, [OWN])).toBe(false);
+
+    const listed = { acceptedManifest: async (owner: string) => ({ owner, counter: 1, entries: [] }) };
+    expect(await signedBefore(listed, fresh.store, [OWN])).toBe(true);
+
+    fresh.store.floors.set(OWN, new Map([[A, { revision: 1, hash: 'h' }]]));
+    expect(await signedBefore(fresh.deps, fresh.store, [OWN])).toBe(true);
+  });
+});
+
 describe('items no signed list names', () => {
   it('offers what is held or shown unsigned, and only what the keeper allows', async () => {
     // A is taken in before the owner is seen signing; C comes after and is held.
@@ -91,6 +106,33 @@ describe('items no signed list names', () => {
 
     // A refused list is no answer: nothing is offered.
     expect(await findUnlisted({ crypto, repairable: async () => null }, store)).toEqual([]);
+  });
+
+  it('offers what is signed with a replaced key only where nothing of it was accepted here', async () => {
+    const served = [await signedItem(crypto, await sealed(A, 2))];
+    const { store, deps, batches } = setup(served);
+    // Signed under a key since replaced, as far as this check goes, and no list names it.
+    const real = deps.writes!;
+    deps.writes = { ...real, underOlderKey: () => true };
+    await syncVault(deps, store);
+    expect(store.items.has(A)).toBe(false);
+
+    const repairable = async (_owner: string, items: Array<{ id: string }>) => new Set(items.map((i) => i.id));
+    // A copy accepted before, in this session or an earlier one, is not written over.
+    store.floors.set(OWN, new Map([[A, { revision: 1, hash: 'h' }]]));
+    expect(await findUnlisted({ crypto, repairable }, store)).toEqual([]);
+
+    store.floors.get(OWN)?.clear();
+    const found = await findUnlisted({ crypto, repairable }, store);
+    expect(found).toMatchObject([{ id: A, replacedKey: true }]);
+    expect(batches).toEqual([]);
+    await keepUnlisted(deps, store, found);
+    expect(batches.flat()).toMatchObject([{ id: A, revision: 3, writer: ACCOUNT }]);
+
+    // Another browser takes what was kept on its signature alone.
+    const fresh = setup(batches.flat());
+    await syncVault(fresh.deps, fresh.store);
+    expect(fresh.store.items.has(A)).toBe(true);
   });
 
   it('writes what the person keeps at the next revision, signed, with the same content', async () => {
@@ -168,6 +210,15 @@ describe('a deletion that came without a signature', () => {
     await syncVault(run.deps, run.store);
     return run;
   }
+
+  it('is not shown for something this browser never had', async () => {
+    const { store } = setup([]);
+    const dto: ItemDto = { id: B, owner: OWN, kind: 'login', format: 'kem1', revision: 2, keyVersion: 1, deleted: true };
+    store.held.set(B, { dto, verdict: 'unsigned' });
+    expect(findDeletions(store)).toEqual([]);
+    store.floors.set(OWN, new Map([[B, { revision: 1, hash: 'h' }]]));
+    expect(findDeletions(store)).toMatchObject([{ dto: { id: B }, item: null }]);
+  });
 
   it('is offered, and keeping the item writes it signed above the deletion', async () => {
     const { store, deps, puts } = await held();

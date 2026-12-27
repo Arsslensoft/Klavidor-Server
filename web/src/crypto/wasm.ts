@@ -13,13 +13,13 @@ export interface WasmVault {
     salt: string,
   ): number;
   release(handle: number): void;
-  secretKeyGenerate(): string;
-  secretKeyCheck(text: string): string;
-  secretKeyImport(text: string): number;
-  derive2skdAuthSecret(passwordKey: number, secretKey: number, salt: string): number;
-  newAccountV2(accountId: string, passwordKey: number, secretKey: number, exportKey: number): string;
-  rewrapRootV2(passwordKey: number, secretKey: number, exportKey: number): string;
-  unlockV2(
+  secretKeyV2Generate(): string;
+  secretKeyV2Check(text: string): string;
+  secretKeyV2Import(text: string): number;
+  derive2skdAuthSecretV3(passwordKey: number, secretKey: number, salt: string): number;
+  newAccountSk2(accountId: string, passwordKey: number, secretKey: number, exportKey: number): string;
+  rewrapRootV3(passwordKey: number, secretKey: number, exportKey: number): string;
+  unlockV3(
     accountId: string,
     wrappedRootKey: string,
     passwordKey: number,
@@ -28,11 +28,27 @@ export interface WasmVault {
     keyVersion: number,
     sealedPrivateKeys?: string,
   ): void;
+  /** `{sealedSecretKey, keyVersion}`: the open account's copy of the Secret Key for the server. */
+  secretKeyCopySeal(secretKey: number): string;
+  /** A new Secret Key handle: what a `sealedSecretKey` holds, opened with the open account's keys. */
+  secretKeyCopyOpen(sealedSecretKey: string): number;
+  /** The `KL2-` text of a Secret Key handle. */
+  secretKeyV2Format(secretKey: number): string;
+  /** `{wrappedKey, keyVersion, wrapVersion}`, version 2: under the PRF output and the Secret Key. */
+  prfWrapRootV2(prfOutput: string, credentialId: string, secretKey: number): string;
+  /** `prfOpenRoot` for a version 2 wrap. */
+  prfOpenRootV2(
+    prfOutput: string,
+    credentialId: string,
+    secretKey: number,
+    accountId: string,
+    keyVersion: number,
+    wrapped: string,
+  ): number;
   opaqueRegisterStart(master: number): string;
   opaqueRegisterFinish(state: number, master: number, response: string): string;
   opaqueLoginStart(master: number): string;
   opaqueLoginFinish(state: number, master: number, response: string): string;
-  newAccount(accountId: string, master: number, exportKey: number): string;
   /** The open account's root key under a new master key and export key: base64url, 92 bytes. */
   rewrapRoot(master: number, exportKey: number): string;
   /** Like `newAccount` with no password wrap, leaving the account unlocked. */
@@ -82,6 +98,21 @@ export interface WasmVault {
   sendProof(id: string, linkKey: string, password: string): string;
   sendSealFile(linkKey: string, plain: Uint8Array): Uint8Array;
   sendOpenFile(linkKey: string, file: Uint8Array): Uint8Array;
+  /** Format 2 of a Send with a password: `sendPasswordKey` is the slow hash, held as a handle. */
+  sendPasswordKey(id: string, linkKey: string, password: string): number;
+  sendProofV2(sendKey: number): string;
+  /** `{payload, meta}`, base64url. */
+  sendSealV2(
+    sendKey: number,
+    id: string,
+    kind: string,
+    linkKey: string,
+    payloadJson: string,
+    metaJson: string,
+  ): string;
+  sendOpenPayloadV2(sendKey: number, id: string, kind: string, linkKey: string, payload: string): string;
+  sendSealFileV2(sendKey: number, linkKey: string, plain: Uint8Array): Uint8Array;
+  sendOpenFileV2(sendKey: number, linkKey: string, file: Uint8Array): Uint8Array;
   sealRootKey(recipientKx1: string, context: string, aad: string): string;
   sealRootKeyForRecovery(spaceId: string, recoveryKx1: string, keySeq: number): string;
   sealEmergencyKey(publicBundle: string, bundleSignature: string, granteeId: string): string;
@@ -127,8 +158,6 @@ export interface WasmVault {
   newDeviceKey(): string;
   /** Opens the root key sealed to the one-time key; the root key stays behind the handle returned. */
   openApprovedKey(deviceKey: number, accountId: string, requestId: string, sealed: string): number;
-  /** `{wrappedKey, keyVersion}`: the open account's root key under a passkey's PRF output. */
-  prfWrapRoot(prfOutput: string, credentialId: string): string;
   /** Opens a passkey's PRF wrap; the root key stays behind the handle returned. */
   prfOpenRoot(
     prfOutput: string,
@@ -234,7 +263,8 @@ export interface WasmVault {
   spaceChainView(spaceId: string): string | undefined;
   sealLocal(label: string, text: string): string;
   openLocal(label: string, sealed: string): string;
-  acceptFirstContact(spaceId: string): void;
+  /** Exactly one of `fingerprint`, the one compared, and `without` is given. */
+  acceptFirstContact(spaceId: string, fingerprint?: string, without?: string): void;
   forgetSpaceChain(spaceId: string): void;
   openChainKey(
     spaceId: string,
@@ -261,10 +291,10 @@ export interface WasmVault {
   rotationWrapPassword(master: number, exportKey: number): string;
   /** The new root key's v2 (2SKD) password wrap, base64url, 92 bytes; consumes passwordKey and exportKey. */
   rotationWrapPasswordV2(passwordKey: number, secretKey: number, exportKey: number): string;
-  /** `{wrappedKey, keyVersion}` for the new root key. */
-  rotationPrfWrap(prfOutput: string, credentialId: string): string;
-  /** `{kitId, pieces, wrappedKey, keyVersion}` for the new root key. */
+  /** `{wrappedKey, keyVersion, wrapVersion}` for the new root key, made with the Secret Key too. */
+  rotationPrfWrapV2(prfOutput: string, credentialId: string, secretKey: number): string;
   rotationSignManifest(manifest: string): string;
+  /** `{kitId, pieces, wrappedKey, keyVersion}` for the new root key. */
   rotationKitMake(): string;
   /** The new root key, base64url: for the worker to seal under the device's key. */
   rotationExportRoot(): string;
@@ -274,6 +304,12 @@ export interface WasmVault {
   rotationCommit(): string;
   rotationResealLocal(label: string, sealed: string): string;
   rotationAbort(): void;
+  rotationWrapPasswordV3(passwordKey: number, secretKey: number, exportKey: number): string;
+  rotationSecretKeyCopySeal(secretKey: number): string;
+  previousKeysOpen(sealed: string, previousKeyVersion: number): string;
+  previousKeysForget(): void;
+  buildRekey(spaceId: string, at: number): string;
+  ownExchangeKey(): string;
   lock(): void;
   /** Frees the instance's WebAssembly memory (wasm-bindgen). */
   free?(): void;

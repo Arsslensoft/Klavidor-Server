@@ -32,12 +32,11 @@ use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_app::spaces::{
     AcceptInvitation, BundleFingerprints, COLLECTION_HOLDS_ITEMS, ChangeRole, CollectionRekey,
     ConfirmInput, ConfirmMember, ConfirmationFacts, CreateCollection, CreateCollectionInput,
-    CreateGroup, CreateGroupInput, CreateSpace, CreateSpaceInput, DeleteCollection, DeleteGroup,
-    EditCollection, EditCollectionInput, EditGroup, EditGroupInput, GetSpace, GrantAccess,
-    InviteInput, InviteMember, KeyBoxFacts, KeyBoxKey, KeyBoxVerifier, ListMembers, ListSpaces,
-    LookupAccount, NewCollection, Offboard, ReplaceKeys, ReplacementInput, ResealKeys,
-    ResealMember, ResendInvitation, RevokeGrant, SealedCollectionKey, SealedSpaceKey, SpaceRepo,
-    SpacesError,
+    CreateGroup, CreateGroupInput, DeleteCollection, DeleteGroup, EditCollection,
+    EditCollectionInput, EditGroup, EditGroupInput, GetSpace, GrantAccess, InviteInput,
+    InviteMember, KeyBoxFacts, KeyBoxKey, KeyBoxVerifier, ListMembers, ListSpaces, LookupAccount,
+    Offboard, ReplaceKeys, ReplacementInput, ResealKeys, ResealMember, ResendInvitation,
+    RevokeGrant, SealedCollectionKey, SealedSpaceKey, SpaceRepo, SpacesError,
 };
 use kemlock_app::{Actor, AppError, b64url};
 use kemlock_domain::spaces::{
@@ -462,6 +461,10 @@ pub(crate) struct MemberDto {
     key_version: Option<u32>,
     confirmation: Option<ConfirmationDto>,
     revoked_at: Option<i64>,
+    /// In the answer to an invitation only: set when the invitee is another server's account,
+    /// held here as a copy, to that server's address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_server: Option<String>,
 }
 
 impl MemberDto {
@@ -486,6 +489,7 @@ impl MemberDto {
                 signature: b64url::encode(&c.signature),
             }),
             revoked_at: member.revoked_at.map(secs),
+            account_server: None,
         }
     }
 }
@@ -637,28 +641,6 @@ pub(crate) struct OffboardedDto {
 }
 
 // ---- requests ----
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct NewCollectionDto {
-    id: Uuid,
-    /// The name under the space key, base64url.
-    name: String,
-    /// The collection key sealed to the maker, base64url.
-    sealed_key: String,
-    /// The maker's signature over that box, base64url.
-    sealed_key_signature: String,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct CreateSpaceRequest {
-    id: Uuid,
-    name: String,
-    sealed_space_key: String,
-    sealed_space_key_signature: String,
-    collection: NewCollectionDto,
-}
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -858,15 +840,6 @@ where
         }
     }
 
-    fn create_space(&self) -> CreateSpace<R, S, P, StoreKeyBoxes<S>> {
-        CreateSpace {
-            spaces: self.spaces.clone(),
-            events: self.api.store.clone(),
-            clock: self.api.crypto.clone(),
-            boxes: self.key_boxes(),
-        }
-    }
-
     fn invite(&self) -> InviteMember<R, S, S, P> {
         InviteMember {
             spaces: self.spaces.clone(),
@@ -1034,59 +1007,16 @@ where
     ))
 }
 
-async fn create_space<S, P, K, R>(
-    State(env): State<Env<S, P, K, R>>,
-    caller: Caller,
-    body: Body,
-) -> Created<SpaceViewDto>
-where
-    S: Store,
-    P: Crypto,
-    K: TokenSigner + Clone + 'static,
-    R: SpaceRepo + Clone + 'static,
-{
-    let request: CreateSpaceRequest = body.json()?;
-    let input = CreateSpaceInput {
-        id: SpaceId(request.id),
-        name: decode("name", &request.name)?,
-        sealed_space_key: decode("sealedSpaceKey", &request.sealed_space_key)?,
-        space_key_signature: decode(
-            "sealedSpaceKeySignature",
-            &request.sealed_space_key_signature,
-        )?,
-        collection: NewCollection {
-            id: CollectionId(request.collection.id),
-            name: decode("collection.name", &request.collection.name)?,
-            sealed_key: decode("collection.sealedKey", &request.collection.sealed_key)?,
-            key_signature: decode(
-                "collection.sealedKeySignature",
-                &request.collection.sealed_key_signature,
-            )?,
-        },
-    };
-    let actor = caller.actor();
-    let state = env.create_space().execute(&actor, input).await?;
-    let me = state
-        .member(actor.user)
-        .map(MemberDto::of)
-        .ok_or_else(|| bad("the maker is missing from the new space"))?;
-    let keys = env
-        .spaces
-        .key_copies(state.space.id, actor.user)
-        .await
-        .map_err(SpacesError::from)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(SpaceViewDto {
-            space: SpaceDto::of(&state.space),
-            me,
-            inviter_email: None,
-            collections: state.collections.iter().map(CollectionDto::of).collect(),
-            groups: Vec::new(),
-            grants: state.grants.iter().map(GrantDto::of).collect(),
-            collection_keys: keys.iter().map(KeyCopyDto::of).collect(),
-        }),
-    ))
+/// `POST /kem/v1/spaces`: refused with `400 chain-required`. Every space made from now on has a
+/// chain, which starts with its create record (`POST /kem/v1/spaces/{id}/chain`). The spaces made
+/// without one, before, keep working.
+async fn create_space(_caller: Caller) -> Problem {
+    Problem::new(
+        StatusCode::BAD_REQUEST,
+        "chain-required",
+        "A space needs a chain",
+    )
+    .detail("Make it with its create record: POST /kem/v1/spaces/{id}/chain.")
 }
 
 async fn get_space<S, P, K, R>(
@@ -1215,6 +1145,9 @@ pub(crate) struct AccountLookupDto {
     bundle_signature: String,
     /// The account's key version.
     key_version: u32,
+    /// Set when the account is another server's, held here as a copy: that server's address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
 }
 
 /// `GET /kem/v1/spaces/{id}/lookup?email=`: the account an admin may invite, for the chain's `invite`
@@ -1228,6 +1161,7 @@ pub(crate) struct AccountLookupDto {
 /// and an account with no published keys reads as absent.
 async fn lookup_account<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
+    view: MaybeView,
     caller: Caller,
     Path(id): Path<String>,
     query: Result<Query<LookupQuery>, QueryRejection>,
@@ -1258,7 +1192,9 @@ where
             "There is no account with that email",
         )
     })?;
+    let server = account_server(&view, found.account).await?;
     Ok(Json(AccountLookupDto {
+        server,
         account: found.account.to_string(),
         bundle: b64url::encode(&found.public_bundle),
         bundle_signature: b64url::encode(&found.bundle_signature),
@@ -1302,7 +1238,17 @@ where
     )?;
     let member = env.invite().execute(&actor, space, input).await?;
     mail_new_invitations(&env, &view, actor.user, &[member.user], space).await;
-    Ok((StatusCode::CREATED, Json(MemberDto::of(&member))))
+    let mut invited = MemberDto::of(&member);
+    invited.account_server = account_server(&view, member.user).await?;
+    Ok((StatusCode::CREATED, Json(invited)))
+}
+
+/// The address of the server `user` belongs to, when its account here is a copy of it.
+async fn account_server(view: &MaybeView, user: UserId) -> Result<Option<String>, Problem> {
+    match &view.0 {
+        Some(view) => Ok(view.account_home(user).await.map_err(AppError::from)?),
+        None => Ok(None),
+    }
 }
 
 /// Mails each of `invitees` that `inviter` invited them to `space`. The mail names the inviter by
@@ -1894,13 +1840,19 @@ where
         })
         .collect::<Result<Vec<_>, Problem>>()?;
     // The re-written items are signed like any write (docs/crypto.md, "Signed item writes").
-    super::write_sig::verify_writes(
+    let writes =
+        super::write_sig::verify_writes_blocking(&env.api.store, caller.actor().user, writes)
+            .await?;
+    let space = space_id(&id)?;
+    let resealed: Vec<_> = writes
+        .iter()
+        .filter_map(|(_, write)| Some((write.id, crate::limits::length(write)?)))
+        .collect();
+    crate::limits::check_resealed(
         &env.api.store,
-        caller.actor().user,
-        &writes
-            .iter()
-            .map(|(collection, write)| (write, Some(*collection)))
-            .collect::<Vec<_>>(),
+        &env.api.live,
+        Owner::Space(space),
+        &resealed,
     )
     .await?;
     let input = ReplacementInput {
@@ -1934,7 +1886,7 @@ where
     };
     let stored = env
         .replace_keys()
-        .execute(&caller.actor(), space_id(&id)?, input)
+        .execute(&caller.actor(), space, input)
         .await?;
     Ok(Json(BatchResponse {
         items: stored.iter().map(ItemDto::from_item).collect(),
@@ -1996,7 +1948,7 @@ where
     Router::new()
         .route(
             "/kem/v1/spaces",
-            get(list_spaces::<S, P, K, R>).post(create_space::<S, P, K, R>),
+            get(list_spaces::<S, P, K, R>).post(create_space),
         )
         .route("/kem/v1/spaces/{id}", get(get_space::<S, P, K, R>))
         .route(
@@ -2087,10 +2039,8 @@ fn doc_list_spaces() {}
 #[utoipa::path(
     post, path = "/kem/v1/spaces", tag = "spaces",
     security(("dpop" = [])),
-    request_body = CreateSpaceRequest,
     responses(
-        (status = 201, description = "The space, with the maker as its confirmed owner", body = SpaceViewDto),
-        (status = 409, description = "The space id is taken"),
+        (status = 400, description = "`chain-required`: a space is made with its create record, `POST /kem/v1/spaces/{id}/chain`. Spaces made without a chain keep working"),
     )
 )]
 #[allow(dead_code)]
@@ -2464,8 +2414,6 @@ fn doc_reseal() {}
         SpaceViewDto,
         ExposureDto,
         OffboardedDto,
-        NewCollectionDto,
-        CreateSpaceRequest,
         GrantRefDto,
         InviteRequest,
         ConfirmRequest,

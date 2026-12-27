@@ -14,7 +14,7 @@ enum Factor {
 fn factor(method: &str) -> Option<Factor> {
     Some(match method {
         "pwd" | "pin" | "kba" => Factor::Knowledge,
-        "otp" | "hwk" | "swk" | "sc" | "sms" | "tel" | "geo" => Factor::Possession,
+        "otp" | "hwk" | "swk" | "sc" | "sms" | "tel" => Factor::Possession,
         "fpt" | "face" | "iris" | "retina" | "vbm" => Factor::Inherence,
         _ => return None,
     })
@@ -107,6 +107,11 @@ mod tests {
         assert!(!amr_shows_mfa(&amr(&["pwd", "pin"])));
         assert!(!amr_shows_mfa(&amr(&["otp", "hwk"])));
         assert!(!amr_shows_mfa(&amr(&["pwd", "pwd"])));
+    }
+
+    #[test]
+    fn where_the_person_is_is_not_something_they_hold() {
+        assert!(!amr_shows_mfa(&amr(&["pwd", "geo"])));
     }
 
     #[test]

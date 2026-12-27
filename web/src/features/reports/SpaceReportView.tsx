@@ -8,6 +8,7 @@ import { mediumDate } from '@/features/vault/kinds';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/account';
 import { Button, buttonClass } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Icon } from '@/ui/Icon';

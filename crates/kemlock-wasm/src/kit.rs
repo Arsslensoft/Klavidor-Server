@@ -90,7 +90,8 @@ impl Session {
         let key: Zeroizing<[u8; KIT_KEY_LEN]> =
             recovery_kit::rebuild_key(&parsed).map_err(|_| Error::Invalid)?;
         let root = recovery_kit::open(&key, kit_id, wrapped, account, key_version)?;
-        self.insert(Slot::Root(Zeroizing::new(*root.as_bytes())))
+        let root = Zeroizing::new(*root.as_bytes());
+        self.insert(Slot::Root(root, Some(key_version)))
     }
 }
 

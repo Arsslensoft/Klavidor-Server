@@ -47,6 +47,7 @@ pub(crate) mod sends;
 pub(crate) mod server_meta;
 pub(crate) mod settings;
 pub(crate) mod sign_in_log;
+pub(crate) mod sign_in_starts;
 pub(crate) mod signed_manifests;
 pub(crate) mod signed_writes;
 pub(crate) mod space_chain;

@@ -126,7 +126,10 @@ where
         self.sessions
             .start_sso_session(challenge.sso.as_ref(), user.id, &device)
             .await?;
-        let tokens = self.sessions.issue(&user, &device, jkt, None).await?;
+        let tokens = self
+            .sessions
+            .issue_after_second_step(&user, &device, jkt, challenge.approval)
+            .await?;
         self.sessions
             .record("auth.sign_in", user.id, Some(device.id))
             .await;

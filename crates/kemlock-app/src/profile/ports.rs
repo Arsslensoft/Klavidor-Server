@@ -4,7 +4,7 @@
 //! in-memory fake.
 
 use crate::ports::StoreError;
-use kemlock_domain::{EmailChange, User, UserId, UserResilience};
+use kemlock_domain::{CopyChange, EmailChange, User, UserId, UserResilience};
 use std::future::Future;
 
 pub trait ProfileRepo: Send + Sync {
@@ -66,12 +66,14 @@ pub trait ProfileRepo: Send + Sync {
     /// Like [`replace_credentials`](Self::replace_credentials), and writes `resilience`'s
     /// credential versions (`opaque_epoch`, `auth_protocol_version`, `secret_key_version`) in the
     /// same statement and transaction, without touching `allow_web_vault`. Any pending change of
-    /// address is dropped in the same transaction.
+    /// address is dropped, and `copy` applied to the sealed copy of the Secret Key, in the same
+    /// transaction.
     fn replace_credentials_and_resilience(
         &self,
         before: &User,
         after: &User,
         resilience: UserResilience,
+        copy: &CopyChange,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Re-keys the account's sign-in record under a new OPRF epoch: the same write as

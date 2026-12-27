@@ -1,122 +1,242 @@
 // The OPAQUE sign-in, start to unlocked vault. Pure of React so it can be tested with fakes.
 //
-// Secrets (the master key, optional 2SKD Secret Key handle, and OPAQUE's export key) live in the
-// closure only until the vault is open, then are overwritten. They are handles for the crypto
-// worker, not the keys themselves.
+// Secrets (the master key, the Secret Key's handle, and OPAQUE's export key) live in the closure
+// only until the vault is open, then are overwritten. They are handles for the crypto worker, not
+// the keys themselves.
+//
+// Whether an account's password goes with a Secret Key is decided here, by what this browser holds
+// or was given, never by what the server answers.
 import { type Api, tokensFromResponse } from '@/api/client';
 import { NetworkError, isApiError } from '@/api/errors';
 import type { SecurityKeyStepApi } from '@/api/passkeys';
 import type { DeviceDto, TokenResponse } from '@/api/types';
 import type { Session } from '@/app/session';
+import { type SecretKeyStore, secretKeys as browserSecretKeys } from '@/features/secretKey/store';
+import { readSecretKeyInput } from '@/features/secretKey/text';
 import type { CryptoPort, OpaqueState } from '@/crypto-port';
 import { decodeB64, encodeB64, wipe } from '@/lib/b64url';
 import { type DeviceAccount, rememberDeviceId } from '@/lib/device';
 import { CredentialsError, SecretKeyInvalidError, SecretKeyRequiredError, WrongCodeError } from '@/lib/errors';
 import { PasskeyError, SecurityKeyRejectedError, assertWithPasskey } from '@/lib/passkey';
+import { unsureNotes } from '@/lib/unsureNotes';
 
 export type PasswordKeyCrypto = Pick<CryptoPort, 'masterKey'> &
   Partial<
-    Pick<CryptoPort, 'release' | 'secretKeyCheck' | 'secretKeyImport' | 'derive2skdAuthSecret'>
+    Pick<CryptoPort, 'release' | 'secretKeyV2Check' | 'secretKeyV2Import' | 'derive2skdAuthSecretV3'>
   >;
 
-export type PreloginApi = Pick<Api, 'prelogin'> & Partial<Pick<Api, 'preloginInfo'>>;
+export type PreloginApi = Pick<Api, 'prelogin'>;
 
 export interface DerivedPasswordKeys {
   /** The Argon2id master / password key handle. */
   passwordKey: Uint8Array;
-  /** What OPAQUE runs with: `passwordKey` for v1, or the 2SKD auth secret handle for v2. */
+  /** What OPAQUE runs with: `passwordKey`, or the secret derived from it and the Secret Key. */
   opaqueKey: Uint8Array;
-  /** The imported Secret Key handle when 2SKD is active; undefined for v1. */
+  /** The imported Secret Key's handle, when one is used. */
   secretKey?: Uint8Array;
 }
 
+type KdfParameters = { memoryKib: number; iterations: number; parallelism: number; salt: Uint8Array };
+
+/** A mistyped key fails here, before the password is stretched. */
+async function checkSecretKey(crypto: PasswordKeyCrypto, secretKey: string | undefined): Promise<void> {
+  if (secretKey === undefined) return;
+  const check = await crypto.secretKeyV2Check?.(secretKey);
+  if (check?.problem) throw new SecretKeyInvalidError(check.problem);
+}
+
+/** The OPAQUE secret of a password key and a Secret Key's text. The password key is the caller's. */
+async function withSecretKey(
+  crypto: PasswordKeyCrypto,
+  passwordKey: Uint8Array,
+  secretKey: string,
+  salt: Uint8Array,
+): Promise<{ opaqueKey: Uint8Array; secretKey: Uint8Array }> {
+  if (!crypto.secretKeyV2Import || !crypto.derive2skdAuthSecretV3) {
+    throw new Error('the Secret Key crypto is unavailable');
+  }
+  const handle = await crypto.secretKeyV2Import(secretKey);
+  try {
+    return { opaqueKey: await crypto.derive2skdAuthSecretV3(passwordKey, handle, salt), secretKey: handle };
+  } catch (error) {
+    void crypto.release?.(handle.slice()).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
- * Derives the Argon2id password key and, for a 2SKD account (`secretKeyVersion >= 1` or a typed
- * Secret Key), validates, imports and derives the 2SKD OPAQUE authentication secret in the worker.
- * Releases every handle it created if any step fails.
+ * Derives the password key and, with a Secret Key, the OPAQUE secret of the two. Releases every
+ * handle it created if any step fails.
  */
 export async function derivePasswordAuthKeys(
   crypto: PasswordKeyCrypto,
   password: string,
-  kdf: { memoryKib: number; iterations: number; parallelism: number; salt: Uint8Array },
-  options: { secretKeyVersion?: number; secretKey?: string } = {},
+  kdf: KdfParameters,
+  secretKey?: string,
 ): Promise<DerivedPasswordKeys> {
-  const skVersion = options.secretKeyVersion ?? 0;
-  const trimmedSk = options.secretKey?.trim() ?? '';
-
-  if (skVersion >= 1 && trimmedSk === '') {
-    throw new SecretKeyRequiredError();
+  await checkSecretKey(crypto, secretKey);
+  const passwordKey = await crypto.masterKey(password.normalize('NFC'), kdf);
+  if (secretKey === undefined) return { passwordKey, opaqueKey: passwordKey };
+  try {
+    return { passwordKey, ...(await withSecretKey(crypto, passwordKey, secretKey, kdf.salt)) };
+  } catch (error) {
+    void crypto.release?.(passwordKey.slice()).catch(() => undefined);
+    throw error;
   }
+}
 
-  if (skVersion >= 1 || trimmedSk !== '') {
-    if (crypto.secretKeyCheck) {
-      const check = await crypto.secretKeyCheck(trimmedSk);
-      if (check.problem) throw new SecretKeyInvalidError(check.problem);
-    }
-    if (!crypto.secretKeyImport || !crypto.derive2skdAuthSecret) {
-      throw new Error('2SKD crypto is unavailable');
-    }
-    const skHandle = await crypto.secretKeyImport(trimmedSk);
-    let pwKey: Uint8Array | undefined;
-    let derived: Uint8Array | undefined;
-    try {
-      pwKey = await crypto.masterKey(password.normalize('NFC'), kdf);
-      derived = await crypto.derive2skdAuthSecret(pwKey, skHandle, kdf.salt);
-    } catch (err) {
-      if (derived) void crypto.release?.(derived.slice()).catch(() => undefined);
-      if (pwKey) void crypto.release?.(pwKey.slice()).catch(() => undefined);
-      void crypto.release?.(skHandle.slice()).catch(() => undefined);
-      throw err;
-    }
-    return { passwordKey: pwKey, opaqueKey: derived, secretKey: skHandle };
-  }
+/** Where the Secret Key that is tried came from. */
+export type TriedKey = 'none' | 'held' | 'typed';
 
-  const key = await crypto.masterKey(password.normalize('NFC'), kdf);
-  return { passwordKey: key, opaqueKey: key };
+/**
+ * What to try for an address, in order; `undefined` stands for the password alone. A key that was
+ * typed is the one tried. Otherwise the keys this browser holds: the password alone only while no
+ * key has opened this account here and none may be in use.
+ */
+export async function secretKeyCandidates(
+  keys: SecretKeyStore,
+  email: string,
+  typed?: string,
+): Promise<{ from: TriedKey; candidates: Array<string | undefined> }> {
+  const given = typed?.trim() ?? '';
+  if (given !== '') return { from: 'typed', candidates: [readSecretKeyInput(given).key] };
+  const held = await keys.find(email);
+  const candidates: Array<string | undefined> = [
+    ...new Set(
+      [held.current, held.pending, held.carried, ...(held.earlier ?? [])].filter((key): key is string => key !== undefined),
+    ),
+  ];
+  const from: TriedKey = candidates.length > 0 ? 'held' : 'none';
+  if (candidates.length === 0 && !held.used) candidates.push(undefined);
+  return { from, candidates };
+}
+
+interface PasswordDeps {
+  api: PreloginApi;
+  crypto: PasswordKeyCrypto;
+  /** The Secret Keys this browser holds. */
+  secretKeys?: SecretKeyStore;
+}
+
+const kdfOf = (dto: Awaited<ReturnType<Api['prelogin']>>): KdfParameters => ({
+  memoryKib: dto.memoryKib,
+  iterations: dto.iterations,
+  parallelism: dto.parallelism,
+  salt: decodeB64(dto.salt),
+});
+
+/** A password the server's record answered to: the login's last message, not sent yet. */
+export interface PasswordLogin {
+  loginState: string;
+  finalization: Uint8Array;
+  /** The handle is the caller's to use or release, as are those of `keys`. */
+  exportKey: Uint8Array;
+  keys: DerivedPasswordKeys;
+  /** The Secret Key's text that answered; none for the password alone. */
+  secretKey?: string;
+}
+
+export type PasswordLoginDeps = PasswordDeps & {
+  api: PreloginApi & Pick<Api, 'opaqueStart'>;
+  crypto: PasswordKeyCrypto & Pick<CryptoPort, 'opaqueLoginStart' | 'opaqueLoginFinish'>;
+};
+
+export interface PasswordLoginOptions {
+  /**
+   * The password alone, where nothing here says for certain that the account has a key: `only` when
+   * the person says it has none, `also` after the keys held, to give such an account its key.
+   */
+  withoutKey?: 'only' | 'also';
+  /** "This is a shared computer", applied once the password proved right. */
+  shared?: boolean;
 }
 
 /**
- * Reads the account's KDF settings and `secretKeyVersion` via prelogin and derives the password
- * key and OPAQUE authentication secret with {@link derivePasswordAuthKeys}.
+ * Runs OPAQUE for a typed password up to its last message, with the Secret Key that the server's
+ * record answers to. A wrong one fails here, in the client: the server's proof doesn't check out.
+ * The key that did is kept; with no key left to try the password, or the key, is wrong.
  */
-export async function preloginPasswordAuthKeys(
-  deps: { api: PreloginApi; crypto: PasswordKeyCrypto },
+export async function passwordLogin(
+  deps: PasswordLoginDeps,
   email: string,
   password: string,
-  secretKey?: string,
-): Promise<DerivedPasswordKeys> {
-  const pre = deps.api.preloginInfo
-    ? await deps.api.preloginInfo(email)
-    : { kdf: await deps.api.prelogin(email), secretKeyVersion: 0 };
-  const dto = pre.kdf;
-  return derivePasswordAuthKeys(
-    deps.crypto,
-    password,
-    {
-      memoryKib: dto.memoryKib,
-      iterations: dto.iterations,
-      parallelism: dto.parallelism,
-      salt: decodeB64(dto.salt),
-    },
-    {
-      ...(pre.secretKeyVersion !== undefined ? { secretKeyVersion: pre.secretKeyVersion } : {}),
-      ...(secretKey !== undefined ? { secretKey } : {}),
-    },
-  );
+  typed?: string,
+  options: PasswordLoginOptions = {},
+): Promise<PasswordLogin> {
+  const store = deps.secretKeys ?? browserSecretKeys;
+  const dto = await deps.api.prelogin(email);
+  const kdf = kdfOf(dto);
+  let { from, candidates } = await secretKeyCandidates(store, email, typed);
+  if (options.withoutKey && (await store.find(email)).mayBeWithout) {
+    if (options.withoutKey === 'only') [from, candidates] = ['none', [undefined]];
+    else if (!candidates.includes(undefined)) candidates = [...candidates, undefined];
+  }
+  if (candidates.length === 0) throw new SecretKeyRequiredError();
+  if (from === 'typed') await checkSecretKey(deps.crypto, candidates[0]);
+  const drop = (handle: Uint8Array | OpaqueState | undefined) => {
+    if (handle === undefined) return;
+    void deps.crypto.release?.(handle instanceof Uint8Array ? handle.slice() : handle).catch(() => undefined);
+  };
+  const passwordKey = await deps.crypto.masterKey(password.normalize('NFC'), kdf);
+  let spent = false;
+  try {
+    for (const candidate of candidates) {
+      const two = candidate === undefined ? undefined : await withSecretKey(deps.crypto, passwordKey, candidate, kdf.salt);
+      const opaqueKey = two?.opaqueKey ?? passwordKey;
+      let state: OpaqueState | undefined;
+      try {
+        const first = await deps.crypto.opaqueLoginStart(opaqueKey);
+        state = first.state;
+        const started = await deps.api.opaqueStart({ email, request: encodeB64(first.request) });
+        // A wrong password fails here before anything more is sent. An unknown email fails the same way.
+        const last = await deps.crypto
+          .opaqueLoginFinish(first.state, opaqueKey, decodeB64(started.response))
+          .catch(() => undefined);
+        if (!last) continue;
+        state = undefined;
+        if (options.shared !== undefined) await store.setShared(email, options.shared);
+        if (candidate === undefined) await store.settle(email);
+        else {
+          const held = await store.find(email);
+          if (candidate === held.pending || held.earlier?.includes(candidate)) unsureNotes.proven(email);
+          await store.confirm(email, candidate);
+        }
+        spent = true;
+        return {
+          loginState: started.loginState,
+          finalization: last.finalization,
+          exportKey: last.exportKey,
+          keys: { passwordKey, opaqueKey, ...(two ? { secretKey: two.secretKey } : {}) },
+          ...(candidate !== undefined ? { secretKey: candidate } : {}),
+        };
+      } finally {
+        drop(state);
+        if (!spent) {
+          drop(two?.opaqueKey);
+          drop(two?.secretKey);
+        }
+      }
+    }
+    throw new CredentialsError(from);
+  } finally {
+    if (!spent) drop(passwordKey);
+  }
 }
 
 export interface SignInDeps {
   api: Pick<Api, 'prelogin' | 'opaqueStart' | 'opaqueFinish' | 'twoFactor' | 'accountKeys'> &
-    Partial<Pick<Api, 'preloginInfo' | 'sendEmailStep' | 'emailStep' | 'recoveryStep'>>;
+    Partial<Pick<Api, 'sendEmailStep' | 'emailStep' | 'recoveryStep'>>;
+  /** The Secret Keys this browser holds; the browser's own store by default. */
+  secretKeys?: SecretKeyStore;
   crypto: Pick<CryptoPort, 'masterKey' | 'opaqueLoginStart' | 'opaqueLoginFinish' | 'unlock'> &
     Partial<
       Pick<
         CryptoPort,
         | 'release'
-        | 'secretKeyCheck'
-        | 'secretKeyImport'
-        | 'derive2skdAuthSecret'
-        | 'unlockV2'
+        | 'secretKeyV2Check'
+        | 'secretKeyV2Import'
+        | 'derive2skdAuthSecretV3'
+        | 'unlockV3'
       >
     >;
   /** The security key as a second step. */
@@ -174,6 +294,8 @@ export function createSignIn(deps: SignInDeps) {
   let wrappedRootKey: Uint8Array | undefined;
   let sealedPrivateKeys: Uint8Array | undefined;
   let challenge: string | undefined;
+  /** A Secret Key proved right for a sign-in that has not become a session. */
+  let keyKept = false;
 
   function releaseHandle(handle: Uint8Array | OpaqueState | undefined): void {
     if (handle === undefined) return;
@@ -221,8 +343,8 @@ export function createSignIn(deps: SignInDeps) {
         ...(sealed ? { sealedPrivateKeys: sealed } : {}),
       };
       if (secretKeyHandle) {
-        if (!deps.crypto.unlockV2) throw new Error('2SKD unlock is unavailable');
-        await deps.crypto.unlockV2(
+        if (!deps.crypto.unlockV3) throw new Error('the Secret Key crypto is unavailable');
+        await deps.crypto.unlockV3(
           tokens.userId,
           wrapped,
           masterKey,
@@ -233,10 +355,11 @@ export function createSignIn(deps: SignInDeps) {
       } else {
         await deps.crypto.unlock(tokens.userId, wrapped, masterKey, exportKey, opts);
       }
-      // `unlock` / `unlockV2` consumed masterKey and exportKey in the worker on success; wipe their
+      // `unlock` / `unlockV3` consumed masterKey and exportKey in the worker on success; wipe their
       // JS handles and clear them before `forget()` so they are not released twice.
       wipe(masterKey, exportKey);
       masterKey = exportKey = undefined;
+      keyKept = false;
     } catch (error) {
       deps.session.end();
       throw error;
@@ -245,6 +368,22 @@ export function createSignIn(deps: SignInDeps) {
     }
     deps.session.unlocked();
     return { status: 'signed-in', admin: tokens.admin };
+  }
+
+  /** Sends the login's last message: signed in, or asked for a second step. */
+  async function finish(loginStateBlob: string, finalization: Uint8Array): Promise<SignInStatus> {
+    const result = await deps.api.opaqueFinish({
+      email,
+      loginState: loginStateBlob,
+      finalization: encodeB64(finalization),
+      device: deps.device({ email }),
+    });
+    if (result.status === 'signed_in' && result.tokens) return await unlock(result.tokens);
+    if (result.status === 'two_factor_required' && result.challenge) {
+      challenge = result.challenge;
+      return { status: 'second-step', methods: result.methods ?? ['totp'] };
+    }
+    throw new Error('the server answered the sign-in with something unexpected');
   }
 
   /**
@@ -282,18 +421,7 @@ export function createSignIn(deps: SignInDeps) {
         });
       loginState = undefined;
       exportKey = last.exportKey;
-      const result = await deps.api.opaqueFinish({
-        email: address,
-        loginState: started.loginState,
-        finalization: encodeB64(last.finalization),
-        device: deps.device({ email }),
-      });
-      if (result.status === 'signed_in' && result.tokens) return await unlock(result.tokens);
-      if (result.status === 'two_factor_required' && result.challenge) {
-        challenge = result.challenge;
-        return { status: 'second-step', methods: result.methods ?? ['totp'] };
-      }
-      throw new Error('the server answered the sign-in with something unexpected');
+      return await finish(started.loginState, last.finalization);
     } catch (error) {
       if (!challenge) forget();
       throw error;
@@ -301,16 +429,36 @@ export function createSignIn(deps: SignInDeps) {
   }
 
   return {
-    /** Password sign-in: the server's KDF settings, optional 2SKD (`sk1`), then OPAQUE. */
-    async password(address: string, password: string, secretKey?: string): Promise<SignInStatus> {
-      const derived = await preloginPasswordAuthKeys(deps, address, password, secretKey);
-      if (derived.secretKey) {
-        return start(address, derived.passwordKey, undefined, undefined, {
-          opaqueKey: derived.opaqueKey,
-          secretKey: derived.secretKey,
-        });
+    /**
+     * Password sign-in: the server's KDF settings, the Secret Key typed or held here, then OPAQUE.
+     * `shared` says the computer is a shared one, on which the key is not kept; `withoutKey` that
+     * the person says the account has none.
+     */
+    async password(
+      address: string,
+      password: string,
+      secretKey?: string,
+      options: { shared?: boolean; withoutKey?: boolean } = {},
+    ): Promise<SignInStatus> {
+      forget();
+      const login = await passwordLogin(deps, address, password, secretKey, {
+        ...(options.shared !== undefined ? { shared: options.shared } : {}),
+        ...(options.withoutKey ? { withoutKey: 'only' as const } : {}),
+      });
+      email = address;
+      keyKept = login.secretKey !== undefined;
+      masterKey = login.keys.passwordKey;
+      if (login.keys.secretKey) {
+        authKey = login.keys.opaqueKey;
+        secretKeyHandle = login.keys.secretKey;
       }
-      return start(address, derived.passwordKey);
+      exportKey = login.exportKey;
+      try {
+        return await finish(login.loginState, login.finalization);
+      } catch (error) {
+        if (!challenge) forget();
+        throw error;
+      }
     },
     start,
     /** The second step, with the challenge the first one returned. */
@@ -360,7 +508,15 @@ export function createSignIn(deps: SignInDeps) {
       }
     },
     /** Gives up on a sign-in that stopped at its second step. */
-    abandon: forget,
+    abandon(): void {
+      // No session began, so none will end and drop the Secret Key this page holds: on a shared
+      // computer the next person in this tab would need none.
+      if (keyKept && deps.session.getState().status === 'signed-out') {
+        keyKept = false;
+        void (deps.secretKeys ?? browserSecretKeys).signedOut();
+      }
+      forget();
+    },
   };
 }
 

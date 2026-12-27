@@ -1,9 +1,11 @@
 import { useEffect, useRef } from 'react';
 import type { WebauthnProof } from '@/api/twoStep';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { TextInput } from './controls';
-import { useProofMail, useProofSecretKey } from './proofMail';
+import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
+import { useProofEmail, useProofMail, useProofSecretKey } from './proofMail';
 
 /** Asks for a security key or passkey and returns its answer; undefined when it was not given. */
 export type KeyProof = () => Promise<WebauthnProof | undefined>;
@@ -90,6 +92,7 @@ export function ProofInput<V extends UiProof>(props: ProofInputProps<V>) {
   const t = useT();
   const mail = useProofMail();
   const contextSecretKey = useProofSecretKey();
+  const email = useProofEmail();
   const { keyProof, busy = false, required = true, label, keyOnly = false, passwordOnly = false } = props;
   const password = props.masterPassword === true;
   const needsSecretKey = props.secretKey ?? contextSecretKey;
@@ -158,15 +161,18 @@ export function ProofInput<V extends UiProof>(props: ProofInputProps<V>) {
           placeholder={t('ph.masterPassword')}
         />
         {needsSecretKey ? (
-          <TextInput
-            label={t('password.secretKeyLabel')}
-            hint={t('password.secretKeyHint')}
-            value={value.secretKey ?? ''}
-            onChange={(secretKey) => onChange({ masterPassword: value.masterPassword, secretKey })}
-            mono
-            required={required}
-            placeholder={t('ph.secretKey')}
-          />
+          <>
+            <TextInput
+              label={t('password.secretKeyLabel')}
+              hint={t('password.secretKeyHint')}
+              value={value.secretKey ?? ''}
+              onChange={(secretKey) => onChange({ masterPassword: value.masterPassword, secretKey })}
+              mono
+              required={required}
+              placeholder={t('ph.secretKey')}
+            />
+            <SharedComputerCheck email={email} />
+          </>
         ) : null}
         <div className="actions">
           {useCodeButton}

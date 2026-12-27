@@ -66,6 +66,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "replicaCount > 1 needs persistence.enabled=false: one ReadWriteOnce volume can't be shared; the database is PostgreSQL and attachments are in S3" }}
 {{- end }}
 {{- end }}
+{{- if .Values.serverKey.existingSecret }}
+{{- range .Values.extraEnv }}
+{{- if has (toString .name) (list "KEMLOCK_SERVER_KEY" "KEMLOCK_SERVER_KEY_FILE") }}
+{{- fail "serverKey.existingSecret already gives the server its key: remove KEMLOCK_SERVER_KEY and KEMLOCK_SERVER_KEY_FILE from extraEnv" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $strategy := .Values.strategy | default (dict "type" "Recreate") }}
+{{- if and .Values.persistence.enabled (ne (toString $strategy.type) "Recreate") }}
+{{- fail "persistence.enabled=true needs strategy.type=Recreate: a new pod beside the old one would write to the same volume" }}
+{{- end }}
 {{- if and (eq .Values.database.type "sqlite") (not .Values.persistence.enabled) }}
 {{- fail "database.type=sqlite needs persistence.enabled=true: the database file lives in /data" }}
 {{- end }}
@@ -73,7 +84,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if not .Values.persistence.enabled }}
 {{- $keyInEnv := false }}
 {{- range .Values.extraEnv }}
-{{- if eq (toString .name) "KEMLOCK_SERVER_KEY" }}
+{{- if has (toString .name) (list "KEMLOCK_SERVER_KEY" "KEMLOCK_SERVER_KEY_FILE") }}
 {{- $keyInEnv = true }}
 {{- end }}
 {{- end }}

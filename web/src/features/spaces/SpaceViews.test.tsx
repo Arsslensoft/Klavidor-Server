@@ -2,6 +2,7 @@ import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { renderWithIntl } from '@/test/render';
+import { typeGroups } from '@/test/type-groups';
 import { NO_CHAIN } from '@/test/fake-space-crypto';
 import { INFRA, LEE, ME, OPS, THEO, detail, member, memberView, spaceView } from './fixtures';
 import type { ChainView } from '@/crypto/types';
@@ -234,14 +235,11 @@ describe('SpaceDetailView', () => {
         fingerprint: { text: '12345 67890 11111 22222 33333 44444 55555 66666 77777 88888 99999 00000', bytes: new Uint8Array(64), consistent: true },
       },
     });
-    expect(screen.getByLabelText("Fingerprint of Theo Grant's keys")).toHaveTextContent('12345 67890');
-    // Not pressed blindly: the last group has to be typed first, a wrong one does not open it.
+    expect(screen.getByLabelText("Fingerprint of Theo Grant's keys")).toHaveTextContent('•••••');
+    // Not pressed blindly: the hidden groups have to be typed first.
     const user = userEvent.setup();
     expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
-    await user.type(screen.getByLabelText(/Type the last group of digits/), '12345');
-    expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
-    await user.clear(screen.getByLabelText(/Type the last group of digits/));
-    await user.type(screen.getByLabelText(/Type the last group of digits/), '00000');
+    await typeGroups(user, '12345 67890 11111 22222 33333 44444 55555 66666 77777 88888 99999 00000');
     await user.click(screen.getByRole('button', { name: 'It matches' }));
     expect(props.actions.confirm).toHaveBeenCalledOnce();
   });
@@ -645,13 +643,14 @@ describe('SpaceDetailView', () => {
       }),
       actions: { ...actions(), acceptFirstContact: accept },
     });
-    // The last group is left out: only Sam can say it.
-    expect(screen.getByLabelText("Fingerprint of Sam Rivera's keys")).toHaveTextContent('12345 ?????');
+    // The hidden groups are left out: only Sam can say them.
+    expect(screen.getByLabelText("Fingerprint of Sam Rivera's keys")).toHaveTextContent('••••• •••••');
     const user = userEvent.setup();
     expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
-    await user.type(screen.getByLabelText(/Type the last group of digits/), '67890');
+    await typeGroups(user, '12345 67890');
     await user.click(screen.getByRole('button', { name: 'It matches' }));
-    expect(accept).toHaveBeenCalledOnce();
+    // What was compared goes with it, so nothing else is accepted in its place.
+    expect(accept).toHaveBeenCalledExactlyOnceWith('12345 67890');
     expect(props.actions.confirm).not.toHaveBeenCalled();
   });
 
@@ -675,7 +674,7 @@ describe('SpaceDetailView', () => {
     await userEvent.setup().selectOptions(screen.getByLabelText('Owner to compare with'), ME);
     expect(screen.getByRole('option', { name: 'Owner 1' })).toBeInTheDocument();
     expect(screen.getByText(/Ask whoever sent the invitation who owns this space/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Fingerprint of Owner 1's keys")).toHaveTextContent('55555 ?????');
+    expect(screen.getByLabelText("Fingerprint of Owner 1's keys")).toHaveTextContent('••••• •••••');
   });
 
   it('tells someone invited who invited them, only where the chain names the same account', () => {
@@ -730,10 +729,50 @@ describe('SpaceDetailView', () => {
     // Nothing to compare, so nothing to confirm, until an owner is picked.
     expect(screen.getByRole('button', { name: 'It matches' })).toBeDisabled();
     await userEvent.setup().selectOptions(screen.getByLabelText('Owner to compare with'), ME);
-    expect(screen.getByText('55555 ?????')).toBeInTheDocument();
-    await userEvent.setup().type(screen.getByLabelText(/Type the last group of digits/), '44444');
+    expect(screen.getByText('••••• •••••')).toBeInTheDocument();
+    await typeGroups(userEvent.setup(), '55555 44444');
     await userEvent.setup().click(screen.getByRole('button', { name: 'It matches' }));
     expect(accept).toHaveBeenCalledOnce();
+  });
+
+  it('says who else was in a space, and offers no way on where others own it', () => {
+    view({
+      detail: detail({
+        view: spaceView({ me: member(THEO) }),
+        members: [memberView(THEO, '', {})],
+        readable: false,
+        name: null,
+        trust: {
+          kind: 'first-contact',
+          view: { ...NO_CHAIN, chained: true, trusted: false, firstContact: { kind: 'pick', owners: [], others: [ME] } },
+        },
+      }),
+    });
+    expect(screen.getByText(/or were added to it: someone not in the member list/)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(ME);
+    expect(screen.queryByRole('button', { name: 'Open it without comparing' })).not.toBeInTheDocument();
+  });
+
+  it('lets the only owner go on with nobody to compare with, showing who else was listed', async () => {
+    const accept = vi.fn();
+    view({
+      detail: detail({
+        view: spaceView({ me: member(ME, { role: 'owner' }) }),
+        members: [],
+        readable: false,
+        name: null,
+        trust: {
+          kind: 'first-contact',
+          view: { ...NO_CHAIN, chained: true, trusted: false, firstContact: { kind: 'pick', owners: [], others: [LEE] } },
+        },
+      }),
+      actions: { ...actions(), acceptFirstContact: accept },
+    });
+    expect(screen.getByText(/or were added to it: someone not in the member list/)).toBeInTheDocument();
+    // No numbers are compared here, so nothing is said of different ones.
+    expect(document.body).not.toHaveTextContent('Different numbers');
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Open it without comparing' }));
+    expect(accept).toHaveBeenCalledWith();
   });
 });
 

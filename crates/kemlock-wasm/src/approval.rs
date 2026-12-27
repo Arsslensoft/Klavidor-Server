@@ -63,7 +63,7 @@ impl Session {
             return Err(Error::Invalid);
         }
         root.copy_from_slice(&plain);
-        self.insert(Slot::Root(root))
+        self.insert(Slot::Root(root, None))
     }
 }
 

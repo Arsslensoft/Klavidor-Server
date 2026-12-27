@@ -6,12 +6,15 @@
 // It asks only for what the account has (stepUpMethods.ts): the code field when the authenticator
 // app is on, a passkey or security key when there is one and the browser has WebAuthn (the server
 // takes both on the passkey route). With no app, the browser's prompt opens at once. The master
-// password (`step-up/password/*`, stepUpPassword.ts) is always a choice, and the field shown when
-// there is neither: a mailed code is not taken here.
+// password (`step-up/password/*`, stepUpPassword.ts) is a choice where the account has no app,
+// passkey or security key, or an older server takes it anyway (`passwordStepUp`), and the field
+// shown when there is neither: a mailed code is not taken here.
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import type { AdminApi } from '@/api/admin';
+import { session } from '@/app/services';
 import { isApiError } from '@/api/errors';
+import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
 import { useT } from '@/i18n';
 import { CredentialsError, type Described, SecretKeyRequiredError } from '@/lib/errors';
 import { PasskeyError, assertWithPasskey, passkeysAvailable } from '@/lib/passkey';
@@ -55,6 +58,7 @@ export function ReauthDialogView({
   onPasskey,
   onPassword,
   askSecretKey,
+  secretKeyOptional,
   onCancel,
 }: {
   isOpen: boolean;
@@ -72,6 +76,8 @@ export function ReauthDialogView({
   onPassword?: ((password: string, secretKey?: string) => void) | undefined;
   /** Whether the account's Secret Key is needed beside the password. */
   askSecretKey?: boolean;
+  /** The box is offered beside a key this browser holds, and may stay empty. */
+  secretKeyOptional?: boolean;
   onCancel: () => void;
 }) {
   const t = useT();
@@ -89,7 +95,7 @@ export function ReauthDialogView({
   const passwordShown = !loading && Boolean(onPassword) && (chosePassword || (!codeOffered && !onPasskey));
   const codeShown = !loading && codeOffered && !passwordShown;
   const valid = passwordShown
-    ? password !== '' && (!askSecretKey || secretKey.trim() !== '')
+    ? password !== '' && (!askSecretKey || Boolean(secretKeyOptional) || secretKey.trim() !== '')
     : codeShown && /^\d{6}$/.test(normaliseCode(code));
   const body = loading
     ? 'admin.reauth.loading'
@@ -119,7 +125,7 @@ export function ReauthDialogView({
             onSubmit={(event) => {
               event.preventDefault();
               if (!valid || pending) return;
-              if (passwordShown) onPassword?.(password, askSecretKey ? secretKey : undefined);
+              if (passwordShown) onPassword?.(password, askSecretKey && secretKey.trim() !== '' ? secretKey : undefined);
               else onSubmit(normaliseCode(code));
             }}
           >
@@ -153,6 +159,7 @@ export function ReauthDialogView({
                     placeholder={t('ph.secretKey')}
                   />
                 ) : null}
+                {askSecretKey ? <SharedComputerCheck email={session.getState().email ?? ''} /> : null}
               </>
             ) : null}
             {codeShown ? (
@@ -202,11 +209,12 @@ export function ReauthDialogView({
  * The words for a passkey that did not answer; anything else is described as everywhere else.
  * With no code to fall back on, the words do not point at one.
  */
-function describePasskeyError(error: unknown, codeOffered: boolean): Described {
+function describePasskeyError(error: unknown, codeOffered: boolean, passwordOffered: boolean): Described {
   if (error instanceof PasskeyError) {
     const cancelled = error.reason === 'cancelled';
     if (codeOffered) return { id: cancelled ? 'admin.reauth.passkeyCancelled' : 'admin.reauth.passkeyUnavailable' };
-    return { id: cancelled ? 'admin.reauth.passkeyCancelledOnly' : 'admin.reauth.passkeyUnavailableOnly' };
+    if (cancelled) return { id: 'admin.reauth.passkeyCancelledOnly' };
+    return { id: passwordOffered ? 'admin.reauth.passkeyUnavailableOnly' : 'admin.reauth.passkeyUnavailableNoPassword' };
   }
   return describeAdminError(error);
 }
@@ -251,6 +259,7 @@ export function useReauth(
   const [error, setError] = useState<Described>();
   const [ways, setWays] = useState<StepUpMethods>();
   const [askSecretKey, setAskSecretKey] = useState(false);
+  const [secretKeyOptional, setSecretKeyOptional] = useState(false);
   const waiters = useRef<Waiter[]>([]);
 
   const granted = useCallback((result: { token: string; expiresAt: number }) => {
@@ -264,7 +273,7 @@ export function useReauth(
   const canPasskey = Boolean(api.stepUpPasskeyOptions && api.stepUpPasskeyFinish && passkey.available());
 
   const askPasskey = useCallback(
-    (codeOffered: boolean) => {
+    (codeOffered: boolean, passwordOffered: boolean) => {
       const { stepUpPasskeyOptions, stepUpPasskeyFinish } = api;
       if (!stepUpPasskeyOptions || !stepUpPasskeyFinish) return;
       setPending(true);
@@ -272,7 +281,7 @@ export function useReauth(
       stepUpPasskeyOptions()
         .then(async ({ options, challenge }) => stepUpPasskeyFinish(challenge, await passkey.assert(options)))
         .then(granted)
-        .catch((caught: unknown) => setError(describePasskeyError(caught, codeOffered)))
+        .catch((caught: unknown) => setError(describePasskeyError(caught, codeOffered, passwordOffered)))
         .finally(() => setPending(false));
     },
     [api, passkey, granted],
@@ -287,6 +296,7 @@ export function useReauth(
         setError(undefined);
         setWays(undefined);
         setAskSecretKey(false);
+        setSecretKeyOptional(false);
         setOpen(true);
         methods()
           // If the lookup fails, offer both rather than nothing; the server still decides.
@@ -295,7 +305,8 @@ export function useReauth(
             if (waiters.current.length === 0) return;
             setWays(found);
             // A passkey is the only way: open the browser's prompt instead of making them press for it.
-            if ((found.passkey || found.securityKey) && !found.totp && canPasskey) askPasskey(false);
+            const lone = (found.passkey || found.securityKey) && !found.totp && canPasskey;
+            if (lone) askPasskey(false, found.password !== false);
           });
       }),
     [methods, canPasskey, askPasskey],
@@ -316,8 +327,9 @@ export function useReauth(
 
   const codeOffered = ways?.totp ?? false;
   const { stepUpPasswordStart, stepUpPasswordFinish } = api;
+  const passwordOffered = ways?.password !== false;
   const onPassword =
-    stepUpPasswordStart && stepUpPasswordFinish
+    passwordOffered && stepUpPasswordStart && stepUpPasswordFinish
       ? (password: string, secretKey?: string) => {
           setPending(true);
           setError(undefined);
@@ -325,7 +337,16 @@ export function useReauth(
             .then(granted)
             .catch((caught: unknown) => {
               if (caught instanceof SecretKeyRequiredError) setAskSecretKey(true);
-              setError(caught instanceof CredentialsError ? { id: 'admin.reauth.wrongPassword' } : describeAdminError(caught));
+              // The key kept here may have been replaced on another device: another can be typed.
+              const replaced = caught instanceof CredentialsError && caught.tried === 'held';
+              if (replaced) {
+                setAskSecretKey(true);
+                setSecretKeyOptional(true);
+              }
+              // The account has a second step after all: the password is taken away as a choice.
+              if (isApiError(caught, 'step-up-needs-second-step')) setWays((found) => found && { ...found, password: false });
+              if (!(caught instanceof CredentialsError)) setError(describeAdminError(caught));
+              else setError({ id: replaced ? 'admin.reauth.wrongOrReplaced' : 'admin.reauth.wrongPassword' });
             })
             .finally(() => setPending(false));
         }
@@ -339,6 +360,7 @@ export function useReauth(
       code={codeOffered}
       onPassword={onPassword}
       askSecretKey={askSecretKey}
+      secretKeyOptional={secretKeyOptional}
       onCancel={() => {
         setOpen(false);
         const queued = waiters.current;
@@ -360,7 +382,7 @@ export function useReauth(
             : 'admin.reauth.securityKey'
           : 'admin.reauth.passkey'
       }
-      onPasskey={(ways?.passkey || ways?.securityKey) && canPasskey ? () => askPasskey(codeOffered) : undefined}
+      onPasskey={(ways?.passkey || ways?.securityKey) && canPasskey ? () => askPasskey(codeOffered, passwordOffered) : undefined}
     />
   );
 

@@ -7,9 +7,9 @@ use crate::ports::{StoreError, UserRepo};
 use crate::sso::error::SsoError;
 use crate::sso::model::{
     AuthorizationRequest, ClientConfig, CodeExchange, GroupAssignment, IdentityClaims,
-    LogoutClaims, SpaceRole, SsoIdentity, SsoSession, SsoSettings, VerifiedDomain,
+    LogoutClaims, RemovedIdentity, SpaceRole, SsoIdentity, SsoSession, SsoSettings, VerifiedDomain,
 };
-use kemlock_domain::{SpaceId, User, UserId};
+use kemlock_domain::{DeviceId, SpaceId, User, UserId};
 use std::future::Future;
 use time::OffsetDateTime;
 
@@ -55,6 +55,43 @@ pub trait SsoIdentityRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = Result<Vec<SsoIdentity>, StoreError>> + Send;
+    /// Removes one link of `user` with the sessions it recorded, remembers it as removed at `at`
+    /// (see [`SsoIdentityRepo::removed_identities`]), and says which devices it ends:
+    /// those it had signed in, and those their approval let in. A store that holds the devices
+    /// signs them out in the same step. `NotFound` when the account has no such link; `LastWayIn` when it is the only
+    /// way into the account: no other link, and no master password or passkey it may sign in with
+    /// (under Require SSO it may sign in with neither).
+    fn remove_identity(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, StoreError>> + Send;
+    /// The identities removed from the account and not allowed again, oldest removal first.
+    fn removed_identities(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<RemovedIdentity>, StoreError>> + Send;
+    /// Lets the removed identity link again, and no other of its provider until it has signed
+    /// in; its removal is forgotten then ([`record_sso_session`](Self::record_sso_session)).
+    /// `false` when it wasn't removed, or is allowed already.
+    fn allow_identity_again(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// The identity `subject` of `issuer`, which isn't linked, tried to sign in to the account.
+    /// `None` when the account allowed this identity again, or holds no removal of that provider;
+    /// else whether the owner is to be told, which is at most once a day.
+    fn removed_issuer_tried(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send;
     /// Records a sign-in: the time, and the email the provider gave this time.
     fn touch_identity(
         &self,

@@ -22,7 +22,8 @@ pub struct AuthConfig {
     /// How long a setup grant stays valid after the setup code is accepted.
     pub grant_ttl: Duration,
     pub item_limits: ItemLimits,
-    /// Whether new `/kem/v1/accounts/register/finish` sign-ups must enrol a `v2` Secret Key (2SKD).
+    /// Whether a new account and a first password need a client Secret Key. The server binary
+    /// always sets it; tests of accounts without one leave it off.
     pub require_2skd: bool,
     /// Whether browser web-vault sessions (`DeviceKind::KemlockWeb`) are permitted server-wide.
     pub allow_web_vault: bool,
@@ -31,6 +32,9 @@ pub struct AuthConfig {
     /// being refused (private windows and cleared storage would otherwise lock an account out of
     /// new devices). 0 is no limit.
     pub max_devices: usize,
+    /// How long after its sign-in a session can still be renewed, when there is a limit
+    /// (`max_session_days`).
+    pub max_session_age: Option<Duration>,
 }
 
 /// How many devices one account may have unless `KEMLOCK_MAX_DEVICES_PER_ACCOUNT` says otherwise.
@@ -48,6 +52,7 @@ impl Default for AuthConfig {
             item_limits: ItemLimits::default(),
             require_2skd: false,
             allow_web_vault: true,
+            max_session_age: None,
             max_devices: DEFAULT_MAX_DEVICES_PER_ACCOUNT,
         }
     }

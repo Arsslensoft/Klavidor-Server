@@ -26,7 +26,9 @@ pub mod upload;
 pub use access::{AccessSend, Accessed, SendDownload};
 pub use create::{CreateSend, CreateSendInput, UpdateSend, UpdateSendInput};
 pub use expire::PurgeSends;
-pub use manage::{DeleteSend, GetSend, ListSends};
+pub use manage::{
+    DeleteSend, GetSend, ListSends, MAX_SEND_PAGE, MAX_SEND_PAGE_BYTES, SEND_READ_BATCH, SendPage,
+};
 pub use ports::{NoSendPolicies, SendPolicies, SendRepo, SendRules, file_send_bytes};
 pub use upload::UploadSendFile;
 
@@ -37,7 +39,7 @@ use crate::platform::{Hasher, Platform};
 use crate::ports::{Event, EventLog, StoreError};
 use crate::quota::QuotaRefusal;
 use kemlock_domain::sends::{
-    PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendError, SendId, SendPassword, SendRecord,
+    PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendError, SendFormat, SendId, SendPassword, SendRecord,
     check_password_proof,
 };
 use subtle::ConstantTimeEq;
@@ -84,9 +86,12 @@ pub enum SendsError {
     Policy(&'static str),
     /// The Send has a password and none was given.
     #[error("this Send needs a password")]
-    PasswordRequired,
+    PasswordRequired(SendFormat),
     #[error("wrong password")]
-    WrongPassword,
+    WrongPassword(SendFormat),
+    /// A file Send's content is under the password too, so its password stays as it was made.
+    #[error("this file Send's password can't change")]
+    PasswordFixed,
     #[error("already exists")]
     Duplicate,
     /// The account replaced its keys after the client sealed this: it unlocks again and redoes it.
@@ -139,6 +144,7 @@ impl From<SendError> for SendsError {
         match e {
             SendError::Invalid(why) => SendsError::Invalid(why),
             SendError::TooLarge => SendsError::TooLarge,
+            SendError::PasswordFixed => SendsError::PasswordFixed,
         }
     }
 }
@@ -163,7 +169,11 @@ pub fn hash_proof<H: Hasher>(hasher: &H, salt: &[u8], proof: &[u8]) -> Vec<u8> {
 }
 
 /// A new password from the client's derived proof, with a random salt.
-pub fn new_password<E: Platform>(env: &E, proof: &[u8]) -> Result<SendPassword, SendsError> {
+pub fn new_password<E: Platform>(
+    env: &E,
+    proof: &[u8],
+    format: SendFormat,
+) -> Result<SendPassword, SendsError> {
     check_password_proof(proof)?;
     let salt = env.bytes::<PASSWORD_SALT_LEN>();
     let hash = hash_proof(env, &salt, proof);
@@ -171,6 +181,7 @@ pub fn new_password<E: Platform>(env: &E, proof: &[u8]) -> Result<SendPassword, 
     Ok(SendPassword {
         salt: salt.to_vec(),
         hash,
+        format,
     })
 }
 

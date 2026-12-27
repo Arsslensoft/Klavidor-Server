@@ -149,8 +149,8 @@ describe('deleting the account', () => {
     await expect(
       deleteAccount(wrong.wiring, { email: EMAIL, typed: EMAIL, password: 'nope', secondStep: false }),
     ).rejects.toThrow();
-    // Only the master key was made.
-    expect(wrong.release).toHaveBeenCalledTimes(1);
+    // The master key, and the state of the login that did not finish.
+    expect(wrong.release).toHaveBeenCalledTimes(2);
     expect(wrong.erase).not.toHaveBeenCalled();
   });
 

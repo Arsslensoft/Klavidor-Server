@@ -10,11 +10,17 @@ arch:
   - armv7
 startup: services
 boot: auto
-# Seconds a stop may take: requests in flight and mail still to send get 30 each.
+# Seconds a stop may take: requests in flight, running writes and mail still to send get up to 65.
 timeout: 70
 # The database is a SQLite file under /data: stop the add-on while a backup is taken so the file
 # is consistent.
 backup: cold
+# The copies of the database made before upgrades are left out, and so are replaced server keys.
+# server.key stays in: a restored add-on can't open its secrets without it.
+backup_exclude:
+  - backups/pre-*
+  - backups/replaced-*
+  - server.key.old-*
 ports:
   8080/tcp: 8080
 ports_description:

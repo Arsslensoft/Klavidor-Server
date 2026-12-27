@@ -17,7 +17,10 @@ use crate::first_admin::FirstAdminRepo;
 use crate::first_run::SetupState;
 use crate::platform::{Platform, random_uuid};
 use crate::ports::{PasswordAuth, UserRepo};
-use kemlock_domain::{Email, KdfParams, Role, SetupError, User, UserId, UserResilience};
+use kemlock_domain::{
+    Email, KdfParams, Role, SEALED_SECRET_KEY_LEN, SecretKeyCopy, SetupError, User, UserId,
+    UserResilience,
+};
 use std::sync::Arc;
 use time::OffsetDateTime;
 
@@ -80,6 +83,8 @@ pub struct RegisterInput {
     /// The OPRF epoch the registration started under, as the start answered it; `None` from a
     /// client that doesn't send it back.
     pub opaque_epoch: Option<u32>,
+    /// The Secret Key sealed for the person's other devices, when the client sends one.
+    pub sealed_secret_key: Option<Vec<u8>>,
 }
 
 /// A hold to write with the account: it may not sign in or be used until the link whose token
@@ -110,7 +115,8 @@ impl Drop for Claim<'_> {
 impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, E> {
     /// Registration, first message: the server's `RegistrationResponse`.
     pub async fn start(&self, input: RegisterStartInput) -> Result<Vec<u8>, AppError> {
-        let email = Email::parse(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
+        let email =
+            Email::parse_new(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
         let granted = input
             .setup_grant
             .as_deref()
@@ -126,7 +132,8 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
 
     /// `opaque2` PQ registration, first message (`POST /kem/v2/auth/register/start`).
     pub async fn start_v2(&self, input: RegisterStartInput) -> Result<(u32, Vec<u8>), AppError> {
-        let email = Email::parse(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
+        let email =
+            Email::parse_new(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
         let granted = input
             .setup_grant
             .as_deref()
@@ -187,14 +194,22 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
         hold: Option<EmailHold>,
         auth_protocol_version: u8,
     ) -> Result<Registered, AppError> {
-        let email = Email::parse(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
+        let email =
+            Email::parse_new(&input.email).map_err(|_| AppError::Invalid("not an email"))?;
         if input.secret_key_version > 2 {
             return Err(AppError::Invalid("unknown secretKeyVersion"));
         }
         if self.config.require_2skd && input.secret_key_version == 0 {
-            return Err(AppError::Invalid(
-                "a client Secret Key (2SKD) is required for new accounts",
-            ));
+            return Err(AppError::SecretKeyRequired);
+        }
+        check_new_secret_key(&self.config, 0, input.secret_key_version)?;
+        if let Some(sealed) = &input.sealed_secret_key {
+            if input.secret_key_version == 0 {
+                return Err(AppError::Invalid(
+                    "sealedSecretKey goes with an account that has a Secret Key",
+                ));
+            }
+            check_secret_key_copy(sealed)?;
         }
         check_keys(&input)?;
         // The record is good only under the key the start ran under, and sign-in uses the key the
@@ -281,6 +296,10 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
             created_at: now,
             updated_at: now,
         };
+        let copy = input.sealed_secret_key.map(|sealed| SecretKeyCopy {
+            sealed,
+            key_version: FIRST_KEY_VERSION,
+        });
         let opaque_epoch = input
             .opaque_epoch
             .unwrap_or_else(|| self.auth.active_epoch());
@@ -295,26 +314,50 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
             // together: a second first admin (another replica has its own setup code) fails here,
             // in the database.
             self.users
-                .insert_first_admin_with_resilience(&user, resilience)
+                .insert_first_admin_with_resilience(&user, resilience, copy.as_ref())
                 .await?;
         } else if let Some(hold) = hold {
             self.users
                 .insert_held_with_resilience(
                     &user,
                     resilience,
+                    copy.as_ref(),
                     hold.token_hash,
                     now,
                     hold.expires_at,
                 )
                 .await?;
         } else {
-            self.users.insert_with_resilience(&user, resilience).await?;
+            self.users
+                .insert_with_resilience(&user, resilience, copy.as_ref())
+                .await?;
         }
         Ok(Registered {
             user: user.id,
             admin,
         })
     }
+}
+
+/// Where a Secret Key is required, one an account didn't have is a version 2 one: nothing new makes
+/// version 1. `held` is the account's version, 0 for none, and `next` the one being stored.
+pub(crate) fn check_new_secret_key(
+    config: &AuthConfig,
+    held: u8,
+    next: u8,
+) -> Result<(), AppError> {
+    if config.require_2skd && held == 0 && next == 1 {
+        return Err(AppError::Invalid("a new Secret Key has secretKeyVersion 2"));
+    }
+    Ok(())
+}
+
+/// The length of a sealed copy of a Secret Key; what is in it only the person's devices can tell.
+pub(crate) fn check_secret_key_copy(sealed: &[u8]) -> Result<(), AppError> {
+    if sealed.len() != SEALED_SECRET_KEY_LEN {
+        return Err(AppError::Invalid("sealedSecretKey is 60 bytes"));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_keys(input: &RegisterInput) -> Result<(), AppError> {
@@ -404,6 +447,7 @@ mod tests {
             setup_grant: None,
             secret_key_version: 0,
             opaque_epoch: None,
+            sealed_secret_key: None,
         }
     }
 

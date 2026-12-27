@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { EmergencyApi } from '@/api/emergency';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import { CustomFieldRows } from '@/features/vault/details/CustomFieldRows';

@@ -2,22 +2,27 @@
 
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
-use crate::repo::users::insert_account;
+use crate::owner_lock::begin_locked;
+use crate::repo::users::{insert_account, release_address};
 use crate::store::SqlStore;
 use crate::tables::space_chain::pending;
-use crate::tables::sso::{domains, identities, sessions, settings};
+use crate::tables::sso::{domains, identities, removed, sessions, settings};
+use crate::tables::{auth_requests, devices, passkeys, refresh_tokens, users};
 use kemlock_app::admin::SettingsRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::spaces::ExternalSource;
 use kemlock_app::sso::{
-    SsoIdentity, SsoIdentityRepo, SsoSession, SsoSettings, SsoSettingsRepo, VerifiedDomain,
-    VerifiedDomainRepo,
+    MembershipFacts, RemovedIdentity, SignInMethod, SsoIdentity, SsoIdentityRepo, SsoSession,
+    SsoSettings, SsoSettingsRepo, VerifiedDomain, VerifiedDomainRepo, blocking_space,
 };
-use kemlock_domain::{User, UserId};
+use kemlock_domain::{DeviceId, User, UserId};
 use sea_orm::ActiveValue::{NotSet, Set};
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait};
-use time::OffsetDateTime;
+use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
+};
+use time::{Duration, OffsetDateTime};
 
 impl SsoSettingsRepo for SqlStore {
     async fn sso_settings(&self) -> Result<Option<SsoSettings>, StoreError> {
@@ -109,7 +114,8 @@ impl SsoIdentityRepo for SqlStore {
         identity: &SsoIdentity,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        insert_account(&txn, user).await?;
+        release_address(&txn, self.origin(), &user.email, user.id).await?;
+        insert_account(&txn, user, self.columns()).await?;
         identities::Entity::insert(identities::active(identity))
             .exec(&txn)
             .await
@@ -129,6 +135,221 @@ impl SsoIdentityRepo for SqlStore {
             .into_iter()
             .map(identities::Model::into_domain)
             .collect())
+    }
+
+    async fn remove_identity(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> Result<Vec<DeviceId>, StoreError> {
+        // What Require SSO closes to this account: its spaces' rules, read as a sign-in reads
+        // them.
+        let spaces = self.spaces_of(user).await?;
+        let sso_only = blocking_space(&spaces, SignInMethod::Password).is_some();
+        // The account's row is locked, so the password or passkey that makes this removal safe
+        // can't be taken away beside it.
+        let txn = begin_locked(self, user).await?;
+        let account = users::Entity::find_by_id(user.0)
+            .one(&txn)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
+        let has_password = account.opaque_record.is_some() && !account.wrapped_root_key.is_empty();
+        let links = identities::Entity::find()
+            .filter(identities::Column::UserId.eq(user.0))
+            .all(&txn)
+            .await
+            .store()?;
+        let Some(email) = (links.iter())
+            .find(|link| link.issuer == issuer && link.subject == subject)
+            .map(|link| link.email.clone())
+        else {
+            return Err(StoreError::NotFound);
+        };
+        // A password or a passkey is a way in only where the account may sign in with it: under
+        // Require SSO neither is, and the link stays. Server admins are exempt, as at sign-in.
+        if links.len() == 1 {
+            if sso_only && account.role != users::ROLE_ADMIN {
+                return Err(StoreError::LastWayIn);
+            }
+            if !has_password {
+                let passkey = passkeys::Entity::find()
+                    .filter(passkeys::Column::UserId.eq(user.0))
+                    .one(&txn)
+                    .await
+                    .store()?;
+                if passkey.is_none() {
+                    return Err(StoreError::LastWayIn);
+                }
+            }
+        }
+        let of_link = sessions::Entity::find()
+            .filter(sessions::Column::UserId.eq(user.0))
+            .filter(sessions::Column::Issuer.eq(issuer))
+            .filter(sessions::Column::Subject.eq(subject));
+        let mut ended: Vec<_> = of_link
+            .all(&txn)
+            .await
+            .store()?
+            .into_iter()
+            .map(|session| session.device_id)
+            .collect();
+        // A device whose sign-in one of these approved goes with them, and so on down.
+        let approved = devices::Entity::find()
+            .filter(devices::Column::UserId.eq(user.0))
+            .filter(devices::Column::ApprovedBy.is_not_null())
+            .all(&txn)
+            .await
+            .store()?;
+        loop {
+            let next: Vec<_> = (approved.iter())
+                .filter(|d| {
+                    d.approved_by.is_some_and(|by| ended.contains(&by)) && !ended.contains(&d.id)
+                })
+                .map(|d| d.id)
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            ended.extend(next);
+        }
+        // They are signed out here, with the link: a removal that stops half way would leave
+        // sessions no second removal could find.
+        refresh_tokens::Entity::delete_many()
+            .filter(refresh_tokens::Column::DeviceId.is_in(ended.clone()))
+            .exec(&txn)
+            .await
+            .store()?;
+        devices::Entity::update_many()
+            .col_expr(
+                devices::Column::DpopJkt,
+                Expr::value(Option::<String>::None),
+            )
+            .filter(devices::Column::Id.is_in(ended.clone()))
+            .exec(&txn)
+            .await
+            .store()?;
+        auth_requests::Entity::delete_many()
+            .filter(auth_requests::Column::ApproverDevice.is_in(ended.clone()))
+            .exec(&txn)
+            .await
+            .store()?;
+        sessions::Entity::delete_many()
+            .filter(sessions::Column::UserId.eq(user.0))
+            .filter(sessions::Column::Issuer.eq(issuer))
+            .filter(sessions::Column::Subject.eq(subject))
+            .exec(&txn)
+            .await
+            .store()?;
+        identities::Entity::delete_many()
+            .filter(identities::Column::UserId.eq(user.0))
+            .filter(identities::Column::Issuer.eq(issuer))
+            .filter(identities::Column::Subject.eq(subject))
+            .exec(&txn)
+            .await
+            .store()?;
+        let removal = removed::ActiveModel {
+            user_id: Set(user.0),
+            issuer: Set(issuer.to_owned()),
+            subject: Set(subject.to_owned()),
+            email: Set(email),
+            removed_at: Set(utc(at)),
+            told_at: Set(None),
+            allowed_at: Set(None),
+        };
+        let again = OnConflict::columns([
+            removed::Column::UserId,
+            removed::Column::Issuer,
+            removed::Column::Subject,
+        ])
+        .update_columns([
+            removed::Column::Email,
+            removed::Column::RemovedAt,
+            removed::Column::ToldAt,
+            removed::Column::AllowedAt,
+        ])
+        .to_owned();
+        removed::Entity::insert(removal)
+            .on_conflict(again)
+            .exec_without_returning(&txn)
+            .await
+            .store()?;
+        txn.commit().await.store()?;
+        Ok(ended.into_iter().map(DeviceId).collect())
+    }
+
+    async fn removed_identities(&self, user: UserId) -> Result<Vec<RemovedIdentity>, StoreError> {
+        Ok(removed::Entity::find()
+            .filter(removed::Column::UserId.eq(user.0))
+            .filter(removed::Column::AllowedAt.is_null())
+            .order_by_asc(removed::Column::RemovedAt)
+            .order_by_asc(removed::Column::Issuer)
+            .order_by_asc(removed::Column::Subject)
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(removed::Model::into_domain)
+            .collect())
+    }
+
+    async fn allow_identity_again(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, StoreError> {
+        let allowed = removed::Entity::update_many()
+            .col_expr(
+                removed::Column::AllowedAt,
+                Expr::value(utc(OffsetDateTime::now_utc())),
+            )
+            .filter(removed::Column::UserId.eq(user.0))
+            .filter(removed::Column::Issuer.eq(issuer))
+            .filter(removed::Column::Subject.eq(subject))
+            .filter(removed::Column::AllowedAt.is_null())
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(allowed.rows_affected > 0)
+    }
+
+    async fn removed_issuer_tried(
+        &self,
+        user: UserId,
+        issuer: &str,
+        subject: &str,
+        at: OffsetDateTime,
+    ) -> Result<Option<bool>, StoreError> {
+        // Read where it is written: a removal of a moment ago must count.
+        let rows = removed::Entity::find()
+            .filter(removed::Column::UserId.eq(user.0))
+            .filter(removed::Column::Issuer.eq(issuer))
+            .all(self.writer())
+            .await
+            .store()?;
+        let allowed = rows
+            .iter()
+            .any(|row| row.subject == subject && row.allowed_at.is_some());
+        if allowed || rows.is_empty() {
+            return Ok(None);
+        }
+        // Once a day, whichever of the provider's identities tries.
+        let told = removed::Entity::update_many()
+            .col_expr(removed::Column::ToldAt, Expr::value(utc(at)))
+            .filter(removed::Column::UserId.eq(user.0))
+            .filter(removed::Column::Issuer.eq(issuer))
+            .filter(
+                Condition::any()
+                    .add(removed::Column::ToldAt.is_null())
+                    .add(removed::Column::ToldAt.lte(utc(at - Duration::DAY))),
+            )
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(Some(told.rows_affected > 0))
     }
 
     async fn touch_identity(
@@ -174,10 +395,52 @@ impl SsoIdentityRepo for SqlStore {
     }
 }
 
+/// Whether a removal stands against this session: the account removed this identity and hasn't
+/// allowed it again, or holds a removal of its provider and this one is neither linked to it nor
+/// the one allowed again.
+async fn removed_refuses(
+    txn: &DatabaseTransaction,
+    session: &SsoSession,
+) -> Result<bool, StoreError> {
+    let removed = removed::Entity::find()
+        .filter(removed::Column::UserId.eq(session.user.0))
+        .filter(removed::Column::Issuer.eq(session.issuer.as_str()))
+        .all(txn)
+        .await
+        .store()?;
+    if let Some(own) = removed.iter().find(|row| row.subject == session.subject) {
+        return Ok(own.allowed_at.is_none());
+    }
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    let linked = identities::Entity::find_by_id((session.issuer.clone(), session.subject.clone()))
+        .one(txn)
+        .await
+        .store()?;
+    Ok(!linked.is_some_and(|link| link.user_id == session.user.0))
+}
+
 impl SqlStore {
     /// One row per device: a later sign-in of the same device replaces it. Both `DeviceRepo` and
     /// `SsoIdentityRepo` write through here (a second step signs the device in through the first).
+    ///
+    /// Written under the account's lock, as a removal is: a sign-in that was under way when its
+    /// link was removed finds it so and is refused with `SignInRemoved`.
     pub(crate) async fn put_sso_session(&self, session: &SsoSession) -> Result<(), StoreError> {
+        let txn = begin_locked(self, session.user).await?;
+        if removed_refuses(&txn, session).await? {
+            return Err(StoreError::SignInRemoved);
+        }
+        // The identity the account allowed again has signed in: its removal is settled.
+        removed::Entity::delete_many()
+            .filter(removed::Column::UserId.eq(session.user.0))
+            .filter(removed::Column::Issuer.eq(session.issuer.as_str()))
+            .filter(removed::Column::Subject.eq(session.subject.as_str()))
+            .filter(removed::Column::AllowedAt.is_not_null())
+            .exec(&txn)
+            .await
+            .store()?;
         let conflict = OnConflict::column(sessions::Column::DeviceId)
             .update_columns([
                 sessions::Column::UserId,
@@ -189,15 +452,16 @@ impl SqlStore {
             .to_owned();
         let written = sessions::Entity::insert(sessions::active(session))
             .on_conflict(conflict)
-            .exec(self.writer())
+            .exec(&txn)
             .await;
         match written {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             // MySQL counts a replaced row with identical values as zero rows affected.
-            Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
-            Err(err) if is_unique_violation(&err) => Err(StoreError::Duplicate),
-            Err(err) => Err(map_db(err)),
+            Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(err) if is_unique_violation(&err) => return Err(StoreError::Duplicate),
+            Err(err) => return Err(map_db(err)),
         }
+        txn.commit().await.store()
     }
 
     pub(crate) async fn find_sso_sessions(

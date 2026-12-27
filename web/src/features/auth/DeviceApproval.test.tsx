@@ -36,7 +36,7 @@ describe('DeviceApprovalView', () => {
     );
     expect(screen.getByRole('heading', { name: 'Sign in with another device', level: 1 })).toBeInTheDocument();
     expect(screen.getByText('abacus lemon river stone paper')).toBeInTheDocument();
-    expect(screen.getByText(/Approve only if the other device shows exactly these five words/)).toBeInTheDocument();
+    expect(screen.getByText(/The other device asks you to type all five and never shows them itself/)).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onCancel).toHaveBeenCalledOnce();
   });

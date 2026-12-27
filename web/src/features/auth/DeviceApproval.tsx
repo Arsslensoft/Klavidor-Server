@@ -1,51 +1,40 @@
 import { Link, getRouteApi, useNavigate, useRouter } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createNewDeviceApi } from '@/api/devices';
+import { isApiError } from '@/api/errors';
+import { createSecurityKeyStepApi, type SecurityKeyStepApi } from '@/api/passkeys';
+import type { TokenResponse } from '@/api/types';
+import { discardSignIn } from '@/app/actions';
 import { api, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { vaultCrypto } from '@/crypto-port';
 import { type MessageId, useT } from '@/i18n';
 import { type Described, describeError } from '@/lib/errors';
 import { thisDevice } from '@/lib/device';
-import { TextInput } from '@/features/account/controls';
+import { assertWithPasskey, SecurityKeyRejectedError } from '@/lib/passkey';
 import { AuthPage } from '@/ui/AuthPage';
 import { Button } from '@/ui/Button';
+import { CompareGroups } from '@/ui/CompareGroups';
 import { Notice } from '@/ui/Notice';
 import { Way } from './Unlock';
 import { afterSignIn } from './afterSignIn';
+import { describeSignInError, secondStepIsOver } from './describeSignIn';
+import { SecondStep } from './SecondStep';
+import { answerStep, type StepApi, type StepCode } from './signIn';
 import {
   ApprovalRefused,
   type ApprovalOutcome,
   type ApprovalProgress,
   type DeviceApprovalDeps,
   signInWithAnotherDevice,
+  answerSecondStep,
 } from './approvalFlow';
 
 const route = getRouteApi('/sign-in/device');
 
 type Ended = Exclude<ApprovalOutcome, { status: 'signed-in' }>;
 
-/** How many of the fingerprint's groups are typed rather than shown. */
-const ASKED = 4;
-
-/** `ASKED` of the groups, numbered from 0 and ascending, picked at random. */
-function pickGroups(count: number): number[] {
-  const left = Array.from({ length: count }, (_, group) => group);
-  const picked: number[] = [];
-  while (picked.length < ASKED && left.length > 0) {
-    const [value = 0] = globalThis.crypto.getRandomValues(new Uint32Array(1));
-    // Of a range that divides evenly, so that no group is likelier than another.
-    if (value < 2 ** 32 - (2 ** 32 % left.length)) picked.push(...left.splice(value % left.length, 1));
-  }
-  return picked.sort((x, y) => x - y);
-}
-
-/**
- * The comparison. Some of the fingerprint's groups are hidden here and typed as the approving device
- * shows them, so "the same" can't be pressed without looking. They are picked at random once the
- * keys have arrived (this is mounted then), so keys made up beforehand can't have been made to
- * agree in the groups asked.
- */
+/** The comparison, against the fingerprint the approving device shows (ui/CompareGroups). */
 function FingerprintCompare({
   fingerprint,
   onCompare,
@@ -54,44 +43,24 @@ function FingerprintCompare({
   onCompare?: ((matches: boolean) => void) | undefined;
 }) {
   const t = useT();
-  const groups = fingerprint.trim().split(/\s+/);
-  const [asked] = useState(() => pickGroups(groups.length));
-  const [typed, setTyped] = useState<Record<number, string>>({});
-  const answers = asked.map((group) => ({ want: groups[group] ?? '', got: (typed[group] ?? '').replace(/\s+/g, '') }));
-  const right = answers.every(({ want, got }) => got === want);
-  const filled = answers.every(({ want, got }) => got.length >= want.length);
+  const [matched, setMatched] = useState('');
   return (
     <>
-      <div className="stack">
-        <p className="lbl" id="approval-fingerprint-label">
-          {t('deviceApproval.fingerprint')}
-        </p>
-        <p
-          className="mono phrase"
-          aria-labelledby="approval-fingerprint-label"
-          style={{ fontSize: '1.25rem', letterSpacing: '0.02em' }}
-        >
-          {groups.map((group, i) => (asked.includes(i) ? '\u2022'.repeat(group.length) : group)).join(' ')}
-        </p>
-        <p className="hint">{t('deviceApproval.fingerprint.hint')}</p>
-        <p>{t('deviceApproval.fingerprint.typeGroups')}</p>
-      </div>
-      {asked.map((group) => (
-        <TextInput
-          key={group}
-          label={t('deviceApproval.fingerprint.group', { n: group + 1 })}
-          value={typed[group] ?? ''}
-          onChange={(value) => setTyped((held) => ({ ...held, [group]: value }))}
-          mono
-          placeholder={t('ph.group')}
-        />
-      ))}
-      {filled && !right ? (
-        <Notice tone="warn" live>
-          {t('deviceApproval.fingerprint.groupsWrong')}
-        </Notice>
-      ) : null}
-      <Button variant="primary" size="large" block isDisabled={!right} onPress={() => onCompare?.(true)}>
+      <CompareGroups
+        fingerprint={fingerprint}
+        onMatch={setMatched}
+        heading={t('deviceApproval.fingerprint')}
+        hint={t('deviceApproval.fingerprint.hint')}
+        prompt={t('deviceApproval.fingerprint.typeGroups')}
+        wrong={t('deviceApproval.fingerprint.groupsWrong')}
+      />
+      <Button
+        variant="primary"
+        size="large"
+        block
+        isDisabled={matched !== fingerprint}
+        onPress={() => onCompare?.(true)}
+      >
         {t('deviceApproval.fingerprint.match')}
       </Button>
       <Button block onPress={() => onCompare?.(false)}>
@@ -107,6 +76,24 @@ function refusedMessage(error: ApprovalRefused): MessageId {
   return 'deviceApproval.refused';
 }
 
+/** How the person answers the account's second step on this screen. */
+export interface SecondStepHandlers {
+  pending: boolean;
+  error?: Described | undefined;
+  onCode: (code: string, kind: StepCode) => void;
+  onSendMail: () => Promise<void>;
+  onSecurityKey: () => void;
+  onOver: (over: Described) => void;
+}
+
+/** The second step ended without tokens, with the words that say why. */
+class SecondStepOver extends Error {
+  constructor(readonly described: Described) {
+    super('the second step is over');
+    this.name = 'SecondStepOver';
+  }
+}
+
 /** What the screen shows for a progress or an ending. Takes no router or network. */
 export function DeviceApprovalView({
   email,
@@ -115,6 +102,7 @@ export function DeviceApprovalView({
   onCancel,
   onRetry,
   onCompare,
+  secondStep,
   onKit,
   next,
 }: {
@@ -125,6 +113,7 @@ export function DeviceApprovalView({
   onRetry: () => void;
   /** The person's answer to the fingerprint comparison: `true` when the two were the same. */
   onCompare?: ((matches: boolean) => void) | undefined;
+  secondStep?: SecondStepHandlers | undefined;
   /** Opens the vault with a Recovery Kit instead; given once the person is signed in, vault shut. */
   onKit?: (() => void) | undefined;
   /** The page the person was headed for, kept when they go back to sign in. */
@@ -138,7 +127,11 @@ export function DeviceApprovalView({
   else if (ended?.status === 'cancelled') failure = 'deviceApproval.cancelled';
   else if (ended?.status === 'failed') {
     const described: Described =
-      ended.error instanceof ApprovalRefused ? { id: refusedMessage(ended.error) } : describeError(ended.error);
+      ended.error instanceof ApprovalRefused
+        ? { id: refusedMessage(ended.error) }
+        : ended.error instanceof SecondStepOver
+          ? ended.error.described
+          : describeError(ended.error);
     failure = described.id === 'error.generic' ? 'deviceApproval.failed' : described.id;
     values = described.values;
   }
@@ -184,6 +177,22 @@ export function DeviceApprovalView({
             {t('deviceApproval.cancel')}
           </Button>
         </>
+      ) : progress.step === 'second-step' && secondStep ? (
+        <>
+          <SecondStep
+            methods={progress.methods}
+            source="password"
+            pending={secondStep.pending}
+            error={secondStep.error}
+            onCode={secondStep.onCode}
+            onSendMail={secondStep.onSendMail}
+            onSecurityKey={secondStep.onSecurityKey}
+            onOver={secondStep.onOver}
+          />
+          <Button block onPress={onCancel}>
+            {t('deviceApproval.cancel')}
+          </Button>
+        </>
       ) : progress.step === 'compare' ? (
         <FingerprintCompare key={progress.fingerprint} fingerprint={progress.fingerprint} onCompare={onCompare} />
       ) : (
@@ -201,8 +210,20 @@ export function DeviceApprovalView({
   );
 }
 
-/** What the screen supplies itself: the person's answer to the fingerprint comparison. */
-type ScreenDeps = Omit<DeviceApprovalDeps, 'confirmFingerprint'>;
+/** What the screen supplies itself: the person's answers, to the second step and the comparison. */
+type ScreenDeps = Omit<DeviceApprovalDeps, 'confirmFingerprint' | 'secondStep' | 'api'> & {
+  api: DeviceApprovalDeps['api'] & StepApi;
+  securityKey: SecurityKeyStepApi;
+};
+
+/** The second step the flow is waiting on. */
+interface Waiting {
+  challenge: string;
+  /** Aborted once the person gave up on the request. */
+  signal: AbortSignal;
+  resolve: (tokens: TokenResponse | undefined) => void;
+  reject: (error: unknown) => void;
+}
 
 const realDeps: ScreenDeps = {
   approval: createNewDeviceApi(api),
@@ -210,6 +231,8 @@ const realDeps: ScreenDeps = {
   crypto: vaultCrypto,
   session,
   device: thisDevice,
+  securityKey: createSecurityKeyStepApi(api),
+  discard: discardSignIn,
 };
 
 export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps }) {
@@ -224,6 +247,9 @@ export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps 
   const controller = useRef<AbortController | undefined>(undefined);
   // Resolves the comparison the flow is waiting on; nothing waits for it outside the compare step.
   const answer = useRef<((matches: boolean) => void) | undefined>(undefined);
+  const waiting = useRef<Waiting | undefined>(undefined);
+  const [stepPending, setStepPending] = useState(false);
+  const [stepError, setStepError] = useState<Described | undefined>();
   const stable = useMemo<DeviceApprovalDeps>(
     () => ({
       ...deps,
@@ -236,6 +262,16 @@ export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps 
           answer.current = resolve;
           signal.addEventListener('abort', () => resolve(false), { once: true });
         }),
+      secondStep: (challenge, signal) =>
+        new Promise<TokenResponse | undefined>((resolve, reject) => {
+          if (signal.aborted) {
+            resolve(undefined);
+            return;
+          }
+          setStepError(undefined);
+          waiting.current = { challenge, signal, resolve, reject };
+          signal.addEventListener('abort', () => resolve(undefined), { once: true });
+        }),
     }),
     [deps],
   );
@@ -244,6 +280,39 @@ export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps 
     answer.current = undefined;
     resolve?.(matches);
   }, []);
+
+  // One try at the second step. A wrong code leaves it open; a step that is over ends the request.
+  function tryStep(attempt: (challenge: string) => Promise<TokenResponse>) {
+    const current = waiting.current;
+    if (!current) return;
+    setStepPending(true);
+    setStepError(undefined);
+    attempt(current.challenge)
+      .then((tokens) => answerSecondStep(current, tokens, deps.discard))
+      .catch((caught: unknown) => {
+        const described = describeSignInError(caught);
+        if (secondStepIsOver(caught, described)) current.reject(new SecondStepOver(described));
+        else setStepError(described);
+      })
+      .finally(() => setStepPending(false));
+  }
+  const secondStep: SecondStepHandlers = {
+    pending: stepPending,
+    error: stepError,
+    onCode: (code, kind) => tryStep((challenge) => answerStep(deps.api, challenge, code, kind)),
+    onSendMail: async () => {
+      const current = waiting.current;
+      if (current) await deps.api.sendEmailStep?.({ challenge: current.challenge });
+    },
+    onSecurityKey: () =>
+      tryStep(async (challenge) => {
+        const credential = await assertWithPasskey(await deps.securityKey.options(challenge));
+        return deps.securityKey.verify({ challenge, credential }).catch((error: unknown) => {
+          throw isApiError(error) && error.status === 401 ? new SecurityKeyRejectedError() : error;
+        });
+      }),
+    onOver: (over) => waiting.current?.reject(new SecondStepOver(over)),
+  };
 
   useEffect(() => {
     const abort = new AbortController();
@@ -267,6 +336,7 @@ export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps 
       onCancel={cancel}
       onRetry={() => setAttempt((n) => n + 1)}
       onCompare={compare}
+      secondStep={secondStep}
       onKit={signedIn ? () => void navigate({ to: '/unlock', search: { next, kit: true } }) : undefined}
       next={next}
     />

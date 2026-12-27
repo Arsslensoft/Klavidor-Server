@@ -242,6 +242,7 @@ export function FederationView({
     'too-large': 'tooLarge',
     paused: 'paused',
     failed: 'failed',
+    'no-room': 'noRoom',
   } as const;
 
   return (

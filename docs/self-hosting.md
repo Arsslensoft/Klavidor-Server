@@ -41,7 +41,8 @@ the old address don't work at the new one, and an account whose only second step
 in any more. Devices sign in again after the move, and keys are added again. The settings read from the environment are `KEMLOCK_DOMAIN`, `KEMLOCK_DATABASE_URL`,
 `KEMLOCK_DATA_FOLDER`, `KEMLOCK_LOG_LEVEL`, `KEMLOCK_ADDRESS`, `KEMLOCK_PORT` and `KEMLOCK_IP_HEADER`, plus
 `KEMLOCK_TRUSTED_PROXIES` (addresses or blocks such as `10.0.0.0/8`), `KEMLOCK_LOG_FORMAT`, `KEMLOCK_BROWSER_EXTENSION_IDS` (see below) and
-`KEMLOCK_SERVER_KEY`, and the settings of the admin console, which all start with `KEMLOCK_`.
+`KEMLOCK_SERVER_KEY` or `KEMLOCK_SERVER_KEY_FILE` (see "Keep server.key apart"), and the settings of
+the admin console, which all start with `KEMLOCK_`.
 
 `KEMLOCK_OPERATOR_NAME` is who runs this server, at most 128 bytes, read from the environment. It names
 you in the data-processing summary, and a paired server shows it: a server whose name differs from its
@@ -59,6 +60,12 @@ their own source is, per AGPL-3.0 section 13.
 An image built locally needs the licence notices first: run `tools/third-party-notices.sh` (it
 needs `cargo-about` and the web vault's `npm ci --omit=dev`) before `docker build`, which stops
 with that hint otherwise. `--target binaries` does not need it.
+
+Every new account has a Secret Key beside its master password, made on the person's device and printed
+on their emergency sheet. The server keeps at most a sealed copy it can't open, so a stolen database
+and server key don't let anyone guess that account's password. An older app that makes accounts without
+one is refused. There is no setting for this, and accounts made earlier keep working until their owners
+add a key.
 
 Two-step login offers an authenticator app, security keys (WebAuthn and the older U2F) and emailed
 codes. Emailed codes are offered when `KEMLOCK_SMTP_HOST` is set (`KEMLOCK_EMAIL_2FA`,
@@ -129,6 +136,55 @@ address only. For a new credential, the app also takes a callback only with the 
 answer it takes the fallback link, which holds the result, out of the page after a minute or when the
 page is left. If the authenticator already holds a credential the options excluded, the answer is
 `{state, error: "exists"}` instead of `unavailable`.
+
+## Accounts and sign-ins
+
+**Password sign-ins that are never finished.** The server counts, per address asked for and over
+every source, the password sign-ins begun and not finished. Past 30 in a day the account's owner
+gets a mail and the admins an alert, at most once a day, and further starts from addresses that
+never signed in to the account are answered three seconds later. None of them is refused and the
+account is never locked, so nobody can keep an owner out, and the owner's own devices sign in at
+once. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
+that anyone got in. The mails need `KEMLOCK_SMTP_HOST`.
+
+**Approving a new device.** A signed-in device proves who is holding it before it approves a
+request, with the master password, the second step or a passkey. An approved device of an account
+with two-step login passes that step too before it gets in. Each person can turn sign-in requests
+off in their account; a request then looks as it does for an address with no account.
+
+**Changes that ask again.** Turning the web vault back on for an account, making its first Recovery
+Kit and removing a single sign-on link ask for the same fresh proof. Older apps show these as
+refused: update them, or make the change in a current web vault.
+
+**Single sign-on links.** Each person sees and removes the provider accounts linked to theirs, and
+is told by mail when one is added. Admins can do the same from a person's page. Removing a link
+ends the sessions it started; the only way into an account can't be removed, and under Require
+single sign-on a password or passkey doesn't count as another one. A provider account that signs
+in to an account which already has two-step verification isn't linked to it: each such sign-in also
+asks for the second step, nothing is kept, and there is no link to see or remove.
+
+After a removal, nothing from that provider is linked to the account by email until the removed
+link is allowed again: by its owner, or by an admin with a fresh confirmation, who the owner hears
+from by mail. Allowing one lets that provider account be linked at its next sign-in. Until it has
+signed in, no other account of that provider is linked. So if the provider has since given the
+person a different account under the same address, that one stays refused: the link that was
+removed is the only one that can be allowed. While linking by email is off, or for an
+administrator without two-step verification, the sign-in of an allowed account is still refused.
+
+**How long a sign-in lasts.** A session stays signed in as long as it is used.
+`KEMLOCK_MAX_SESSION_DAYS`, or `max_session_days` in the console (Settings, Security), set to `90`
+or `180`, ends it that many days after the person signed in, however much it was used. `0`, the
+default, sets no end.
+
+**Confirming an admin action.** An admin who has an authenticator app, a security key or a passkey
+confirms with one of those. The master password alone confirms only for an account that has none.
+
+**Passkeys made through the server's page.** The extension and the phone apps make passkeys on a
+page of this server, which takes only options the server signed, for five minutes. The signing key
+comes from `server.key`, so every replica has the same one.
+
+**Older sign-in protocol.** No new account or password can use the `opaque2` protocol: no app signs
+in with it. The setting that allows it only keeps accounts that already use it working.
 
 ## Mail, push and live sync
 
@@ -393,7 +449,9 @@ passwords for one account are per replica. To keep a per-address limit as set, s
 address to one replica (a load balancer's source-address affinity) or divide the limit by the
 number of replicas in the console. Prefer the affinity: a sign-in is counted by the replica that
 takes its first message, and given back by the one that takes the second, so without it a person
-who signs in more than 10 times in 15 minutes may have to wait.
+who signs in more than 10 times in 15 minutes may have to wait. The affinity also keeps a reloaded
+web vault open: the piece the server holds for that reload is in one replica's memory, and another
+replica answers that it has none, so the person unlocks again.
 
 Key files. `server.key` seals the other keys of the data folder (`*.sealed`, and
 `federation-suites.txt`), and the database keeps a copy of each of those, so that every replica and
@@ -441,9 +499,15 @@ helm install kemlock deploy/helm/kemlock-server \
   --set domain=https://vault.example.com \
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
-  --set 'ingress.hosts[0].paths[0].pathType=Prefix'
+  --set 'ingress.hosts[0].paths[0].pathType=Prefix' \
+  --set 'trustedProxies={10.244.0.0/16}'
 kubectl logs deploy/kemlock-kemlock-server | grep -i "setup code"
 ```
+
+With the ingress on, `trustedProxies` is required: the network of your ingress controller's pods
+(`kubectl get pods -A -o wide` shows their addresses). The server believes `X-Forwarded-For` from
+there only, so rate limits and connection caps count each client's own address. An upgrade of a
+release that left it unset stops with that message and changes nothing.
 
 Probes: `/alive` for liveness, `/health` for readiness (it also checks the database, migrations and
 file storage and answers 503 naming what failed). The chart refuses `replicaCount > 1` unless the
@@ -527,6 +591,11 @@ If you added the repository as `https://github.com/arsslensoft/kemlock-server`, 
 it is: GitHub forwards it, and Home Assistant treats an add-on from a different repository address
 as a new add-on, which starts without your data.
 
+A Home Assistant backup of the add-on holds the database and `server.key` together: whoever has the
+backup can open the secrets the key seals. Keep backup encryption on, and store the backup's
+emergency key away from the backups. The add-on leaves the copies of the database made before
+upgrades out.
+
 The add-on starts as root only to read its options and take ownership of its data, then runs the
 server as an unprivileged user (uid 10001) that owns `/data/kemlock`. On every start it gives any
 file in that folder that someone else owns (a restored backup, or data an earlier version wrote as
@@ -542,8 +611,8 @@ root) to that user. Everything the server writes must be inside `/data/kemlock`:
    that folder. Set `KEMLOCK_DOMAIN`. Keep the port as `127.0.0.1:8080:8080`: DSM's reverse proxy
    (Control Panel, Login Portal, Reverse Proxy) runs on the NAS and reaches it as `localhost:8080`.
    Only for a proxy on another machine, publish on the network, and then set
-   `KEMLOCK_TRUSTED_PROXIES` to that proxy's address alone: with the sample's `172.16.0.0/12`, a
-   client that reaches the port directly may be able to name any address as its own.
+   `KEMLOCK_TRUSTED_PROXIES` to that proxy's address alone. The sample believes only the gateway
+   of its own network, `10.213.57.1`.
 3. Build and start. Open Container Manager, Container, `kemlock`, Log for the setup code.
 4. In Control Panel, Login Portal, Reverse Proxy, add a rule from `https://vault.example.com` to
    `localhost:8080`. Add the custom headers `Upgrade: $http_upgrade` and
@@ -597,10 +666,11 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   without them every client looks like the proxy and shares one budget, so a few slow requests
   from one person can lock everyone out. `KEMLOCK_TRUSTED_PROXIES` takes addresses and blocks of
   them (`10.0.0.1, 10.244.0.0/16, fd00::/8`; `/0` is refused), and when
-  `KEMLOCK_IP_HEADER` is set with no trusted proxy, Klavidor still starts but ignores the header and logs a warning at start . `compose.yaml` trusts `X-Forwarded-For` from
-  `172.16.0.0/12`, the Docker bridge networks the host's proxy arrives from; the Helm chart does
-  the same from the private ranges when the ingress is on (set `ipHeader` and `trustedProxies` to
-  narrow it to your controller). Klavidor reads every line of the header and takes
+  `KEMLOCK_IP_HEADER` is set with no trusted proxy, Klavidor still starts but ignores the header and logs a warning at start . `compose.yaml` gives its network a fixed
+  subnet and trusts `X-Forwarded-For` from that network's gateway, where the host's proxy arrives
+  from; with the Helm chart's ingress on, `trustedProxies` names your controller's network. A
+  compose file of an earlier release that trusts `172.16.0.0/12` believes every container on the
+  host: narrow it the same way. Klavidor reads every line of the header and takes
   the right-most address that is not a trusted proxy; have the outermost proxy drop any
   `X-Forwarded-For` the client sent (the HAProxy example does).
 - Private only. Bind the port to a Tailscale or WireGuard address, or run Tailscale as a sidecar
@@ -638,7 +708,9 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
 ## The web vault on a shared computer
 
 The web vault keeps the person signed in, with the vault open, across a reload of the tab, and only
-that. What it keeps lives in the tab's session storage: the tokens and the root key, both sealed
+that. With a current web vault, part of what a reload needs is held by the server, for three
+minutes and only once: it is dropped when the vault locks or signs out, and a restart of the server
+drops it too, after which the person unlocks. What the browser keeps lives in the tab's session storage: the tokens and the root key, both sealed
 in a Web Worker under a key that belongs to that tab alone (non-extractable, in IndexedDB), and
 honoured only for a reload within 10 seconds of the page leaving. A tab that was closed and restored,
 or duplicated, has to sign in again. Every page of the vault stamps its tab's key every few seconds
@@ -668,6 +740,8 @@ holds keys only.
 
 ## Operations
 
+- After a break-in, or a lost machine or backup: `docs/incident.md` says what to replace and what
+  to tell people.
 - Health: `/alive` is 200 while the process serves requests; `/health` also checks the database,
   migrations and file storage. The image's `HEALTHCHECK` runs `kemlock-server healthcheck`, because
   the image has no shell or curl.
@@ -692,9 +766,16 @@ holds keys only.
 - Upgrades: migrations run forward at start-up and can't be undone. An older release does not
   start on a database a newer one has migrated, so putting the previous image tag back is not
   enough. On SQLite the server first copies the database to `/data/backups/pre-<version>.sqlite3`
-  and keeps the last three such copies (each is a plaintext copy of the whole database, so older
-  ones are deleted). On PostgreSQL and MySQL it first writes a backup archive, when a backup
+  and deletes it 14 days later (each copy is the whole database, so none is kept for long). On PostgreSQL and MySQL it first writes a backup archive, when a backup
   recipient is set; without one it only warns, so take a dump yourself before upgrading.
+- Several server processes on one database (the Helm chart with `replicaCount` above 1, several
+  hosts, scaled Compose services or several units behind one load balancer): stop every one of
+  them, upgrade, and only then start the new version. An older process left running beside a new
+  one writes what the new one does not expect: from this release the server seals columns at its
+  first start, and an older one neither reads them nor seals what it writes. With Compose that is
+  `docker compose down`, then `docker compose up -d`. The Helm chart does it by itself
+  (`strategy.type: Recreate`, the default); change it to `RollingUpdate` only for a release whose
+  notes say that old and new may run together.
 - Going back to the release before: stop the server, then on SQLite run
   `kemlock-cli restore --pre-migration <the version you upgraded to> --yes`, which puts that
   version's copy back and keeps the database it replaces; on PostgreSQL or MySQL restore the dump
@@ -702,6 +783,55 @@ holds keys only.
   start the previous release. What was written since the upgrade is not in the copy. Do not roll
   an upgrade back one pod at a time: an old pod can't start beside a new one that has migrated.
 - Several replicas need PostgreSQL or MySQL, S3-compatible storage and one shared server key.
+- A stop takes up to 65 seconds: requests in flight get 30, and what still runs after them, such
+  as a change of an account's keys or a mail, the rest. The Compose files, the Helm chart, the
+  systemd and Podman units and the add-ons here give the server 70; give it as long if you run it
+  another way (`docker run --stop-timeout 70`; Docker's own default is 10). A rotation of a large
+  vault's root key can take longer than that: stopped half way, nothing of it is kept, and it is
+  started again.
+
+### Upgrading
+
+**Update the app and the browser extension on every device before you update the server**, when an
+account on it has a Secret Key. The server no longer tells a client which version of the Secret Key
+an address uses, and app 0.2.2 and extension 0.12.13, or older ones, take that for a server that was
+rolled back: they refuse to sign in ("This isn't the server this account was made on, or it was
+rolled back", in the extension "This server asked for a weaker way of signing in"). A device that
+remembers nothing about the account says the password is wrong. A device that is already signed in
+keeps working.
+
+Older apps and extensions also differ in these places until they are updated:
+
+- Approving a sign-in, making the first Recovery Kit and turning the web vault on ask for a fresh
+  proof, which they don't send: they say "The server refused this. Check what you entered and try
+  again." A mistyped two-step code says the same.
+- Adding a passkey or a security key says "The server's page refused the request."
+- Creating an account is refused.
+- App 0.2.2 or older on a new device of an account with two-step login shows a server error once
+  its sign-in is approved, and the sign-in has to be started again.
+
+## Limits
+
+What one account keeps is bounded, so that one account can't fill the server. Each limit is a
+setting: the environment variable, or the console (Settings, Files). 0 is no limit.
+
+| Variable | Default | What it bounds |
+| --- | --- | --- |
+| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. |
+| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. |
+| `KEMLOCK_USER_SPACE_LIMIT` | `100` | Spaces. |
+| `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
+| `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
+
+A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
+item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
+account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
+again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
+The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
+files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
+
+`KEMLOCK_USER_ATTACHMENT_LIMIT`, `KEMLOCK_ORG_ATTACHMENT_LIMIT` and `KEMLOCK_USER_SEND_LIMIT`
+still apply on top.
 
 ## Retention and the trash
 
@@ -730,7 +860,26 @@ retention job erases the account. An erasure also deletes the account's Sends an
 
 ## Backups and restore
 
-Keep `server.key` apart from the backups: a restore needs it to unseal the server's secrets, and
+### Keep server.key apart
+
+`server.key` seals the server's secrets. Made by the server, it is in the data folder beside the
+database, so a copy of the folder (a snapshot, a container dump, a disk backup) holds both; the
+server says so at every start. Give it the key from somewhere else instead:
+
+1. Copy `server.key` from the data folder to a place those copies don't reach, readable by the user
+   the server runs as and nobody else. A new install can make one: `openssl rand -hex 32`.
+2. Set `KEMLOCK_SERVER_KEY_FILE` to that file (the 32 bytes themselves, or 64 hex or 43 base64url
+   characters). `compose.yaml`, the Quadlet file, the systemd unit and the Helm chart
+   (`serverKey.existingSecret`) show how to mount it. `KEMLOCK_SERVER_KEY` takes the text itself,
+   but whoever can inspect the container reads it. Set one of the two.
+3. Start the server, check that signing in works, then delete `server.key` from the data folder.
+
+Don't point the setting at a new key on a server that has data: nothing sealed would open. To
+change keys, see "Replace `server.key`" in [backups.md](backups.md).
+
+### Archives
+
+Keep the key apart from the backups too: a restore needs it to unseal the server's secrets, and
 it is never inside a backup archive. [backups.md](backups.md) says how to turn scheduled backups
 on, take one, check that it restores and restore it. The image carries only the server; the
 command-line tool is in the release archives.
@@ -830,6 +979,13 @@ slsa-verifier verify-artifact kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz \
   --provenance-path multiple.intoto.jsonl \
   --source-uri github.com/arsslensoft/klavidor-server --source-tag v1.4.2
 ```
+
+### The web vault
+
+A release also signs the list of the web vault's files, which the server serves at
+`/web-manifest.json` and `/web-manifest.sig.json`, so that the browser extension can compare what a
+server sends with what was released. [web-integrity.md](web-integrity.md) says what that shows and
+what it does not.
 
 ### Rebuild a release
 

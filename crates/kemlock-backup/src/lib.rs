@@ -18,6 +18,7 @@ pub mod archive;
 pub mod destination;
 pub mod error;
 pub mod job;
+pub mod keys;
 pub mod manifest;
 pub mod work;
 
@@ -34,6 +35,10 @@ pub use job::{
     ARCHIVE_SUFFIX, BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Kind,
     PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, archive_name, archive_time, create_backup,
     plan_prune, prune, status_json,
+};
+pub use keys::{
+    ArchiveIdentity, ArchiveRecipient, BackupIdentity, BackupRecipient, new_backup_key,
+    parse_backup_identity, parse_backup_recipient,
 };
 pub use manifest::{
     Attachments, FileEntry, MAC_NAME, MANIFEST_NAME, MacKey, Manifest, TableEntry,

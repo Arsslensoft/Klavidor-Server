@@ -32,12 +32,19 @@ describe('the Recovery Kit API', () => {
     const kits = createRecoveryKitApi({ request, send } as never);
     const record = { kitId: 'ABCDEFGH', keyVersion: 1, wrappedKey: 'AAAA' };
     await kits.create(record);
-    expect(request).toHaveBeenLastCalledWith({ method: 'POST', path: '/kem/v1/account/recovery-kit', body: record });
+    // Made while the keys are held, each has a time limit.
+    expect(request).toHaveBeenLastCalledWith({
+      method: 'POST',
+      path: '/kem/v1/account/recovery-kit',
+      body: record,
+      timeoutMs: 30_000,
+    });
     await kits.replace(record, '123456');
     expect(request).toHaveBeenLastCalledWith({
       method: 'PUT',
       path: '/kem/v1/account/recovery-kit',
       body: { ...record, proof: '123456' },
+      timeoutMs: 30_000,
     });
     await kits.remove('654321');
     expect(send).toHaveBeenLastCalledWith({

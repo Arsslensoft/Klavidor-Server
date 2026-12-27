@@ -1,5 +1,5 @@
-//! P-256 ECDSA for DPoP proofs from phones' hardware keys (ES256). The server only verifies; the
-//! signing key is for tests and tools.
+//! P-256 ECDSA (ES256): DPoP proofs from phones' hardware keys, which the server only verifies,
+//! and the server's signature of the options its passkey page takes.
 
 use core::fmt;
 
@@ -11,7 +11,7 @@ use crate::{
     rand,
 };
 
-/// A P-256 signing key, for tests and tools. The scalar is wiped on drop; `Debug` shows none.
+/// A P-256 signing key, for tests, tools and the server's signed passkey options. The scalar is wiped on drop; `Debug` shows none.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SigningKey {
     secret: [u8; 32],
@@ -33,6 +33,22 @@ impl SigningKey {
             if let Ok(public) = Active::p256_public(&secret) {
                 return SigningKey { secret, public };
             }
+        }
+        panic!("no valid P-256 scalar after fifty tries");
+    }
+
+    /// The key that `seed`, 32 secret bytes, stands for: the same one each time.
+    ///
+    /// # Panics
+    ///
+    /// If fifty hashes of the seed in a row are out of range.
+    pub fn from_seed(seed: &[u8; 32]) -> SigningKey {
+        let mut secret = *seed;
+        for _ in 0..50 {
+            if let Ok(public) = Active::p256_public(&secret) {
+                return SigningKey { secret, public };
+            }
+            secret = crate::hash::sha256(&secret);
         }
         panic!("no valid P-256 scalar after fifty tries");
     }
@@ -128,6 +144,15 @@ mod tests {
         y[31] ^= 1;
         assert!(verify_es256(&x, &y, b"msg", &sig).is_err());
         assert!(verify_es256(&[0; 32], &[0; 32], b"msg", &sig).is_err());
+    }
+
+    #[test]
+    fn a_seed_names_one_key() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        assert_eq!(key.public_xy(), SigningKey::from_seed(&[7; 32]).public_xy());
+        assert_ne!(key.public_xy(), SigningKey::from_seed(&[8; 32]).public_xy());
+        // Zero is no scalar: the seed's hash is taken instead.
+        SigningKey::from_seed(&[0; 32]).sign(b"msg");
     }
 
     #[test]

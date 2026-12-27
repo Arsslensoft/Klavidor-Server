@@ -54,6 +54,10 @@ In scope: the server and the web vault it serves, the Klavidor API (`/kem/v1`), 
 API, federation between servers, the release artefacts (images, binaries, their signatures and
 SBOMs), and our CI.
 
+The web vault's code comes from the server you open it on, so whoever controls that server controls the
+code. The apps and the browser extension don't have this limit. How the extension checks a web vault
+against a release: [docs/web-integrity.md](docs/web-integrity.md).
+
 Out of scope: findings that need a modified client or a device the attacker already controls and
 has unlocked; a missing hardening header that has no effect; reports from automated scanners with
 no demonstration; and problems in a dependency that don't

@@ -4,10 +4,11 @@
 //! `async fn` and use cases stay `Send` for axum. Every method is cancel-safe: a dropped future
 //! leaves the store as it was or as it would have been after the call.
 
+use crate::quota::StorageUse;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Device, DeviceId, Email, Item, ItemDraft, ItemId, OpaqueEpoch, OpaqueEpochStatus,
-    Owner, Revision, Role, ServerId, User, UserId, UserResilience, VersionVector,
+    Owner, Revision, Role, SecretKeyCopy, ServerId, User, UserId, UserResilience, VersionVector,
 };
 use std::future::Future;
 use time::OffsetDateTime;
@@ -48,12 +49,19 @@ pub enum StoreError {
     /// identity with no way to sign in.
     #[error("cannot remove the account's last way to sign in")]
     LastWayIn,
+    /// A single sign-on session was to be recorded for a sign-in the account has since removed.
+    #[error("this single sign-on was removed from the account")]
+    SignInRemoved,
     /// Removing the master password requires at least 2 current PRF passkeys and a current
     /// Recovery Kit; the prerequisite did not hold under the account lock.
     #[error(
         "removing the master password requires at least 2 PRF passkeys and a current Recovery Kit"
     )]
     PasswordlessNotReady,
+    /// An unsigned write of `item`, for an owner that takes signed writes only. Said in the
+    /// write's own transaction, so none lands after the flag went on.
+    #[error("the write of item {item} has no signature")]
+    SignatureRequired { item: ItemId },
     /// A space's rules refused a write, checked in the transaction that would have stored it.
     #[error(transparent)]
     Space(kemlock_domain::spaces::SpaceError),
@@ -105,23 +113,87 @@ pub struct StoredBundle {
     pub bundle_signature: Vec<u8>,
 }
 
+/// What became of a first copy of the Secret Key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstCopy {
+    /// Written: the account had none for that key version.
+    Stored,
+    /// The same copy was there already.
+    Held,
+    /// Another one is there, and stays.
+    Other,
+}
+
+impl FirstCopy {
+    /// The answer when `held` is there already and `copy` was sent.
+    pub fn of_held(held: &SecretKeyCopy, copy: &SecretKeyCopy) -> FirstCopy {
+        if held.sealed == copy.sealed {
+            FirstCopy::Held
+        } else {
+            FirstCopy::Other
+        }
+    }
+}
+
+/// The marks of the writes to accounts' keys and sign-ins that are running, kept where every
+/// process of the server sees them. `write` names one write, so that two of one account are marked
+/// apart. A mark that isn't kept lapses by itself, within a minute or so: a process that stopped
+/// holds nobody up for longer.
+pub trait KeyWriteMarks: Send + Sync {
+    /// Marks the write as running. This process counts it before the first await.
+    fn mark_key_write(
+        &self,
+        user: UserId,
+        write: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Keeps a mark of a write that is still running. A mark that was taken back stays gone.
+    fn keep_key_write(
+        &self,
+        user: UserId,
+        write: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Takes the mark back: the write has ended.
+    fn unmark_key_write(
+        &self,
+        user: UserId,
+        write: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Drops what this process holds of a mark, for a write that ended without taking it back.
+    /// What other processes see of it lapses by itself.
+    fn forget_key_write(&self, user: UserId, write: &str);
+}
+
 pub trait UserRepo: Send + Sync {
     fn by_id(&self, id: UserId) -> impl Future<Output = Result<Option<User>, StoreError>> + Send;
+    /// Whether a write to the account's keys or sign-in is running ([`KeyWriteMarks`]), on any
+    /// process of the server. See [`crate::key_writes::settled`].
+    fn key_write_running(
+        &self,
+        _user: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        std::future::ready(Ok(false))
+    }
     fn by_email(
         &self,
         email: &Email,
     ) -> impl Future<Output = Result<Option<User>, StoreError>> + Send;
     /// Inserts a new account; `Duplicate` when the email is taken.
     fn insert(&self, user: &User) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Inserts a new account together with its initial resilience settings in one transaction.
+    /// Inserts a new account together with its initial resilience settings and the sealed copy
+    /// of its Secret Key, when it brought one, in one transaction.
     fn insert_with_resilience(
         &self,
         user: &User,
         resilience: UserResilience,
+        copy: Option<&SecretKeyCopy>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         async move {
             self.insert(user).await?;
-            self.set_resilience(user.id, resilience).await
+            self.set_resilience(user.id, resilience).await?;
+            match copy {
+                Some(copy) => self.set_sealed_secret_key(user.id, copy).await,
+                None => Ok(()),
+            }
         }
     }
     fn update(&self, user: &User) -> impl Future<Output = Result<(), StoreError>> + Send;
@@ -264,6 +336,95 @@ pub trait UserRepo: Send + Sync {
         async { Ok(None) }
     }
 
+    /// Whether a new device may ask this account to approve its sign-in. The default allows it.
+    fn allow_device_requests(
+        &self,
+        id: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = id;
+        async { Ok(true) }
+    }
+
+    fn set_allow_device_requests(
+        &self,
+        id: UserId,
+        allow: bool,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (id, allow);
+        async { Ok(()) }
+    }
+
+    /// Writes the sign-in requests switch only where it holds the other value, and says whether it
+    /// did: a request that asks for the value in force writes nothing, so it can't undo a change
+    /// made since that value was read. A store makes it one step.
+    fn change_allow_device_requests(
+        &self,
+        id: UserId,
+        allow: bool,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            if self.allow_device_requests(id).await? == allow {
+                return Ok(false);
+            }
+            self.set_allow_device_requests(id, allow).await?;
+            Ok(true)
+        }
+    }
+
+    /// [`UserRepo::change_allow_device_requests`] for the web vault switch; `false` too when the
+    /// account does not exist.
+    fn change_allow_web_vault(
+        &self,
+        id: UserId,
+        allow: bool,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            if self.resilience(id).await?.allow_web_vault == allow {
+                return Ok(false);
+            }
+            self.set_allow_web_vault(id, allow).await
+        }
+    }
+
+    /// The sealed copy of the account's Secret Key, when one is stored. The default keeps none.
+    fn sealed_secret_key(
+        &self,
+        id: UserId,
+    ) -> impl Future<Output = Result<Option<SecretKeyCopy>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// Stores a first copy: only where the account holds none for that key version, so that of two
+    /// sent at once one stays. A store makes it one step.
+    fn set_first_sealed_secret_key(
+        &self,
+        id: UserId,
+        copy: &SecretKeyCopy,
+    ) -> impl Future<Output = Result<FirstCopy, StoreError>> + Send {
+        async move {
+            match self.sealed_secret_key(id).await? {
+                Some(held) if held.key_version == copy.key_version => {
+                    Ok(FirstCopy::of_held(&held, copy))
+                }
+                _ => {
+                    self.set_sealed_secret_key(id, copy).await?;
+                    Ok(FirstCopy::Stored)
+                }
+            }
+        }
+    }
+
+    /// Stores the sealed copy of the account's Secret Key, in place of any there was.
+    fn set_sealed_secret_key(
+        &self,
+        id: UserId,
+        copy: &SecretKeyCopy,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (id, copy);
+        async { Ok(()) }
+    }
+
     /// Sets `users.allow_web_vault` for `id`, returning `false` if the account does not exist.
     fn set_allow_web_vault(
         &self,
@@ -363,12 +524,13 @@ pub trait UserRepo: Send + Sync {
         }
     }
 
-    /// Like [`insert_held`](Self::insert_held), with initial resilience settings written in the
-    /// same transaction.
+    /// Like [`insert_held`](Self::insert_held), with initial resilience settings and the copy of
+    /// [`insert_with_resilience`](Self::insert_with_resilience) written in the same transaction.
     fn insert_held_with_resilience(
         &self,
         user: &User,
         resilience: UserResilience,
+        copy: Option<&SecretKeyCopy>,
         token_hash: [u8; 32],
         requested_at: OffsetDateTime,
         expires_at: OffsetDateTime,
@@ -376,7 +538,11 @@ pub trait UserRepo: Send + Sync {
         async move {
             self.insert_held(user, token_hash, requested_at, expires_at)
                 .await?;
-            self.set_resilience(user.id, resilience).await
+            self.set_resilience(user.id, resilience).await?;
+            match copy {
+                Some(copy) => self.set_sealed_secret_key(user.id, copy).await,
+                None => Ok(()),
+            }
         }
     }
 
@@ -472,6 +638,26 @@ pub trait DeviceRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         let _ = id;
         async { Ok(()) }
+    }
+
+    /// Remembers which device approved this one's sign-in, or with `None` forgets it. The default
+    /// keeps none.
+    fn set_approved_by(
+        &self,
+        id: DeviceId,
+        approver: Option<DeviceId>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (id, approver);
+        async { Ok(()) }
+    }
+
+    /// Each of the account's devices that another device approved, with that one.
+    fn approvals_of(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceId)>, StoreError>> + Send {
+        let _ = user;
+        async { Ok(Vec::new()) }
     }
 
     /// Clears the device's DPoP key, only while it is still `jkt`, and writes nothing else: a
@@ -692,6 +878,16 @@ impl EachPage {
 pub trait ItemStore: Send + Sync {
     fn get(&self, id: ItemId) -> impl Future<Output = Result<Option<Item>, StoreError>> + Send;
 
+    /// What the account that answers for `owner` keeps: the account itself, or a space's
+    /// longest-standing Owner. `None` where nothing is counted, which the provided method says.
+    fn storage_of(
+        &self,
+        owner: Owner,
+    ) -> impl Future<Output = Result<Option<StorageUse>, StoreError>> + Send {
+        let _ = owner;
+        async { Ok(None) }
+    }
+
     /// The items with these ids that exist, in any order; ids that name nothing are left out.
     ///
     /// The default asks one at a time; an adapter overrides it to ask once.
@@ -849,6 +1045,19 @@ pub trait ItemStore: Send + Sync {
         _at: OffsetDateTime,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         async { Ok(()) }
+    }
+
+    /// [`Self::require_signed_writes`] as the owner asks for it: counts the live items of
+    /// `owner` that carry no signature and, where there are none, sets the flag, in one step so
+    /// that no write lands between. Returns the count: zero means the flag is on, and so does a
+    /// flag that was on already. Deletions don't count, nor does what no device is served: a
+    /// version under replaced keys, or one held back by a key replacement.
+    fn require_signed_writes_once_signed(
+        &self,
+        _owner: Owner,
+        _at: OffsetDateTime,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async { Ok(0) }
     }
 
     /// Makes `owner` accept unsigned writes again. Idempotent.

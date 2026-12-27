@@ -6,7 +6,6 @@ const phone = (...a) => new Promise((ok) => execFile(W + '/u', a, (e, out) => ok
 // Another app may be in front, a mail app from the scenarios of the letters
 await new Promise((ok) => execFile(process.env.HOME + '/Android/Sdk/platform-tools/adb', ['-s', 'emulator-5556', 'shell', 'am', 'start', '-n', 'com.arsslensoft.klavidor/.MainActivity'], ok));
 const name = 'Shared ' + new Date().toISOString().slice(11, 19).replace(/:/g, ''), item = 'Key for ' + name;
-const compare = async (p, digits) => { const last = p.getByRole('textbox', { name: /last group/i }); if (await last.isVisible({ timeout: 3000 }).catch(() => false)) await last.fill(digits.at(-1)); };
 // The phone's list is long: its search field finds the login, or says that nothing matches
 // Without a phone attached its part is left out, and the result says so
 const attached = await new Promise((ok) => execFile(process.env.HOME + '/Android/Sdk/platform-tools/adb', ['-s', 'emulator-5556', 'get-state'], (e) => ok(!e))); if (!attached) say('   no phone: only W and E are checked');
@@ -29,22 +28,27 @@ await step('X-15 Robin makes a space and invites Kai', async () => {
   await until('Kai is listed as invited', async () => /kai@example.co|Kai Berg/.test(await rm.innerText()));
 });
 await step('X-15 Kai compares and accepts on the web', async () => {
-  await go(k, space, 2500); await compare(k, robinFp); const b = km.getByRole('button', { name: /^(It matches|Accept the invitation)$/ });
+  await go(k, space, 2500); await compare(km, robinFp); const b = km.getByRole('button', { name: /^(It matches|Accept the invitation)$/ });
   for (let i = 0; i < 2 && await b.first().isVisible().catch(() => false); i++) { await b.first().click(); await sleep(1500); }
 });
 await step('X-15 Robin compares and confirms Kai', async () => {
-  await go(r, space, 1500); await rm.getByRole('button', { name: 'Confirm Kai Berg' }).click(); await sleep(1200); await compare(r, kaiFp); await rm.getByRole('button', { name: 'It matches' }).click();
+  await go(r, space, 1500); await rm.getByRole('button', { name: 'Confirm Kai Berg' }).click(); await sleep(1200); await compare(rm, kaiFp); await rm.getByRole('button', { name: 'It matches' }).click();
   await until('Kai can read the name of the space', async () => (await km.innerText()).includes(name));
 });
 // Each browser and the web vault compare for themselves; the extension and the phone share theirs through the vault
 await step('X-15 Kai compares on the extension', async () => {
   const e = await X.page('src/popup/index.html'); await e.getByText('Shared spaces').first().click(); const row = e.locator('.item-main', { hasText: 'Compare fingerprint' });
   await until('it waits for the comparison', async () => await row.count() > 0, 45000);
-  // A space of an earlier run may wait too, and none shows its name before it is compared.
+  // A space of an earlier run may wait too, and none shows its name before it is compared. Four of the twelve groups are
+  // hidden and typed: this run's Robin is the one whose other eight groups are on the page.
   for (let n = 0; n < 6 && !(await e.locator('body').innerText()).includes(name); n++) {
-    await until('a space waits for the comparison', async () => await row.count() > 0, 20000); await row.first().click(); await e.getByRole('button', { name: 'It matches' }).waitFor();
-    const t = await e.locator('body').innerText(), robins = robinFp.every((d) => t.includes(d)); if (robins && !t.includes('Robin Hale')) throw new Error('it does not name Robin');
-    await e.getByRole('button', { name: 'It matches' }).click(); await sleep(2500); if (!(await e.locator('body').innerText()).includes(name)) { await e.reload(); await e.getByText('Shared spaces').first().click(); await e.getByText('Loading…').waitFor({ state: 'detached' }); }
+    await until('a space waits for the comparison', async () => await row.count() > n, 20000); await row.nth(n).click(); await e.getByRole('button', { name: 'It matches' }).waitFor();
+    const t = await e.locator('body').innerText(), robins = robinFp.filter((d) => t.includes(d)).length >= 8;
+    if (robins) {
+      if (!t.includes('Robin Hale')) throw new Error('it does not name Robin');
+      await compare(e, robinFp); await e.getByRole('button', { name: 'It matches' }).click(); await sleep(2500);
+    }
+    if (!(await e.locator('body').innerText()).includes(name)) { await e.reload(); await e.getByText('Shared spaces').first().click(); await e.getByText('Loading…').waitFor({ state: 'detached' }); }
   }
   await until('it has the name of the space', async () => (await e.locator('body').innerText()).includes(name), 20000); await e.close();
 });

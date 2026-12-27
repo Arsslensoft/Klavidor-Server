@@ -653,7 +653,7 @@ async fn an_emailed_code_is_set_up_with_the_code_and_turned_off_only_with_a_proo
             Some(json!({"proof": "123456"})),
         )
         .await;
-    assert_eq!(guess.status, StatusCode::BAD_REQUEST);
+    assert_eq!(guess.status, StatusCode::FORBIDDEN);
     let shown = rig.authed(&device, "GET", SETUP, token, None).await;
     assert_eq!(shown.json()["email"], "mfa@example.org");
 
@@ -689,11 +689,7 @@ async fn an_emailed_code_is_set_up_with_the_code_and_turned_off_only_with_a_proo
             Some(json!({"proof": proof})),
         )
         .await;
-    assert_eq!(
-        again.status,
-        StatusCode::BAD_REQUEST,
-        "a proof is good once"
-    );
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "a proof is good once");
 }
 
 #[tokio::test]
@@ -925,7 +921,7 @@ async fn a_second_step_is_added_beside_another_after_a_fresh_proof_that_works_on
     let wrong = rig
         .authed(&device, "POST", &confirm, token, Some(body(Some("000000"))))
         .await;
-    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.json());
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.json());
     let shown = rig.authed(&device, "GET", SETUP, token, None).await;
     assert_eq!(shown.json()["email"], Value::Null);
     assert!(rig.mailbox.changes().is_empty());
@@ -975,7 +971,7 @@ async fn a_second_step_is_added_beside_another_after_a_fresh_proof_that_works_on
         .await;
     assert_eq!(
         replayed.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replayed.json()
     );
@@ -1265,7 +1261,7 @@ async fn the_authenticator_app_is_turned_off_with_a_proof() {
             Some(json!({"proof": "not-a-code"})),
         )
         .await;
-    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.json());
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.json());
     let listed = rig
         .authed(&device, "GET", "/kem/v1/account/two-step", token, None)
         .await;
@@ -1551,6 +1547,8 @@ async fn approve_new_device(
         .expect("requestId")
         .to_owned();
 
+    // The account of these tests has nothing to prove with: a session signed in within ten
+    // minutes approves.
     let approved = rig
         .authed(
             open,

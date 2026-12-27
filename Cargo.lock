@@ -3478,6 +3478,7 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3509,6 +3510,7 @@ dependencies = [
  "futures-util",
  "hex",
  "kemlock-app",
+ "kemlock-crypto",
  "kemlock-domain",
  "kemlock-store-sql",
  "object_store",
@@ -3522,6 +3524,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
  "zstd",
 ]
 
@@ -3755,6 +3758,7 @@ dependencies = [
  "kemlock-reports",
  "kemlock-store-sql",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -11,6 +11,7 @@ use crate::ports::{
     AccessClaims, DeviceRepo, Event, EventLog, RefreshToken, StoreError, TokenRepo, TokenSigner,
     TwoFactorRepo, UserRepo,
 };
+use crate::sealed::Approval;
 use kemlock_domain::{Device, DeviceId, DeviceKind, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -159,8 +160,10 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
         };
         self.devices.register(&device).await?;
         // However this device was signed in before, this sign-in is a new one: it is an SSO session
-        // only when [`Sessions::start_sso_session`] says so after.
+        // only when [`Sessions::start_sso_session`] says so after. Nor is it an approved one until
+        // [`Sessions::issue_approved`] marks it.
         self.devices.forget_sso_session(id).await?;
+        self.devices.set_approved_by(id, None).await?;
         Ok(device)
     }
 
@@ -246,6 +249,55 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
         let signed_in_at = continuing.signed_in_at;
         self.issue_with(user, device, jkt, Some(continuing), signed_in_at, now)
             .await
+    }
+
+    /// The tokens of a finished second step: a new sign-in, or, when an approval was the first
+    /// step, one from the session that approved it.
+    pub(crate) async fn issue_after_second_step(
+        &self,
+        user: &User,
+        device: &Device,
+        jkt: &str,
+        approval: Option<Approval>,
+    ) -> Result<TokenPair, AppError> {
+        match approval {
+            Some(approval) => self.issue_approved(user, device, jkt, approval).await,
+            None => self.issue(user, device, jkt, None).await,
+        }
+    }
+
+    /// Signs an approved device in: no fresher than the session that approved it, and marked with
+    /// the device that did.
+    pub(crate) async fn issue_approved(
+        &self,
+        user: &User,
+        device: &Device,
+        jkt: &str,
+        approval: Approval,
+    ) -> Result<TokenPair, AppError> {
+        let tokens = self
+            .issue_at(user, device, jkt, approval.signed_in_at)
+            .await?;
+        self.devices
+            .set_approved_by(device.id, Some(approval.device))
+            .await?;
+        self.record("auth.device_approval", user.id, Some(device.id))
+            .await;
+        Ok(tokens)
+    }
+
+    /// Refuses to go on once the approving device was signed out.
+    pub(crate) async fn approver_holds(
+        &self,
+        user: UserId,
+        approval: &Approval,
+    ) -> Result<(), AppError> {
+        self.devices
+            .get(approval.device)
+            .await?
+            .filter(|device| device.user == user && device.dpop_jkt.is_some())
+            .map(|_| ())
+            .ok_or(AppError::Unauthorized)
     }
 
     /// Issues an access token and a new refresh token in a new family, carrying `signed_in_at` as

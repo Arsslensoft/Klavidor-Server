@@ -194,6 +194,7 @@ impl Fx {
         PrfWrap {
             wrapped_key: vec![0x5a; PrfWrap::WRAPPED_KEY_LEN],
             key_version: self.key_version(user),
+            version: 2,
         }
     }
 
@@ -518,6 +519,20 @@ async fn a_passkey_made_without_prf_gets_its_copy_later() {
         Err(AppError::StaleKeyVersion {
             current: wrap.key_version
         })
+    );
+    assert_eq!(
+        fx.manage()
+            .set_wrap(
+                sam,
+                passkey.id,
+                PrfWrap {
+                    version: 1,
+                    ..wrap.clone()
+                }
+            )
+            .await,
+        Err(AppError::PrfWrapVersion),
+        "an old version is no longer stored"
     );
     fx.manage()
         .set_wrap(sam, passkey.id, wrap.clone())

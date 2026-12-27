@@ -17,8 +17,25 @@ export interface ManifestRecord {
   deleted: DeletedRecord;
   /** The manifest was signed by a member who may no longer write: it vouches for nothing by itself. */
   byFormer?: boolean;
-  /** With `byFormer`: the last manifest accepted before it that was not so signed, base64url. */
+  /**
+   * Copies this browser accepted for itself, as a manifest in base64url: those `manifest` only
+   * names (blank entries), or, with `byFormer`, those of the lists before it. Each was taken in
+   * here, or named by a list whose signer may edit there.
+   */
+  copies?: string;
+  /** 2 from the version that keeps `copies`; a record without one is as 0.5.2 wrote it. */
+  version?: 2;
+  /** As 0.5.2 stored `copies`. Read only from a record of its own (`version`). */
   trusted?: string;
+  /** Whose signature on `manifest` was checked; missing from a record written before it was kept. */
+  signer?: string;
+  /**
+   * Of a space: by item id, what a list signed by someone who may edit there named as served
+   * (`revision:hash:deleted`). Such an item needs no other list to vouch for it again.
+   */
+  proved?: Record<string, string>;
+  /** Of a space: when this browser last signed the list again for a device that is new to it (ms). */
+  healedAt?: number;
 }
 
 export interface RecordStore {
@@ -72,6 +89,12 @@ function isManifestRecord(value: unknown): value is ManifestRecord {
   );
 }
 
+const isProved = (value: unknown): value is Record<string, string> =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.values(value).every((proof) => typeof proof === 'string');
+
 /** Reads a kept manifest record from its sealed JSON text; anything else is an error. */
 export function parseManifestRecord(text: string): ManifestRecord {
   const value: unknown = JSON.parse(text);
@@ -81,7 +104,12 @@ export function parseManifestRecord(text: string): ManifestRecord {
     counter: value.counter,
     deleted: value.deleted,
     ...(value.byFormer === true ? { byFormer: true } : {}),
+    ...(typeof value.copies === 'string' ? { copies: value.copies } : {}),
+    ...(value.version === 2 ? { version: 2 as const } : {}),
     ...(typeof value.trusted === 'string' ? { trusted: value.trusted } : {}),
+    ...(typeof value.signer === 'string' ? { signer: value.signer } : {}),
+    ...(isProved(value.proved) ? { proved: value.proved } : {}),
+    ...(typeof value.healedAt === 'number' ? { healedAt: value.healedAt } : {}),
   };
 }
 

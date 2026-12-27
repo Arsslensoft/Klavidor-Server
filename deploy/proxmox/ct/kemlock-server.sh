@@ -102,18 +102,35 @@ variables
 color
 catch_errors
 
-# Writes the current kemlock-fetch-release before an update uses it: a container installed by an
-# older version of the install script has a helper that checks the SHA-256 only. The helper is
-# cut out of the install script (the heredoc in write_fetch_helper) that this repository serves
-# beside this script, the one a new install would run, so an update verifies like an install. Any
-# failure stops the update before anything is touched.
+# The release tag the verifier is taken from: the installed release's own, and never a branch, so
+# that what a branch says today can't change how a release is checked. Releases before 0.5.2 have
+# a verifier that doesn't know the current signing identity, so those take 0.5.2's.
+kemlock_verifier_tag() {
+  local installed major minor patch
+  installed="$(kemlock_installed_version)"
+  installed="${installed#v}"
+  if [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    IFS=. read -r major minor patch <<<"$installed"
+    if ((10#$major > 0 || 10#$minor > 5 || (10#$minor == 5 && 10#$patch > 2))); then
+      echo "v${installed}"
+      return
+    fi
+  fi
+  echo "v0.5.2"
+}
+
+# Writes kemlock-fetch-release before an update uses it: a container installed by an older version
+# of the install script has a helper that checks the SHA-256 only. The helper is cut out of the
+# install script (the heredoc in write_fetch_helper) at the tag above. Any failure stops the update
+# before anything is touched.
 kemlock_refresh_helper() {
-  local src helper
+  local src helper tag
   src="$(mktemp)"
   helper="$(mktemp)"
-  if ! curl -fsSL -o "$src" "${COMMUNITY_SCRIPTS_URL}/install/kemlock-server-install.sh"; then
+  tag="$(kemlock_verifier_tag)"
+  if ! curl -fsSL -o "$src" "https://raw.githubusercontent.com/Arsslensoft/Klavidor-Server/${tag}/deploy/proxmox/install/kemlock-server-install.sh"; then
     rm -f "$src" "$helper"
-    msg_error "Could not download the current release verifier; the running version is unchanged"
+    msg_error "Could not download the release verifier of ${tag}; the running version is unchanged"
     exit 1
   fi
   awk '/^  cat <<.EOT. >\/usr\/local\/bin\/kemlock-fetch-release$/ {f=1; next} f && /^EOT$/ {exit} f' "$src" >"$helper"

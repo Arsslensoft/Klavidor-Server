@@ -3,13 +3,14 @@
 //!
 //! ```text
 //! GET    /kem/v1/account/recovery-kit   the kit's id, key version, time and wrap, or 404
-//! POST   /kem/v1/account/recovery-kit   the first kit: {kitId, keyVersion, wrappedKey}; 409 when there is one
+//! POST   /kem/v1/account/recovery-kit   the first kit: {kitId, keyVersion, wrappedKey, proof}; 409 when there is one
 //! PUT    /kem/v1/account/recovery-kit   a new kit in place of the old: the same, with {proof}
 //! DELETE /kem/v1/account/recovery-kit   no kit any more: {proof}
 //! ```
 //!
 //! The key worker makes the kit, so the pieces never leave the browser and the server keeps only
-//! the non-secret record. The wrap is also the verifier: only the right pieces open it. Replacing
+//! the non-secret record. The wrap is also the verifier: only the right pieces open it. Making
+//! the first kit takes a fresh proof and mails the owner. Replacing
 //! or removing the kit takes the same fresh proof turning a second step off does (the code mailed
 //! by `POST /kem/v1/account/two-factor/proof`, an answer of a security key or passkey, or, with mail off, a current code of the authenticator
 //! app or the recovery code), so a stolen session can't swap the kit for one it
@@ -17,7 +18,9 @@
 //! so they have a router of their own: see [`recovery_kit_router`].
 
 use super::guard;
-use super::two_step::{ProofRequest, nonce_header, proof_steps, require_proof};
+use super::two_step::{
+    ProofRequest, nonce_header, proof_steps, require_fresh_proof, require_proof,
+};
 use crate::dto::{FreshProof, decode};
 use crate::extract::{Authed, Body};
 use crate::openapi::ProblemDoc;
@@ -29,6 +32,7 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use kemlock_app::notices::{Notice, SecurityChange, SecurityChangeNotice};
 use kemlock_app::passkeys::ChallengeRepo;
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::recovery_kit::{NewKit, RecoveryKitRepo, RecoveryKits};
@@ -60,6 +64,11 @@ pub(crate) struct CreateKitRequest {
     pub(crate) key_version: u32,
     /// The root key wrapped under the kit key, base64url, 92 bytes.
     pub(crate) wrapped_key: String,
+    /// A fresh proof: the master password, or with a second step on that step or a security
+    /// key's or passkey's answer. An account with nothing that can prove it needs a sign-in of
+    /// the last ten minutes instead.
+    #[serde(default)]
+    pub(crate) proof: Option<FreshProof>,
 }
 
 /// A new kit in place of the old one.
@@ -157,24 +166,47 @@ where
 {
     guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
     let request: CreateKitRequest = body.json()?;
-    let kit = kits(&api, &repos)
-        .create(
-            authed.actor.user,
-            NewKit {
-                kit_id: request.kit_id,
-                wrapped_key: decode("wrappedKey", &request.wrapped_key)?,
-                key_version: request.key_version,
-            },
-        )
-        .await?;
-    api.sessions()
-        .record(
-            "account.recovery_kit_created",
-            authed.actor.user,
-            Some(authed.actor.device),
-        )
-        .await;
-    Ok((StatusCode::CREATED, Json(KitDto::of(&kit, true))))
+    let new = NewKit {
+        kit_id: request.kit_id,
+        wrapped_key: decode("wrappedKey", &request.wrapped_key)?,
+        key_version: request.key_version,
+    };
+    // Everything that can be known to be wrong is said before the proof is spent.
+    let use_case = kits(&api, &repos);
+    use_case.check(authed.actor.user, &new).await?;
+    if use_case.show(authed.actor.user).await?.is_some() {
+        return Err(AppError::Duplicate.into());
+    }
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(authed.actor.user, "Recovery Kit", async move {
+            let use_case = kits(&api, &repos);
+            require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
+            let kit = use_case.create(authed.actor.user, new).await?;
+            if let Some(user) = api
+                .store
+                .by_id(authed.actor.user)
+                .await
+                .map_err(AppError::from)?
+            {
+                api.background_notices()
+                    .send(Notice::SecurityChange(SecurityChangeNotice {
+                        to: user.email,
+                        at: api.crypto.now(),
+                        change: SecurityChange::RecoveryKitMade,
+                    }))
+                    .await;
+            }
+            api.sessions()
+                .record(
+                    "account.recovery_kit_created",
+                    authed.actor.user,
+                    Some(authed.actor.device),
+                )
+                .await;
+            Ok::<_, Problem>((StatusCode::CREATED, Json(KitDto::of(&kit, true))))
+        })
+        .await
 }
 
 async fn handle_replace<S, P, K, R>(
@@ -202,23 +234,29 @@ where
     if use_case.show(authed.actor.user).await?.is_none() {
         return Err(AppError::NotFound.into());
     }
-    require_proof(
-        &api,
-        &authed,
-        &proof_steps(&api, repos.0.clone()),
-        authed.actor.user,
-        &request.proof,
-    )
-    .await?;
-    let kit = use_case.regenerate(authed.actor.user, new).await?;
-    api.sessions()
-        .record(
-            "account.recovery_kit_regenerated",
-            authed.actor.user,
-            Some(authed.actor.device),
-        )
-        .await;
-    Ok(Json(KitDto::of(&kit, true)))
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(authed.actor.user, "Recovery Kit replacement", async move {
+            let use_case = kits(&api, &repos);
+            require_proof(
+                &api,
+                &authed,
+                &proof_steps(&api, repos.0.clone()),
+                authed.actor.user,
+                &request.proof,
+            )
+            .await?;
+            let kit = use_case.regenerate(authed.actor.user, new).await?;
+            api.sessions()
+                .record(
+                    "account.recovery_kit_regenerated",
+                    authed.actor.user,
+                    Some(authed.actor.device),
+                )
+                .await;
+            Ok::<_, Problem>(Json(KitDto::of(&kit, true)))
+        })
+        .await
 }
 
 async fn handle_remove<S, P, K, R>(
@@ -237,23 +275,28 @@ where
     let request: ProofRequest = body.json()?;
     // No kit, or the only thing that opens the vault: said before the proof is spent.
     kits(&api, &repos).check_remove(authed.actor.user).await?;
-    require_proof(
-        &api,
-        &authed,
-        &proof_steps(&api, repos.0.clone()),
-        authed.actor.user,
-        &request.proof,
-    )
-    .await?;
-    kits(&api, &repos).remove(authed.actor.user).await?;
-    api.sessions()
-        .record(
-            "account.recovery_kit_removed",
-            authed.actor.user,
-            Some(authed.actor.device),
-        )
-        .await;
-    Ok(StatusCode::NO_CONTENT)
+    // From the first write on this runs to its end, whatever becomes of the request.
+    api.clone()
+        .writing_keys(authed.actor.user, "Recovery Kit removal", async move {
+            require_proof(
+                &api,
+                &authed,
+                &proof_steps(&api, repos.0.clone()),
+                authed.actor.user,
+                &request.proof,
+            )
+            .await?;
+            kits(&api, &repos).remove(authed.actor.user).await?;
+            api.sessions()
+                .record(
+                    "account.recovery_kit_removed",
+                    authed.actor.user,
+                    Some(authed.actor.device),
+                )
+                .await;
+            Ok::<_, Problem>(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 /// The Recovery Kit routes. Merge the result into the main router, with the store that keeps the
@@ -305,6 +348,7 @@ fn doc_show() {}
     responses(
         (status = 201, description = "The kit is kept", body = KitDto),
         (status = 400, description = "The id or the wrap is malformed", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "A kit takes a fresh proof: `proof-required` (none came) or `proof-refused` (a wrong or used one)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "The account has a kit: replace it, or `key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
@@ -317,7 +361,7 @@ fn doc_create() {}
     request_body = ReplaceKitRequest,
     responses(
         (status = 200, description = "The new kit is kept; the old pieces no longer work", body = KitDto),
-        (status = 400, description = "The proof is wrong or spent, or the id or wrap is malformed", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The id or wrap is malformed; a wrong or used proof answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "The account has no kit", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -331,7 +375,7 @@ fn doc_replace() {}
     request_body = ProofRequest,
     responses(
         (status = 204, description = "The kit is gone"),
-        (status = 400, description = "The proof is wrong or spent", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "`proof-refused`: the proof is wrong or used", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "The account has no kit", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`last-way-in`: the account has no password, and no passkey of it would open the vault", body = ProblemDoc, content_type = "application/problem+json"),
     )

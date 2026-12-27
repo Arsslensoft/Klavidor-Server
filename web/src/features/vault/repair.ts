@@ -8,7 +8,8 @@
 import type { ServedItemDto } from '@/api/spaces';
 import type { ItemDto } from '@/api/types';
 import { inBatches, writeBytes } from '@/import/batches';
-import { encodeB64 } from '@/lib/b64url';
+import { decodeB64, encodeB64 } from '@/lib/b64url';
+import { ciphertextHash } from '@/manifest/format';
 import {
   type VaultDeps,
   type VaultItem,
@@ -23,31 +24,60 @@ import {
 /** Which of these unsigned revisions may be offered; null while the owner's signed list is refused. */
 export type Repairable = (
   owner: string,
-  items: Array<{ id: string; revision: number }>,
+  /** `hash` is given for a held copy: of its ciphertext, as a list would name it. */
+  items: Array<{ id: string; revision: number; hash?: string }>,
 ) => Promise<ReadonlySet<string> | null>;
 
 export type FindDeps = Pick<VaultDeps, 'crypto' | 'ensureSpaceKeys'> & { repairable: Repairable };
+
+/**
+ * Whether unsigned items are not expected in any of these vaults: one was seen signed, is listed, or
+ * is remembered from an earlier read.
+ */
+export async function signedBefore(
+  deps: Pick<VaultDeps, 'acceptedManifest'>,
+  store: VaultStore,
+  owners: readonly string[],
+): Promise<boolean> {
+  for (const owner of new Set(owners)) {
+    if (store.signedOwners.has(owner)) return true;
+    if ([...(store.floors.get(owner)?.values() ?? [])].some((entry) => !entry.placeOnly)) return true;
+    // A list that can't be read says nothing here: nothing of that owner is offered then.
+    if (await deps.acceptedManifest?.(owner).catch(() => null)) return true;
+  }
+  return false;
+}
 
 /** The opened items the person may be asked to keep. */
 export async function findUnlisted(deps: FindDeps, store: VaultStore): Promise<VaultItem[]> {
   const epoch = store.epoch;
   const found = new Map<string, VaultItem>();
+  const copies = new Map<string, string>();
   for (const item of store.items.values()) {
     if (item.unsigned && !item.held && item.data !== null) found.set(item.id, item);
   }
-  for (const { dto, verdict } of [...store.held.values()]) {
-    // What a writer who may write no more left is offered only where nothing was accepted of it.
+  for (const { dto, verdict, replacedKey } of [...store.held.values()]) {
+    // What a writer who may write no more left is offered only where nothing was accepted of it,
+    // and so is what is signed with a key since replaced, a copy from before a reload included.
     const former = verdict === 'former' && !store.items.has(dto.id);
-    if ((verdict !== 'unsigned' && !former) || dto.deleted) continue;
+    const floored = store.floors.get(dto.owner)?.get(dto.id);
+    const oldKey = replacedKey === true && !store.items.has(dto.id) && (floored === undefined || floored.placeOnly === true);
+    if ((verdict !== 'unsigned' && !former && !oldKey) || dto.deleted) continue;
     const item = await openDto(deps.crypto, dto, deps.ensureSpaceKeys);
-    if (item?.data) found.set(item.id, item);
+    if (!item?.data) continue;
+    found.set(item.id, oldKey ? { ...item, replacedKey: true } : item);
+    if (dto.ciphertext) copies.set(item.id, await ciphertextHash(decodeB64(dto.ciphertext)));
   }
   const owners = new Map<string, VaultItem[]>();
   for (const item of found.values()) owners.set(item.owner, [...(owners.get(item.owner) ?? []), item]);
   const out: VaultItem[] = [];
   for (const [owner, items] of owners) {
     // A list that can't be read is no answer: nothing of that owner is offered.
-    const ids = await deps.repairable(owner, items).catch(() => null);
+    const asked = items.map((item) => {
+      const hash = copies.get(item.id);
+      return { id: item.id, revision: item.revision, ...(hash ? { hash } : {}) };
+    });
+    const ids = await deps.repairable(owner, asked).catch(() => null);
     if (ids) out.push(...items.filter((item) => ids.has(item.id)));
   }
   return store.epoch === epoch ? out : [];
@@ -131,6 +161,13 @@ export function findDeletions(store: VaultStore): UnsignedDeletion[] {
   for (const { dto, verdict } of store.held.values()) {
     if (verdict !== 'unsigned' || !dto.deleted) continue;
     const item = store.items.get(dto.id);
+    // Of something this browser never had there is nothing to ask.
+    const floored = store.floors.get(dto.owner)?.get(dto.id);
+    const had =
+      item?.owner === dto.owner ||
+      store.beforeFullSync.get(dto.id)?.owner === dto.owner ||
+      (floored !== undefined && !floored.deleted);
+    if (!had) continue;
     out.push({ dto, item: item?.owner === dto.owner && item.data !== null ? item : null });
   }
   return out;

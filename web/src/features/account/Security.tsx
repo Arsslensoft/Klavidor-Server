@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from '@tanstack/react-router';
+import { useNavigate, useRouterState } from '@tanstack/react-router';
 import { useRef, useState } from 'react';
 import { createEmergencyApi, type EmergencyKind, type GrantViewDto } from '@/api/emergency';
 import { crypto as keyWorker } from '@/crypto';
@@ -10,7 +10,9 @@ import { signOut } from '@/app/actions';
 import { api, hostOf, session, configQuery } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { vaultCrypto } from '@/crypto-port';
+import { passkeyKey } from '@/features/secretKey/browser';
 import { decodeB64 } from '@/lib/b64url';
 import { passkeysAvailable } from '@/lib/passkey';
 import { type PreparedPasskey, preparePasskey } from '@/lib/webauthn';
@@ -18,19 +20,23 @@ import { type Fingerprint, checkedFingerprint } from '@/sharing/bundle';
 import { sharingCrypto } from '@/sharing/crypto';
 import type { EmergencyConfirmState } from './EmergencyCard';
 import { bundleIsGranteesOwn, confirmEmergencyContact } from './emergencyModel';
+import { gatedPasskeyDeps } from './keyGate';
 import { EmergencyVault } from './EmergencyVault';
 import { passwordlessKind } from './passwordless';
 import type { ReleasedGrant } from './emergencyVault';
 import { useDeleteAccount } from './useDeleteAccount';
 import { useFirstPassword } from './useFirstPassword';
 import { useRecoveryKit } from './useRecoveryKit';
+import { REPLACE_KEY_HASH } from './ReplaceKeyPrompt';
 import { useRotateKeys } from './useRotateKeys';
 import { useRun } from './useRun';
 import { useSecondSteps } from './useSecondSteps';
+import { asksForSecretKey, useSecretKeyCard, useSecretKeyState } from './useSecretKeyCard';
 import { useSignedWrites } from './useSignedWrites';
 import { SecurityView, type TotpState } from './SecurityView';
-import { ProofMailProvider, ProofSecretKeyProvider } from './proofMail';
+import { ProofEmailProvider, ProofMailProvider, ProofSecretKeyProvider } from './proofMail';
 import { useCanMail, useWireProof } from './useWireProof';
+import { WaysIn } from './WaysIn';
 
 const emergencyApi = createEmergencyApi(api);
 const passkeysApi = createPasskeysApi(api);
@@ -104,14 +110,18 @@ export default function Security() {
     passkeys.data.length === 0 &&
     secondSteps.props.securityKeys !== undefined &&
     secondSteps.props.securityKeys.length === 0;
-  const recoveryKit = useRecoveryKit(secondStepOn, hasPassword);
+  // A server with this feature asks a fresh proof for what used to take none.
+  const takesProof = config.data?.features?.includes('approval-proof') === true;
+  const recoveryKit = useRecoveryKit(secondStepOn, hasPassword, takesProof);
   // Wait until the second steps, profile (hasPassword) and passkeys are all loaded before
   // choosing a proof method or enabling actions that depend on them.
   const stepsKnown =
     methods !== undefined && profile.data !== undefined && passkeys.data !== undefined;
   const hasSecondStep = (methods?.length ?? 0) > 0;
   const accountEmail = profile.data?.email ?? state.email ?? '';
-  const usesSecretKey = (profile.data?.secretKeyVersion ?? 0) >= 1;
+  const secretKeyState = useSecretKeyState(accountEmail, hasPassword);
+  // Password proofs ask for the Secret Key only where this browser doesn't hold it.
+  const usesSecretKey = asksForSecretKey(secretKeyState.data, profile.data?.secretKeyVersion);
   const rotation = useRotateKeys(accountEmail, hasSecondStep, usesSecretKey);
   // A browser with no WebAuthn can use no key and the card of the second steps reads none, but it
   // must still be known that there is one: else an account whose way in is a security key is sent to
@@ -132,11 +142,13 @@ export default function Security() {
   // Only where the server says so, and once the keys are known, so the card can say whether there is one to prove with.
   const firstPassword = useFirstPassword(
     profile.data?.canSetFirstPassword === true && stepsKnown && !keysUnknown ? passwordless : undefined,
-    usesSecretKey,
     accountEmail,
+    profile.data?.name ?? undefined,
   );
   const signedWrites = useSignedWrites(accountEmail, hasSecondStep, usesSecretKey, passwordless);
   const navigate = useNavigate();
+  // Followed as it changes: the links that open the replacement can be on this very page.
+  const hash = useRouterState({ select: (router) => router.location.hash });
   const deleteAccount = useDeleteAccount(
     accountEmail,
     hasSecondStep,
@@ -144,6 +156,15 @@ export default function Security() {
     usesSecretKey,
     passwordless,
   );
+  const secretKey = useSecretKeyCard({
+    email: accountEmail,
+    hasPassword,
+    version: profile.data?.secretKeyVersion,
+    state: secretKeyState.data,
+    secondStep: secondStepOn,
+    passwordless,
+    askProof: () => secondSteps.props.actions.askProof(),
+  });
   const loadFailed =
     twoStepList.isError || secondSteps.loadFailed || profile.isError || passkeys.isError;
   const [confirming, setConfirming] = useState<EmergencyConfirmState | null>(null);
@@ -184,6 +205,7 @@ export default function Security() {
   return (
     <ProofMailProvider value={canMail}>
       <ProofSecretKeyProvider value={usesSecretKey}>
+        <ProofEmailProvider value={accountEmail}>
         <SecurityView
         email={accountEmail}
         hasPassword={hasPassword}
@@ -200,6 +222,7 @@ export default function Security() {
           deleteAccount.props.busy ||
           signedWrites.props.busy ||
           firstPassword.card?.busy === true ||
+          secretKey.card?.busy === true ||
           !stepsKnown
         }
         loadFailed={
@@ -220,18 +243,25 @@ export default function Security() {
           secondSteps.error ??
           recoveryKit.error ??
           firstPassword.error ??
+          secretKey.error ??
           rotation.error ??
           signedWrites.error ??
           deleteAccount.error
         }
         ownFingerprint={fingerprint.data}
         firstPassword={firstPassword.card}
+        secretKey={
+          secretKey.card && stepsKnown
+            ? { ...secretKey.card, replaceKey: () => void navigate({ to: '/security', hash: 'replace-vault-key' }) }
+            : undefined
+        }
         awaitsAdmin={profile.data?.awaitsAdmin}
         proofNeeded={proofNeeded}
         passwordProof={passwordProof}
         keyOnly={keyOnly}
         passkeyFirst={passkeyFirst}
         onChangePassword={() => void navigate({ to: '/profile' })}
+        waysIn={<WaysIn />}
         onSignInAgain={() => void signOut().then(() => navigate({ to: '/sign-in' }))}
         secondSteps={{
           ...secondSteps.props,
@@ -241,7 +271,11 @@ export default function Security() {
           busy: secondSteps.props.busy || !stepsKnown,
         }}
         recoveryKit={{ ...recoveryKit.props, busy: recoveryKit.props.busy || !stepsKnown }}
-        rotateKeys={{ ...rotation.props, busy: rotation.props.busy || !stepsKnown }}
+        rotateKeys={{
+          ...rotation.props,
+          busy: rotation.props.busy || !stepsKnown,
+          openNow: hash === REPLACE_KEY_HASH,
+        }}
         signedWrites={{ ...signedWrites.props, busy: signedWrites.props.busy || !stepsKnown || keysUnknown }}
         deleteAccount={{ ...deleteAccount.props, busy: deleteAccount.props.busy || !stepsKnown || keysUnknown }}
         totpError={totpRun.error}
@@ -280,6 +314,7 @@ export default function Security() {
                 proofNeeded,
                 passwordProof,
                 keyOnly,
+                needsSecretKey: secretKey.card?.state === 'add' || secretKey.card?.state === 'make',
                 keyProof: secondSteps.props.keyProof,
                 // A code is mailed only beside a second step other than the app, as for the app itself.
                 mailsCode: canMail && (methods?.some((m) => m !== 'totp') ?? false),
@@ -294,7 +329,11 @@ export default function Security() {
                     let held = preparedPasskey.current;
                     if (!held || Date.now() - held.at > PREPARED_PASSKEY_MS) {
                       held = {
-                        made: await preparePasskey({ passkeys: passkeysApi, crypto: vaultCrypto }),
+                        made: await preparePasskey(
+                          gatedPasskeyDeps(state.userId ?? undefined, passkeysApi, vaultCrypto, () =>
+                            passkeyKey(accountEmail),
+                          ),
+                        ),
                         at: Date.now(),
                       };
                       preparedPasskey.current = held;
@@ -352,7 +391,12 @@ export default function Security() {
               const fingerprint = current.fingerprint;
               void change(() =>
                 confirmEmergencyContact(
-                  { api: emergencyApi, crypto: sharingCrypto, keyVersion: () => vaultCrypto.ownKeyVersion() },
+                  {
+                    api: emergencyApi,
+                    crypto: sharingCrypto,
+                    keyVersion: () => vaultCrypto.ownKeyVersion(),
+                    account: state.userId ?? undefined,
+                  },
                   view,
                   fingerprint,
                 ),
@@ -380,6 +424,7 @@ export default function Security() {
           },
         }}
       />
+        </ProofEmailProvider>
       </ProofSecretKeyProvider>
     </ProofMailProvider>
   );

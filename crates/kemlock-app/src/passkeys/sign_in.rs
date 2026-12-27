@@ -27,7 +27,7 @@ use crate::ports::{
 use crate::privacy::ensure_not_pending;
 use crate::session::{DeviceInfo, Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod, SsoError};
-use kemlock_domain::{PasskeyId, PrfWrap};
+use kemlock_domain::{PasskeyId, PrfWrap, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
@@ -148,6 +148,19 @@ where
     /// remembers the challenge as used, so made-up ones take no room in that memory.
     pub fn check_challenge(&self, sealed: &[u8]) -> Result<(), AppError> {
         self.open_challenge(sealed).map(|_| ())
+    }
+
+    /// Whose passkey `response` names. It is not checked: that is
+    /// [`verify`](Self::verify)'s.
+    pub async fn holder(&self, response: &[u8]) -> Result<Option<UserId>, AppError> {
+        let Ok(ids) = self.webauthn.response_ids(response) else {
+            return Ok(None);
+        };
+        Ok(self
+            .passkeys
+            .passkey_by_credential(&ids.credential_id)
+            .await?
+            .map(|passkey| passkey.user))
     }
 
     /// The second half: checks the authenticator's answer and signs the device in.

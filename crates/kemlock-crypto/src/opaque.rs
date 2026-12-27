@@ -246,7 +246,7 @@ pub fn client_registration_finish(
     state: ClientRegistration,
     password: &[u8],
     response: &[u8],
-) -> Result<(Vec<u8>, [u8; 64]), Error> {
+) -> Result<(Vec<u8>, Zeroizing<[u8; 64]>), Error> {
     client_registration_finish_with(&mut SystemRng, state, password, response)
 }
 
@@ -255,7 +255,7 @@ pub(crate) fn client_registration_finish_with<R: RngCore + CryptoRng>(
     state: ClientRegistration,
     password: &[u8],
     response: &[u8],
-) -> Result<(Vec<u8>, [u8; 64]), Error> {
+) -> Result<(Vec<u8>, Zeroizing<[u8; 64]>), Error> {
     let response = RegistrationResponse::<Suite>::deserialize(response).map_err(invalid)?;
     let finished = state
         .0
@@ -268,7 +268,7 @@ pub(crate) fn client_registration_finish_with<R: RngCore + CryptoRng>(
         .map_err(invalid)?;
     Ok((
         finished.message.serialize().to_vec(),
-        fixed(&finished.export_key),
+        Zeroizing::new(fixed(&finished.export_key)),
     ))
 }
 
@@ -290,7 +290,7 @@ pub(crate) fn client_login_start_with<R: RngCore + CryptoRng>(
 
 /// What a finished client login gives: the finalization for the server, the session key and the
 /// export key.
-pub type LoginFinished = (Vec<u8>, Vec<u8>, [u8; 64]);
+pub type LoginFinished = (Vec<u8>, Zeroizing<Vec<u8>>, Zeroizing<[u8; 64]>);
 
 /// Finishes a login with the server's credential response. Fails when the password is wrong or
 /// the response is fake. Returns the 64-byte finalization for the server, the 64-byte session key
@@ -322,8 +322,8 @@ pub(crate) fn client_login_finish_with<R: RngCore + CryptoRng>(
         .map_err(invalid)?;
     Ok((
         finished.message.serialize().to_vec(),
-        finished.session_key.to_vec(),
-        fixed(&finished.export_key),
+        Zeroizing::new(finished.session_key.to_vec()),
+        Zeroizing::new(fixed(&finished.export_key)),
     ))
 }
 
@@ -342,7 +342,7 @@ mod tests {
         server: &OpaqueServer,
         credential_id: &[u8],
         password: &[u8],
-    ) -> (Vec<u8>, [u8; 64]) {
+    ) -> (Vec<u8>, Zeroizing<[u8; 64]>) {
         let (state, request) = client_registration_start(password).expect("start");
         assert_eq!(request.len(), 32);
         let response = server
@@ -375,10 +375,10 @@ mod tests {
         let server_session =
             OpaqueServer::login_finish(&state, &finalization).expect("server finish");
         assert_eq!(server_session.len(), 64);
-        assert_eq!(client_session, server_session);
+        assert_eq!(*client_session, server_session);
         // The export key is the same at registration and at every login.
         assert_eq!(login_export, registration_export);
-        assert_ne!(registration_export, [0u8; 64]);
+        assert_ne!(*registration_export, [0u8; 64]);
     }
 
     #[test]
@@ -395,7 +395,7 @@ mod tests {
             let (finalization, session, _) =
                 client_login_finish(client, &MASTER_KEY, &response).expect("finish");
             assert_eq!(
-                session,
+                *session,
                 OpaqueServer::login_finish(&state, &finalization).expect("server finish")
             );
             sessions.push(session);
@@ -510,7 +510,7 @@ mod tests {
         let (finalization, session, _) =
             client_login_finish(client, &MASTER_KEY, &response).expect("finish");
         assert_eq!(
-            session,
+            *session,
             OpaqueServer::login_finish(&state, &finalization).expect("server finish")
         );
     }

@@ -36,6 +36,8 @@ pub struct EmailChange {
     pub auth_protocol_version: Option<u8>,
     /// The Secret Key version (`0`, `1`, or `2`) that goes with `wrapped_root_key`.
     pub secret_key_version: Option<u8>,
+    /// The client's sealed copy of the Secret Key, stored with the account when the link is opened.
+    pub sealed_secret_key: Option<Vec<u8>>,
     pub requested_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
@@ -78,6 +80,7 @@ mod tests {
             opaque_epoch: Some(1),
             auth_protocol_version: Some(1),
             secret_key_version: Some(0),
+            sealed_secret_key: None,
             requested_at: datetime!(2026-11-25 10:00 UTC),
             expires_at,
         }

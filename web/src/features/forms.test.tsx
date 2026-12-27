@@ -64,7 +64,7 @@ describe('SetupAdminForm', () => {
     const onSubmit = vi.fn();
     renderWithIntl(<SetupAdminForm onSubmit={onSubmit} />);
     const user = userEvent.setup({ delay: null });
-    await fill(user, 'a long enough password', 'a long enough passwor');
+    await fill(user, 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbi');
     expect(await screen.findByText(/passwords don't match/)).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
@@ -73,12 +73,12 @@ describe('SetupAdminForm', () => {
     const onSubmit = vi.fn();
     renderWithIntl(<SetupAdminForm onSubmit={onSubmit} />);
     const user = userEvent.setup({ delay: null });
-    await fill(user, 'a long enough password', 'a long enough password');
+    await fill(user, 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit');
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
     expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
       name: 'Sam Rivera',
       email: 'sam@example.co',
-      password: 'a long enough password',
+      password: 'tarmac lantern pickle orbit',
     });
   });
 
@@ -91,7 +91,7 @@ describe('SetupAdminForm', () => {
     expect(box).not.toBeChecked();
     await user.click(box);
     expect(box).toBeChecked();
-    await fill(user, 'a long enough password', 'a long enough password');
+    await fill(user, 'tarmac lantern pickle orbit', 'tarmac lantern pickle orbit');
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
     expect(onSubmit.mock.calls[0]?.[1]).toEqual({ passkey: true });
   });
@@ -130,7 +130,7 @@ describe('SetupServerForm', () => {
     const user = userEvent.setup({ delay: null });
     await user.click(screen.getByRole('switch', { name: /Encrypted backups/ }));
     await user.click(screen.getByRole('button', { name: 'Save and finish' }));
-    expect(await screen.findByText(/isn't an age key backups can use/, { selector: '.error' })).toBeInTheDocument();
+    expect(await screen.findByText(/isn't a key backups can use/, { selector: '.error' })).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
 });

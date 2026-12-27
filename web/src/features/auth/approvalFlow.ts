@@ -7,24 +7,26 @@
 //   3. the request is polled until an open device approves it with the root key sealed to our key;
 //   4. the worker opens the box with aad = account id ‖ request id, the account id coming from the
 //      approved poll, so an answer can't be replayed onto another request;
-//   5. a challenge, signed for by this device's DPoP key, trades the approval for tokens, and the
-//      vault opens with the root key that never left the worker;
+//   5. a challenge, signed for by this device's DPoP key, trades the approval for tokens, after the
+//      account's second step where it has one, and the vault opens with the root key that never
+//      left the worker;
 //   6. nothing on this device authenticates that root key, so a server could have sealed one of its
 //      own to our one-time key, with sealed private keys that open under it. The worker therefore
 //      opens the vault only if the private keys are the ones of the account's public bundle, and
 //      the person then compares that bundle's fingerprint with the one the approving device shows
 //      before the vault is treated as open (docs/crypto.md, "Device-approval phrase"). A mismatch,
-//      or no answer, locks the worker and ends the session.
+//      or no answer, locks the worker and ends the session, and signs the device out on the server.
 import type { Api } from '@/api/client';
 import { tokensFromResponse } from '@/api/client';
 import type { NewDeviceApi } from '@/api/devices';
-import type { DeviceDto } from '@/api/types';
+import type { DeviceDto, TokenResponse } from '@/api/types';
 import type { Session } from '@/app/session';
 import type { CryptoPort } from '@/crypto-port';
 import { CryptoError } from '@/crypto/types';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 import { approvalPhrase } from '@/lib/approvalPhrase';
 import { type DeviceAccount, rememberDeviceId } from '@/lib/device';
+import { openWithRoot } from './openWithRoot';
 
 export interface DeviceApprovalDeps {
   approval: NewDeviceApi;
@@ -38,6 +40,13 @@ export interface DeviceApprovalDeps {
    * the same as the approving device's. Resolves false when `signal` aborts.
    */
   confirmFingerprint: (fingerprint: string, signal: AbortSignal) => Promise<boolean>;
+  /**
+   * Has the person pass the second step of `challenge` and resolves with the tokens it gives, or
+   * with nothing when `signal` aborts. Rejects when the step is over.
+   */
+  secondStep: (challenge: string, signal: AbortSignal) => Promise<TokenResponse | undefined>;
+  /** Signs out, on the server, a sign-in that gave tokens and is not kept. */
+  discard: (tokens: TokenResponse) => Promise<void>;
   session: Session;
   device: (account?: DeviceAccount) => DeviceDto;
   now?: () => number;
@@ -52,6 +61,8 @@ export type ApprovalProgress =
   /** The phrase to match against the approving device's, and when the request lapses. */
   | { step: 'waiting'; phrase: string; expiresAt: string }
   | { step: 'signing-in' }
+  /** Approved, and the account asks for its second step too. */
+  | { step: 'second-step'; methods: string[] }
   /** The vault's keys are open; the person compares this fingerprint with the approving device's. */
   | { step: 'compare'; fingerprint: string };
 
@@ -69,6 +80,19 @@ export class ApprovalRefused extends Error {
     super(`the approval was refused: ${reason}`);
     this.name = 'ApprovalRefused';
   }
+}
+
+/**
+ * Hands the tokens of an answered second step to the flow that waits for them. Where the person gave
+ * up meanwhile nobody will keep that sign-in, so it is taken back.
+ */
+export function answerSecondStep(
+  waiting: { signal: AbortSignal; resolve: (tokens: TokenResponse) => void },
+  tokens: TokenResponse,
+  discard: DeviceApprovalDeps['discard'],
+): void {
+  if (waiting.signal.aborted) void discard(tokens).catch(() => undefined);
+  else waiting.resolve(tokens);
 }
 
 const defaultWait = (ms: number, signal: AbortSignal): Promise<void> =>
@@ -146,8 +170,21 @@ export async function signInWithAnotherDevice(
           decodeB64(poll.sealedKey),
         );
         const { challenge } = await deps.approval.challenge(requested.requestId);
-        const tokens = await deps.approval.verify(challenge);
-        if (tokens.userId !== poll.accountId) throw new ApprovalRefused('account');
+        let answer = await deps.approval.verify(challenge);
+        if ('status' in answer) {
+          onProgress({ step: 'second-step', methods: answer.methods ?? ['totp'] });
+          const passed = await deps.secondStep(answer.challenge, signal);
+          if (!passed) return { status: 'cancelled' };
+          onProgress({ step: 'signing-in' });
+          answer = passed;
+        }
+        const tokens = answer;
+        // Not waited for: the person is told what went wrong however slow the server is.
+        const takeBack = () => void deps.discard(tokens).catch(() => undefined);
+        if (tokens.userId !== poll.accountId) {
+          takeBack();
+          throw new ApprovalRefused('account');
+        }
         deps.session.tokenStore.set(tokensFromResponse(tokens, now()));
         rememberDeviceId(tokens.deviceId, { userId: tokens.userId, email });
         deps.session.signedIn({
@@ -162,13 +199,8 @@ export async function signInWithAnotherDevice(
           // private keys and the bundle are both required, and the worker refuses unless the keys
           // are the bundle's. The unlock consumes the root handle; releasing it afterwards (in
           // `finally`) is harmless.
-          if (!keys.sealedPrivateKeys || !keys.publicBundle) throw new ApprovalRefused('keys');
           try {
-            await deps.crypto.unlockWithRoot(tokens.userId, root, {
-              keyVersion: keys.keyVersion,
-              sealedPrivateKeys: decodeB64(keys.sealedPrivateKeys),
-              publicBundle: decodeB64(keys.publicBundle),
-            });
+            await openWithRoot(deps.crypto, tokens.userId, root, keys.keyVersion, keys);
           } catch (error) {
             // The worker only says "invalid" for keys that are not the bundle's (or do not open
             // under this root key): tell the person that, not a generic failure. A worker that
@@ -183,6 +215,7 @@ export async function signInWithAnotherDevice(
           }
         } catch (error) {
           await deps.crypto.lock().catch(() => undefined);
+          takeBack();
           deps.session.end();
           throw error;
         }

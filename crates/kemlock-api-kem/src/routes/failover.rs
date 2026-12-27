@@ -121,6 +121,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         }
         let request: DeviceVerifyRequest = body.json()?;
         let challenge = decode("challenge", &request.challenge)?;
+        if let Some(user) = api.key_sign_in().holder(&challenge).await? {
+            api.settled(user).await?;
+        }
         let verified = api.key_sign_in().verify(&challenge, &proof.jkt).await;
         api.log_attempt(api.attempt("device-key", None, &verified, proof.ip, token_ids))
             .await;
@@ -171,6 +174,7 @@ fn doc_device_key_challenge() {}
     responses(
         (status = 200, description = "Signed in with the device key; no password was involved", body = TokenResponse),
         (status = 401, description = "The challenge is wrong, expired, or for another key", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

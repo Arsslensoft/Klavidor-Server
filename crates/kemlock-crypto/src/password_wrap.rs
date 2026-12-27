@@ -123,7 +123,7 @@ pub fn auth_secret_v2(
     password_key: &[u8; 32],
     secret_key: &[u8; SECRET_KEY_LEN],
     salt: &[u8],
-) -> Result<[u8; 32], Error> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     auth_secret_v2_in::<Active>(password_key, secret_key, salt)
 }
 
@@ -131,15 +131,15 @@ pub(crate) fn auth_secret_v2_in<B: Backend>(
     password_key: &[u8; 32],
     secret_key: &[u8; SECRET_KEY_LEN],
     salt: &[u8],
-) -> Result<[u8; 32], Error> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     if !(SALT_LEN..=MAX_SALT_LEN).contains(&salt.len()) {
         return Err(Error::invalid());
     }
     let mut ikm = Zeroizing::new([0u8; 32 + SECRET_KEY_LEN]);
     ikm[..32].copy_from_slice(password_key);
     ikm[32..].copy_from_slice(secret_key);
-    let mut out = [0u8; 32];
-    B::hkdf_sha256(&*ikm, Some(salt), AUTH_V2_INFO, &mut out)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    B::hkdf_sha256(&*ikm, Some(salt), AUTH_V2_INFO, &mut *out)?;
     Ok(out)
 }
 
@@ -256,7 +256,7 @@ pub fn auth_secret_v3(
     password_key: &[u8; 32],
     secret_key: &[u8; SECRET_KEY_V2_LEN],
     salt: &[u8],
-) -> Result<[u8; 32], Error> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     auth_secret_v3_in::<Active>(password_key, secret_key, salt)
 }
 
@@ -264,15 +264,15 @@ pub(crate) fn auth_secret_v3_in<B: Backend>(
     password_key: &[u8; 32],
     secret_key: &[u8; SECRET_KEY_V2_LEN],
     salt: &[u8],
-) -> Result<[u8; 32], Error> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     if !(SALT_LEN..=MAX_SALT_LEN).contains(&salt.len()) {
         return Err(Error::invalid());
     }
     let mut ikm = Zeroizing::new([0u8; 32 + SECRET_KEY_V2_LEN]);
     ikm[..32].copy_from_slice(password_key);
     ikm[32..].copy_from_slice(secret_key);
-    let mut out = [0u8; 32];
-    B::hkdf_sha512(&*ikm, Some(salt), AUTH_V3_INFO, &mut out)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    B::hkdf_sha512(&*ikm, Some(salt), AUTH_V3_INFO, &mut *out)?;
     Ok(out)
 }
 
@@ -473,11 +473,11 @@ mod tests {
             let salt = crate::rand::try_bytes::<B, 16>().expect("salt");
             let short_salt = crate::rand::try_bytes::<B, 8>().expect("short salt");
             let root = RootKey::from_bytes(&[7u8; 64]);
-            let auth = auth_secret_v2_in::<B>(&MASTER, &SK, &salt).expect("auth secret");
+            let auth: [u8; 32] = *auth_secret_v2_in::<B>(&MASTER, &SK, &salt).expect("auth secret");
             assert_ne!(auth, MASTER);
             assert_ne!(
                 auth,
-                auth_secret_v2_in::<B>(&MASTER, &[6; SECRET_KEY_LEN], &salt).expect("other sk")
+                *auth_secret_v2_in::<B>(&MASTER, &[6; SECRET_KEY_LEN], &salt).expect("other sk")
             );
             assert!(auth_secret_v2_in::<B>(&MASTER, &SK, &short_salt).is_err());
 
@@ -507,11 +507,11 @@ mod tests {
             let salt = crate::rand::try_bytes::<B, 16>().expect("salt");
             let short_salt = crate::rand::try_bytes::<B, 8>().expect("short salt");
             let root = RootKey::from_bytes(&[7u8; 64]);
-            let auth = auth_secret_v3_in::<B>(&MASTER, &SK2, &salt).expect("auth v3");
+            let auth: [u8; 32] = *auth_secret_v3_in::<B>(&MASTER, &SK2, &salt).expect("auth v3");
             assert_ne!(auth, MASTER);
             assert_ne!(
                 auth,
-                auth_secret_v3_in::<B>(&MASTER, &[0x2b; SECRET_KEY_V2_LEN], &salt).expect("other sk2")
+                *auth_secret_v3_in::<B>(&MASTER, &[0x2b; SECRET_KEY_V2_LEN], &salt).expect("other sk2")
             );
             assert!(auth_secret_v3_in::<B>(&MASTER, &SK2, &short_salt).is_err());
 

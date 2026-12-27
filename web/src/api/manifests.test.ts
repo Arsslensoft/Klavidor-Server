@@ -16,7 +16,7 @@ describe('the manifests client', () => {
     const request = vi.fn(async () => DTO);
     const api = createManifestsApi({ request } as never);
     expect(await api.get(DTO.owner)).toEqual(DTO);
-    expect(request).toHaveBeenCalledWith({ method: 'GET', path: `/kem/v1/manifests/${DTO.owner}` });
+    expect(request).toHaveBeenCalledWith({ method: 'GET', path: `/kem/v1/manifests/${DTO.owner}`, timeoutMs: 30_000 });
 
     request.mockRejectedValueOnce(new ApiError(404, { type: 'urn:kemlock:problem:not-found', title: 'x', status: 404 }));
     expect(await api.get(DTO.owner)).toBeNull();

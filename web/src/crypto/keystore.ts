@@ -1,6 +1,6 @@
 // Where the DPoP key pair lives: IndexedDB, as a structured-cloned CryptoKeyPair whose private key
-// is non-extractable. The browser stores the key object, never its bytes, so a script that can
-// read the database still cannot read the key.
+// is non-extractable. The browser stores the key object, never its bytes, so a copy of the database
+// does not hold the key. A script running in the page can still open the database and use it.
 
 import { CryptoError } from './types';
 

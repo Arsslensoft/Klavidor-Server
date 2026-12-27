@@ -21,7 +21,7 @@ export async function wireProof(deps: ReauthDeps, email: string, proof: UiProof)
       proof.masterPassword,
       proof.secretKey,
     ).catch((error: unknown) => {
-      throw error instanceof CredentialsError ? new WrongPasswordError() : error;
+      throw error instanceof CredentialsError ? new WrongPasswordError(error) : error;
     });
     return { password };
   }

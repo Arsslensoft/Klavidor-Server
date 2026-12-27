@@ -25,6 +25,7 @@ use kemlock_app::admin::settings::{
 use kemlock_app::admin::{AdminError, EnvSettings, Live, Settings, SettingsRepo};
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::SecretSeal;
+use kemlock_app::quota::StorageLimits;
 use kemlock_backup::Schedule;
 use kemlock_domain::privacy::Retention;
 use kemlock_notify::mail::{LogMailer, Mail, MailError, Mailer, SmtpConfig, SmtpMailer};
@@ -270,6 +271,15 @@ pub struct Snapshot {
     pub space_attachment_limit: Option<u64>,
     /// The same for the file Sends of an account (`KEMLOCK_USER_SEND_LIMIT`).
     pub send_limit: Option<u64>,
+    /// The limits on everything one account keeps (`KEMLOCK_USER_STORAGE_LIMIT_MIB` and
+    /// `KEMLOCK_USER_VAULT_LIMIT_MIB`), in bytes.
+    pub storage_limits: StorageLimits,
+    /// `KEMLOCK_USER_SPACE_LIMIT`.
+    pub space_count_limit: Option<u64>,
+    /// `KEMLOCK_USER_SEND_COUNT_LIMIT`.
+    pub send_count_limit: Option<u64>,
+    /// `KEMLOCK_STORAGE_FREE_FLOOR_MIB`, in bytes; 0 for no floor.
+    pub free_floor: u64,
     pub retention: RetentionOverrides,
     pub rate_sign_in_per_minute: u32,
     pub rate_password_failures: u32,
@@ -297,6 +307,7 @@ pub struct Snapshot {
     pub space_chain_external_changes: String,
     /// Post-breach resilience policy settings (`resilience-spec.md`, Pillar 4).
     pub allow_web_vault: bool,
+    pub max_session_days: u32,
 }
 
 fn flag(view: &SettingView) -> bool {
@@ -342,6 +353,12 @@ fn quota(view: &SettingView) -> Option<u64> {
         Source::Saved if kib == 0 => None,
         Source::Saved | Source::Env => Some(kib.saturating_mul(1024)),
     }
+}
+
+/// A limit whose default holds too, in `unit`s; 0 is no limit.
+fn bound(view: &SettingView, unit: u64) -> Option<u64> {
+    let n = u64::try_from(int(view)).unwrap_or(0);
+    (n > 0).then(|| n.saturating_mul(unit))
 }
 
 /// A period a setting other than the default sets.
@@ -404,6 +421,13 @@ impl Snapshot {
             user_attachment_limit: quota(view("user_attachment_limit_kib")?),
             space_attachment_limit: quota(view("space_attachment_limit_kib")?),
             send_limit: quota(view("send_file_limit_kib")?),
+            storage_limits: StorageLimits {
+                total: bound(view("user_storage_limit_mib")?, MIB),
+                vault: bound(view("user_vault_limit_mib")?, MIB),
+            },
+            space_count_limit: bound(view("user_space_limit")?, 1),
+            send_count_limit: bound(view("user_send_count_limit")?, 1),
+            free_floor: bound(view("storage_free_floor_mib")?, MIB).unwrap_or(0),
             retention: RetentionOverrides {
                 event_log_days: period(view("event_log_days")?),
                 sign_in_log_days: period(view("sign_in_log_days")?),
@@ -431,6 +455,7 @@ impl Snapshot {
             federation_promotion: text("federation_promotion")?,
             space_chain_external_changes: text("space_chain_external_changes")?,
             allow_web_vault: flag(view("allow_web_vault")?),
+            max_session_days: text("max_session_days")?.parse().unwrap_or(0),
         })
     }
 }
@@ -562,6 +587,10 @@ pub fn apply(snapshot: &Snapshot, live: &Live, limits: &Limits, mailer: &SwitchM
     live.set_user_attachment_limit(snapshot.user_attachment_limit);
     live.set_space_attachment_limit(snapshot.space_attachment_limit);
     live.set_send_limit(snapshot.send_limit);
+    live.set_storage_limits(snapshot.storage_limits);
+    live.set_space_count_limit(snapshot.space_count_limit);
+    live.set_send_count_limit(snapshot.send_count_limit);
+    live.set_free_floor(snapshot.free_floor);
     limits.sign_in.set_limit(snapshot.rate_sign_in_per_minute);
     live.set_password_limit(snapshot.rate_password_failures);
     live.set_second_step_limit(snapshot.rate_second_step_failures);
@@ -576,6 +605,7 @@ pub fn apply(snapshot: &Snapshot, live: &Live, limits: &Limits, mailer: &SwitchM
         .set_limit(snapshot.rate_second_step_challenges);
     limits.register.set_limit(snapshot.rate_register_per_hour);
     live.set_allow_web_vault(snapshot.allow_web_vault);
+    live.set_max_session_days(snapshot.max_session_days);
     mailer.follow(snapshot);
 }
 
@@ -987,6 +1017,11 @@ mod tests {
         assert_eq!(snapshot.user_attachment_limit, None, "unset is no limit");
         assert_eq!(snapshot.space_attachment_limit, None);
         assert_eq!(snapshot.send_limit, None);
+        assert_eq!(snapshot.storage_limits.total, Some(10_240 * MIB));
+        assert_eq!(snapshot.storage_limits.vault, Some(1_024 * MIB));
+        assert_eq!(snapshot.space_count_limit, Some(100));
+        assert_eq!(snapshot.send_count_limit, Some(1_000));
+        assert_eq!(snapshot.free_floor, 512 * MIB);
         assert_eq!(snapshot.retention, RetentionOverrides::default());
         assert_eq!(snapshot.rate_sign_in_per_minute, 10);
         assert_eq!(snapshot.rate_password_failures, 10);

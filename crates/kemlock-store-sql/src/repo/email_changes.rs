@@ -1,9 +1,11 @@
 //! `ProfileRepo` on `sso_identities`, `email_changes`, and the two writes that replace an account's
 //! sign-in records.
 
-use super::items::lock_meta;
+use super::items::{lock_meta, mark_signed_only, unsigned_live_in};
+use crate::column_seal::{Column as Sealed, Columns, is_unopened};
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
+use crate::repo::users::release_address;
 use crate::store::SqlStore;
 use crate::tables::federation::vault_federation;
 use crate::tables::federation_wiring::replicated_accounts;
@@ -12,9 +14,11 @@ use crate::tables::sso::identities;
 use crate::tables::{email_changes, emergency_access, users};
 use kemlock_app::ports::StoreError;
 use kemlock_app::profile::ProfileRepo;
-use kemlock_domain::{Email, EmailChange, Owner, ServerId, User, UserId, UserResilience};
+use kemlock_domain::{
+    CopyChange, Email, EmailChange, Owner, SecretKeyCopy, ServerId, User, UserId, UserResilience,
+};
 use kemlock_federation::home::Policy;
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
@@ -82,6 +86,7 @@ async fn may_gain_a_password(
 /// matched, and `Duplicate` when the address is taken.
 async fn update_account(
     db: &DatabaseTransaction,
+    columns: &Columns,
     me: ServerId,
     before: &User,
     after: &User,
@@ -95,26 +100,38 @@ async fn update_account(
         return Ok(false);
     }
     let (opaque_v1, opaque_v2, auth_ver) = users::split_opaque_records(&after.opaque_record);
+    let account = before.id.0;
+    let has_v2 = opaque_v2.is_some();
     let mut row = users::ActiveModel {
-        opaque_record: Set(opaque_v1),
-        opaque2_record: Set(opaque_v2.clone()),
+        opaque_record: Set(columns.seal_optional(Sealed::OpaqueRecord, account, opaque_v1)?),
+        opaque2_record: Set(columns.seal_optional(Sealed::Opaque2Record, account, opaque_v2)?),
         kdf_memory_kib: Set(i64::from(after.kdf.memory_kib)),
         kdf_iterations: Set(i64::from(after.kdf.iterations)),
         kdf_parallelism: Set(i64::from(after.kdf.parallelism)),
         kdf_salt: Set(after.kdf.salt.clone()),
-        wrapped_root_key: Set(after.wrapped_root_key.clone()),
+        wrapped_root_key: Set(columns.seal(
+            Sealed::WrappedRootKey,
+            account,
+            after.wrapped_root_key.clone(),
+        )?),
         security_stamp: Set(after.security_stamp),
         updated_at: Set(utc(after.updated_at)),
         ..Default::default()
     };
+    // A record that didn't open would be taken for one of the other protocol: leave it be.
+    if is_unopened(&after.opaque_record) {
+        row.opaque_record = NotSet;
+        row.opaque2_record = NotSet;
+    }
     if let Some(versions) = versions {
         row.opaque_epoch = Set(i64::from(versions.opaque_epoch.max(1)));
         row.auth_protocol_version = Set(i64::from(versions.auth_protocol_version.max(1)));
         row.secret_key_version = Set(i64::from(versions.secret_key_version));
-    } else if opaque_v2.is_some() {
+    } else if has_v2 {
         row.auth_protocol_version = Set(auth_ver);
     }
     if address {
+        release_address(db, me, &after.email, before.id).await?;
         row.email = Set(after.email.as_str().to_owned());
     }
     let written = users::Entity::update_many()
@@ -129,6 +146,36 @@ async fn update_account(
         Err(err) if is_unique_violation(&err) => Err(StoreError::Duplicate),
         Err(err) => Err(map_db(err)),
     }
+}
+
+/// Applies a [`CopyChange`] to the account's sealed copy of its Secret Key, in the caller's
+/// transaction.
+async fn write_copy(
+    db: &DatabaseTransaction,
+    columns: &Columns,
+    user: UserId,
+    copy: &CopyChange,
+) -> Result<(), StoreError> {
+    let (sealed, key_version) = match copy {
+        CopyChange::Keep => return Ok(()),
+        CopyChange::Set(copy) => {
+            let sealed = columns.seal(Sealed::SealedSecretKey, user.0, copy.sealed.clone())?;
+            (Some(sealed), Some(i64::from(copy.key_version)))
+        }
+        CopyChange::Drop => (None, None),
+    };
+    let row = users::ActiveModel {
+        sealed_secret_key: Set(sealed),
+        sealed_secret_key_version: Set(key_version),
+        ..Default::default()
+    };
+    users::Entity::update_many()
+        .set(row)
+        .filter(users::Column::Id.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    Ok(())
 }
 
 /// Points the emergency-access grants of `user` at `new`: the grants the account is the contact
@@ -207,11 +254,12 @@ impl ProfileRepo for SqlStore {
                 email_changes::Column::OpaqueEpoch,
                 email_changes::Column::AuthProtocolVersion,
                 email_changes::Column::SecretKeyVersion,
+                email_changes::Column::SealedSecretKey,
                 email_changes::Column::RequestedAt,
                 email_changes::Column::ExpiresAt,
             ])
             .to_owned();
-        let written = email_changes::Entity::insert(email_changes::active(change))
+        let written = email_changes::Entity::insert(email_changes::active(change, self.columns())?)
             .on_conflict(conflict)
             .exec(self.writer())
             .await;
@@ -229,7 +277,7 @@ impl ProfileRepo for SqlStore {
             .one(self.writer())
             .await
             .store()?
-            .map(email_changes::Model::into_domain)
+            .map(|row| row.into_domain(self.columns()))
             .transpose()
     }
 
@@ -244,7 +292,7 @@ impl ProfileRepo for SqlStore {
             .one(self.writer())
             .await
             .store()?
-            .map(email_changes::Model::into_domain)
+            .map(|row| row.into_domain(self.columns()))
             .transpose()
     }
 
@@ -280,7 +328,17 @@ impl ProfileRepo for SqlStore {
     async fn replace_credentials(&self, before: &User, after: &User) -> Result<bool, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
-            if !update_account(&txn, self.origin(), before, after, false, None).await? {
+            if !update_account(
+                &txn,
+                self.columns(),
+                self.origin(),
+                before,
+                after,
+                false,
+                None,
+            )
+            .await?
+            {
                 return Ok(false);
             }
             email_changes::Entity::delete_many()
@@ -302,7 +360,10 @@ impl ProfileRepo for SqlStore {
         before: &User,
         after: &User,
         resilience: UserResilience,
+        copy: &CopyChange,
     ) -> Result<bool, StoreError> {
+        // A first password that comes with a Secret Key.
+        let first_key = before.opaque_record.is_none() && resilience.secret_key_version >= 2;
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
             let versions = CredentialVersions {
@@ -310,8 +371,27 @@ impl ProfileRepo for SqlStore {
                 auth_protocol_version: resilience.auth_protocol_version,
                 secret_key_version: resilience.secret_key_version,
             };
-            if !update_account(&txn, self.origin(), before, after, false, Some(versions)).await? {
+            if !update_account(
+                &txn,
+                self.columns(),
+                self.origin(),
+                before,
+                after,
+                false,
+                Some(versions),
+            )
+            .await?
+            {
                 return Ok(false);
+            }
+            write_copy(&txn, self.columns(), before.id, copy).await?;
+            // `update_account` took the `server_meta` lock for a first password, which the mark
+            // needs. The vault takes signed writes only from here, as one registered with a Secret
+            // Key does from the start. One that holds unsigned items is left for its owner to
+            // ask, once they are signed.
+            let owner = Owner::User(before.id);
+            if first_key && unsigned_live_in(&txn, owner).await? == 0 {
+                mark_signed_only(&txn, owner, after.updated_at).await?;
             }
             email_changes::Entity::delete_many()
                 .filter(email_changes::Column::UserId.eq(before.id.0))
@@ -335,7 +415,17 @@ impl ProfileRepo for SqlStore {
     ) -> Result<bool, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
-            if !update_account(&txn, self.origin(), before, after, false, None).await? {
+            if !update_account(
+                &txn,
+                self.columns(),
+                self.origin(),
+                before,
+                after,
+                false,
+                None,
+            )
+            .await?
+            {
                 return Ok(false);
             }
             // Only the two columns the re-key is about: the web-vault switch and the key version
@@ -404,7 +494,17 @@ impl ProfileRepo for SqlStore {
                 auth_protocol_version,
                 secret_key_version,
             };
-            if !update_account(&txn, self.origin(), before, after, true, Some(versions)).await? {
+            if !update_account(
+                &txn,
+                self.columns(),
+                self.origin(),
+                before,
+                after,
+                true,
+                Some(versions),
+            )
+            .await?
+            {
                 return Ok(false);
             }
             let spent = email_changes::Entity::delete_many()
@@ -417,6 +517,16 @@ impl ProfileRepo for SqlStore {
             if spent != 1 {
                 return Ok(false);
             }
+            // The copy that came with the change, else none once the Secret Key is another one.
+            let copy = match &change.sealed_secret_key {
+                Some(sealed) => CopyChange::Set(SecretKeyCopy {
+                    sealed: sealed.clone(),
+                    key_version: change.key_version,
+                }),
+                None if secret_key_version != current_res.secret_key_version => CopyChange::Drop,
+                None => CopyChange::Keep,
+            };
+            write_copy(&txn, self.columns(), change.user, &copy).await?;
             move_emergency(&txn, change.user, &before.email, &after.email).await?;
             Ok::<bool, StoreError>(true)
         }

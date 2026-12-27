@@ -13,17 +13,24 @@ export type VaultApi = Pick<Api, 'sync' | 'putItem' | 'putBatch'>;
 
 export function trackedApi(
   api: VaultApi,
-  keeper: Pick<ManifestKeeper, 'reset' | 'wrote' | 'listFirst'>,
+  keeper: Pick<ManifestKeeper, 'restart' | 'wrote' | 'listFirst'> &
+    Partial<Pick<ManifestKeeper, 'syncStarted' | 'syncAnswered' | 'syncFailed'>>,
 ): VaultApi {
   return {
     async sync(since, limit) {
       // A sync from scratch serves everything again: what was gathered before is stale.
-      if (since === undefined) keeper.reset();
+      if (since === undefined) keeper.restart();
+      // When the request was sent orders what it answers against this browser's writes and the
+      // lists it reads.
+      const at = keeper.syncStarted?.();
       try {
-        return await api.sync(since, limit);
+        const result = await api.sync(since, limit);
+        if (at !== undefined && !result.notModified) keeper.syncAnswered?.(at, result.page.items);
+        return result;
       } catch (error) {
+        keeper.syncFailed?.();
         // The cursor is no longer good: the vault starts again from nothing, and so does the keeper.
-        if (isApiError(error, 'full-sync-required')) keeper.reset();
+        if (isApiError(error, 'full-sync-required')) keeper.restart();
         throw error;
       }
     },

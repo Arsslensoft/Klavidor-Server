@@ -178,6 +178,7 @@ impl<S, P, K, B, A, R> FilesApi<S, P, K, B, A, R> {
         if let Some(max_size) = self.0.api.live.max_file_size() {
             config.limits.max_size = max_size;
         }
+        config.storage = self.0.api.live.storage_limits();
         config.user_quota = self.0.api.live.user_attachment_limit();
         config.space_quota = self.0.api.live.space_attachment_limit();
         config
@@ -447,6 +448,9 @@ where
     ) -> Result<Response, Problem> {
         let item = parse_item(&item)?;
         let request: StartFileRequest = body.json()?;
+        crate::limits::server_has_room(&files.0.api.live)?;
+        // Uploads started together take turns, so that one sees what another has claimed.
+        let _turn = crate::limits::gate(authed.actor.user).await;
         let started = files
             .start()
             .execute(&authed.actor, item, request.size)
@@ -489,6 +493,7 @@ where
     ) -> Result<Response, Problem> {
         let (item, file) = (parse_item(&item)?, parse_file(&file)?);
         let length = content_length(&headers)?;
+        crate::limits::server_has_room(&files.0.api.live)?;
         let mut source = RequestBody(body.into_data_stream());
         let attachment = files
             .upload()

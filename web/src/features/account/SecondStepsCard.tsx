@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { SecurityKeyDto, TwoStepSetupDto } from '@/api/twoStep';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { CopyButton } from '@/ui/CopyButton';
 import { Notice } from '@/ui/Notice';

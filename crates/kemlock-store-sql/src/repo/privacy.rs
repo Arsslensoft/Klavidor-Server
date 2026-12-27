@@ -8,6 +8,7 @@
 use super::federation::holds_uncovered;
 use super::federation_forget::{keep_copy, own_home, rehome_copy, shared_elsewhere};
 use super::items::lock_meta;
+use crate::column_seal::Columns;
 use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
@@ -44,13 +45,13 @@ use crate::tables::space_tables::{
     collection_grants, collection_keys, collections, group_members, groups, item_collections,
     members, spaces,
 };
-use crate::tables::sso::identities;
+use crate::tables::sso::{identities, removed};
 use crate::tables::sync_horizon;
 use crate::tables::{auth_requests, device_key_copies, devices, emergency_access};
 use crate::tables::{dedup_owners, duplicate_dismissals, item_tags, policies, space_chain};
 use crate::tables::{
-    refresh_tokens, report_email_proofs, report_quotas, second_step_attempts, step_up_attempts,
-    two_factor, two_factor_recovery, users,
+    refresh_tokens, report_email_proofs, report_quotas, second_step_attempts, sign_in_starts,
+    step_up_attempts, two_factor, two_factor_recovery, users,
 };
 use kemlock_app::ports::{DeviceRepo, Event, ItemStore, StoreError, TwoFactorRepo};
 use kemlock_app::privacy::{
@@ -261,6 +262,17 @@ impl AccountData for SqlStore {
         }
     }
 
+    async fn vault_page(
+        &self,
+        user: UserId,
+        cursor: &VersionVector,
+    ) -> Result<(Vec<Item>, Option<VersionVector>), StoreError> {
+        let owner = [Owner::User(user)];
+        let page = ItemStore::changes_since(self, &owner, cursor, VAULT_PAGE).await?;
+        let next = page.more.then_some(page.next);
+        Ok((page.items, next))
+    }
+
     async fn memberships(&self, user: UserId) -> Result<Vec<Member>, StoreError> {
         SpaceRepo::memberships(self, user).await
     }
@@ -281,8 +293,17 @@ impl AccountData for SqlStore {
 // ---------------------------------------------------------------------------------------------
 // Erasing an account.
 
+/// Whether the bytes `from..to` of `text` overlap a UUID written in it.
+fn inside_id(text: &str, from: usize, to: usize) -> bool {
+    const ID_LEN: usize = 36;
+    (from.saturating_sub(ID_LEN - 1)..to).any(|start| {
+        text.get(start..start + ID_LEN)
+            .is_some_and(|window| uuid::Uuid::try_parse(window).is_ok())
+    })
+}
+
 /// The text with every needle replaced by `[erased]`, matching without regard to ASCII case;
-/// `None` when no needle was in it.
+/// `None` when no needle was in it. An id is left whole, whatever it has in common with a needle.
 fn redact(text: &str, needles: &[String]) -> Option<String> {
     let mut out = text.to_owned();
     let mut changed = false;
@@ -294,6 +315,10 @@ fn redact(text: &str, needles: &[String]) -> Option<String> {
                 break;
             };
             let at = from + found;
+            if inside_id(&out, at, at + needle.len()) {
+                from = at + out[at..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
             out.replace_range(at..at + needle.len(), ERASED);
             from = at + ERASED.len();
             changed = true;
@@ -960,6 +985,11 @@ async fn erase_in(
         .exec(txn)
         .await
         .store()?;
+    sign_in_starts::Entity::delete_many()
+        .filter(sign_in_starts::Column::UserId.eq(uid))
+        .exec(txn)
+        .await
+        .store()?;
     step_up_attempts::Entity::delete_many()
         .filter(step_up_attempts::Column::UserId.eq(uid))
         .exec(txn)
@@ -972,6 +1002,11 @@ async fn erase_in(
         .store()?;
     identities::Entity::delete_many()
         .filter(identities::Column::UserId.eq(uid))
+        .exec(txn)
+        .await
+        .store()?;
+    removed::Entity::delete_many()
+        .filter(removed::Column::UserId.eq(uid))
         .exec(txn)
         .await
         .store()?;
@@ -999,7 +1034,10 @@ async fn erase_in(
         .await
         .store()?;
 
-    let mut needles = vec![user.email.as_str().to_owned()];
+    // The email is the account's alone, so it is cut wherever it stands. A name is free text that
+    // can be anything, so it is cut only in the events this account made or that are about it.
+    let email = vec![user.email.as_str().to_owned()];
+    let mut needles = email.clone();
     if let Some(name) = user.name.as_deref().map(str::trim) {
         // A short name would match inside ordinary words.
         if name.chars().count() >= 3 {
@@ -1016,8 +1054,15 @@ async fn erase_in(
         .all(txn)
         .await
         .store()?;
+    let about_them = [user.email.as_str().to_ascii_lowercase(), uid.to_string()];
     for row in candidates {
-        let Some(new_target) = row.target.as_deref().and_then(|t| redact(t, &needles)) else {
+        let Some(target) = row.target.as_deref() else {
+            continue;
+        };
+        let lower = target.to_ascii_lowercase();
+        let theirs = row.actor == Some(uid) || about_them.iter().any(|a| lower.contains(a));
+        let wanted = if theirs { &needles } else { &email };
+        let Some(new_target) = redact(target, wanted) else {
             continue;
         };
         events::Entity::update_many()
@@ -1058,6 +1103,7 @@ async fn erase_in(
 /// email or vault id.
 pub(crate) async fn erase_replica_vault(
     txn: &DatabaseTransaction,
+    columns: &Columns,
     me: ServerId,
     vault: Owner,
 ) -> Result<VaultErased, StoreError> {
@@ -1090,7 +1136,7 @@ pub(crate) async fn erase_replica_vault(
         Some(model) => {
             // The copy is an account like any other as far as its rows go: devices, tokens, the
             // vault and the row itself.
-            rows = erase_in(txn, &model.into_domain()?, me).await?;
+            rows = erase_in(txn, &model.into_domain(columns)?, me).await?;
             accounts = 1;
         }
         None => delete_owner_data(txn, owner_type, owner_id, me, &mut rows).await?,
@@ -1121,6 +1167,7 @@ pub(crate) async fn erase_replica_vault(
 /// since the caller read it stops this.
 pub(crate) async fn withdraw_replica_vault(
     txn: &DatabaseTransaction,
+    columns: &Columns,
     me: ServerId,
     vault: Owner,
     home: ServerId,
@@ -1169,7 +1216,7 @@ pub(crate) async fn withdraw_replica_vault(
                 .is_some();
             match account {
                 Some(model) if !member => {
-                    rows = erase_in(txn, &model.into_domain()?, me).await?;
+                    rows = erase_in(txn, &model.into_domain(columns)?, me).await?;
                     accounts = 1;
                     replicated_accounts::Entity::delete_by_id(owner_id)
                         .exec(txn)
@@ -1234,7 +1281,7 @@ pub(crate) async fn withdraw_replica_vault(
                     continue;
                 }
                 if let Some(model) = users::Entity::find_by_id(user).one(txn).await.store()? {
-                    let theirs = erase_in(txn, &model.into_domain()?, me).await?;
+                    let theirs = erase_in(txn, &model.into_domain(columns)?, me).await?;
                     rows.items += theirs.items;
                     rows.blobs.extend(theirs.blobs);
                     accounts += 1;
@@ -1815,7 +1862,7 @@ impl RetentionStore for SqlStore {
                 else {
                     return Ok(false);
                 };
-                let user = row.into_domain()?;
+                let user = row.into_domain(self.columns())?;
                 // An account that holds anything has been used: verification was off, or it was
                 // confirmed another way. It is never erased as a held signup.
                 let (owner_type, owner_id) = owner_parts(kemlock_domain::Owner::User(user.id));
@@ -1875,6 +1922,17 @@ mod tests {
             Some("invited [erased] as [erased]".to_owned())
         );
         assert_eq!(redact("item 123", &n), None);
+    }
+
+    #[test]
+    fn an_id_is_left_whole() {
+        let id = "6f1c2a34-9b7d-4e21-8a55-0c9d1e2f3a4b";
+        let n = needles(&[id, "9b7d"]);
+        assert_eq!(redact(&format!("space:{id}"), &n), None);
+        assert_eq!(
+            redact(&format!("{id} by 9b7d"), &n),
+            Some(format!("{id} by [erased]"))
+        );
     }
 
     #[test]

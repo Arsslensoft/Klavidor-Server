@@ -11,6 +11,7 @@
 // token is answered 403 `step-up-required`; a wrong code or password, 403 `step-up-failed`.
 import { isApiError } from './errors';
 import type { FeatureCall } from './client';
+import type { SignInLinksDto } from './signInLinks';
 import {
   type WireAwaiting,
   type WireConfirm,
@@ -52,6 +53,11 @@ export interface AdminMe {
   deviceId: string;
   /** How long a step-up token lasts, in seconds. */
   stepUpTtlSeconds: number;
+  /**
+   * Whether the master password alone confirms a change: false for an account with a second step,
+   * which confirms with that. Absent from an older server, which takes the password.
+   */
+  passwordStepUp?: boolean;
 }
 
 /** OPAQUE's `CredentialRequest`, unpadded base64url. */
@@ -518,7 +524,7 @@ export interface UpdateRequestRequest {
 export type PeerState = 'online' | 'degraded' | 'offline' | 'catching-up' | 'revoked' | 'contested' | 'refused';
 export type PeerOperator = 'own' | 'other';
 /** Why a server still holds a copy of a vault that is no longer copied to it. */
-export type KeptCopy = 'home' | 'own-account' | 'unsynced' | 'sends' | 'other' | 'too-large' | 'paused' | 'failed';
+export type KeptCopy = 'home' | 'own-account' | 'unsynced' | 'sends' | 'other' | 'too-large' | 'paused' | 'failed' | 'no-room';
 
 /** A server's identity as the console shows it. `identityKey` is the `sig1` public key, base64url. */
 export interface ServerView {
@@ -960,6 +966,14 @@ export function createAdminApi(api: AdminTransport) {
      */
     cancelErasure: (id: string, token?: string) =>
       act('POST', `/users/${id}/cancel-erasure`, undefined, token),
+    /** `GET /admin/v1/users/{id}/sign-in-links`: the single sign-on identities of an account. */
+    signInLinks: (id: string) => get<SignInLinksDto>(`/users/${id}/sign-in-links`),
+    /** `DELETE /admin/v1/users/{id}/sign-in-links/{linkId}` */
+    removeSignInLink: (id: string, linkId: string, token?: string) =>
+      act('DELETE', `/users/${id}/sign-in-links/${encodeURIComponent(linkId)}`, undefined, token),
+    /** `DELETE /admin/v1/users/{id}/sign-in-links/removed/{linkId}`: lets a removed one be linked again. */
+    allowSignInLink: (id: string, linkId: string, token?: string) =>
+      act('DELETE', `/users/${id}/sign-in-links/removed/${encodeURIComponent(linkId)}`, undefined, token),
     /** `DELETE /admin/v1/users/{id}`: erases the account. */
     eraseUser: (id: string, token?: string) => act('DELETE', `/users/${id}`, undefined, token),
 

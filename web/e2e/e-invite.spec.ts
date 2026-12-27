@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { expectAccessible, watchForCspProblems } from './helpers';
-import { chooseFromAccountMenu, nextCode, signInAsAdmin } from './signin';
+import { chooseFromAccountMenu, nextCode, signInAsAdmin, saveSheet } from './signin';
 
 // An invitation from the admin console to an empty vault, with nothing stubbed: the server makes
 // the link, and it opens in a new tab of the admin's own browser, which has no session there but
@@ -46,6 +46,7 @@ test('an invited person makes an account in a browser another account used', asy
   await guest.getByLabel('Master password', { exact: true }).fill(PASSWORD);
   await guest.getByLabel('Type it again').fill(PASSWORD);
   await guest.getByRole('button', { name: 'Make my account' }).click();
+  await saveSheet(guest);
 
   await expect(guest.getByRole('heading', { name: 'Your account is ready' })).toBeVisible({ timeout: 90_000 });
   await expectAccessible(guest);
@@ -70,6 +71,7 @@ test('an invited person makes an account in a browser another account used', asy
   await late.getByLabel('Master password', { exact: true }).fill(PASSWORD);
   await late.getByLabel('Type it again').fill(PASSWORD);
   await late.getByRole('button', { name: 'Make my account' }).click();
+  await saveSheet(late);
   await expect(late.getByRole('alert')).toContainText("didn't accept this invitation", { timeout: 90_000 });
   await again.close();
 });

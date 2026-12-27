@@ -6,6 +6,8 @@ export interface E2EState {
   baseURL: string;
   setupCode: string;
   totpSecret?: string;
+  /** The admin's Secret Key, from the sheet the setup journey saved: a new browser asks for it. */
+  secretKey?: string;
   /** The last 30-second step a code was used in: the server refuses a code used twice. */
   totpStep?: number;
 }

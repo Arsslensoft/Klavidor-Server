@@ -4,7 +4,7 @@
 // else. With sign-ups open the same page, at /sign-up, makes an account with no invitation.
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useForm, useWatch } from 'react-hook-form';
 import { isApiError } from '@/api/errors';
 import { createSecurityKeyStepApi } from '@/api/passkeys';
@@ -12,12 +12,16 @@ import { api, session } from '@/app/services';
 import { anotherTabSignedIn } from '@/app/tabKey';
 import { vaultCrypto } from '@/crypto-port';
 import { createSignIn } from '@/features/auth/signIn';
+import { keyToMake } from '@/features/secretKey/account';
+import { serverFeatures, syncInBrowser } from '@/features/secretKey/browser';
+import { EmergencySheet } from '@/features/secretKey/EmergencySheet';
 import { type Registered, registerAccount } from '@/features/setup/registerAccount';
 import { useT } from '@/i18n';
 import { wipe } from '@/lib/b64url';
 import { thisDevice } from '@/lib/device';
+import { strengthReady } from '@/lib/passwordRule';
 import { type Described, describeError } from '@/lib/errors';
-import { type InviteValues, inviteSchema } from '@/lib/schemas';
+import { type InviteValues, inviteSchema } from '@/lib/newPasswordSchemas';
 import { AuthPage } from '@/ui/AuthPage';
 import { Button, buttonClass } from '@/ui/Button';
 import { Field } from '@/ui/fields';
@@ -54,8 +58,13 @@ async function signInNew(email: string, registered: Registered): Promise<Outcome
       registered.masterKey,
       registered.wrappedRootKey,
       registered.sealedPrivateKeys,
+      registered.twoSkd,
     );
-    if (result.status === 'signed-in') return { status: 'ready' };
+    if (result.status === 'signed-in') {
+      // The server gets the key's copy for the other devices now that the vault is open.
+      await syncInBrowser().catch(() => undefined);
+      return { status: 'ready' };
+    }
     signIn.abandon();
     return { status: 'sign-in' };
   } catch (caught) {
@@ -76,10 +85,14 @@ function InviteForm({
 }) {
   const t = useT();
   const { control, handleSubmit } = useForm<InviteValues>({
-    resolver: zodResolver(inviteSchema),
+    // The strength rule reads the estimator, which is a chunk of its own.
+    resolver: async (values, context, options) => {
+      await strengthReady();
+      return zodResolver(inviteSchema)(values, context, options);
+    },
     defaultValues: { name: '', email: '', password: '', confirm: '' },
   });
-  const [password, confirm] = useWatch({ control, name: ['password', 'confirm'] });
+  const [password, confirm, email, name] = useWatch({ control, name: ['password', 'confirm', 'email', 'name'] });
   return (
     <form className="stack" noValidate onSubmit={handleSubmit(onSubmit)}>
       <Field
@@ -101,7 +114,7 @@ function InviteForm({
           type="password"
           autoComplete="new-password"
           large
-          below={<StrengthMeter password={password} />}
+          below={<StrengthMeter password={password} about={[email, name]} />}
           hint={t('setup.admin.passwordHint')}
           placeholder={t('ph.newPassword')}
         />
@@ -149,6 +162,25 @@ function MakeAccount({ open }: { open: boolean }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<Described>();
   const [outcome, setOutcome] = useState<Outcome>({ status: 'form' });
+  // What was typed, while the sheet of the new account's Secret Key is up.
+  const [sheet, setSheet] = useState<{ values: InviteValues; key: string }>();
+  // One key per address: a second try shows the sheet that was already saved.
+  const made = useRef(new Map<string, string>());
+
+  async function showSheet(values: InviteValues) {
+    setPending(true);
+    setError(undefined);
+    try {
+      const email = values.email.trim().toLowerCase();
+      const key = made.current.get(email) ?? (await keyToMake(vaultCrypto, email));
+      made.current.set(email, key);
+      setSheet({ values, key });
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setPending(false);
+    }
+  }
 
   useEffect(() => {
     let live = true;
@@ -160,7 +192,7 @@ function MakeAccount({ open }: { open: boolean }) {
     };
   }, []);
 
-  async function make(values: InviteValues) {
+  async function make(values: InviteValues, secretKey: string) {
     if (!open && !token) return;
     setPending(true);
     setError(undefined);
@@ -169,23 +201,28 @@ function MakeAccount({ open }: { open: boolean }) {
       let registered: Registered;
       try {
         registered = await registerAccount(
-          { api, crypto: vaultCrypto },
+          { api, crypto: vaultCrypto, features: serverFeatures },
           {
             email,
             name: values.name.trim(),
             password: values.password,
+            secretKey,
             ...(token ? { inviteToken: token } : {}),
           },
         );
       } catch (caught) {
         setError(describeRefusal(caught, open));
+        // Back to the form, which says why.
+        setSheet(undefined);
         return;
       }
       forgetInviteToken();
       if (registered.emailConfirmationRequired) {
-        // Nothing signs in until the address is confirmed: the key is not kept.
-        void vaultCrypto.release(registered.masterKey.slice()).catch(() => undefined);
-        wipe(registered.masterKey);
+        // Nothing signs in until the address is confirmed: what was derived is dropped.
+        for (const handle of [registered.masterKey, registered.twoSkd.opaqueKey, registered.twoSkd.secretKey]) {
+          void vaultCrypto.release(handle.slice()).catch(() => undefined);
+          wipe(handle);
+        }
         setOutcome({ status: 'check-mail', email });
         return;
       }
@@ -264,7 +301,20 @@ function MakeAccount({ open }: { open: boolean }) {
             <p>{t('invite.otherTab')}</p>
           </Notice>
         ) : null}
-        <InviteForm open={open} onSubmit={(values) => void make(values)} pending={pending} error={error} />
+        {sheet ? (
+          <EmergencySheet
+            email={sheet.values.email.trim()}
+            secretKey={sheet.key}
+            busy={pending}
+            doneLabel={t(pending ? 'setup.admin.making' : 'setup.admin.submit')}
+            onDone={() => void make(sheet.values, sheet.key)}
+            onCancel={() => setSheet(undefined)}
+          />
+        ) : null}
+        {/* Kept while the sheet is up, so that going back keeps what was typed. */}
+        <div hidden={sheet !== undefined}>
+          <InviteForm open={open} onSubmit={(values) => void showSheet(values)} pending={pending} error={error} />
+        </div>
         {open ? null : <p className="hint">{t('invite.app')}</p>}
         <p className="hint">
           <Link to="/sign-in">{t('invite.have')}</Link>

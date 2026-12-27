@@ -55,12 +55,15 @@ export function ManifestNoticeView({
   const t = useT();
   const leftOut = warning.leftOut ?? [];
   const unchecked = warning.unchecked ?? [];
+  const unread = warning.unread ?? [];
+  const unreadSpaces = unread.filter((owner) => owner.startsWith('space:')).length;
   const uncheckedSpaces = new Set(unchecked.map((item) => item.owner));
   if (
     warning.manifests.length === 0 &&
     warning.items.length === 0 &&
     unchecked.length === 0 &&
     leftOut.length === 0 &&
+    unread.length === 0 &&
     !warning.publishFailed
   ) {
     return null;
@@ -102,6 +105,14 @@ export function ManifestNoticeView({
         ) : null}
       </Notice>
     ) : null;
+  // Nothing of these was compared: what is shown of them may be old.
+  const notRead =
+    unread.length > 0 ? (
+      <Notice tone="warn" live>
+        {unread.length > unreadSpaces ? <p>{t('manifest.unread.vault')}</p> : null}
+        {unreadSpaces > 0 ? <p>{t('manifest.unread.spaces', { count: unreadSpaces })}</p> : null}
+      </Notice>
+    ) : null;
   // Not a warning, and not a word that all is well: these are not open until the spaces are checked.
   const closed =
     unchecked.length > 0 ? (
@@ -119,6 +130,7 @@ export function ManifestNoticeView({
   if (!mismatch && leftOut.length === 0 && !warning.publishFailed) {
     return (
       <>
+        {notRead}
         {closed}
         {compare}
       </>
@@ -126,6 +138,7 @@ export function ManifestNoticeView({
   }
   return (
     <>
+      {notRead}
       {closed}
       {compare}
       <Notice tone="warn" live>

@@ -16,11 +16,17 @@ use axum::http::StatusCode;
 use common::{App, Client, Reply, Req, Session, b64, register_and_sign_in_with};
 use kemlock_api_kem::spaces_router;
 use kemlock_api_kem::testing::DpopSigner;
+use kemlock_app::Actor;
 use kemlock_app::federation_view::{
     BoxFut, FederationView, MergedVersion, Resolution, SharedView, SiblingSet, VaultServers,
 };
 use kemlock_app::notices::{BoxFuture, InvitationNotice, Notice, Outbox, SignInHint};
 use kemlock_app::ports::StoreError;
+use kemlock_app::spaces::{
+    CreateSpace, CreateSpaceInput, KeyBoxFacts, KeyBoxVerifier, NewCollection, SpacesError,
+};
+use kemlock_domain::DeviceId;
+use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Hlc, Item, ItemFormat, ItemId, ItemKind, Owner, Revision, ServerId, SpaceId, UserId,
 };
@@ -28,8 +34,29 @@ use serde_json::{Value, json};
 use space_fakes::{FakeSpaces, name, sealed_key};
 use uuid::Uuid;
 
+/// What the server holds, for seeding a space the routes no longer make.
+struct Held {
+    spaces: space_fakes::Spaces,
+    store: common::fakes::FakeStore,
+    clock: common::fakes::FakeClock,
+}
+
+/// Takes every box as signed with the sealer's first keys, as the ones seeded are.
+struct FirstKeys;
+
+impl KeyBoxVerifier for FirstKeys {
+    async fn verify(
+        &self,
+        _facts: &KeyBoxFacts<'_>,
+        _signature: &[u8],
+    ) -> Result<u32, SpacesError> {
+        Ok(1)
+    }
+}
+
 /// A device signed in as one person.
 struct Person {
+    held: Held,
     client: Client,
     session: Session,
     id: UserId,
@@ -84,6 +111,7 @@ impl Person {
 struct Rig {
     app: App,
     router: Router,
+    spaces: space_fakes::Spaces,
 }
 
 impl Rig {
@@ -100,8 +128,12 @@ impl Rig {
         let spaces = FakeSpaces::new(app.store.clone());
         let router = app
             .router_with(spaces.clone())
-            .merge(spaces_router(app.api.clone(), spaces));
-        Rig { app, router }
+            .merge(spaces_router(app.api.clone(), spaces.clone()));
+        Rig {
+            app,
+            router,
+            spaces,
+        }
     }
 
     async fn person(&self, email: &str) -> Person {
@@ -118,6 +150,11 @@ impl Rig {
         let id = UserId(session.user_id.parse().expect("a user id"));
         let bundle = real_bundle(id, &signing);
         Person {
+            held: Held {
+                spaces: self.spaces.clone(),
+                store: self.app.store.clone(),
+                clock: self.app.clock.clone(),
+            },
             client,
             session,
             id,
@@ -150,8 +187,7 @@ fn user_key(user: UserId, fill: u8) -> Value {
     json!({"user": user.to_string(), "sealed": sealed(fill), "signature": b64(&[0x55u8; 3373])})
 }
 
-/// `by`'s signature (base64url) over the box `sealed(fill)` of the space key (`collection` `None`)
-/// or of a collection key, sealed to `recipient` at `version` (docs/crypto.md, "Signed key boxes").
+/// [`key_sig_bytes`] as the routes take it.
 fn key_sig(
     by: &Person,
     space: Uuid,
@@ -160,6 +196,21 @@ fn key_sig(
     recipient: UserId,
     fill: u8,
 ) -> String {
+    b64(&key_sig_bytes(
+        by, space, collection, version, recipient, fill,
+    ))
+}
+
+/// `by`'s signature over the box `sealed(fill)` of the space key (`collection` `None`)
+/// or of a collection key, sealed to `recipient` at `version` (docs/crypto.md, "Signed key boxes").
+fn key_sig_bytes(
+    by: &Person,
+    space: Uuid,
+    collection: Option<Uuid>,
+    version: u32,
+    recipient: UserId,
+    fill: u8,
+) -> Vec<u8> {
     use kemlock_crypto::key_box::{self, Kind};
     let boxed = sealed_key(fill);
     let (kind, aad) = match collection {
@@ -177,7 +228,7 @@ fn key_sig(
             ),
         ),
     };
-    let signature = key_box::Statement {
+    key_box::Statement {
         kind,
         aad: &aad,
         sealed_box: &boxed,
@@ -185,8 +236,7 @@ fn key_sig(
         sealer_key_version: 1,
     }
     .sign(&by.signing)
-    .expect("the box signs");
-    b64(&signature)
+    .expect("the box signs")
 }
 
 /// A key sealed to `recipient`, signed by `by`.
@@ -205,28 +255,37 @@ fn signed_key(
     })
 }
 
-/// Sam makes a space with its first collection.
+/// Sam has a space made without a chain, as a server holds from before every space had one: the
+/// route makes none any more, and the ones there are keep working.
 async fn make_space(sam: &Person) -> (Uuid, Uuid) {
     let space = Uuid::new_v4();
     let collection = Uuid::new_v4();
-    let reply = sam
-        .post(
-            "/kem/v1/spaces",
-            json!({
-                "id": space.to_string(),
-                "name": b64(&name(1)),
-                "sealedSpaceKey": sealed(2),
-                "sealedSpaceKeySignature": key_sig(sam, space, None, 1, sam.id, 2),
-                "collection": {
-                    "id": collection.to_string(),
-                    "name": b64(&name(3)),
-                    "sealedKey": sealed(4),
-                    "sealedKeySignature": key_sig(sam, space, Some(collection), 1, sam.id, 4),
-                },
-            }),
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    let input = CreateSpaceInput {
+        id: SpaceId(space),
+        name: name(1),
+        sealed_space_key: sealed_key(2),
+        space_key_signature: key_sig_bytes(sam, space, None, 1, sam.id, 2),
+        collection: NewCollection {
+            id: CollectionId(collection),
+            name: name(3),
+            sealed_key: sealed_key(4),
+            key_signature: key_sig_bytes(sam, space, Some(collection), 1, sam.id, 4),
+        },
+    };
+    let actor = Actor {
+        user: sam.id,
+        device: DeviceId::random(),
+        admin: false,
+    };
+    CreateSpace {
+        spaces: sam.held.spaces.clone(),
+        events: sam.held.store.clone(),
+        clock: sam.held.clock.clone(),
+        boxes: FirstKeys,
+    }
+    .execute(&actor, input)
+    .await
+    .expect("the space is seeded");
     (space, collection)
 }
 
@@ -315,7 +374,11 @@ async fn a_space_is_made_listed_and_viewed() {
     let router = app
         .router_with(spaces.clone())
         .merge(spaces_router(app.api.clone(), spaces.clone()));
-    let rig = Rig { app, router };
+    let rig = Rig {
+        app,
+        router,
+        spaces: spaces.clone(),
+    };
     let sam = rig.person("sam@example.org").await;
     let zed = rig.person("zed@example.org").await;
     let (space, collection) = make_space(&sam).await;
@@ -360,45 +423,6 @@ async fn a_space_is_made_listed_and_viewed() {
     assert_eq!(hidden.problem(), missing.problem());
     let not_a_uuid = sam.get("/kem/v1/spaces/nope").await;
     assert_eq!(not_a_uuid.status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn a_space_id_is_taken_once_and_values_must_be_base64url() {
-    let rig = Rig::new();
-    let sam = rig.person("sam@example.org").await;
-    let (space, collection) = make_space(&sam).await;
-    let body = |id: Uuid, name_field: &str| {
-        json!({
-            "id": id.to_string(),
-            "name": name_field,
-            "sealedSpaceKey": sealed(2),
-            "sealedSpaceKeySignature": key_sig(&sam, id, None, 1, sam.id, 2),
-            "collection": {
-                "id": collection.to_string(),
-                "name": b64(&name(3)),
-                "sealedKey": sealed(4),
-                "sealedKeySignature": key_sig(&sam, id, Some(collection), 1, sam.id, 4),
-            },
-        })
-    };
-    let again = sam
-        .post("/kem/v1/spaces", body(space, &b64(&name(1))))
-        .await;
-    assert_eq!(again.status, StatusCode::CONFLICT);
-    assert_eq!(again.problem(), "already-exists");
-    let padded = sam
-        .post("/kem/v1/spaces", body(Uuid::new_v4(), "not base64!"))
-        .await;
-    assert_eq!(padded.status, StatusCode::BAD_REQUEST);
-    assert_eq!(padded.problem(), "invalid-request");
-    // A body that isn't what the route takes is refused.
-    let extra = sam
-        .post(
-            "/kem/v1/spaces",
-            json!({"id": Uuid::new_v4().to_string(), "surprise": 1}),
-        )
-        .await;
-    assert_eq!(extra.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -870,7 +894,15 @@ async fn the_key_replacement_route_takes_an_unsigned_rewrite_in_a_signed_only_sp
     join(&sam, &ana, space, collection).await;
     let id = Uuid::new_v4();
     let created = sam
-        .put_new(id, space_item(space, Some(collection), id, 1))
+        .put_new(
+            id,
+            space_signed(
+                &sam,
+                space,
+                collection,
+                space_item(space, Some(collection), id, 1),
+            ),
+        )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json());
 
@@ -1229,12 +1261,16 @@ async fn a_spaces_files_are_listed_to_its_owner_and_admins_only() {
         .merge(spaces_router(app.api.clone(), spaces.clone()))
         .merge(kemlock_api_kem::files_router(
             app.api.clone(),
-            spaces,
+            spaces.clone(),
             kemlock_blob::ObjectBlobStore::memory(),
             file_fakes::FakeAttachments::new(),
             kemlock_app::files::FilesConfig::default(),
         ));
-    let rig = Rig { app, router };
+    let rig = Rig {
+        app,
+        router,
+        spaces,
+    };
     let sam = rig.person("sam@example.org").await;
     let ana = rig.person("ana@example.org").await;
     let eve = rig.person("eve@example.org").await;
@@ -1784,6 +1820,31 @@ impl FederationView for HomeElsewhere {
     fn sign_in_hint(&self, _user: UserId) -> Seen<'_, SignInHint> {
         Box::pin(async { Ok(SignInHint::HomeElsewhere(None)) })
     }
+    fn account_home(&self, _user: UserId) -> Seen<'_, Option<String>> {
+        Box::pin(async { Ok(Some("https://other.example.org".to_owned())) })
+    }
+}
+
+#[tokio::test]
+async fn looking_up_or_inviting_another_servers_account_names_that_server() {
+    let mut rig = Rig::new();
+    let view: SharedView = std::sync::Arc::new(HomeElsewhere);
+    rig.router = rig.router.layer(axum::Extension(view));
+    let sam = rig.person("sam@example.org").await;
+    let _ana = rig.person("ana@example.org").await;
+    let (space, _collection) = make_space(&sam).await;
+
+    let found = sam.get(&lookup_uri(space, "ana@example.org")).await;
+    assert_eq!(found.status, StatusCode::OK, "{:?}", found.json());
+    assert_eq!(found.json()["server"], "https://other.example.org");
+    let invited = sam
+        .post(
+            &format!("/kem/v1/spaces/{space}/members"),
+            json!({"email": "ana@example.org", "role": "member"}),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED);
+    assert_eq!(invited.json()["accountServer"], "https://other.example.org");
 }
 
 #[tokio::test]
@@ -1856,6 +1917,8 @@ async fn an_admin_looks_an_account_up_by_email_and_gets_its_id_and_bundle() {
         "{found}"
     );
     assert!(found["keyVersion"].is_u64(), "{found}");
+    // An account of this server names no other.
+    assert!(found.get("server").is_none(), "{found}");
 }
 
 #[tokio::test]
@@ -2072,114 +2135,33 @@ fn space_body(
 }
 
 #[tokio::test]
-async fn a_sealed_key_must_carry_the_signature_of_the_member_who_sends_it() {
+async fn the_route_makes_no_space_without_a_chain() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org").await;
-    let zed = rig.person("zed@example.org").await;
     let space = Uuid::new_v4();
     let collection = Uuid::new_v4();
-    let good_space_key = key_sig(&sam, space, None, 1, sam.id, 2);
-    let good_collection_key = key_sig(&sam, space, Some(collection), 1, sam.id, 4);
-
-    // Another member's signature over the same box isn't the sender's.
-    for (why, space_key, collection_key) in [
-        (
-            "a space key signed by Zed",
-            key_sig(&zed, space, None, 1, sam.id, 2),
-            good_collection_key.clone(),
-        ),
-        (
-            "a collection key signed by Zed",
-            good_space_key.clone(),
-            key_sig(&zed, space, Some(collection), 1, sam.id, 4),
-        ),
-        (
-            // Signed for a box that isn't the one sent.
-            "a signature over another box",
-            key_sig(&sam, space, None, 1, sam.id, 3),
-            good_collection_key.clone(),
-        ),
-        (
-            // Signed for another recipient or key version.
-            "a signature for another version",
-            good_space_key.clone(),
-            key_sig(&sam, space, Some(collection), 2, sam.id, 4),
-        ),
-        (
-            "a filler signature",
-            b64(&[0x55u8; 3373]),
-            good_collection_key.clone(),
-        ),
-        (
-            "a short signature",
-            b64(&[1u8; 10]),
-            good_collection_key.clone(),
-        ),
-    ] {
-        let refused = sam
-            .post(
-                "/kem/v1/spaces",
-                space_body(space, collection, space_key, collection_key),
-            )
-            .await;
-        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{why}");
-    }
-    // Nothing was made by any of them.
-    assert_eq!(
-        sam.get(&format!("/kem/v1/spaces/{space}")).await.status,
-        StatusCode::NOT_FOUND
-    );
-
-    // The signature is required, not optional.
-    let mut unsigned = space_body(
-        space,
-        collection,
-        good_space_key.clone(),
-        good_collection_key.clone(),
-    );
-    unsigned
-        .as_object_mut()
-        .expect("an object")
-        .remove("sealedSpaceKeySignature");
-    let missing = sam.post("/kem/v1/spaces", unsigned).await;
-    assert!(missing.status.is_client_error(), "{:?}", missing.status);
-
-    // The right ones land, and the copies are served with who sealed them.
-    let made = sam
+    let refused = sam
         .post(
             "/kem/v1/spaces",
             space_body(
                 space,
                 collection,
-                good_space_key.clone(),
-                good_collection_key.clone(),
+                key_sig(&sam, space, None, 1, sam.id, 2),
+                key_sig(&sam, space, Some(collection), 1, sam.id, 4),
             ),
         )
         .await;
-    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
-    let view = sam.get(&format!("/kem/v1/spaces/{space}")).await.json();
-    let sealed_by = |at: &Value| {
-        (
-            at["sealedBy"]["account"].clone(),
-            at["sealedBy"]["keyVersion"].clone(),
-            at["sealedBy"]["signature"].clone(),
-        )
-    };
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.problem(), "chain-required");
     assert_eq!(
-        sealed_by(&view["me"]),
-        (
-            json!(sam.id.to_string()),
-            json!(1),
-            json!(good_space_key.clone())
-        )
+        sam.get(&format!("/kem/v1/spaces/{space}")).await.status,
+        StatusCode::NOT_FOUND
     );
+    // One made before keeps working.
+    let (old, _) = make_space(&sam).await;
     assert_eq!(
-        sealed_by(&view["collectionKeys"][0]),
-        (
-            json!(sam.id.to_string()),
-            json!(1),
-            json!(good_collection_key)
-        )
+        sam.get(&format!("/kem/v1/spaces/{old}")).await.status,
+        StatusCode::OK
     );
 }
 

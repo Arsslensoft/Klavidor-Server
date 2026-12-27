@@ -30,6 +30,7 @@ const withPassword = async (who) => {
   await click(p, 'Continue');
   await p.getByRole('button', { name: 'Use my master password' }).click({ timeout: 4000 }).catch(() => {});
   await p.getByLabel('Master password', { exact: true }).fill(me.password);
+  await fillKey(p, who);
   await click(p, 'Open the vault');
   await sleep(3500);
   const seen = { path: new URL(p.url()).pathname, words: await words(p) };
@@ -54,7 +55,7 @@ await step('I-06 Robin makes a space with Una in it', async () => {
   await click(r, 'Send the invitation');
   await until('Una is invited', async () => /Invited/.test(await rm.innerText()));
   await go(a, space, 2500);
-  await am.getByRole('textbox', { name: /last group/i }).fill(robin.at(-1)).catch(() => 0);
+  await compare(am, robin);
   for (let i = 0; i < 2; i++) {
     const b = am.getByRole('button', { name: /^(It matches|Accept the invitation)$/ });
     if (await b.first().isVisible().catch(() => false)) await b.first().click();
@@ -63,8 +64,7 @@ await step('I-06 Robin makes a space with Una in it', async () => {
   await go(r, space, 1500);
   await rm.getByRole('button', { name: /^Confirm / }).first().click();
   await sleep(800);
-  const last = r.getByRole('textbox', { name: /last group/i });
-  if (await last.isVisible().catch(() => false)) await last.fill(una.at(-1));
+  await compare(rm, una);
   await r.getByRole('button', { name: /^(It matches|Confirm)$/ }).last().click();
   await until('Una is in', async () => !/Invited|Waiting/.test(await rm.innerText()), 15000);
 });

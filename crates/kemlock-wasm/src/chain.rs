@@ -12,23 +12,24 @@
 //! - First contact: a chain that verifies is only consistent. Until the person compared the
 //!   fingerprint of the anchor person (or the chain is the account's own: it made it, or its key
 //!   signed a `rekey`), the state is **not trusted**: no key of the space is opened or sealed.
-//!   [`Session::accept_first_contact`] says the comparison matched.
+//!   [`Session::accept_first_contact`] takes the fingerprint that was compared ([`Accepted`]).
 //! - [`Session::open_chain_key`] opens a key at the chain's current version only, under
 //!   `open_key`'s checks (the version, the commitment's digest, the box's `aad`, the key check).
 //! - A space that has a chain, or whose served chain was refused, refuses the older, unchained
 //!   operations (`open_space`, `seal_space_key_to` and the rest in `spaces.rs`): a page that
 //!   skipped the chain can't open or seal a key the chain doesn't vouch for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kemlock_crypto::{
     bundle::{Bundle, fingerprint_groups},
     kem1,
     keys::SecretKey,
     owner::Owner,
+    sig::SigPublicKey,
     space_chain::{
         self as sc, Anchor, Body, Hash, Id, KeyRef, Record, SignedRecord, State, Status,
-        client::{FirstContact, SealListEntry, anchor_person, open_key},
+        client::{FirstContact, KeyRefusal, SealListEntry, anchor_person, open_key},
         verify_chain,
     },
 };
@@ -158,8 +159,10 @@ pub(crate) struct HeldChain {
     /// The view as JSON, made once when the state changes: the page asks for it on every read of
     /// the space, and the state doesn't change between them.
     json: String,
-    /// What the chain says of the members it took out (`formers`).
+    /// What the chain says of the members it took out (`history`).
     former: BTreeMap<Id, Former>,
+    /// What the chain gave each member along the way (`history`).
+    past: BTreeMap<Id, Past>,
 }
 
 impl HeldChain {
@@ -191,17 +194,120 @@ fn writes(state: &State, member: &Id) -> bool {
         .any(|c| state.access(member, c).is_some_and(|rights| rights.edit))
 }
 
-/// The former writers and the members taken out, read off the records of a chain `verify_chain` has
-/// just accepted.
-fn formers(space: &Id, chain: &[SignedRecord]) -> BTreeMap<Id, Former> {
+/// How many of a member's past bundles and, per collection, of their stretches of edit are kept: the
+/// newest. An older signature then has nothing to check it, so what it signed is held.
+const MAX_PAST_BUNDLES: usize = 64;
+const MAX_SPANS: usize = 8;
+
+/// A stretch of the chain in which a member had edit on a collection: from the record with `seq`
+/// `from`, which gave it, up to and not counting the record `until`, which took it.
+#[derive(Clone, Copy, Serialize)]
+struct Span {
+    from: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
+}
+
+/// What a chain gave a member along the way, which no later record takes back (kemlock-core's
+/// `bundleAt` and `everEdited`).
+#[derive(Default)]
+struct Past {
+    /// Each bundle they had as a confirmed member, by key version: the first one at a version.
+    bundles: BTreeMap<u32, Bundle>,
+    /// Every collection they had edit on as a confirmed member, with when, oldest first.
+    edits: BTreeMap<Id, Vec<Span>>,
+}
+
+/// The confirmed members with edit on `collection`; none once it is gone.
+fn editors(state: &State, collection: &Id) -> BTreeSet<Id> {
+    if !state.collections.contains_key(collection) {
+        return BTreeSet::new();
+    }
+    state
+        .access_map(collection)
+        .into_iter()
+        .filter(|(id, rights)| rights.edit && state.confirmed(id).is_some())
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Adds to `past` what the record that made `next` of `state` gave or took.
+fn note_history(past: &mut BTreeMap<Id, Past>, state: &State, next: &State) {
+    let Some(seq) = next.head.map(|head| head.seq) else {
+        return;
+    };
+    let people = state.members != next.members;
+    if people {
+        for (id, member) in &next.members {
+            if member.status == Status::Confirmed
+                && let Some(bundle) = &member.bundle
+            {
+                let bundles = &mut past.entry(*id).or_default().bundles;
+                bundles
+                    .entry(bundle.key_version)
+                    .or_insert_with(|| bundle.clone());
+                if bundles.len() > MAX_PAST_BUNDLES {
+                    bundles.pop_first();
+                }
+            }
+        }
+    }
+    if !people
+        && state.groups == next.groups
+        && state.grants == next.grants
+        && state.collections.keys().eq(next.collections.keys())
+    {
+        return;
+    }
+    let collections: BTreeSet<Id> = state
+        .collections
+        .keys()
+        .chain(next.collections.keys())
+        .copied()
+        .collect();
+    for collection in collections {
+        let had = editors(state, &collection);
+        let has = editors(next, &collection);
+        for id in had.difference(&has) {
+            if let Some(last) = past
+                .get_mut(id)
+                .and_then(|p| p.edits.get_mut(&collection))
+                .and_then(|spans| spans.last_mut())
+            {
+                last.until = Some(seq);
+            }
+        }
+        for id in has.difference(&had) {
+            let spans = past
+                .entry(*id)
+                .or_default()
+                .edits
+                .entry(collection)
+                .or_default();
+            spans.push(Span {
+                from: seq,
+                until: None,
+            });
+            if spans.len() > MAX_SPANS {
+                spans.remove(0);
+            }
+        }
+    }
+}
+
+/// The former writers and the members taken out, and what each member was given along the way, read
+/// off the records of a chain `verify_chain` has just accepted.
+fn history(space: &Id, chain: &[SignedRecord]) -> (BTreeMap<Id, Former>, BTreeMap<Id, Past>) {
     let mut state = State::empty();
     let mut out: BTreeMap<Id, Former> = BTreeMap::new();
+    let mut past: BTreeMap<Id, Past> = BTreeMap::new();
     for signed in chain {
         // Every record was checked a moment ago: replaying it costs no signature.
         let Ok(applied) = state.apply_stored(space, signed) else {
             break;
         };
         let next = applied.state;
+        note_history(&mut past, &state, &next);
         for (id, before) in &state.members {
             let Some(after) = next.members.get(id) else {
                 continue;
@@ -268,7 +374,7 @@ fn formers(space: &Id, chain: &[SignedRecord]) -> BTreeMap<Id, Former> {
         }
         state = next;
     }
-    out
+    (out, past)
 }
 
 // ---- what the page is told ---------------------------------------------------------------------
@@ -342,6 +448,24 @@ struct MemberOut {
     /// With `formerReplaced`: per collection, the first key version made after they could write.
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_keys: Option<BTreeMap<String, u32>>,
+    /// The bundles they had before the one in `bundle`, oldest first: what a signature under an
+    /// older key version is checked with.
+    past_bundles: Vec<PastBundleOut>,
+    /// The collections they could ever edit, with when.
+    editable: Vec<EditableOut>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PastBundleOut {
+    key_version: u32,
+    bundle: String,
+}
+
+#[derive(Serialize)]
+struct EditableOut {
+    collection: String,
+    spans: Vec<Span>,
 }
 
 #[derive(Serialize)]
@@ -469,6 +593,13 @@ struct KeyOut {
     seal_seq: Option<u64>,
     /// Whether the commitment covers more than this account, so its seal hash list is needed.
     needs_list: bool,
+    /// Whether this account is entitled to the key, holds it, and no other confirmed member does,
+    /// so it would be lost with this account's private keys.
+    sole_holder: bool,
+    /// Whether this account is entitled to the key and its current version was made before the
+    /// chain took this account's current keys, so the previous ones could open it
+    /// ([`before_own_keys`]).
+    before_rekey: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -490,6 +621,9 @@ struct ContactOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
     owners: Vec<OwnerOut>,
+    /// Every other account that signed a record or was ever added, while something is asked. An
+    /// empty `owners` says only that there is nobody to compare with, never that there was nobody.
+    others: Vec<String>,
 }
 
 /// An Owner as the page keeps them with an anchor.
@@ -530,6 +664,12 @@ pub(crate) struct ChainView {
     grants: Vec<GrantOut>,
     keys: Vec<KeyOut>,
     policies: PoliciesOut,
+    /// The space's account recovery key, base64url, and the `seq` of the record that set it: what an
+    /// enrolment is sealed to and bound to. Of a trusted chain only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_key_seq: Option<u64>,
 }
 
 fn uuid(id: &Id) -> String {
@@ -538,6 +678,45 @@ fn uuid(id: &Id) -> String {
 
 fn text_of(hash: &Hash) -> String {
     b64::encode(hash)
+}
+
+/// Whether a confirmed member other than `me` holds the key's current version sealed to their
+/// current keys, so that it outlives the keys of `me`.
+fn held_by_another(state: &State, key: &KeyRef, me: &Id) -> bool {
+    state
+        .members
+        .keys()
+        .any(|id| id != me && state.confirmed(id).is_some() && state.covered(id, key))
+}
+
+/// Whether a key `me` may use would go with `me`'s private keys: the chain entitles `me` to it, `me`
+/// holds it and no other confirmed member can open it. A key the chain no longer gives `me` can't be
+/// sealed, used or replaced by them, so nothing is lost with it.
+pub(crate) fn only_mine(state: &State, key: &KeyRef, me: &Id) -> bool {
+    state.holds(me, key) && state.entitled(key).contains(me) && !held_by_another(state, key, me)
+}
+
+/// Whether `me` may use a key whose current version was made before the chain took `me`'s current
+/// keys, by their `rekey` or by confirming them again: whoever has the previous ones could open it.
+/// Never for an account whose keys the chain hasn't replaced.
+pub(crate) fn before_own_keys(state: &State, key: &KeyRef, me: &Id) -> bool {
+    let Some(taken) = state
+        .members
+        .get(me)
+        .and_then(|member| member.rekey_seq.or(member.reconfirmed_seq))
+    else {
+        return false;
+    };
+    let Some(version) = state.key_version(key) else {
+        return false;
+    };
+    // The first commitment of a version is the one that made it.
+    state.entitled(key).contains(me)
+        && state
+            .commitments
+            .range((*key, version, 0)..=(*key, version, u64::MAX))
+            .next()
+            .is_some_and(|((_, _, made), _)| *made < taken)
 }
 
 /// The view of a verified state for the page, from the point of view of account `me`.
@@ -574,6 +753,20 @@ fn view_of(held: &HeldChain, me: &Id) -> ChainView {
                 .get(id)
                 .and_then(|f| f.replaced.as_ref())
                 .map(|since| since.iter().map(|(c, v)| (uuid(c), *v)).collect()),
+            past_bundles: past_bundles(held.past.get(id), m.bundle.as_ref()),
+            editable: held
+                .past
+                .get(id)
+                .map(|past| {
+                    past.edits
+                        .iter()
+                        .map(|(collection, spans)| EditableOut {
+                            collection: uuid(collection),
+                            spans: spans.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect();
     let keys = state
@@ -591,6 +784,8 @@ fn view_of(held: &HeldChain, me: &Id) -> ChainView {
                 marked: state.key_marked(&key),
                 seal_seq: seal.map(|s| s.seq),
                 needs_list: seal.is_some() && !alone,
+                sole_holder: only_mine(state, &key, me),
+                before_rekey: before_own_keys(state, &key, me),
             }
         })
         .collect();
@@ -654,7 +849,28 @@ fn view_of(held: &HeldChain, me: &Id) -> ChainView {
             .collect(),
         keys,
         policies: PoliciesOut::from(&state.policies),
+        recovery_key: state
+            .recovery_key
+            .as_ref()
+            .filter(|_| held.trusted)
+            .map(|key| b64::encode(key)),
+        recovery_key_seq: state.recovery_key_seq.filter(|_| held.trusted),
     }
+}
+
+/// The bundles of `past` other than the one the member has now.
+fn past_bundles(past: Option<&Past>, current: Option<&Bundle>) -> Vec<PastBundleOut> {
+    let current = current.map(Bundle::to_bytes);
+    past.into_iter()
+        .flat_map(|past| past.bundles.iter())
+        .filter_map(|(key_version, bundle)| {
+            let bytes = bundle.to_bytes();
+            (current.as_ref() != Some(&bytes)).then(|| PastBundleOut {
+                key_version: *key_version,
+                bundle: b64::encode(&bytes),
+            })
+        })
+        .collect()
 }
 
 /// The view of a space with no chain.
@@ -681,10 +897,27 @@ fn unchained() -> ChainView {
         grants: Vec::new(),
         keys: Vec::new(),
         policies: PoliciesOut::from(&sc::Policies::default()),
+        recovery_key: None,
+        recovery_key_seq: None,
     }
 }
 
 // ---- first contact -----------------------------------------------------------------------------
+
+/// What the page says when it accepts a chain ("First contact").
+pub(crate) enum Accepted<'a> {
+    /// The fingerprint the person compared: the anchor person's, or that of the Owner they picked.
+    Compared(&'a str),
+    /// The chain names no Owner to compare with, and the person goes on knowing that.
+    NobodyToCompare,
+    /// A chain this unlock already trusts, accepted by hand after a restored server.
+    Restored,
+}
+
+/// A fingerprint without the spaces between its groups.
+fn digits(fingerprint: &str) -> String {
+    fingerprint.chars().filter(|c| !c.is_whitespace()).collect()
+}
 
 /// The `seq` of the last record each account signed, and of the last `invite` of `me`.
 fn signers(chain: &[SignedRecord], me: &Id) -> (BTreeMap<Id, u64>, Option<u64>) {
@@ -704,14 +937,52 @@ fn signers(chain: &[SignedRecord], me: &Id) -> (BTreeMap<Id, u64>, Option<u64>) 
     (last, invited)
 }
 
+/// Every account but `me` that signed a record of the chain or was added by one.
+fn others_of(chain: &[SignedRecord], me: &Id) -> BTreeSet<Id> {
+    let mut others = BTreeSet::new();
+    for signed in chain {
+        let Ok(record) = Record::parse(&signed.entry) else {
+            continue;
+        };
+        others.insert(record.by);
+        if let Body::Invite { member, .. } | Body::Confirm { member, .. } = &record.body {
+            others.insert(*member);
+        }
+    }
+    others.remove(me);
+    others
+}
+
+/// Whether every record of a chain that verified, and that names nobody but `me`, is signed by one
+/// of the keys in `mine`: the account's current one, and the one from before its last rotation when
+/// this unlock opened it. Each record verified against the key the chain held for the account at
+/// that place, so it is the keys the chain records that are looked at.
+fn signed_only_with(chain: &[SignedRecord], mine: &[SigPublicKey]) -> bool {
+    chain.iter().all(|signed| {
+        let Ok(record) = Record::parse(&signed.entry) else {
+            return false;
+        };
+        match &record.body {
+            Body::Create { bundle, .. } | Body::Rekey { bundle, .. } => {
+                Bundle::from_bytes(bundle).is_ok_and(|b| mine.contains(&b.sig_public))
+            }
+            _ => true,
+        }
+    })
+}
+
 /// What the person does: compare with the inviter or confirmer, nothing when the chain is this
-/// account's own or holds a record it signed since it was confirmed, or pick a confirmed Owner who signed a record since this account was admitted.
+/// account's own or holds a record it signed since it was confirmed, or pick a confirmed Owner who
+/// signed a record since this account was admitted. `alone` is a chain only this account ever
+/// wrote, under its current key or the previous one.
 fn contact_of(
     state: &State,
     me: &Id,
     own_bundle: &[u8],
     last_signed: &BTreeMap<Id, u64>,
     invited_seq: Option<u64>,
+    alone: bool,
+    others: &BTreeSet<Id>,
 ) -> ContactOut {
     let own_listed = state
         .confirmed(me)
@@ -750,25 +1021,30 @@ fn contact_of(
                     })
                 })
                 .collect(),
+            others: others.iter().map(uuid).collect(),
         }
     };
+    let own = || ContactOut {
+        kind: "self",
+        person: None,
+        fingerprint: None,
+        owners: Vec::new(),
+        others: Vec::new(),
+    };
+    if alone {
+        return own();
+    }
     match anchor_person(state, me) {
         // The chain's own key for this account must be the one this browser holds, or the chain
         // vouches for nothing: a server can put its own bundle under any account id.
-        contact if own_signed || (own_listed && contact == FirstContact::SelfVouched) => {
-            ContactOut {
-                kind: "self",
-                person: None,
-                fingerprint: None,
-                owners: Vec::new(),
-            }
-        }
+        contact if own_signed || (own_listed && contact == FirstContact::SelfVouched) => own(),
         FirstContact::SelfVouched | FirstContact::PickOwner => pick(),
         FirstContact::Compare(person) => ContactOut {
             kind: "compare",
             person: Some(uuid(&person.person)),
             fingerprint: Some(fingerprint_groups(&person.fingerprint).join(" ")),
             owners: Vec::new(),
+            others: others.iter().map(uuid).collect(),
         },
     }
 }
@@ -982,8 +1258,23 @@ impl Session {
         }
 
         let (last_signed, invited_seq) = signers(&chain, &me);
-        let contact = contact_of(&verified.state, &me, &own, &last_signed, invited_seq);
+        let others = others_of(&chain, &me);
+        let mut mine = vec![Bundle::from_bytes(&own)?.sig_public];
+        if let Some(previous) = unlocked.previous.as_ref() {
+            mine.push(previous.sig.public_key()?);
+        }
+        let alone = others.is_empty() && signed_only_with(&chain, &mine);
+        let contact = contact_of(
+            &verified.state,
+            &me,
+            &own,
+            &last_signed,
+            invited_seq,
+            alone,
+            &others,
+        );
         let trusted = given.is_some() || previously_trusted || contact.kind == "self";
+        let (former, past) = history(space, &chain);
         let mut held = HeldChain {
             state: verified.state,
             links: verified.links,
@@ -991,7 +1282,8 @@ impl Session {
             contact,
             divergence: verified.divergence,
             json: String::new(),
-            former: formers(space, &chain),
+            former,
+            past,
         };
         held.refresh(&me)?;
         let view = view_of(&held, &me);
@@ -1010,9 +1302,13 @@ impl Session {
             .map(|held| held.json.clone()))
     }
 
-    /// The person compared the fingerprint of the anchor person and it matched: the chain is
-    /// trusted from now on in this unlock, and keys of the space may be opened and sealed.
-    pub(crate) fn accept_first_contact(&mut self, space: &Id) -> Result<(), Error> {
+    /// The chain held for `space` is trusted from now on in this unlock, and keys of the space may
+    /// be opened and sealed. `accepted` has to fit what that chain asks, or nothing changes.
+    pub(crate) fn accept_first_contact(
+        &mut self,
+        space: &Id,
+        accepted: Accepted<'_>,
+    ) -> Result<(), Error> {
         let unlocked = self.unlocked_mut()?;
         let me = unlocked.account_id;
         let held = unlocked
@@ -1020,6 +1316,25 @@ impl Session {
             .chains
             .get_mut(space)
             .ok_or(Error::Invalid)?;
+        let ask = &held.contact;
+        let fits = match accepted {
+            Accepted::Compared(shown) => {
+                let shown = digits(shown);
+                match ask.kind {
+                    "compare" => ask
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|f| digits(f) == shown),
+                    "pick" => ask.owners.iter().any(|o| digits(&o.fingerprint) == shown),
+                    _ => false,
+                }
+            }
+            Accepted::NobodyToCompare => ask.kind == "pick" && ask.owners.is_empty(),
+            Accepted::Restored => held.trusted,
+        };
+        if !fits {
+            return Err(Error::Invalid);
+        }
         held.trusted = true;
         held.refresh(&me)
     }
@@ -1057,16 +1372,23 @@ impl Session {
         }
         let (kx_private, _) = unlocked.private.as_ref().ok_or(Error::Locked)?;
         let version = held.state.key_version(key).ok_or(Error::Invalid)?;
-        let secret = open_key(
-            &held.state,
-            space,
-            &unlocked.account_id,
-            kx_private,
-            key,
-            served_version,
-            sealed,
-            list,
-        )
+        let open = |kx| {
+            open_key(
+                &held.state,
+                space,
+                &unlocked.account_id,
+                kx,
+                key,
+                served_version,
+                sealed,
+                list,
+            )
+        };
+        // After a rotation the boxes stay sealed to the previous pair until the space is moved.
+        let secret = match (open(kx_private), unlocked.previous.as_ref()) {
+            (Err(KeyRefusal::WontOpen), Some(previous)) => open(&previous.kx),
+            (result, _) => result,
+        }
         .map_err(|_| Error::Invalid)?;
         let opened = SecretKey::from_bytes(&secret);
         match key {

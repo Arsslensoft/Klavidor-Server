@@ -4,7 +4,7 @@
 import type { Api } from './client';
 import type { PasswordProof } from './eraseAccount';
 import type { Proof } from './twoStep';
-import type { TokenResponse } from './types';
+import type { KdfDto, NotKeptDto, TokenResponse } from './types';
 
 /** What the account holds that a rotation must cover (`GET /kem/v1/account/rotation`). */
 export interface RotationPlanDto {
@@ -14,7 +14,7 @@ export interface RotationPlanDto {
   publicBundle: string;
   kit: { kitId: string } | null;
   /** Passkeys that have a PRF wrap. */
-  passkeys: Array<{ id: string; credentialId: string }>;
+  passkeys: Array<{ id: string; credentialId: string; wrapVersion?: number }>;
   deviceCopies: Array<{ deviceId: string }>;
   /** Grants that hold a box. */
   emergency: Array<{
@@ -35,6 +35,22 @@ export interface RotationPlanDto {
   /** How many spaces the account is a member of. */
   spaces: number;
   previousKeys: { keyVersion: number; sealed: string } | null;
+  /** With `rotation-2`: items that have two versions waiting to be chosen between. */
+  conflicts?: number;
+  /** Names which versions `conflicts` counts, where the server does: sent back to drop those and no others. */
+  conflictsSeen?: string;
+  /** Changes other servers made that could not be kept; left out when none. */
+  notKept?: NotKeptDto[];
+  /** With `rotation-2`: the other servers that hold copies. */
+  replicas?: ReplicaDto[];
+}
+
+/** Another server holding a copy of the vault or of a space of the account. */
+export interface ReplicaDto {
+  serverId: string;
+  address: string;
+  /** It is older, and keeps the old copies even after it gets the new keys, until it is updated. */
+  keepsOldCopies: boolean;
 }
 
 /** An item sealed again under the new keys, staged until the install. */
@@ -73,7 +89,7 @@ export interface InstallRequest extends Partial<PasswordProof> {
   kit?: { kitId: string; wrappedKey: string };
   dropKit?: boolean;
   deviceCopy?: { wrappedKey: string; protection: string };
-  passkeys?: Array<{ id: string; wrappedKey: string }>;
+  passkeys?: Array<{ id: string; wrappedKey: string; wrapVersion?: number }>;
   dropPasskeys?: string[];
   emergency?: Array<{ id: string; sealedKey: string }>;
   dropEmergency?: string[];
@@ -81,6 +97,17 @@ export interface InstallRequest extends Partial<PasswordProof> {
   dropRecovery?: string[];
   sends?: Array<{ id: string; sealedKey: string; meta: string }>;
   spacesHandled?: boolean;
+  /** With `rotation-2`: the other versions of items in conflict are dropped. */
+  dropConflicts?: boolean;
+  /** The `conflictsSeen` the person agreed to: the install is refused where the versions are others by now. */
+  dropConflictsSeen?: string;
+  /** With `secret-key`: the Secret Key's copy under the new keys. */
+  sealedSecretKey?: string;
+  /** A new Secret Key: these four go together, as `PUT /account/password` takes them. */
+  upload?: string;
+  kdf?: KdfDto;
+  secretKeyVersion?: 2;
+  ticket?: string;
   /**
    * The vault's signed list as the install leaves it, as `PUT /manifests/{owner}` takes it, signed
    * by the new key and stored with the items (docs/crypto.md, "Rotating the root key").
@@ -92,6 +119,8 @@ export interface Rotated {
   keyVersion: number;
   /** New tokens for this device: the new security stamp ended the ones it held. */
   tokens: TokenResponse | null;
+  /** With `rotation-2`: the servers that haven't had the new keys yet. */
+  pendingReplicas?: ReplicaDto[];
 }
 
 type Http = Pick<Api, 'request' | 'send'>;

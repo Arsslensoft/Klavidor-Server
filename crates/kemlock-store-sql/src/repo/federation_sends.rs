@@ -9,11 +9,12 @@ use crate::tables::sends::{self, active, untouched};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{SendId, SendRecord};
 use kemlock_domain::{BlobId, Owner, ServerId};
-use kemlock_federation::home::Policy;
+use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::sendsync::{SendApply, SendSync};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use time::OffsetDateTime;
 
 impl SendSync for SqlStore {
     async fn sends_after(
@@ -82,9 +83,19 @@ impl SendSync for SqlStore {
         from: ServerId,
         send: &SendRecord,
     ) -> Result<SendApply, StoreError> {
-        let from_home = VaultRepo::get_vault(self, Owner::User(send.owner))
+        let vault = VaultRepo::get_vault(self, Owner::User(send.owner))
             .await?
-            .is_some_and(|v| v.policy == Policy::Federated && v.home == from);
+            .filter(|v| v.policy == Policy::Federated);
+        let from_home = vault.as_ref().is_some_and(|v| v.home == from);
+        // A server that was the home counted views then, which a promotion's new home lacks
+        // until the move has settled.
+        let now = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .max(0)
+            .unsigned_abs();
+        let was_home = vault
+            .as_ref()
+            .is_some_and(|v| former_home_still_counts(v, from, now));
         let held = sends::Entity::find_by_id(send.id.0)
             .one(self.writer())
             .await
@@ -123,8 +134,9 @@ impl SendSync for SqlStore {
         // The revision (its password, view limit, expiry, deletion date) may only be changed by
         // the server a copy came from, or by the vault's home, which a promotion can move: a Send
         // made here has no mark, and a copy from one peer isn't for another peer to rewrite. The
-        // view count is another matter: the larger of any server's is taken, so a limit used up at
-        // one server stays used up at the others.
+        // view count is the larger one, so a limit used up at one server stays used up at the
+        // others. A Send with a view limit is opened at its home only, so of such a Send only a
+        // server that is or was the home has views to report: any other can't use them up.
         let copied_from = replicated::Entity::find_by_id(send.id.0)
             .one(self.writer())
             .await
@@ -132,16 +144,23 @@ impl SendSync for SqlStore {
             .map(|mark| mark.from_server);
         let may_revise = copied_from == Some(from.0) || from_home;
         let newer = may_revise && send.revised_at > held.revised_at;
-        let more_views = send.access_count > held.access_count;
+        let mut more_views = send.access_count > held.access_count;
+        if more_views && !may_revise && !was_home && held.max_access.is_some() {
+            tracing::warn!(%from, send = ?send.id, "a server that opens no limited Send reports more views of one: not taken");
+            more_views = false;
+        }
         if !newer && !more_views {
             return Ok(SendApply::Unchanged);
         }
         let mut row = untouched();
         if newer {
+            // The wrap of the link key is replaced when the account replaces its keys.
+            row.sealed_key = Set(send.sealed_key.clone());
             row.meta = Set(send.meta.clone());
             row.payload = Set(send.payload.clone());
             row.password_salt = Set(send.password.as_ref().map(|p| p.salt.clone()));
             row.password_hash = Set(send.password.as_ref().map(|p| p.hash.clone()));
+            row.password_format = Set(send.password.as_ref().map(|p| i64::from(p.format.number())));
             row.max_access = Set(send.max_access.map(i64::from));
             row.hide_email = Set(send.hide_email);
             row.disabled = Set(send.disabled);

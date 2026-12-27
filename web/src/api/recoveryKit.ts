@@ -1,7 +1,7 @@
 // The account's Recovery Kit (crates/kemlock-api-kem/src/routes/recovery_kit.rs): the non-secret
 // record the server keeps of a kit made in the key worker, never a piece. Replacing or removing it
 // takes the same fresh proof turning a second step off does (`POST .../two-factor/proof`).
-import type { Api } from './client';
+import { type Api, KEYED_CALL_MS } from './client';
 import { ApiError } from './errors';
 import type { Proof } from './twoStep';
 
@@ -42,10 +42,11 @@ export function createRecoveryKitApi(http: Http) {
         throw error;
       }
     },
-    create: (kit: NewKitInput) => http.request<RecoveryKitDto>({ method: 'POST', path, body: kit }),
+    create: (kit: NewKitInput & { proof?: Proof }) =>
+      http.request<RecoveryKitDto>({ method: 'POST', path, body: kit, timeoutMs: KEYED_CALL_MS }),
     /** A new kit in place of the old one; the old pieces stop working. */
     replace: (kit: NewKitInput, proof: Proof) =>
-      http.request<RecoveryKitDto>({ method: 'PUT', path, body: { ...kit, proof } }),
+      http.request<RecoveryKitDto>({ method: 'PUT', path, body: { ...kit, proof }, timeoutMs: KEYED_CALL_MS }),
     remove: (proof: Proof) => http.send({ method: 'DELETE', path, body: { proof } }),
     /** Mails the one-time code that proves the owner, which replacing and removing take. */
     proofRequest: () => http.send({ method: 'POST', path: '/kem/v1/account/two-factor/proof' }),

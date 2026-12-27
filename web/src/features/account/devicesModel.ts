@@ -2,11 +2,14 @@
 // worked out here from its one-time public key; the server's `phrase` is never shown.
 import type { DeviceEntryDto, DevicesApi, PendingApprovalDto } from '@/api/devices';
 import type { Placement } from '@/api/placement';
+import type { Proof } from '@/api/twoStep';
 import type { DeviceKind } from '@/api/types';
 import type { MessageId } from '@/i18n';
+import '@/i18n/account';
 import { approvalPhrase } from '@/lib/approvalPhrase';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
-import { plainNetwork } from '@/lib/network';
+import { shownNetwork } from '@/lib/network';
+import { withKeys } from '@/local/gate';
 import { uuidBytes } from '@/sharing/bundle';
 import type { SharingCrypto } from '@/sharing/crypto';
 
@@ -32,6 +35,8 @@ export interface ApprovalRow {
   /** The five words, from the key. null when the server sent no usable key. */
   phrase: string | null;
   publicKey: Uint8Array | null;
+  /** The request's key is not the one it was first listed with: it is denied, never approved. */
+  changed?: boolean;
 }
 
 function keyOf(approval: PendingApprovalDto): Uint8Array | null {
@@ -49,36 +54,180 @@ export async function loadApprovals(
   phraseOf: (key: Uint8Array) => Promise<string> = approvalPhrase,
 ): Promise<ApprovalRow[]> {
   const approvals = await api.approvals();
+  dropLapsed();
   return Promise.all(
     approvals.map(async (approval) => {
       const publicKey = keyOf(approval);
+      const changed = keyChanged(approval.id, approval.publicKey ?? '');
       return {
         id: approval.id,
         deviceName: approval.deviceName,
         deviceKind: approval.deviceKind,
-        ip: plainNetwork(approval.ip),
+        ip: shownNetwork(approval.ip),
         ageSeconds: approval.ageSeconds,
         phrase: publicKey ? await phraseOf(publicKey) : null,
         publicKey,
+        ...(changed ? { changed } : {}),
       };
     }),
   );
 }
 
-/** Seals the root key to the request's key and sends it. Needs the key: no key, no approval. */
+/** Case, accents, punctuation and spacing left out. */
+const bare = (text: string) => text.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+/**
+ * The name the asking device gave itself, as a card may show it: none where it holds a word of a
+ * waiting request, since the words are to be read on the new device and nowhere here. Controls
+ * that reorder or hide text are taken out, so what is looked at is what is seen.
+ */
+export function shownName(name: string, rows: readonly ApprovalRow[]): string | undefined {
+  const plain = name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  const flat = bare(plain);
+  const words = rows.flatMap((row) => row.phrase?.split(/\s+/) ?? []).map(bare);
+  return flat === '' || words.some((word) => word !== '' && flat.includes(word)) ? undefined : plain;
+}
+
+/** Case, accents and spacing left out. */
+const asTyped = (text: string) => text.normalize('NFKD').replace(/[\p{M}\s]/gu, '').toLowerCase();
+
+/**
+ * Whether `typed` are all the words of the request, in order, as worked out from its key. Only the
+ * whole phrase is judged: no word is said to be right or wrong by itself.
+ */
+export function rightWords(row: ApprovalRow, typed: readonly string[]): boolean {
+  return row.phrase !== null && asTyped(typed.join(' ')) === asTyped(row.phrase);
+}
+
+/** Wrong tries after which a request is denied. */
+export const WORD_TRIES = 3;
+
+/**
+ * What is kept of a request while it waits. It is the request's, not the screen's: it outlives the
+ * page, and a reload where the browser keeps storage.
+ */
+interface Kept {
+  /** The one-time key as first listed. */
+  key?: string;
+  wrong: number;
+  at: number;
+}
+
+const KEPT = 'kemlock.approval.';
+/** A request lapses in minutes: whatever is this old is of none that waits. */
+const KEPT_FOR_MS = 86_400_000;
+const keptHere = new Map<string, Kept>();
+
+/** What storage keeps under `name`, which every tab of this browser writes; undefined where unreadable. */
+function stored(name: string): Kept | undefined {
+  try {
+    const value = JSON.parse(localStorage.getItem(name) ?? 'null') as Partial<Kept> | null;
+    return typeof value?.wrong === 'number' && typeof value.at === 'number' ? (value as Kept) : undefined;
+  } catch {
+    // Storage that can't be read: what this page saw is all there is.
+    return undefined;
+  }
+}
+
+/** Read afresh each time: the tries are the request's, over every tab, so the higher count stands. */
+function kept(requestId: string): Kept {
+  const here = keptHere.get(requestId);
+  const there = stored(KEPT + requestId);
+  if (!here || !there) return there ?? here ?? { wrong: 0, at: Date.now() };
+  const key = there.key ?? here.key;
+  return {
+    ...(key === undefined ? {} : { key }),
+    wrong: Math.max(here.wrong, there.wrong),
+    at: Math.min(here.at, there.at),
+  };
+}
+
+function keep(requestId: string, what: Kept): void {
+  keptHere.set(requestId, what);
+  try {
+    localStorage.setItem(KEPT + requestId, JSON.stringify(what));
+  } catch {
+    // Kept for as long as the page is.
+  }
+}
+
+function dropLapsed(): void {
+  try {
+    for (const name of Object.keys(localStorage)) {
+      // What can't be read goes too, and keeps none of the others from going.
+      if (name.startsWith(KEPT) && Date.now() - (stored(name)?.at ?? 0) >= KEPT_FOR_MS) localStorage.removeItem(name);
+    }
+  } catch {
+    // Nothing to tidy where storage fails.
+  }
+}
+
+/** Whether the request is listed with another key than the first time it was seen. */
+export function keyChanged(requestId: string, publicKey: string): boolean {
+  const seen = kept(requestId);
+  if (seen.key === undefined) keep(requestId, { ...seen, key: publicKey });
+  return seen.key !== undefined && seen.key !== publicKey;
+}
+
+/** How many tries are left, or undefined where none was wrong yet. */
+export function triesLeft(requestId: string): number | undefined {
+  const { wrong } = kept(requestId);
+  return wrong === 0 ? undefined : Math.max(0, WORD_TRIES - wrong);
+}
+
+/** Counts a wrong try and returns how many are left. */
+export function wrongTry(requestId: string): number {
+  const seen = kept(requestId);
+  keep(requestId, { ...seen, wrong: seen.wrong + 1 });
+  return Math.max(0, WORD_TRIES - seen.wrong - 1);
+}
+
+/**
+ * Seals the root key to the request's key and sends it, with the fresh proof the server asks for.
+ * Needs the key: no key, no approval.
+ */
 export async function approveRequest(
   deps: { api: Pick<DevicesApi, 'approve'>; crypto: SharingCrypto },
   row: ApprovalRow,
   accountId: string,
+  proof?: Proof,
 ): Promise<void> {
   if (!row.publicKey) throw new Error('the request carries no public key to seal to');
+  if (row.changed) throw new Error("the request's key changed");
+  if (triesLeft(row.id) === 0) throw new Error('the request is out of tries');
   // The box is bound to my account and to this request (docs/crypto.md: aad = account id ‖
   // approval request id), so an answer can't be replayed onto another request.
   const aad = new Uint8Array(32);
   aad.set(uuidBytes(accountId), 0);
   aad.set(uuidBytes(row.id), 16);
-  const sealed = await deps.crypto.sealRootKey(row.publicKey, 'device-approval', aad);
-  await deps.api.approve(row.id, encodeB64(sealed));
+  const key = row.publicKey;
+  // Sealed and sent with the account's current keys held: never ones the server went back to.
+  await withKeys(accountId, async () => {
+    const sealed = await deps.crypto.sealRootKey(key, 'device-approval', aad);
+    await deps.api.approve(row.id, encodeB64(sealed), proof);
+  });
+}
+
+/** Has this browser keep its own copy of the root key, of the account's current keys only. */
+export function trustThisBrowser(
+  deps: {
+    api: Pick<DevicesApi, 'putKeyCopy'>;
+    crypto: Pick<SharingCrypto, 'wrapForThisDevice'>;
+    /** The version of the keys the worker holds, which is the one the copy wraps. */
+    keyVersion: () => Promise<number>;
+  },
+  accountId: string,
+  deviceId: string,
+): Promise<void> {
+  return withKeys(accountId, async () => {
+    const keyVersion = await deps.keyVersion();
+    const wrapped = await deps.crypto.wrapForThisDevice({
+      accountId: uuidBytes(accountId),
+      deviceId: uuidBytes(deviceId),
+      keyVersion,
+    });
+    await deps.api.putKeyCopy({ wrappedKey: encodeB64(wrapped), protection: 'web-crypto', keyVersion });
+  });
 }
 
 /** Whether a device is one of Klavidor's own apps or Amethystora Vault: any kind but `other`. */

@@ -5,12 +5,12 @@ import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
 import { thisDevice } from '@/lib/device';
-import { SecretKeyInvalidError, SecretKeyRequiredError } from '@/lib/errors';
 import { AuthPage } from '@/ui/AuthPage';
 import { PasswordForm } from './PasswordForm';
 import { SecondStep } from './SecondStep';
+import { UnsureNotice } from './UnsureNotice';
 import { afterSignIn } from './afterSignIn';
-import { describeSignInError, secondStepIsOver } from './describeSignIn';
+import { asksForSecretKey, describeSignInError, secondStepIsOver } from './describeSignIn';
 import { type SignInStatus, createSignIn } from './signIn';
 
 const route = getRouteApi('/sign-in/password');
@@ -42,9 +42,7 @@ export default function Password() {
         setStep('code');
       } else await afterSignIn(router, result, next);
     } catch (caught) {
-      if (caught instanceof SecretKeyRequiredError || caught instanceof SecretKeyInvalidError) {
-        setNeedsSecretKey(true);
-      }
+      if (asksForSecretKey(caught)) setNeedsSecretKey(true);
       const described = describeSignInError(caught);
       // A challenge that has expired or been used can't be retried: start again.
       if (step === 'code' && secondStepIsOver(caught, described)) setStep('password');
@@ -62,15 +60,18 @@ export default function Password() {
           {email} <Link to="/sign-in">{t('password.notYou')}</Link>
         </p>
       </div>
+      <UnsureNotice email={email} />
       {step === 'password' ? (
         <>
           <PasswordForm
             submitLabel={t('password.submit')}
             pending={pending}
+            email={email}
+            offerSecretKey
             showSecretKey={needsSecretKey}
             error={error}
-            onSubmit={(password, secretKey) =>
-              void run(() => signIn.password(email, password, secretKey))
+            onSubmit={(password, secretKey, options) =>
+              void run(() => signIn.password(email, password, secretKey, options))
             }
           />
           <p className="hint">{t('password.note')}</p>

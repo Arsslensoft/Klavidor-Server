@@ -94,7 +94,7 @@ describe.skipIf(!built)('the WebAssembly module', () => {
 
   it('runs OPAQUE start messages of the sizes the protocol fixes', async () => {
     const salt = b64url('1b9f4c86e60b71d48cc763f1f674d426');
-    const master = await dispatch('masterKey', ['correct horse battery staple', { memoryKib: 16384, iterations: 2, parallelism: 1, salt }]);
+    const master = await dispatch('masterKey', ['correct horse battery staple', { memoryKib: 65536, iterations: 3, parallelism: 4, salt }]);
     const registration = await dispatch('opaqueRegisterStart', [master]);
     expect(Buffer.from(registration.request, 'base64url')).toHaveLength(32);
     const login = await dispatch('opaqueLoginStart', [master]);

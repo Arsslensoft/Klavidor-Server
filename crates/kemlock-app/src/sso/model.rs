@@ -200,6 +200,18 @@ pub struct SsoIdentity {
     pub confirmed: bool,
 }
 
+/// An identity an account had removed. It isn't linked to that account again, and its sign-in isn't
+/// taken as the account's, until the account allows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub user: UserId,
+    /// The email the provider had given.
+    pub email: String,
+    pub removed_at: OffsetDateTime,
+}
+
 /// A device an SSO sign-in started, with the identity that signed it in. A back-channel logout ends
 /// these devices and no others: a device signed in by password, or by another identity, stays.
 #[derive(Clone, Debug, PartialEq, Eq)]

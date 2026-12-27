@@ -17,6 +17,7 @@ serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
 tracing.workspace = true
@@ -25,7 +26,6 @@ zeroize.workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 kemlock-crypto = { workspace = true, features = ["aws-lc"] }
-tokio.workspace = true
 
 [lints]
 workspace = true

@@ -12,7 +12,7 @@ use crate::files::{BlobRead, BlobStore};
 use crate::platform::Platform;
 use crate::ports::UserRepo;
 use kemlock_domain::UserId;
-use kemlock_domain::sends::{SendId, SendKind, SendRecord};
+use kemlock_domain::sends::{SendFormat, SendId, SendKind, SendRecord};
 use time::OffsetDateTime;
 
 #[derive(Debug)]
@@ -28,6 +28,8 @@ pub struct AccessSend<S, U, B, E> {
 pub struct Accessed {
     pub id: SendId,
     pub kind: SendKind,
+    /// What the payload's key is made from.
+    pub format: SendFormat,
     /// The note, or a file's name and size, as the owner's client sealed it under the Send's key.
     pub payload: Vec<u8>,
     /// The size of a file Send's bytes, which [`AccessSend::download`] streams.
@@ -67,9 +69,9 @@ impl<S: SendRepo, U: UserRepo, B: BlobStore, E: Platform> AccessSend<S, U, B, E>
         }
         if let Some(password) = &send.password {
             match proof {
-                None => return Err(SendsError::PasswordRequired),
+                None => return Err(SendsError::PasswordRequired(password.format)),
                 Some(proof) if proof_matches(&self.env, password, proof) => {}
-                Some(_) => return Err(SendsError::WrongPassword),
+                Some(_) => return Err(SendsError::WrongPassword(password.format)),
             }
         }
         Ok(send)
@@ -114,6 +116,7 @@ impl<S: SendRepo, U: UserRepo, B: BlobStore, E: Platform> AccessSend<S, U, B, E>
         };
         Ok(Accessed {
             id: send.id,
+            format: send.format(),
             kind: send.kind,
             payload: send.payload,
             file_size: send.file.map(|f| f.size),

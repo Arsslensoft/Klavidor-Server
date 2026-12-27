@@ -207,8 +207,8 @@ describe('spaces over the worker', () => {
     await expect(spaces.sealLocal('anchor/x', 'text')).resolves.toBe('c2VhbGVk');
     expect(api.sealLocal).toHaveBeenCalledWith('anchor/x', 'text');
     await expect(spaces.openLocal('anchor/x', 'c2VhbGVk')).resolves.toBe('text');
-    await spaces.acceptFirstContact(SPACE);
-    expect(api.acceptFirstContact).toHaveBeenCalledWith(SPACE);
+    await spaces.acceptFirstContact(SPACE, { fingerprint: '12345 67890' });
+    expect(api.acceptFirstContact).toHaveBeenCalledWith(SPACE, { fingerprint: '12345 67890' });
     const sealed = utf8('box');
     const list = [{ bundleVersion: 1, key: 'space', member: COLLECTION, sealHash: 'aGFzaA', version: 2 }];
     await spaces.openChainKey({ spaceId: SPACE, key: 'space', servedVersion: 2, sealed, list });

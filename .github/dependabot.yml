@@ -1,11 +1,11 @@
 # Dependabot: weekly version updates, minor and patch grouped into one pull request per ecosystem,
 # a major version on its own. Security updates are not grouped (the `groups` below apply to
 # version updates only), so a fix for an advisory is one small pull request, opened at once.
-# A new release waits a week (cooldown) before a version update proposes it, which gives
-# a malicious or broken release time to be pulled; security updates ignore the cooldown.
-# Patch and minor pull requests for test-only tooling (the docker-compose entry and the
-# gen-api npm entry) merge by themselves once CI passes (dependabot-auto-merge.yml). Cargo, web
-# npm, GitHub Actions and Docker base images are on the release path and wait for a maintainer.
+# A new release waits two weeks (cooldown) before a version update proposes it, which gives
+# a malicious or broken release time to be pulled, and is how old the dependency guard wants it;
+# security updates ignore the cooldown. Every pull request, whatever the ecosystem, merges by itself
+# once CI passes and the guard lets it (.github/workflows/dependabot-auto-merge.yml,
+# .github/scripts/dependency-guard.mjs); what the guard holds waits for the maintainer.
 version: 2
 
 updates:
@@ -19,7 +19,7 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     cooldown:
-      default-days: 7
+      default-days: 14
     ignore:
       # age 0.12 pulls a pre-release ml-kem whose kem crate clashes with ours (Cargo.toml).
       - dependency-name: age
@@ -43,8 +43,8 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     cooldown:
-      default-days: 7
-  # The web vault is built into the release image: its updates wait for a maintainer.
+      default-days: 14
+  # The web vault, which is built into the release image.
   - package-ecosystem: npm
     directory: /web
     schedule:
@@ -55,7 +55,7 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     cooldown:
-      default-days: 7
+      default-days: 14
     groups:
       npm-minor-patch:
         applies-to: version-updates
@@ -70,12 +70,16 @@ updates:
     commit-message:
       prefix: "ci"
     cooldown:
-      default-days: 7
+      default-days: 14
     groups:
       actions-minor-patch:
         applies-to: version-updates
         update-types: [minor, patch]
 
+  # The images, here and below, once a month: the dependency guard waits 14 days from a digest's push
+  # date (Docker Hub, gcr.io) or else from the day it first sees it, and a weekly rebuild would often
+  # replace it before they are over.
+  #
   # The base images are pinned by digest in docker/Dockerfile (and Dockerfile.fips): Dependabot
   # moves the tag and the digest together. Not so in /deploy/home-assistant/kemlock-server: its base
   # image is an ARG default (BUILD_FROM) and a line of build.yaml, which Dependabot most likely does
@@ -84,14 +88,13 @@ updates:
     directories:
       - /docker
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 5
     labels: [dependencies, docker]
     commit-message:
       prefix: "chore(docker)"
     cooldown:
-      default-days: 7
+      default-days: 14
     groups:
       docker-minor-patch:
         applies-to: version-updates
@@ -104,14 +107,13 @@ updates:
   - package-ecosystem: docker
     directory: /deploy/home-assistant/kemlock-server
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 5
     labels: [dependencies, docker]
     commit-message:
       prefix: "chore(docker)"
     cooldown:
-      default-days: 7
+      default-days: 14
     groups:
       home-assistant-addon:
         applies-to: version-updates
@@ -126,10 +128,9 @@ updates:
     # Wait after a release before proposing it, as the other ecosystems do (zizmor
     # dependabot-cooldown).
     cooldown:
-      default-days: 7
+      default-days: 14
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 3
     labels: [dependencies, docker]
     commit-message:

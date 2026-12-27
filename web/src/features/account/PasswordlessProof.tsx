@@ -1,5 +1,6 @@
 // What an account with no master password is asked in place of one (passwordless.ts).
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import { Notice } from '@/ui/Notice';
 import type { Passwordless } from './passwordless';
 import { type KeyProof, ProofInput, type StepProof } from './ProofInput';

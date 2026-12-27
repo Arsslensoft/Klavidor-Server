@@ -4,6 +4,7 @@
 //! parameters. New accounts use `m = 65536` KiB, `t = 3`, `p = 4` and a random 16-byte salt.
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use zeroize::Zeroizing;
 
 use crate::Error;
 
@@ -26,13 +27,13 @@ pub fn master_key(
     memory_kib: u32,
     iterations: u32,
     parallelism: u32,
-) -> Result<[u8; 32], Error> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     let params =
         Params::new(memory_kib, iterations, parallelism, Some(32)).map_err(|_| Error::invalid())?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon
-        .hash_password_into(password, salt, &mut out)
+        .hash_password_into(password, salt, &mut *out)
         .map_err(|_| Error::invalid())?;
     Ok(out)
 }
@@ -51,7 +52,7 @@ mod tests {
         let a = master_key(b"password", b"0123456789abcdef", M, T, P).expect("argon2");
         let b = master_key(b"password", b"0123456789abcdef", M, T, P).expect("argon2");
         assert_eq!(a, b);
-        assert_ne!(a, [0u8; 32]);
+        assert_ne!(*a, [0u8; 32]);
     }
 
     #[test]

@@ -14,14 +14,18 @@ function deps(prfOutput?: Uint8Array) {
     })),
   };
   const crypto = {
-    prfWrapRoot: vi.fn(async () => ({ wrappedKey: new Uint8Array([1, 2, 3]), keyVersion: 4 })),
+    prfWrapRootV2: vi.fn(async () => ({ wrappedKey: new Uint8Array([1, 2, 3]), keyVersion: 4 })),
+    secretKeyV2Import: vi.fn(async () => new Uint8Array([7])),
+    release: vi.fn(async () => undefined),
   };
+  const secretKey = vi.fn(async (): Promise<string | undefined> => 'the-secret-key');
+  const marks = { has: vi.fn(() => false), note: vi.fn() };
   const create = vi.fn(async () => ({
     credential: { id: 'c' },
     credentialId: new Uint8Array([9]),
     ...(prfOutput ? { prfOutput } : {}),
   }));
-  return { passkeys, crypto, create };
+  return { passkeys, crypto, create, secretKey, marks };
 }
 
 describe('registerPasskey', () => {
@@ -29,8 +33,9 @@ describe('registerPasskey', () => {
     const prf = new Uint8Array([5, 5, 5]);
     const d = deps(prf);
     await registerPasskey(d, 'Key');
-    expect(d.crypto.prfWrapRoot).toHaveBeenCalledOnce();
-    expect(d.passkeys.register).toHaveBeenCalledWith('Key', { id: 'c' }, { wrappedKey: 'AQID', keyVersion: 4 });
+    expect(d.crypto.prfWrapRootV2).toHaveBeenCalledOnce();
+    expect(d.marks.note).toHaveBeenCalledWith(new Uint8Array([9]));
+    expect(d.passkeys.register).toHaveBeenCalledWith('Key', { id: 'c' }, { wrappedKey: 'AQID', keyVersion: 4, wrapVersion: 2 });
     // The PRF output is wiped once used.
     expect([...prf]).toEqual([0, 0, 0]);
   });
@@ -38,8 +43,26 @@ describe('registerPasskey', () => {
   it('stores a passkey with no wrap when there is no PRF output', async () => {
     const d = deps();
     await registerPasskey(d, 'Key');
-    expect(d.crypto.prfWrapRoot).not.toHaveBeenCalled();
+    expect(d.crypto.prfWrapRootV2).not.toHaveBeenCalled();
     expect(d.passkeys.register).toHaveBeenCalledWith('Key', { id: 'c' }, undefined);
+  });
+
+  it('makes a passkey with no copy of the vault key where there is no Secret Key for one', async () => {
+    const prf = new Uint8Array([5, 5, 5]);
+    const d = deps(prf);
+    d.secretKey.mockResolvedValueOnce(undefined);
+    await registerPasskey(d, 'Key');
+    expect(d.create).toHaveBeenCalledWith({ challenge: 'AAAA' }, false);
+    expect(d.crypto.prfWrapRootV2).not.toHaveBeenCalled();
+    expect(d.passkeys.register).toHaveBeenCalledWith('Key', { id: 'c' }, undefined);
+    expect([...prf]).toEqual([0, 0, 0]);
+  });
+
+  it('asks for the options and the Secret Key together, so the authenticator is asked sooner', async () => {
+    const d = deps();
+    const started = preparePasskey(d);
+    expect(d.secretKey).toHaveBeenCalled();
+    await started;
   });
 
   it('sends the fresh proof an account with a second step on has to give', async () => {
@@ -60,7 +83,7 @@ describe('registerPasskey', () => {
     expect(d.create).toHaveBeenCalledOnce();
     expect(d.passkeys.creationOptions).toHaveBeenCalledOnce();
     expect(d.passkeys.register).toHaveBeenCalledTimes(2);
-    expect(d.passkeys.register).toHaveBeenLastCalledWith('Key', { id: 'c' }, { wrappedKey: 'AQID', keyVersion: 4 }, '222222');
+    expect(d.passkeys.register).toHaveBeenLastCalledWith('Key', { id: 'c' }, { wrappedKey: 'AQID', keyVersion: 4, wrapVersion: 2 }, '222222');
     // Nothing secret is held for the retry.
     expect([...prf]).toEqual([0, 0, 0]);
   });
@@ -76,7 +99,7 @@ describe('registerPasskey', () => {
   it('wipes the PRF output when wrapping the root key fails', async () => {
     const prf = new Uint8Array([5, 5, 5]);
     const d = deps(prf);
-    d.crypto.prfWrapRoot.mockRejectedValueOnce(new Error('locked'));
+    d.crypto.prfWrapRootV2.mockRejectedValueOnce(new Error('locked'));
     await expect(registerPasskey(d, 'Key')).rejects.toThrow('locked');
     expect([...prf]).toEqual([0, 0, 0]);
     expect(d.passkeys.register).not.toHaveBeenCalled();

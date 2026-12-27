@@ -8,6 +8,8 @@ import { renderWithIntl } from '@/test/render';
 import Invite, { SignUp } from './Invite';
 import { forgetInviteToken, heldInviteToken, takeInviteToken } from './token';
 
+const KEY = vi.hoisted(() => ['KL2', ...Array<string>(10).fill('00000'), '7QX2M'].join('-'));
+
 const mocks = vi.hoisted(() => ({
   session: { status: 'signed-out', email: null as string | null },
   register: vi.fn(),
@@ -22,7 +24,12 @@ vi.mock('@/app/services', () => ({
 }));
 vi.mock('@/app/tabKey', () => ({ anotherTabSignedIn: mocks.otherTab }));
 vi.mock('@/api/passkeys', () => ({ createSecurityKeyStepApi: () => ({}) }));
-vi.mock('@/crypto-port', () => ({ vaultCrypto: { release: mocks.release } }));
+vi.mock('@/crypto-port', () => ({
+  vaultCrypto: {
+    release: mocks.release,
+    secretKeyV2Generate: async () => ({ handle: new Uint8Array([4]), formatted: KEY }),
+  },
+}));
 vi.mock('@/features/setup/registerAccount', () => ({ registerAccount: mocks.register }));
 vi.mock('@/features/auth/signIn', () => ({
   createSignIn: () => ({ start: mocks.start, abandon: vi.fn() }),
@@ -38,6 +45,7 @@ const REGISTERED = {
   admin: false,
   masterKey: new Uint8Array([1]),
   wrappedRootKey: new Uint8Array([2]),
+  twoSkd: { opaqueKey: new Uint8Array([4]), secretKey: new Uint8Array([5]) },
   sealedPrivateKeys: new Uint8Array([3]),
   emailConfirmationRequired: false,
 };
@@ -51,8 +59,15 @@ function open(token: string | null = 'tok_1') {
 async function fill() {
   const user = userEvent.setup({ delay: null });
   await user.type(screen.getByLabelText('The address your invitation was sent to'), 'ada@example.co');
-  await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery');
-  await user.type(screen.getByLabelText('Type it again', { selector: 'input' }), 'correct horse battery');
+  await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery staple');
+  await user.type(screen.getByLabelText('Type it again', { selector: 'input' }), 'correct horse battery staple');
+  await user.click(screen.getByRole('button', { name: 'Make my account' }));
+  await saveSheet(user);
+}
+
+/** The emergency sheet comes between the form and the account: its last group is typed. */
+async function saveSheet(user: ReturnType<typeof userEvent.setup>) {
+  await user.type(await screen.findByLabelText(/type the last 5 characters/), '7qx2m');
   await user.click(screen.getByRole('button', { name: 'Make my account' }));
 }
 
@@ -74,7 +89,8 @@ describe('the invitation page', () => {
     expect(mocks.register).toHaveBeenCalledWith(expect.anything(), {
       email: 'ada@example.co',
       name: '',
-      password: 'correct horse battery',
+      password: 'correct horse battery staple',
+      secretKey: KEY,
       inviteToken: 'tok_1',
     });
     expect(mocks.start).toHaveBeenCalledWith(
@@ -82,6 +98,7 @@ describe('the invitation page', () => {
       REGISTERED.masterKey,
       REGISTERED.wrappedRootKey,
       REGISTERED.sealedPrivateKeys,
+      REGISTERED.twoSkd,
     );
     expect(screen.getByRole('link', { name: 'Set them up' })).toHaveAttribute('href', '/security');
     expect(screen.getByRole('link', { name: 'Open my vault' })).toHaveAttribute('href', '/vault');
@@ -153,10 +170,25 @@ describe('the sign-up page', () => {
     renderWithIntl(<SignUp />);
     const user = userEvent.setup({ delay: null });
     await user.type(screen.getByLabelText('Email'), 'ada@example.co');
-    await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery');
-    await user.type(screen.getByLabelText('Type it again', { selector: 'input' }), 'correct horse battery');
+    await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery staple');
+    await user.type(screen.getByLabelText('Type it again', { selector: 'input' }), 'correct horse battery staple');
     await user.click(screen.getByRole('button', { name: 'Make my account' }));
+    await saveSheet(user);
   }
+
+  it('registers nothing until the last group of the Secret Key is typed', async () => {
+    renderWithIntl(<SignUp />);
+    const user = userEvent.setup({ delay: null });
+    await user.type(screen.getByLabelText('Email'), 'ada@example.co');
+    await user.type(screen.getByLabelText('Master password', { selector: 'input' }), 'correct horse battery staple');
+    await user.type(screen.getByLabelText('Type it again', { selector: 'input' }), 'correct horse battery staple');
+    await user.click(screen.getByRole('button', { name: 'Make my account' }));
+    expect(await screen.findByTestId('secret-key')).toHaveTextContent(KEY);
+    await user.type(screen.getByLabelText(/type the last 5 characters/), '00000');
+    await user.click(screen.getByRole('button', { name: 'Make my account' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Those are not the last 5 characters');
+    expect(mocks.register).not.toHaveBeenCalled();
+  });
 
   const refusal = (type: string, status: number) =>
     new ApiError(status, { type: `urn:kemlock:problem:${type}`, title: type, status });

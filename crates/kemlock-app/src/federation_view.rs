@@ -17,6 +17,22 @@ use kemlock_domain::{DeviceId, Item, ItemId, Owner, Revision, ServerId, UserId};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use time::OffsetDateTime;
+
+/// How long a change that could not be kept is told of.
+pub const NOT_KEPT_FOR: time::Duration = time::Duration::days(90);
+
+/// A change of a personal vault made on a server under keys its account had since replaced, which
+/// therefore could not be kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotKept {
+    /// The server that accepted the change.
+    pub server: ServerId,
+    pub address: Option<String>,
+    pub item: ItemId,
+    /// When this server let it go.
+    pub at: OffsetDateTime,
+}
 
 /// A boxed, sendable future, the return type of [`FederationView`]'s methods.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -60,6 +76,29 @@ pub struct VaultServers {
     /// The signed promotion record that made this epoch, as `docs/federation.md` defines it.
     /// `None` at epoch 1.
     pub promotion: Option<Vec<u8>>,
+}
+
+/// Another server that holds a copy of an account: of its vault, or of a space it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyHolder {
+    pub server: ServerId,
+    /// The base URL devices use; empty when this server holds none.
+    pub address: String,
+    /// It does not follow a rotation in full and keeps the old copies until it is updated.
+    pub keeps_old_copies: bool,
+}
+
+/// How far a rotation of an account's keys reaches from this server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RotationReach {
+    /// The keys may be replaced here. These servers hold copies, and get the new keys by
+    /// replication.
+    Here(Vec<CopyHolder>),
+    /// The account's home is another server.
+    AccountElsewhere,
+    /// The account is in a space whose home is another server, where its keys would have to move
+    /// too.
+    SpaceElsewhere,
 }
 
 /// An item with versions held beside its head.
@@ -267,6 +306,32 @@ pub trait FederationView: Send + Sync {
     /// a password.
     fn became_home(&self, _user: UserId) -> BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// The server the account `user` belongs to when it is another server's account held here as
+    /// a copy: its address, or its id when no address is known. `None` for an account of this
+    /// server.
+    fn account_home(&self, _user: UserId) -> BoxFut<'_, Result<Option<String>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The changes of the vault of `user` that could not be kept here, latest first, over the
+    /// last [`NOT_KEPT_FOR`].
+    fn changes_not_kept(&self, _user: UserId) -> BoxFut<'_, Result<Vec<NotKept>, StoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Whether the keys of `user` may be replaced on this server, and which servers hold copies
+    /// that follow. The default knows no more than that a vault is federated, and says such an
+    /// account lives elsewhere.
+    fn rotation_reach(&self, user: UserId) -> BoxFut<'_, Result<RotationReach, StoreError>> {
+        Box::pin(async move {
+            let copy = self.is_replica_account(user).await? && !self.became_home(user).await?;
+            if copy || self.vault_servers(Owner::User(user)).await?.is_some() {
+                return Ok(RotationReach::AccountElsewhere);
+            }
+            Ok(RotationReach::Here(Vec::new()))
+        })
     }
 
     /// For an account that began here and came back ([`FederationView::became_home`]): whether

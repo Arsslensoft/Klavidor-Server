@@ -860,10 +860,21 @@ export function canCreateCollections(me: Pick<MemberDto, 'role' | 'custom'>): bo
   return me.role === 'owner' || me.role === 'admin' || me.custom.includes('create-collections');
 }
 
-/** A member's name or address, else the account id: an invited person's own row has neither. */
-export function memberLabel(members: MemberViewDto[], user: string): string {
+/**
+ * What a member is shown as: their name or address, else `unknown`. An account of another server
+ * known only through a space comes with no address.
+ */
+export function memberName(member: Pick<MemberViewDto, 'name' | 'email'>, unknown: string): string {
+  return member.name || member.email || unknown;
+}
+
+/**
+ * The name or address of the member with this id, else `unknown` for a listed member who has neither,
+ * else the account id.
+ */
+export function memberLabel(members: MemberViewDto[], user: string, unknown = user): string {
   const member = members.find((m) => m.user === user);
-  return member?.name || member?.email || user;
+  return member ? memberName(member, unknown) : user;
 }
 
 // ---- keys for someone -----------------------------------------------------------------------
@@ -1454,15 +1465,21 @@ async function scanItems(
 }
 
 /** No list at all: a space nothing was ever signed for. */
-const NO_LIST: AcceptedList = { manifest: null, byFormer: false, vouched: [], deleted: {} };
+const NO_LIST: AcceptedList = {
+  manifest: null,
+  byFormer: false,
+  vouched: [],
+  vouches: async () => false,
+  deleted: {},
+};
 
 /**
  * Sorts `items` into what a key replacement may seal again and what nobody here vouches for
  * (kemlock-core's rules, docs/crypto.md, "Using the state", Items). Carried is a copy this browser
- * accepted before; one the space's list names as it is served (a former writer's list only for what
- * was accepted before); and a later write that a member who may still write signed and no list
- * names yet (a page closed before it signed, say): never at or below what was listed, accepted or
- * deleted.
+ * accepted before; one the space's list names as it is served, where the list's word counts for it
+ * (`AcceptedList.vouches`; a former writer's list only for what was accepted before); and a write
+ * that a member who may still write signed, listed just so or later than the list: never at or
+ * below what was accepted or deleted, nor older than what was listed.
  */
 async function vouchedOf(
   deps: SpaceDeps,
@@ -1489,20 +1506,25 @@ async function vouchedOf(
     }
     // What only remembers a collection is no floor.
     const floored = floor[item.id]?.placeOnly ? undefined : floor[item.id];
+    const entry = entries.get(item.id);
+    // A blank entry, or a former writer's list, vouches with what was accepted here before it.
     const held =
-      is(vouched.get(item.id)) ||
+      ((list.byFormer || (entry !== undefined && isBlank(entry))) && is(vouched.get(item.id))) ||
       (floored !== undefined &&
         !floored.deleted &&
         floored.revision === item.revision &&
         (floored.hash === undefined || floored.hash === hash));
-    const entry = entries.get(item.id);
-    if (held || (!list.byFormer && is(entry))) {
+    // What a list names is its signer's word, for the collection the item sits in and the one it
+    // was accepted in.
+    const collections = [...new Set([item.collection, floor[item.id]?.collection ?? item.collection])];
+    if (held || (!list.byFormer && entry !== undefined && is(entry) && (await list.vouches(entry, collections)))) {
       accepted.push(item);
       continue;
     }
     const later =
       (list.byFormer ||
         !entry ||
+        is(entry) ||
         entry.revision < item.revision ||
         (isBlank(entry) && entry.revision === item.revision)) &&
       (list.deleted[item.id]?.revision ?? 0) < item.revision &&
@@ -1557,10 +1579,17 @@ export async function replaceKeys(
   progress: (p: ReplaceProgress) => void = () => undefined,
   confirmHeld?: (ids: string[]) => Promise<boolean>,
   confirmUnreadable?: (ids: string[]) => Promise<boolean>,
+  /** A copy of this account's previous keys may be out: what they could open is replaced too. */
+  options: { copied?: boolean } = {},
 ): Promise<Replaced> {
-  if (!isChained(detail) || !keysAwaitReplacement(detail)) return { rewritten: 0, held: 0 };
+  const copied = options.copied === true;
+  const old = (view: ChainView, key: string) => copied && view.keys.some((k) => k.key === key && k.beforeRekey === true);
+  const exposed =
+    copied && detail.trust?.kind === 'verified' && detail.trust.view.keys.some((k) => k.beforeRekey === true);
+  if (!isChained(detail) || !(keysAwaitReplacement(detail) || exposed)) return { rewritten: 0, held: 0 };
   const spaceId = detail.view.space.id;
-  const spaceKeyReplaced = detail.trust?.kind === 'verified' && detail.trust.view.space.marked;
+  const spaceKeyReplaced =
+    detail.trust?.kind === 'verified' && (detail.trust.view.space.marked || old(detail.trust.view, 'space'));
   let counts: Replaced = { rewritten: 0, held: 0 };
   /** The items the person agreed to have held: a retry after a conflict doesn't ask again. */
   const agreed = new Set<string>();
@@ -1572,7 +1601,9 @@ export async function replaceKeys(
     if (trust.kind !== 'verified') throw new SpaceNotChecked(trust.kind);
     // New keys would be sealed to whoever a restored server brought back, and items written.
     if (trust.returned) throw new SpaceWritesHeldError();
-    const marked = new Set(trust.view.collections.filter((c) => c.marked).map((c) => c.id));
+    const marked = new Set(
+      trust.view.collections.filter((c) => c.marked || old(trust.view, `collection:${c.id}`)).map((c) => c.id),
+    );
     const served = await deps.api.get(spaceId);
     const current = new Map<string, ServedItemDto>();
     const live = await scanItems(
@@ -1598,7 +1629,7 @@ export async function replaceKeys(
     const built = await deps.crypto.buildKeyReplacement({
       spaceId,
       at: unixNow(deps),
-      replacement: { items: accepted, names },
+      replacement: { items: accepted, names, ...(copied ? { copied } : {}) },
     });
     // An item the manifest lists that this unlock can't open can't be named held: it is the
     // member's own, and held it would be lost. Only the person may say to set it aside; what is

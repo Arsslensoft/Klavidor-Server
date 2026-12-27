@@ -57,6 +57,8 @@ pub struct DeviceEntry {
     pub trusted: bool,
     /// When the device made that copy, if it holds one.
     pub trusted_since: Option<OffsetDateTime>,
+    /// The device that approved this one's sign-in, while it is still on the list.
+    pub approved_by: Option<DeviceId>,
 }
 
 /// Lists the signed-in account's devices.
@@ -70,6 +72,8 @@ impl<D: DeviceRepo, K: KeyCopyRepo> ListDevices<D, K> {
     /// The account's devices, most recently seen first.
     pub async fn execute(&self, actor: &Actor) -> Result<Vec<DeviceEntry>, AppError> {
         let devices = self.devices.list(actor.user).await?;
+        let listed: Vec<DeviceId> = devices.iter().map(|device| device.id).collect();
+        let approvals = self.devices.approvals_of(actor.user).await?;
         let mut entries = Vec::with_capacity(devices.len());
         for device in devices {
             let trusted_since = self
@@ -77,7 +81,14 @@ impl<D: DeviceRepo, K: KeyCopyRepo> ListDevices<D, K> {
                 .key_copy(device.id)
                 .await?
                 .map(|copy| copy.created_at);
-            entries.push(entry(device, actor.device, trusted_since));
+            let approved_by = approvals
+                .iter()
+                .find(|(approved, approver)| *approved == device.id && listed.contains(approver))
+                .map(|(_, approver)| *approver);
+            entries.push(DeviceEntry {
+                approved_by,
+                ..entry(device, actor.device, trusted_since)
+            });
         }
         entries.sort_by(|a, b| {
             b.last_seen_at
@@ -98,6 +109,7 @@ fn entry(device: Device, current: DeviceId, trusted_since: Option<OffsetDateTime
         name: device.name,
         kind: device.kind,
         created_at: device.created_at,
+        approved_by: None,
     }
 }
 

@@ -17,7 +17,7 @@
 use super::guard;
 use crate::extract::{Authed, Body, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
-use crate::problem::Problem;
+use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::Limiter;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::{FromRequestParts, Request, State};
@@ -30,18 +30,55 @@ use axum::{Json, Router};
 use kemlock_app::AppError;
 use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_app::privacy::{
-    AccountData, AccountEraser, EraseAccount, Erasure, ErasureFiles, ExportAccount, PrivacyLog,
-    PrivacySettings, Requester,
+    AccountData, AccountEraser, EXPORT_CLOSING, EraseAccount, Erasure, ErasureFiles, ExportAccount,
+    PrivacyLog, PrivacySettings, Requester, export_item,
 };
-use kemlock_domain::Owner;
+use kemlock_domain::{Owner, UserId, VersionVector};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use time::format_description::well_known::Rfc3339;
 use utoipa::{OpenApi, ToSchema};
 
 /// Exports per account an hour: each reads the whole vault.
 const EXPORTS_PER_HOUR: u32 = 5;
+
+/// What a second export asked for while one runs is told to wait.
+const EXPORT_BUSY_RETRY_SECS: u64 = 60;
+
+/// How long an export waits for its reader to take the next piece.
+const EXPORT_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The accounts with an export under way: one at a time each.
+#[derive(Default)]
+struct RunningExports(Mutex<HashSet<UserId>>);
+
+/// One account's place in [`RunningExports`], given back when dropped.
+struct ExportClaim {
+    running: Arc<RunningExports>,
+    user: UserId,
+}
+
+impl ExportClaim {
+    fn take(running: &Arc<RunningExports>, user: UserId) -> Option<ExportClaim> {
+        let mut set = running.0.lock().unwrap_or_else(PoisonError::into_inner);
+        set.insert(user).then(|| ExportClaim {
+            running: running.clone(),
+            user,
+        })
+    }
+}
+
+impl Drop for ExportClaim {
+    fn drop(&mut self) {
+        self.running
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.user);
+    }
+}
 
 /// What the account routes need beyond the API's own store: the privacy tables and the files.
 /// `SqlStore` is the first; the server supplies the other.
@@ -60,6 +97,7 @@ struct Env<S, P, K, A, F> {
     privacy: A,
     files: F,
     exports: Arc<Limiter>,
+    running: Arc<RunningExports>,
 }
 
 impl<S, P, K, A: Clone, F: Clone> Clone for Env<S, P, K, A, F> {
@@ -69,6 +107,7 @@ impl<S, P, K, A: Clone, F: Clone> Clone for Env<S, P, K, A, F> {
             privacy: self.privacy.clone(),
             files: self.files.clone(),
             exports: self.exports.clone(),
+            running: self.running.clone(),
         }
     }
 }
@@ -124,25 +163,48 @@ where
     F: ErasureFiles + Clone + 'static,
 {
     let user = caller.0.actor.user;
+    // Asked first, so a refusal here doesn't count towards the hour.
+    let claim = ExportClaim::take(&env.running, user)
+        .ok_or_else(|| rate_limited(EXPORT_BUSY_RETRY_SECS))?;
     guard(&env.exports, &user.to_string(), env.api.now())?;
-    let exported = ExportAccount {
+    let head = ExportAccount {
         users: env.api.store.clone(),
         data: env.privacy.clone(),
         log: env.privacy.clone(),
         clock: env.api.crypto.clone(),
     }
-    .execute(user, Requester::Account)
+    .begin(user, Requester::Account)
     .await?;
-    let disposition = format!("attachment; filename=\"{}\"", exported.file_name);
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_DISPOSITION, disposition),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-        Json(exported.document),
-    )
-        .into_response())
+    let disposition = format!("attachment; filename=\"{}\"", head.file_name);
+    let disposition = HeaderValue::from_str(&disposition)
+        .map_err(|_| AppError::Store("the export's file name is not a header".to_owned()))?;
+    // The vault is read and written a page at a time, the claim held until the last one.
+    let state = (env.privacy.clone(), Some(VersionVector::new()), claim);
+    let mut response = crate::stream::json_list(
+        head.opening(),
+        EXPORT_CLOSING,
+        state,
+        move |(data, cursor, claim)| async move {
+            let Some(cursor) = cursor else {
+                return Ok(None);
+            };
+            let (items, next) = data
+                .vault_page(user, &cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            let elements = items
+                .iter()
+                .map(|item| export_item(item).to_string())
+                .collect();
+            Ok(Some((elements, (data, next, claim))))
+        },
+    );
+    // The claim is in the body: a client that stops reading gives it up with the rest.
+    response = crate::stream::cut_when_idle(response, EXPORT_IDLE);
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// `DELETE /kem/v1/account`: 204 when the account is erased; 202 with the due date when the admin
@@ -276,6 +338,7 @@ where
         privacy,
         files,
         exports: Arc::new(Limiter::new(EXPORTS_PER_HOUR, 3600)),
+        running: Arc::default(),
     };
     Router::new()
         .route(
@@ -314,7 +377,7 @@ fn doc_export() {}
     responses(
         (status = 204, description = "The account is erased"),
         (status = 202, description = "Scheduled: the admin gave deleted accounts a grace period; carries `status` and `dueAt`"),
-        (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing, wrong or spent; `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes; or the account is the last admin or the only owner of a space with other members", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing (a wrong or used one answers `403 proof-refused`); `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes; or the account is the last admin or the only owner of a space with other members", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong passwords", body = ProblemDoc, content_type = "application/problem+json"),
     )

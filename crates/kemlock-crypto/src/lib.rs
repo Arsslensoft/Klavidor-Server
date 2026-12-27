@@ -103,6 +103,7 @@ pub mod recovery_kit;
 pub mod rotation;
 pub mod seal;
 pub mod sealed_box;
+pub mod secret_key_copy;
 pub mod send;
 pub mod sig;
 pub mod sig1;

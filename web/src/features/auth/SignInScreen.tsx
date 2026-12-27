@@ -3,14 +3,12 @@ import { Link, getRouteApi, useLocation, useNavigate, useRouter } from '@tanstac
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { createDevicesApi } from '@/api/devices';
-import { createPasskeySignInApi } from '@/api/passkeys';
 import { createSsoApi } from '@/api/sso';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { type MessageId, useT } from '@/i18n';
-import { thisDevice } from '@/lib/device';
 import { describeError } from '@/lib/errors';
-import { assertWithPasskeyAndPrf, passkeysAvailable } from '@/lib/passkey';
+import { passkeysAvailable } from '@/lib/passkey';
 import { type EmailValues, emailSchema } from '@/lib/schemas';
 import { webAddress } from '@/lib/web-address';
 import { AuthPage } from '@/ui/AuthPage';
@@ -20,12 +18,13 @@ import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
 import { describePasskeySignInError, describeSignInError } from './describeSignIn';
-import { signInWithPasskey } from './passkeySignIn';
+import { passkeyNotes } from './passkeyNotes';
 import { unlockWithTrustedDevice } from './trustedDevice';
 import { beginSso } from './ssoFlow';
+import { UnsureNotice } from './UnsureNotice';
+import { usePasskeySignIn } from './usePasskeySignIn';
 
 const route = getRouteApi('/sign-in');
-const passkeyApi = createPasskeySignInApi(api);
 const ssoApi = createSsoApi(api);
 const devicesApi = createDevicesApi(api);
 
@@ -126,6 +125,7 @@ export default function SignIn() {
   const t = useT();
   const navigate = useNavigate();
   const router = useRouter();
+  const passkeySignIn = usePasskeySignIn();
   const { next, ended } = route.useSearch();
   const deleted = useLocation({ select: ({ state }) => state.deleted });
   const { config } = route.useRouteContext();
@@ -162,23 +162,14 @@ export default function SignIn() {
     setPending(true);
     setError(undefined);
     try {
-      const result = await signInWithPasskey(
-        {
-          passkeys: passkeyApi,
-          api,
-          crypto: vaultCrypto,
-          session,
-          device: thisDevice,
-          assert: assertWithPasskeyAndPrf,
-        },
-        email,
-      );
+      const result = await passkeySignIn.signIn(email);
       // A passkey with no PRF output signs in with the vault shut: this browser's own copy of
       // the root key opens it if it holds one, else the master password does.
       const opened =
         result.status === 'unlocked' ||
         (await unlockWithTrustedDevice({ devices: devicesApi, api, crypto: vaultCrypto, session }));
       if (opened) {
+        passkeyNotes.openedAnotherWay();
         await afterSignIn(router, { status: 'signed-in', admin: result.admin }, next);
       } else {
         await navigate({ to: '/unlock', search: { next } });
@@ -221,6 +212,7 @@ export default function SignIn() {
           <p>{t(deleted ? 'signIn.deleted' : 'signIn.ended')}</p>
         </Notice>
       ) : null}
+      <UnsureNotice {...(offered ? { email: offered.email } : {})} />
       <EmailForm onSubmit={(email) => void choose(email)} pending={pending} error={error} />
       {offered ? (
         <div className="stack">
@@ -243,6 +235,7 @@ export default function SignIn() {
         </p>
       ) : null}
       <p className="hint">{t('signIn.footer')}</p>
+      {passkeySignIn.dialog}
     </AuthPage>
   );
 }

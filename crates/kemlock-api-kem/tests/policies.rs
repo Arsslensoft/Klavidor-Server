@@ -16,15 +16,42 @@ use axum::http::StatusCode;
 use common::{App, Client, Reply, Req, Session, b64, register_and_sign_in_with};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{policies_router, spaces_router, with_join_guard};
+use kemlock_app::Actor;
 use kemlock_app::ports::{TwoFactor, TwoFactorMethod, TwoFactorRepo};
-use kemlock_domain::UserId;
+use kemlock_app::spaces::{
+    CreateSpace, CreateSpaceInput, KeyBoxFacts, KeyBoxVerifier, NewCollection, SpacesError,
+};
+use kemlock_domain::DeviceId;
+use kemlock_domain::spaces::CollectionId;
+use kemlock_domain::{SpaceId, UserId};
 use send_fakes::FakePolicies;
 use serde_json::{Value, json};
 use space_fakes::{FakeSpaces, name, sealed_key};
 use time::macros::datetime;
 use uuid::Uuid;
 
+/// What the server holds, for seeding a space the routes no longer make.
+struct Held {
+    spaces: space_fakes::Spaces,
+    store: common::fakes::FakeStore,
+    clock: common::fakes::FakeClock,
+}
+
+/// Takes every box as signed with the sealer's first keys, as the ones seeded are.
+struct FirstKeys;
+
+impl KeyBoxVerifier for FirstKeys {
+    async fn verify(
+        &self,
+        _facts: &KeyBoxFacts<'_>,
+        _signature: &[u8],
+    ) -> Result<u32, SpacesError> {
+        Ok(1)
+    }
+}
+
 struct Person {
+    held: Held,
     client: Client,
     session: Session,
     id: UserId,
@@ -61,6 +88,7 @@ impl Person {
 struct Rig {
     app: App,
     router: Router,
+    spaces: space_fakes::Spaces,
 }
 
 impl Rig {
@@ -76,10 +104,14 @@ impl Rig {
         );
         let router = app.router.clone().merge(guarded).merge(policies_router(
             app.api.clone(),
-            spaces,
+            spaces.clone(),
             policies,
         ));
-        Rig { app, router }
+        Rig {
+            app,
+            router,
+            spaces,
+        }
     }
 
     async fn person(&self, email: &str) -> Person {
@@ -96,6 +128,11 @@ impl Rig {
         let id = UserId(session.user_id.parse().expect("a user id"));
         let bundle = real_bundle(id, &signing);
         Person {
+            held: Held {
+                spaces: self.spaces.clone(),
+                store: self.app.store.clone(),
+                clock: self.app.clock.clone(),
+            },
             client,
             session,
             id,
@@ -138,8 +175,7 @@ fn sealed(fill: u8) -> String {
     b64(&sealed_key(fill))
 }
 
-/// `by`'s signature (base64url) over the box `sealed(fill)` of a space key (`collection` `None`) or
-/// a collection key (docs/crypto.md, "Signed key boxes"), sealed to `recipient` at key version 1.
+/// [`key_sig_bytes`] as the routes take it.
 fn key_sig(
     by: &Person,
     space: Uuid,
@@ -147,6 +183,18 @@ fn key_sig(
     recipient: UserId,
     fill: u8,
 ) -> String {
+    b64(&key_sig_bytes(by, space, collection, recipient, fill))
+}
+
+/// `by`'s signature over the box `sealed(fill)` of a space key (`collection` `None`) or
+/// a collection key (docs/crypto.md, "Signed key boxes"), sealed to `recipient` at key version 1.
+fn key_sig_bytes(
+    by: &Person,
+    space: Uuid,
+    collection: Option<Uuid>,
+    recipient: UserId,
+    fill: u8,
+) -> Vec<u8> {
     use kemlock_crypto::key_box::{self, Kind};
     let boxed = sealed_key(fill);
     let (kind, aad) = match collection {
@@ -164,7 +212,7 @@ fn key_sig(
             ),
         ),
     };
-    let signature = key_box::Statement {
+    key_box::Statement {
         kind,
         aad: &aad,
         sealed_box: &boxed,
@@ -172,32 +220,40 @@ fn key_sig(
         sealer_key_version: 1,
     }
     .sign(&by.signing)
-    .expect("the box signs");
-    b64(&signature)
+    .expect("the box signs")
 }
 
+/// `owner` has a space made without a chain, as a server holds from before every space had one:
+/// the route makes none any more.
 async fn make_space(owner: &Person) -> (Uuid, Uuid) {
     let space = Uuid::new_v4();
     let collection = Uuid::new_v4();
-    let reply = owner
-        .call(
-            "POST",
-            "/kem/v1/spaces",
-            Some(json!({
-                "id": space.to_string(),
-                "name": b64(&name(1)),
-                "sealedSpaceKey": sealed(2),
-                "sealedSpaceKeySignature": key_sig(owner, space, None, owner.id, 2),
-                "collection": {
-                    "id": collection.to_string(),
-                    "name": b64(&name(3)),
-                    "sealedKey": sealed(4),
-                    "sealedKeySignature": key_sig(owner, space, Some(collection), owner.id, 4),
-                },
-            })),
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    let input = CreateSpaceInput {
+        id: SpaceId(space),
+        name: name(1),
+        sealed_space_key: sealed_key(2),
+        space_key_signature: key_sig_bytes(owner, space, None, owner.id, 2),
+        collection: NewCollection {
+            id: CollectionId(collection),
+            name: name(3),
+            sealed_key: sealed_key(4),
+            key_signature: key_sig_bytes(owner, space, Some(collection), owner.id, 4),
+        },
+    };
+    let actor = Actor {
+        user: owner.id,
+        device: DeviceId::random(),
+        admin: false,
+    };
+    CreateSpace {
+        spaces: owner.held.spaces.clone(),
+        events: owner.held.store.clone(),
+        clock: owner.held.clock.clone(),
+        boxes: FirstKeys,
+    }
+    .execute(&actor, input)
+    .await
+    .expect("the space is seeded");
     (space, collection)
 }
 

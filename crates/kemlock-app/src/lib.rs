@@ -26,6 +26,7 @@ pub mod files;
 pub mod finish_setup;
 pub mod first_admin;
 pub mod first_run;
+pub mod key_writes;
 pub mod manifests;
 pub mod notices;
 pub mod passkeys;

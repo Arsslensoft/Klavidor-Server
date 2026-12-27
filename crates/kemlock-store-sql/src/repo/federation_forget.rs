@@ -26,6 +26,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The home of the account's own federated personal vault, where it is another server than
@@ -111,7 +112,25 @@ pub(super) async fn keep_copy(
         .exec(txn)
         .await
         .store()?;
+    speak_here(txn, user).await?;
     drop_pending_offers(txn, user).await
+}
+
+/// This server speaks for `user`'s account from now on: a copy marked as one any home may write
+/// over (`synced_at` 0, see `write_vault`) is no longer one, so a later home brings no older keys
+/// back.
+pub(super) async fn speak_here(txn: &DatabaseTransaction, user: UserId) -> Result<(), StoreError> {
+    replicated_accounts::Entity::update_many()
+        .col_expr(
+            replicated_accounts::Column::SyncedAt,
+            Expr::value(OffsetDateTime::now_utc().unix_timestamp()),
+        )
+        .filter(replicated_accounts::Column::UserId.eq(user.0))
+        .filter(replicated_accounts::Column::SyncedAt.eq(0_i64))
+        .exec(txn)
+        .await
+        .store()?;
+    Ok(())
 }
 
 /// Drops an offer of `user`'s personal vault that still waits for this server's admin: asked while

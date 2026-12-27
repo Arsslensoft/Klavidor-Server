@@ -15,12 +15,40 @@ export async function choosePassword(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/sign-in\/password/);
 }
 
-export async function signInWithPassword(page: Page, email: string, password: string): Promise<void> {
+/**
+ * The emergency sheet shown after "Make my account": types the key's last group and goes on with the
+ * button named. Returns the key.
+ */
+export async function saveSheet(page: Page, button = 'Make my account'): Promise<string> {
+  const shown = page.getByTestId('secret-key');
+  await expect(shown).toBeVisible({ timeout: 90_000 });
+  const key = (await shown.innerText()).trim();
+  await page.getByLabel(/type the last 5 characters/).fill(key.slice(-5));
+  await page.getByRole('button', { name: button }).click();
+  return key;
+}
+
+/**
+ * A browser that has not opened the account asks for its Secret Key beside the password. The admin's
+ * is the one the setup journey saved; another account's is given by the journey that made it.
+ */
+export async function fillSecretKey(page: Page, email: string, key?: string): Promise<void> {
+  const secretKey = key ?? (email === ADMIN.email ? readState().secretKey : undefined);
+  if (!secretKey) return;
+  const field = page.getByLabel(/^Secret Key/);
+  const held = page.getByRole('button', { name: 'Enter a different Secret Key' });
+  // The form shows one or the other once it has looked at what the browser keeps.
+  await expect(field.or(held)).toBeVisible();
+  if (await field.isVisible()) await field.fill(secretKey);
+}
+
+export async function signInWithPassword(page: Page, email: string, password: string, secretKey?: string): Promise<void> {
   await page.goto('/sign-in');
   await page.getByLabel('Email').fill(email);
   await page.getByRole('button', { name: 'Continue' }).click();
   await choosePassword(page);
   await page.getByLabel('Master password', { exact: true }).fill(password);
+  await fillSecretKey(page, email, secretKey);
   await page.getByRole('button', { name: 'Open the vault' }).click();
 }
 

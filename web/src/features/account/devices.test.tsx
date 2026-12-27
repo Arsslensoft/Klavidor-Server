@@ -6,6 +6,8 @@ import { ApiError } from '@/api/errors';
 import { createDevicesApi } from '@/api/devices';
 import { I18nProvider } from '@/i18n';
 import { encodeB64, fromUtf8, decodeB64 } from '@/lib/b64url';
+import { RolledBackKeysError, setKeyWatch } from '@/local/gate';
+import { rolledBack } from '@/test/rolled-back';
 import { renderWithIntl } from '@/test/render';
 import { fakeSharingCrypto } from '@/test/fake-space-crypto';
 import { DevicesView, type DevicesViewProps } from './DevicesView';
@@ -19,6 +21,10 @@ import {
   leaveThisBrowser,
   loadApprovals,
   otherDevices,
+  rightWords,
+  triesLeft,
+  trustThisBrowser,
+  wrongTry,
 } from './devicesModel';
 
 const KEY = new Uint8Array(1600).fill(7);
@@ -241,6 +247,8 @@ describe('the devices client', () => {
       method: 'POST',
       path: '/kem/v1/devices/approvals/r1',
       body: { decision: 'approve', sealedKey: 'SEALED' },
+      // Made while the keys are held, so it has a time limit.
+      timeoutMs: 30_000,
     });
     expect(send).toHaveBeenNthCalledWith(2, {
       method: 'POST',
@@ -283,7 +291,8 @@ function baseProps(): DevicesViewProps {
     cryptoAvailable: true,
     busy: false,
     now: new Date('2026-11-22T10:01:00Z'),
-    onApprove: vi.fn(),
+    onApprove: vi.fn(async () => true),
+    onSignOutBoth: vi.fn(),
     onDeny: vi.fn(),
     onSignOut: vi.fn(),
     onSignOutOthers: vi.fn(),
@@ -344,15 +353,201 @@ describe('DevicesView', () => {
     expect(screen.getByText('This browser')).toBeInTheDocument();
   });
 
-  it('shows the client-side phrase and approves or denies', async () => {
+  /** Types a word in each of the card's boxes, right or not. */
+  async function typeWords(user: ReturnType<typeof userEvent.setup>, row: ApprovalRow, right = true) {
+    const words = (row.phrase ?? '').split(' ');
+    for (const box of screen.getAllByRole('textbox', { name: /^Word / })) {
+      const n = Number(/\d+/.exec((box as HTMLInputElement).labels?.[0]?.textContent ?? '')?.[0]);
+      await user.clear(box);
+      await user.type(box, right ? (words[n - 1] ?? '') : 'wrong');
+    }
+  }
+
+  it('never shows the words, and approves once all five are typed', async () => {
     const props = view({ approvals: [ROW] });
-    expect(screen.getByText('Firefox on Linux is asking to sign in as you')).toBeInTheDocument();
-    expect(screen.getByText('tulip anchor rover mint ladle')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Sign-in request: App' })).toBeInTheDocument();
+    expect(screen.getByText('It calls itself Firefox on Linux.')).toBeInTheDocument();
+    for (const word of (ROW.phrase ?? '').split(' ')) expect(document.body.textContent).not.toContain(word);
     const user = userEvent.setup();
+    expect(screen.getAllByRole('textbox', { name: /^Word / })).toHaveLength(5);
+    expect(screen.getByRole('button', { name: 'Approve Firefox on Linux' })).toBeDisabled();
+    await typeWords(user, ROW);
     await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
-    expect(props.onApprove).toHaveBeenCalledWith(ROW);
+    expect(props.onApprove).toHaveBeenCalledWith(ROW, undefined);
     await user.click(screen.getByRole('button', { name: 'Deny Firefox on Linux' }));
     expect(props.onDeny).toHaveBeenCalledWith('req-1');
+  });
+
+  it.each([
+    ['the words themselves', 'tulip anchor rover mint ladle'],
+    ['one word, spaced out and accented', 'My T-Ú-L-I-P phone'],
+    ['a word of another waiting request', 'Read me: VIOLET'],
+    ['a word behind hidden controls', 'ro\u200bver'],
+  ])('leaves out a name that holds %s', (_what, deviceName) => {
+    const other: ApprovalRow = { ...ROW, id: 'req-other', phrase: 'violet brick comet dune ember' };
+    view({ approvals: [{ ...ROW, deviceName }, other] });
+    expect(screen.getAllByRole('heading', { name: 'Sign-in request: App' })).toHaveLength(2);
+    expect(screen.queryByText(`It calls itself ${deviceName}.`)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve App' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Deny App' })).toBeInTheDocument();
+  });
+
+  it('denies the request after three wrong tries', async () => {
+    const row = { ...ROW, id: 'req-wrong' };
+    const props = view({ approvals: [row] });
+    const user = userEvent.setup();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect(props.onDeny).not.toHaveBeenCalled();
+      await typeWords(user, row, false);
+      await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    }
+    expect(props.onApprove).not.toHaveBeenCalled();
+    expect(props.onDeny).toHaveBeenCalledWith('req-wrong');
+    expect(screen.getByText('Three wrong tries: the request was denied.')).toBeInTheDocument();
+  });
+
+  it('still says a request was denied once its card is gone', async () => {
+    const row = { ...ROW, id: 'req-gone' };
+    const props = { ...baseProps(), approvals: [row] };
+    const shown = renderWithIntl(<DevicesView {...props} />);
+    const user = userEvent.setup();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await typeWords(user, row, false);
+      await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    }
+    shown.rerender(
+      <I18nProvider>
+        <DevicesView {...props} approvals={[]} />
+      </I18nProvider>,
+    );
+    expect(screen.getByText('Three wrong tries: the request was denied.')).toBeInTheDocument();
+  });
+
+  it('counts the tries made in another tab, and denies instead of taking a fourth', async () => {
+    const row = { ...ROW, id: 'req-tabs' };
+    const props = view({ approvals: [row] });
+    const user = userEvent.setup();
+    await typeWords(user, row, false);
+    await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    // Another tab of this browser used up the rest meanwhile.
+    localStorage.setItem('kemlock.approval.req-tabs', JSON.stringify({ wrong: 3, at: Date.now() }));
+    expect(triesLeft(row.id)).toBe(0);
+    await typeWords(user, row);
+    await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    expect(props.onApprove).not.toHaveBeenCalled();
+    expect(props.onDeny).toHaveBeenCalledWith('req-tabs');
+  });
+
+  it('forgets a kept count that can’t be read, and the others that lapsed with it', async () => {
+    localStorage.setItem('kemlock.approval.req-garbled', '{');
+    localStorage.setItem('kemlock.approval.req-old', JSON.stringify({ wrong: 1, at: 0 }));
+    await loadApprovals({ approvals: async () => [] });
+    expect(localStorage.getItem('kemlock.approval.req-garbled')).toBeNull();
+    expect(localStorage.getItem('kemlock.approval.req-old')).toBeNull();
+  });
+
+  it('judges the whole phrase only: four right words and a wrong one are one wrong try', async () => {
+    const row = { ...ROW, id: 'req-four' };
+    const props = view({ approvals: [row] });
+    const user = userEvent.setup();
+    await typeWords(user, row);
+    const last = screen.getByRole('textbox', { name: 'Word 5' });
+    await user.clear(last);
+    await user.type(last, 'comet');
+    await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    expect(props.onApprove).not.toHaveBeenCalled();
+    expect(screen.getByText(/2 tries left/)).toBeInTheDocument();
+    for (const box of screen.getAllByRole('textbox', { name: /^Word / })) {
+      expect(box).toHaveValue('');
+      expect(box).not.toHaveAttribute('aria-invalid', 'true');
+    }
+  });
+
+  it('takes the words whatever their case, accents and spacing', () => {
+    expect(rightWords(ROW, ['TULIP ', ' ánchor', 'Rover', 'mi nt', 'ladle'])).toBe(true);
+    expect(rightWords(ROW, ['tulip', 'anchor', 'rover', 'mint', 'ladles'])).toBe(false);
+    expect(rightWords(ROW, ['anchor', 'tulip', 'rover', 'mint', 'ladle'])).toBe(false);
+  });
+
+  it('denies at once a request listed again under another key', async () => {
+    const id = 'req-changed';
+    const first = await loadApprovals({ approvals: async () => [pending({ id })] }, async () => ROW.phrase ?? '');
+    expect(first[0]?.changed).toBeUndefined();
+    const other = encodeB64(new Uint8Array(1600).fill(3));
+    const again = await loadApprovals(
+      { approvals: async () => [pending({ id, publicKey: other })] },
+      async () => ROW.phrase ?? '',
+    );
+    expect(again[0]?.changed).toBe(true);
+    const props = view({ approvals: again });
+    expect(props.onDeny).toHaveBeenCalledWith(id);
+    expect(screen.getByText(/changed its key after it was first seen/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Approve / })).toBeDisabled();
+  });
+
+  it('seals the root key for nobody while the server has older keys', async () => {
+    rolledBack();
+    const crypto = fakeSharingCrypto();
+    const approve = vi.fn(async () => undefined);
+    const row: ApprovalRow = { ...ROW, id: '50000000-0000-4000-8000-000000000002' };
+    const account = '60000000-0000-4000-8000-000000000001';
+    await expect(approveRequest({ api: { approve }, crypto }, row, account)).rejects.toBeInstanceOf(RolledBackKeysError);
+    const putKeyCopy = vi.fn();
+    const wrapForThisDevice = vi.fn();
+    await expect(
+      trustThisBrowser(
+        { api: { putKeyCopy }, crypto: { wrapForThisDevice }, keyVersion: async () => 1 },
+        account,
+        row.id,
+      ),
+    ).rejects.toBeInstanceOf(RolledBackKeysError);
+    expect(crypto.calls).toEqual([]);
+    expect(approve).not.toHaveBeenCalled();
+    expect(wrapForThisDevice).not.toHaveBeenCalled();
+    expect(putKeyCopy).not.toHaveBeenCalled();
+    setKeyWatch(undefined);
+  });
+
+  it('keeps the tries of a request in storage, past the page', () => {
+    wrongTry('req-stored');
+    expect(JSON.parse(localStorage.getItem('kemlock.approval.req-stored') ?? '{}')).toMatchObject({ wrong: 1 });
+  });
+
+  it('gives no new tries to a request seen again, and sends its denial again', async () => {
+    const row = { ...ROW, id: 'req-again' };
+    for (let tries = 0; tries < 3; tries += 1) wrongTry(row.id);
+    const props = view({ approvals: [row] });
+    const user = userEvent.setup();
+    await typeWords(user, row);
+    expect(screen.getByRole('button', { name: 'Approve Firefox on Linux' })).toBeDisabled();
+    expect(props.onDeny).toHaveBeenCalledWith('req-again');
+    expect(props.onApprove).not.toHaveBeenCalled();
+  });
+
+  it('asks for a fresh proof after the words, where the server takes one', async () => {
+    const row = { ...ROW, id: 'req-proof' };
+    const onAsk = vi.fn();
+    const props = view({ approvals: [row], approvalProof: { password: false, keyOnly: false, onAsk } });
+    const user = userEvent.setup();
+    await typeWords(user, row);
+    await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    expect(onAsk).toHaveBeenCalledOnce();
+    expect(props.onApprove).not.toHaveBeenCalled();
+    await user.type(screen.getByRole('textbox', { name: /code/i }), '123456');
+    await user.click(screen.getByRole('button', { name: 'Approve Firefox on Linux' }));
+    expect(props.onApprove).toHaveBeenCalledWith(row, '123456');
+  });
+
+  it('says who approved a device, and signs both out', async () => {
+    const phone = device({ id: 'd1', name: 'Pixel 9' });
+    const laptop = device({ id: 'd2', name: 'Laptop', approvedBy: 'd1' });
+    const props = view({ others: [phone, laptop] });
+    expect(screen.getByText('Sign-in approved by Pixel 9')).toBeInTheDocument();
+    const user = userEvent.setup();
+    await openMenu(user, 'Laptop');
+    await user.click(screen.getByRole('menuitem', { name: 'Sign out both' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Sign out both' }));
+    expect(props.onSignOutBoth).toHaveBeenCalledWith(laptop, phone);
   });
 
   it("shows the account's own key fingerprint on the page, with or without a request", () => {

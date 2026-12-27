@@ -7,7 +7,7 @@ use super::FakeStore;
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_domain::unlock::EmergencyGrant;
-use kemlock_domain::{EmailChange, User, UserId, UserResilience};
+use kemlock_domain::{CopyChange, EmailChange, SecretKeyCopy, User, UserId, UserResilience};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -134,6 +134,7 @@ impl ProfileRepo for FakeProfile {
         before: &User,
         after: &User,
         resilience: UserResilience,
+        copy: &CopyChange,
     ) -> Result<bool, StoreError> {
         self.race(before.id);
         if !self.store.update_credentials_and_resilience_if(
@@ -144,6 +145,7 @@ impl ProfileRepo for FakeProfile {
         )? {
             return Ok(false);
         }
+        self.store.apply_copy(before.id, copy);
         self.inner
             .lock()
             .expect("the lock")
@@ -203,6 +205,17 @@ impl ProfileRepo for FakeProfile {
         if !self.store.update_credentials_if(before, after, true)? {
             return Ok(false);
         }
+        self.store.apply_copy(
+            change.user,
+            &match &change.sealed_secret_key {
+                Some(sealed) => CopyChange::Set(SecretKeyCopy {
+                    sealed: sealed.clone(),
+                    key_version: change.key_version,
+                }),
+                None if secret_key_version != current_res.secret_key_version => CopyChange::Drop,
+                None => CopyChange::Keep,
+            },
+        );
         let mut updated_res = self.store.resilience(before.id).await?;
         updated_res.opaque_epoch = opaque_epoch.max(1);
         updated_res.auth_protocol_version = auth_protocol_version.max(1);

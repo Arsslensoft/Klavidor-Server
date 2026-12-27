@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/errors';
 import { NO_CHAIN } from '@/test/fake-space-crypto';
 import { renderWithIntl } from '@/test/render';
+import { typeGroups } from '@/test/type-groups';
 import { INFRA, ME, detail, spaceView } from './fixtures';
 import { ChainRefused, FenceRefused, SpaceMoved, type SpaceMove } from './model';
 import SpaceDetail from './SpaceDetail';
@@ -92,7 +93,8 @@ describe('after "It matches"', () => {
       </QueryClientProvider>,
     );
     const user = userEvent.setup();
-    await user.type(await screen.findByLabelText(/Type the last group of digits/), '67890');
+    await screen.findByLabelText('Group 1');
+    await typeGroups(user, '12345 67890');
     await user.click(screen.getByRole('button', { name: 'It matches' }));
     await waitFor(() => expect(client.getQueryData(['vault'])).toEqual([{ id: 'shared', opened: true }]));
     expect(sync).toHaveBeenCalledTimes(2);

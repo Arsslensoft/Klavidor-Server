@@ -1,9 +1,12 @@
 //! `users`: accounts, as `kemlock_domain::User`.
 
+use crate::column_seal::{Column as Sealed, Columns};
 use crate::convert::{corrupt, from_i64_u32, utc};
 use kemlock_app::ports::StoreError;
-use kemlock_domain::{Email, KdfParams, Role, User, UserId, UserResilience, is_opaque2_record};
-use sea_orm::ActiveValue::Set;
+use kemlock_domain::{
+    Email, KdfParams, Role, SecretKeyCopy, User, UserId, UserResilience, is_opaque2_record,
+};
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -34,6 +37,11 @@ pub struct Model {
     pub allow_web_vault: bool,
     pub auth_protocol_version: i64,
     pub opaque2_record: Option<Vec<u8>>,
+    /// The client's sealed copy of the Secret Key, and the key version it was sealed for.
+    pub sealed_secret_key: Option<Vec<u8>>,
+    pub sealed_secret_key_version: Option<i64>,
+    /// Null is yes: only `UserRepo::set_allow_device_requests` writes it.
+    pub allow_device_requests: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -59,7 +67,13 @@ fn role_from(s: &str) -> Result<Role, StoreError> {
 }
 
 impl Model {
-    pub(crate) fn into_domain(self) -> Result<User, StoreError> {
+    /// The account, its sealed columns opened with `columns`.
+    pub(crate) fn into_domain(self, columns: &Columns) -> Result<User, StoreError> {
+        let opaque_record =
+            columns.open_optional(Sealed::OpaqueRecord, self.id, self.opaque_record);
+        let opaque2_record =
+            columns.open_optional(Sealed::Opaque2Record, self.id, self.opaque2_record);
+        let wrapped_root_key = columns.open(Sealed::WrappedRootKey, self.id, self.wrapped_root_key);
         Ok(User {
             id: UserId(self.id),
             email: Email::parse(&self.email).map_err(|_| corrupt("email"))?,
@@ -71,8 +85,8 @@ impl Model {
                 parallelism: from_i64_u32(self.kdf_parallelism, "kdf parallelism")?,
                 salt: self.kdf_salt,
             },
-            opaque_record: self.opaque2_record.or(self.opaque_record),
-            wrapped_root_key: self.wrapped_root_key,
+            opaque_record: opaque2_record.or(opaque_record),
+            wrapped_root_key,
             public_bundle: self.public_bundle,
             bundle_signature: self.bundle_signature,
             sealed_private_keys: self.sealed_private_keys,
@@ -110,9 +124,14 @@ pub(crate) fn split_opaque_records(
 
 /// Every column set, the id included: fit for an insert. An update drops the id and resilience
 /// columns when leaving them untouched.
-pub(crate) fn active(user: &User) -> ActiveModel {
+pub(crate) fn active(user: &User, columns: &Columns) -> Result<ActiveModel, StoreError> {
+    let id = user.id.0;
     let (opaque_v1, opaque_v2, auth_ver) = split_opaque_records(&user.opaque_record);
-    ActiveModel {
+    let opaque_v1 = columns.seal_optional(Sealed::OpaqueRecord, id, opaque_v1)?;
+    let opaque_v2 = columns.seal_optional(Sealed::Opaque2Record, id, opaque_v2)?;
+    let wrapped_root_key =
+        columns.seal(Sealed::WrappedRootKey, id, user.wrapped_root_key.clone())?;
+    Ok(ActiveModel {
         id: Set(user.id.0),
         email: Set(user.email.as_str().to_owned()),
         name: Set(user.name.clone()),
@@ -122,7 +141,7 @@ pub(crate) fn active(user: &User) -> ActiveModel {
         kdf_parallelism: Set(i64::from(user.kdf.parallelism)),
         kdf_salt: Set(user.kdf.salt.clone()),
         opaque_record: Set(opaque_v1),
-        wrapped_root_key: Set(user.wrapped_root_key.clone()),
+        wrapped_root_key: Set(wrapped_root_key),
         public_bundle: Set(user.public_bundle.clone()),
         bundle_signature: Set(user.bundle_signature.clone()),
         sealed_private_keys: Set(user.sealed_private_keys.clone()),
@@ -135,23 +154,41 @@ pub(crate) fn active(user: &User) -> ActiveModel {
         allow_web_vault: Set(true),
         auth_protocol_version: Set(auth_ver),
         opaque2_record: Set(opaque_v2),
-    }
+        sealed_secret_key: NotSet,
+        sealed_secret_key_version: NotSet,
+        allow_device_requests: NotSet,
+    })
 }
 
-/// Like [`active`], with the account's initial resilience settings included in the same row for an
-/// atomic insert.
-pub(crate) fn active_with_resilience(user: &User, resilience: UserResilience) -> ActiveModel {
-    let mut row = active(user);
+/// Like [`active`], with the account's initial resilience settings and the copy of its Secret Key
+/// included in the same row for an atomic insert.
+pub(crate) fn active_with_resilience(
+    user: &User,
+    resilience: UserResilience,
+    copy: Option<&SecretKeyCopy>,
+    columns: &Columns,
+) -> Result<ActiveModel, StoreError> {
+    let mut row = active(user, columns)?;
+    if let Some(copy) = copy {
+        row.sealed_secret_key = Set(Some(columns.seal(
+            Sealed::SealedSecretKey,
+            user.id.0,
+            copy.sealed.clone(),
+        )?));
+        row.sealed_secret_key_version = Set(Some(i64::from(copy.key_version)));
+    }
     row.secret_key_version = Set(i64::from(resilience.secret_key_version));
     row.opaque_epoch = Set(i64::from(resilience.opaque_epoch.max(1)));
     row.allow_web_vault = Set(resilience.allow_web_vault);
     row.auth_protocol_version = Set(i64::from(resilience.auth_protocol_version.max(1)));
-    row
+    Ok(row)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::column_seal::UNSEALED;
+    use kemlock_crypto::seal::ServerSeal;
     use time::macros::datetime;
 
     fn sample() -> User {
@@ -197,19 +234,35 @@ mod tests {
             allow_web_vault: true,
             auth_protocol_version: 1,
             opaque2_record: None,
+            sealed_secret_key: None,
+            sealed_secret_key_version: None,
+            allow_device_requests: None,
         }
     }
 
     #[test]
     fn a_user_survives_the_trip_through_a_row() {
         let user = sample();
-        assert_eq!(model_of(&user).into_domain(), Ok(user));
+        assert_eq!(model_of(&user).into_domain(&UNSEALED), Ok(user));
+    }
+
+    #[test]
+    fn password_records_and_the_wrapped_key_are_written_sealed() {
+        let user = sample();
+        let columns = Columns::new(ServerSeal::new(&[9; 32]));
+        let row = active(&user, &columns).expect("sealed");
+        assert_ne!(row.opaque_record, Set(user.opaque_record.clone()));
+        assert_ne!(row.wrapped_root_key, Set(user.wrapped_root_key.clone()));
+        let mut model = model_of(&user);
+        model.opaque_record = row.opaque_record.unwrap();
+        model.wrapped_root_key = row.wrapped_root_key.unwrap();
+        assert_eq!(model.into_domain(&columns), Ok(user));
     }
 
     #[test]
     fn the_active_model_sets_every_column() {
         let user = sample();
-        let a = active(&user);
+        let a = active(&user, &UNSEALED).expect("a row");
         assert_eq!(a.id, Set(user.id.0));
         assert_eq!(a.email, Set("ada@example.org".to_owned()));
         assert_eq!(a.role, Set("admin".to_owned()));
@@ -223,6 +276,6 @@ mod tests {
     fn unknown_words_are_refused() {
         let mut model = model_of(&sample());
         model.role = "root".to_owned();
-        assert!(model.into_domain().is_err());
+        assert!(model.into_domain(&UNSEALED).is_err());
     }
 }

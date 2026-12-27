@@ -34,6 +34,17 @@ describe('the id', () => {
 });
 
 describe('makeSend', () => {
+  it('keeps format 1 for a Send with no password, whatever the server takes', async () => {
+    await unlocked();
+    const made = await makeSend(
+      { kind: 'text', name: 'Note', text: 'x', deleteAfterDays: 1, maxViews: null, hideEmail: true },
+      { crypto, format2: true },
+      NOW,
+    );
+    expect(made.request.format).toBeUndefined();
+    expect(fakeCalls).not.toContain('sendPasswordKey');
+  });
+
   it('makes a text Send the key of which is only in the link', async () => {
     await unlocked();
     const made = await makeSend(
@@ -108,6 +119,9 @@ describe('makeSend', () => {
     expect(wire).not.toContain('green button');
     expect(sendLink('https://vault.example.org', ACCESS_ID, made.key)).toBe(
       `https://vault.example.org/#/send/${ACCESS_ID}/${made.key}`,
+    );
+    expect(sendLink('https://vault.example.org', ACCESS_ID, made.key, 2)).toBe(
+      `https://vault.example.org/#/send/${ACCESS_ID}/${made.key}/2`,
     );
   });
 

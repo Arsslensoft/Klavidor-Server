@@ -14,6 +14,8 @@ export type ExportKeyHandle = Handle<'export-key'>;
 export type OpaqueStateHandle = Handle<'opaque-state'>;
 /** Another account's root key, opened from an emergency-access box; it never leaves the worker. */
 export type EmergencyKeyHandle = Handle<'emergency-key'>;
+/** The slow hash of a Send's password (format 2), from which its proof and payload key come. */
+export type SendKeyHandle = Handle<'send-key'>;
 /** A new device's one-time kx1 private key, waiting for an approval to be sealed to it. */
 export type DeviceKeyHandle = Handle<'device-key'>;
 /** The root key an approval carried, opened and not yet used to unlock; it never leaves the worker. */
@@ -55,6 +57,8 @@ export interface NewAccount {
   keyVersion: number;
   /** 12 groups of 5 digits, joined by spaces */
   fingerprint: string;
+  /** `newAccountSk2` only: the account's copy of the Secret Key for the server. */
+  sealedSecretKey?: string;
 }
 
 /** A passkey's wrap of the root key, as the server stores it. */
@@ -77,10 +81,10 @@ export interface MadeKit {
 /** What is wrong with a piece or the pieces entered so far (docs/crypto.md, "The Recovery Kit"). */
 export type KitProblem = 'format' | 'checksum' | 'other-kit' | 'duplicate' | 'not-enough';
 
-/** Problem code for a typed `KL1-...` 2SKD Secret Key (`sk1`). */
+/** Problem code for a typed `KL2-...` Secret Key (`sk2`). */
 export type SecretKeyProblem = 'format' | 'checksum';
 
-/** A newly generated 128-bit `sk1` Secret Key: worker handle + human-readable `KL1-...` text. */
+/** A newly generated 256-bit `sk2` Secret Key: worker handle + human-readable `KL2-...` text. */
 export interface GeneratedSecretKey {
   handle: SecretKeyHandle;
   formatted: string;
@@ -288,7 +292,14 @@ export interface ChainMember {
   formerReplaced?: boolean;
   /** With `formerReplaced`: per collection, the first key version made after they could write. */
   replacedKeys?: Record<string, number>;
+  /** The first bundle they had, while confirmed, at each key version they have replaced: oldest first. */
+  pastBundles?: Array<{ keyVersion: number; bundle: string }>;
+  /** Per collection they could ever edit, when: chain record seqs, `until` left out while they can. */
+  editable?: Array<{ collection: string; spans: Array<{ from: number; until?: number }> }>;
 }
+
+/** What a chain is trusted on: the compared fingerprint, or why there was nothing to compare. */
+export type FirstContactBasis = { fingerprint: string } | { without: 'nobody-to-compare' | 'restored' };
 
 /** What the person compares on first contact. */
 export interface FirstContactAsk {
@@ -297,6 +308,8 @@ export interface FirstContactAsk {
   person?: string;
   fingerprint?: string;
   owners: Array<{ id: string; fingerprint: string }>;
+  /** Every other account that signed a record of the chain or was ever added to it. */
+  others?: string[];
 }
 
 /** A key of a chained space and what this account holds of it. */
@@ -308,6 +321,13 @@ export interface ChainKey {
   sealSeq?: number;
   /** The commitment covers more than this account: the server's seal hash list is needed. */
   needsList: boolean;
+  /**
+   * This account holds the key and no other confirmed member does: it would be lost with this
+   * account's private keys.
+   */
+  soleHolder?: boolean;
+  /** The key was made before the chain took this account's current keys, and this account may use it. */
+  beforeRekey?: boolean;
 }
 
 /** A space's rules as its chain's `policies` record spells them (docs/crypto.md, "`policies`"). */
@@ -346,6 +366,9 @@ export interface ChainView {
   ok: true;
   /** false for a space with no chain. */
   chained: boolean;
+  /** The space's recovery key and the seq of the record that set it, on a trusted view that has one. */
+  recoveryKey?: string;
+  recoveryKeySeq?: number;
   head?: { seq: number; link: string };
   epoch: number;
   /** The link of every record: the anchor to keep once first contact is done. */
@@ -495,10 +518,18 @@ export interface ChainReplacement {
   }>;
   /** Every sealed name of the space (`space`, `collection:<uuid>`, `group:<uuid>`), base64url. */
   names: Array<{ target: string; sealed: string }>;
+  /** Replace, besides the marked keys, every key with `beforeRekey` that this account may. */
+  copied?: boolean;
 }
 
 /** Records ready to append, or the verifier's reason for refusing the change. */
 export type ChainBuilt = ChainAppend | ChainRefusal;
+
+/**
+ * What a move to the account's new keys appends. `left` names the keys (`space`, `collection:<uuid>`)
+ * that would be lost with the previous private keys, also where `records` is empty.
+ */
+export type ChainRekeyed = (ChainAppend & { left: string[] }) | ChainRefusal;
 
 /** An entry of the server's seal hash list for a record (GET /chain/{seq}/seals). */
 export interface SealHashEntry {
@@ -672,6 +703,12 @@ export interface ResealSendInput {
   meta: string;
 }
 
+/** The bundle before a rotation, as the worker read it from the previous private keys. */
+export interface PreviousKeys {
+  keyVersion: number;
+  fingerprint: string;
+}
+
 /** What a rotation's commit says: the new key version and fingerprint. */
 export interface RotationCommit {
   keyVersion: number;
@@ -717,12 +754,6 @@ export interface CryptoApi {
     masterKey: MasterKeyHandle,
     response: string,
   ): Promise<OpaqueLoginFinished>;
-  /** Makes the keys of a new account; consumes both handles. */
-  newAccount(
-    accountId: string,
-    masterKey: MasterKeyHandle,
-    exportKey: ExportKeyHandle,
-  ): Promise<NewAccount>;
   /**
    * Wraps the open account's root key under a new master key and OPAQUE export key, for a change
    * of master password or sign-in address (docs/crypto.md, "Changing the master password and the
@@ -813,6 +844,14 @@ export interface CryptoApi {
   sealSendFile(linkKey: string, bytes: Uint8Array): Promise<Uint8Array>;
   /** The plaintext of a file Send's `KMA1` file. The bytes are transferred. */
   openSendFile(linkKey: string, file: Uint8Array): Promise<Uint8Array>;
+
+  // Format 2, for a Send with a password: the password goes into the payload key too.
+  sendPasswordKey(id: string, linkKey: string, password: string): Promise<SendKeyHandle>;
+  sendProofV2(sendKey: SendKeyHandle): Promise<string>;
+  sealSendV2(sendKey: SendKeyHandle, input: SealSendInput): Promise<SealedSend>;
+  openSendPayloadV2(sendKey: SendKeyHandle, input: OpenSendPartInput): Promise<string>;
+  sealSendFileV2(sendKey: SendKeyHandle, linkKey: string, bytes: Uint8Array): Promise<Uint8Array>;
+  openSendFileV2(sendKey: SendKeyHandle, linkKey: string, file: Uint8Array): Promise<Uint8Array>;
   /** Wipes every key and handle in WebAssembly memory. The DPoP key stays. */
   lock(): Promise<void>;
 
@@ -834,7 +873,8 @@ export interface CryptoApi {
       | OpaqueStateHandle
       | EmergencyKeyHandle
       | DeviceKeyHandle
-      | ApprovedKeyHandle,
+      | ApprovedKeyHandle
+      | SendKeyHandle,
   ): Promise<void>;
 
   // Sharing: the account's keys given to someone else. Binary values are base64url.
@@ -931,11 +971,6 @@ export interface CryptoApi {
     requestId: string,
     sealed: string,
   ): Promise<ApprovedKeyHandle>;
-  /**
-   * Wraps the open account's root key under a passkey's PRF output and credential id
-   * (docs/crypto.md, "The passkey PRF wrap of the root key"), for the server to keep.
-   */
-  prfWrapRoot(prfOutput: string, credentialId: string): Promise<PrfWrap>;
   /**
    * Opens a passkey's PRF wrap of the root key and keeps the root key in the worker; unlock with
    * `unlockWithRoot`. Refuses another PRF output, credential, account or key version.
@@ -1071,8 +1106,8 @@ export interface CryptoApi {
   openLocal(label: string, sealed: string): Promise<string>;
   /** The view of the chain this unlock verified, or null when it hasn't verified one. */
   spaceChainView(spaceId: string): Promise<ChainView | null>;
-  /** The person compared the fingerprint first contact asked for and it matched. */
-  acceptFirstContact(spaceId: string): Promise<void>;
+  /** Trusts the chain held for a space. Rejects, and trusts nothing, where `on` doesn't fit it. */
+  acceptFirstContact(spaceId: string, on: FirstContactBasis): Promise<void>;
   /**
    * Forgets the verified chain of a space and its keys, after the person accepted the shorter chain
    * of a restored server: what is read next waits for first contact again.
@@ -1110,8 +1145,8 @@ export interface CryptoApi {
     secretKey: SecretKeyHandle,
     exportKey: ExportKeyHandle,
   ): Promise<string>;
-  /** The new root key under a passkey's PRF output and credential id, at the new key version. */
-  rotationPrfWrap(prfOutput: string, credentialId: string): Promise<PrfWrap>;
+  /** The new root key under a passkey's PRF output, credential id and the Secret Key. */
+  rotationPrfWrapV2(prfOutput: string, credentialId: string, secretKey: SecretKeyHandle): Promise<PrfWrap>;
   /** A new Recovery Kit for the new root key. */
   rotationKitMake(): Promise<MadeKit>;
   /**
@@ -1148,28 +1183,44 @@ export interface CryptoApi {
   rotationResealLocal(label: string, sealed: string): Promise<string>;
   /** Forgets a rotation that was started and not committed. */
   rotationAbort(): Promise<void>;
+  /** `rotationWrapPassword` for an account with a Secret Key (consumes the password and export keys). */
+  rotationWrapPasswordV3(
+    passwordKey: MasterKeyHandle,
+    secretKey: SecretKeyHandle,
+    exportKey: ExportKeyHandle,
+  ): Promise<string>;
+  /** The Secret Key's copy under the keys the pending rotation brings. */
+  rotationSecretKeyCopySeal(secretKey: SecretKeyHandle): Promise<{ sealedSecretKey: string; keyVersion: number }>;
+  /** Opens the previous private keys a rotation left for its spaces, and holds them. */
+  previousKeysOpen(sealed: string, previousKeyVersion: number): Promise<PreviousKeys>;
+  previousKeysForget(): Promise<void>;
+  /** A chained space's `rekey` and the `seal`s of the keys held; no records when nothing is left. */
+  buildRekey(spaceId: string, at: number): Promise<ChainRekeyed>;
+  /** The unlocked account's current `kx1` public key. */
+  ownExchangeKey(): Promise<string>;
 
-  // Two-Secret Key Derivation (2SKD, `sk1` + `v2` wrap/OPAQUE).
-  secretKeyGenerate(): Promise<GeneratedSecretKey>;
-  secretKeyCheck(text: string): Promise<{ problem?: SecretKeyProblem }>;
-  secretKeyImport(text: string): Promise<SecretKeyHandle>;
-  derive2skdAuthSecret(
+  // The Secret Key (`sk2`), used beside the master password (the v3 derivations).
+  secretKeyV2Generate(): Promise<GeneratedSecretKey>;
+  secretKeyV2Check(text: string): Promise<{ problem?: SecretKeyProblem }>;
+  secretKeyV2Import(text: string): Promise<SecretKeyHandle>;
+  derive2skdAuthSecretV3(
     passwordKey: MasterKeyHandle,
     secretKey: SecretKeyHandle,
     salt: string,
   ): Promise<MasterKeyHandle>;
-  newAccountV2(
+  /** `newAccount` with the root key under the password and the Secret Key. */
+  newAccountSk2(
     accountId: string,
     passwordKey: MasterKeyHandle,
     secretKey: SecretKeyHandle,
     exportKey: ExportKeyHandle,
   ): Promise<NewAccount>;
-  rewrapRootV2(
+  rewrapRootV3(
     passwordKey: MasterKeyHandle,
     secretKey: SecretKeyHandle,
     exportKey: ExportKeyHandle,
   ): Promise<string>;
-  unlockV2(
+  unlockV3(
     accountId: string,
     wrappedRootKey: string,
     passwordKey: MasterKeyHandle,
@@ -1177,19 +1228,33 @@ export interface CryptoApi {
     exportKey: ExportKeyHandle,
     options?: UnlockOptions,
   ): Promise<void>;
+  /** The open account's copy of the Secret Key for the server (`sealedSecretKey`), base64url. */
+  sealSecretKey(secretKey: SecretKeyHandle): Promise<{ sealedSecretKey: string; keyVersion: number }>;
+  /** Opens a `sealedSecretKey` with the open account's keys. */
+  openSecretKey(sealed: string): Promise<{ formatted: string }>;
+  /** `prfWrapRoot`, version 2: under the PRF output and the Secret Key. */
+  prfWrapRootV2(prfOutput: string, credentialId: string, secretKey: SecretKeyHandle): Promise<PrfWrap>;
+  prfOpenRootV2(
+    prfOutput: string,
+    credentialId: string,
+    secretKey: SecretKeyHandle,
+    accountId: string,
+    keyVersion: number,
+    wrapped: string,
+  ): Promise<ApprovedKeyHandle>;
 }
 
 /** Every operation the worker answers, with its arguments and result. */
 export interface Ops {
   masterKey: { args: [password: string | Uint8Array, kdf: KdfSettings]; result: MasterKeyHandle };
-  secretKeyGenerate: { args: []; result: GeneratedSecretKey };
-  secretKeyCheck: { args: [text: string]; result: { problem?: SecretKeyProblem } };
-  secretKeyImport: { args: [text: string]; result: SecretKeyHandle };
-  derive2skdAuthSecret: {
+  secretKeyV2Generate: { args: []; result: GeneratedSecretKey };
+  secretKeyV2Check: { args: [text: string]; result: { problem?: SecretKeyProblem } };
+  secretKeyV2Import: { args: [text: string]; result: SecretKeyHandle };
+  derive2skdAuthSecretV3: {
     args: [passwordKey: MasterKeyHandle, secretKey: SecretKeyHandle, salt: string];
     result: MasterKeyHandle;
   };
-  newAccountV2: {
+  newAccountSk2: {
     args: [
       accountId: string,
       passwordKey: MasterKeyHandle,
@@ -1198,11 +1263,11 @@ export interface Ops {
     ];
     result: NewAccount;
   };
-  rewrapRootV2: {
+  rewrapRootV3: {
     args: [passwordKey: MasterKeyHandle, secretKey: SecretKeyHandle, exportKey: ExportKeyHandle];
     result: string;
   };
-  unlockV2: {
+  unlockV3: {
     args: [
       accountId: string,
       wrappedRootKey: string,
@@ -1213,6 +1278,26 @@ export interface Ops {
     ];
     result: void;
   };
+  sealSecretKey: {
+    args: [secretKey: SecretKeyHandle];
+    result: { sealedSecretKey: string; keyVersion: number };
+  };
+  openSecretKey: { args: [sealed: string]; result: { formatted: string } };
+  prfWrapRootV2: {
+    args: [prfOutput: string, credentialId: string, secretKey: SecretKeyHandle];
+    result: PrfWrap;
+  };
+  prfOpenRootV2: {
+    args: [
+      prfOutput: string,
+      credentialId: string,
+      secretKey: SecretKeyHandle,
+      accountId: string,
+      keyVersion: number,
+      wrapped: string,
+    ];
+    result: ApprovedKeyHandle;
+  };
   opaqueRegisterStart: { args: [masterKey: MasterKeyHandle]; result: OpaqueStart };
   opaqueRegisterFinish: {
     args: [state: OpaqueStateHandle, masterKey: MasterKeyHandle, response: string];
@@ -1222,10 +1307,6 @@ export interface Ops {
   opaqueLoginFinish: {
     args: [state: OpaqueStateHandle, masterKey: MasterKeyHandle, response: string];
     result: OpaqueLoginFinished;
-  };
-  newAccount: {
-    args: [accountId: string, masterKey: MasterKeyHandle, exportKey: ExportKeyHandle];
-    result: NewAccount;
   };
   rewrapRoot: { args: [masterKey: MasterKeyHandle, exportKey: ExportKeyHandle]; result: string };
   unlock: {
@@ -1254,6 +1335,12 @@ export interface Ops {
   sendProof: { args: [id: string, linkKey: string, password: string]; result: string };
   sealSendFile: { args: [linkKey: string, bytes: Uint8Array]; result: Uint8Array };
   openSendFile: { args: [linkKey: string, file: Uint8Array]; result: Uint8Array };
+  sendPasswordKey: { args: [id: string, linkKey: string, password: string]; result: SendKeyHandle };
+  sendProofV2: { args: [sendKey: SendKeyHandle]; result: string };
+  sealSendV2: { args: [sendKey: SendKeyHandle, input: SealSendInput]; result: SealedSend };
+  openSendPayloadV2: { args: [sendKey: SendKeyHandle, input: OpenSendPartInput]; result: string };
+  sealSendFileV2: { args: [sendKey: SendKeyHandle, linkKey: string, bytes: Uint8Array]; result: Uint8Array };
+  openSendFileV2: { args: [sendKey: SendKeyHandle, linkKey: string, file: Uint8Array]; result: Uint8Array };
   lock: { args: []; result: void };
   fingerprint: { args: [publicBundle: string]; result: string };
   verifyBundle: { args: [publicBundle: string, bundleSignature: string]; result: boolean };
@@ -1312,7 +1399,6 @@ export interface Ops {
     args: [deviceKey: DeviceKeyHandle, accountId: string, requestId: string, sealed: string];
     result: ApprovedKeyHandle;
   };
-  prfWrapRoot: { args: [prfOutput: string, credentialId: string]; result: PrfWrap };
   prfOpenRoot: {
     args: [
       prfOutput: string,
@@ -1387,7 +1473,7 @@ export interface Ops {
   sealLocal: { args: [label: string, text: string]; result: string };
   openLocal: { args: [label: string, sealed: string]; result: string };
   spaceChainView: { args: [spaceId: string]; result: ChainView | null };
-  acceptFirstContact: { args: [spaceId: string]; result: void };
+  acceptFirstContact: { args: [spaceId: string, on: FirstContactBasis]; result: void };
   forgetSpaceChain: { args: [spaceId: string]; result: void };
   openChainKey: {
     args: [
@@ -1413,7 +1499,10 @@ export interface Ops {
     args: [passwordKey: MasterKeyHandle, secretKey: SecretKeyHandle, exportKey: ExportKeyHandle];
     result: string;
   };
-  rotationPrfWrap: { args: [prfOutput: string, credentialId: string]; result: PrfWrap };
+  rotationPrfWrapV2: {
+    args: [prfOutput: string, credentialId: string, secretKey: SecretKeyHandle];
+    result: PrfWrap;
+  };
   rotationKitMake: { args: []; result: MadeKit };
   rotationDeviceCopySeal: {
     args: [accountId: string, deviceId: string, keyVersion: number, tabId?: string];
@@ -1430,6 +1519,18 @@ export interface Ops {
   rotationCommit: { args: []; result: RotationCommit };
   rotationResealLocal: { args: [label: string, sealed: string]; result: string };
   rotationAbort: { args: []; result: void };
+  rotationWrapPasswordV3: {
+    args: [passwordKey: MasterKeyHandle, secretKey: SecretKeyHandle, exportKey: ExportKeyHandle];
+    result: string;
+  };
+  rotationSecretKeyCopySeal: {
+    args: [secretKey: SecretKeyHandle];
+    result: { sealedSecretKey: string; keyVersion: number };
+  };
+  previousKeysOpen: { args: [sealed: string, previousKeyVersion: number]; result: PreviousKeys };
+  previousKeysForget: { args: []; result: void };
+  buildRekey: { args: [spaceId: string, at: number]; result: ChainRekeyed };
+  ownExchangeKey: { args: []; result: string };
 }
 
 export type OpName = keyof Ops;

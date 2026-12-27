@@ -6,7 +6,7 @@
 //! (`write_in`), so its change id, sequence number and optimistic revision check are exactly an
 //! ordinary item's, and its collection is recorded in the same transaction.
 
-use super::items::{lock_meta, release_written, write_in};
+use super::items::{lock_meta, refuse_unsigned, release_written, write_in};
 use super::manifests::counters_in;
 use super::space_chain::heads_in;
 use crate::convert::{from_i64, from_i64_u32};
@@ -248,6 +248,7 @@ impl SpaceRepo for SqlStore {
                 previous,
             )
             .await?;
+            refuse_unsigned(&txn, std::slice::from_ref(&draft)).await?;
             let mut stored = write_in(&txn, self.origin(), vec![draft]).await?;
             let item = stored
                 .pop()
@@ -307,6 +308,7 @@ impl SpaceRepo for SqlStore {
                     .await?;
                 }
             }
+            refuse_unsigned(&txn, &drafts).await?;
             let stored = write_in(&txn, self.origin(), drafts).await?;
             drop_requests_of_deleted(&txn, &stored).await?;
             for (item, collection) in stored.iter().zip(collection_of) {

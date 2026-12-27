@@ -1,15 +1,14 @@
 //! `kemlock-cli opaque-epoch`: list, rotate, and purge versioned OPRF `ServerSetup` epochs.
 
-use kemlock_app::ports::{OpaqueEpochRepo, Zeroizing};
+use kemlock_app::ports::OpaqueEpochRepo;
 use kemlock_crypto::opaque::OpaqueServer;
 use kemlock_crypto::opaque2::Opaque2ServerSetup;
 use kemlock_crypto::seal::ServerSeal;
 use kemlock_domain::{OpaqueEpoch, OpaqueEpochStatus};
 use kemlock_server::Config;
 use kemlock_server::adapters::{seal_opaque_epoch, seal_opaque2_epoch};
-use kemlock_server::keys::{
-    create_data_folder, load_opaque_server, load_opaque2_server, load_or_create_server_key,
-};
+use kemlock_server::backups::checked_server_key;
+use kemlock_server::keys::{load_opaque_server, load_opaque2_server};
 use kemlock_store_sql::SqlStore;
 use time::OffsetDateTime;
 
@@ -55,19 +54,6 @@ pub(crate) fn parse_args(args: &[String]) -> Result<OpaqueEpochArgs, String> {
 }
 
 pub(crate) async fn run(config: &Config, cmd: OpaqueEpochArgs) -> u8 {
-    if let Err(e) = create_data_folder(&config.data_folder) {
-        eprintln!("kemlock-cli: data folder: {e}");
-        return 1;
-    }
-    let server_key =
-        match load_or_create_server_key(&config.data_folder, config.server_key.as_deref()) {
-            Ok(k) => Zeroizing::new(k),
-            Err(e) => {
-                eprintln!("kemlock-cli: server.key: {e}");
-                return 1;
-            }
-        };
-    let seal = ServerSeal::new(&server_key);
     let store = match kemlock_server::backups::open_store(config).await {
         Ok(s) => s,
         Err(e) => {
@@ -75,10 +61,29 @@ pub(crate) async fn run(config: &Config, cmd: OpaqueEpochArgs) -> u8 {
             return 1;
         }
     };
-
-    let code = exec(&store, &seal, config, cmd).await;
+    let code = match keyed(&store, config).await {
+        Ok(seal) => exec(&store, &seal, config, cmd).await,
+        Err(e) => {
+            eprintln!("kemlock-cli: {e}");
+            1
+        }
+    };
     let _ = store.close().await;
     code
+}
+
+/// The seal the server works with. A key is never made here: the epochs would be sealed under one
+/// the server doesn't have.
+async fn keyed(store: &SqlStore, config: &Config) -> Result<ServerSeal, String> {
+    let key = checked_server_key(config, store).await?;
+    if store
+        .rotation_under_way()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("a server key rotation is under way on this database".to_owned());
+    }
+    Ok(ServerSeal::new(&key))
 }
 
 async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueEpochArgs) -> u8 {

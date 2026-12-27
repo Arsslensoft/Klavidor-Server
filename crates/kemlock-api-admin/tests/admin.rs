@@ -19,10 +19,12 @@ mod sso_fakes;
 
 use axum::http::StatusCode;
 use common::{Req, b64};
-use kemlock_app::notices::Notice;
+use kemlock_app::notices::{Notice, SecurityChange};
 use kemlock_app::ports::{Clock, DeviceRepo};
 use kemlock_app::ports::{TwoFactorMethod, TwoFactorRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
+use kemlock_app::sso::links::link_id;
+use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo};
 use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, Space, SpaceRole};
 use kemlock_domain::{Email, Owner, SpaceId, UserId};
 use rig::{Rig, slug};
@@ -434,7 +436,7 @@ async fn step_up_codes_and_the_second_step_at_sign_in_keep_separate_counts() {
 #[tokio::test]
 async fn the_password_check_makes_a_step_up_token() {
     let rig = Rig::new();
-    let root = rig.admin(ADMIN).await;
+    let root = rig.password_admin(ADMIN).await;
     let issued = root.step_up_with_password(&common::PASSWORD).await;
     assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.json());
     let token = issued.json()["token"].as_str().expect("a token").to_owned();
@@ -449,7 +451,7 @@ async fn the_password_check_makes_a_step_up_token() {
 #[tokio::test]
 async fn a_wrong_password_makes_no_token() {
     let rig = Rig::new();
-    let root = rig.admin(ADMIN).await;
+    let root = rig.password_admin(ADMIN).await;
     let reply = root.step_up_with_password(&[6u8; 32]).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(slug(&reply), "step-up-failed");
@@ -633,8 +635,8 @@ async fn wrong_passkey_answers_are_slowed_down_with_the_codes() {
 #[tokio::test]
 async fn a_step_up_login_state_finishes_once_and_only_for_its_admin() {
     let rig = Rig::new();
-    let root = rig.admin(ADMIN).await;
-    let second = rig.admin("second@kemlock.test").await;
+    let root = rig.password_admin(ADMIN).await;
+    let second = rig.password_admin("second@kemlock.test").await;
     let (state, request) =
         kemlock_crypto::opaque::client_login_start(&common::PASSWORD).expect("start");
     let started = root
@@ -2834,7 +2836,7 @@ async fn the_openapi_document_names_routes_the_router_answers() {
             }
         }
     }
-    assert_eq!(operations, 48, "every operation is documented once");
+    assert_eq!(operations, 51, "every operation is documented once");
     assert_eq!(
         doc["components"]["securitySchemes"]["dpop"]["type"],
         "apiKey"
@@ -3647,4 +3649,109 @@ async fn the_push_relay_is_not_turned_on_without_an_address() {
         )
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+}
+
+#[tokio::test]
+async fn an_admin_with_a_second_step_can_t_step_up_with_the_password_alone() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let (_, request) =
+        kemlock_crypto::opaque::client_login_start(&common::PASSWORD).expect("start");
+    let refused = root
+        .send(
+            "POST",
+            "/admin/v1/step-up/password/start",
+            Some(json!({"request": b64(&request)})),
+            None,
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(slug(&refused), "step-up-needs-second-step");
+    let me = root.get("/admin/v1/me").await.json();
+    assert_eq!(me["passwordStepUp"], false);
+}
+
+#[tokio::test]
+async fn removing_a_persons_sign_in_link_tells_them() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let sam = rig.user("sam@kemlock.test").await;
+    let (issuer, subject) = ("https://idp.example.org", "sub-sam");
+    let now = rig.app.crypto.now();
+    SsoIdentityRepo::insert_identity(
+        &rig.sso,
+        &SsoIdentity {
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+            user: sam.id,
+            email: "sam@kemlock.test".to_owned(),
+            linked_at: now,
+            last_login_at: now,
+            confirmed: true,
+        },
+    )
+    .await
+    .expect("links");
+    let token = root.step_up(&rig).await;
+
+    let uri = format!(
+        "/admin/v1/users/{}/sign-in-links/{}",
+        sam.id,
+        link_id(issuer, subject)
+    );
+    let removed = root.write("DELETE", &uri, None, &token).await;
+    assert_eq!(
+        removed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        removed.json()
+    );
+    assert!(
+        (rig.notices.0.lock().expect("the lock").iter()).any(|notice| matches!(
+            notice,
+            Notice::SecurityChange(n)
+                if n.to.as_str() == "sam@kemlock.test"
+                    && n.change == SecurityChange::SignInRemoved {
+                        provider: "idp.example.org".to_owned(),
+                    }
+        ))
+    );
+    // It is remembered as removed, so a sign-in with it doesn't link it again.
+    let listed = root
+        .get(&format!("/admin/v1/users/{}/sign-in-links", sam.id))
+        .await
+        .json();
+    assert_eq!(listed["links"], json!([]));
+    assert_eq!(
+        listed["removed"][0]["provider"], "idp.example.org",
+        "{listed}"
+    );
+
+    // An administrator allows it again, with a step-up, and the person is told.
+    let allow = format!(
+        "/admin/v1/users/{}/sign-in-links/removed/{}",
+        sam.id,
+        link_id(issuer, subject)
+    );
+    let allowed = root.write("DELETE", &allow, None, &token).await;
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT);
+    assert!(
+        (rig.notices.0.lock().expect("the lock").iter()).any(|notice| matches!(
+            notice,
+            Notice::SecurityChange(n)
+                if matches!(n.change, SecurityChange::SignInAllowed { .. })
+        ))
+    );
+    let again = root.write("DELETE", &allow, None, &token).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    let listed = root
+        .get(&format!("/admin/v1/users/{}/sign-in-links", sam.id))
+        .await
+        .json();
+    assert_eq!(listed["removed"], json!([]), "{listed}");
 }

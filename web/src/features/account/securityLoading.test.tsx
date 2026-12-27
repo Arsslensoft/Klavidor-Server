@@ -32,7 +32,7 @@ const KIT: RecoveryKitDto = {
   wrappedKey: 'AAAA',
 };
 
-vi.mock('@tanstack/react-router', () => ({ useNavigate: () => vi.fn() }));
+vi.mock('@tanstack/react-router', () => ({ useNavigate: () => vi.fn(), useRouterState: () => '' }));
 vi.mock('@/api/emergency', () => ({
   createEmergencyApi: () => ({ overview: mocks.emergencyOverview }),
 }));

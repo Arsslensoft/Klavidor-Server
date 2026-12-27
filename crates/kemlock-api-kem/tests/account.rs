@@ -177,7 +177,7 @@ async fn erasing_after_re_authenticating_removes_the_account() {
 
     // The same proof can't be used twice.
     let again = sam.call("DELETE", "/kem/v1/account", Some(body)).await;
-    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{:?}", again.json());
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{:?}", again.json());
     assert_eq!(rig.privacy.lock().erased.len(), 1);
 }
 
@@ -204,7 +204,7 @@ async fn a_token_alone_cannot_erase_an_account() {
             Some(json!({"loginState": b64(b"forged"), "finalization": b64(b"x")})),
         )
         .await;
-    assert_eq!(forged.status, StatusCode::BAD_REQUEST);
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
 
     assert!(rig.privacy.lock().erased.is_empty(), "nothing was erased");
 }

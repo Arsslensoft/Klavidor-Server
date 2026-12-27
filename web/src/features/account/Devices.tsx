@@ -1,20 +1,22 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
-import { createDevicesApi } from '@/api/devices';
+import { createDevicesApi, type DeviceEntryDto } from '@/api/devices';
 import { signOut } from '@/app/actions';
 import { readEvery } from '@/app/readEvery';
 import { api, configQuery, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { vaultCrypto } from '@/crypto-port';
 import { placementQuery } from '@/features/failover/queries';
-import { encodeB64 } from '@/lib/b64url';
-import { uuidBytes } from '@/sharing/bundle';
 import { sharingCrypto } from '@/sharing/crypto';
 import { DevicesView } from './DevicesView';
-import { approveRequest, keptElsewhere, leaveThisBrowser, loadApprovals, otherDevices } from './devicesModel';
+import { type ApprovalRow, approveRequest, keptElsewhere, leaveThisBrowser, loadApprovals, otherDevices, trustThisBrowser } from './devicesModel';
 import { describeAccountError } from './errors';
+import { useApprovalProof } from './useApprovalProof';
 import { useRun } from './useRun';
+import { ProofMailProvider, ProofSecretKeyProvider } from './proofMail';
+import { SignInRequestsCard } from './SignInRequestsCard';
+import type { UiProof } from './ProofInput';
 
 const devicesApi = createDevicesApi(api);
 
@@ -45,7 +47,8 @@ export default function Devices() {
     refetchInterval: readEvery(10_000),
   });
   const keyCopy = useQuery({ queryKey: ['devices', 'key-copy'], queryFn: () => devicesApi.keyCopy() });
-  const { run, pending, error } = useRun();
+  const { run, pending, error } = useRun(describeAccountError);
+  const proofs = useApprovalProof(run);
   // Set while this browser signs itself out, so nothing else is pressed meanwhile.
   const [leaving, setLeaving] = useState(false);
 
@@ -58,7 +61,48 @@ export default function Devices() {
   // not a stand-in: behind a proxy it may be another one, so Connect waits for the answer.
   const address = config.data?.domain;
 
-  return (
+  async function signOutThisBrowser() {
+    if (leaving) return;
+    const device = state.deviceId;
+    setLeaving(true);
+    try {
+      await leaveThisBrowser(
+        {
+          signOutDevice: (id) => devicesApi.signOut(id),
+          endSession: () => signOut({ server: false }),
+          goToSignIn: () => navigate({ to: '/sign-in' }),
+        },
+        device,
+      );
+    } finally {
+      setLeaving(false);
+    }
+  }
+
+  // The other device first: once this browser is signed out it can sign nobody out.
+  async function signOutBoth(device: DeviceEntryDto, approver: DeviceEntryDto) {
+    const rest = [device, approver].filter((one) => !one.current);
+    const done = await run(async () => {
+      for (const one of rest) await devicesApi.signOut(one.id);
+      return true;
+    });
+    await queryClient.invalidateQueries({ queryKey: ['devices'] });
+    if (done && rest.length < 2) await signOutThisBrowser();
+  }
+
+  async function approve(row: ApprovalRow, proof?: UiProof): Promise<boolean> {
+    const account = state.userId;
+    if (!account) return false;
+    const done = await run(async () => {
+      const wired = proof === undefined ? undefined : await proofs.wire(proof);
+      await approveRequest({ api: devicesApi, crypto: sharingCrypto }, row, account, wired);
+      return true;
+    });
+    await queryClient.invalidateQueries({ queryKey: ['devices'] });
+    return done === true;
+  }
+
+  const view = (
     <DevicesView
       address={address}
       addressFailed={config.isError}
@@ -80,32 +124,14 @@ export default function Devices() {
       busy={pending || leaving}
       elsewhere={keptElsewhere(placement.data)}
       error={error}
-      onApprove={(row) => {
-        const account = state.userId;
-        if (!account) return;
-        void change(() => approveRequest({ api: devicesApi, crypto: sharingCrypto }, row, account));
-      }}
+      approvalProof={proofs.approval}
+      requestsCard={<SignInRequestsCard proof={proofs.approval} />}
+      current={devices.data?.find((device) => device.current || device.id === state.deviceId)}
+      onApprove={approve}
       onDeny={(id) => void change(() => devicesApi.deny(id))}
       onSignOut={(device) => void change(() => devicesApi.signOut(device.id))}
-      onSignOutThisBrowser={() => {
-        if (leaving) return;
-        const device = state.deviceId;
-        setLeaving(true);
-        void (async () => {
-          try {
-            await leaveThisBrowser(
-              {
-                signOutDevice: (id) => devicesApi.signOut(id),
-                endSession: () => signOut({ server: false }),
-                goToSignIn: () => navigate({ to: '/sign-in' }),
-              },
-              device,
-            );
-          } finally {
-            setLeaving(false);
-          }
-        })();
-      }}
+      onSignOutThisBrowser={() => void signOutThisBrowser()}
+      onSignOutBoth={(device, approver) => void signOutBoth(device, approver)}
       onSignOutOthers={() => {
         const list = devices.data ? otherDevices(devices.data, state.deviceId) : [];
         void change(async () => {
@@ -116,19 +142,22 @@ export default function Devices() {
         const account = state.userId;
         const device = state.deviceId;
         if (!account || !device) return;
-        void change(async () => {
-          // The version of the keys the worker holds, which is the one the copy wraps.
-          const keyVersion = await vaultCrypto.ownKeyVersion();
-          const wrapped = await sharingCrypto.wrapForThisDevice({
-            accountId: uuidBytes(account),
-            deviceId: uuidBytes(device),
-            keyVersion,
-          });
-          await devicesApi.putKeyCopy({ wrappedKey: encodeB64(wrapped), protection: 'web-crypto', keyVersion });
-        });
+        void change(() =>
+          trustThisBrowser(
+            { api: devicesApi, crypto: sharingCrypto, keyVersion: () => vaultCrypto.ownKeyVersion() },
+            account,
+            device,
+          ),
+        );
       }}
       onUntrust={() => void change(() => devicesApi.deleteKeyCopy())}
       onUntrustDevice={(device) => void change(() => devicesApi.untrustDevice(device.id))}
     />
+  );
+
+  return (
+    <ProofMailProvider value={proofs.canMail}>
+      <ProofSecretKeyProvider value={proofs.usesSecretKey}>{view}</ProofSecretKeyProvider>
+    </ProofMailProvider>
   );
 }

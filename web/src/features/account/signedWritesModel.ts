@@ -12,9 +12,49 @@ export interface SignedWritesDeps extends ReauthDeps {
 /** The owner of the account's own vault, as the server names it. */
 export const ownVault = (userId: string) => `user:${userId}`;
 
-/** Asks that the vault take signed writes only. */
-export function requireSignedWrites(deps: Pick<SignedWritesDeps, 'api'>, userId: string): Promise<unknown> {
-  return deps.api.require(ownVault(userId));
+/** What this browser accepted of an owner without a signature that checks, and can write again. */
+export interface UnsignedItems {
+  /** After a full read of the vault: the items of `owner` taken in without such a signature. */
+  list(owner: string): Promise<Array<{ name: string; write: () => Promise<unknown> }>>;
+}
+
+/** Signed writes only was not turned on: these items could not be written again, signed. */
+export class SignedWritesLeft extends Error {
+  constructor(readonly names: string[]) {
+    super('some items have no signature and could not be written again');
+    this.name = 'SignedWritesLeft';
+  }
+}
+
+/**
+ * Writes again, signed, every item of `owner` this browser accepted without a signature, then asks
+ * that the owner take signed writes only: with the flag on they would be held by every browser that
+ * reads them anew. While one is left, the flag stays off.
+ */
+export async function requireSignedOnly(
+  api: { require: (owner: string) => Promise<unknown> },
+  owner: string,
+  items?: UnsignedItems,
+): Promise<void> {
+  const left: string[] = [];
+  for (const item of (await items?.list(owner)) ?? []) {
+    try {
+      await item.write();
+    } catch {
+      left.push(item.name);
+    }
+  }
+  if (left.length > 0) throw new SignedWritesLeft(left);
+  await api.require(owner);
+}
+
+/** Asks that the account's own vault take signed writes only. */
+export function requireSignedWrites(
+  deps: Pick<SignedWritesDeps, 'api'>,
+  userId: string,
+  items?: UnsignedItems,
+): Promise<void> {
+  return requireSignedOnly(deps.api, ownVault(userId), items);
 }
 
 /**

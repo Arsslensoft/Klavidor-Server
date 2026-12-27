@@ -24,7 +24,7 @@ use crate::ports::{
 use crate::privacy::ensure_not_pending;
 use crate::session::{Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
-use kemlock_domain::{Device, DeviceId, User};
+use kemlock_domain::{Device, DeviceId, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -142,6 +142,25 @@ where
         Ok(self
             .seal
             .seal(PURPOSE_DEVICE_KEY_CHALLENGE, &challenge.encode()))
+    }
+
+    /// Whose device `challenge` is for, when it is one of ours. Nothing more is checked: that is
+    /// [`verify`](Self::verify)'s.
+    pub async fn holder(&self, challenge: &[u8]) -> Result<Option<UserId>, AppError> {
+        let Some(challenge) = self
+            .seal
+            .open(PURPOSE_DEVICE_KEY_CHALLENGE, challenge)
+            .ok()
+            .and_then(|plain| KeyChallenge::decode(&plain))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .sessions
+            .devices
+            .get(challenge.device)
+            .await?
+            .map(|device| device.user))
     }
 
     /// Checks the challenge came back from the same key, re-reads the registration (a device

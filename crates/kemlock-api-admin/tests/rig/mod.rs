@@ -176,6 +176,25 @@ impl Rig {
         .expect("two-step is stored");
     }
 
+    /// An admin whose only second step is a mailed code: the password is what they step up with.
+    pub(crate) async fn password_admin(&self, email: &str) -> Person {
+        let person = self.user(email).await;
+        self.promote(person.id);
+        TwoFactorRepo::put(
+            &self.app.store,
+            &TwoFactor {
+                user: person.id,
+                method: TwoFactorMethod::Email,
+                sealed_secret: self.app.crypto.seal("email", email.as_bytes()),
+                enabled: true,
+                created_at: self.app.clock.now(),
+            },
+        )
+        .await
+        .expect("two-step is stored");
+        person
+    }
+
     /// A device of the same account: its own DPoP key and its own session.
     pub(crate) async fn second_device(&self, person: &Person) -> Person {
         let client = self.client();

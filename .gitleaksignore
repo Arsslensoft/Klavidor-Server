@@ -221,3 +221,39 @@ d1f79bc9389ad90c8e02178ad38a2d9e78220560:web/src/import/sshKey.test.ts:private-k
 
 # A made-up one-time code secret in the test that finds the same code twice.
 b202d917e151f193298637251713651a9a0b3824:web/src/features/vault/twins.test.ts:generic-api-key:33
+
+# The generated vectors of the sealed Secret Key copy, the second passkey wrap and the second Send
+# format: made-up keys that other clients test against. Without a commit, as <file>:<rule>:<line>.
+test-vectors/prf-wrap-v2.json:generic-api-key:11
+test-vectors/prf-wrap-v2.json:generic-api-key:12
+test-vectors/prf-wrap-v2.json:generic-api-key:13
+test-vectors/prf-wrap-v2.json:generic-api-key:24
+test-vectors/prf-wrap-v2.json:generic-api-key:25
+test-vectors/prf-wrap-v2.json:generic-api-key:26
+test-vectors/secret-key-copy.json:generic-api-key:6
+test-vectors/secret-key-copy.json:generic-api-key:9
+test-vectors/secret-key-copy.json:generic-api-key:10
+test-vectors/secret-key-copy.json:generic-api-key:11
+test-vectors/secret-key-copy.json:generic-api-key:12
+test-vectors/secret-key-copy.json:generic-api-key:13
+test-vectors/secret-key-copy.json:generic-api-key:18
+test-vectors/secret-key-copy.json:generic-api-key:21
+test-vectors/secret-key-copy.json:generic-api-key:22
+test-vectors/secret-key-copy.json:generic-api-key:23
+test-vectors/secret-key-copy.json:generic-api-key:24
+test-vectors/secret-key-copy.json:generic-api-key:25
+test-vectors/send-v2.json:generic-api-key:9
+test-vectors/send-v2.json:generic-api-key:13
+test-vectors/send-v2.json:generic-api-key:16
+test-vectors/send-v2.json:generic-api-key:21
+test-vectors/send-v2.json:generic-api-key:26
+test-vectors/send-v2.json:generic-api-key:34
+test-vectors/send-v2.json:generic-api-key:38
+test-vectors/send-v2.json:generic-api-key:41
+test-vectors/send-v2.json:generic-api-key:46
+test-vectors/send-v2.json:generic-api-key:51
+test-vectors/send-v2.json:generic-api-key:61
+test-vectors/send-v2.json:generic-api-key:65
+test-vectors/send-v2.json:generic-api-key:68
+test-vectors/send-v2.json:generic-api-key:73
+test-vectors/send-v2.json:generic-api-key:78

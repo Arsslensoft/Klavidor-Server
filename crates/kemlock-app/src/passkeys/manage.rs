@@ -54,9 +54,12 @@ pub struct CheckedPasskey {
     state: Vec<u8>,
 }
 
-/// A wrap is kept only when it is the length of a wrapped root key and names the account's
-/// current key version: a copy for another version opens nothing.
+/// A wrap is kept only when it is of the current wrap version, has the length of a wrapped root
+/// key and names the account's current key version: a copy for another version opens nothing.
 fn checked_wrap(account: &User, wrap: PrfWrap) -> Result<PrfWrap, AppError> {
+    if wrap.version != PrfWrap::VERSION {
+        return Err(AppError::PrfWrapVersion);
+    }
     if !wrap.is_well_formed() {
         return Err(AppError::Invalid("the wrapped key has the wrong length"));
     }

@@ -1,14 +1,18 @@
 import { IntlMessageFormat } from 'intl-messageformat';
 import { describe, expect, it } from 'vitest';
 import { catalogues as loaded, messages as initial } from './index';
+import accountWords from './en.account.json';
 import adminWords from './en.admin.json';
 import en from './en.json';
 import rules from './en.rules.json';
+import toolWords from './en.tools.json';
+import './account';
 import './admin';
+import './tools';
 
 // The catalogues a page loads for itself are checked with those every page has.
-const catalogues = { ...loaded, rules };
-const messages: Record<string, string> = { ...initial, ...rules };
+const catalogues = { ...loaded, account: accountWords, tools: toolWords, rules };
+const messages: Record<string, string> = { ...initial, ...accountWords, ...toolWords, ...rules };
 
 // The sources are read through Vite, not the file system, so the test does not depend on where the
 // checkout is mounted or on what `import.meta.url` looks like in the test runner.
@@ -48,6 +52,24 @@ describe('messages', () => {
       .filter(([file]) => !file.includes('/features/admin/') && !file.endsWith('/app/shells.tsx'))
       .flatMap(([file, code]) => early.filter((id) => code.includes(`'${id}'`)).map((id) => `${file}: ${id}`));
     expect(elsewhere).toEqual([]);
+  });
+
+  it.each([
+    ['account', accountWords],
+    ['tools', toolWords],
+  ])("of the %s catalogue are named only where it is loaded", (name, catalogue) => {
+    const words = Object.keys(catalogue);
+    const without = Object.entries(sources)
+      .filter(([file, code]) => !file.includes('/test/') && !code.includes(`import '@/i18n/${name}';`))
+      .flatMap(([file, code]) => {
+        const named = words.filter((id) => ["'", '"', '`'].some((quote) => code.includes(`${quote}${id}${quote}`)));
+        // An id put together from its beginning, as `space.role.${role}`.
+        const begun = [...code.matchAll(/`((?:[A-Za-z0-9]+\.)+)\$\{/g)]
+          .map((match) => match[1] as string)
+          .filter((start) => words.some((id) => id.startsWith(start)));
+        return [...named, ...begun].map((id) => `${file}: ${id}`);
+      });
+    expect(without).toEqual([]);
   });
 
   it('are each defined in one catalogue only', () => {

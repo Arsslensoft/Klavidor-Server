@@ -7,7 +7,7 @@ mod passkey_fakes;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{App, Client, Reply, Req, Session, register_and_sign_in};
+use common::{App, Client, Reply, Req, Session, password_proof, register_and_sign_in};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{RecoveryKitApiDoc, TwoStepRuntime, recovery_kit_router, two_step_router};
 use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
@@ -240,6 +240,12 @@ impl Rig {
         })
     }
 
+    /// [`Rig::kit_body`] with the master password as the proof a first kit takes.
+    async fn first_kit(&self, device: &Client, user: UserId) -> Value {
+        let proof = password_proof(device, EMAIL).await;
+        with(self.kit_body(user).await, "proof", proof)
+    }
+
     async fn proof(&self, device: &Client, token: &str) -> String {
         let asked = self.authed(device, "POST", PROOF, token, None).await;
         assert_eq!(asked.status, StatusCode::NO_CONTENT, "{:?}", asked.json());
@@ -265,7 +271,14 @@ async fn a_kit_is_made_read_replaced_with_a_proof_and_removed_with_a_proof() {
     let none = rig.authed(&device, "GET", KIT, token, None).await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
 
-    let first = rig.kit_body(user).await;
+    // A session alone can't make one.
+    let bare = rig
+        .authed(&device, "POST", KIT, token, Some(rig.kit_body(user).await))
+        .await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "proof-required");
+
+    let first = rig.first_kit(&device, user).await;
     let made = rig
         .authed(&device, "POST", KIT, token, Some(first.clone()))
         .await;
@@ -300,7 +313,7 @@ async fn a_kit_is_made_read_replaced_with_a_proof_and_removed_with_a_proof() {
             Some(with(second.clone(), "proof", json!("123456"))),
         )
         .await;
-    assert_eq!(guess.status, StatusCode::BAD_REQUEST);
+    assert_eq!(guess.status, StatusCode::FORBIDDEN);
     let shown = rig.authed(&device, "GET", KIT, token, None).await.json();
     assert_eq!(shown["kitId"], first["kitId"], "the old kit is untouched");
 
@@ -325,11 +338,7 @@ async fn a_kit_is_made_read_replaced_with_a_proof_and_removed_with_a_proof() {
     let spent = rig
         .authed(&device, "DELETE", KIT, token, Some(json!({"proof": proof})))
         .await;
-    assert_eq!(
-        spent.status,
-        StatusCode::BAD_REQUEST,
-        "a proof is good once"
-    );
+    assert_eq!(spent.status, StatusCode::FORBIDDEN, "a proof is good once");
     let proof = rig.proof(&device, token).await;
     let removed = rig
         .authed(&device, "DELETE", KIT, token, Some(json!({"proof": proof})))
@@ -383,7 +392,7 @@ async fn a_replacement_kit_for_another_key_version_is_a_409_and_keeps_the_old_ki
     let rig = rig();
     let (device, session, user) = rig.plain().await;
     let token = session.access_token.as_str();
-    let first = rig.kit_body(user).await;
+    let first = rig.first_kit(&device, user).await;
     let made = rig
         .authed(&device, "POST", KIT, token, Some(first.clone()))
         .await;
@@ -470,9 +479,8 @@ async fn an_authenticator_code_or_the_recovery_code_proves_the_owner_when_mail_i
     let asked = rig.authed(&device, "POST", PROOF, token, None).await;
     assert!(asked.status.is_client_error(), "mail is off");
 
-    let made = rig
-        .authed(&device, "POST", KIT, token, Some(rig.kit_body(user).await))
-        .await;
+    let first = rig.first_kit(&device, user).await;
+    let made = rig.authed(&device, "POST", KIT, token, Some(first)).await;
     assert_eq!(made.status, StatusCode::CREATED);
 
     // A wrong code of the app does nothing.
@@ -487,7 +495,7 @@ async fn an_authenticator_code_or_the_recovery_code_proves_the_owner_when_mail_i
             Some(json!({"proof": "000000"})),
         )
         .await;
-    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
 
     // The recovery code proves it, and is kept: it is a proof here, not a recovery.
     let code = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -527,9 +535,8 @@ async fn an_authenticator_code_or_the_recovery_code_proves_the_owner_when_mail_i
     );
 
     // A current code of the authenticator app proves it too.
-    let again = rig
-        .authed(&device, "POST", KIT, token, Some(rig.kit_body(user).await))
-        .await;
+    let body = with(rig.kit_body(user).await, "proof", json!(spaced));
+    let again = rig.authed(&device, "POST", KIT, token, Some(body)).await;
     assert_eq!(again.status, StatusCode::CREATED);
     let now = u64::try_from(rig.app.now()).expect("a time");
     let current = kemlock_crypto::totp::code_at(secret, now);
@@ -545,9 +552,8 @@ async fn an_authenticator_code_or_the_recovery_code_proves_the_owner_when_mail_i
     assert_eq!(by_app.status, StatusCode::NO_CONTENT, "{:?}", by_app.json());
 
     // The code works once: the same step is refused the second time (as at sign-in).
-    let made = rig
-        .authed(&device, "POST", KIT, token, Some(rig.kit_body(user).await))
-        .await;
+    let body = with(rig.kit_body(user).await, "proof", json!(spaced));
+    let made = rig.authed(&device, "POST", KIT, token, Some(body)).await;
     assert_eq!(made.status, StatusCode::CREATED);
     let replayed = rig
         .authed(
@@ -560,7 +566,7 @@ async fn an_authenticator_code_or_the_recovery_code_proves_the_owner_when_mail_i
         .await;
     assert_eq!(
         replayed.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replayed.json()
     );
@@ -590,9 +596,8 @@ async fn a_bad_replacement_or_a_missing_kit_does_not_spend_the_proof() {
         .await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
 
-    let made = rig
-        .authed(&device, "POST", KIT, token, Some(good.clone()))
-        .await;
+    let body = with(good.clone(), "proof", password_proof(&device, EMAIL).await);
+    let made = rig.authed(&device, "POST", KIT, token, Some(body)).await;
     assert_eq!(made.status, StatusCode::CREATED);
 
     // A malformed replacement is refused before the proof is looked at.
@@ -631,9 +636,8 @@ async fn reading_the_kit_is_not_held_to_the_sign_in_limit() {
     let rig = rig();
     let (device, session, user) = rig.plain().await;
     let token = session.access_token.as_str();
-    let made = rig
-        .authed(&device, "POST", KIT, token, Some(rig.kit_body(user).await))
-        .await;
+    let first = rig.first_kit(&device, user).await;
+    let made = rig.authed(&device, "POST", KIT, token, Some(first)).await;
     assert_eq!(made.status, StatusCode::CREATED);
     // The unlock screen and the card read it from one address, far over 10 a minute.
     let peer = SocketAddr::from(([10, 9, 9, 9], 40_000));
@@ -658,7 +662,7 @@ async fn a_kit_that_alone_opens_the_vault_is_refused_before_the_proof() {
     let rig = rig();
     let (device, session, user) = rig.plain().await;
     let token = session.access_token.as_str();
-    let kit = rig.kit_body(user).await;
+    let kit = rig.first_kit(&device, user).await;
     let made = rig.authed(&device, "POST", KIT, token, Some(kit)).await;
     assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
 

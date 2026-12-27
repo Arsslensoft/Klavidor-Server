@@ -98,6 +98,15 @@ impl<
         if token.expires_at <= now {
             return Err(AppError::SessionEnded("expired"));
         }
+        // `created_at` is the time of the sign-in the token descends from. A session made with
+        // the device key alone has none (the Unix epoch) and isn't aged here.
+        if let Some(max) = self.sessions.config.max_session_age
+            && token.created_at > OffsetDateTime::UNIX_EPOCH
+            && now - token.created_at > max
+        {
+            self.sessions.tokens.revoke_family(token.family).await?;
+            return Err(AppError::SessionEnded("expired"));
+        }
         let mut device = self
             .sessions
             .devices

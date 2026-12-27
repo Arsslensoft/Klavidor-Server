@@ -171,6 +171,56 @@ pub const DEFINITIONS: &[Definition] = &[
         env: "KEMLOCK_USER_SEND_LIMIT",
     },
     Definition {
+        key: "user_storage_limit_mib",
+        group: "files",
+        kind: Kind::Int {
+            min: 0,
+            max: 1_073_741_824,
+        },
+        default: "10240",
+        env: "KEMLOCK_USER_STORAGE_LIMIT_MIB",
+    },
+    Definition {
+        key: "user_vault_limit_mib",
+        group: "files",
+        kind: Kind::Int {
+            min: 0,
+            max: 1_073_741_824,
+        },
+        default: "1024",
+        env: "KEMLOCK_USER_VAULT_LIMIT_MIB",
+    },
+    Definition {
+        key: "user_space_limit",
+        group: "files",
+        kind: Kind::Int {
+            min: 0,
+            max: 100_000,
+        },
+        default: "100",
+        env: "KEMLOCK_USER_SPACE_LIMIT",
+    },
+    Definition {
+        key: "user_send_count_limit",
+        group: "files",
+        kind: Kind::Int {
+            min: 0,
+            max: 1_000_000,
+        },
+        default: "1000",
+        env: "KEMLOCK_USER_SEND_COUNT_LIMIT",
+    },
+    Definition {
+        key: "storage_free_floor_mib",
+        group: "files",
+        kind: Kind::Int {
+            min: 0,
+            max: 1_073_741_824,
+        },
+        default: "512",
+        env: "KEMLOCK_STORAGE_FREE_FLOOR_MIB",
+    },
+    Definition {
         key: "max_file_size_mib",
         group: "files",
         kind: Kind::Int { min: 1, max: 5120 },
@@ -295,7 +345,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition {
         key: "backup_recipient",
         group: "backups",
-        kind: Kind::Text { max_len: 200 },
+        kind: Kind::Text { max_len: 2200 },
         default: "",
         env: "KEMLOCK_BACKUP_RECIPIENT",
     },
@@ -324,6 +374,15 @@ pub const DEFINITIONS: &[Definition] = &[
         kind: Kind::Choice(&["queue", "refuse"]),
         default: "queue",
         env: "KEMLOCK_SPACE_CHAIN_EXTERNAL_CHANGES",
+    },
+    // How many days a sign-in lasts however much it is used; 0 is no limit. Past it the device
+    // signs in again.
+    Definition {
+        key: "max_session_days",
+        group: "security",
+        kind: Kind::Choice(&["0", "90", "180"]),
+        default: "0",
+        env: "KEMLOCK_MAX_SESSION_DAYS",
     },
     Definition {
         key: "allow_web_vault",
@@ -631,6 +690,15 @@ fn is_age_recipient(value: &str) -> bool {
     })
 }
 
+/// A Klavidor backup key, as `kemlock-cli backup keygen` prints it: the prefix and the 1600 bytes
+/// of a hybrid public key.
+fn is_backup_key(value: &str) -> bool {
+    value
+        .strip_prefix("klavidor1-backup-")
+        .and_then(crate::b64url::decode)
+        .is_some_and(|key| key.len() == 1600)
+}
+
 /// What a few text settings need beyond their length. `value` is trimmed.
 fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
     match key {
@@ -643,8 +711,12 @@ fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
         "backup_recipient" if value.starts_with("age1pq1") => Err(
             "is a post-quantum age key, which backups can't use yet: make one with age-keygen -pq=false",
         ),
-        "backup_recipient" if !value.is_empty() && !is_age_recipient(value) => {
-            Err("must be an age public key: age1 and 58 more characters")
+        "backup_recipient"
+            if !value.is_empty() && !is_age_recipient(value) && !is_backup_key(value) =>
+        {
+            Err(
+                "must be a Klavidor backup key (klavidor1-backup-...) or an age public key: age1 and 58 more characters",
+            )
         }
         _ => Ok(()),
     }
@@ -723,7 +795,8 @@ pub struct Settings<R, S, E> {
     pub env: E,
 }
 
-fn purpose(key: &str) -> String {
+/// The purpose the secret setting `key` is sealed under.
+pub fn purpose(key: &str) -> String {
     format!("setting:{key}")
 }
 
@@ -1193,6 +1266,9 @@ mod tests {
         let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
         assert!(validate(def("backup_recipient"), recipient).is_ok());
         assert!(validate(def("backup_recipient"), "").is_ok());
+        let hybrid = format!("klavidor1-backup-{}", crate::b64url::encode(&[7u8; 1600]));
+        assert!(validate(def("backup_recipient"), &hybrid).is_ok());
+        assert!(validate(def("backup_recipient"), &hybrid[..200]).is_err());
         for bad in [
             "ssh-ed25519 AAAA",
             "age1abc",

@@ -16,6 +16,13 @@ use std::future::Future;
 /// The longest wait, in seconds.
 pub const MAX_DELAY_SECS: i64 = 3600;
 
+/// Password sign-ins one address may have left unfinished in a day before its account's owner and
+/// the admins are told, and before further starts from addresses that never signed in to it wait
+/// in line. Nothing is refused past it: the address is asked for by anyone.
+pub const START_CEILING: i64 = 30;
+/// The window the unfinished starts are counted in, in seconds.
+pub const START_WINDOW_SECS: i64 = 24 * 60 * 60;
+
 /// What the store keeps for one account. All times are Unix seconds. `Default` is an account
 /// that never made an attempt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +107,55 @@ pub trait SecondStepGuard: Send + Sync {
 
     /// Forgets the account's step-up count, after a right proof.
     fn clear_step_up(&self, user: UserId) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Counts a password sign-in's first message for `subject` (a hash of the address asked for,
+    /// so an address with no account is counted like any other), naming its account when there
+    /// is one. Returns how many starts of the current window are unfinished, this one included.
+    /// The default counts nothing.
+    fn count_start(
+        &self,
+        subject: &str,
+        user: Option<UserId>,
+        now: i64,
+        window_secs: i64,
+    ) -> impl Future<Output = Result<i64, StoreError>> + Send {
+        let _ = (subject, user, now, window_secs);
+        async { Ok(0) }
+    }
+
+    /// One start of `subject` was finished by the right password.
+    fn finish_start(&self, subject: &str) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = subject;
+        async { Ok(()) }
+    }
+
+    /// Whether the account signed in from this truncated address before.
+    fn signed_in_from(
+        &self,
+        user: UserId,
+        address: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = (user, address);
+        async { Ok(false) }
+    }
+
+    /// The accounts with more than `ceiling` unfinished starts in the current window that were
+    /// not told of within the last window. They are marked as told.
+    fn take_start_alerts(
+        &self,
+        ceiling: i64,
+        now: i64,
+        window_secs: i64,
+    ) -> impl Future<Output = Result<Vec<UserId>, StoreError>> + Send {
+        let _ = (ceiling, now, window_secs);
+        async { Ok(Vec::new()) }
+    }
+
+    /// Forgets the counts whose window began, and whose last telling was, at or before `before`.
+    fn purge_starts(&self, before: i64) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = before;
+        async { Ok(()) }
+    }
 }
 
 #[cfg(test)]

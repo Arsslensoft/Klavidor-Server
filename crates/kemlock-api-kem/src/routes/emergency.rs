@@ -24,8 +24,8 @@ use kemlock_app::b64url;
 use kemlock_app::emergency::{
     ContactKeys, EmergencyAccess, EmergencyOverview, EmergencyRepo, GrantView, KeyRelease,
 };
-use kemlock_app::notices::Notices;
-use kemlock_app::ports::TokenSigner;
+use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
+use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, EmergencyState, GrantId};
 use kemlock_domain::{Email, Item, VersionVector};
 use serde::{Deserialize, Serialize};
@@ -366,6 +366,23 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
                 request.key_version,
             )
             .await?;
+        // A confirmed contact can come to open the vault, so the grantor is told by mail.
+        match UserRepo::by_id(&api.store, authed.actor.user).await {
+            Ok(Some(account)) => {
+                api.hub
+                    .notices()
+                    .send(Notice::SecurityChange(SecurityChangeNotice {
+                        to: account.email,
+                        at: api.crypto.now(),
+                        change: SecurityChange::EmergencyContactConfirmed {
+                            contact: grant.grantee_email.as_str().to_owned(),
+                        },
+                    }))
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "couldn't tell a grantor of a confirmed contact"),
+        }
         Ok(Json(EmergencyGrantDto::from_grant(&grant, None)))
     }
 
@@ -436,9 +453,13 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
         authed: Authed,
         Path(id): Path<String>,
     ) -> Result<Json<KeyReleaseResponse>, Problem> {
+        let id = grant_id(&id)?;
+        // The owner's key is handed out once a change of their keys that is running has ended.
+        let grantor = api.emergency_access().grantor(&authed.actor, id).await?;
+        api.settled(grantor).await?;
         let release = api
             .emergency_access()
-            .release_key(&authed.actor, grant_id(&id)?)
+            .release_key(&authed.actor, id)
             .await?;
         Ok(Json(KeyReleaseResponse::from_release(&release)))
     }
@@ -604,7 +625,7 @@ fn doc_initiate() {}
     request_body = ProofRequest,
     responses(
         (status = 200, description = "Approved before the wait ended", body = EmergencyGrantDto),
-        (status = 400, description = "No fresh proof, or a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "No fresh proof; a wrong one answers `403 proof-refused`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -626,6 +647,7 @@ fn doc_reject() {}
     responses(
         (status = 200, description = "The sealed key", body = KeyReleaseResponse),
         (status = 403, description = "The grant isn't approved", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

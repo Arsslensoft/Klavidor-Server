@@ -139,9 +139,9 @@ fn appendix_c_1_1_real_test_vector_1() {
         client_login_finish_with(&mut rng, CONTEXT, client, &password, &ke2)
             .expect("client finish");
     assert_eq!(hex::encode(&ke3), KE3);
-    assert_eq!(hex::encode(client_session), SESSION_KEY);
-    assert_eq!(hex::encode(login_export), EXPORT_KEY);
-    assert_eq!(hex::encode(registration_export), EXPORT_KEY);
+    assert_eq!(hex::encode(client_session.as_slice()), SESSION_KEY);
+    assert_eq!(hex::encode(login_export.as_slice()), EXPORT_KEY);
+    assert_eq!(hex::encode(registration_export.as_slice()), EXPORT_KEY);
 
     let server_session =
         OpaqueServer::login_finish_with(CONTEXT, &state, &ke3).expect("server finish");

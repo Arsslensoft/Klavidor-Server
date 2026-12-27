@@ -4,6 +4,7 @@ import { useCanGoBack, useNavigate, useParams, useRouter } from '@tanstack/react
 import { useState } from 'react';
 import { isApiError } from '@/api/errors';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { describeError } from '@/lib/errors';
 import { Button, IconButton } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';

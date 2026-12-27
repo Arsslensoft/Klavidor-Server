@@ -8,6 +8,7 @@ import type {
 } from '@/api/spaces';
 import { CUSTOM_PERMISSIONS, COLLECTION_PERMISSIONS, ROLES } from '@/api/spaces';
 import { useT } from '@/i18n';
+import '@/i18n/account';
 import type { Fingerprint } from '@/sharing/bundle';
 import { Button } from '@/ui/Button';
 import type { SpaceTrust } from './chain';
@@ -15,7 +16,7 @@ import type { RestorePreview } from './restore';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Notice } from '@/ui/Notice';
 import { canRunSpaceReport } from '@/features/reports/spaceAccess';
-import { FingerprintToCompare, TypeLastGroup } from '@/ui/TypeLastGroup';
+import { CompareGroups } from '@/ui/CompareGroups';
 import '@/styles/account.css';
 import { CheckList, SelectInput, TextInput } from '../account/controls';
 import type { Described } from '../account/errors';
@@ -30,6 +31,7 @@ import {
   isOnlyOwner,
   keysAwaitReplacement,
   memberLabel,
+  memberName,
 } from './model';
 import { type Done, succeeded, useAsk } from './outcome';
 import { SpaceStructure, type StructureActions } from './SpaceStructure';
@@ -44,7 +46,8 @@ export interface ConfirmState {
 
 export interface SpaceActions extends StructureActions {
   /** The person compared the fingerprint first contact asked for and it matched. */
-  acceptFirstContact?: () => void;
+  /** Given the fingerprint the person compared; none where there was nobody to compare with. */
+  acceptFirstContact?: (compared?: string) => void;
   /** Reads what a restored server's shorter chain changes, to be shown (`review`). */
   reviewRestore?: () => void;
   /** The person read the review and takes the server's copy. */
@@ -195,7 +198,7 @@ function RoleEditor({
   onCancel: () => void;
 }) {
   const t = useT();
-  const name = member.name || member.email;
+  const name = memberName(member, t('space.members.unknownAddress'));
   const [role, setRole] = useState<SpaceRole>(member.role);
   const [custom, setCustom] = useState<string[]>(member.custom);
   return (
@@ -242,12 +245,12 @@ function ConfirmPanel({
   onCancel: () => void;
 }) {
   const t = useT();
-  const name = state.member.name || state.member.email;
+  const name = memberName(state.member, t('space.members.unknownAddress'));
   const fp = state.fingerprint;
-  // Pressing "matches" is a deliberate act: it opens once the last group has been typed as the
-  // other person's app shows it.
-  const [typedRight, setTypedRight] = useState(false);
-  const ready = fp !== undefined && fp !== null && fp.consistent && typedRight;
+  // Pressing "matches" is a deliberate act: it opens once the hidden groups have been typed as the
+  // other person's app shows them.
+  const [matched, setMatched] = useState('');
+  const ready = fp !== undefined && fp !== null && fp.consistent && matched === fp.text;
   return (
     <section className="confirm-panel" aria-labelledby="h-confirm">
       <h2 id="h-confirm">{t(state.mode === 'pin' ? 'space.pin.title' : 'space.confirm.title', { name })}</h2>
@@ -258,17 +261,19 @@ function ConfirmPanel({
         <Notice tone="error" live>
           <p>{t('space.confirm.unreadable', { name })}</p>
         </Notice>
+      ) : !fp.consistent ? (
+        <Notice tone="error" live>
+          <p>{t('space.confirm.inconsistent')}</p>
+        </Notice>
       ) : (
-        <>
-          <FingerprintToCompare fingerprint={fp.text} label={t('space.confirm.fingerprintLabel', { name })} />
-          {!fp.consistent ? (
-            <Notice tone="error" live>
-              <p>{t('space.confirm.inconsistent')}</p>
-            </Notice>
-          ) : (
-            <TypeLastGroup key={fp.text} fingerprint={fp.text} onMatch={setTypedRight} />
-          )}
-        </>
+        <CompareGroups
+          key={fp.text}
+          fingerprint={fp.text}
+          onMatch={setMatched}
+          label={t('space.confirm.fingerprintLabel', { name })}
+          prompt={t('fingerprint.typeGroups')}
+          wrong={t('fingerprint.groupsWrong')}
+        />
       )}
       <p>{t('space.confirm.warning')}</p>
       {!cryptoAvailable ? (
@@ -313,7 +318,7 @@ function MovedNotice({
     );
   }
   const owners = detail.members.filter((m) => m.role === 'owner' && m.state === 'confirmed' && !m.erased);
-  const names = owners.map((m) => m.name || m.email).join(', ');
+  const names = owners.map((m) => memberName(m, t('space.members.unknownAddress'))).join(', ');
   return (
     <Notice tone="warn" live>
       <b>{t('space.moved.title')}</b>
@@ -351,12 +356,12 @@ function ChainNotice({
 }: {
   detail: SpaceDetail;
   busy: boolean;
-  onAccept: (() => void) | undefined;
+  onAccept: ((compared?: string) => void) | undefined;
 }) {
   const t = useT();
   const [picked, setPicked] = useState('');
-  // Accepting an owner's keys is a deliberate act: it opens once the last group has been typed.
-  const [typedRight, setTypedRight] = useState(false);
+  // Accepting an owner's keys is a deliberate act: it opens once the hidden groups have been typed.
+  const [matched, setMatched] = useState('');
   const trust = detail.trust;
   if (!trust || trust.kind === 'unchained' || trust.kind === 'verified') return null;
   // A space's own maker has nobody to compare with: after a restore they still open it by hand.
@@ -397,10 +402,20 @@ function ChainNotice({
   };
   const ownerName = (id: string) =>
     known(id) || t('space.chain.contact.ownerNumber', { n: owners.findIndex((o) => o.id === id) + 1 });
+  // With no name to go by, the sentences below say "the person who added you".
   const name = ask?.kind === 'compare' ? known(ask.person ?? '') : chosen ? ownerName(chosen.id) : '';
+  // The only owner, with no owner to compare with: they may go on, on their own choice.
+  const alone = ask?.kind === 'pick' && owners.length === 0 && isOnlyOwner(detail);
   return (
     <section className="confirm-panel" aria-labelledby="h-first-contact">
       <h2 id="h-first-contact">{t('space.chain.contact.title')}</h2>
+      {ask?.others?.length ? (
+        <p>
+          {t('space.chain.contact.others', {
+            names: ask.others.map((id) => known(id) || t('space.chain.contact.otherUnnamed')).join(', '),
+          })}
+        </p>
+      ) : null}
       {ask?.kind === 'compare' ? (
         <p>{name ? t('space.chain.contact.compare', { name }) : t('space.chain.contact.compareAdder')}</p>
       ) : owners.length > 0 ? (
@@ -420,26 +435,35 @@ function ChainNotice({
       ) : (
         <Notice tone="warn">
           <p>{t(isOnlyOwner(detail) ? 'space.chain.contact.alone' : 'space.chain.contact.none')}</p>
+          {alone ? <p>{t('space.chain.contact.unchecked')}</p> : null}
         </Notice>
       )}
       {digits ? (
-        <>
-          <FingerprintToCompare
-            fingerprint={digits}
-            label={name ? t('space.chain.contact.label', { name }) : t('space.chain.contact.labelAdder')}
-          />
-          <TypeLastGroup key={digits} fingerprint={digits} onMatch={setTypedRight} />
-        </>
+        <CompareGroups
+          key={digits}
+          fingerprint={digits}
+          onMatch={setMatched}
+          label={name ? t('space.chain.contact.label', { name }) : t('space.chain.contact.labelAdder')}
+          prompt={t('fingerprint.typeGroups')}
+          wrong={t('fingerprint.groupsWrong')}
+        />
       ) : null}
-      <p>{t('space.chain.contact.warning')}</p>
+      {/* Of numbers to compare: said only where there are some. */}
+      {ask?.kind === 'compare' || owners.length > 0 ? <p>{t('space.chain.contact.warning')}</p> : null}
       <div className="actions">
-        <Button
-          variant="primary"
-          isDisabled={busy || !digits || !typedRight || !onAccept}
-          onPress={() => onAccept?.()}
-        >
-          {t('space.chain.contact.matches')}
-        </Button>
+        {alone ? (
+          <Button isDisabled={busy || !onAccept} onPress={() => onAccept?.()}>
+            {t('space.chain.contact.goOn')}
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            isDisabled={busy || !digits || matched !== digits || !onAccept}
+            onPress={() => onAccept?.(digits)}
+          >
+            {t('space.chain.contact.matches')}
+          </Button>
+        )}
       </div>
     </section>
   );
@@ -449,7 +473,7 @@ function ChainNotice({
 function called(t: ReturnType<typeof useT>, detail: SpaceDetail, id: string): string {
   const member = detail.members.find((m) => m.user === id);
   const unnamed = id === detail.view.me.user && !member?.name && !member?.email;
-  return unnamed ? t('space.members.you') : memberLabel(detail.members, id);
+  return unnamed ? t('space.members.you') : memberLabel(detail.members, id, t('space.members.unknownAddress'));
 }
 
 /** A space whose server's history ends before the one accepted here: review, then accept or not. */
@@ -562,7 +586,7 @@ function CompareNotice({
   const t = useT();
   const target = detail.members.find((m) => m.user === detail.compare);
   if (!target) return null;
-  const name = memberLabel(detail.members, target.user);
+  const name = memberLabel(detail.members, target.user, t('space.members.unknownAddress'));
   return (
     <Notice tone="warn">
       {detail.readable ? (
@@ -908,17 +932,20 @@ export function SpaceDetailView({
             <tbody>
               {members.map((member) => {
                 const isMe = member.user === me.user;
-                const name = member.name || member.email || (isMe ? t('space.members.you') : '');
+                const name = memberName(member, isMe ? t('space.members.you') : t('space.members.unknownAddress'));
                 const unverified = detail.unverified?.find((u) => u.user === member.user);
                 const compareWith = unverified?.compare
                   ? members.find((m) => m.user === unverified.compare)
                   : undefined;
-                const compareName = compareWith ? compareWith.name || compareWith.email : '';
+                const compareName = compareWith ? memberName(compareWith, t('space.members.unknownAddress')) : '';
                 return (
                   <tr key={member.user}>
                     <td>
                       <div>{name}</div>
-                      <div className="hint">{member.email}</div>
+                      {/* Never an empty line: an address that isn't known says so. */}
+                      {member.email || (member.name && !isMe) ? (
+                        <div className="hint">{member.email || t('space.members.unknownAddress')}</div>
+                      ) : null}
                     </td>
                     <td>
                       {t(`space.role.${member.role}`)}
@@ -1078,7 +1105,7 @@ export function SpaceDetailView({
         onOpenChange={(open) => {
           if (!open) offboarding.close();
         }}
-        title={t(OFFBOARD[offboard?.kind ?? 'remove'].title, { name: offboard?.member ? memberLabel(members, offboard.member.user) : '' })}
+        title={t(OFFBOARD[offboard?.kind ?? 'remove'].title, { name: offboard?.member ? memberLabel(members, offboard.member.user, t('space.members.unknownAddress')) : '' })}
         confirmLabel={t(OFFBOARD[offboard?.kind ?? 'remove'].button)}
         pending={busy}
         error={offboarding.tried && error ? t(error.id, error.values) : undefined}

@@ -2,15 +2,22 @@
 // their kx1 key, and only after the person has compared the contact's fingerprint.
 import type { EmergencyApi, EmergencyGrantDto, GrantViewDto } from '@/api/emergency';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
+import { withKeys } from '@/local/gate';
 import { type Fingerprint, parseBundle, uuidBytes } from '@/sharing/bundle';
 import type { SharingCrypto } from '@/sharing/crypto';
 
 export function confirmEmergencyContact(
-  deps: { api: Pick<EmergencyApi, 'confirm'>; crypto: SharingCrypto; keyVersion: () => Promise<number> },
+  deps: {
+    api: Pick<EmergencyApi, 'confirm'>;
+    crypto: SharingCrypto;
+    keyVersion: () => Promise<number>;
+    /** The signed-in account, whose current keys are held while its root key is sealed. */
+    account?: string | undefined;
+  },
   view: GrantViewDto,
   fingerprint: Fingerprint,
 ): Promise<EmergencyGrantDto> {
-  return (async () => {
+  return withKeys(deps.account, async () => {
     if (!fingerprint.consistent) {
       throw new Error('the fingerprint worked out here differs from the worker’s');
     }
@@ -31,7 +38,7 @@ export function confirmEmergencyContact(
     const keyVersion = await deps.keyVersion();
     const sealed = await deps.crypto.sealEmergencyKey(bundle, decodeB64(view.contactKeys.bundleSignature), granteeId);
     return deps.api.confirm(view.grant.id, encodeB64(sealed), keyVersion);
-  })();
+  });
 }
 
 /** `KQ7M4XZP...` -> `KQ7M 4XZP ...`, which is easier to type from a screen. */

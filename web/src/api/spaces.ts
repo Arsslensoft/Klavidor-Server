@@ -151,14 +151,6 @@ export interface CollectionKeyDto {
   signature: string;
 }
 
-export interface CreateSpaceRequest {
-  id: string;
-  name: string;
-  sealedSpaceKey: string;
-  sealedSpaceKeySignature: string;
-  collection: { id: string; name: string; sealedKey: string; sealedKeySignature: string };
-}
-
 export interface InviteRequest {
   email: string;
   role: SpaceRole;
@@ -282,8 +274,6 @@ type Http = Pick<Api, 'request' | 'send'>;
 export function createSpacesApi(http: Http) {
   return {
     list: () => http.request<SpaceSummaryDto[]>({ method: 'GET', path: base() }),
-    create: (body: CreateSpaceRequest) =>
-      http.request<SpaceViewDto>({ method: 'POST', path: base(), body }),
     get: (space: string) => http.request<SpaceViewDto>({ method: 'GET', path: base(space) }),
     /** The space's chain from `from` (default 0): empty for a space that has none. */
     chain: (space: string, from?: number) =>

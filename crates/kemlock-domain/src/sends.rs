@@ -154,11 +154,40 @@ pub struct SendFile {
     pub ready: bool,
 }
 
+/// How a Send uses its password (docs/crypto.md, "Sends"). A Send with none is format 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SendFormat {
+    /// The password only guards the download: the link's key alone opens the content.
+    #[default]
+    V1,
+    /// The password is part of the content's key too, so it changes only with new content.
+    V2,
+}
+
+impl SendFormat {
+    pub fn number(self) -> u8 {
+        match self {
+            SendFormat::V1 => 1,
+            SendFormat::V2 => 2,
+        }
+    }
+
+    pub fn from_number(number: u8) -> Option<SendFormat> {
+        match number {
+            1 => Some(SendFormat::V1),
+            2 => Some(SendFormat::V2),
+            _ => None,
+        }
+    }
+}
+
 /// How a Send checks a password: a salted hash of the value the client derived from it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SendPassword {
     pub salt: Vec<u8>,
     pub hash: Vec<u8>,
+    /// What the content's key is made from: it goes away with the password.
+    pub format: SendFormat,
 }
 
 impl fmt::Debug for SendPassword {
@@ -254,6 +283,10 @@ pub enum SendError {
     Invalid(&'static str),
     #[error("the file is larger than this server allows")]
     TooLarge,
+    /// A file Send's bytes are sealed once, so a change that would need them sealed again is
+    /// refused.
+    #[error("this file Send's password can't change")]
+    PasswordFixed,
 }
 
 fn check_len(value: &[u8], max: usize, what: &'static str) -> Result<(), SendError> {
@@ -386,6 +419,25 @@ impl SendRecord {
             "the sealed name must be 1 byte to 16 KiB",
         )?;
         options.check(now)?;
+        // In format 2 the content is sealed under the password too: setting, changing or removing
+        // it takes new content, which a file Send can't have.
+        let rekeys = match &password {
+            PasswordChange::Keep => false,
+            PasswordChange::Remove => self.format() == SendFormat::V2,
+            PasswordChange::Set(new) => {
+                self.format() == SendFormat::V2 || new.format == SendFormat::V2
+            }
+        };
+        if rekeys {
+            if self.kind == SendKind::File {
+                return Err(SendError::PasswordFixed);
+            }
+            if payload.is_none() {
+                return Err(SendError::Invalid(
+                    "give the content sealed for the new password",
+                ));
+            }
+        }
         if let Some(payload) = &payload {
             if self.kind == SendKind::File {
                 return Err(SendError::Invalid("a file Send's content can't change"));
@@ -416,6 +468,12 @@ impl SendRecord {
 
     pub fn has_password(&self) -> bool {
         self.password.is_some()
+    }
+
+    pub fn format(&self) -> SendFormat {
+        self.password
+            .as_ref()
+            .map_or(SendFormat::V1, |password| password.format)
     }
 
     /// Whether the Send's deletion date has passed.
@@ -641,6 +699,7 @@ mod tests {
         send.access_count = 3;
         let later = NOW + Duration::minutes(5);
         let password = SendPassword {
+            format: SendFormat::V1,
             salt: vec![1; PASSWORD_SALT_LEN],
             hash: vec![2; PASSWORD_HASH_LEN],
         };
@@ -716,6 +775,7 @@ mod tests {
         assert!(check_password_proof(&[1; MAX_PASSWORD_PROOF_LEN]).is_ok());
         assert!(check_password_proof(&[1; MAX_PASSWORD_PROOF_LEN + 1]).is_err());
         let password = SendPassword {
+            format: SendFormat::V1,
             salt: vec![7; 4],
             hash: vec![8; 4],
         };
@@ -728,5 +788,75 @@ mod tests {
         assert_eq!(id.to_string().parse::<SendId>(), Ok(id));
         assert!("not-a-uuid".parse::<SendId>().is_err());
         assert_eq!(id.as_bytes().len(), 16);
+    }
+
+    #[test]
+    fn a_format_2_password_changes_only_with_new_content() {
+        let password = |format| SendPassword {
+            salt: vec![1; 32],
+            hash: vec![2; 32],
+            format,
+        };
+        let mut send = SendRecord::create(
+            note(),
+            UserId::random(),
+            Some(password(SendFormat::V2)),
+            None,
+            SendLimits::default(),
+            NOW,
+        )
+        .expect("made");
+        assert_eq!(send.format(), SendFormat::V2);
+        for change in [
+            PasswordChange::Remove,
+            PasswordChange::Set(password(SendFormat::V1)),
+        ] {
+            assert!(matches!(
+                send.revise(vec![9; 10], None, options(), change, NOW),
+                Err(SendError::Invalid(_))
+            ));
+        }
+        send.revise(
+            vec![9; 10],
+            Some(vec![8; 40]),
+            options(),
+            PasswordChange::Remove,
+            NOW,
+        )
+        .expect("with new content");
+        assert_eq!(send.format(), SendFormat::V1);
+    }
+
+    #[test]
+    fn a_file_send_s_format_2_password_is_fixed() {
+        let password = SendPassword {
+            salt: vec![1; 32],
+            hash: vec![2; 32],
+            format: SendFormat::V2,
+        };
+        let mut send = SendRecord::create(
+            file(1000),
+            UserId::random(),
+            Some(password.clone()),
+            Some(BlobId::random()),
+            SendLimits::default(),
+            NOW,
+        )
+        .expect("made");
+        assert_eq!(
+            send.revise(vec![9; 10], None, options(), PasswordChange::Remove, NOW),
+            Err(SendError::PasswordFixed)
+        );
+        send.password = None;
+        assert_eq!(
+            send.revise(
+                vec![9; 10],
+                None,
+                options(),
+                PasswordChange::Set(password),
+                NOW
+            ),
+            Err(SendError::PasswordFixed)
+        );
     }
 }

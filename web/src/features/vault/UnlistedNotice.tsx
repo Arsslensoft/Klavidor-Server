@@ -1,5 +1,6 @@
-// Offers to keep the items that carry no signature and that no signed list names (repair.ts). The
-// person reads what is in them first: keeping them is this account vouching for them.
+// Offers to keep the items that no signed list names and that carry no signature, or one under a
+// key since replaced (repair.ts). The person reads what is in them first: keeping them is this
+// account vouching for them.
 import { useState } from 'react';
 import { useT } from '@/i18n';
 import { describeError } from '@/lib/errors';
@@ -9,11 +10,11 @@ import { Notice } from '@/ui/Notice';
 import { HeldContent, hasHidden } from './HeldContent';
 import { useCanWrite, useHeldItems, useOldCopies, useUnlisted, useUnsignedDeletions } from './hooks';
 import type { HeldFound, UnsignedDeletion } from './repair';
-import { type VaultItem, itemName, vaultStore } from './vault';
+import { type VaultItem, itemName, spaceOf, vaultStore } from './vault';
 
 /** The most names a notice lists. */
 const SHOWN = 200;
-/** The most items one review shows, and so the most that keeping them signs. */
+/** The most items of spaces one review shows, and so the most of them that keeping signs. */
 const REVIEWED = 20;
 
 /**
@@ -219,7 +220,7 @@ function Settle({
 
 export function UnlistedNotice() {
   const t = useT();
-  const { items, keep } = useUnlisted();
+  const { items, keep, signedBefore } = useUnlisted();
   const canWrite = useCanWrite();
   // What the person was shown, so that exactly that is signed.
   const [reviewing, setReviewing] = useState<VaultItem[] | null>(null);
@@ -237,9 +238,29 @@ export function UnlistedNotice() {
     );
   }
   const listed = reviewing ?? [];
-  const unseen = listed
-    .slice(0, REVIEWED)
-    .some((item) => item.data !== null && hasHidden(item.data) && !seen.has(item.id));
+  // One question for all of the own vault's, kept in one run. A space's, which other people can
+  // write, and what is signed with a replaced key, which anyone holding that key can write, are
+  // read first, a few at a time.
+  const own = listed.filter((item) => spaceOf(item.owner) === null && !item.replacedKey);
+  const shared = listed.filter((item) => spaceOf(item.owner) !== null && !item.replacedKey);
+  const replaced = listed.filter((item) => item.replacedKey);
+  const toRead = [...shared, ...replaced];
+  const reading = toRead.slice(0, REVIEWED);
+  const unseen = reading.some((item) => item.data !== null && hasHidden(item.data) && !seen.has(item.id));
+  const oldKey = offered.filter((item) => item.replacedKey).length;
+  const content = (items: VaultItem[]) =>
+    items.length > 0 ? (
+      <ul>
+        {items.map((item) => (
+          <li key={item.id}>
+            <b>{itemName(item)}</b>
+            {item.data ? (
+              <HeldContent data={item.data} onShown={() => setSeen((before) => new Set(before).add(item.id))} />
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    ) : null;
   const described = keep.error ? describeError(keep.error) : undefined;
   return (
     <>
@@ -247,7 +268,8 @@ export function UnlistedNotice() {
       <SetAsideView items={unsettled} />
       {offered.length > 0 ? (
         <Notice tone="warn">
-          <p>{t('repair.notice', { count: offered.length })}</p>
+          {offered.length > oldKey ? <p>{t('repair.notice', { count: offered.length - oldKey })}</p> : null}
+          {oldKey > 0 ? <p>{t('repair.replacedKey.notice', { count: oldKey })}</p> : null}
           <div className="actions">
             <Button
               size="small"
@@ -272,21 +294,33 @@ export function UnlistedNotice() {
         pending={keep.isPending}
         blocked={unseen}
         error={described ? t(described.id, described.values) : undefined}
-        onConfirm={() => keep.mutate(listed.slice(0, REVIEWED), { onSuccess: () => setReviewing(null) })}
+        onConfirm={() => keep.mutate([...own, ...reading], { onSuccess: () => setReviewing(null) })}
       >
-        <p>{t('repair.body')}</p>
+        {own.length + shared.length > 0 ? <p>{t('repair.body')}</p> : null}
+        {own.length > 0 ? (
+          <>
+            <p>{t('repair.own.unproved', { count: own.length })}</p>
+            <p>{t('repair.own.otherDevice')}</p>
+            {signedBefore ? <p>{t('repair.own.unexpected')}</p> : null}
+            <ul>
+              {own.map((item) => (
+                <li key={item.id}>
+                  <details>
+                    <summary>{itemName(item)}</summary>
+                    {item.data ? <HeldContent data={item.data} /> : null}
+                  </details>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
         {unseen ? <p>{t('repair.content.first')}</p> : null}
-        <ul>
-          {listed.slice(0, REVIEWED).map((item) => (
-            <li key={item.id}>
-              <b>{itemName(item)}</b>
-              {item.data ? (
-                <HeldContent data={item.data} onShown={() => setSeen((before) => new Set(before).add(item.id))} />
-              ) : null}
-            </li>
-          ))}
-        </ul>
-        {listed.length > REVIEWED ? <p>{t('repair.more', { count: listed.length - REVIEWED })}</p> : null}
+        {content(reading.filter((item) => !item.replacedKey))}
+        {reading.some((item) => item.replacedKey) ? (
+          <p>{t('repair.replacedKey.body', { count: reading.filter((item) => item.replacedKey).length })}</p>
+        ) : null}
+        {content(reading.filter((item) => item.replacedKey))}
+        {toRead.length > REVIEWED ? <p>{t('repair.more', { count: toRead.length - REVIEWED })}</p> : null}
       </ConfirmDialog>
     </>
   );

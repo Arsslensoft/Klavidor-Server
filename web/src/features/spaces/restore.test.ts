@@ -151,7 +151,7 @@ describe('a space whose server was restored', () => {
     await accept();
     const run = page(SERVED);
     await checkSpaceChain(run.deps, SPACE, ME);
-    expect(await acceptFirstContact(run.deps, SPACE, ME)).toMatchObject({ kind: 'verified', returned: [LEE] });
+    expect(await acceptFirstContact(run.deps, SPACE, ME, { without: 'restored' })).toMatchObject({ kind: 'verified', returned: [LEE] });
     expect(await stores.anchors.load(ME, SPACE)).toMatchObject({ seq: 2 });
 
     const sealSpaceItem = vi.fn();
@@ -171,7 +171,7 @@ describe('a space whose server was restored', () => {
     await accept();
     const run = page(SERVED);
     await checkSpaceChain(run.deps, SPACE, ME);
-    const trust = await acceptFirstContact(run.deps, SPACE, ME);
+    const trust = await acceptFirstContact(run.deps, SPACE, ME, { without: 'restored' });
     expect(trust).toMatchObject({ kind: 'verified', returned: [LEE], unchecked: [LEE] });
     expect(spaceWritesHeld(SPACE)).toBe(true);
 
@@ -185,7 +185,7 @@ describe('a space whose server was restored', () => {
     await accept();
     const run = page(SERVED);
     await checkSpaceChain(run.deps, SPACE, ME);
-    await acceptFirstContact(run.deps, SPACE, ME);
+    await acceptFirstContact(run.deps, SPACE, ME, { without: 'restored' });
     // A record made after the restore, so not the one that was given up.
     const removed = state(3, [ADMIN, member(LEE, 'removed')], {
       head: { seq: 3, link: 'n3' },
@@ -200,7 +200,7 @@ describe('a space whose server was restored', () => {
     await accept();
     const run = page(SERVED);
     await checkSpaceChain(run.deps, SPACE, ME);
-    await acceptFirstContact(run.deps, SPACE, ME);
+    await acceptFirstContact(run.deps, SPACE, ME, { without: 'restored' });
     // The server has the record again (it was replicated back), then loses it again.
     await checkSpaceChain(page(state(3, [ADMIN, member(LEE, 'removed')])).deps, SPACE, ME);
 

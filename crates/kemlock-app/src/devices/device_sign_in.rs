@@ -7,21 +7,25 @@
 //! and the key's thumbprint, so the server keeps no state for it, and it only opens for the key it
 //! was made for. The approval is used up by the sign-in: a replayed challenge finds it consumed.
 //!
-//! The sign-in skips the password and the two-step check: an open device that already passed both
-//! approved it, and the phrase check is the person's proof they are at the new device.
+//! The sign-in skips the password: an open device approved it, with a fresh proof of its own, and
+//! the phrase check is the person's proof they are at the new device. An account with a second step
+//! answers it here too, before any token.
 
 use super::approvals::same;
 use super::ports::ApprovalRepo;
 use crate::error::AppError;
 use crate::platform::Platform;
 use crate::ports::{
-    DeviceRepo, EventLog, SecretSeal, TokenRepo, TokenSigner, TwoFactorRepo, UserRepo,
+    DeviceRepo, EventLog, SecretSeal, TokenRepo, TokenSigner, TwoFactor, TwoFactorRepo, UserRepo,
 };
 use crate::privacy::ensure_not_pending;
-use crate::session::{DeviceInfo, Sessions, TokenPair};
+use crate::sealed::{Approval, Challenge, PURPOSE_CHALLENGE};
+use crate::session::{DeviceInfo, Sessions};
+use crate::sign_in::{SecondStep, SignedIn};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
-use kemlock_domain::User;
+use crate::two_step::StepFilter;
 use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest};
+use kemlock_domain::{User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -77,6 +81,8 @@ pub struct DeviceSignIn<U, A, S, D, T, K, E, V, W, M> {
     pub seal: S,
     pub sessions: Sessions<D, T, K, E, V, W>,
     pub sso: RequireSso<M>,
+    /// Which of the account's second steps this server can answer.
+    pub steps: StepFilter,
 }
 
 impl<U, A, S, D, T, K, E, V, W, M> DeviceSignIn<U, A, S, D, T, K, E, V, W, M>
@@ -115,9 +121,28 @@ where
             .seal(PURPOSE_DEVICE_CHALLENGE, &challenge.encode()))
     }
 
-    /// Checks the challenge came back from the same key, uses the approval up, registers the device
-    /// and signs it in.
-    pub async fn verify(&self, challenge: &[u8], jkt: &str) -> Result<TokenPair, AppError> {
+    /// Whose approval `challenge` is for, when it is one of ours. Nothing more is checked: that is
+    /// [`verify`](Self::verify)'s.
+    pub async fn holder(&self, challenge: &[u8]) -> Result<Option<UserId>, AppError> {
+        let Some(challenge) = self
+            .seal
+            .open(PURPOSE_DEVICE_CHALLENGE, challenge)
+            .ok()
+            .and_then(|plain| DeviceChallenge::decode(&plain))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .approvals
+            .request(challenge.request)
+            .await?
+            .map(|request| request.user))
+    }
+
+    /// Checks the challenge came back from the same key, uses the approval up, and signs the
+    /// device in, or, with a second step on, answers its challenge: the device is registered once
+    /// that is passed.
+    pub async fn verify(&self, challenge: &[u8], jkt: &str) -> Result<SignedIn, AppError> {
         let now = self.sessions.env.now();
         let plain = self
             .seal
@@ -141,32 +166,57 @@ where
             .by_id(request.user)
             .await?
             .ok_or(AppError::Unauthorized)?;
-        let device = self
-            .sessions
-            .register_device(
-                user.id,
-                &DeviceInfo {
-                    id: Some(request.device),
-                    name: request.device_name,
-                    kind: request.device_kind,
-                },
-                jkt,
-            )
-            .await?;
         // An approved device is never fresher than the session that approved it. Rows written
         // before `approver_auth_time` existed hold `None`, which falls back to epoch 0 (never
         // fresh).
-        let signed_in_at = request
-            .approver_auth_time
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let approval = Approval {
+            device: request.approver_device.ok_or(AppError::Unauthorized)?,
+            signed_in_at: request
+                .approver_auth_time
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+        };
+        let info = DeviceInfo {
+            id: Some(request.device),
+            name: request.device_name,
+            kind: request.device_kind,
+        };
+        let rows: Vec<TwoFactor> = self
+            .sessions
+            .two_factor
+            .list(user.id)
+            .await?
+            .into_iter()
+            .filter(|row| row.enabled)
+            .collect();
+        if !rows.is_empty() {
+            let methods = self.steps.methods(&self.seal, &rows);
+            let ttl = self
+                .steps
+                .challenge_ttl(&methods, self.sessions.config.challenge_ttl);
+            let challenge = Challenge {
+                expires_at: (self.sessions.env.now() + ttl).unix_timestamp(),
+                user: user.id,
+                device: request.device,
+                device_name: info.name,
+                device_kind: info.kind,
+                jkt: jkt.to_owned(),
+                // The one the approval was checked against: the account's may have changed since.
+                stamp: request.approver_stamp.ok_or(AppError::Unauthorized)?,
+                via_sso: false,
+                sso: None,
+                approval: Some(approval),
+            };
+            return Ok(SignedIn::SecondStep(SecondStep {
+                challenge: self.seal.seal(PURPOSE_CHALLENGE, &challenge.encode()),
+                methods,
+            }));
+        }
+        let device = self.sessions.register_device(user.id, &info, jkt).await?;
         let tokens = self
             .sessions
-            .issue_at(&user, &device, jkt, signed_in_at)
+            .issue_approved(&user, &device, jkt, approval)
             .await?;
-        self.sessions
-            .record("auth.device_approval", user.id, Some(device.id))
-            .await;
-        Ok(tokens)
+        Ok(SignedIn::Tokens(tokens))
     }
 
     /// Whether the request's account may sign in at all: not disabled, not closed to this way

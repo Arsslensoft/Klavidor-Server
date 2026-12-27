@@ -13,7 +13,16 @@ import { canScan, createQrReader } from './qrDetect';
 const kitApi = createRecoveryKitApi(api);
 
 /** Points the camera at a QR code until it reads one, and hands its text over. */
-function Scanner({ onText, onStop }: { onText: (text: string) => void; onStop: () => void }) {
+export function Scanner({
+  onText,
+  onStop,
+  prompt,
+}: {
+  onText: (text: string) => void;
+  onStop: () => void;
+  /** What to point the camera at; a piece of the Recovery Kit by default. */
+  prompt?: string;
+}) {
   const t = useT();
   const video = useRef<HTMLVideoElement>(null);
   // The latest callbacks, so the camera is not restarted when the parent renders.
@@ -71,8 +80,8 @@ function Scanner({ onText, onStop }: { onText: (text: string) => void; onStop: (
   }, []);
   return (
     <div className="stack">
-      <p className="hint">{t('unlock.kit.scanning')}</p>
-      <video ref={video} muted playsInline aria-label={t('unlock.kit.scanning')} style={{ maxWidth: '100%' }} />
+      <p className="hint">{prompt ?? t('unlock.kit.scanning')}</p>
+      <video ref={video} muted playsInline aria-label={prompt ?? t('unlock.kit.scanning')} style={{ maxWidth: '100%' }} />
       <div className="actions">
         <Button onPress={onStop}>{t('unlock.kit.stopScan')}</Button>
       </div>

@@ -13,6 +13,9 @@ await shot(k, 's15-made');
 await step('S-15 a file with a password comes back byte for byte', async () => {
   await go(k, '/vault'); await go(k, '/send', 900); await click(k, 'File'); await field('Name').fill('Notes file'); const bytes = Buffer.from(Array.from({ length: 70000 }, (_, i) => (i * 7) % 256));
   await k.locator('main input[type=file]').setInputFiles({ name: 'notes.bin', mimeType: 'application/octet-stream', buffer: bytes }); await field('Password, optional').fill('swordfish'); const l = await make();
+  // A password Send's link is of the second format, and without its end it is not a whole link
+  if (!/\/2$/.test(l)) throw new Error('not of the second format: ' + l);
+  const c = await open(l.slice(0, -2)); const cut = await said(c); await c.context().close(); if (!/This link is incomplete/.test(cut)) throw new Error(cut);
   const w = await open(l, 'not it'); const wrong = await said(w); await w.context().close(); const p = await open(l, 'swordfish'); const d = p.waitForEvent('download'); await p.getByRole('button', { name: /download/i }).click(); const got = (await import('node:fs')).readFileSync(await (await d).path()); await p.context().close(); if (!got.equals(bytes)) throw new Error('other bytes: ' + got.length); if (!/wrong/i.test(wrong)) throw new Error(wrong); return got.length + ' bytes; wrong password: ' + wrong.slice(0, 120);
 });
 await step('S-15 the list shows each, and a deleted one is gone', async () => {

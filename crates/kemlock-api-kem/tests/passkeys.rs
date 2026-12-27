@@ -16,11 +16,12 @@ use common::{
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{PasskeyRuntime, PasskeysApiDoc, passkeys_router};
+use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::TwoFactorRepo;
 use kemlock_app::register::FIRST_KEY_VERSION;
 use kemlock_app::sso::{SpaceMembership, SpaceRole};
 use kemlock_app::two_step::RecoveryCodeRepo;
-use kemlock_domain::{SpaceId, UserId};
+use kemlock_domain::{PrfWrap, SpaceId, UserId};
 use kemlock_identity::WebAuthnRp;
 use kemlock_identity::authenticator::SoftwareAuthenticator;
 use passkey_fakes::FakePasskeys;
@@ -38,6 +39,7 @@ struct Pk {
     app: App,
     router: Router,
     membership: FakeMembership,
+    repos: FakePasskeys,
     calls: AtomicUsize,
 }
 
@@ -45,11 +47,8 @@ fn pk() -> Pk {
     let app = App::new(true);
     let membership = FakeMembership::default();
     let webauthn = WebAuthnRp::new(common::DOMAIN).expect("a relying party");
-    let runtime = PasskeyRuntime::new(
-        FakePasskeys::default(),
-        Arc::new(webauthn),
-        membership.clone(),
-    );
+    let repos = FakePasskeys::default();
+    let runtime = PasskeyRuntime::new(repos.clone(), Arc::new(webauthn), membership.clone());
     let router = app
         .router
         .clone()
@@ -58,6 +57,7 @@ fn pk() -> Pk {
         app,
         router,
         membership,
+        repos,
         calls: AtomicUsize::new(0),
     }
 }
@@ -323,7 +323,7 @@ async fn a_passkey_does_not_sign_in_to_a_web_vault_the_admin_turned_off() {
 async fn a_passkey_with_prf_signs_in_a_new_device_and_hands_back_its_copy() {
     let pk = pk();
     let (d1, s1) = pk.signed_in("sam@example.org").await;
-    let prf = json!({"wrappedKey": b64(&WRAP), "keyVersion": FIRST_KEY_VERSION});
+    let prf = json!({"wrappedKey": b64(&WRAP), "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2});
     let (id, mut authenticator) = pk.new_passkey(&d1, &s1, "Laptop", Some(prf)).await;
 
     let listed = pk.passkeys(&d1, &s1).await;
@@ -382,19 +382,22 @@ async fn a_passkey_without_prf_signs_in_but_opens_nothing_until_it_is_given_a_co
     };
     // The account has a master password, so even a first copy takes a fresh proof: a session
     // alone stores nothing.
-    let bare_first = put(json!({"wrappedKey": b64(&WRAP), "keyVersion": FIRST_KEY_VERSION})).await;
+    let bare_first =
+        put(json!({"wrappedKey": b64(&WRAP), "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2}))
+            .await;
     assert_eq!(
         bare_first.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         bare_first.json()
     );
+    assert_eq!(bare_first.problem(), "proof-required");
     assert_eq!(pk.passkeys(&d1, &s1).await[0]["prf"], false);
     // The wrong length, and a key version the account isn't at.
     let proof = pk.password_proof(&d1, &s1).await;
     let short = put(json!({
         "wrappedKey": b64(&WRAP[..91]),
-        "keyVersion": FIRST_KEY_VERSION,
+        "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2,
         "proof": proof,
     }))
     .await;
@@ -402,7 +405,7 @@ async fn a_passkey_without_prf_signs_in_but_opens_nothing_until_it_is_given_a_co
     let proof = pk.password_proof(&d1, &s1).await;
     let stale = put(json!({
         "wrappedKey": b64(&WRAP),
-        "keyVersion": FIRST_KEY_VERSION + 1,
+        "keyVersion": FIRST_KEY_VERSION + 1, "wrapVersion": 2,
         "proof": proof,
     }))
     .await;
@@ -412,7 +415,7 @@ async fn a_passkey_without_prf_signs_in_but_opens_nothing_until_it_is_given_a_co
     let proof = pk.password_proof(&d1, &s1).await;
     let stored = put(json!({
         "wrappedKey": b64(&WRAP),
-        "keyVersion": FIRST_KEY_VERSION,
+        "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2,
         "proof": proof,
     }))
     .await;
@@ -425,12 +428,14 @@ async fn a_passkey_without_prf_signs_in_but_opens_nothing_until_it_is_given_a_co
     // Replacing the copy it has now takes a fresh proof: a stolen session could lock its owner out
     // of unlocking with the passkey.
     let other = [0x6b; 92];
-    let bare = put(json!({"wrappedKey": b64(&other), "keyVersion": FIRST_KEY_VERSION})).await;
-    assert_eq!(bare.status, StatusCode::BAD_REQUEST, "{:?}", bare.json());
+    let bare =
+        put(json!({"wrappedKey": b64(&other), "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2}))
+            .await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
     let proof = pk.password_proof(&d1, &s1).await;
     let replaced = put(json!({
         "wrappedKey": b64(&other),
-        "keyVersion": FIRST_KEY_VERSION,
+        "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2,
         "proof": proof,
     }))
     .await;
@@ -826,7 +831,7 @@ async fn a_passkey_is_added_only_on_a_fresh_proof_even_with_no_second_step_on() 
         .await;
     assert_eq!(
         replayed.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replayed.json()
     );
@@ -1019,7 +1024,7 @@ async fn an_account_with_only_passkeys_stores_a_first_prf_copy_without_a_proof_b
     let id = first.json()["id"].as_str().expect("an id").to_owned();
     let uri = format!("/kem/v1/account/passkeys/{id}/prf");
     let token = Some(s1.access_token.as_str());
-    let copy = |bytes: &[u8]| json!({"wrappedKey": b64(bytes), "keyVersion": FIRST_KEY_VERSION});
+    let copy = |bytes: &[u8]| json!({"wrappedKey": b64(bytes), "keyVersion": FIRST_KEY_VERSION, "wrapVersion": 2});
 
     // No master password and no second step: nothing the session could prove it with that the
     // passkey does not already open, and the first copy goes in.
@@ -1031,10 +1036,32 @@ async fn an_account_with_only_passkeys_stores_a_first_prf_copy_without_a_proof_b
         .await;
     assert_eq!(
         replaced.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         replaced.json()
     );
+}
+
+#[tokio::test]
+async fn a_passkey_copy_is_stored_only_in_the_current_version() {
+    let pk = pk();
+    let (d1, s1) = pk.signed_in("sso@example.org").await;
+    make_unprovable(&pk, &s1);
+    let (first, _) = pk.register_passkey(&d1, &s1, "Laptop", None, None).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.json());
+    let id = first.json()["id"].as_str().expect("an id").to_owned();
+    let uri = format!("/kem/v1/account/passkeys/{id}/prf");
+    let token = Some(s1.access_token.as_str());
+    let old = json!({"wrappedKey": b64(&WRAP), "keyVersion": FIRST_KEY_VERSION});
+    let refused = pk.call(&d1, "PUT", &uri, token, Some(old)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.problem(), "prf-wrap-version");
+    assert_eq!(pk.passkeys(&d1, &s1).await[0]["prf"], false);
 }
 
 #[tokio::test]
@@ -1582,7 +1609,7 @@ async fn a_security_key_answer_is_a_proof_that_works_once() {
 
     // A wrong string is still refused, as before: the string form is unchanged.
     let wrong = pk.remove_key_with(&d1, &s1, json!("000000")).await;
-    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.json());
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.json());
 
     let removed = pk
         .call(
@@ -1598,12 +1625,7 @@ async fn a_security_key_answer_is_a_proof_that_works_once() {
 
     // The same answer again finds no challenge, though the key it came from is still there.
     let replay = pk.remove_key_with(&d1, &s1, answer).await;
-    assert_eq!(
-        replay.status,
-        StatusCode::BAD_REQUEST,
-        "{:?}",
-        replay.json()
-    );
+    assert_eq!(replay.status, StatusCode::FORBIDDEN, "{:?}", replay.json());
     // And a new answer of that key removes it.
     let options = pk.proof_options(&d1, &s1).await.json()["options"].clone();
     let last = pk
@@ -1627,7 +1649,7 @@ async fn a_passkey_answer_is_a_proof_and_needs_user_verification() {
     let weak = pk
         .remove_key_with(&d1, &s1, json!({ "webauthn": passkey.get(&options) }))
         .await;
-    assert_eq!(weak.status, StatusCode::BAD_REQUEST, "{:?}", weak.json());
+    assert_eq!(weak.status, StatusCode::FORBIDDEN, "{:?}", weak.json());
 
     passkey.set_user_verified(true);
     let options = pk.proof_options(&d1, &s1).await.json()["options"].clone();
@@ -1656,7 +1678,7 @@ async fn an_answer_to_another_challenge_is_no_proof() {
         .await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
@@ -1704,7 +1726,7 @@ async fn an_account_without_a_key_gets_no_proof_options_and_another_accounts_key
         .await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
@@ -1778,12 +1800,7 @@ async fn a_key_answer_reveals_the_recovery_code_once() {
     assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.json());
     assert!(shown.json()["code"].is_string());
     let replay = pk.recovery_code_with(&d1, &s1, answer).await;
-    assert_eq!(
-        replay.status,
-        StatusCode::BAD_REQUEST,
-        "{:?}",
-        replay.json()
-    );
+    assert_eq!(replay.status, StatusCode::FORBIDDEN, "{:?}", replay.json());
 }
 
 #[tokio::test]
@@ -1803,7 +1820,7 @@ async fn a_proof_stores_the_counter_so_an_older_answer_is_refused() {
     let stale = pk
         .recovery_code_with(&d1, &s1, json!({ "webauthn": key.get(&options) }))
         .await;
-    assert_eq!(stale.status, StatusCode::BAD_REQUEST, "{:?}", stale.json());
+    assert_eq!(stale.status, StatusCode::FORBIDDEN, "{:?}", stale.json());
 
     // One that is ahead is accepted.
     key.set_counter(50);
@@ -1855,7 +1872,7 @@ async fn an_answer_with_another_users_handle_is_refused() {
         .await;
     assert_eq!(
         refused.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::FORBIDDEN,
         "{:?}",
         refused.json()
     );
@@ -2011,4 +2028,114 @@ async fn an_account_with_no_password_turns_signed_only_writes_off_with_its_passk
         )
         .await;
     assert_eq!(off.status, StatusCode::NO_CONTENT, "{:?}", off.body);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A copy in the first version
+
+/// A passkey copy in the first version, which the route no longer stores, put in the store as an
+/// older server left it.
+async fn leave_old_copy(pk: &Pk, session: &Session, id: &str) {
+    let user = UserId(uuid::Uuid::parse_str(&session.user_id).expect("a UUID"));
+    let wrap = PrfWrap {
+        wrapped_key: WRAP.to_vec(),
+        key_version: FIRST_KEY_VERSION,
+        version: 1,
+    };
+    pk.repos
+        .set_passkey_wrap(user, id.parse().expect("a passkey id"), Some(&wrap))
+        .await
+        .expect("stored");
+}
+
+/// A current copy of passkey `id` sent with no proof.
+async fn move_copy(pk: &Pk, client: &Client, session: &Session, id: &str) -> Reply {
+    let copy = json!({
+        "wrappedKey": b64(&[0x6b; 92]),
+        "keyVersion": FIRST_KEY_VERSION,
+        "wrapVersion": 2,
+    });
+    pk.call(
+        client,
+        "PUT",
+        &format!("/kem/v1/account/passkeys/{id}/prf"),
+        Some(&session.access_token),
+        Some(copy),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_old_copy_moves_without_a_proof_only_once_in_the_session_its_passkey_opened() {
+    let pk = pk();
+    let (d1, s1) = pk.signed_in("sam@example.org").await;
+    let (laptop, mut authenticator) = pk.new_passkey(&d1, &s1, "Laptop", None).await;
+    let (phone, _) = pk.new_passkey(&d1, &s1, "Phone", None).await;
+    leave_old_copy(&pk, &s1, &laptop).await;
+    leave_old_copy(&pk, &s1, &phone).await;
+    let refused = |reply: Reply, when: &str| {
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{when}: {:?}",
+            reply.json()
+        );
+        assert_eq!(reply.problem(), "proof-required", "{when}");
+    };
+    let d2 = pk.device();
+    let mut open = async |pk: &Pk| {
+        let signed = pk.passkey_sign_in(&d2, &mut authenticator).await;
+        assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+        Session::from_tokens(&signed.json()["tokens"])
+    };
+
+    refused(
+        move_copy(&pk, &d1, &s1, &laptop).await,
+        "a password session",
+    );
+    open(&pk).await;
+    refused(
+        move_copy(&pk, &d1, &s1, &laptop).await,
+        "another device key",
+    );
+    let s2 = open(&pk).await;
+    refused(move_copy(&pk, &d2, &s2, &phone).await, "another passkey");
+
+    // Ten minutes on, with the session refreshed on the way.
+    let s2 = open(&pk).await;
+    pk.app.clock.advance(Duration::minutes(6));
+    let refreshed = pk
+        .call(
+            &d2,
+            "POST",
+            "/kem/v1/auth/token",
+            None,
+            Some(json!({"grantType": "refresh_token", "refreshToken": s2.refresh_token})),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{:?}", refreshed.json());
+    let s2 = Session::from_tokens(&refreshed.json());
+    pk.app.clock.advance(Duration::minutes(5));
+    refused(move_copy(&pk, &d2, &s2, &laptop).await, "too late");
+
+    let s2 = open(&pk).await;
+    let moved = move_copy(&pk, &d2, &s2, &laptop).await;
+    assert_eq!(moved.status, StatusCode::NO_CONTENT, "{:?}", moved.json());
+    refused(move_copy(&pk, &d2, &s2, &laptop).await, "a current copy");
+    leave_old_copy(&pk, &s1, &laptop).await;
+    refused(move_copy(&pk, &d2, &s2, &laptop).await, "a second time");
+
+    // A copy that is current by the time of the request is replaced only with a proof.
+    let s2 = open(&pk).await;
+    let user = UserId(uuid::Uuid::parse_str(&s1.user_id).expect("a UUID"));
+    let current = PrfWrap {
+        wrapped_key: WRAP.to_vec(),
+        key_version: FIRST_KEY_VERSION,
+        version: PrfWrap::VERSION,
+    };
+    pk.repos
+        .set_passkey_wrap(user, laptop.parse().expect("a passkey id"), Some(&current))
+        .await
+        .expect("stored");
+    refused(move_copy(&pk, &d2, &s2, &laptop).await, "current already");
 }

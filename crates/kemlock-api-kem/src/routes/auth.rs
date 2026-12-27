@@ -48,7 +48,7 @@ fn check_email_len(email: &str) -> Result<(), Problem> {
     Ok(())
 }
 
-fn method_name(method: TwoFactorMethod) -> &'static str {
+pub(super) fn method_name(method: TwoFactorMethod) -> &'static str {
     method.as_str()
 }
 
@@ -63,6 +63,15 @@ pub(super) fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         device_id: tokens.device.0,
         admin: tokens.admin,
     }
+}
+
+/// No client signs in with `opaque2`, so no account is made with it or moved to it.
+pub(crate) fn opaque2_not_offered() -> Problem {
+    Problem::new(
+        StatusCode::BAD_REQUEST,
+        "opaque2-not-offered",
+        "This server does not make accounts with this sign-in method",
+    )
 }
 
 impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
@@ -80,14 +89,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             api.now(),
         )?;
         let request: EmailRequest = body.json()?;
-        let default_sk = u8::from(api.live.require_2skd());
-        let active_epoch = api.crypto.active_epoch();
-        // What an unknown email is said to use is what a real account does: clients register with
-        // version 1, so any other answer would say the email has no account. It changes when
-        // they register with another.
+        // A sign-in is prepared from what a change that is still running leaves.
+        api.settled_email(&request.email).await?;
         let info = api
             .prelogin()
-            .execute_with_protocol(&request.email, default_sk, active_epoch, 1)
+            .execute_full(&request.email, api.crypto.active_epoch())
             .await?;
         let (server_kx1_public, server_kx1_sig, oprf_suite) =
             match api.crypto.opaque2_server_key(info.opaque_epoch) {
@@ -154,6 +160,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
+        attempts::count_start(&api, &credential, ip).await?;
         let response = api
             .register_for(&request.email, invitation.is_some())
             .start(RegisterStartInput {
@@ -198,43 +205,59 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let link = (api.live.signups_verify() && request.setup_grant.is_none() && !invited)
             .then(|| api.signup_verify().prepare());
         let address = Email::parse(&request.email).ok();
-        let registered = api
-            .register_for(&request.email, invited)
-            .finish_with(
-                RegisterInput {
-                    user: UserId(request.user_id),
-                    email: request.email,
-                    name: request.name,
-                    upload: decode("upload", &request.upload)?,
-                    kdf: request.kdf.to_params()?,
-                    public_bundle: decode("publicBundle", &request.public_bundle)?,
-                    bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
-                    sealed_private_keys: decode("sealedPrivateKeys", &request.sealed_private_keys)?,
-                    wrapped_root_key: decode("wrappedRootKey", &request.wrapped_root_key)?,
-                    setup_grant: request.setup_grant,
-                    secret_key_version: request.secret_key_version,
-                    opaque_epoch: request.opaque_epoch,
-                },
-                link.as_ref().map(|link| link.hold),
-            )
-            .await?;
-        let held = link.is_some();
-        if let (Some(link), Some(address)) = (link, address) {
-            api.signup_verify().mail(&address, link.token).await;
-        }
-        // The account exists: the invitation is spent. A failure here leaves it pending, which
-        // can't let anyone register again (the address is taken), so it is only logged.
-        if let Some(invitation) = invitation {
-            invitation.consume().await;
-        }
-        Ok((
-            StatusCode::CREATED,
-            Json(RegisterFinishResponse {
-                user_id: registered.user.0,
-                admin: registered.admin,
-                email_confirmation_required: held,
-            }),
-        ))
+        let credential = credential_id(&request.email);
+        // The account is made, and its invitation spent, whatever becomes of the request.
+        api.clone()
+            .to_its_end("sign-up", async move {
+                let registered = api
+                    .register_for(&request.email, invited)
+                    .finish_with(
+                        RegisterInput {
+                            user: UserId(request.user_id),
+                            email: request.email,
+                            name: request.name,
+                            sealed_secret_key: request
+                                .sealed_secret_key
+                                .as_deref()
+                                .map(|sealed| decode("sealedSecretKey", sealed))
+                                .transpose()?,
+                            upload: decode("upload", &request.upload)?,
+                            kdf: request.kdf.to_params()?,
+                            public_bundle: decode("publicBundle", &request.public_bundle)?,
+                            bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
+                            sealed_private_keys: decode(
+                                "sealedPrivateKeys",
+                                &request.sealed_private_keys,
+                            )?,
+                            wrapped_root_key: decode("wrappedRootKey", &request.wrapped_root_key)?,
+                            setup_grant: request.setup_grant,
+                            secret_key_version: request.secret_key_version,
+                            opaque_epoch: request.opaque_epoch,
+                        },
+                        link.as_ref().map(|link| link.hold),
+                    )
+                    .await?;
+                attempts::give_start_back(&api, &credential).await;
+                let held = link.is_some();
+                if let (Some(link), Some(address)) = (link, address) {
+                    api.signup_verify().mail(&address, link.token).await;
+                }
+                // The account exists: the invitation is spent. A failure here leaves it pending,
+                // which can't let anyone register again (the address is taken), so it is only
+                // logged.
+                if let Some(invitation) = invitation {
+                    invitation.consume().await;
+                }
+                Ok::<_, Problem>((
+                    StatusCode::CREATED,
+                    Json(RegisterFinishResponse {
+                        user_id: registered.user.0,
+                        admin: registered.admin,
+                        email_confirmation_required: held,
+                    }),
+                ))
+            })
+            .await
     }
 
     /// `POST /kem/v1/auth/opaque/start`: OPAQUE login, first message. Every password guess needs
@@ -251,8 +274,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         check_email_len(&request.email)?;
         guard(&api.limits.sign_in, &ip_key(proof.ip), api.now())?;
         let message = decode("request", &request.request)?;
+        // Before anything is counted: an answer of "busy" costs nothing.
+        api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
+        attempts::count_start(&api, &credential, proof.ip).await?;
         // The login state is bound to the DPoP key that asks for it.
         let started = api
             .sign_in()
@@ -293,6 +319,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // attempts and take no room.
         api.sign_in()
             .check_login_state_v1_for(&login_state, &request.email)?;
+        // A change of the account's sign-in that is still running is waited out, so that this
+        // answer holds. Before the login state is spent: an answer of "busy" costs nothing.
+        api.settled_email(&request.email).await?;
         // A login state finishes once, whether the password was right or not, and is spent before
         // the request takes a place in the account's line: a replayed one costs nobody anything.
         match api.spend_open_state(proof.ip, &login_state, api.now()) {
@@ -320,7 +349,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 jkt: proof.jkt,
             })
             .await;
-        attempts::end_password_attempt(&api, &attempt, &finished);
+        attempts::end_password_attempt(&api, &attempt, &finished).await;
         // The password was right but the address of a new account isn't confirmed: a new link is
         // mailed when one is due, so the person isn't left with a mail that ran out.
         if matches!(&finished, Err(AppError::EmailNotConfirmed))
@@ -382,6 +411,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<Json<Opaque2RegisterStartResponse>, Problem> {
+        if !api.live.allow_opaque2() {
+            return Err(opaque2_not_offered());
+        }
         guard(&api.limits.register, &ip_key(ip), api.now())?;
         let request: Opaque2RegisterStartRequest = body.json()?;
         require_secure_for_setup(request.setup_grant.as_deref(), secure)?;
@@ -392,6 +424,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
+        attempts::count_start(&api, &credential, ip).await?;
         let started = api
             .register_for(&request.email, invitation.is_some())
             .start_v2(RegisterStartInput {
@@ -417,6 +450,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<(StatusCode, Json<RegisterFinishResponse>), Problem> {
+        if !api.live.allow_opaque2() {
+            return Err(opaque2_not_offered());
+        }
         guard(
             &api.limits.register,
             &format!("finish:{}", ip_key(ip)),
@@ -432,41 +468,52 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let link = (api.live.signups_verify() && request.setup_grant.is_none() && !invited)
             .then(|| api.signup_verify().prepare());
         let address = Email::parse(&request.email).ok();
-        let registered = api
-            .register_for(&request.email, invited)
-            .finish_v2_with(
-                RegisterInput {
-                    user: UserId(request.user_id),
-                    email: request.email,
-                    name: request.name,
-                    upload,
-                    kdf: request.kdf.to_params()?,
-                    public_bundle: decode("publicBundle", &request.public_bundle)?,
-                    bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
-                    sealed_private_keys: decode("sealedPrivateKeys", &request.sealed_private_keys)?,
-                    wrapped_root_key: decode("wrappedRootKey", &request.wrapped_root_key)?,
-                    setup_grant: request.setup_grant,
-                    secret_key_version: request.secret_key_version,
-                    opaque_epoch: request.opaque_epoch,
-                },
-                link.as_ref().map(|link| link.hold),
-            )
-            .await?;
-        let held = link.is_some();
-        if let (Some(link), Some(address)) = (link, address) {
-            api.signup_verify().mail(&address, link.token).await;
-        }
-        if let Some(invitation) = invitation {
-            invitation.consume().await;
-        }
-        Ok((
-            StatusCode::CREATED,
-            Json(RegisterFinishResponse {
-                user_id: registered.user.0,
-                admin: registered.admin,
-                email_confirmation_required: held,
-            }),
-        ))
+        let credential = credential_id(&request.email);
+        // The account is made, and its invitation spent, whatever becomes of the request.
+        api.clone()
+            .to_its_end("sign-up", async move {
+                let registered = api
+                    .register_for(&request.email, invited)
+                    .finish_v2_with(
+                        RegisterInput {
+                            user: UserId(request.user_id),
+                            email: request.email,
+                            name: request.name,
+                            sealed_secret_key: None,
+                            upload,
+                            kdf: request.kdf.to_params()?,
+                            public_bundle: decode("publicBundle", &request.public_bundle)?,
+                            bundle_signature: decode("bundleSignature", &request.bundle_signature)?,
+                            sealed_private_keys: decode(
+                                "sealedPrivateKeys",
+                                &request.sealed_private_keys,
+                            )?,
+                            wrapped_root_key: decode("wrappedRootKey", &request.wrapped_root_key)?,
+                            setup_grant: request.setup_grant,
+                            secret_key_version: request.secret_key_version,
+                            opaque_epoch: request.opaque_epoch,
+                        },
+                        link.as_ref().map(|link| link.hold),
+                    )
+                    .await?;
+                attempts::give_start_back(&api, &credential).await;
+                let held = link.is_some();
+                if let (Some(link), Some(address)) = (link, address) {
+                    api.signup_verify().mail(&address, link.token).await;
+                }
+                if let Some(invitation) = invitation {
+                    invitation.consume().await;
+                }
+                Ok::<_, Problem>((
+                    StatusCode::CREATED,
+                    Json(RegisterFinishResponse {
+                        user_id: registered.user.0,
+                        admin: registered.admin,
+                        email_confirmation_required: held,
+                    }),
+                ))
+            })
+            .await
     }
 
     /// `POST /kem/v2/auth/login/start`: `opaque2` 3-KEM PQ login, first message.
@@ -479,8 +526,10 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         check_email_len(&request.email)?;
         guard(&api.limits.sign_in, &ip_key(proof.ip), api.now())?;
         let wire_req = request.wire_request(api.crypto.active_epoch())?;
+        api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
+        attempts::count_start(&api, &credential, proof.ip).await?;
         let started = api
             .sign_in()
             .start_v2(OpaqueStartInput {
@@ -527,6 +576,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let address = Email::parse(&request.email).ok();
         api.sign_in()
             .check_login_state_v2_for(&login_state, &request.email)?;
+        api.settled_email(&request.email).await?;
         match api.spend_open_state(proof.ip, &login_state, api.now()) {
             Ok(true) => {}
             Ok(false) => return Err(Problem::bad_request("the login state was already used")),
@@ -549,7 +599,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 jkt: proof.jkt,
             })
             .await;
-        attempts::end_password_attempt(&api, &attempt, &finished);
+        attempts::end_password_attempt(&api, &attempt, &finished).await;
         if matches!(&finished, Err(AppError::EmailNotConfirmed))
             && let Some(address) = address
             && let Err(error) = api.signup_verify().resend(&address).await
@@ -624,6 +674,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // A genuine, fresh challenge names the account its codes count against. The attempt is
         // reserved before the code is looked at, so parallel guesses can't all get past the limit.
         let user = api.sign_in().challenge_user(&challenge)?;
+        api.settled(user).await?;
         attempts::reserve_second_step(&api, user, now).await?;
         let finished = api
             .sign_in()

@@ -178,7 +178,7 @@ test('Profile: the name, the address and the master password', async ({ page }) 
   await pw.getByLabel('Current master password').fill('not the current password');
   await pw.getByLabel('Type it again').fill(NEW_PASSWORD);
   await pw.getByRole('button', { name: 'Change master password' }).click();
-  await expect(page.getByText('That is not your current master password.')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(/That is not your current master password, or your Secret Key was replaced/)).toBeVisible({ timeout: 60_000 });
   await expect(pw.getByLabel('New master password', { exact: true })).toHaveValue(NEW_PASSWORD);
 
   // The change: the boxes empty, and the account opens with the new password. The code was not

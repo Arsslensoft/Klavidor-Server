@@ -8,6 +8,7 @@
 //! Reads are lock-free or take a short read lock; nothing here waits on I/O.
 
 use super::invites::InviteGate;
+use crate::quota::StorageLimits;
 use kemlock_domain::Email;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -39,11 +40,25 @@ struct Shared {
     send_limit: AtomicU64,
     /// Wrong second-step codes an account may try in a window (`rate_second_step_failures_per_15_minutes`).
     second_step_limit: AtomicU32,
+    /// The limits on what one account keeps, in bytes, [`NO_QUOTA`] for none.
+    storage_limit: AtomicU64,
+    vault_limit: AtomicU64,
+    /// The most spaces and Sends of one account, [`NO_QUOTA`] for none.
+    space_count_limit: AtomicU64,
+    send_count_limit: AtomicU64,
+    /// Below this many free bytes on the server's disk nothing new is taken; 0 for no floor.
+    free_floor: AtomicU64,
+    storage_low: AtomicBool,
     /// Wrong passwords an account may have in a window before it slows down (`rate_password_failures_per_15_minutes`).
     password_limit: AtomicU32,
     /// Post-breach resilience policy toggles (`resilience-spec.md`, Pillars 2 & 4).
     require_2skd: AtomicBool,
+    /// Whether accounts may be made, or moved, to `opaque2`. No client signs in with it, so the
+    /// server leaves it off; tests of the protocol turn it on.
+    allow_opaque2: AtomicBool,
     allow_web_vault: AtomicBool,
+    /// Days a sign-in lasts (`max_session_days`); 0 is no limit.
+    max_session_days: AtomicU32,
     invites: OnceLock<Arc<dyn InviteGate>>,
 }
 
@@ -83,9 +98,17 @@ impl Live {
             space_attachment_limit: AtomicU64::new(NO_QUOTA),
             send_limit: AtomicU64::new(NO_QUOTA),
             second_step_limit: AtomicU32::new(5),
+            storage_limit: AtomicU64::new(NO_QUOTA),
+            vault_limit: AtomicU64::new(NO_QUOTA),
+            space_count_limit: AtomicU64::new(NO_QUOTA),
+            send_count_limit: AtomicU64::new(NO_QUOTA),
+            free_floor: AtomicU64::new(0),
+            storage_low: AtomicBool::new(false),
             password_limit: AtomicU32::new(10),
             require_2skd: AtomicBool::new(false),
+            allow_opaque2: AtomicBool::new(false),
             allow_web_vault: AtomicBool::new(true),
+            max_session_days: AtomicU32::new(0),
             invites: OnceLock::new(),
         }))
     }
@@ -98,12 +121,32 @@ impl Live {
         self.0.require_2skd.store(require, Ordering::Relaxed);
     }
 
+    pub fn allow_opaque2(&self) -> bool {
+        self.0.allow_opaque2.load(Ordering::Relaxed)
+    }
+
+    pub fn set_allow_opaque2(&self, allow: bool) {
+        self.0.allow_opaque2.store(allow, Ordering::Relaxed);
+    }
+
     pub fn allow_web_vault(&self) -> bool {
         self.0.allow_web_vault.load(Ordering::Relaxed)
     }
 
     pub fn set_allow_web_vault(&self, allow: bool) {
         self.0.allow_web_vault.store(allow, Ordering::Relaxed);
+    }
+
+    /// How long a sign-in lasts however much it is used, when there is a limit.
+    pub fn max_session_age(&self) -> Option<time::Duration> {
+        match self.0.max_session_days.load(Ordering::Relaxed) {
+            0 => None,
+            days => Some(time::Duration::days(i64::from(days))),
+        }
+    }
+
+    pub fn set_max_session_days(&self, days: u32) {
+        self.0.max_session_days.store(days, Ordering::Relaxed);
     }
 
     pub fn signups_allowed(&self) -> bool {
@@ -260,6 +303,64 @@ impl Live {
         self.0
             .send_limit
             .store(bytes.unwrap_or(NO_QUOTA), Ordering::Relaxed);
+    }
+
+    /// The limits on what one account keeps.
+    pub fn storage_limits(&self) -> StorageLimits {
+        StorageLimits {
+            total: quota(&self.0.storage_limit),
+            vault: quota(&self.0.vault_limit),
+        }
+    }
+
+    pub fn set_storage_limits(&self, limits: StorageLimits) {
+        self.0
+            .storage_limit
+            .store(limits.total.unwrap_or(NO_QUOTA), Ordering::Relaxed);
+        self.0
+            .vault_limit
+            .store(limits.vault.unwrap_or(NO_QUOTA), Ordering::Relaxed);
+    }
+
+    /// The most spaces one account may be in charge of (`KEMLOCK_USER_SPACE_LIMIT`).
+    pub fn space_count_limit(&self) -> Option<u64> {
+        quota(&self.0.space_count_limit)
+    }
+
+    pub fn set_space_count_limit(&self, limit: Option<u64>) {
+        self.0
+            .space_count_limit
+            .store(limit.unwrap_or(NO_QUOTA), Ordering::Relaxed);
+    }
+
+    /// The most Sends one account may keep (`KEMLOCK_USER_SEND_COUNT_LIMIT`).
+    pub fn send_count_limit(&self) -> Option<u64> {
+        quota(&self.0.send_count_limit)
+    }
+
+    pub fn set_send_count_limit(&self, limit: Option<u64>) {
+        self.0
+            .send_count_limit
+            .store(limit.unwrap_or(NO_QUOTA), Ordering::Relaxed);
+    }
+
+    /// The free space, in bytes, under which the server takes nothing new
+    /// (`KEMLOCK_STORAGE_FREE_FLOOR_MIB`); 0 for no floor.
+    pub fn free_floor(&self) -> u64 {
+        self.0.free_floor.load(Ordering::Relaxed)
+    }
+
+    pub fn set_free_floor(&self, bytes: u64) {
+        self.0.free_floor.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether the server's disk was under the floor when last looked at.
+    pub fn storage_low(&self) -> bool {
+        self.0.storage_low.load(Ordering::Relaxed)
+    }
+
+    pub fn set_storage_low(&self, low: bool) {
+        self.0.storage_low.store(low, Ordering::Relaxed);
     }
 
     /// Hands registration the gate that checks and consumes invitation tokens. Set once, at

@@ -32,11 +32,23 @@ export interface ReportSettings {
    * (chain stripping) for spaces known to be chained.
    */
   chainedSpaces: string[];
+  /**
+   * By space id, the head of its chain as a device of this account last saved it, which a device
+   * with no anchor of its own holds a served chain to.
+   */
+  chainHeads: Record<string, ChainHead>;
   /** Keys of the body this version doesn't know. */
   extra: Record<string, unknown>;
 }
 
-const KNOWN = ['id', 'leakCheck', 'listRefresh', 'oldPasswordDays', 'chainedSpaces'];
+/** A chain's head: the record's `seq`, its link, and the chain's epoch. */
+export interface ChainHead {
+  epoch: number;
+  seq: number;
+  link: string;
+}
+
+const KNOWN = ['id', 'leakCheck', 'listRefresh', 'oldPasswordDays', 'chainedSpaces', 'chainHeads'];
 
 export function defaultSettings(id: string): ReportSettings {
   return {
@@ -45,6 +57,7 @@ export function defaultSettings(id: string): ReportSettings {
     listRefresh: { value: false, changedAt: 0, extra: {} },
     oldPasswordDays: { value: DEFAULT_OLD_PASSWORD_DAYS, changedAt: 0, extra: {} },
     chainedSpaces: [],
+    chainHeads: {},
     extra: {},
   };
 }
@@ -88,6 +101,49 @@ function readChainedSpaces(raw: unknown): string[] {
   return [...ids].sort();
 }
 
+const whole = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+function readChainHeads(raw: unknown): Record<string, ChainHead> {
+  if (!isRecord(raw)) return {};
+  const heads: Record<string, ChainHead> = {};
+  for (const [space, head] of Object.entries(raw)) {
+    if (!isRecord(head)) continue;
+    const { epoch, seq, link } = head;
+    if (whole(epoch) && whole(seq) && typeof link === 'string' && link !== '') heads[space] = { epoch, seq, link };
+  }
+  return heads;
+}
+
+/** Whether `a` is the head further on: the higher epoch, then the higher `seq`. */
+const furtherOn = (a: ChainHead, b: ChainHead) =>
+  a.epoch !== b.epoch ? a.epoch > b.epoch : a.seq !== b.seq ? a.seq > b.seq : a.link > b.link;
+
+function mergeChainHeads(a: Record<string, ChainHead>, b: Record<string, ChainHead>): Record<string, ChainHead> {
+  const heads = { ...a };
+  for (const [space, head] of Object.entries(b)) {
+    const had = heads[space];
+    if (!had || furtherOn(head, had)) heads[space] = head;
+  }
+  // In one order, so that two copies give the same body whichever is first.
+  return Object.fromEntries(Object.entries(heads).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+}
+
+/**
+ * The settings with `head` saved for a space: only where it is further on than the one held, unless
+ * it replaces it (a restored server the person accepted, or a fence).
+ */
+export function withChainHead(
+  settings: ReportSettings,
+  spaceId: string,
+  head: ChainHead,
+  replace = false,
+): ReportSettings {
+  const had = settings.chainHeads[spaceId];
+  const same = had?.epoch === head.epoch && had.seq === head.seq && had.link === head.link;
+  if (same || (had && !replace && !furtherOn(head, had))) return settings;
+  return { ...settings, chainHeads: mergeChainHeads({}, { ...settings.chainHeads, [spaceId]: head }) };
+}
+
 /** The settings a body holds; a field it lacks, or can't be read, is at its default. */
 export function readSettings(data: ItemData | null | undefined, id: string): ReportSettings {
   if (!data) return defaultSettings(id);
@@ -97,6 +153,7 @@ export function readSettings(data: ItemData | null | undefined, id: string): Rep
     listRefresh: flag(data['listRefresh']),
     oldPasswordDays: days(data['oldPasswordDays']),
     chainedSpaces: readChainedSpaces(data['chainedSpaces']),
+    chainHeads: readChainHeads(data['chainHeads']),
     extra: without(data, KNOWN),
   };
 }
@@ -114,6 +171,7 @@ export function settingsBody(settings: ReportSettings): ItemData {
     listRefresh: valueJson(settings.listRefresh),
     oldPasswordDays: valueJson(settings.oldPasswordDays),
     ...(settings.chainedSpaces.length > 0 ? { chainedSpaces: settings.chainedSpaces } : {}),
+    ...(Object.keys(settings.chainHeads).length > 0 ? { chainHeads: settings.chainHeads } : {}),
   };
 }
 
@@ -142,6 +200,7 @@ export function mergeSettings(a: ReportSettings, b: ReportSettings): ReportSetti
     listRefresh: pick(a.listRefresh, b.listRefresh, (x, y) => !x && y),
     oldPasswordDays: pick(a.oldPasswordDays, b.oldPasswordDays, (x, y) => x < y),
     chainedSpaces: [...new Set([...a.chainedSpaces, ...b.chainedSpaces])].sort(),
+    chainHeads: mergeChainHeads(a.chainHeads, b.chainHeads),
     extra: { ...earlier.extra, ...later.extra },
   };
 }

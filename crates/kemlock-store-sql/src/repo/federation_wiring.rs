@@ -5,7 +5,8 @@
 
 use super::federation::{lock_meta, replace_peer_in, write_vault};
 use super::privacy::{erase_replica_vault, withdraw_replica_vault};
-use super::users::{insert_account, update_in};
+use super::unkept::settle_unkept;
+use super::users::{insert_account, is_space_copy, release_address, set_aside_address, update_in};
 use crate::convert::{corrupt, from_i64};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
@@ -23,12 +24,17 @@ use crate::tables::passkeys;
 use crate::tables::settings;
 use crate::tables::sso::identities;
 use crate::tables::users;
+use crate::tables::{
+    account_bundles, auth_requests, device_key_copies, email_changes, emergency_access,
+    recovery_kits, refresh_tokens, rotation_previous_keys, rotation_staged_items, space_recovery,
+};
 use kemlock_app::manifests::{ManifestRepo, space_manifest_writer};
 use kemlock_app::ports::{DeviceRepo, Event, StoreError, UserRepo};
 use kemlock_app::spaces::SpaceRepo;
 use kemlock_app::sso::{SignInMethods, SsoSettingsRepo};
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::spaces::MemberState;
+use kemlock_domain::unlock::EmergencyState;
 use kemlock_domain::{
     Attachment, AttachmentId, BlobId, Device, DeviceId, Email, Item, ItemId, Owner, Role, ServerId,
     User, UserId, VersionVector,
@@ -45,8 +51,8 @@ use kemlock_federation::ports::{Peer, ReplicaStore, VaultRepo};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
@@ -93,6 +99,22 @@ impl SqlStore {
         Ok(self.copy_home(user).await?.is_some_and(|home| home != me))
     }
 
+    /// Whether `held`, the server a copy of `user` last came from, speaks as `from` does, the
+    /// home of the account's own vault: it is that server, or was the vault's home.
+    async fn same_authority(
+        &self,
+        user: UserId,
+        held: ServerId,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        Ok(held == from
+            || VaultRepo::get_vault(self, Owner::User(user))
+                .await?
+                .is_some_and(|v| {
+                    v.home == held || v.home_history.iter().any(|(_, was)| *was == held)
+                }))
+    }
+
     /// Whether this server's admin handed the personal vault of `user`, an account that began
     /// here, to `home`: the vault's row says `home` is its home and this server was one before.
     async fn handed_over(&self, user: UserId, home: ServerId) -> Result<bool, StoreError> {
@@ -121,8 +143,11 @@ impl SqlStore {
     ) -> Result<MemberApply, StoreError> {
         let admin = current.is_admin();
         let mut changed = false;
-        // What this server changed since the home last saw it stays.
-        if !admin && account.updated_at >= current.updated_at.unix_timestamp() {
+        // What this server changed since the home last saw it stays. Keys the account has
+        // replaced are followed whatever changed here since, and older ones are never taken back.
+        let forked = other_keys_at_one_version(&current, account);
+        let replaced = account.key_version > current.key_version;
+        if !admin && (replaced || account.updated_at >= current.updated_at.unix_timestamp()) {
             let mut next = current.clone();
             next.name.clone_from(&account.name);
             next.kdf.clone_from(&account.kdf);
@@ -133,6 +158,7 @@ impl SqlStore {
                 .clone_from(&account.sealed_private_keys);
             next.key_version = account.key_version;
             next.updated_at = from_secs(account.updated_at, "a copied account's update time")?;
+            keep_held_keys(&mut next, &current);
             if next.kdf != current.kdf
                 || next.wrapped_root_key != current.wrapped_root_key
                 || next.key_version != current.key_version
@@ -140,9 +166,18 @@ impl SqlStore {
                 next.opaque_record = None;
             }
             if next != current {
-                UserRepo::update(self, &next).await?;
+                let txn = self.writer().begin().await.store()?;
+                lock_meta(&txn).await?;
+                update_in(&txn, &next, self.columns()).await?;
+                if replaced {
+                    keys_were_replaced(&txn, ReplicaStore::server_id(self), &next).await?;
+                }
+                txn.commit().await.store()?;
                 changed = true;
             }
+        }
+        if forked && !admin {
+            note_other_keys(self.writer(), &current).await?;
         }
         let held = DeviceRepo::list(self, account.id).await?;
         let wanted: HashSet<DeviceId> = account.devices.iter().map(|d| d.id).collect();
@@ -178,6 +213,220 @@ impl SqlStore {
             MemberApply::Unchanged
         })
     }
+}
+
+/// Whether `account` carries other keys than `held` under the same version: two servers each
+/// replaced them without hearing of the other.
+fn other_keys_at_one_version(held: &User, account: &MemberAccount) -> bool {
+    account.key_version == held.key_version
+        && !held.public_bundle.is_empty()
+        && account.public_bundle != held.public_bundle
+}
+
+/// Puts the keys of `held` back into `next` when `next` carries an older key version, or other
+/// keys at the same one: what an account's key version names changes only with a higher one.
+fn keep_held_keys(next: &mut User, held: &User) {
+    let same_keys = held.public_bundle.is_empty() || next.public_bundle == held.public_bundle;
+    if next.key_version > held.key_version || (next.key_version == held.key_version && same_keys) {
+        return;
+    }
+    next.kdf.clone_from(&held.kdf);
+    next.opaque_record.clone_from(&held.opaque_record);
+    next.wrapped_root_key.clone_from(&held.wrapped_root_key);
+    next.public_bundle.clone_from(&held.public_bundle);
+    next.bundle_signature.clone_from(&held.bundle_signature);
+    next.sealed_private_keys
+        .clone_from(&held.sealed_private_keys);
+    next.key_version = held.key_version;
+}
+
+/// Notes for the admin that the home of `user`'s vault holds other keys than this server under
+/// the same version, so the ones held here stay until a higher version arrives. Once for each
+/// version held, however often the home says it.
+async fn note_other_keys(db: &impl ConnectionTrait, user: &User) -> Result<(), StoreError> {
+    const ACTION: &str = "federation.account_keys_differ";
+    let target = user.id.0.to_string();
+    let began = account_bundles::Entity::find_by_id((user.id.0, i64::from(user.key_version)))
+        .one(db)
+        .await
+        .store()?
+        .map(|row| row.recorded_at);
+    let noted = events::Entity::find()
+        .filter(events::Column::Action.eq(ACTION))
+        .filter(events::Column::Target.eq(target.as_str()))
+        .filter(events::Column::At.gte(began.unwrap_or(OffsetDateTime::UNIX_EPOCH)))
+        .count(db)
+        .await
+        .store()?;
+    if noted > 0 {
+        return Ok(());
+    }
+    tracing::warn!(user = %user.id.0, "a copied account has other keys under the version held here");
+    events::Entity::insert(events::active_with_ip(
+        Event {
+            actor: None,
+            device: None,
+            action: ACTION,
+            target: Some(target),
+            at: OffsetDateTime::now_utc(),
+        },
+        None,
+    ))
+    .exec(db)
+    .await
+    .store()?;
+    Ok(())
+}
+
+/// What follows here once the keys of `user`, as stored now, were replaced at another server.
+async fn keys_were_replaced(
+    txn: &DatabaseTransaction,
+    me: ServerId,
+    user: &User,
+) -> Result<(), StoreError> {
+    drop_replaced_access(txn, user.id).await?;
+    // When the keys held began here, should the record not say: what is under older ones has a
+    // time to go from.
+    account_bundles::record(
+        txn,
+        user.id.0,
+        i64::from(user.key_version),
+        &user.public_bundle,
+        &user.bundle_signature,
+        OffsetDateTime::now_utc(),
+    )
+    .await?;
+    settle_unkept(txn, me, user.id, user.key_version).await
+}
+
+/// Deletes what this server kept that opens the root key `user` has just replaced on another
+/// server: its own wraps of it (passkeys, Recovery Kit, device copies, emergency and recovery
+/// boxes, a pending change of address, an answered approval) and what an unfinished rotation left
+/// here. Ends every session of the account here too: whoever held one signs in again. A
+/// rotation's own server does the same in the install.
+async fn drop_replaced_access(db: &impl ConnectionTrait, user: UserId) -> Result<(), StoreError> {
+    refresh_tokens::Entity::delete_many()
+        .filter(refresh_tokens::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    users::Entity::update_many()
+        .set(users::ActiveModel {
+            security_stamp: Set(Uuid::new_v4()),
+            // The Secret Key copy is sealed to the keys that were replaced.
+            sealed_secret_key: Set(None),
+            sealed_secret_key_version: Set(None),
+            ..Default::default()
+        })
+        .filter(users::Column::Id.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    let device_ids: Vec<Uuid> = devices::Entity::find()
+        .filter(devices::Column::UserId.eq(user.0))
+        .select_only()
+        .column(devices::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .store()?;
+    if !device_ids.is_empty() {
+        device_key_copies::Entity::delete_many()
+            .filter(device_key_copies::Column::DeviceId.is_in(device_ids))
+            .exec(db)
+            .await
+            .store()?;
+    }
+    recovery_kits::Entity::delete_many()
+        .filter(recovery_kits::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    passkeys::Entity::update_many()
+        .set(passkeys::ActiveModel {
+            prf_wrapped_key: Set(None),
+            prf_key_version: Set(None),
+            prf_wrap_version: Set(None),
+            ..Default::default()
+        })
+        .filter(passkeys::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    // Grants the account made, and grants that name it as the contact: both hold a box the old
+    // keys open, and both wait to be confirmed again.
+    let held = Condition::all()
+        .add(
+            Condition::any()
+                .add(emergency_access::Column::GrantorId.eq(user.0))
+                .add(emergency_access::Column::GranteeId.eq(user.0)),
+        )
+        .add(emergency_access::Column::SealedKey.is_not_null());
+    let grants: Vec<(Uuid, Uuid)> = emergency_access::Entity::find()
+        .filter(held.clone())
+        .select_only()
+        .column(emergency_access::Column::Id)
+        .column(emergency_access::Column::GrantorId)
+        .into_tuple()
+        .all(db)
+        .await
+        .store()?;
+    let now = OffsetDateTime::now_utc();
+    emergency_access::Entity::update_many()
+        .set(emergency_access::ActiveModel {
+            sealed_key: Set(None),
+            state: Set(EmergencyState::Accepted.as_str().to_owned()),
+            recovery_initiated_at: Set(None),
+            updated_at: Set(crate::convert::utc(now)),
+            ..Default::default()
+        })
+        .filter(held)
+        .exec(db)
+        .await
+        .store()?;
+    // Whoever made the grant is the one to confirm it again: their event log says so.
+    for (grant, grantor) in grants {
+        events::Entity::insert(events::active_with_ip(
+            Event {
+                actor: Some(UserId(grantor)),
+                device: None,
+                action: "emergency.confirm_again",
+                target: Some(grant.to_string()),
+                at: now,
+            },
+            None,
+        ))
+        .exec(db)
+        .await
+        .store()?;
+    }
+    space_recovery::Entity::delete_many()
+        .filter(space_recovery::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    email_changes::Entity::delete_many()
+        .filter(email_changes::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    auth_requests::Entity::delete_many()
+        .filter(auth_requests::Column::UserId.eq(user.0))
+        .filter(auth_requests::Column::SealedKey.is_not_null())
+        .exec(db)
+        .await
+        .store()?;
+    rotation_previous_keys::Entity::delete_many()
+        .filter(rotation_previous_keys::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    rotation_staged_items::Entity::delete_many()
+        .filter(rotation_staged_items::Column::UserId.eq(user.0))
+        .exec(db)
+        .await
+        .store()?;
+    Ok(())
 }
 
 /// Adds `addresses` to the ones this server's admin trusts for `peer`.
@@ -1262,11 +1511,55 @@ impl SqlStore {
                 }
             }
         }
-        let user = user_of(account, existing.as_ref())?;
-        if let Some(other) = UserRepo::by_email(self, &user.email).await?
-            && other.id != user.id
+        let mut user = user_of(account, existing.as_ref())?;
+        // The home of the account's own vault speaks over a copy some other server made of it:
+        // what that server said the keys were is not held against the home's.
+        let overrules = match (vault, &copy) {
+            (Owner::User(owner), Some(c)) if owner == account.id => {
+                // `synced_at` is 0 where the marker moved here from a server that made the copy
+                // and was never the vault's home (`write_vault`).
+                c.synced_at == 0 || !self.same_authority(owner, ServerId(c.home), home).await?
+            }
+            _ => false,
+        };
+        let mut forked = false;
+        let replaced = match &existing {
+            Some(current) if overrules => {
+                !current.public_bundle.is_empty() && current.public_bundle != account.public_bundle
+            }
+            Some(current) => {
+                forked = other_keys_at_one_version(current, account);
+                // A server that has not got the account's new keys, a promoted one too, does
+                // not bring the old ones back.
+                keep_held_keys(&mut user, current);
+                account.key_version > current.key_version
+            }
+            None => false,
+        };
+        // The address. A space's record writes none: the account's own server does.
+        if matches!(vault, Owner::Space(_)) || user.email.is_reserved() {
+            user.email = Email::parse(&set_aside_address(user.id.0))
+                .map_err(|_| corrupt("a set-aside address"))?;
+        }
+        // A copy that was set aside for an account here stays set aside.
+        let holder = users::Entity::find()
+            .filter(users::Column::Email.eq(user.email.as_str()))
+            .one(self.writer())
+            .await
+            .store()?;
+        if let Some(holder) = holder
+            && holder.id != user.id.0
         {
-            return Ok(Some(MemberApply::Refused));
+            let own_home = matches!(vault, Owner::User(_));
+            let me = ReplicaStore::server_id(self);
+            if !(own_home && is_space_copy(self.writer(), me, holder.id).await?) {
+                match &existing {
+                    Some(current) if current.email.is_reserved() => {
+                        user.email = current.email.clone();
+                    }
+                    _ => return Ok(Some(MemberApply::Refused)),
+                }
+            }
         }
         // Every time is read before anything is written: a record that can't be stored whole is
         // refused whole.
@@ -1291,7 +1584,7 @@ impl SqlStore {
             .one(&txn)
             .await
             .store()?
-            .map(users::Model::into_domain)
+            .map(|row| row.into_domain(self.columns()))
             .transpose()?;
         let held_copy = replicated_accounts::Entity::find_by_id(account.id.0)
             .one(&txn)
@@ -1302,18 +1595,53 @@ impl SqlStore {
             txn.commit().await.store()?;
             return Ok(None);
         }
+        if matches!(vault, Owner::User(_)) {
+            release_address(&txn, ReplicaStore::server_id(self), &user.email, user.id).await?;
+        }
         match &existing {
             None => {
-                insert_account(&txn, &user).await?;
+                insert_account(&txn, &user, self.columns()).await?;
                 changed = true;
             }
             Some(current) if *current != user => {
-                update_in(&txn, &user).await?;
+                update_in(&txn, &user, self.columns()).await?;
                 changed = true;
             }
             Some(_) => {}
         }
-        record_past_bundles(&txn, account, past).await?;
+        if overrules {
+            // The bundles another server said the account had go with the rest it said.
+            account_bundles::Entity::delete_many()
+                .filter(account_bundles::Column::UserId.eq(account.id.0))
+                .exec(&txn)
+                .await
+                .store()?;
+            account_bundles::record(
+                &txn,
+                account.id.0,
+                i64::from(user.key_version),
+                &user.public_bundle,
+                &user.bundle_signature,
+                user.updated_at,
+            )
+            .await?;
+        }
+        // A bundle above the version held is one another server said, such as a space's home
+        // before the account's own server spoke: it is no part of the account's history.
+        account_bundles::Entity::delete_many()
+            .filter(account_bundles::Column::UserId.eq(account.id.0))
+            .filter(account_bundles::Column::KeyVersion.gt(i64::from(user.key_version)))
+            .exec(&txn)
+            .await
+            .store()?;
+        if replaced {
+            keys_were_replaced(&txn, ReplicaStore::server_id(self), &user).await?;
+        }
+        if forked {
+            note_other_keys(&txn, &user).await?;
+        } else {
+            record_past_bundles(&txn, account, past).await?;
+        }
         if !replicated {
             replicated_accounts::Entity::insert(replicated_accounts::ActiveModel {
                 user_id: Set(account.id.0),
@@ -1392,6 +1720,11 @@ impl SqlStore {
         let Some(account) = UserRepo::by_id(self, user).await? else {
             return Ok(None);
         };
+        // A wrap that didn't open is still sealed under this server's key: it means nothing
+        // elsewhere, so nothing is said of the account. `open` has logged it.
+        if crate::column_seal::is_sealed(&account.wrapped_root_key) {
+            return Ok(None);
+        }
         // A copy carries only so many, and a server may allow an account more: the ones used
         // last go.
         let mut registered = DeviceRepo::list(self, user).await?;
@@ -1525,6 +1858,35 @@ impl BlobSync for SqlStore {
             .transpose()
     }
 
+    async fn attachment_usage(&self, owner: Owner) -> Result<(u64, u64), StoreError> {
+        let (kind, id) = owner_parts(owner);
+        let sizes = attachments::Entity::find()
+            .select_only()
+            .column(attachments::Column::Size)
+            .filter(attachments::Column::OwnerType.eq(kind))
+            .filter(attachments::Column::OwnerId.eq(id))
+            .into_tuple::<i64>()
+            .all(self.reader())
+            .await
+            .store()?;
+        Ok(sizes
+            .iter()
+            .fold((0, 0), |(rows, bytes): (u64, u64), size| {
+                (
+                    rows + 1,
+                    bytes.saturating_add(u64::try_from(*size).unwrap_or(0)),
+                )
+            }))
+    }
+
+    async fn attachments_on_item(&self, item: ItemId) -> Result<u64, StoreError> {
+        attachments::Entity::find()
+            .filter(attachments::Column::ItemId.eq(item.0))
+            .count(self.reader())
+            .await
+            .store()
+    }
+
     async fn add_replicated_attachment(&self, attachment: &Attachment) -> Result<bool, StoreError> {
         let inserted = attachments::Entity::insert(attachments::active(attachment)?)
             .exec(self.writer())
@@ -1633,7 +1995,9 @@ impl VaultErasure for SqlStore {
         has: &VersionVector,
     ) -> Result<Withdrawal, StoreError> {
         let txn = self.writer().begin().await.store()?;
-        match withdraw_replica_vault(&txn, self.origin(), vault, home, epoch, has).await {
+        match withdraw_replica_vault(&txn, self.columns(), self.origin(), vault, home, epoch, has)
+            .await
+        {
             Ok(done) => {
                 txn.commit().await.store()?;
                 Ok(done)
@@ -1649,7 +2013,7 @@ impl VaultErasure for SqlStore {
 
     async fn erase_vault(&self, vault: Owner) -> Result<VaultErased, StoreError> {
         let txn = self.writer().begin().await.store()?;
-        match erase_replica_vault(&txn, self.origin(), vault).await {
+        match erase_replica_vault(&txn, self.columns(), self.origin(), vault).await {
             Ok(erased) => {
                 txn.commit().await.store()?;
                 Ok(erased)

@@ -2,7 +2,8 @@
 // (crates/kemlock-api-kem/src/routes/devices.rs), and the device list
 // (crates/kemlock-api-kem/src/routes/contract.rs). Every shape here is what the server writes.
 import { ApiError } from './errors';
-import type { Api } from './client';
+import { type Api, KEYED_CALL_MS } from './client';
+import type { Proof } from './twoStep';
 import type { DeviceKind, TokenResponse } from './types';
 
 /** An open request from a new device. */
@@ -78,6 +79,8 @@ export interface DeviceEntryDto {
   trusted: boolean;
   /** When the device made that copy; null or absent when it holds none (an older server sends none). */
   trustedSince?: string | null;
+  /** The device that approved this one's sign-in; absent for any other way in. */
+  approvedBy?: string | null;
 }
 
 export interface DeviceListResponse {
@@ -91,11 +94,13 @@ export function createDevicesApi(http: Http) {
     approvals: async (): Promise<PendingApprovalDto[]> =>
       (await http.request<ApprovalListResponse>({ method: 'GET', path: '/kem/v1/devices/approvals' }))
         .approvals,
-    approve: (id: string, sealedKey: string) =>
+    /** `proof` is sent only to a server that takes it (`approval-proof`). */
+    approve: (id: string, sealedKey: string, proof?: Proof) =>
       http.send({
         method: 'POST',
         path: `/kem/v1/devices/approvals/${id}`,
-        body: { decision: 'approve', sealedKey },
+        body: { decision: 'approve', sealedKey, ...(proof === undefined ? {} : { proof }) },
+        timeoutMs: KEYED_CALL_MS,
       }),
     deny: (id: string) =>
       http.send({
@@ -113,7 +118,12 @@ export function createDevicesApi(http: Http) {
       }
     },
     putKeyCopy: (body: KeyCopyRequest) =>
-      http.request<KeyCopyResponse>({ method: 'PUT', path: '/kem/v1/devices/key-copy', body }),
+      http.request<KeyCopyResponse>({
+        method: 'PUT',
+        path: '/kem/v1/devices/key-copy',
+        body,
+        timeoutMs: KEYED_CALL_MS,
+      }),
     deleteKeyCopy: () => http.send({ method: 'DELETE', path: '/kem/v1/devices/key-copy' }),
     /**
      * Stops trusting another device of the account: its copy of the root key goes and its session
@@ -163,6 +173,13 @@ export interface DeviceChallengeResponse {
   challenge: string;
 }
 
+/** The account has a second step: the new device passes it as after a password, before any token. */
+export interface DeviceSecondStep {
+  status: 'two_factor_required';
+  challenge: string;
+  methods?: string[] | null;
+}
+
 /**
  * The new device's side of an approval: no account yet, so each call carries a DPoP proof (mode
  * `proof`) and no token. The server ties the request to the key that signed it, so the poll, the
@@ -191,7 +208,7 @@ export function createNewDeviceApi(http: Pick<Api, 'request'>) {
         body: { requestId },
       }),
     verify: (challenge: string) =>
-      http.request<TokenResponse>({
+      http.request<TokenResponse | DeviceSecondStep>({
         method: 'POST',
         path: '/kem/v1/auth/device/verify',
         mode: 'proof',

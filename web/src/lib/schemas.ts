@@ -2,9 +2,7 @@
 // messages are message ids from src/i18n/en.json; src/ui/fields.tsx translates them.
 import { z } from 'zod';
 
-const email = z.string().trim().min(1, 'error.required').pipe(z.email('error.email'));
-
-export const MASTER_PASSWORD_MIN = 12;
+export const email = z.string().trim().min(1, 'error.required').pipe(z.email('error.email'));
 
 /** Only http and https: an address or a website, never javascript: or data:. */
 const httpUrl = z.url({ protocol: /^https?$/, message: 'error.url' });
@@ -18,27 +16,6 @@ export const setupCodeSchema = z.object({
   code: z.string().refine((v) => /^[0-9A-HJKMNP-TV-Z]{12}$/.test(normaliseSetupCode(v)), 'error.setupCode'),
 });
 export type SetupCodeValues = z.infer<typeof setupCodeSchema>;
-
-export const setupAdminSchema = z
-  .object({
-    name: z.string().trim().min(1, 'error.required').max(100, 'error.tooLong'),
-    email,
-    password: z.string().min(MASTER_PASSWORD_MIN, 'error.passwordShort'),
-    confirm: z.string(),
-  })
-  .refine((v) => v.password === v.confirm, { path: ['confirm'], message: 'error.passwordMismatch' });
-export type SetupAdminValues = z.infer<typeof setupAdminSchema>;
-
-/** An account made by invitation: the password as above, a name only if the person wants one. */
-export const inviteSchema = z
-  .object({
-    name: z.string().trim().max(100, 'error.tooLong'),
-    email,
-    password: z.string().min(MASTER_PASSWORD_MIN, 'error.passwordShort'),
-    confirm: z.string(),
-  })
-  .refine((v) => v.password === v.confirm, { path: ['confirm'], message: 'error.passwordMismatch' });
-export type InviteValues = z.infer<typeof inviteSchema>;
 
 export const emailSchema = z.object({ email });
 export type EmailValues = z.infer<typeof emailSchema>;
@@ -78,6 +55,12 @@ export const serverBasicsSchema = z.object({
 });
 export type ServerBasicsValues = z.infer<typeof serverBasicsSchema>;
 
+/**
+ * What backups can be encrypted to: a Klavidor backup key, as `kemlock-cli backup keygen` prints it
+ * (the prefix and 1600 bytes), or an age public key.
+ */
+export const BACKUP_RECIPIENT = /^(?:age1[a-z0-9]{58}|klavidor1-backup-[A-Za-z0-9_-]{2134})$/;
+
 export const serverBasicsResolverSchema = serverBasicsSchema.superRefine((v, ctx) => {
   if (v.join === 'domains' && v.joinDomains === '') {
     ctx.addIssue({ code: 'custom', path: ['joinDomains'], message: 'error.required' });
@@ -91,7 +74,7 @@ export const serverBasicsResolverSchema = serverBasicsSchema.superRefine((v, ctx
     }
   }
   if (v.backups) {
-    if (!/^age1[a-z0-9]{58}$/.test(v.backupRecipient)) {
+    if (!BACKUP_RECIPIENT.test(v.backupRecipient)) {
       ctx.addIssue({ code: 'custom', path: ['backupRecipient'], message: 'error.ageRecipient' });
     }
     if (!v.serverKeyStored) {

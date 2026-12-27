@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/account';
 import { Button } from '@/ui/Button';
 
 /**
@@ -26,6 +27,15 @@ export const ProofSecretKeyProvider = SecretKeyContext.Provider;
 
 export function useProofSecretKey(): boolean {
   return useContext(SecretKeyContext);
+}
+
+/** The signed-in account's address, by which this browser keeps its Secret Key. */
+const EmailContext = createContext('');
+
+export const ProofEmailProvider = EmailContext.Provider;
+
+export function useProofEmail(): string {
+  return useContext(EmailContext);
 }
 
 /**

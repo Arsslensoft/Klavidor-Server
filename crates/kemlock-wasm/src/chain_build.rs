@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     b64,
-    chain::{MasterPasswordRules, SessionTimeoutRule},
+    chain::{MasterPasswordRules, SessionTimeoutRule, before_own_keys, only_mine},
     error::Error,
     ids,
     item_writes::sign_rewrite,
@@ -234,6 +234,9 @@ pub(crate) enum Change {
 struct RecordOut {
     entry: String,
     signature: String,
+    /// The new key's signature, on a `rekey` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cosignature: Option<String>,
 }
 
 /// A box a request carries for a commitment of record `seq`.
@@ -303,6 +306,11 @@ pub(crate) struct AppendOut {
     /// can be re-written or named held.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rotated: Vec<String>,
+    /// `buildRekey` only: the keys (`space`, `collection:<uuid>`) this account holds that are not
+    /// sealed to its new keys once these records are appended, and that no other confirmed member
+    /// can still open. The previous private keys are kept while there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left: Option<Vec<String>>,
 }
 
 /// What an item of a space holds, opened under the collection key of the version it was sealed with,
@@ -417,13 +425,17 @@ pub(crate) struct Reseal {
 }
 
 /// What a key replacement needs of the server's copy: the live items of the space, and, when the
-/// space key is replaced, every sealed name (they are sealed again under the new key).
+/// space key is replaced, every sealed name (they are sealed again under the new key). `copied`
+/// asks for more than the marked keys: every key made before the chain took this account's current
+/// keys, because a copy of the previous ones may be out.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Replacement {
     items: Vec<ItemIn>,
     #[serde(default)]
     names: Vec<NameIn>,
+    #[serde(default)]
+    copied: bool,
 }
 
 /// A change the verifier refused, with its reason and the `seq` it would have had.
@@ -491,6 +503,8 @@ struct Build<'a> {
     writes: Vec<WriteOut>,
     /// The keys the `keys` record replaces.
     rotated: Vec<String>,
+    /// For a move to the account's new keys: what would be lost with the previous ones.
+    left: Option<Vec<String>>,
 }
 
 fn sorted<T: Ord>(mut list: Vec<T>) -> Vec<T> {
@@ -551,6 +565,7 @@ impl<'a> Build<'a> {
             held: Vec::new(),
             writes: Vec::new(),
             rotated: Vec::new(),
+            left: None,
         }
     }
 
@@ -563,12 +578,24 @@ impl<'a> Build<'a> {
             held: self.held,
             writes: self.writes,
             rotated: self.rotated,
+            left: self.left,
         }
     }
 
     /// Makes, signs and checks the next record with `body`, and keeps the boxes and names that
     /// were made for it. The state moves on only when the verifier accepts it.
     fn push(&mut self, body: Body) -> Result<(), Fail> {
+        let signer = self.sig;
+        self.push_signed(body, signer, None)
+    }
+
+    /// As [`Build::push`], signed by `signer` and, for a `rekey`, cosigned by `cosigner`.
+    fn push_signed(
+        &mut self,
+        body: Body,
+        signer: &SigSigningKey,
+        cosigner: Option<&SigSigningKey>,
+    ) -> Result<(), Fail> {
         let (seq, prev, epoch) = match self.state.head {
             None => (0u64, [0u8; 32], 1u32),
             Some(head) => (head.seq + 1, head.link, self.state.epoch),
@@ -588,11 +615,14 @@ impl<'a> Build<'a> {
             body,
         };
         let entry = record.to_bytes();
-        let signature = sc::sign_record(self.sig, &entry)?;
+        let signature = sc::sign_record(signer, &entry)?;
+        let cosignature = cosigner
+            .map(|key| sc::sign_record(key, &entry))
+            .transpose()?;
         let signed = SignedRecord {
             entry,
             signature,
-            cosignature: None,
+            cosignature,
         };
         let applied = self
             .state
@@ -618,6 +648,7 @@ impl<'a> Build<'a> {
         self.records.push(RecordOut {
             entry: b64::encode(&signed.entry),
             signature: b64::encode(&signed.signature),
+            cosignature: signed.cosignature.as_deref().map(b64::encode),
         });
         Ok(())
     }
@@ -732,6 +763,19 @@ impl<'a> Build<'a> {
         self.push(Body::Seal { seals: commitments })
     }
 
+    /// The keys this account may use that aren't sealed to the keys the chain records for it and
+    /// that no other confirmed member can still open: they are lost with the private keys the
+    /// account had before.
+    fn left_behind(&self) -> Vec<String> {
+        sorted(self.state.keys())
+            .into_iter()
+            .filter(|key| {
+                only_mine(&self.state, key, &self.me) && !self.state.covered(&self.me, key)
+            })
+            .map(|key| key.text())
+            .collect()
+    }
+
     /// The keys a change to a copy of the state makes some member lose.
     fn replace_for(&self, change: impl FnOnce(&mut State)) -> Vec<KeyRef> {
         let mut next = self.state.clone();
@@ -739,8 +783,8 @@ impl<'a> Build<'a> {
         self.state.lost(&next).into_iter().collect()
     }
 
-    /// Replaces the keys the chain marks ("Removal and replacement"): a `keys` record that gives
-    /// each its next version, sealed to the members entitled to it, with every name sealed again
+    /// Replaces the keys the chain marks ("Removal and replacement"), and with `copied` those made
+    /// before this account's current keys too: a `keys` record that gives each its next version, sealed to the members entitled to it, with every name sealed again
     /// when the space key is one of them; then the items of the replaced collections, each sealed
     /// again under a fresh item key and wrapped under the new collection key as the next revision.
     ///
@@ -750,22 +794,47 @@ impl<'a> Build<'a> {
     /// re-wrapped into the new key. A key nobody entitled can use is left marked, and one this
     /// account isn't entitled to, doesn't hold or can't edit is left to someone who does.
     fn replace_marked(&mut self, session: &Session, input: &Replacement) -> Result<(), Fail> {
-        let marked: Vec<KeyRef> = sorted(
+        let admin = matches!(
+            self.state.confirmed(&self.me).map(|member| member.role),
+            Some(Role::Owner | Role::Admin)
+        );
+        let wanted: Vec<KeyRef> = sorted(
             self.state
                 .keys()
                 .into_iter()
-                .filter(|key| self.state.key_marked(key))
+                .filter(|key| {
+                    self.state.key_marked(key)
+                        || (input.copied && before_own_keys(&self.state, key, &self.me))
+                })
                 .collect(),
         );
         let mut fresh: BTreeMap<KeyRef, (u32, SecretKey)> = BTreeMap::new();
         let mut rotate = Vec::new();
-        for key in marked {
+        for key in wanted {
             let entitled = self.state.entitled(&key);
             // A collection's key is replaced by a member entitled to it; the space key's rotation
             // is the record's own check (an Owner or an Admin), so it is tried and answered.
             let mine = entitled.contains(&self.me);
             if entitled.is_empty() || (key != KeyRef::Space && !mine) {
                 continue;
+            }
+            // A replacement for a copy takes on only what the chain lets this account replace: one
+            // key it may not would refuse the whole record.
+            if input.copied {
+                let allowed = match key {
+                    KeyRef::Space => admin,
+                    KeyRef::Collection(id) => {
+                        admin
+                            || self.state.key_marked(&key)
+                            || self
+                                .state
+                                .access(&self.me, &id)
+                                .is_some_and(|rights| rights.manage)
+                    }
+                };
+                if !allowed {
+                    continue;
+                }
             }
             let current = self.state.key_version(&key).ok_or(INVALID)?;
             // Once the new version is in the chain nobody can open an item still under the old
@@ -1288,8 +1357,65 @@ impl Session {
         finish(result.map(|()| build))
     }
 
-    /// Replaces the keys the verified chain marks, with the items of the replaced collections
-    /// sealed again (see [`Build::replace_marked`]). `input` is the server's copy of the space's
+    /// Moves a space to the account's keys after a rotation: a `rekey` to the current bundle,
+    /// signed by the previous `sig` key and cosigned by the current one, when the chain still
+    /// records the previous bundle, then a `seal` of every held key that is awaited, this
+    /// account's own among them. It is safe to run again. The answer's `left` names the keys that
+    /// still need the previous private keys (a marked key is never sealed, and a key this unlock
+    /// didn't open can't be): the space is moved only when it is empty, records or none.
+    pub(crate) fn build_rekey(&self, space: &Id, at: u64) -> Result<Built, Error> {
+        let unlocked = self.unlocked()?;
+        let (kx_private, sig_private) = unlocked.private.as_ref().ok_or(Error::Locked)?;
+        if unlocked.spaces.refused.contains(space) {
+            return Err(Error::Invalid);
+        }
+        let held = unlocked.spaces.chains.get(space).ok_or(Error::Invalid)?;
+        if !held.trusted {
+            return Err(Error::Invalid);
+        }
+        let me = unlocked.account_id;
+        let own = Bundle {
+            account_id: me,
+            key_version: unlocked.key_version,
+            kx1_public: kx_private.public_key()?,
+            sig_public: sig_private.public_key()?,
+        };
+        let recorded = held
+            .state
+            .confirmed(&me)
+            .and_then(|member| member.bundle.clone())
+            .ok_or(Error::Invalid)?;
+        let mut build = Build::new(
+            *space,
+            me,
+            at,
+            sig_private,
+            &unlocked.spaces,
+            held.state.clone(),
+        );
+        let result = (|| -> Result<(), Fail> {
+            if recorded != own {
+                // Only the key the chain records for this account can hand it over.
+                let previous = unlocked.previous.as_ref().ok_or(INVALID)?;
+                if previous.sig.public_key()? != recorded.sig_public {
+                    return Err(INVALID);
+                }
+                let body = Body::Rekey {
+                    bundle: own.to_bytes(),
+                    bundle_signature: own.sign(sig_private)?,
+                };
+                build.push_signed(body, &previous.sig, Some(sig_private))?;
+            }
+            build.seal_held()?;
+            build.left = Some(build.left_behind());
+            Ok(())
+        })();
+        finish(result.map(|()| build))
+    }
+
+    /// Replaces the keys the verified chain marks, or with `copied` those a copy of the previous
+    /// keys could open, with the items of the replaced collections sealed again (see
+    /// [`Build::replace_marked`]). `input` is the server's copy of the space's
     /// live items and, when the space key is replaced, its sealed names. Answers no records when
     /// there is nothing this account can replace.
     pub(crate) fn build_key_replacement(
@@ -1390,6 +1516,7 @@ impl Session {
             held: left,
             writes,
             rotated: Vec::new(),
+            left: None,
         }))
     }
 

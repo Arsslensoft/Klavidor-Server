@@ -20,6 +20,7 @@ use crate::error::AppError;
 use crate::notices::{EmergencyContactRekeyedNotice, KeysRotatedNotice, Notice, Notices};
 use crate::platform::{Platform, random_uuid};
 use crate::ports::{ItemStore, Notifier, StoreError, UserRepo};
+use crate::register::check_secret_key_copy;
 use crate::register::{WRAPPED_ROOT_KEY_LEN, check_bundle_and_signature};
 use kemlock_crypto::private_keys::SEALED_LEN as SEALED_PRIVATE_KEYS_LEN;
 use kemlock_crypto::recovery_kit::{WRAPPED_LEN as KIT_WRAP_LEN, is_kit_id};
@@ -30,8 +31,8 @@ use kemlock_domain::unlock::{
     DeviceKeyCopy, EmergencyState, GrantId, KeyProtection, MAX_WRAPPED_KEY_LEN,
 };
 use kemlock_domain::{
-    ChangeId, DeviceId, Email, ItemError, ItemFormat, ItemId, Owner, PasskeyId, PrfWrap, Revision,
-    SpaceId, User, UserId, WriteSignature,
+    ChangeId, DeviceId, Email, ItemError, ItemFormat, ItemId, KdfParams, Owner, PasskeyId, PrfWrap,
+    Revision, SpaceId, User, UserId, WriteSignature,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -53,6 +54,10 @@ pub const SEND_META_RANGE: std::ops::RangeInclusive<usize> = 28..=16 * 1024;
 
 // ---- what the account holds ----
 
+/// A conflict version as a plan names it: the first 8 bytes of SHA-256 over its origin (16 bytes)
+/// and its sequence number (8 bytes, big-endian).
+pub type ConflictVersion = [u8; 8];
+
 /// Everything of the account that a rotation has to cover, read at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holdings {
@@ -60,6 +65,8 @@ pub struct Holdings {
     pub kit: Option<String>,
     /// The passkeys with a PRF wrap, with their credential ids.
     pub passkeys: Vec<(PasskeyId, Vec<u8>)>,
+    /// Those of them whose wrap has an old version.
+    pub old_passkeys: Vec<PasskeyId>,
     /// The devices with a trusted-device copy.
     pub device_copies: Vec<DeviceId>,
     /// The emergency grants that hold a box, with their state and the contact's account.
@@ -72,10 +79,21 @@ pub struct Holdings {
     pub recovery: Vec<(SpaceId, u64)>,
     /// The Sends, with their kind (0 text, 1 file).
     pub sends: Vec<(SendId, i16)>,
-    /// The live items of the vault, with their revision and format.
+    /// The live items of the vault that are sealed under the account's current keys, with their
+    /// revision and format. One sealed under older keys (written at a server that had not got an
+    /// earlier rotation) can't be opened and is left as it is.
     pub live_items: Vec<(ItemId, Revision, ItemFormat)>,
+    /// How many items of the vault have a conflict version held beside them that the current keys
+    /// open (or a deletion). After a rotation none of those versions could be opened.
+    pub conflicts: u64,
+    /// Names each version behind `conflicts`, in order: see [`ConflictVersion`].
+    pub conflict_versions: Vec<ConflictVersion>,
     /// How many spaces the account is a member of.
     pub spaces: u64,
+    /// The spaces without a chain where the account is a confirmed member, each with whether
+    /// another confirmed owner or admin is there to confirm it again with the new keys. Where
+    /// none is, the person moves the items to a new space first.
+    pub unchained_spaces: Vec<(SpaceId, bool)>,
     /// The previous private keys of an earlier rotation are still kept: its spaces have not all
     /// moved to the keys it made.
     pub previous_keys: bool,
@@ -121,6 +139,25 @@ impl std::fmt::Debug for StagedItem {
 
 // ---- the request ----
 
+/// The password records a rotation installs when the account takes a new Secret Key with the new
+/// vault key, checked as a password change checks them.
+#[derive(Clone)]
+pub struct NewRecords {
+    pub opaque_record: Vec<u8>,
+    pub kdf: KdfParams,
+    pub opaque_epoch: u32,
+}
+
+impl std::fmt::Debug for NewRecords {
+    /// The password record stays out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewRecords")
+            .field("kdf", &self.kdf)
+            .field("opaque_epoch", &self.opaque_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A rotation's install, as a client sends it, decoded.
 #[derive(Clone)]
 pub struct InstallRequest {
@@ -133,6 +170,10 @@ pub struct InstallRequest {
     pub sealed_previous_private_keys: Vec<u8>,
     /// The password wrap of the new root key; present exactly when the account has one.
     pub wrapped_root_key: Option<Vec<u8>>,
+    /// The Secret Key sealed under the new user key, for the person's other devices.
+    pub sealed_secret_key: Option<Vec<u8>>,
+    /// The password records for a new Secret Key; `wrapped_root_key` is then under it.
+    pub new_records: Option<NewRecords>,
     /// The new Recovery Kit: its id and the wrap of the new root key.
     pub kit: Option<(String, Vec<u8>)>,
     pub drop_kit: bool,
@@ -149,6 +190,11 @@ pub struct InstallRequest {
     pub sends: Vec<(SendId, Vec<u8>, Vec<u8>)>,
     /// The client moves the account's spaces to the new keys itself.
     pub spaces_handled: bool,
+    /// The person was told the conflict versions of the vault would be lost, and chose that.
+    pub drop_conflicts: bool,
+    /// The versions they were told of ([`Holdings::conflict_versions`]), where the client says:
+    /// the install drops none but those.
+    pub drop_conflicts_seen: Option<Vec<ConflictVersion>>,
     /// The signed manifest of the vault as the install leaves it, when the client sends it.
     pub manifest: Option<RotationManifest>,
 }
@@ -233,6 +279,9 @@ pub enum RotationError {
     /// `fromVersion` or `toVersion` is not the account's version and the next one.
     #[error("the key version is not the account's")]
     StaleVersion,
+    /// Items have conflict versions that would be lost, and the request doesn't say to drop them.
+    #[error("the vault has conflict versions")]
+    Conflicts,
     /// An earlier rotation's previous keys are still kept for the spaces, and a new one would
     /// replace them: a `rekey` must be signed by the key a space has on record, so they are not
     /// replaced until the spaces have moved (`DELETE .../previous-keys`).
@@ -329,6 +378,15 @@ pub trait RotationStore: Send + Sync {
         rotation: [u8; 16],
         since: OffsetDateTime,
     ) -> impl Future<Output = Result<(Holdings, Vec<(ItemId, Revision)>), StoreError>> + Send;
+
+    /// Each row `rotation` staged for `user` since `since`, as `(item, the length of its
+    /// ciphertext and item key together)`.
+    fn staged_lengths(
+        &self,
+        user: UserId,
+        rotation: [u8; 16],
+        since: OffsetDateTime,
+    ) -> impl Future<Output = Result<Vec<(ItemId, u64)>, StoreError>> + Send;
 
     /// Stages `items` for `rotation`: a row for the same item is replaced; rows of another
     /// rotation, or staged before `since`, are deleted first. Returns how many rows the rotation
@@ -529,6 +587,21 @@ pub fn check_install(
     if holdings.spaces > 0 && holdings.previous_keys {
         return Err(RotationError::SpacesPending);
     }
+    if holdings.conflicts > 0 && !request.drop_conflicts {
+        return Err(RotationError::Conflicts);
+    }
+    // Whoever agreed to lose the versions they were shown loses no other. Some of those may be
+    // gone by now, or all of them.
+    if let Some(seen) = &request.drop_conflicts_seen {
+        let seen: BTreeSet<&ConflictVersion> = seen.iter().collect();
+        if holdings
+            .conflict_versions
+            .iter()
+            .any(|version| !seen.contains(version))
+        {
+            return Err(RotationError::Conflicts);
+        }
+    }
     Ok(())
 }
 
@@ -665,6 +738,21 @@ where
             return Err(RotationError::StaleVersion);
         }
         check_shapes(&account, request)?;
+        if request.new_records.is_some() && account.opaque_record.is_none() {
+            return Err(AppError::Invalid("an account with no password has no records").into());
+        }
+        if let Some(sealed) = &request.sealed_secret_key {
+            check_secret_key_copy(sealed)?;
+            if request.new_records.is_none()
+                && account.opaque_record.is_some()
+                && self.users.resilience(user).await?.secret_key_version == 0
+            {
+                return Err(AppError::Invalid(
+                    "sealedSecretKey goes with an account that has a Secret Key",
+                )
+                .into());
+            }
+        }
         signed_manifest(&account, request, self.env.now())?;
         Ok(account)
     }
@@ -696,6 +784,16 @@ where
         check_install(&install, &holdings, &staged)
     }
 
+    /// How long each staged item is: what an install of `rotation` would leave stored.
+    pub async fn staged_lengths(
+        &self,
+        user: UserId,
+        rotation: [u8; 16],
+    ) -> Result<Vec<(ItemId, u64)>, RotationError> {
+        let since = self.env.now() - STAGING_TTL;
+        Ok(self.store.staged_lengths(user, rotation, since).await?)
+    }
+
     /// Installs the rotation. `actor` is the signed-in device. Returns the account as it is now.
     pub async fn install(
         &self,
@@ -705,7 +803,13 @@ where
         let before = self.check(actor.user, &request).await?;
         let now = self.env.now();
         let manifest = signed_manifest(&before, &request, now)?;
+        let records = request.new_records.clone();
         let after = User {
+            opaque_record: records
+                .as_ref()
+                .map(|records| records.opaque_record.clone())
+                .or_else(|| before.opaque_record.clone()),
+            kdf: records.map_or(before.kdf.clone(), |records| records.kdf),
             public_bundle: request.public_bundle.clone(),
             bundle_signature: request.bundle_signature.clone(),
             sealed_private_keys: request.sealed_private_keys.clone(),
@@ -912,6 +1016,8 @@ mod tests {
 
     fn request() -> InstallRequest {
         InstallRequest {
+            sealed_secret_key: None,
+            new_records: None,
             rotation: [1; 16],
             from_version: 1,
             to_version: 2,
@@ -931,6 +1037,8 @@ mod tests {
             drop_recovery: Vec::new(),
             sends: Vec::new(),
             spaces_handled: false,
+            drop_conflicts: false,
+            drop_conflicts_seen: None,
             manifest: None,
         }
     }
@@ -1265,6 +1373,40 @@ mod tests {
             ..Holdings::default()
         };
         assert_eq!(check_install(&install(r), &idle, &[]), Ok(()));
+    }
+
+    #[test]
+    fn conflict_versions_are_dropped_only_when_the_request_says_so() {
+        let holdings = Holdings {
+            conflicts: 1,
+            ..Holdings::default()
+        };
+        let mut r = request();
+        assert_eq!(
+            check_install(&install(r.clone()), &holdings, &[]),
+            Err(RotationError::Conflicts)
+        );
+        r.drop_conflicts = true;
+        assert_eq!(check_install(&install(r.clone()), &holdings, &[]), Ok(()));
+        // A version held now that the person was not shown.
+        let holdings = Holdings {
+            conflicts: 2,
+            conflict_versions: vec![[1; 8], [2; 8]],
+            ..Holdings::default()
+        };
+        r.drop_conflicts_seen = Some(vec![[1; 8], [3; 8]]);
+        assert_eq!(
+            check_install(&install(r.clone()), &holdings, &[]),
+            Err(RotationError::Conflicts)
+        );
+        // Every one held was shown; one that was shown too is gone meanwhile.
+        r.drop_conflicts_seen = Some(vec![[1; 8], [2; 8], [3; 8]]);
+        assert_eq!(check_install(&install(r.clone()), &holdings, &[]), Ok(()));
+        // All of them are gone.
+        assert_eq!(
+            check_install(&install(r), &Holdings::default(), &[]),
+            Ok(())
+        );
     }
 
     #[test]

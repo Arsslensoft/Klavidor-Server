@@ -8,10 +8,18 @@
 mod common;
 
 use common::{MADE_AT, external, memory, unique_email, user};
-use kemlock_app::admin::AdminUserRepo;
-use kemlock_app::ports::{DeviceRepo, ServerInfo, UserRepo};
+use kemlock_app::admin::{AdminEventRepo, AdminUserRepo, EventFilter};
+use kemlock_app::emergency::EmergencyRepo;
+use kemlock_app::ports::{DeviceRepo, FirstCopy, ServerInfo, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
-use kemlock_domain::{Device, DeviceId, DeviceKind, Owner, ServerId, SpaceId, User, UserId};
+use kemlock_app::recovery_kit::RecoveryKitRepo;
+use kemlock_domain::unlock::{
+    EmergencyGrant, EmergencyKind, EmergencyState, GrantId, SEALED_BOX_OVERHEAD,
+};
+use kemlock_domain::{
+    Device, DeviceId, DeviceKind, Email, Owner, RecoveryKit, SecretKeyCopy, ServerId, SpaceId,
+    User, UserId,
+};
 use kemlock_federation::extra::{
     AccountStanding, FedAdminRepo, MemberApply, MemberStore, OfferWrite, StoredOffer, VaultErasure,
 };
@@ -710,7 +718,408 @@ async fn the_word_of_its_home_ends_a_copys_way_back(store: &SqlStore) {
     }
 }
 
+/// A copy follows an account to newer keys, drops what this server kept that opens the old
+/// ones, and takes no older keys back from a server that has not got the new ones.
+async fn a_copy_never_goes_back_to_replaced_keys(store: &SqlStore) {
+    let home = ServerId::random();
+    let behind = ServerId::random();
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    let me = ServerInfo::server_id(store);
+    store
+        .put_vault(&VaultFederation::federated(vault, home, vec![me, behind]))
+        .await
+        .expect("settings");
+    let old = copy_of(id, &unique_email("rotated"));
+    store
+        .apply_member_account(vault, home, &old)
+        .await
+        .expect("the copy");
+    let kit = RecoveryKit {
+        kit_id: "AAAAAAAA".to_owned(),
+        wrapped_key: vec![1; 92],
+        key_version: 1,
+        created_at: MADE_AT,
+    };
+    store.insert_recovery_kit(id, &kit).await.expect("a kit");
+    let secret_key = SecretKeyCopy {
+        sealed: vec![5; 60],
+        key_version: 1,
+    };
+    assert_eq!(
+        store.set_first_sealed_secret_key(id, &secret_key).await,
+        Ok(FirstCopy::Stored)
+    );
+    // An account of this server made it its emergency contact.
+    let grantor = user(&unique_email("grantor"));
+    UserRepo::insert(store, &grantor)
+        .await
+        .expect("insert user");
+    let mut grant = EmergencyGrant::invite(
+        GrantId::random(),
+        grantor.id,
+        Email::parse(&old.email).expect("an address"),
+        EmergencyKind::View,
+        7,
+        MADE_AT,
+    )
+    .expect("a grant");
+    grant.accept(id, MADE_AT).expect("accepted");
+    grant
+        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64], MADE_AT)
+        .expect("confirmed");
+    EmergencyRepo::insert_grant(store, &grant)
+        .await
+        .expect("grant");
+
+    let before = found(store, id).await.expect("the account").security_stamp;
+    let mut new = old.clone();
+    new.key_version = 2;
+    new.public_bundle = vec![6; 5000];
+    new.wrapped_root_key = vec![8; 100];
+    new.updated_at += 1;
+    assert_eq!(
+        store.apply_member_account(vault, home, &new).await,
+        Ok(MemberApply::Applied)
+    );
+    assert_eq!(store.recovery_kit(id).await, Ok(None));
+    assert_eq!(store.sealed_secret_key(id).await, Ok(None));
+    // Every session here is over too.
+    let after = found(store, id).await.expect("the account").security_stamp;
+    assert_ne!(after, before);
+    // The box sealed to the old keys is gone, and the grant waits to be confirmed again.
+    let reset = EmergencyRepo::grant(store, grant.id)
+        .await
+        .expect("read")
+        .expect("the grant");
+    assert_eq!(reset.state, EmergencyState::Accepted);
+    assert_eq!(reset.sealed_key, None);
+    assert!(reset.updated_at > grant.updated_at);
+
+    // The other server is made the home before it got them.
+    let mut promoted = VaultFederation::federated(vault, behind, vec![me]);
+    promoted.epoch = 2;
+    promoted.home_history = vec![(1, home)];
+    store.put_vault(&promoted).await.expect("settings");
+    let mut stale = old.clone();
+    stale.updated_at += 2;
+    store
+        .apply_member_account(vault, behind, &stale)
+        .await
+        .expect("applied for the rest of it");
+    let held = found(store, id).await.expect("the account");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(held.wrapped_root_key, vec![8; 100]);
+
+    // It replaces the keys itself, without having seen the others: the ones held stay until a
+    // higher version arrives, and nothing made for them goes.
+    let kit = RecoveryKit {
+        key_version: 2,
+        ..kit
+    };
+    store.insert_recovery_kit(id, &kit).await.expect("a kit");
+    let mut fork = new.clone();
+    fork.public_bundle = vec![7; 5000];
+    fork.wrapped_root_key = vec![7; 100];
+    fork.updated_at += 3;
+    store
+        .apply_member_account(vault, behind, &fork)
+        .await
+        .expect("applied for the rest of it");
+    let held = found(store, id).await.expect("the account");
+    assert_eq!(held.public_bundle, vec![6; 5000]);
+    assert_eq!(held.wrapped_root_key, vec![8; 100]);
+    assert_eq!(store.recovery_kit(id).await, Ok(Some(kit)));
+
+    fork.key_version = 3;
+    fork.updated_at += 1;
+    assert_eq!(
+        store.apply_member_account(vault, behind, &fork).await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, id).await.expect("the account");
+    assert_eq!(held.wrapped_root_key, vec![7; 100]);
+    assert_eq!(store.recovery_kit(id).await, Ok(None));
+}
+
+/// What a space's home says an account's keys are is not held against the account's own home.
+async fn the_accounts_own_home_replaces_a_space_copy(store: &SqlStore) {
+    let space_home = ServerId::random();
+    let its_home = ServerId::random();
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    let mut said = copy_of(id, &unique_email("said"));
+    said.public_bundle = vec![9; 5000];
+    said.wrapped_root_key = vec![9; 100];
+    said.key_version = 9;
+    store
+        .apply_member_account(a_space(), space_home, &said)
+        .await
+        .expect("the copy");
+    let kit = RecoveryKit {
+        kit_id: "BBBBBBBB".to_owned(),
+        wrapped_key: vec![1; 92],
+        key_version: 9,
+        created_at: MADE_AT,
+    };
+    store.insert_recovery_kit(id, &kit).await.expect("a kit");
+
+    accept(store, vault, its_home).await;
+    let real = copy_of(id, &unique_email("real"));
+    assert_eq!(
+        store.apply_member_account(vault, its_home, &real).await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, id).await.expect("the account");
+    assert_eq!(held.key_version, real.key_version);
+    assert_eq!(held.public_bundle, real.public_bundle);
+    assert_eq!(held.wrapped_root_key, real.wrapped_root_key);
+    assert_eq!(held.email.as_str(), real.email);
+    assert_eq!(store.recovery_kit(id).await, Ok(None));
+    assert_eq!(UserRepo::bundle_at(store, id, 9).await, Ok(None));
+}
+
+/// A space's copy, a home that never spoke, this server taking over and another after it: what was
+/// held against no home while the first had not spoken stands against the last one.
+async fn a_server_that_was_the_home_keeps_its_keys_from_a_later_one(store: &SqlStore) {
+    let space_home = ServerId::random();
+    let silent = ServerId::random();
+    let next = ServerId::random();
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    let me = ServerInfo::server_id(store);
+    let old = copy_of(id, &unique_email("round"));
+    store
+        .apply_member_account(a_space(), space_home, &old)
+        .await
+        .expect("the copy");
+    accept(store, vault, silent).await;
+
+    let mut promoted = VaultFederation::federated(vault, me, Vec::new());
+    promoted.epoch = 2;
+    promoted.home_history = vec![(1, silent)];
+    store.put_vault(&promoted).await.expect("settings");
+    let mut changed = found(store, id).await.expect("the account");
+    changed.key_version = 2;
+    changed.public_bundle = vec![6; 5000];
+    changed.wrapped_root_key = vec![8; 100];
+    UserRepo::update(store, &changed).await.expect("new keys");
+
+    let mut moved = VaultFederation::federated(vault, next, vec![me]);
+    moved.epoch = 3;
+    moved.home_history = vec![(1, silent), (2, me)];
+    store.put_vault(&moved).await.expect("settings");
+    let mut stale = old.clone();
+    stale.updated_at += 1;
+    store
+        .apply_member_account(vault, next, &stale)
+        .await
+        .expect("applied for the rest of it");
+    let held = found(store, id).await.expect("the account");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(held.public_bundle, vec![6; 5000]);
+    assert_eq!(held.wrapped_root_key, vec![8; 100]);
+}
+
+async fn a_copy_made_through_a_space_holds_no_address(store: &SqlStore) {
+    let home = ServerId::random();
+    let email = unique_email("claimed");
+    let taker = copy_of(UserId::random(), &email);
+    assert_eq!(
+        store.apply_member_account(a_space(), home, &taker).await,
+        Ok(MemberApply::Applied)
+    );
+    let address = Email::parse(&email).expect("an address");
+    assert_eq!(UserRepo::by_email(store, &address).await, Ok(None));
+    let aside = found(store, taker.id).await.expect("the copy").email;
+    assert!(aside.is_reserved());
+    // Claiming another account's set-aside address takes nothing from it.
+    let later = UserId::random();
+    let claim = copy_of(
+        UserId::random(),
+        &format!("{}@shared-space-copy.invalid", later.0.simple()),
+    );
+    store
+        .apply_member_account(a_space(), home, &claim)
+        .await
+        .expect("the copy");
+    let real = copy_of(later, &unique_email("later"));
+    assert_eq!(
+        store.apply_member_account(a_space(), home, &real).await,
+        Ok(MemberApply::Applied)
+    );
+    // And no account of this server is given one.
+    let mut squatter = user(&unique_email("squatter"));
+    squatter.email = Email::parse(&format!(
+        "{}@shared-space-copy.invalid",
+        UserId::random().0.simple()
+    ))
+    .expect("an address");
+    assert_eq!(
+        UserRepo::insert(store, &squatter).await,
+        Err(StoreError::Duplicate)
+    );
+
+    // The person the address belongs to signs up here.
+    let local = user(&email);
+    UserRepo::insert(store, &local).await.expect("account");
+    let holder = UserRepo::by_email(store, &address).await.expect("read");
+    assert_eq!(holder.map(|u| u.id), Some(local.id));
+    // The copy still arrives whole, whatever address it claims.
+    let second = copy_of(UserId::random(), &email);
+    assert_eq!(
+        store.apply_member_account(a_space(), home, &second).await,
+        Ok(MemberApply::Applied)
+    );
+
+    // An account's own server takes its address back from a copy a space brought.
+    let own = unique_email("own");
+    let squatter = copy_of(UserId::random(), &own);
+    store
+        .apply_member_account(a_space(), home, &squatter)
+        .await
+        .expect("the copy");
+    let real = copy_of(UserId::random(), &own);
+    let its_home = ServerId::random();
+    accept(store, Owner::User(real.id), its_home).await;
+    assert_eq!(
+        store
+            .apply_member_account(Owner::User(real.id), its_home, &real)
+            .await,
+        Ok(MemberApply::Applied)
+    );
+    let own = Email::parse(&own).expect("an address");
+    let holder = UserRepo::by_email(store, &own).await.expect("read");
+    assert_eq!(holder.map(|u| u.id), Some(real.id));
+}
+
+/// What 0.5.2 stored for copies made through a space: the addresses their home claimed, real ones
+/// and another account's set-aside one.
+async fn addresses_an_older_version_stored_are_set_aside_at_start(store: &SqlStore) {
+    let home = ServerId::random();
+    let ids = [UserId::random(), UserId::random(), UserId::random()];
+    for id in ids {
+        let copy = copy_of(id, &unique_email("older"));
+        store
+            .apply_member_account(a_space(), home, &copy)
+            .await
+            .expect("the copy");
+    }
+    // A copy of an account's own vault, which holds the address its server gave it.
+    let own = copy_of(UserId::random(), &unique_email("replica"));
+    let its_home = ServerId::random();
+    accept(store, Owner::User(own.id), its_home).await;
+    store
+        .apply_member_account(Owner::User(own.id), its_home, &own)
+        .await
+        .expect("the replica");
+    let victim = unique_email("claimed-then");
+    let claimed = [
+        victim.clone(),
+        format!("{}@shared-space-copy.invalid", ids[2].0.simple()),
+        format!("{}@shared-space-copy.invalid", ids[1].0.simple()),
+    ];
+    // The second and third hold each other's: the third is written out of the way first.
+    let mut third = found(store, ids[2]).await.expect("the copy");
+    third.email = Email::parse(&unique_email("aside")).expect("an address");
+    UserRepo::update(store, &third).await.expect("as it was");
+    for (id, address) in ids.iter().zip(&claimed) {
+        let mut held = found(store, *id).await.expect("the copy");
+        held.email = Email::parse(address).expect("an address");
+        UserRepo::update(store, &held).await.expect("as it was");
+    }
+
+    store
+        .set_aside_space_copy_addresses()
+        .await
+        .expect("set aside");
+    for id in ids {
+        let email = found(store, id).await.expect("the copy").email;
+        assert_eq!(
+            email.as_str(),
+            format!("{}@shared-space-copy.invalid", id.0.simple())
+        );
+    }
+    let replica = found(store, own.id).await.expect("the replica");
+    assert_eq!(replica.email.as_str(), own.email);
+    // The person the address belongs to signs up here.
+    UserRepo::insert(store, &user(&victim))
+        .await
+        .expect("account");
+    // Run again, it changes nothing.
+    assert_eq!(store.set_aside_space_copy_addresses().await, Ok(0));
+}
+
+async fn a_space_copy_set_aside_is_still_followed(store: &SqlStore) {
+    let home = ServerId::random();
+    let space = a_space();
+    let email = unique_email("followed");
+    let mut copy = copy_of(UserId::random(), &email);
+    store
+        .apply_member_account(space, home, &copy)
+        .await
+        .expect("the copy");
+    UserRepo::insert(store, &user(&email))
+        .await
+        .expect("account");
+    copy.name = Some("Renamed".to_owned());
+    assert_eq!(
+        store.apply_member_account(space, home, &copy).await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, copy.id).await.expect("the copy");
+    assert_eq!(held.name.as_deref(), Some("Renamed"));
+    assert_ne!(held.email.as_str(), email);
+    // Its own server can't take the address from an account here either: it stays set aside.
+    let its_home = ServerId::random();
+    accept(store, Owner::User(copy.id), its_home).await;
+    copy.name = Some("Renamed at home".to_owned());
+    assert_eq!(
+        store
+            .apply_member_account(Owner::User(copy.id), its_home, &copy)
+            .await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, copy.id).await.expect("the copy");
+    assert_eq!(held.name.as_deref(), Some("Renamed at home"));
+    assert!(held.email.is_reserved());
+}
+
+async fn other_keys_at_one_version_are_noted_once(store: &SqlStore) {
+    let home = ServerId::random();
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    accept(store, vault, home).await;
+    let mut copy = copy_of(id, &unique_email("forked"));
+    store
+        .apply_member_account(vault, home, &copy)
+        .await
+        .expect("the copy");
+
+    copy.public_bundle = vec![7; copy.public_bundle.len()];
+    copy.updated_at += 1;
+    for _ in 0..3 {
+        store
+            .apply_member_account(vault, home, &copy)
+            .await
+            .expect("said again");
+    }
+    let filter = EventFilter {
+        action: Some("federation.account_keys_differ".to_owned()),
+        target: Some(id.0.to_string()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+}
+
 async fn run_all(store: &SqlStore) {
+    other_keys_at_one_version_are_noted_once(store).await;
+    a_copy_made_through_a_space_holds_no_address(store).await;
+    a_space_copy_set_aside_is_still_followed(store).await;
+    addresses_an_older_version_stored_are_set_aside_at_start(store).await;
     an_inherited_account_makes_a_copy_that_its_own_server_can_take_back(store).await;
     only_a_real_removal_is_recorded_as_a_sign_out(store).await;
     a_space_home_takes_devices_only_on_the_word_of_the_copys_server(store).await;
@@ -725,6 +1134,9 @@ async fn run_all(store: &SqlStore) {
     a_copy_an_admin_erased_comes_back_with_its_own_vault(store).await;
     the_word_of_its_home_ends_a_copys_way_back(store).await;
     the_mark_of_the_replayed_records_is_kept(store).await;
+    a_copy_never_goes_back_to_replaced_keys(store).await;
+    the_accounts_own_home_replaces_a_space_copy(store).await;
+    a_server_that_was_the_home_keeps_its_keys_from_a_later_one(store).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

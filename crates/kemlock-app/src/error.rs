@@ -32,6 +32,10 @@ pub enum AppError {
     /// allowed yet: it gets no password, passkey or single sign-on.
     #[error("an admin has not allowed this account yet")]
     AwaitsAdmin,
+    /// A write to the account's keys or sign-in is still running: what would be answered now may
+    /// not be so a moment later. Nothing is known, and the same ask can be made again.
+    #[error("a write to the account's keys is still running")]
+    AccountBusy,
     /// Browser web-vault sessions (`KemlockWeb`) are disabled for this server or account.
     #[error("web vault access is disabled")]
     WebVaultDisabled,
@@ -54,6 +58,12 @@ pub enum AppError {
     SsoRequired { space: SpaceId },
     #[error("not found")]
     NotFound,
+    /// A passkey's wrap of the root key in a version no longer stored.
+    #[error("the passkey's copy of the vault key has an old version")]
+    PrfWrapVersion,
+    /// A new account, or a first password, without a client Secret Key.
+    #[error("a Secret Key is required")]
+    SecretKeyRequired,
     /// A write over a revision the writer hadn't seen.
     #[error("item {item} changed: stored revision is {current:?}")]
     Conflict {
@@ -72,6 +82,9 @@ pub enum AppError {
     /// identity with no way to sign in.
     #[error("cannot remove the account's last way to sign in")]
     LastWayIn,
+    /// Turning signed writes on while live items carry no signature: a device signs them first.
+    #[error("{count} items have no signature")]
+    UnsignedItems { count: u64 },
     #[error("already exists")]
     Duplicate,
     /// A write of an item whose id another owner holds: `already-exists`, naming the id the
@@ -104,9 +117,14 @@ impl From<StoreError> for AppError {
             StoreError::StaleKeyVersion { current } => AppError::StaleKeyVersion { current },
             StoreError::EmailChangeStale => AppError::EmailChangeStale,
             StoreError::LastWayIn => AppError::LastWayIn,
+            // Met by a second step whose sign-in was removed: it starts again, and is told there.
+            StoreError::SignInRemoved => AppError::ChallengeExpired,
             StoreError::PasswordlessNotReady => AppError::Invalid(
                 "removing the master password requires at least 2 PRF passkeys and a current Recovery Kit",
             ),
+            StoreError::SignatureRequired { item } => {
+                AppError::from_item(item, ItemError::SignatureRequired)
+            }
             StoreError::Space(rule) => AppError::from(crate::spaces::SpacesError::Rule(rule)),
             StoreError::Backend(message) => AppError::Store(message),
         }

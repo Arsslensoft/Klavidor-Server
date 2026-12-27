@@ -116,7 +116,7 @@ pub async fn settle(
 }
 
 /// Writes `bytes` to `path` in one step, readable by its owner only.
-fn write_over(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_over(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = std::path::PathBuf::from(temporary);

@@ -39,9 +39,9 @@ const SERVER_ACTIONS = [
   'device.approval_approved', 'device.approval_denied', 'device.sign_out',
   'emergency.accept', 'emergency.approve', 'emergency.approve_due', 'emergency.confirm',
   'emergency.initiate', 'emergency.invite', 'emergency.read_file', 'emergency.read_items',
-  'emergency.reject', 'emergency.release',
+  'emergency.reject', 'emergency.release', 'emergency.confirm_again',
   'emergency.revoke',
-  'federation.erasure_forwarded', 'federation.vault_erased', 'federation.waiting_cancelled',
+  'federation.account_keys_differ', 'federation.erasure_forwarded', 'federation.vault_erased', 'federation.waiting_cancelled',
   'federation.waiting_resumed',
   'incident.export',
   'item.batch', 'item.delete', 'item.put',
@@ -54,6 +54,7 @@ const SERVER_ACTIONS = [
   'space.member.remove', 'space.member.restore', 'space.member.revoke', 'space.member.role',
   'space.member.sso-invite', 'space.policies.update', 'space.recovery.enrol', 'space.recovery.read',
   'space.recovery.withdraw',
+  'vault.change_not_kept',
 ];
 
 describe('eventText', () => {

@@ -46,8 +46,9 @@ fn invalid(why: &'static str) -> SpacesError {
 }
 
 impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> ResealKeys<R, V, C, K> {
-    /// Replaces the boxes of the listed members. Only an owner or admin may, for a space with no
-    /// chain whose keys aren't waiting for a replacement. Returns how many members got new boxes.
+    /// Replaces the boxes of the listed members. Only an owner or admin may, and only an owner for
+    /// an owner, in a space with no chain whose keys aren't waiting for a replacement. Returns how
+    /// many members got new boxes.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -79,6 +80,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> ResealKeys<R, V, C,
                 .member(member.user)
                 .filter(|m| m.state == MemberState::Confirmed)
                 .ok_or(invalid("only confirmed members are sealed keys again"))?;
+            if row.role == SpaceRole::Owner && me.role != SpaceRole::Owner {
+                return Err(SpaceError::Forbidden("only an owner changes an owner").into());
+            }
             check_sealed_key(&member.sealed_space_key)?;
             let space_key_by = check_box(
                 &self.boxes,

@@ -64,6 +64,7 @@ async fn round_trip(store: &SqlStore) {
     let owner = owner(store).await;
     let mut with_password = note(owner);
     with_password.password = Some(SendPassword {
+        format: Default::default(),
         salt: vec![4; 32],
         hash: vec![5; 32],
     });
@@ -138,6 +139,7 @@ async fn an_update_writes_what_an_owner_may_change_and_nothing_else(store: &SqlS
     changed.meta = vec![9; 20];
     changed.payload = vec![8; 33];
     changed.password = Some(SendPassword {
+        format: Default::default(),
         salt: vec![1; 32],
         hash: vec![2; 32],
     });
@@ -440,7 +442,40 @@ async fn racing_file_sends_cannot_exceed_the_quota(store: &SqlStore) {
     );
 }
 
+/// Reading by ids and summing sizes agree with reading every Send.
+async fn a_list_read_in_pieces_is_the_same_list(store: &SqlStore) {
+    let sam = owner(store).await;
+    let ann = owner(store).await;
+    let sends = [note(sam), file_send(sam, true), file_send(sam, false)];
+    let theirs = note(ann);
+    for send in sends.iter().chain([&theirs]) {
+        SendRepo::add_send(store, send).await.expect("stored");
+    }
+    let listed = SendRepo::sends_of(store, sam).await.expect("listed");
+    let ids: Vec<SendId> = listed.iter().map(|s| s.id).collect();
+    assert_eq!(SendRepo::send_ids_of(store, sam).await, Ok(ids.clone()));
+    assert_eq!(SendRepo::sends_by_ids(store, sam, &ids).await, Ok(listed));
+    assert_eq!(
+        SendRepo::sends_by_ids(store, sam, &[theirs.id]).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(SendRepo::file_send_total(store, sam).await, Ok(2 * 65_680));
+
+    let first = SendRepo::send_ids_after(store, sam, None, 2)
+        .await
+        .expect("ids");
+    let rest = SendRepo::send_ids_after(store, sam, first.last().copied(), 2)
+        .await
+        .expect("ids");
+    let mut paged = [first, rest].concat();
+    assert_eq!(paged.len(), 3);
+    paged.sort_by_key(|id| id.0);
+    paged.dedup();
+    assert_eq!(paged.len(), 3);
+}
+
 async fn run_all(store: &SqlStore) {
+    a_list_read_in_pieces_is_the_same_list(store).await;
     round_trip(store).await;
     ids_and_owners_are_checked(store).await;
     lists_are_the_owners_newest_first(store).await;

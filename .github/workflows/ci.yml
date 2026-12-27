@@ -370,6 +370,8 @@ jobs:
         with:
           persist-credentials: false
       - run: tools/check-versions.sh
+      # The guard that decides whether a dependency update merges by itself (offline)
+      - run: node --test .github/scripts/dependency-guard/guard.test.mjs .github/scripts/repo-settings.test.mjs
 
   ci-ok:
     # The one check branch protection requires: it passes only when every job above passed.

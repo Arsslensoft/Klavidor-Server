@@ -13,9 +13,10 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::Next;
 use axum::response::Response;
+use kemlock_api_kem::background::Work;
 use kemlock_api_kem::ratelimit::{Proxy, client_ip, joined_header};
 use kemlock_app::privacy::ClientAddr;
-use kemlock_store_sql::with_request_ip;
+use kemlock_store_sql::{request_ip, with_request_ip};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -66,6 +67,12 @@ pub async fn settle_client_address(
     with_request_ip(ip, next.run(request)).await
 }
 
+/// The client's address goes with the part of a request that runs on a task of its own, so its
+/// events carry it too ([`Background::carry`](kemlock_api_kem::background::Background::carry)).
+pub fn carry_request_ip(work: Work) -> Work {
+    Box::pin(with_request_ip(request_ip(), work))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,7 +84,7 @@ mod tests {
     use kemlock_app::ports::{Event, EventLog};
     use kemlock_app::privacy::PrivacyLog;
     use kemlock_domain::UserId;
-    use kemlock_store_sql::{SqlStore, request_ip};
+    use kemlock_store_sql::SqlStore;
     use time::macros::datetime;
     use tower::ServiceExt;
 
@@ -173,6 +180,19 @@ mod tests {
         }
         let response = app.oneshot(request).await.expect("the router answers");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn the_address_goes_with_work_that_leaves_the_request() {
+        let background = kemlock_api_kem::background::Background::default();
+        background.carry(carry_request_ip);
+        let seen = with_request_ip(Some(ip("203.0.113.9")), async {
+            background
+                .finish_for_request("work", async { Ok::<_, String>(request_ip()) })
+                .await
+        })
+        .await;
+        assert_eq!(seen, Some(Ok(Some(ip("203.0.113.9")))));
     }
 
     #[tokio::test]

@@ -275,6 +275,7 @@
     visibility: hidden;
   }
   .kit-sheet {
+    visibility: visible;
     position: absolute;
     inset: 0 auto auto 0;
     width: 100%;

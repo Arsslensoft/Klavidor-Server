@@ -99,9 +99,10 @@ impl ProfileRepo for ResilienceRepos {
         before: &User,
         after: &User,
         resilience: UserResilience,
+        copy: &kemlock_domain::CopyChange,
     ) -> Result<bool, StoreError> {
         self.profile
-            .replace_credentials_and_resilience(before, after, resilience)
+            .replace_credentials_and_resilience(before, after, resilience, copy)
             .await
     }
     async fn rekey_credentials(
@@ -373,8 +374,7 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
     let rig = rig();
     let client = rig.client();
 
-    // 1. Unknown address prelogin mirrors the server's default_sk (0 when require_2skd = false,
-    //    1 when require_2skd = true) so prelogin never leaks account existence!
+    // 1. Prelogin answers every address alike, whatever the account or the server's policy.
     let pre_unknown = client
         .post(
             "/kem/v1/auth/prelogin",
@@ -393,8 +393,8 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
         .await;
     assert_eq!(pre_v1.json()["secretKeyVersion"], 0);
 
-    // 3. Enforce require_2skd: unknown prelogin now reports secretKeyVersion = 1, and v1
-    //    registration (secretKeyVersion = 0) is rejected.
+    // 3. Enforce require_2skd: prelogin answers as before, and v1 registration
+    //    (secretKeyVersion = 0) is rejected.
     rig.app.api.live.set_require_2skd(true);
     let pre_unknown_strict = client
         .post(
@@ -402,7 +402,7 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
             json!({"email": "ghost@example.org"}),
         )
         .await;
-    assert_eq!(pre_unknown_strict.json()["secretKeyVersion"], 1);
+    assert_eq!(pre_unknown_strict.json()["secretKeyVersion"], 0);
     let (reg_state_v1, reg_req_v1) =
         kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("reg start");
     let start_v1 = client
@@ -438,11 +438,15 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
         )
         .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.json()["type"],
+        "urn:kemlock:problem:secret-key-required"
+    );
 
     // 4. Register a real v2 (2SKD) account with sk1 + auth_secret_v2 + seal_v2.
     let sk = ClientSecretKey::generate();
     let salt = [4u8; 16];
-    let auth_sec = auth_secret_v2(&PASSWORD, sk.as_bytes(), &salt).expect("auth v2");
+    let auth_sec: [u8; 32] = *auth_secret_v2(&PASSWORD, sk.as_bytes(), &salt).expect("auth v2");
     let (reg_state, reg_req) =
         kemlock_crypto::opaque::client_registration_start(&auth_sec).expect("reg start");
     let started = client
@@ -484,7 +488,7 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
                 "publicBundle": b64(&bundle),
                 "bundleSignature": b64(&sig),
                 "sealedPrivateKeys": b64(&[0xcc; 64]),
-                "secretKeyVersion": 1,
+                "secretKeyVersion": 2,
             }),
         )
         .await;
@@ -495,12 +499,13 @@ async fn v2_signup_prelogin_anti_enumeration_and_require_2skd() {
         finished.json()
     );
 
-    // Prelogin reports secretKeyVersion = 1.
+    // Prelogin does not say that the account has a Secret Key: it answers like any other.
     let pre_ada = client
         .post("/kem/v1/auth/prelogin", json!({"email": "ada@example.org"}))
         .await
         .json();
-    assert_eq!(pre_ada["secretKeyVersion"], 1);
+    assert_eq!(pre_ada["secretKeyVersion"], 0);
+    assert_eq!(pre_ada["authProtocolVersion"], 1);
 
     // Bare master key without Secret Key cannot complete OPAQUE login!
     let wrong = rig
@@ -552,7 +557,8 @@ async fn password_change_upgrades_v1_to_v2_and_refuses_downgrade() {
     // Upgrade v1 -> v2 via PUT /kem/v1/account/password with secretKeyVersion = 1.
     let sk = ClientSecretKey::generate();
     let new_salt = [5u8; 16];
-    let new_auth = auth_secret_v2(&[7u8; 32], sk.as_bytes(), &new_salt).expect("auth v2");
+    let new_auth: [u8; 32] =
+        *auth_secret_v2(&[7u8; 32], sk.as_bytes(), &new_salt).expect("auth v2");
     let (reg_state, reg_req) =
         kemlock_crypto::opaque::client_registration_start(&new_auth).unwrap();
     let cred_start = rig
@@ -637,6 +643,124 @@ async fn password_change_upgrades_v1_to_v2_and_refuses_downgrade() {
         )
         .await;
     assert_eq!(downgrade.status, StatusCode::BAD_REQUEST);
+}
+
+async fn account_keys(rig: &Rig, client: &Client, session: &Session) -> Value {
+    rig.authed(client, session, "GET", "/kem/v1/account/keys", None)
+        .await
+        .json()
+}
+
+#[tokio::test]
+async fn a_secret_key_copy_is_stored_with_the_password_and_replaced_only_with_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "copy@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let copy_of = |byte: u8| b64(&[byte; 60]);
+
+    // An account with a password and no Secret Key takes none on its own.
+    let refused = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/secret-key",
+            Some(json!({"sealedSecretKey": copy_of(1), "keyVersion": 1})),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(
+        account_keys(&rig, &client, &session)
+            .await
+            .get("sealedSecretKey")
+            .is_none()
+    );
+
+    // The password change that adds one brings the copy.
+    let sk = ClientSecretKey::generate();
+    let salt = [5u8; 16];
+    let auth: [u8; 32] = *auth_secret_v2(&[7u8; 32], sk.as_bytes(), &salt).expect("auth v2");
+    let (state, request) = kemlock_crypto::opaque::client_registration_start(&auth).unwrap();
+    let started = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&request)})),
+        )
+        .await
+        .json();
+    let (upload, _) = kemlock_crypto::opaque::client_registration_finish(
+        state,
+        &auth,
+        &unb64(started["response"].as_str().unwrap()),
+    )
+    .unwrap();
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let changed = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/password",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "kdf": default_kdf_json(&salt),
+                "wrappedRootKey": b64(&[0xdd; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "signOutOthers": false,
+                "secretKeyVersion": 2,
+                "sealedSecretKey": copy_of(2),
+            })),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json());
+    assert_eq!(
+        account_keys(&rig, &client, &session).await["sealedSecretKey"],
+        copy_of(2)
+    );
+
+    // A session alone doesn't replace it; the password does.
+    let alone = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/secret-key",
+            Some(json!({"sealedSecretKey": copy_of(3), "keyVersion": 1})),
+        )
+        .await;
+    assert_eq!(alone.status, StatusCode::FORBIDDEN, "{:?}", alone.json());
+    assert_eq!(alone.json()["type"], "urn:kemlock:problem:proof-required");
+    assert_eq!(
+        account_keys(&rig, &client, &session).await["sealedSecretKey"],
+        copy_of(2)
+    );
+
+    let (login_state, finalization) = rig.reauth(&client, email, &auth).await;
+    let replaced = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/secret-key",
+            Some(json!({
+                "sealedSecretKey": copy_of(3),
+                "keyVersion": 1,
+                "loginState": login_state,
+                "finalization": finalization,
+            })),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        account_keys(&rig, &client, &session).await["sealedSecretKey"],
+        copy_of(3)
+    );
 }
 
 #[tokio::test]
@@ -809,6 +933,7 @@ async fn rekeying_the_opaque_record_needs_the_password_proved_again() {
         opaque_epoch: Some(1),
         auth_protocol_version: Some(1),
         secret_key_version: Some(0),
+        sealed_secret_key: None,
         requested_at: OffsetDateTime::now_utc(),
         expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
     };
@@ -1086,6 +1211,43 @@ async fn web_vault_policy_blocks_kemlock_web_globally_and_per_account() {
         .await
         .unwrap();
     assert_eq!(web_try2.status, StatusCode::FORBIDDEN);
+
+    // Turning it back on takes more than the session.
+    let back = rig
+        .authed(
+            &client,
+            &session,
+            "PATCH",
+            "/kem/v1/account/profile",
+            Some(json!({"allowWebVault": true})),
+        )
+        .await;
+    assert_eq!(back.status, StatusCode::FORBIDDEN, "{:?}", back.json());
+    assert_eq!(back.json()["type"], "urn:kemlock:problem:proof-required");
+
+    // With the master password it goes on, and the web vault signs in again.
+    let proof = common::password_proof(&client, "web@example.org").await;
+    let on = rig
+        .authed(
+            &client,
+            &session,
+            "PATCH",
+            "/kem/v1/account/profile",
+            Some(json!({"allowWebVault": true, "proof": proof})),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{:?}", on.json());
+    assert_eq!(on.json()["allowWebVault"], true);
+    let (web_again, _) = rig
+        .sign_in_with_secret(
+            &client,
+            "web@example.org",
+            &PASSWORD,
+            json!({"name": "Browser", "kind": "kemlock-web"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(web_again.status, StatusCode::OK, "{:?}", web_again.json());
 }
 
 #[tokio::test]
@@ -1126,6 +1288,7 @@ async fn passwordless_account_requires_two_prf_passkeys_and_current_recovery_kit
                 Some(&PrfWrap {
                     wrapped_key: vec![0x55; WRAPPED_ROOT_KEY_LEN],
                     key_version: 1,
+                    version: 2,
                 }),
             )
             .await
@@ -1173,6 +1336,39 @@ async fn passwordless_account_requires_two_prf_passkeys_and_current_recovery_kit
 }
 
 #[tokio::test]
+async fn no_account_is_made_with_opaque2_or_moved_to_it() {
+    let rig = rig();
+    let client = rig.client();
+    for path in [
+        "/kem/v2/auth/register/start",
+        "/kem/v2/auth/register/finish",
+    ] {
+        let refused = client.post(path, json!({"email": "pq@example.org"})).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            refused.json()["type"],
+            "urn:kemlock:problem:opaque2-not-offered",
+            "{path}"
+        );
+    }
+    let session = register_and_sign_in(&client, "v1@example.org").await;
+    let refused = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&[0u8; 32]), "authProtocolVersion": 2})),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.json()["type"],
+        "urn:kemlock:problem:opaque2-not-offered"
+    );
+}
+
+#[tokio::test]
 async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotation() {
     use kemlock_crypto::{
         bundle::Bundle,
@@ -1185,6 +1381,8 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
 
     let rig = rig();
     let client = rig.client();
+    // The server makes no such accounts; this test is of the protocol it still signs in with.
+    rig.app.api.live.set_allow_opaque2(true);
 
     // 1. Fetch server sig2 identity key from /kem/v1/config and prelogin for a new account.
     let cfg = client.get("/kem/v1/config").await.json();
@@ -1216,7 +1414,8 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     //    decomposed fields on `/kem/v2/auth/register/{start,finish}`.
     let sk2 = ClientSecretKeyV2::generate();
     let salt = [0x12u8; 16];
-    let auth_sec = auth_secret_v3(&PASSWORD, sk2.as_bytes(), &salt).expect("auth_secret_v3");
+    let auth_sec: [u8; 32] =
+        *auth_secret_v3(&PASSWORD, sk2.as_bytes(), &salt).expect("auth_secret_v3");
     let (reg_state, reg_req_bytes) =
         opaque2::client_registration_start(&auth_sec, email.as_bytes(), epoch, &srv_kx1_pk)
             .expect("opaque2 reg start");
@@ -1285,13 +1484,13 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         .await;
     assert_eq!(reg_fin.status, StatusCode::CREATED, "{:?}", reg_fin.json());
 
-    // Prelogin for the registered account reports authProtocolVersion = 2 and secretKeyVersion = 2.
+    // Prelogin for the registered account answers like any other.
     let pre_after = client
         .post("/kem/v1/auth/prelogin", json!({"email": email}))
         .await
         .json();
-    assert_eq!(pre_after["authProtocolVersion"], 2);
-    assert_eq!(pre_after["secretKeyVersion"], 2);
+    assert_eq!(pre_after["authProtocolVersion"], 1);
+    assert_eq!(pre_after["secretKeyVersion"], 0);
 
     // 3. Anti-downgrade: attempting to log into an `opaque2` account via `/kem/v1/auth/opaque/*`
     //    must fail with 401 Unauthorized (never succeeding or leaking protocol state on start).
@@ -1414,7 +1613,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     let new_sk2 = ClientSecretKeyV2::generate();
     let new_salt = [0x45u8; 16];
     let new_pw = [0x99u8; 32];
-    let new_auth_sec = auth_secret_v3(&new_pw, new_sk2.as_bytes(), &new_salt).unwrap();
+    let new_auth_sec: [u8; 32] = *auth_secret_v3(&new_pw, new_sk2.as_bytes(), &new_salt).unwrap();
     let (up_reg_state, up_reg_req) = opaque2::client_registration_start(
         &new_auth_sec,
         legacy_email.as_bytes(),

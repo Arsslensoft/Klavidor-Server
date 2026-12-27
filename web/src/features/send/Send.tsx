@@ -2,16 +2,17 @@
 // browser and the key travels after the `#` in the link, which never reaches the server.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
-import { createSendsApi } from '@/api/sends';
+import { createSendsApi, type SendFormat } from '@/api/sends';
 import type { SendDto, SendKind } from '@/api/sends';
 import { ApiError } from '@/api/errors';
-import { api } from '@/app/services';
+import { api, configQuery } from '@/app/services';
 import { type CryptoPort, vaultCrypto } from '@/crypto-port';
 import { copyText } from '@/lib/clipboard';
 import { decodeB64 } from '@/lib/b64url';
 import { readBytes } from '@/lib/files';
-import { describeError } from '@/lib/errors';
+import { ItemCheckingError, describeError } from '@/lib/errors';
 import { type MessageId, useT } from '@/i18n';
+import '@/i18n/tools';
 import { Button } from '@/ui/Button';
 import { CopyButton } from '@/ui/CopyButton';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
@@ -26,6 +27,7 @@ import { type VaultItem, itemName } from '@/features/vault/vault';
 import { MAX_ENVELOPE_CHARS, buildEnvelope, parseEnvelope, serializeEnvelope } from './itemEnvelope';
 import { SendItemPicker } from './SendItemPicker';
 import { MAX_FILE_BYTES, type SendInput, makeSend, openOwnerView, parsePayload, sendLink } from './sendCrypto';
+import { manifestKeeper } from '@/manifest/instance';
 
 export interface SendRow {
   id: string;
@@ -54,6 +56,8 @@ export function formatSize(bytes: number): string {
 }
 
 export interface SendFormValues {
+  /** The item of the vault the text is made of, for a Send of one. */
+  from?: { owner: string; id: string };
   kind: SendKind;
   name: string;
   text: string;
@@ -79,6 +83,7 @@ export function SendView({
   error,
   loading,
   items = [],
+  passwordSealed,
 }: {
   rows: SendRow[];
   now: Date;
@@ -94,6 +99,8 @@ export function SendView({
   loading?: boolean;
   /** The vault's active items, to send one of them. */
   items?: VaultItem[];
+  /** False on a server where a Send's password is no part of the encryption. */
+  passwordSealed?: boolean | undefined;
 }) {
   const t = useT();
   // Text and file are Send kinds; a kind of the vault sends an item, as a text Send.
@@ -221,6 +228,7 @@ export function SendView({
                 kind,
                 name: name.trim(),
                 text: envelope ? sealedText : text,
+                ...(chosen ? { from: { owner: chosen.owner, id: chosen.id } } : {}),
                 file,
                 deleteAfterDays: days,
                 maxViews: parsedViews,
@@ -337,6 +345,11 @@ export function SendView({
                 />
               </div>
             </div>
+            {password !== '' && passwordSealed === false ? (
+              <Notice tone="warn" live>
+                <p>{t('send.passwordDownloadOnly')}</p>
+              </Notice>
+            ) : null}
             <div className="check-row">
               <input
                 id="s-hide"
@@ -402,7 +415,8 @@ async function itemKindOf(
   linkKey: string,
   worker: Pick<CryptoPort, 'openSendPayload'>,
 ): Promise<SendableKind | undefined> {
-  if (send.kind !== 'text' || !send.payload) return undefined;
+  // A format 2 payload opens only with the password, so its kind stays unknown here.
+  if (send.kind !== 'text' || !send.payload || send.format === 2) return undefined;
   try {
     const raw = await worker.openSendPayload({
       id: send.id,
@@ -414,6 +428,27 @@ async function itemKindOf(
     return payload?.kind === 'text' ? (parseEnvelope(payload.text)?.kind ?? undefined) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The format a Send's link is written for. A format 1 payload opens with the link key alone, so one
+ * that does not is format 2, whatever the server says.
+ */
+async function linkFormat(
+  send: SendDto,
+  linkKey: string,
+  worker: Pick<CryptoPort, 'openSendPayload'>,
+): Promise<SendFormat> {
+  if (send.format === 2) return 2;
+  // Nothing to try: the side that never shows the server what opens a password Send.
+  if (!send.payload) return send.hasPassword ? 2 : 1;
+  try {
+    const sealed = decodeB64(send.payload);
+    await worker.openSendPayload({ id: send.id, kind: send.kind, linkKey, sealed });
+    return 1;
+  } catch {
+    return 2;
   }
 }
 
@@ -436,7 +471,7 @@ export async function rowsFrom(
       size: send.file?.size ?? null,
       hasPassword: send.hasPassword,
       expiresAt: new Date(send.deletionAt * 1000).toISOString(),
-      link: opened ? sendLink(origin, send.accessId, opened.key) : null,
+      link: opened ? sendLink(origin, send.accessId, opened.key, await linkFormat(send, opened.key, worker)) : null,
       ...(itemKind ? { itemKind } : {}),
     });
   }
@@ -457,12 +492,15 @@ export default function Send() {
   const sendable = useMemo(() => active.filter((item) => !(hidesSecrets(item) && hasSecrets(item))), [active, hidesSecrets]);
   const [created, setCreated] = useState<string | undefined>(undefined);
   const [copied, setCopied] = useState<string | undefined>(undefined);
+  const config = useQuery(configQuery);
   const list = useQuery({
     queryKey: sendsKey,
     queryFn: async () => rowsFrom(await sendsApi.list(), window.location.origin, vaultCrypto),
   });
   const create = useMutation({
     mutationFn: async (values: SendFormValues) => {
+      // An item its server has not answered for yet may not be shared: it may be an old copy.
+      if (values.from && manifestKeeper.checking(values.from.owner, values.from.id)) throw new ItemCheckingError();
       const input: SendInput = {
         kind: values.kind,
         name: values.name,
@@ -473,10 +511,11 @@ export default function Send() {
         hideEmail: values.hideEmail,
       };
       if (values.file) input.file = values.file;
-      const made = await makeSend(input, { crypto: vaultCrypto });
+      const { features } = await client.ensureQueryData(configQuery);
+      const made = await makeSend(input, { crypto: vaultCrypto, format2: features.includes('send-2') });
       const send = await sendsApi.create(made.request);
       if (made.upload) await sendsApi.upload(send.id, made.upload);
-      return sendLink(window.location.origin, send.accessId, made.key);
+      return sendLink(window.location.origin, send.accessId, made.key, made.request.format);
     },
     onSuccess: (link) => {
       setCreated(link);
@@ -492,6 +531,7 @@ export default function Send() {
     <SendView
       rows={list.data ?? []}
       items={sendable}
+      passwordSealed={config.data?.features.includes('send-2')}
       now={new Date()}
       loading={list.isPending}
       creating={create.isPending}
