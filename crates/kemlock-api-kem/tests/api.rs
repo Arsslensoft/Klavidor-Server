@@ -3462,24 +3462,28 @@ async fn unfinished_sign_ins_are_counted_over_all_addresses_and_told_once() {
 
     // However many come at once, a start past the ceiling is only held back, never refused: a
     // crowd can't keep the owner out of a new place.
-    let wait = std::time::Duration::from_millis(200);
+    let wait = std::time::Duration::from_secs(2);
     app.api.limits.set_start_wait(wait);
     app.api
         .limits
         .finish_gate
         .set_interval(std::time::Duration::from_secs(1));
-    let started = std::time::Instant::now();
-    let crowd = futures_util::future::join_all((100..124u8).map(|n| {
+    let start_from = |from: std::net::SocketAddr| {
         client.send(
             "POST",
             "/kem/v1/auth/opaque/start",
             Req {
                 body: Some(json!({"email": "sam@example.org", "request": b64(&request)})),
-                peer: Some(peer(n)),
+                peer: Some(from),
                 ..Req::default()
             },
         )
-    }))
+    };
+    // Each from a network of its own, where the owner never signed in.
+    let started = std::time::Instant::now();
+    let crowd = futures_util::future::join_all(
+        (100..124u8).map(|n| start_from(std::net::SocketAddr::from(([10, n, 0, 1], 40_000)))),
+    )
     .await;
     for reply in &crowd {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
@@ -3487,6 +3491,15 @@ async fn unfinished_sign_ins_are_counted_over_all_addresses_and_told_once() {
     assert!(
         started.elapsed() >= wait,
         "held back: {:?}",
+        started.elapsed()
+    );
+    // The network the owner just signed in from is answered at once, whatever others start.
+    let started = std::time::Instant::now();
+    let known = start_from(peer(91)).await;
+    assert_eq!(known.status, StatusCode::OK, "{:?}", known.json());
+    assert!(
+        started.elapsed() < wait,
+        "not held back: {:?}",
         started.elapsed()
     );
 }
