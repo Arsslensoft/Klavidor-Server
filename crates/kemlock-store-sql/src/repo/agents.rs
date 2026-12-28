@@ -1880,7 +1880,7 @@ impl AgentRepo for SqlStore {
     ) -> Result<Vec<ApproverPendingRequest>, StoreError> {
         let cap = limit.clamp(1, MAX_PENDING_REQUESTS_PAGE_LIMIT);
         let chunk_size = cap as u64;
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::new();
         let mut cursor: Option<(OffsetDateTime, Uuid)> = None;
         loop {
             let mut query = requests::Entity::find()
@@ -2141,7 +2141,7 @@ impl AgentRepo for SqlStore {
             None
         };
 
-        let mut out = Vec::with_capacity(cap + 1);
+        let mut out = Vec::new();
         loop {
             let mut query = notices::Entity::find()
                 .filter(notices::Column::UserId.eq(user.0))
