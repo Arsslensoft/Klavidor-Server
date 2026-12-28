@@ -164,7 +164,7 @@ test('the item page: menu, lock, server dialog, two-way links, copy and move', a
   await page.getByLabel('Space name').fill('Move space');
   await page.getByLabel('First collection').fill('Moved items');
   await page.getByRole('button', { name: 'Make the space' }).click();
-  await expect(page.getByText('Move space').first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: 'Move space', level: 1 })).toBeVisible({ timeout: 60_000 });
 
   await openItem(page, 'Page Mail copy');
   await page.getByRole('button', { name: 'More actions for Page Mail copy' }).click();

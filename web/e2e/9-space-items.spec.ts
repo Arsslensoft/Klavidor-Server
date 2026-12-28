@@ -23,7 +23,7 @@ test('a login saved to a space collection is sealed there and can be edited', as
   await page.getByLabel('Space name').fill('Item space');
   await page.getByLabel('First collection').fill('Shared logins');
   await page.getByRole('button', { name: 'Make the space' }).click();
-  await expect(page.getByText('Item space').first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: 'Item space', level: 1 })).toBeVisible({ timeout: 60_000 });
 
   // New item: pick the collection, and watch what the server is sent.
   await newItem(page, 'Login');
