@@ -331,11 +331,7 @@ async fn lock_account_in(
     if !matches!(txn.get_database_backend(), DbBackend::Sqlite) {
         query = query.lock_exclusive();
     }
-    query
-        .into_tuple::<(bool, Vec<u8>)>()
-        .one(txn)
-        .await
-        .store()
+    query.into_tuple::<(bool, Vec<u8>)>().one(txn).await.store()
 }
 
 /// Locks the account and checks that Agent Access is on and `approver_set_signed` is still its
