@@ -1,9 +1,10 @@
 //! Integration tests for Agent Access SQL repository (`SqlStore` implementing `AgentRepo`)
-//! and atomic `/kem/v1/account/rotation` runner revocation & purge.
+//! and atomic `/kem/v1/account/rotation` runner revocation & purge. They run on SQLite, and on
+//! PostgreSQL and MySQL when `KEMLOCK_TEST_POSTGRES_URL` / `KEMLOCK_TEST_MYSQL_URL` are set.
 
 mod common;
 
-use common::{memory, unique_email, user};
+use common::{external, memory, unique_email, user};
 use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome};
 use kemlock_app::ports::UserRepo;
 use kemlock_app::rotation::{Install, InstallRequest, RotationStore};
@@ -89,10 +90,8 @@ fn make_request(
     }
 }
 
-#[tokio::test]
-async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
-    let store = memory().await;
-    let u = setup_account(&store).await;
+async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store: &SqlStore) {
+    let u = setup_account(store).await;
     let approver1 = ApproverId::random();
     let approver2 = ApproverId::random();
     let dev1 = DeviceId::random();
@@ -165,7 +164,14 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
         expires_in: 600,
     };
     store
-        .activate_pairing_slot(u.id, pairing_id, &runner, &staged, T0)
+        .activate_pairing_slot(
+            u.id,
+            pairing_id,
+            &state1.approver_set_signed,
+            &runner,
+            &staged,
+            T0,
+        )
         .await
         .expect("activate");
     let claimed = store
@@ -378,10 +384,8 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
     assert!(empty_inbox.approver_updates.is_empty());
 }
 
-#[tokio::test]
-async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
-    let store = memory().await;
-    let sam = setup_account(&store).await;
+async fn account_rotation_atomically_revokes_runners_and_purges_agent_state(store: &SqlStore) {
+    let sam = setup_account(store).await;
     let approver_id = ApproverId::random();
     let device_id = DeviceId::random();
     let runner_id = RunnerId::random();
@@ -432,6 +436,7 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
         .activate_pairing_slot(
             sam.id,
             pairing_id,
+            &[7; 64],
             &runner,
             &StagedRunnerTokens {
                 runner_id,
@@ -531,7 +536,7 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
         ..sam.clone()
     };
     let failed = RotationStore::install(
-        &store,
+        store,
         Install {
             request: bad_req,
             before: stale_before,
@@ -592,7 +597,7 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
         ..sam.clone()
     };
     let _installed = RotationStore::install(
-        &store,
+        store,
         Install {
             request: good_req,
             before: sam.clone(),
@@ -652,13 +657,13 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
     );
 }
 
-#[tokio::test]
-async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation() {
+async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation(
+    store: &SqlStore,
+) {
     use kemlock_domain::agents::MAX_CONTROLS_PER_RUNNER;
 
-    let store = memory().await;
-    let alice = setup_account(&store).await;
-    let bob = setup_account(&store).await;
+    let alice = setup_account(store).await;
+    let bob = setup_account(store).await;
     let alice_app = ApproverId::random();
     let bob_app = ApproverId::random();
     let alice_dev = DeviceId::random();
@@ -723,6 +728,7 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
             .activate_pairing_slot(
                 user,
                 pid,
+                &current_approver_set(store, user).await,
                 &make_runner(user, runner_id, seed),
                 &StagedRunnerTokens {
                     runner_id,
@@ -737,8 +743,8 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
         runner_id
     }
 
-    let alice_r = pair_sql(&store, alice.id, alice_app, 10).await;
-    let bob_r = pair_sql(&store, bob.id, bob_app, 20).await;
+    let alice_r = pair_sql(store, alice.id, alice_app, 10).await;
+    let bob_r = pair_sql(store, bob.id, bob_app, 20).await;
     let unknown_r = RunnerId::random();
 
     // 1. Cross-tenant & nonexistent runner rejected with NotFound on push_control & put_manifest.
@@ -942,12 +948,12 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
     );
 }
 
-#[tokio::test]
-async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace() {
+async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(
+    store: &SqlStore,
+) {
     use kemlock_domain::agents::EnrollPhoneSlot;
 
-    let store = memory().await;
-    let u = setup_account(&store).await;
+    let u = setup_account(store).await;
     let approver = ApproverId::random();
     let dev = DeviceId::random();
     let runner_id = RunnerId::random();
@@ -1001,6 +1007,7 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
         .activate_pairing_slot(
             u.id,
             pid_setup,
+            &[3; 64],
             &make_runner(u.id, runner_id, 5),
             &StagedRunnerTokens {
                 runner_id,
@@ -1227,6 +1234,7 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
         .activate_pairing_slot(
             u.id,
             pid,
+            &[9; 64],
             &make_runner(u.id, r1, 1),
             &StagedRunnerTokens {
                 runner_id: r1,
@@ -1366,6 +1374,7 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
         .activate_pairing_slot(
             stale_u.id,
             stale_pair,
+            &[5; 64],
             &make_runner(stale_u.id, r1, 8),
             &StagedRunnerTokens {
                 runner_id: r1,
@@ -1417,4 +1426,327 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
             .expect("check"),
         ReleaseFetchOutcome::NotFound
     );
+}
+
+async fn current_approver_set(store: &SqlStore, user: UserId) -> Vec<u8> {
+    store
+        .account_state(user)
+        .await
+        .expect("state")
+        .expect("enabled")
+        .approver_set_signed
+}
+
+/// A QR slot a runner has committed to, not yet activated.
+async fn committed_slot(
+    store: &SqlStore,
+    user: UserId,
+    approver: ApproverId,
+    seed: u8,
+) -> ([u8; 32], RunnerId) {
+    let pairing_id = [seed; 32];
+    let runner_id = RunnerId::random();
+    store
+        .create_pairing_slot(
+            &PairingSlot {
+                pairing_id,
+                user,
+                enrolling_approver_id: approver,
+                poll_verifier: [seed.wrapping_add(1); 32],
+                phone_init_body: vec![1],
+                phone_sig: vec![2],
+                phone_mac: [3; 32],
+                runner_commit_body: None,
+                runner_sig: None,
+                runner_mac: None,
+                runner_id: None,
+                runner_dpop_jkt: None,
+                activated: false,
+                staged_tokens: None,
+                created_at: T0,
+                expires_at: T0 + Duration::seconds(180),
+            },
+            T0,
+        )
+        .await
+        .expect("slot");
+    store
+        .commit_pairing_slot(pairing_id, runner_id, "jkt", vec![1], vec![2], [4; 32], T0)
+        .await
+        .expect("commit");
+    (pairing_id, runner_id)
+}
+
+async fn activate(
+    store: &SqlStore,
+    user: UserId,
+    slot: ([u8; 32], RunnerId),
+    approver_set_signed: &[u8],
+    seed: u8,
+) -> Result<(), AgentError> {
+    let (pairing_id, runner_id) = slot;
+    store
+        .activate_pairing_slot(
+            user,
+            pairing_id,
+            approver_set_signed,
+            &make_runner(user, runner_id, seed),
+            &StagedRunnerTokens {
+                runner_id,
+                access_token: format!("klv_ra_{seed}"),
+                refresh_token: format!("klv_rr_{seed}"),
+                expires_in: 600,
+            },
+            T0,
+        )
+        .await
+}
+
+async fn activation_needs_the_opening_approver_set_and_every_runner_its_box(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let bindings = [make_approver(u.id, approver, DeviceId::random())];
+    let state1 = make_account_state(u.id, 1, 1);
+    let state2 = make_account_state(u.id, 2, 2);
+    store
+        .enable_account(&state1, &bindings)
+        .await
+        .expect("enable");
+
+    let first = committed_slot(store, u.id, approver, 0x10).await;
+    activate(store, u.id, first, &state1.approver_set_signed, 0x10)
+        .await
+        .expect("activate");
+
+    // An update that leaves the active runner out is refused and changes nothing.
+    assert_eq!(
+        store
+            .update_approver_set(u.id, 1, &state2, &bindings, &[])
+            .await,
+        Err(AgentError::MissingRunnerBoxes(vec![first.1]))
+    );
+    assert_eq!(
+        current_approver_set(store, u.id).await,
+        state1.approver_set_signed
+    );
+
+    // A slot opened before the update is deleted with it, and one opened with the old set
+    // afterwards can't be activated.
+    let open = committed_slot(store, u.id, approver, 0x20).await;
+    let runner_box = RunnerApproverUpdate {
+        user: u.id,
+        runner_id: first.1,
+        approver_epoch: 2,
+        box_bytes: vec![0x99; 128],
+        created_at: T0,
+    };
+    store
+        .update_approver_set(u.id, 1, &state2, &bindings, &[runner_box])
+        .await
+        .expect("update");
+    assert!(
+        store
+            .get_pairing_slot(open.0, T0)
+            .await
+            .expect("slot")
+            .is_none()
+    );
+    let stale = committed_slot(store, u.id, approver, 0x30).await;
+    assert!(matches!(
+        activate(store, u.id, stale, &state1.approver_set_signed, 0x30).await,
+        Err(AgentError::Conflict(_))
+    ));
+
+    store.disable_account(u.id, T0).await.expect("disable");
+    let late = committed_slot(store, u.id, approver, 0x40).await;
+    assert!(matches!(
+        activate(store, u.id, late, &state2.approver_set_signed, 0x40).await,
+        Err(AgentError::Conflict(_))
+    ));
+    assert_eq!(store.runner_by_id(late.1).await, Ok(None));
+}
+
+async fn old_controls_spent_tokens_and_delivered_requests(store: &SqlStore) {
+    use kemlock_domain::agents::{CONTROL_TTL_SECS, MAX_CONTROLS_PER_RUNNER};
+
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    store
+        .enable_account(
+            &make_account_state(u.id, 1, 1),
+            &[make_approver(u.id, approver, DeviceId::random())],
+        )
+        .await
+        .expect("enable");
+    let slot = committed_slot(store, u.id, approver, 0x50).await;
+    activate(store, u.id, slot, &[1; 64], 0x50)
+        .await
+        .expect("activate");
+    let runner_id = slot.1;
+    let control = |at: OffsetDateTime| RunnerControlItem {
+        control_id: ControlId::random(),
+        user: u.id,
+        runner_id,
+        control_box: vec![0xAA; CONTROL_BOX_LEN],
+        created_at: at,
+    };
+
+    // A full queue of controls the runner would refuse doesn't keep a new one out.
+    for _ in 0..MAX_CONTROLS_PER_RUNNER {
+        store.push_control(control(T0)).await.expect("within cap");
+    }
+    let later = T0 + Duration::seconds(CONTROL_TTL_SECS + 1);
+    store.push_control(control(later)).await.expect("room again");
+    assert_eq!(
+        store
+            .runner_inbox(runner_id)
+            .await
+            .expect("inbox")
+            .controls
+            .len(),
+        1
+    );
+    let much_later = later + Duration::seconds(CONTROL_TTL_SECS + 1);
+    store.purge_expired(much_later, 500).await.expect("purge");
+    assert!(
+        store
+            .runner_inbox(runner_id)
+            .await
+            .expect("inbox")
+            .controls
+            .is_empty()
+    );
+
+    // The replaced refresh token still names its runner, with the salt of its successor.
+    let old = [0x51; 32];
+    store
+        .rotate_runner_tokens(
+            runner_id,
+            old,
+            [0x61; 32],
+            [0x62; 32],
+            later,
+            [0x63; 32],
+            T0,
+        )
+        .await
+        .expect("rotate")
+        .expect("current");
+    assert_eq!(store.runner_by_refresh_hash(old).await, Ok(None));
+    let spent = store
+        .runner_by_spent_refresh_hash(old)
+        .await
+        .expect("lookup")
+        .expect("spent");
+    assert_eq!(spent.runner.runner_id, runner_id);
+    assert_eq!(spent.salt, [0x63; 32]);
+    assert_eq!(spent.rotated_at.unix_timestamp(), T0.unix_timestamp());
+
+    // A fetched release leaves the request known to its runner, and closed to everyone else.
+    let request = make_request(u.id, runner_id, approver, T0 + Duration::seconds(300));
+    let request_id = request.request_id;
+    store.create_request(request, T0).await.expect("request");
+    let release = vec![0xCC; RELEASE_BOX_LEN];
+    store
+        .submit_release(u.id, approver, request_id, release.clone(), T0)
+        .await
+        .expect("release");
+    assert_eq!(
+        store.take_release(runner_id, request_id, T0).await,
+        Ok(ReleaseFetchOutcome::Released(release.clone()))
+    );
+    assert_eq!(
+        store.runner_owns_request(runner_id, request_id).await,
+        Ok(true)
+    );
+    assert_eq!(
+        store
+            .runner_owns_request(RunnerId::random(), request_id)
+            .await,
+        Ok(false)
+    );
+    assert!(matches!(
+        store
+            .submit_release(u.id, approver, request_id, release, T0)
+            .await,
+        Err(AgentError::Conflict(_))
+    ));
+    let notice = AgentNoticeItem {
+        notice_id: NoticeId::random(),
+        user: u.id,
+        runner_id,
+        request_id,
+        kind: AgentNoticeKind::Cancel,
+        body_ct: vec![0x33; NOTICE_BODY_CT_LEN],
+        key_boxes: vec![ApproverKeyBox {
+            approver_id: approver,
+            key_box: vec![0x44; KEY_BOX_LEN],
+        }],
+        created_at: T0,
+    };
+    assert_eq!(
+        store
+            .cancel_request(runner_id, request_id, notice.clone(), T0)
+            .await,
+        Ok(false)
+    );
+
+    // A revoked runner keeps no notice and has no spent token.
+    store
+        .revoke_runner(u.id, runner_id, T0)
+        .await
+        .expect("revoke");
+    store.append_notice(notice).await.expect("append");
+    let (notices, _) = store
+        .list_notices_for_approver(u.id, approver, 100, None)
+        .await
+        .expect("notices");
+    assert!(notices.is_empty());
+    assert!(
+        store
+            .runner_by_spent_refresh_hash(old)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+}
+
+async fn run_all(store: &SqlStore) {
+    sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store).await;
+    account_rotation_atomically_revokes_runners_and_purges_agent_state(store).await;
+    cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation(store).await;
+    activation_needs_the_opening_approver_set_and_every_runner_its_box(store).await;
+    old_controls_spent_tokens_and_delivered_requests(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_in_memory() {
+    run_all(&memory().await).await;
+}
+
+// Its counts of purged rows need a store of its own.
+#[tokio::test]
+async fn sqlite_purges_expired_rows() {
+    purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&memory().await)
+        .await;
+}
+
+#[tokio::test]
+async fn postgres_when_configured() {
+    if let Some(store) = external("KEMLOCK_TEST_POSTGRES_URL").await {
+        run_all(&store).await;
+    }
+    if let Some(store) = external("KEMLOCK_TEST_POSTGRES_URL").await {
+        purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&store).await;
+    }
+}
+
+#[tokio::test]
+async fn mysql_when_configured() {
+    if let Some(store) = external("KEMLOCK_TEST_MYSQL_URL").await {
+        run_all(&store).await;
+    }
+    if let Some(store) = external("KEMLOCK_TEST_MYSQL_URL").await {
+        purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&store).await;
+    }
 }

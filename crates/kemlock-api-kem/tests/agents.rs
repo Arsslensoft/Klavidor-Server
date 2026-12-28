@@ -657,7 +657,7 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
     )
     .await;
 
-    // Runner token refresh rotates both tokens and invalidates old refresh token.
+    // Runner token refresh rotates both tokens.
     let refreshed = runner
         .post(
             "/kem/v1/agents/runner/token/refresh",
@@ -676,7 +676,10 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
             json!({"refreshToken": refresh1}),
         )
         .await;
-    assert_eq!(replay_refresh.status, StatusCode::UNAUTHORIZED);
+    // A lost reply: the old token is answered again with the same successor.
+    assert_eq!(replay_refresh.status, StatusCode::OK);
+    assert_eq!(replay_refresh.json()["accessToken"], access2.as_str());
+    assert_eq!(replay_refresh.json()["refreshToken"], refresh2.as_str());
     // Different DPoP key cannot use runner's refresh token -> 401.
     let thief = h.client();
     let stolen_refresh = thief
@@ -1233,6 +1236,59 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
 }
 
 #[tokio::test]
+async fn a_spent_runner_refresh_token_after_its_grace_or_with_another_key_revokes_the_runner() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-reuse@example.org").await;
+
+    for (seed, late) in [(0x21, true), (0x22, false)] {
+        let runner = h.eddsa_client();
+        let rc = RunnerCrypto::generate(seed);
+        let (_, _, first) =
+            pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, seed).await;
+        let refreshed = runner
+            .post(
+                "/kem/v1/agents/runner/token/refresh",
+                json!({"refreshToken": first}),
+            )
+            .await;
+        assert_eq!(refreshed.status, StatusCode::OK);
+        let access = refreshed.json()["accessToken"]
+            .as_str()
+            .expect("access")
+            .to_owned();
+
+        // Late from the runner itself, or at once from another key.
+        let thief = h.client();
+        let presenter = if late {
+            h.app.clock.advance(time::Duration::seconds(60));
+            &runner
+        } else {
+            &thief
+        };
+        assert_eq!(
+            presenter
+                .post(
+                    "/kem/v1/agents/runner/token/refresh",
+                    json!({"refreshToken": first}),
+                )
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            runner
+                .get_authed("/kem/v1/agents/runner/inbox", &access)
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED,
+            "the successor goes with the reused token"
+        );
+    }
+}
+
+#[tokio::test]
 async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
     let h = AgentHarness::new(true);
     let phone = h.client();
@@ -1614,6 +1670,21 @@ async fn phone_to_phone_enrollment_cas_approver_set_and_split_brain_rejection() 
         &set2_signed,
     )
     .expect("seal box");
+
+    // Leaving out an active runner -> 409 naming it.
+    let unboxed = phone1
+        .post_authed(
+            "/kem/v1/agents/approvers",
+            &sess1.access_token,
+            json!({
+                "approverSetSigned": b64(&set2_signed),
+                "enrollId": enroll_id_b64,
+                "runnerBoxes": [],
+            }),
+        )
+        .await;
+    assert_eq!(unboxed.status, StatusCode::CONFLICT);
+    assert_eq!(unboxed.json()["missingRunnerIds"], json!([runner_id.0]));
 
     // Atomic CAS epoch 1 -> 2 succeeds!
     let updated = phone1
@@ -2656,6 +2727,30 @@ async fn disable_reenable_result_transit_grace_notice_pagination_and_approver_in
     );
 
     // 4. POST /runner/requests/{id}/result + bounded notice pagination (?limit=2&after=...).
+    // A request the runner never made -> 404.
+    let unknown = AgentNoticeUploadFrame {
+        body_ct: vec![0xBF; NOTICE_BODY_CT_LEN],
+        key_boxes: vec![ApproverKeyBox {
+            approver_id: ApproverId(Uuid::from_bytes(pc1.approver_id)),
+            key_box: vec![0xCF; KEY_BOX_LEN],
+        }],
+    };
+    assert_eq!(
+        runner
+            .send(
+                "POST",
+                &format!("/kem/v1/agents/runner/requests/{}/result", Uuid::new_v4()),
+                Req {
+                    access_token: Some(&r_access),
+                    headers: vec![("content-type", "application/octet-stream".to_owned())],
+                    raw_body: Some(unknown.encode().expect("encode")),
+                    ..Req::default()
+                },
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
     for i in 0..3 {
         let nf = AgentNoticeUploadFrame {
             body_ct: vec![0xB0 + i; NOTICE_BODY_CT_LEN],
@@ -2668,7 +2763,7 @@ async fn disable_reenable_result_transit_grace_notice_pagination_and_approver_in
             runner
                 .send(
                     "POST",
-                    &format!("/kem/v1/agents/runner/requests/{}/result", Uuid::new_v4()),
+                    &format!("/kem/v1/agents/runner/requests/{}/result", req_in_grace.0),
                     Req {
                         access_token: Some(&r_access),
                         headers: vec![("content-type", "application/octet-stream".to_owned())],
