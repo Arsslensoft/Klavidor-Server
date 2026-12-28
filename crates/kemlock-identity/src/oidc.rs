@@ -149,10 +149,19 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Alibaba Cloud's instance metadata, inside 100.64.0.0/10.
+const ALIBABA_METADATA: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+
+/// RFC 1918, loopback, or 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses).
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_loopback() || (a == 100 && (64..=127).contains(&b))
+}
+
 /// Addresses that an OIDC client must NEVER dial even when `KEMLOCK_SSO_ALLOW_PRIVATE` is on:
 /// cloud metadata & link-local (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::/32`), `0.0.0.0/8`,
-/// unspecified, broadcast, multicast, site-local, Teredo, deprecated SIIT, and IPv6-mapped /
-/// compatible / NAT64 / 6to4 forms of any of those.
+/// unspecified, broadcast, multicast, site-local, Teredo, deprecated SIIT, Alibaba Cloud's
+/// metadata address, and IPv6-mapped / compatible / NAT64 / 6to4 forms of any of those.
 pub(crate) fn is_never_dialled(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -161,6 +170,7 @@ pub(crate) fn is_never_dialled(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4 == ALIBABA_METADATA
         }
         IpAddr::V6(v6) => {
             if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
@@ -182,7 +192,7 @@ pub(crate) fn is_never_dialled(ip: IpAddr) -> bool {
 /// Excludes `fd00:ec2::/32` (AWS IPv6 IMDS), link-local, `0.0.0.0/8`, Teredo, SIIT, and 6to4.
 fn is_allowed_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
             if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
                 return false;
@@ -195,7 +205,7 @@ fn is_allowed_private_ip(ip: IpAddr) -> bool {
                 return false;
             }
             if let Some(v4) = embedded_v4(v6) {
-                return v4.is_private() || v4.is_loopback();
+                return is_private_v4(v4);
             }
             // fc00::/7 unique local (excluding fd00:ec2::/32 above).
             (v6.segments()[0] & 0xfe00) == 0xfc00
@@ -657,6 +667,8 @@ mod tests {
         for addr in [
             "169.254.169.254",
             "169.254.0.1",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
             "0.0.0.0",
             "0.10.20.30",
             "224.0.0.1",
@@ -699,6 +711,10 @@ mod tests {
             "::1",
             "fd12:3456:789a::1",
             "::ffff:10.0.0.1",
+            "100.64.0.1",
+            "100.101.102.103",
+            "100.127.255.254",
+            "::ffff:100.64.0.1",
         ] {
             let parsed = ip(addr);
             assert!(

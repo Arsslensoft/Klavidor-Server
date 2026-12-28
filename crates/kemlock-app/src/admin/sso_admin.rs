@@ -165,6 +165,15 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x10))
 }
 
+/// Alibaba Cloud's instance metadata, inside 100.64.0.0/10.
+const ALIBABA_METADATA: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+
+/// RFC 1918, loopback, or 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses).
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_loopback() || (a == 100 && (64..=127).contains(&b))
+}
+
 fn is_never_dialled(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -173,6 +182,7 @@ fn is_never_dialled(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4 == ALIBABA_METADATA
         }
         IpAddr::V6(v6) => {
             if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
@@ -192,7 +202,7 @@ fn is_never_dialled(ip: IpAddr) -> bool {
 
 fn is_allowed_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
             if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
                 return false;
@@ -204,7 +214,7 @@ fn is_allowed_private_ip(ip: IpAddr) -> bool {
                 return false;
             }
             if let Some(v4) = embedded_v4(v6) {
-                return v4.is_private() || v4.is_loopback();
+                return is_private_v4(v4);
             }
             (v6.segments()[0] & 0xfe00) == 0xfc00
         }
@@ -556,6 +566,8 @@ mod tests {
             "https://172.16.0.5/realms/lan",
             "https://192.168.1.5/realms/lan",
             "https://[fd12:3456:789a::1]/realms/lan",
+            "https://100.64.0.1/realms/tailnet",
+            "https://100.127.255.254/realms/tailnet",
         ] {
             assert!(
                 !issuer_ok(private_or_local, false),
@@ -581,6 +593,7 @@ mod tests {
             "https://idp example.org",
             "https://169.254.169.254/latest/meta-data",
             "http://169.254.169.254/latest/meta-data",
+            "https://100.100.100.200/latest/meta-data",
             "https://[fd00:ec2::254]/latest/meta-data",
             "https://[fe80::1]/realms/lan",
             "https://0.0.0.0/realms/lan",
