@@ -374,7 +374,9 @@ impl AgentRepo for MemoryAgentRepo {
             return Err(AgentError::Conflict("pairing slot not yet activated"));
         }
         if slot.runner_dpop_jkt.as_deref() != Some(dpop_jkt) {
-            return Err(AgentError::Invalid("DPoP key does not match committed runner"));
+            return Err(AgentError::Invalid(
+                "DPoP key does not match committed runner",
+            ));
         }
         let slot = inner
             .pairing_slots
@@ -570,9 +572,14 @@ impl AgentRepo for MemoryAgentRepo {
             return Err(AgentError::Conflict("SAS slot not yet activated"));
         }
         if slot.runner_dpop_jkt.as_deref() != Some(dpop_jkt) {
-            return Err(AgentError::Invalid("DPoP key does not match committed runner"));
+            return Err(AgentError::Invalid(
+                "DPoP key does not match committed runner",
+            ));
         }
-        let slot = inner.sas_slots.remove(&sas_id).ok_or(AgentError::NotFound)?;
+        let slot = inner
+            .sas_slots
+            .remove(&sas_id)
+            .ok_or(AgentError::NotFound)?;
         slot.staged_tokens.ok_or(AgentError::NotFound)
     }
 
@@ -714,7 +721,10 @@ impl AgentRepo for MemoryAgentRepo {
             .values()
             .filter(|r| r.user == user && r.release_box.is_none() && r.expires_at > now)
             .filter_map(|r| {
-                let kb = r.key_boxes.iter().find(|kb| kb.approver_id == approver_id)?;
+                let kb = r
+                    .key_boxes
+                    .iter()
+                    .find(|kb| kb.approver_id == approver_id)?;
                 Some(ApproverPendingRequest {
                     request_id: r.request_id,
                     runner_id: r.runner_id,
@@ -803,8 +813,8 @@ impl AgentRepo for MemoryAgentRepo {
             .is_some_and(|r| r.runner_id == runner_id);
         if existed {
             inner.requests.remove(&request_id);
+            push_bounded_notice(&mut inner, notice);
         }
-        push_bounded_notice(&mut inner, notice);
         Ok(existed)
     }
 

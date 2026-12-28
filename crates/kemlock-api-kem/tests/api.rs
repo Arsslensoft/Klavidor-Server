@@ -1005,6 +1005,14 @@ async fn wrong_second_step_codes_slow_the_account_down_whatever_challenge_or_add
     let right = totp_now(&app, &secret);
     let ok = second_step_from(&client, &challenge, &right, peer(61)).await;
     assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+
+    // Replaying the same consumed challenge with a fresh valid TOTP code on the next 30s step
+    // must still be refused (KS-L03).
+    app.clock.advance(Duration::seconds(30));
+    let next_code = totp_now(&app, &secret);
+    let replayed = second_step_from(&client, &challenge, &next_code, peer(61)).await;
+    assert_eq!(replayed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.problem(), "challenge-expired");
 }
 
 #[tokio::test]

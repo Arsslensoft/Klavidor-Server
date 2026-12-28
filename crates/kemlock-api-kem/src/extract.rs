@@ -416,6 +416,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, api: &Api<S, P, K>) -> Result<Self, Problem> {
+        if let Some(authed) = parts.extensions.get::<Authed>() {
+            return Ok(authed.clone());
+        }
         let token = dpop_auth_token(&parts.headers)
             .ok_or_else(|| dpop_challenge("send Authorization: DPoP <access token>"))?;
         // The token itself first (signature and expiry, no state): a request with a made-up or

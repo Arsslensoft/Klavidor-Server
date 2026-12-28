@@ -55,6 +55,7 @@ pub(crate) fn config(data: &Path) -> Config {
         &|name| match name {
             "KEMLOCK_DATA_FOLDER" => Some(data.clone()),
             "KEMLOCK_DOMAIN" => Some(DOMAIN.to_owned()),
+            "KEMLOCK_SSO_ALLOW_PRIVATE" => Some("true".to_owned()),
             _ => None,
         },
         None,

@@ -5,8 +5,9 @@
 use crate::error::AppError;
 use crate::ports::{CryptoError, SecretSeal, Zeroizing};
 use crate::sso::SignInMethod;
+use crate::sso::model::{GroupAssignment, SpaceRole};
 use kemlock_crypto::hash;
-use kemlock_domain::{DeviceId, DeviceKind, User, UserId};
+use kemlock_domain::{DeviceId, DeviceKind, SpaceId, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -108,6 +109,9 @@ impl Writer {
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_be_bytes());
     }
@@ -135,6 +139,12 @@ impl<'a> Reader<'a> {
     }
     fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        let mut a = [0u8; 4];
+        a.copy_from_slice(b);
+        Some(u32::from_be_bytes(a))
     }
     fn u64(&mut self) -> Option<u64> {
         let b = self.take(8)?;
@@ -219,12 +229,34 @@ impl LoginState {
 
 /// The SSO identity whose sign-in a challenge belongs to. Sealed with the challenge, so the second
 /// step that finishes it records the session under the issuer, subject and `sid` the ID token
-/// had, and a client can't name another.
+/// had, and defers identity touch and group sync until after 2FA passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SsoOrigin {
     pub(crate) issuer: String,
     pub(crate) subject: String,
     pub(crate) session_id: Option<String>,
+    /// Verified email from the ID token to touch on the stored identity once 2FA completes.
+    pub(crate) email: Option<String>,
+    /// Group-to-space assignments computed at SSO finish, deferred until 2FA completes.
+    /// `None` when no group rules were configured; `Some(vec![])` when rules exist and matched none.
+    pub(crate) groups: Option<Vec<GroupAssignment>>,
+}
+
+fn sso_role_code(role: SpaceRole) -> u8 {
+    match role {
+        SpaceRole::Member => 1,
+        SpaceRole::Admin => 2,
+        SpaceRole::Owner => 3,
+    }
+}
+
+fn sso_role_from_code(code: u8) -> Option<SpaceRole> {
+    Some(match code {
+        1 => SpaceRole::Member,
+        2 => SpaceRole::Admin,
+        3 => SpaceRole::Owner,
+        _ => return None,
+    })
 }
 
 /// What a two-step challenge remembers: who passed the password (or the provider), on which device
@@ -290,7 +322,19 @@ impl Challenge {
         // minutes at most) has no such byte and is read as a password's. A version 2 challenge
         // that ends after the flag (sealed before the origin was kept) has no origin.
         // Version 4 is version 3 with the approving session at the end.
-        w.u8(if self.approval.is_some() { 4 } else { 3 });
+        // Version 5 carries deferred post-2FA SSO email and group assignments inside `SsoOrigin`.
+        let has_deferred_sso = self
+            .sso
+            .as_ref()
+            .is_some_and(|s| s.email.is_some() || s.groups.is_some());
+        let version = if has_deferred_sso {
+            5
+        } else if self.approval.is_some() {
+            4
+        } else {
+            3
+        };
+        w.u8(version);
         w.u64(self.expires_at.max(0) as u64);
         w.raw(self.user.as_bytes());
         w.raw(self.device.as_bytes());
@@ -309,6 +353,30 @@ impl Challenge {
                 }
                 None => w.u8(0),
             }
+            if version >= 5 {
+                match &sso.email {
+                    Some(email) => {
+                        w.u8(1);
+                        w.lp(email.as_bytes());
+                    }
+                    None => w.u8(0),
+                }
+                match &sso.groups {
+                    Some(assignments) => {
+                        w.u8(1);
+                        w.u32(assignments.len() as u32);
+                        for a in assignments {
+                            w.raw(a.space.0.as_bytes());
+                            w.u8(sso_role_code(a.role));
+                            w.u32(a.collections.len() as u32);
+                            for c in &a.collections {
+                                w.raw(c.as_bytes());
+                            }
+                        }
+                    }
+                    None => w.u8(0),
+                }
+            }
         }
         if let Some(approval) = &self.approval {
             w.raw(approval.device.as_bytes());
@@ -320,7 +388,7 @@ impl Challenge {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1..=4) {
+        if !matches!(version, 1..=5) {
             return None;
         }
         let expires_at = i64::try_from(r.u64()?).ok()?;
@@ -348,10 +416,51 @@ impl Challenge {
                 1 => Some(String::from_utf8(r.lp()?.to_vec()).ok()?),
                 _ => return None,
             };
+            let (email, groups) = if version >= 5 {
+                let email = match r.u8()? {
+                    0 => None,
+                    1 => Some(String::from_utf8(r.lp()?.to_vec()).ok()?),
+                    _ => return None,
+                };
+                let groups = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let count = usize::try_from(r.u32()?).ok()?;
+                        if count > crate::sso::rules::MAX_RULES {
+                            return None;
+                        }
+                        let mut list = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let space = SpaceId(r.uuid()?);
+                            let role = sso_role_from_code(r.u8()?)?;
+                            let col_count = usize::try_from(r.u32()?).ok()?;
+                            if col_count > 1000 {
+                                return None;
+                            }
+                            let mut collections = Vec::with_capacity(col_count);
+                            for _ in 0..col_count {
+                                collections.push(r.uuid()?);
+                            }
+                            list.push(GroupAssignment {
+                                space,
+                                role,
+                                collections,
+                            });
+                        }
+                        Some(list)
+                    }
+                    _ => return None,
+                };
+                (email, groups)
+            } else {
+                (None, None)
+            };
             Some(SsoOrigin {
                 issuer,
                 subject,
                 session_id,
+                email,
+                groups,
             })
         } else {
             None
@@ -553,6 +662,8 @@ mod tests {
                 issuer: "https://idp.example".into(),
                 subject: "sub-1".into(),
                 session_id: Some("sid-1".into()),
+                email: None,
+                groups: None,
             }),
             approval: None,
         };
@@ -574,6 +685,8 @@ mod tests {
                 issuer: "https://idp.example".into(),
                 subject: "sub-1".into(),
                 session_id: None,
+                email: None,
+                groups: None,
             }),
             approval: None,
         };
@@ -593,5 +706,32 @@ mod tests {
             approval: None,
         };
         assert_eq!(Challenge::decode(&flag_only.encode()), Some(flag_only));
+
+        // Version 5 carries deferred SSO email and group assignments across the 2FA challenge.
+        let deferred = Challenge {
+            expires_at: 5,
+            user: UserId::random(),
+            device: DeviceId::random(),
+            device_name: "Pixel".into(),
+            device_kind: DeviceKind::KemlockAndroid,
+            jkt: "abc".into(),
+            stamp: Uuid::from_u128(5),
+            via_sso: true,
+            sso: Some(SsoOrigin {
+                issuer: "https://idp.example".into(),
+                subject: "sub-1".into(),
+                session_id: Some("sid-1".into()),
+                email: Some("ada@example.org".into()),
+                groups: Some(vec![GroupAssignment {
+                    space: SpaceId::random(),
+                    role: SpaceRole::Admin,
+                    collections: vec![Uuid::from_u128(9)],
+                }]),
+            }),
+            approval: None,
+        };
+        let encoded = deferred.encode();
+        assert_eq!(encoded[0], 5);
+        assert_eq!(Challenge::decode(&encoded), Some(deferred));
     }
 }

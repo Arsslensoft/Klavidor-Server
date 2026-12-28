@@ -256,11 +256,12 @@ async fn the_recovery_code_answers_the_second_step_switches_the_methods_off_and_
     assert_eq!(second.user_id, session.user_id);
     assert!(rig.app.store.two_factor_of(user).is_empty());
 
-    // The code is spent, and the password alone signs in now.
+    // The challenge and code are spent, and the password alone signs in now.
     let replay = device
         .post(RECOVER, json!({"challenge": challenge, "code": code}))
         .await;
-    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.problem(), "challenge-expired");
     // A session alone still reads nothing; the password makes a new code, not the spent one.
     let bare = recovery_code(&device, &second, None).await;
     assert_eq!(bare.status, StatusCode::BAD_REQUEST, "{:?}", bare.json());

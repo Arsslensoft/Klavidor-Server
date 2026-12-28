@@ -255,7 +255,7 @@ async fn an_emailed_code_answers_the_second_step() {
     let second = Session::from_tokens(&signed.json());
     assert_eq!(second.user_id, first.user_id);
     assert_ne!(second.device_id, first.device_id);
-    // A code is good once.
+    // A challenge (and its code) is good once: replaying it or requesting another email code fails.
     let replay = rig
         .call(
             &device,
@@ -263,7 +263,19 @@ async fn an_emailed_code_answers_the_second_step() {
             json!({"challenge": challenge, "code": code}),
         )
         .await;
-    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.problem(), "challenge-expired");
+    let count_before = rig.mailbox.count();
+    let resend = rig
+        .call(
+            &device,
+            "/kem/v1/auth/two-factor/email/send",
+            json!({"challenge": challenge}),
+        )
+        .await;
+    assert_eq!(resend.status, StatusCode::BAD_REQUEST);
+    assert_eq!(resend.problem(), "challenge-expired");
+    assert_eq!(rig.mailbox.count(), count_before);
 }
 
 #[tokio::test]
@@ -1471,7 +1483,8 @@ async fn the_recovery_code_is_the_way_in_when_only_a_leftover_row_is_on() {
             json!({"challenge": challenge, "code": code}),
         )
         .await;
-    assert_eq!(again.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{:?}", again.json());
+    assert_eq!(again.problem(), "challenge-expired");
     let plain = sign_in_reply(&rig.device(), EMAIL, test_device()).await;
     assert_eq!(plain.json()["status"], "signed_in", "{:?}", plain.json());
 }

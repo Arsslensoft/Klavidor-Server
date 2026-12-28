@@ -674,12 +674,15 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // A genuine, fresh challenge names the account its codes count against. The attempt is
         // reserved before the code is looked at, so parallel guesses can't all get past the limit.
         let user = api.sign_in().challenge_user(&challenge)?;
+        if api.challenge_consumed(&challenge, now) {
+            return Err(AppError::ChallengeExpired.into());
+        }
         api.settled(user).await?;
         attempts::reserve_second_step(&api, user, now).await?;
         let finished = api
             .sign_in()
             .second_step(SecondStepInput {
-                challenge,
+                challenge: challenge.clone(),
                 method,
                 code: request.code,
                 jkt: proof.jkt,
@@ -689,6 +692,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
             .await;
         let tokens = finished?;
+        match api.consume_challenge(&challenge, now) {
+            Ok(true) => {}
+            Ok(false) => return Err(AppError::ChallengeExpired.into()),
+            Err(Full) => return Err(Problem::overloaded()),
+        }
         announce(&api, &tokens, proof.ip).await;
         Ok(Json(token_response(&tokens, now)))
     }

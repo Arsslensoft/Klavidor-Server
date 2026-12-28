@@ -777,18 +777,16 @@ impl AgentRepo for SqlStore {
                         enrolled_at: Set(utc(b.enrolled_at)),
                     })
                     .collect();
-                let conflict = OnConflict::columns([
-                    approvers::Column::UserId,
-                    approvers::Column::ApproverId,
-                ])
-                .update_columns([
-                    approvers::Column::DeviceId,
-                    approvers::Column::SigSuite,
-                    approvers::Column::ApproverSigPk,
-                    approvers::Column::Active,
-                    approvers::Column::EnrolledAt,
-                ])
-                .to_owned();
+                let conflict =
+                    OnConflict::columns([approvers::Column::UserId, approvers::Column::ApproverId])
+                        .update_columns([
+                            approvers::Column::DeviceId,
+                            approvers::Column::SigSuite,
+                            approvers::Column::ApproverSigPk,
+                            approvers::Column::Active,
+                            approvers::Column::EnrolledAt,
+                        ])
+                        .to_owned();
                 match approvers::Entity::insert_many(models)
                     .on_conflict(conflict)
                     .exec(&txn)
@@ -1238,8 +1236,12 @@ impl AgentRepo for SqlStore {
                     Err(AgentError::NotFound)
                 };
             }
-            let model = db_agent(sas_slots::Entity::find_by_id(sas_id.to_vec()).one(&txn).await)?
-                .ok_or(AgentError::NotFound)?;
+            let model = db_agent(
+                sas_slots::Entity::find_by_id(sas_id.to_vec())
+                    .one(&txn)
+                    .await,
+            )?
+            .ok_or(AgentError::NotFound)?;
             Ok(sas_slot_from_model(columns, model)?)
         }
         .await;
@@ -1272,9 +1274,12 @@ impl AgentRepo for SqlStore {
                         .exec(&txn)
                         .await,
                 )?;
-                let refreshed =
-                    db_agent(sas_slots::Entity::find_by_id(sas_id.to_vec()).one(&txn).await)?
-                        .ok_or(AgentError::NotFound)?;
+                let refreshed = db_agent(
+                    sas_slots::Entity::find_by_id(sas_id.to_vec())
+                        .one(&txn)
+                        .await,
+                )?
+                .ok_or(AgentError::NotFound)?;
                 return Ok(sas_slot_from_model(columns, refreshed)?);
             }
             Ok(sas_slot_from_model(columns, model)?)
@@ -1337,8 +1342,12 @@ impl AgentRepo for SqlStore {
                     None => Err(AgentError::NotFound),
                 };
             }
-            let model = db_agent(sas_slots::Entity::find_by_id(sas_id.to_vec()).one(&txn).await)?
-                .ok_or(AgentError::NotFound)?;
+            let model = db_agent(
+                sas_slots::Entity::find_by_id(sas_id.to_vec())
+                    .one(&txn)
+                    .await,
+            )?
+            .ok_or(AgentError::NotFound)?;
             Ok(sas_slot_from_model(columns, model)?)
         }
         .await;
@@ -1392,8 +1401,12 @@ impl AgentRepo for SqlStore {
                     None => Err(AgentError::NotFound),
                 };
             }
-            let model = db_agent(sas_slots::Entity::find_by_id(sas_id.to_vec()).one(&txn).await)?
-                .ok_or(AgentError::NotFound)?;
+            let model = db_agent(
+                sas_slots::Entity::find_by_id(sas_id.to_vec())
+                    .one(&txn)
+                    .await,
+            )?
+            .ok_or(AgentError::NotFound)?;
             Ok(sas_slot_from_model(columns, model)?)
         }
         .await;
@@ -1922,8 +1935,12 @@ impl AgentRepo for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
-            append_notice_in(&txn, notice).await?;
-            Ok(deleted.rows_affected > 0)
+            if deleted.rows_affected > 0 {
+                append_notice_in(&txn, notice).await?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         .await;
         finish_store(txn, outcome).await

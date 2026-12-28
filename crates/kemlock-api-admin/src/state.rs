@@ -38,6 +38,8 @@ pub struct AdminRuntime<R, Sp, So, D, M> {
     /// The data folder the server runs in, shown by `/admin/v1/server-address` (see
     /// [`AdminRuntime::with_data_folder`]).
     pub data_folder: Option<String>,
+    /// `KEMLOCK_SSO_ALLOW_PRIVATE`: permits private / loopback SSO issuer addresses.
+    pub sso_allow_private: bool,
 }
 
 impl<R, Sp, So, D, M> AdminRuntime<R, Sp, So, D, M> {
@@ -61,7 +63,15 @@ impl<R, Sp, So, D, M> AdminRuntime<R, Sp, So, D, M> {
             push_relay: None,
             erasure: None,
             data_folder: None,
+            sso_allow_private: false,
         }
+    }
+
+    /// Permits private / loopback SSO issuer addresses (`KEMLOCK_SSO_ALLOW_PRIVATE`).
+    #[must_use]
+    pub fn with_sso_allow_private(mut self, allow: bool) -> Self {
+        self.sso_allow_private = allow;
+        self
     }
 
     /// Tells the console which data folder the server uses, which only the environment sets.
@@ -195,6 +205,7 @@ where
             mail: self.rt.mail.clone(),
             env: self.api.crypto.clone(),
             domain: self.api.config.domain.clone(),
+            allow_private: self.rt.sso_allow_private,
         }
     }
 

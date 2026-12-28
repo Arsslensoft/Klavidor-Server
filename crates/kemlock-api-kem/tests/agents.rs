@@ -6,15 +6,16 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{
-    App, Client, PASSWORD, Req, b64, register_and_sign_in, sign_in_reply, unb64,
-};
+use common::{App, Client, PASSWORD, Req, b64, register_and_sign_in, sign_in_reply, unb64};
 use kemlock_api_kem::agents_router;
 use kemlock_api_kem::state::AgentPushHook;
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::agents::{MemoryAgentRepo, approver_device_pop_message};
-use kemlock_app::federation_view::{BoxFut, FederationView, Resolution, SharedView, SiblingSet, VaultServers};
+use kemlock_app::federation_view::{
+    BoxFut, FederationView, Resolution, SharedView, SiblingSet, VaultServers,
+};
 use kemlock_app::ports::StoreError;
+use kemlock_crypto::agent1::KxSuite;
 use kemlock_crypto::agent1::approver::{
     ApproverEntry, ApproverSetBody, open_approver_set_box, seal_approver_set_box,
     verify_next_approver_set,
@@ -24,7 +25,6 @@ use kemlock_crypto::agent1::pairing::{
     pairing_check_code, runner_pk_hash, sas_phone_commit, sas_word_indexes, sign_enroll_candidate,
     verify_enroll_candidate,
 };
-use kemlock_crypto::agent1::KxSuite;
 use kemlock_crypto::hash::sha256;
 use kemlock_crypto::kx1;
 use kemlock_crypto::sig::{SigSigningKey, SigSuite, context as sig_ctx};
@@ -33,7 +33,9 @@ use kemlock_domain::agents::{
     AgentNoticeUploadFrame, AgentRequestUploadFrame, ApproverKeyBox, CONTROL_BOX_LEN, KEY_BOX_LEN,
     MAX_OPEN_REQUESTS_PER_RUNNER, NOTICE_BODY_CT_LEN, RELEASE_BOX_LEN, REQUEST_BODY_CT_LEN,
 };
-use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, ItemId, Owner, RunnerId, UserId};
+use kemlock_domain::{
+    AgentRequestId, ApproverId, ControlId, DeviceId, ItemId, Owner, RunnerId, UserId,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -45,7 +47,7 @@ type RecordedAlert = (UserId, Vec<DeviceId>, String, u32);
 #[derive(Default, Debug)]
 struct RecordedPush {
     alerts: Mutex<Vec<RecordedAlert>>,
-    cancels: Mutex<Vec<(UserId, Vec<DeviceId>)>>,
+    cancels: Mutex<Vec<(UserId, Vec<DeviceId>, String)>>,
     lease_wakes: Mutex<Vec<(UserId, Vec<DeviceId>)>>,
 }
 
@@ -63,11 +65,11 @@ impl AgentPushHook for RecordedPush {
             .push((user, target_devices, collapse_id, expiration_sec));
     }
 
-    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>) {
+    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>, collapse_id: String) {
         self.cancels
             .lock()
             .expect("lock")
-            .push((user, target_devices));
+            .push((user, target_devices, collapse_id));
     }
 
     fn notify_lease_wake(&self, user: UserId, target_devices: Vec<DeviceId>) {
@@ -181,7 +183,8 @@ impl PhoneCrypto {
     }
 
     fn device_pop(&self, account_id: &[u8; 16], dpop_jkt: &str) -> Vec<u8> {
-        let msg = approver_device_pop_message(account_id, &self.device_id, &self.approver_id, dpop_jkt);
+        let msg =
+            approver_device_pop_message(account_id, &self.device_id, &self.approver_id, dpop_jkt);
         self.approver_sk
             .sign(sig_ctx::AGENT_ENROLL_PHONE, &msg)
             .expect("sign pop")
@@ -232,7 +235,13 @@ async fn enable_phone1(
     h: &AgentHarness,
     phone1: &Client,
     email: &str,
-) -> (common::Session, PhoneCrypto, ApproverSetBody, [u8; 32], Vec<u8>) {
+) -> (
+    common::Session,
+    PhoneCrypto,
+    ApproverSetBody,
+    [u8; 32],
+    Vec<u8>,
+) {
     let session = register_and_sign_in(phone1, email).await;
     let user_uuid = Uuid::parse_str(&session.user_id).expect("user uuid");
     let dev_uuid = Uuid::parse_str(&session.device_id).expect("device uuid");
@@ -267,7 +276,12 @@ async fn enable_phone1(
             }),
         )
         .await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{:?}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(
+        reply.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        String::from_utf8_lossy(&reply.body)
+    );
     assert!(reply.header("x-klavidor-server-now").is_some());
     (session, pc, set1, set1_hash, set1_signed)
 }
@@ -409,17 +423,28 @@ async fn pair_runner_qr(
             },
         )
         .await;
-    assert_eq!(committed.status, StatusCode::NO_CONTENT, "{:?}", String::from_utf8_lossy(&committed.body));
+    assert_eq!(
+        committed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        String::from_utf8_lossy(&committed.body)
+    );
 
     // Phone polls GET /pair/{id} and verifies 10-digit code.
     let polled = phone
-        .get_authed(&format!("/kem/v1/agents/pair/{pid_b64}"), &session.access_token)
+        .get_authed(
+            &format!("/kem/v1/agents/pair/{pid_b64}"),
+            &session.access_token,
+        )
         .await;
     assert_eq!(polled.status, StatusCode::OK);
     let pj = polled.json();
     assert_eq!(pj["status"], "committed");
-    let code = pairing_check_code(&init_b, &unb64(pj["runnerCommitBody"].as_str().expect("body")))
-        .expect("code");
+    let code = pairing_check_code(
+        &init_b,
+        &unb64(pj["runnerCommitBody"].as_str().expect("body")),
+    )
+    .expect("code");
     assert_eq!(code.len(), 10);
 
     // Runner tries /claim before activation -> 202.
@@ -462,7 +487,10 @@ async fn pair_runner_qr(
     assert_eq!(claimed.status, StatusCode::OK, "{:?}", claimed.json());
     let cj = claimed.json();
     let access_token = cj["accessToken"].as_str().expect("accessToken").to_owned();
-    let refresh_token = cj["refreshToken"].as_str().expect("refreshToken").to_owned();
+    let refresh_token = cj["refreshToken"]
+        .as_str()
+        .expect("refreshToken")
+        .to_owned();
     assert!(access_token.starts_with("klv_ra_"));
     assert!(refresh_token.starts_with("klv_rr_"));
     assert_eq!(cj["expiresIn"], 600);
@@ -480,7 +508,11 @@ async fn pair_runner_qr(
         .await;
     assert_eq!(replay.status, StatusCode::NOT_FOUND);
 
-    (RunnerId(Uuid::from_bytes(rc.runner_id)), access_token, refresh_token)
+    (
+        RunnerId(Uuid::from_bytes(rc.runner_id)),
+        access_token,
+        refresh_token,
+    )
 }
 
 // ---- Tests ----
@@ -508,7 +540,10 @@ async fn feature_flag_and_home_server_guard_and_server_now_header() {
     let h_on = AgentHarness::new(true);
     let c_on = h_on.client();
     let cfg_on = c_on.get("/kem/v1/config").await;
-    let features_on = cfg_on.json()["features"].as_array().expect("features").clone();
+    let features_on = cfg_on.json()["features"]
+        .as_array()
+        .expect("features")
+        .clone();
     assert!(features_on.iter().any(|f| f == "agent-access-1"));
 
     // 3. Replica server returns 409 {"error":"home_server_required"} + X-Klavidor-Server-Now.
@@ -780,7 +815,10 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
 
     // Runner polls pending request -> 202.
     let pending_poll = runner
-        .get_authed(&format!("/kem/v1/agents/runner/requests/{}", req_id.0), &access2)
+        .get_authed(
+            &format!("/kem/v1/agents/runner/requests/{}", req_id.0),
+            &access2,
+        )
         .await;
     assert_eq!(pending_poll.status, StatusCode::ACCEPTED);
 
@@ -789,7 +827,10 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
         .get_authed("/kem/v1/agents/requests", &sess1_temp.access_token)
         .await;
     assert_eq!(list.status, StatusCode::OK);
-    let reqs = list.json()["requests"].as_array().expect("requests").clone();
+    let reqs = list.json()["requests"]
+        .as_array()
+        .expect("requests")
+        .clone();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0]["requestId"], req_id.0.to_string());
 
@@ -839,13 +880,19 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
 
     // Runner fetches release -> 200 application/octet-stream exact 34,397 B, atomically deleted!
     let got_rel = runner
-        .get_authed(&format!("/kem/v1/agents/runner/requests/{}", req_id.0), &access2)
+        .get_authed(
+            &format!("/kem/v1/agents/runner/requests/{}", req_id.0),
+            &access2,
+        )
         .await;
     assert_eq!(got_rel.status, StatusCode::OK);
     assert_eq!(got_rel.content_type(), "application/octet-stream");
     assert_eq!(got_rel.body, release_bytes);
     let got_again = runner
-        .get_authed(&format!("/kem/v1/agents/runner/requests/{}", req_id.0), &access2)
+        .get_authed(
+            &format!("/kem/v1/agents/runner/requests/{}", req_id.0),
+            &access2,
+        )
         .await;
     assert_eq!(got_again.status, StatusCode::NOT_FOUND);
 
@@ -883,6 +930,31 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
             key_box: vec![0x52; KEY_BOX_LEN],
         }],
     };
+    // Cancelling a non-existent requestId must return 404 and dispatch NO notice or push (KS-N02).
+    let bogus_cancel = runner
+        .send(
+            "POST",
+            &format!("/kem/v1/agents/runner/requests/{}/cancel", Uuid::new_v4()),
+            Req {
+                access_token: Some(&access2),
+                headers: vec![("content-type", "application/octet-stream".to_owned())],
+                raw_body: Some(notice_frame.encode().expect("encode")),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(bogus_cancel.status, StatusCode::NOT_FOUND);
+    assert!(h.push.cancels.lock().expect("lock").is_empty());
+
+    let alert_cid = h
+        .push
+        .alerts
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("alert recorded")
+        .2
+        .clone();
     let cancelled = runner
         .send(
             "POST",
@@ -896,12 +968,22 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
         )
         .await;
     assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
-    assert_eq!(h.push.cancels.lock().expect("lock").len(), 1);
+    {
+        let cancels = h.push.cancels.lock().expect("lock");
+        assert_eq!(cancels.len(), 1);
+        assert_eq!(
+            cancels[0].2, alert_cid,
+            "cancel push must carry the exact collapse_id of the cancelled request"
+        );
+    }
     let notices = phone1
         .get_authed("/kem/v1/agents/notices", &sess1_temp.access_token)
         .await;
     assert_eq!(notices.status, StatusCode::OK);
-    let n_arr = notices.json()["notices"].as_array().expect("notices").clone();
+    let n_arr = notices.json()["notices"]
+        .as_array()
+        .expect("notices")
+        .clone();
     assert_eq!(n_arr.len(), 1);
     assert_eq!(n_arr[0]["kind"], "cancel");
     let notice_id = n_arr[0]["noticeId"].as_str().expect("id").to_owned();
@@ -1078,9 +1160,43 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
     // Advance clock past expires_at -> 410 Gone!
     h.app.clock.advance(time::Duration::seconds(320));
     let expired = runner
-        .get_authed(&format!("/kem/v1/agents/runner/requests/{}", last_open.0), &access2)
+        .get_authed(
+            &format!("/kem/v1/agents/runner/requests/{}", last_open.0),
+            &access2,
+        )
         .await;
     assert_eq!(expired.status, StatusCode::GONE);
+
+    // Scheduled account erasure (grace period) must immediately block runner auth and refresh (KS-N01).
+    let account_user_id = UserId(Uuid::parse_str(&sess1_temp.user_id).expect("uuid"));
+    h.app.store.set_erasure_pending(account_user_id, true);
+    assert_eq!(
+        runner
+            .get_authed("/kem/v1/agents/runner/inbox", &access2)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "runner access token must be rejected while account erasure is pending"
+    );
+    assert_eq!(
+        runner
+            .post(
+                "/kem/v1/agents/runner/token/refresh",
+                json!({"refreshToken": refresh2}),
+            )
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "runner token refresh must be rejected while account erasure is pending"
+    );
+    h.app.store.set_erasure_pending(account_user_id, false);
+    assert_eq!(
+        runner
+            .get_authed("/kem/v1/agents/runner/inbox", &access2)
+            .await
+            .status,
+        StatusCode::OK
+    );
 
     // Revoke runner -> 204; both access and refresh tokens immediately invalid (401).
     assert_eq!(
@@ -1120,8 +1236,7 @@ async fn qr_pairing_dpop_refresh_isolation_spoofed_device_and_release_lifecycle(
 async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
     let h = AgentHarness::new(true);
     let phone = h.client();
-    let (sess, pc, _set1, _h1, set1_signed) =
-        enable_phone1(&h, &phone, "sas@example.org").await;
+    let (sess, pc, _set1, _h1, set1_signed) = enable_phone1(&h, &phone, "sas@example.org").await;
     let user_uuid = Uuid::parse_str(&sess.user_id).expect("uuid");
     let runner = h.eddsa_client();
     let rc = RunnerCrypto::generate(22);
@@ -1288,7 +1403,10 @@ async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
 
     // Phone polls GET /pair/sas/{sasId} -> sees runner commit.
     let status = phone
-        .get_authed(&format!("/kem/v1/agents/pair/sas/{sas_id_b64}"), &sess.access_token)
+        .get_authed(
+            &format!("/kem/v1/agents/pair/sas/{sas_id_b64}"),
+            &sess.access_token,
+        )
         .await;
     assert_eq!(status.status, StatusCode::OK);
     assert_eq!(status.json()["status"], "runner_committed");
@@ -1342,7 +1460,8 @@ async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
     assert_eq!(rev_fetch.status, StatusCode::OK);
     let rj = rev_fetch.json();
     assert_eq!(rj["status"], "phone_revealed");
-    let words_phone = sas_word_indexes(&c_phone, &r_phone, &r_runner, &init_b, &r_com_b).expect("words");
+    let words_phone =
+        sas_word_indexes(&c_phone, &r_phone, &r_runner, &init_b, &r_com_b).expect("words");
     let words_runner = sas_word_indexes(
         &c_phone,
         &unb64(rj["rPhone"].as_str().expect("rPhone"))
@@ -1381,7 +1500,12 @@ async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
         )
         .await;
     assert_eq!(claim.status, StatusCode::OK);
-    assert!(claim.json()["accessToken"].as_str().expect("tok").starts_with("klv_ra_"));
+    assert!(
+        claim.json()["accessToken"]
+            .as_str()
+            .expect("tok")
+            .starts_with("klv_ra_")
+    );
     // Second claim -> 404.
     assert_eq!(
         runner
@@ -1410,17 +1534,8 @@ async fn phone_to_phone_enrollment_cas_approver_set_and_split_brain_rejection() 
     // Pair a runner so we can verify ApproverSetBox delivery via /runner/inbox.
     let runner = h.eddsa_client();
     let rc = RunnerCrypto::generate(33);
-    let (runner_id, r_access, _) = pair_runner_qr(
-        &h,
-        &phone1,
-        &sess1,
-        &pc1,
-        &set1_signed,
-        &runner,
-        &rc,
-        0x77,
-    )
-    .await;
+    let (runner_id, r_access, _) =
+        pair_runner_qr(&h, &phone1, &sess1, &pc1, &set1_signed, &runner, &rc, 0x77).await;
 
     // Phone 2 signs in to the same account and uploads its candidate ApproverEntry.
     let phone2 = h.client();
@@ -1515,7 +1630,12 @@ async fn phone_to_phone_enrollment_cas_approver_set_and_split_brain_rejection() 
             }),
         )
         .await;
-    assert_eq!(updated.status, StatusCode::NO_CONTENT, "{:?}", String::from_utf8_lossy(&updated.body));
+    assert_eq!(
+        updated.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        String::from_utf8_lossy(&updated.body)
+    );
 
     // Split-brain / stale-epoch CAS attempt (Phone 1 re-submitting epoch 2 against current=2) -> 409!
     let split = phone1
@@ -1684,14 +1804,15 @@ async fn sync_exclude_kinds_omits_agent_receipt_batch_while_advancing_cursor() {
         )
         .await;
     assert_eq!(post_filtered.status, StatusCode::OK);
-    let p_items = post_filtered.json()["items"].as_array().expect("items").clone();
+    let p_items = post_filtered.json()["items"]
+        .as_array()
+        .expect("items")
+        .clone();
     assert_eq!(p_items.len(), 1);
     assert_eq!(p_items[0]["kind"], "login");
 
     // Full GET /sync without excludeKinds still sees both items.
-    let full = client
-        .get_authed("/kem/v1/sync", &sess.access_token)
-        .await;
+    let full = client.get_authed("/kem/v1/sync", &sess.access_token).await;
     assert_eq!(full.status, StatusCode::OK);
     assert_eq!(full.json()["items"].as_array().expect("items").len(), 2);
 }
@@ -1707,17 +1828,8 @@ async fn live_runner_auth_wakes_on_release_and_revokes_immediately_on_delete_and
     let user_id = UserId(Uuid::parse_str(&sess.user_id).expect("uuid"));
     let runner = h.eddsa_client();
     let rc = RunnerCrypto::generate(44);
-    let (runner_id, r_access, _) = pair_runner_qr(
-        &h,
-        &phone,
-        &sess,
-        &pc,
-        &set1_signed,
-        &runner,
-        &rc,
-        0x99,
-    )
-    .await;
+    let (runner_id, r_access, _) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x99).await;
 
     // 1. `/kem/v1/live` authenticates the runner token + DPoP (fails only on missing WS Upgrade
     //    header -> 400, NOT 401/403).
@@ -2097,7 +2209,10 @@ async fn cross_tenant_idor_control_cap_dpop_nonce_and_admin_disabled_rejections(
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        bob_runner.get_authed("/kem/v1/live", &bob_access).await.status,
+        bob_runner
+            .get_authed("/kem/v1/live", &bob_access)
+            .await
+            .status,
         StatusCode::UNAUTHORIZED
     );
 }
@@ -2351,8 +2466,13 @@ async fn disable_reenable_result_transit_grace_notice_pagination_and_approver_in
         account_key_version: 1,
         account_bundle_fingerprint: [0x55; 64],
         enrolling_approver_id: pc1.approver_id,
-        runner_pk_hash: runner_pk_hash(&rc.runner_id, &r_sig_pk, &r_kx_pk, &runner.key.thumbprint())
-            .expect("hash"),
+        runner_pk_hash: runner_pk_hash(
+            &rc.runner_id,
+            &r_sig_pk,
+            &r_kx_pk,
+            &runner.key.thumbprint(),
+        )
+        .expect("hash"),
         approver_set_signed: set2_signed.clone(),
         account_display_name: "Invariants".to_owned(),
         phone_display_name: "Phone 1".to_owned(),
@@ -2458,7 +2578,10 @@ async fn disable_reenable_result_transit_grace_notice_pagination_and_approver_in
         )
         .await;
     assert_eq!(claimed.status, StatusCode::OK);
-    let r_access = claimed.json()["accessToken"].as_str().expect("tok").to_owned();
+    let r_access = claimed.json()["accessToken"]
+        .as_str()
+        .expect("tok")
+        .to_owned();
 
     // 3. 15-second release transit grace:
     //    - req_in_grace released before expiry, fetched at expires_at + 10s -> 200 OK
@@ -2621,7 +2744,9 @@ async fn sync_multi_kind_exclude_kinds_with_pagination() {
     for _ in 0..10 {
         let url = match &cursor {
             None => "/kem/v1/sync?limit=1&excludeKinds=agent-receipt-batch,note".to_owned(),
-            Some(c) => format!("/kem/v1/sync?limit=1&since={c}&excludeKinds=agent-receipt-batch,note"),
+            Some(c) => {
+                format!("/kem/v1/sync?limit=1&since={c}&excludeKinds=agent-receipt-batch,note")
+            }
         };
         let reply = client.get_authed(&url, &sess.access_token).await;
         if reply.status == StatusCode::NOT_MODIFIED {

@@ -12,7 +12,7 @@ use kemlock_app::passkeys::{
     PasskeySignIn, PasskeyVerifyInput, SecurityKeyError, SecurityKeyInfo, SecurityKeyStep,
     SecurityKeys,
 };
-use kemlock_app::ports::{SecretSeal, StoreError, TwoFactorMethod, UserRepo};
+use kemlock_app::ports::{Clock, SecretSeal, StoreError, TwoFactorMethod, UserRepo};
 use kemlock_app::sso::{RequireSso, SpaceMembership, SpaceRole, SsoError};
 use kemlock_app::{DeviceInfo, SignedIn, TokenPair};
 use kemlock_domain::{DeviceKind, Passkey, PrfWrap, SpaceId, UserId};
@@ -1496,4 +1496,42 @@ async fn a_passkey_that_alone_opens_the_vault_is_refused_at_the_check() {
         Err(AppError::LastWayIn)
     );
     assert_eq!(fx.manage().check_delete(user, second.id).await, Ok(()));
+}
+
+#[tokio::test]
+async fn security_key_step_options_enforces_security_stamp_and_email_confirmation() {
+    let mut fx = Fx::new();
+    let user = fx.user(EMAIL).await;
+    fx.register_key(user, None, "Yubi", b"yubi").await;
+
+    let step = password_step(&fx, JKT).await;
+    assert!(fx.step().options(&step.challenge, JKT).await.is_ok());
+
+    // Rotating the account's security stamp invalidates options as well as verify (KS-L03).
+    let mut account = fx.world.store.user(user).expect("user");
+    account.security_stamp = uuid::Uuid::new_v4();
+    fx.world.store.put_user(account);
+    assert_eq!(
+        fx.step().options(&step.challenge, JKT).await,
+        Err(AppError::ChallengeExpired)
+    );
+
+    // When signups_verify is on and the account's email is unconfirmed, options refuses with
+    // EmailNotConfirmed (KS-L03).
+    fx.world.config.signups_verify = true;
+    let fresh = password_step(&fx, JKT).await;
+    let now = fx.world.env.clock.now();
+    UserRepo::hold_unconfirmed(
+        &fx.world.store,
+        user,
+        [0x11; 32],
+        now,
+        now + Duration::hours(1),
+    )
+    .await
+    .expect("unconfirmed");
+    assert_eq!(
+        fx.step().options(&fresh.challenge, JKT).await,
+        Err(AppError::EmailNotConfirmed)
+    );
 }

@@ -219,8 +219,9 @@ impl kemlock_api_kem::state::AgentPushHook for ServerAgentPush {
         &self,
         user: kemlock_domain::UserId,
         target_devices: Vec<kemlock_domain::DeviceId>,
+        collapse_id: String,
     ) {
-        self.0.notify_cancel(user, target_devices);
+        self.0.notify_cancel(user, target_devices, collapse_id);
     }
 
     fn notify_lease_wake(
@@ -674,8 +675,8 @@ where
 
     let (blobs, blob_settings) = files::open_blobs(&config.data_folder)?;
 
-    let sso_runtime =
-        sso::runtime(store.clone()).map_err(|e| RunError::Config(format!("SSO: {e}")))?;
+    let sso_runtime = sso::runtime(store.clone(), config.sso_allow_private)
+        .map_err(|e| RunError::Config(format!("SSO: {e}")))?;
     let relying_party = passkeys::relying_party(&config.domain)
         .map_err(|e| RunError::Config(format!("KEMLOCK_DOMAIN (WebAuthn): {e}")))?;
     let erasure_files =
@@ -690,7 +691,9 @@ where
         notices: api.background_notices(),
     };
     let account_routes = kemlock_api_kem::account_router(api.clone(), store.clone(), erasure_files);
-    let gate: Arc<dyn AdminGate> = Arc::new(ApiGate::new(api.clone()));
+    let api_gate = Arc::new(ApiGate::new(api.clone()));
+    let gate: Arc<dyn AdminGate> = api_gate.clone();
+    let home_auth: Arc<dyn kemlock_api_fed::HomeAuth> = api_gate;
     federation::share_identity(config, &server_key, &store).await?;
     // The largest file as the console last saved it, else the one the file routes are built with.
     let largest_file = {
@@ -722,6 +725,7 @@ where
             on_arrival,
         },
         gate,
+        home_auth,
         make,
     )?;
     let (files_router, files) =
@@ -811,7 +815,8 @@ where
                 move || settings.nudge()
             })
             .with_push_relay(notifications.push_relay.clone())
-            .with_data_folder(config.data_folder.display().to_string()),
+            .with_data_folder(config.data_folder.display().to_string())
+            .with_sso_allow_private(config.sso_allow_private),
         ))
         .merge(federated.router)
         // Members, roles, policies and keys of a federated space are written at its home only.

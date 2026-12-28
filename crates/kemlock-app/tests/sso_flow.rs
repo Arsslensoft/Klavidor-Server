@@ -1526,6 +1526,87 @@ async fn a_failing_group_sync_does_not_stop_the_sign_in() {
     assert_eq!(sso.groups.calls().len(), 1);
 }
 
+#[tokio::test]
+async fn touch_identity_and_group_sync_are_deferred_until_after_second_step() {
+    let sso = Sso::new();
+    let space = SpaceId::random();
+    sso.configure(|s| {
+        s.group_rules = vec![rule("eng", space, SpaceRole::Admin)];
+    });
+    // First sign-in creates the account and links the identity.
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let first = sso.sign_in("provider-code-1").await.expect("first sign-in");
+    let user = first.user;
+    let initial_touch = sso
+        .repos
+        .find_identity(ISSUER, "sub-1")
+        .await
+        .expect("read")
+        .expect("linked")
+        .last_login_at;
+    assert_eq!(sso.groups.calls().len(), 1);
+
+    // Enable TOTP on the account and advance the clock.
+    enable_totp(&sso.world, user).await;
+    sso.world.env.clock.advance(time::Duration::minutes(10));
+
+    // Second sign-in with no IdP MFA must ask for Kemlock 2FA and MUST NOT touch the identity or
+    // apply group rules before 2FA passes.
+    let mut c = claims("sub-1", "ada@example.org");
+    c.groups = vec!["eng".to_owned()];
+    sso.provider.say(c);
+    let pending = sso.sign_in("provider-code-2").await.expect("second step");
+    let SignedIn::SecondStep(step) = &pending.outcome else {
+        panic!("expected second step");
+    };
+    let still_untouched = sso
+        .repos
+        .find_identity(ISSUER, "sub-1")
+        .await
+        .expect("read")
+        .expect("linked")
+        .last_login_at;
+    assert_eq!(
+        still_untouched, initial_touch,
+        "identity must not be touched before 2FA"
+    );
+    assert_eq!(
+        sso.groups.calls().len(),
+        1,
+        "group rules must not run before 2FA"
+    );
+    assert!(sso.world.store.sso_touches().is_empty());
+    assert!(sso.world.store.sso_groups().is_empty());
+
+    // Once 2FA passes, deferred touch and group sync execute.
+    let tokens = sso
+        .world
+        .sign_in()
+        .second_step(SecondStepInput {
+            challenge: step.challenge.clone(),
+            method: TwoFactorMethod::Totp,
+            code: totp_code(&sso.world, user),
+            jkt: JKT.to_owned(),
+        })
+        .await
+        .expect("second step succeeds");
+    assert_eq!(tokens.user, user);
+    assert_eq!(
+        sso.world.store.sso_touches(),
+        vec![(
+            ISSUER.to_owned(),
+            "sub-1".to_owned(),
+            "ada@example.org".to_owned()
+        )]
+    );
+    let deferred = sso.world.store.sso_groups();
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].0, user);
+    assert_eq!(deferred[0].1.len(), 1);
+    assert_eq!(deferred[0].1[0].space, space);
+    assert_eq!(deferred[0].1[0].role, SpaceRole::Admin);
+}
+
 // ---------------------------------------------------------------------------------------------
 // back-channel logout
 

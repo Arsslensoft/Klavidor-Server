@@ -21,6 +21,7 @@ use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::{Limiter, ip_key};
 use crate::state::{Api, Crypto, RunnerLiveAuth, Store};
+use axum::Json;
 use axum::Router;
 use axum::body::{Body as HttpBody, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -29,7 +30,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::Json;
 use kemlock_app::admin::Live;
 use kemlock_app::agents::{
     AgentError, AgentRepo, ReleaseFetchOutcome, generate_runner_tokens, hash_token,
@@ -50,12 +50,11 @@ use kemlock_crypto::sig::{SigPublicKey, SigSuite, context as sig_ctx};
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, AgentNoticeUploadFrame,
     AgentRequestUploadFrame, ApproverBinding, CONTROL_BOX_LEN, ENROLL_PHONE_TTL_SECS, FrameError,
-    LEASE_WAKE_WINDOW_SECS, MAX_APPROVER_SET_BOX_LEN, MAX_MANIFEST_BOX_LEN,
-    MAX_NOTICES_PAGE_LIMIT, MAX_PENDING_REQUESTS_PAGE_LIMIT, MAX_REQUEST_TTL_SECS,
-    MAX_REQUESTS_PER_HOUR_PER_RUNNER, PairedRunner, PairingSlot, PendingAgentRequest,
-    QR_EXTEND_TTL_SECS, QR_MAX_TOTAL_TTL_SECS, QR_SCAN_TTL_SECS, RELEASE_BOX_LEN,
-    RUNNER_ACCESS_TTL_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SAS_TTL_SECS,
-    SasPairingSlot, StagedRunnerTokens,
+    LEASE_WAKE_WINDOW_SECS, MAX_APPROVER_SET_BOX_LEN, MAX_MANIFEST_BOX_LEN, MAX_NOTICES_PAGE_LIMIT,
+    MAX_PENDING_REQUESTS_PAGE_LIMIT, MAX_REQUEST_TTL_SECS, MAX_REQUESTS_PER_HOUR_PER_RUNNER,
+    PairedRunner, PairingSlot, PendingAgentRequest, QR_EXTEND_TTL_SECS, QR_MAX_TOTAL_TTL_SECS,
+    QR_SCAN_TTL_SECS, RELEASE_BOX_LEN, RUNNER_ACCESS_TTL_SECS, RunnerApproverUpdate,
+    RunnerControlItem, RunnerManifest, SAS_TTL_SECS, SasPairingSlot, StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use serde::de::DeserializeOwned;
@@ -94,6 +93,8 @@ const OPEN_REQUESTS_RETRY_SECS: u64 = 30;
 struct AgentLimits {
     /// 60 requests/hour per runner (`POST /kem/v1/agents/runner/requests`).
     request_hour: Limiter,
+    /// 60 cancels/hour per runner (`POST /kem/v1/agents/runner/requests/{id}/cancel`).
+    cancel_hour: Limiter,
     /// 1 lease-wake/hour per runner (`POST /kem/v1/agents/runner/lease-wake`).
     lease_wake: Limiter,
     /// Unauthenticated pairing polling/commits per IP: flat 60/min (no exponential backoff on
@@ -107,6 +108,7 @@ impl Default for AgentLimits {
     fn default() -> Self {
         AgentLimits {
             request_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
+            cancel_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
@@ -172,6 +174,9 @@ impl<S: Store, A: AgentRepo + 'static> RunnerLiveAuth for RepoRunnerAuth<S, A> {
             if UserRepo::account_disabled(&self.store, runner.user)
                 .await
                 .unwrap_or(true)
+                || UserRepo::erasure_pending(&self.store, runner.user)
+                    .await
+                    .map_or(true, |pending| pending.is_some())
             {
                 return None;
             }
@@ -183,11 +188,7 @@ impl<S: Store, A: AgentRepo + 'static> RunnerLiveAuth for RepoRunnerAuth<S, A> {
         })
     }
 
-    fn runner_is_live<'a>(
-        &'a self,
-        runner_id: RunnerId,
-        jkt: &'a str,
-    ) -> BoxFuture<'a, bool> {
+    fn runner_is_live<'a>(&'a self, runner_id: RunnerId, jkt: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             if !self.live.agent_access_1() {
                 return false;
@@ -206,9 +207,16 @@ impl<S: Store, A: AgentRepo + 'static> RunnerLiveAuth for RepoRunnerAuth<S, A> {
             {
                 return false;
             }
-            !UserRepo::account_disabled(&self.store, runner.user)
+            if UserRepo::account_disabled(&self.store, runner.user)
                 .await
                 .unwrap_or(true)
+                || UserRepo::erasure_pending(&self.store, runner.user)
+                    .await
+                    .map_or(true, |pending| pending.is_some())
+            {
+                return false;
+            }
+            true
         })
     }
 }
@@ -503,6 +511,10 @@ where
         if UserRepo::account_disabled(&env.api.store, runner.user)
             .await
             .map_err(AppError::from)?
+            || UserRepo::erasure_pending(&env.api.store, runner.user)
+                .await
+                .map_err(AppError::from)?
+                .is_some()
         {
             env.api.limits.proof.fail(&ip_k, now_unix);
             return Err(invalid_token(Problem::from(AppError::Unauthorized)));
@@ -523,7 +535,11 @@ where
         }
         env.api
             .dpop
-            .record_for_account(&pending, format!("user:{}", runner.user).as_bytes(), now_unix)
+            .record_for_account(
+                &pending,
+                format!("user:{}", runner.user).as_bytes(),
+                now_unix,
+            )
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(RunnerAuthed { runner })
     }
@@ -557,7 +573,12 @@ where
         let pending = env
             .api
             .dpop
-            .verify_unrecorded(proof, parts.method.as_str(), parts.uri.path(), env.api.now())
+            .verify_unrecorded(
+                proof,
+                parts.method.as_str(),
+                parts.uri.path(),
+                env.api.now(),
+            )
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(UnrecordedDpop {
             jkt: pending.jkt.clone(),
@@ -756,9 +777,9 @@ fn decode_stored_approver_set_body(signed: &[u8]) -> Result<ApproverSetBody, Pro
         )));
     }
     let sig_len = u32::from_be_bytes([signed[1], signed[2], signed[3], signed[4]]) as usize;
-    let body_len_off = 5usize.checked_add(sig_len).ok_or_else(|| {
-        Problem::from(AppError::Store("approver_set_signed overflow".to_owned()))
-    })?;
+    let body_len_off = 5usize
+        .checked_add(sig_len)
+        .ok_or_else(|| Problem::from(AppError::Store("approver_set_signed overflow".to_owned())))?;
     if body_len_off + 4 > signed.len() {
         return Err(Problem::from(AppError::Store(
             "stored approver_set_signed is truncated".to_owned(),
@@ -771,9 +792,9 @@ fn decode_stored_approver_set_body(signed: &[u8]) -> Result<ApproverSetBody, Pro
         signed[body_len_off + 3],
     ]) as usize;
     let body_start = body_len_off + 4;
-    let body_end = body_start.checked_add(body_len).ok_or_else(|| {
-        Problem::from(AppError::Store("approver_set_signed overflow".to_owned()))
-    })?;
+    let body_end = body_start
+        .checked_add(body_len)
+        .ok_or_else(|| Problem::from(AppError::Store("approver_set_signed overflow".to_owned())))?;
     if body_end != signed.len() {
         return Err(Problem::from(AppError::Store(
             "stored approver_set_signed trailing bytes".to_owned(),
@@ -1545,9 +1566,7 @@ where
                 .get_enroll_slot(user, id, now)
                 .await
                 .map_err(AppError::from)?
-                .ok_or_else(|| {
-                    Problem::bad_request("enrollId was not found or has expired")
-                })?;
+                .ok_or_else(|| Problem::bad_request("enrollId was not found or has expired"))?;
             Some(slot)
         }
         None => None,
@@ -1718,7 +1737,9 @@ where
         (now_unix + QR_SCAN_TTL_SECS).min(init_expires_at)
     };
     if expires_unix <= now_unix {
-        return Err(Problem::bad_request("pairing slot expires_at is in the past"));
+        return Err(Problem::bad_request(
+            "pairing slot expires_at is in the past",
+        ));
     }
     let expires_at = OffsetDateTime::from_unix_timestamp(expires_unix)
         .map_err(|_| Problem::bad_request("invalid expiresAt"))?;
@@ -2538,7 +2559,11 @@ where
     if let Some(user) = slot.user {
         env.api
             .dpop
-            .record_for_account(&dpop.pending, format!("user:{user}").as_bytes(), env.api.now())
+            .record_for_account(
+                &dpop.pending,
+                format!("user:{user}").as_bytes(),
+                env.api.now(),
+            )
             .map_err(|e| dpop_problem(&env.api, e))?;
     }
     let staged = env
@@ -2687,10 +2712,7 @@ where
         control_box: body.into_vec(),
         created_at: now,
     };
-    env.agents
-        .push_control(item)
-        .await
-        .map_err(agent_problem)?;
+    env.agents.push_control(item).await.map_err(agent_problem)?;
     env.api.hub.wake_runner(runner_id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2840,6 +2862,10 @@ where
         || UserRepo::account_disabled(&env.api.store, runner.user)
             .await
             .map_err(AppError::from)?
+        || UserRepo::erasure_pending(&env.api.store, runner.user)
+            .await
+            .map_err(AppError::from)?
+            .is_some()
     {
         env.api.limits.proof.fail(&ip_k, now_unix);
         return Err(invalid_token(Problem::from(AppError::Unauthorized)));
@@ -2937,8 +2963,9 @@ where
             .await
             .unwrap_or_default();
         if !target_devices.is_empty() {
-            let exp_sec = u32::try_from((frame.expires_at - now_unix).clamp(1, MAX_REQUEST_TTL_SECS))
-                .unwrap_or(300);
+            let exp_sec =
+                u32::try_from((frame.expires_at - now_unix).clamp(1, MAX_REQUEST_TTL_SECS))
+                    .unwrap_or(300);
             push.notify_alert(
                 runner.user,
                 target_devices,
@@ -3016,6 +3043,12 @@ where
     let request_id = AgentRequestId(parse_uuid_param("requestId", &request_id_raw)?);
     let frame = AgentNoticeUploadFrame::decode(&body.0).map_err(frame_problem)?;
     let now = env.api.crypto.now();
+    let now_unix = now.unix_timestamp();
+    let limiter_key = format!("runner:{}", runner.runner_id.0);
+    env.limits
+        .cancel_hour
+        .flat(&limiter_key, now_unix)
+        .map_err(rate_limited)?;
     let notice = AgentNoticeItem {
         notice_id: NoticeId::random(),
         user: runner.user,
@@ -3026,11 +3059,14 @@ where
         key_boxes: frame.key_boxes,
         created_at: now,
     };
-    let _ = env
+    let deleted = env
         .agents
         .cancel_request(runner.runner_id, request_id, notice, now)
         .await
         .map_err(AppError::from)?;
+    if !deleted {
+        return Err(Problem::not_found());
+    }
     env.api.hub.nudge_user_ws(runner.user);
     if let Some(push) = env.api.agent_push() {
         let target_devices = env
@@ -3039,7 +3075,7 @@ where
             .await
             .unwrap_or_default();
         if !target_devices.is_empty() {
-            push.notify_cancel(runner.user, target_devices);
+            push.notify_cancel(runner.user, target_devices, opaque_collapse_id(request_id));
         }
     }
     Ok(StatusCode::NO_CONTENT)

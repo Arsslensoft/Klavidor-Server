@@ -34,7 +34,7 @@ async fn rp_with(secret: Option<&str>) -> Rp {
     };
     Rp {
         provider,
-        oidc: OidcClient::new().expect("the client builds"),
+        oidc: OidcClient::allowing_private(true).expect("the client builds"),
         config,
     }
 }
@@ -371,7 +371,7 @@ async fn a_rotated_signing_key_is_picked_up_without_a_restart() {
 #[tokio::test]
 async fn a_stale_cache_refetches_after_its_ttl_too() {
     let rp = rp().await;
-    let oidc = OidcClient::new()
+    let oidc = OidcClient::allowing_private(true)
         .expect("builds")
         .with_cache_ttl(Duration::ZERO);
     let request = request();
@@ -476,7 +476,7 @@ async fn forged_logout_tokens_force_one_fetch_of_the_keys_not_one_each() {
 #[tokio::test]
 async fn a_rotation_is_still_found_once_the_floor_has_passed() {
     let rp = rp().await;
-    let oidc = OidcClient::new()
+    let oidc = OidcClient::allowing_private(true)
         .expect("builds")
         .with_refresh_floor(Duration::from_millis(50));
     oidc.validate_logout_token(&rp.config, &rp.provider.logout_token(Some("a"), None))

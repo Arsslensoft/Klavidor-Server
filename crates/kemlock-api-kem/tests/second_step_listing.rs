@@ -60,3 +60,15 @@ async fn a_server_that_can_mail_lists_the_emailed_code() {
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     assert_eq!(reply.json()["methods"], json!(["email"]));
 }
+
+#[test]
+fn setting_long_email_expiration_raises_used_challenges_ttl() {
+    let app = App::new(true);
+    assert_eq!(app.api.challenge_replay_ttl_secs(), 3660);
+    app.api.set_two_step_settings(TwoStepSettings {
+        email_enabled: true,
+        email_expiration_secs: 3600,
+        ..TwoStepSettings::default()
+    });
+    assert_eq!(app.api.challenge_replay_ttl_secs(), 2 * 3600 + 60);
+}

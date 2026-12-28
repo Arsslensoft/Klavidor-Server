@@ -49,11 +49,7 @@ pub trait RunnerLiveAuth: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Option<(RunnerId, UserId, i64)>>;
 
     /// Rechecks whether `runner_id` is still active and bound to `jkt`.
-    fn runner_is_live<'a>(
-        &'a self,
-        runner_id: RunnerId,
-        jkt: &'a str,
-    ) -> BoxFuture<'a, bool>;
+    fn runner_is_live<'a>(&'a self, runner_id: RunnerId, jkt: &'a str) -> BoxFuture<'a, bool>;
 }
 
 /// Fast-path push notification hook for Agent Access events (bypasses 1s sync gather delay).
@@ -65,7 +61,7 @@ pub trait AgentPushHook: Send + Sync + std::fmt::Debug {
         collapse_id: String,
         expiration_sec: u32,
     );
-    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>);
+    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>, collapse_id: String);
     fn notify_lease_wake(&self, user: UserId, target_devices: Vec<DeviceId>);
 }
 
@@ -411,6 +407,9 @@ pub struct Inner<S, P, K> {
     /// The same for the finishes nobody is signed in for (the password sign-in, a passkey sign-in),
     /// which anyone can start: a set of their own, so a flood of them can't refuse the other.
     pub used_states_open: TimedSet,
+    /// Two-step sign-in challenges that have already succeeded, remembered for at least their
+    /// lifetime so a consumed `Challenge` blob cannot be replayed across second-step endpoints.
+    pub(crate) used_challenges: TimedSet,
     /// The `/live` sockets each account holds open, which are capped per account.
     pub(crate) live_sockets: crate::live::LiveSockets,
     /// Devices whose use of this API was recorded in the last minute, so an authenticated request
@@ -494,6 +493,37 @@ impl<S, P, K> Api<S, P, K> {
         let fresh = self.used_states.insert(state, now)?;
         Ok(fresh && !self.used_states_open.contains(state, now))
     }
+
+    /// Whether a two-step `Challenge` blob has already completed a second step.
+    pub(crate) fn challenge_consumed(&self, challenge: &[u8], now: i64) -> bool {
+        self.used_challenges.contains(challenge, now)
+    }
+
+    /// Marks a two-step `Challenge` blob as consumed upon successful 2FA completion.
+    pub(crate) fn consume_challenge(&self, challenge: &[u8], now: i64) -> Result<bool, Full> {
+        self.used_challenges.insert(challenge, now)
+    }
+
+    /// Raises `used_challenges`'s TTL so consumed challenges stay remembered for at least
+    /// `2 * email_expiration_secs + 60` seconds (matching `StepFilter::challenge_ttl` plus a
+    /// minute of margin) and never less than the initial floor.
+    pub(crate) fn raise_challenge_replay_ttl(&self, email_expiration_secs: u32) {
+        self.used_challenges
+            .raise_ttl(challenge_replay_ttl(email_expiration_secs));
+    }
+
+    /// The retention TTL (in seconds) of `used_challenges`.
+    pub fn challenge_replay_ttl_secs(&self) -> i64 {
+        self.used_challenges.ttl_secs()
+    }
+}
+
+/// Minimum replay-tracking TTL (seconds) for a two-step `Challenge` given `email_expiration_secs`.
+fn challenge_replay_ttl(email_expiration_secs: u32) -> i64 {
+    i64::from(email_expiration_secs)
+        .saturating_mul(2)
+        .saturating_add(60)
+        .max(3660)
 }
 
 impl<S, P, K> Deref for Api<S, P, K> {
@@ -532,6 +562,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             live,
             used_states: TimedSet::new(states_ttl, MAX_USED_STATES),
             used_states_open: TimedSet::new(states_ttl, MAX_OPEN_USED_STATES),
+            used_challenges: TimedSet::new(states_ttl.max(3660), MAX_USED_STATES),
             live_sockets: crate::live::LiveSockets::default(),
             recorded_use: TimedSet::new(USE_GRANULARITY.whole_seconds(), MAX_USED_STATES),
             resent_invitations: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),
@@ -618,6 +649,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     /// they list are only those. Call it once at start, with the settings `two_step_router`'s
     /// runtime has; a second call changes nothing.
     pub fn set_two_step_settings(&self, settings: TwoStepSettings) {
+        self.raise_challenge_replay_ttl(settings.email_expiration_secs);
         let _ = self.two_step_settings.set(settings);
     }
 
@@ -928,5 +960,23 @@ mod tests {
         assert_eq!(take("2001:db8:1:200::1", 2), Ok(true));
         assert_eq!(take("2001:db8:1:300::1", 3), Err(Full));
         assert_eq!(take("2001:db8:2::1", 4), Ok(true));
+    }
+
+    #[test]
+    fn used_challenges_ttl_covers_configured_email_expiration() {
+        assert_eq!(challenge_replay_ttl(600), 3660);
+        assert_eq!(challenge_replay_ttl(1800), 3660);
+        assert_eq!(challenge_replay_ttl(1831), 2 * 1831 + 60);
+        assert_eq!(challenge_replay_ttl(3600), 2 * 3600 + 60);
+
+        let used_challenges = TimedSet::new(3660, MAX_USED_STATES);
+        let ttl = challenge_replay_ttl(3600);
+        used_challenges.raise_ttl(ttl);
+        assert_eq!(used_challenges.ttl_secs(), 7260);
+        let now = 1_800_000_000;
+        assert_eq!(used_challenges.insert(b"challenge-blob", now), Ok(true));
+        // Still remembered well past the old 3660s floor and up through 2 * 3600 + 59s.
+        assert!(used_challenges.contains(b"challenge-blob", now + 4000));
+        assert!(used_challenges.contains(b"challenge-blob", now + 2 * 3600 + 59));
     }
 }

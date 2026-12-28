@@ -359,6 +359,9 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
+        if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
+            return Err(AppError::EmailNotConfirmed);
+        }
         if !challenge.via_sso {
             self.sso.check(&user, challenge.first_step()).await?;
         }
@@ -420,6 +423,9 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
+        if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
+            return Err(AppError::EmailNotConfirmed);
+        }
         // The second step of an SSO sign-in is not a way round Require SSO: only a password's and
         // an approval's are held to it.
         self.sso.check(&user, challenge.first_step()).await?;

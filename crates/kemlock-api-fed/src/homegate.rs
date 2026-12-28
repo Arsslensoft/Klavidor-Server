@@ -24,12 +24,15 @@
 //! can't check (the vault's settings can't be read) with `503`, never passed on.
 
 use axum::extract::{Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use kemlock_domain::{Owner, ServerId, SpaceId};
+use kemlock_domain::{Owner, ServerId, SpaceId, UserId};
 use kemlock_federation::home::Policy;
 use kemlock_federation::{FedStore, Replica};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// The header that names the home's address in a refusal.
@@ -50,12 +53,27 @@ const HOME_ONLY: [&str; 9] = [
     "report-meta",
 ];
 
+/// Authorizes a caller before a replica reveals `409` and the vault's home server address.
+///
+/// Without this check, probing `/kem/v1/spaces/{uuid}/…` or `/kem/v1/owners/{owner}/signed-writes`
+/// on a replica without credentials (or as a non-member) would reveal which vaults are federated
+/// and where their home servers live.
+pub trait HomeAuth: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        parts: &'a Parts,
+        vault: Owner,
+        admin_route: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Response>> + Send + 'a>>;
+}
+
 /// What the gate needs: the engine, and what to call when the home changed something so the
 /// replicas are visited soon (the server passes the replication job's `mark_dirty`).
 pub struct HomeGate<S> {
     replica: Arc<Replica<S>>,
     changed: Arc<dyn Fn(ServerId) + Send + Sync>,
     wrote: Arc<dyn Fn() + Send + Sync>,
+    auth: Option<Arc<dyn HomeAuth>>,
 }
 
 impl<S> Clone for HomeGate<S> {
@@ -64,6 +82,7 @@ impl<S> Clone for HomeGate<S> {
             replica: self.replica.clone(),
             changed: self.changed.clone(),
             wrote: self.wrote.clone(),
+            auth: self.auth.clone(),
         }
     }
 }
@@ -83,6 +102,7 @@ impl<S: FedStore> HomeGate<S> {
             replica,
             changed,
             wrote: Arc::new(|| {}),
+            auth: None,
         }
     }
 
@@ -91,6 +111,14 @@ impl<S: FedStore> HomeGate<S> {
     #[must_use]
     pub fn on_write(mut self, wrote: Arc<dyn Fn() + Send + Sync>) -> HomeGate<S> {
         self.wrote = wrote;
+        self
+    }
+
+    /// Requires caller authentication and vault authorization before a replica emits `409` and
+    /// `X-Kemlock-Home`.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<dyn HomeAuth>) -> HomeGate<S> {
+        self.auth = Some(auth);
         self
     }
 }
@@ -116,9 +144,25 @@ fn changes_records(method: &Method, path: &str) -> bool {
 pub enum HomeTarget {
     /// The space it writes.
     Space(SpaceId),
-    /// A request for the home-only part of a space whose id this middleware can't read: it is
+    /// An owner whose `signed-writes` requirement it changes (`PUT`/`DELETE /kem/v1/owners/{owner}/signed-writes`).
+    SignedWrites(Owner),
+    /// A request for the home-only part of a vault whose id this middleware can't read: it is
     /// refused rather than passed, because the handler might read the same text another way.
     Malformed,
+}
+
+fn parse_owner(raw: &str) -> Option<Owner> {
+    if let Some(rest) = raw.strip_prefix("user:") {
+        uuid::Uuid::parse_str(rest)
+            .ok()
+            .map(|u| Owner::User(UserId(u)))
+    } else if let Some(rest) = raw.strip_prefix("space:") {
+        uuid::Uuid::parse_str(rest)
+            .ok()
+            .map(|u| Owner::Space(SpaceId(u)))
+    } else {
+        None
+    }
 }
 
 /// A path parameter as the router hands it to a handler: percent-decoded. `None` for a `%` that
@@ -144,14 +188,25 @@ fn decode_segment(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// What a request writes home-only state of, if it is such a write: `/kem/v1/spaces/{id}/…` and the
-/// admin console's `/admin/v1/spaces/{id}/owner`. The router matches the literal parts of a path as they came and
-/// decodes its parameters, so the space's id is decoded here too: `%30` is `0` to the handler.
+/// What a request writes home-only state of, if it is such a write: `/kem/v1/spaces/{id}/…`,
+/// `/kem/v1/owners/{owner}/signed-writes`, and the admin console's `/admin/v1/spaces/{id}/owner`.
+/// The router matches the literal parts of a path as they came and decodes its parameters, so
+/// ids are decoded here too: `%30` is `0` to the handler.
 pub fn home_only_target(method: &Method, path: &str) -> Option<HomeTarget> {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return None;
     }
     let segments: Vec<&str> = path.split('/').collect();
+    if let ["", "kem", "v1", "owners", owner, "signed-writes"] = segments.as_slice() {
+        if !matches!(*method, Method::PUT | Method::DELETE) {
+            return None;
+        }
+        return Some(
+            decode_segment(owner)
+                .and_then(|raw| parse_owner(&raw))
+                .map_or(HomeTarget::Malformed, HomeTarget::SignedWrites),
+        );
+    }
     let id = match segments.as_slice() {
         ["", "kem", "v1", "spaces", id, section, ..] if HOME_ONLY.contains(section) => id,
         // A manager's ask that an item's password be changed is kept at the home too.
@@ -279,15 +334,17 @@ pub async fn home_gate<S: FedStore + 'static>(
 
 /// Refuses a home-only request at a server that isn't the home.
 async fn fence<S: FedStore + 'static>(gate: HomeGate<S>, request: Request, next: Next) -> Response {
-    let (space, read) = match home_only_target(request.method(), request.uri().path()) {
+    let path = request.uri().path();
+    let admin_route = path.starts_with("/admin/");
+    let (vault, read, signed_writes) = match home_only_target(request.method(), path) {
         Some(HomeTarget::Malformed) => return malformed(),
-        Some(HomeTarget::Space(space)) => (space, false),
-        None => match home_only_read_target(request.method(), request.uri().path()) {
-            Some(space) => (space, true),
+        Some(HomeTarget::Space(space)) => (Owner::Space(space), false, false),
+        Some(HomeTarget::SignedWrites(owner)) => (owner, false, true),
+        None => match home_only_read_target(request.method(), path) {
+            Some(space) => (Owner::Space(space), true, false),
             None => return next.run(request).await,
         },
     };
-    let vault = Owner::Space(space);
     let me = gate.replica.server_id();
     let store = gate.replica.store();
     let settings = match store.get_vault(vault).await {
@@ -299,6 +356,12 @@ async fn fence<S: FedStore + 'static>(gate: HomeGate<S>, request: Request, next:
         }
     };
     if settings.home != me {
+        if let Some(auth) = &gate.auth {
+            let (parts, _body) = request.into_parts();
+            if let Err(response) = auth.check(&parts, vault, admin_route).await {
+                return response;
+            }
+        }
         let address = match store.get_peer(settings.home).await {
             Ok(peer) => peer.and_then(|p| p.addresses.first().cloned()),
             Err(_) => None,
@@ -310,11 +373,17 @@ async fn fence<S: FedStore + 'static>(gate: HomeGate<S>, request: Request, next:
     }
     let response = next.run(request).await;
     if response.status().is_success() {
-        if let Err(e) = gate.replica.publish_members(vault).await {
-            tracing::warn!(error = %e, "the member accounts of a space could not be published");
-        }
-        if let Err(e) = gate.replica.publish_space_state(vault).await {
-            tracing::warn!(error = %e, "a space's home records could not be published");
+        if signed_writes {
+            if let Err(e) = gate.replica.publish_signed_writes(vault).await {
+                tracing::warn!(error = %e, "an owner's signed-writes flag could not be published");
+            }
+        } else {
+            if let Err(e) = gate.replica.publish_members(vault).await {
+                tracing::warn!(error = %e, "the member accounts of a space could not be published");
+            }
+            if let Err(e) = gate.replica.publish_space_state(vault).await {
+                tracing::warn!(error = %e, "a space's home records could not be published");
+            }
         }
         for peer in &settings.replicas {
             (gate.changed)(*peer);
@@ -810,5 +879,221 @@ mod tests {
             0
         );
         assert!(told.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn signed_writes_put_and_delete_are_fenced_for_users_and_spaces() {
+        let uid = uuid::Uuid::new_v4();
+        let sid = uuid::Uuid::new_v4();
+        let user_owner = Owner::User(UserId(uid));
+        let space_owner = Owner::Space(SpaceId(sid));
+
+        for method in [Method::PUT, Method::DELETE] {
+            assert_eq!(
+                home_only_target(&method, &format!("/kem/v1/owners/user:{uid}/signed-writes")),
+                Some(HomeTarget::SignedWrites(user_owner))
+            );
+            assert_eq!(
+                home_only_target(
+                    &method,
+                    &format!("/kem/v1/owners/user%3A{uid}/signed-writes")
+                ),
+                Some(HomeTarget::SignedWrites(user_owner))
+            );
+            assert_eq!(
+                home_only_target(
+                    &method,
+                    &format!("/kem/v1/owners/space:{sid}/signed-writes")
+                ),
+                Some(HomeTarget::SignedWrites(space_owner))
+            );
+            for bad in [
+                "/kem/v1/owners/nope/signed-writes",
+                "/kem/v1/owners/user:not-a-uuid/signed-writes",
+                "/kem/v1/owners/space:%zz/signed-writes",
+                "/kem/v1/owners/other:00000000-0000-0000-0000-000000000000/signed-writes",
+            ] {
+                assert_eq!(
+                    home_only_target(&method, bad),
+                    Some(HomeTarget::Malformed),
+                    "{method} {bad}"
+                );
+            }
+        }
+        assert_eq!(
+            home_only_target(
+                &Method::GET,
+                &format!("/kem/v1/owners/space:{sid}/signed-writes")
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_writes_are_fenced_at_replica_and_published_at_home() {
+        use axum::routing::put;
+
+        let home = server(7);
+        let replica = server(8);
+        let now = unix_now();
+        home.pin_peer(&replica.identity().descriptor, now)
+            .await
+            .expect("pin");
+        replica
+            .pin_peer(&home.identity().descriptor, now)
+            .await
+            .expect("pin");
+
+        for vault in [
+            Owner::User(UserId::random()),
+            Owner::Space(SpaceId::random()),
+        ] {
+            home.federate(vault, vec![replica.server_id()])
+                .await
+                .expect("federate");
+            replica
+                .accept_vault(vault, home.server_id(), vec![replica.server_id()])
+                .await
+                .expect("accept");
+
+            let path = format!("/kem/v1/owners/{vault}/signed-writes");
+
+            let told_replica = Arc::new(Mutex::new(Vec::new()));
+            let gate_replica = HomeGate::new(replica.clone(), {
+                let t = told_replica.clone();
+                Arc::new(move |peer| t.lock().expect("lock").push(peer))
+            });
+            let at_replica = Router::new()
+                .route(
+                    "/kem/v1/owners/{owner}/signed-writes",
+                    put(|| async { StatusCode::NO_CONTENT })
+                        .delete(|| async { StatusCode::NO_CONTENT }),
+                )
+                .layer(from_fn_with_state(gate_replica, home_gate::<MemoryStore>));
+            for method in ["PUT", "DELETE"] {
+                let (status, headers, body) = send(&at_replica, method, &path).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{vault} {method}: {body}");
+                assert!(headers.get(HOME_HEADER).is_some());
+            }
+            assert!(told_replica.lock().expect("lock").is_empty());
+
+            let told_home = Arc::new(Mutex::new(Vec::new()));
+            let gate_home = HomeGate::new(home.clone(), {
+                let t = told_home.clone();
+                Arc::new(move |peer| t.lock().expect("lock").push(peer))
+            });
+            let store_for_put = home.store().clone();
+            let store_for_del = home.store().clone();
+            let at_home = Router::new()
+                .route(
+                    "/kem/v1/owners/{owner}/signed-writes",
+                    put(move || {
+                        let s = store_for_put.clone();
+                        async move {
+                            s.set_signed_only(vault, true);
+                            StatusCode::NO_CONTENT
+                        }
+                    })
+                    .delete(move || {
+                        let s = store_for_del.clone();
+                        async move {
+                            s.set_signed_only(vault, false);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .layer(from_fn_with_state(gate_home, home_gate::<MemoryStore>));
+            let (status, _, _) = send(&at_home, "PUT", &path).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let records = home
+                .store()
+                .home_records(vault, 0, 100)
+                .await
+                .expect("records");
+            assert!(
+                records.iter().any(|r| r.record.kind == "signed-writes"),
+                "{vault}: signed-writes record must be published"
+            );
+            assert_eq!(*told_home.lock().expect("lock"), vec![replica.server_id()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_auth_prevents_unauthenticated_and_outsider_topology_oracle() {
+        struct MockAuth;
+        impl HomeAuth for MockAuth {
+            fn check<'a>(
+                &'a self,
+                parts: &'a Parts,
+                _vault: Owner,
+                _admin_route: bool,
+            ) -> Pin<Box<dyn Future<Output = Result<(), Response>> + Send + 'a>> {
+                let auth = parts
+                    .headers
+                    .get("x-test-caller")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                Box::pin(async move {
+                    match auth.as_deref() {
+                        None => Err(StatusCode::UNAUTHORIZED.into_response()),
+                        Some("outsider") => Err(StatusCode::NOT_FOUND.into_response()),
+                        Some("member") => Ok(()),
+                        _ => Err(StatusCode::FORBIDDEN.into_response()),
+                    }
+                })
+            }
+        }
+
+        let home = server(9);
+        let replica = server(10);
+        let now = unix_now();
+        home.pin_peer(&replica.identity().descriptor, now)
+            .await
+            .expect("pin");
+        replica
+            .pin_peer(&home.identity().descriptor, now)
+            .await
+            .expect("pin");
+        let space = SpaceId::random();
+        let vault = Owner::Space(space);
+        home.federate(vault, vec![replica.server_id()])
+            .await
+            .expect("federate");
+        replica
+            .accept_vault(vault, home.server_id(), vec![replica.server_id()])
+            .await
+            .expect("accept");
+
+        let gate = HomeGate::new(replica.clone(), Arc::new(|_| {})).with_auth(Arc::new(MockAuth));
+        let app = Router::new()
+            .route(
+                "/kem/v1/spaces/{id}/members",
+                post(|| async { StatusCode::OK }),
+            )
+            .layer(from_fn_with_state(gate, home_gate::<MemoryStore>));
+        let path = format!("/kem/v1/spaces/{}/members", space.0);
+
+        let call = |caller: Option<&str>| {
+            let app = app.clone();
+            let path = path.clone();
+            let caller = caller.map(str::to_owned);
+            async move {
+                let mut builder = axum::http::Request::builder().method("POST").uri(&path);
+                if let Some(c) = caller {
+                    builder = builder.header("x-test-caller", c);
+                }
+                let resp = app
+                    .oneshot(builder.body(Body::empty()).expect("req"))
+                    .await
+                    .expect("resp");
+                let status = resp.status();
+                let has_home = resp.headers().contains_key(HOME_HEADER);
+                (status, has_home)
+            }
+        };
+
+        assert_eq!(call(None).await, (StatusCode::UNAUTHORIZED, false));
+        assert_eq!(call(Some("outsider")).await, (StatusCode::NOT_FOUND, false));
+        assert_eq!(call(Some("member")).await, (StatusCode::CONFLICT, true));
     }
 }

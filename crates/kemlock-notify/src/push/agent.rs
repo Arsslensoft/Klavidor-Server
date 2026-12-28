@@ -49,6 +49,9 @@ enum Event {
     Cancel {
         user: UserId,
         target_devices: Vec<DeviceId>,
+        /// `Some(id)` for a request cancel (suppresses only a pending alert with the exact same
+        /// `collapse_id` in this batch); `None` for `lease_wake` (never suppresses any alert).
+        collapse_id: Option<String>,
     },
 }
 
@@ -109,22 +112,34 @@ impl AgentPushSender {
     }
 
     /// Enqueues a silent background wake for `AgentCancel` so the phone dismisses the prompt
-    /// without buzzing a second time.
-    pub fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>) {
+    /// without buzzing a second time. Only suppresses a pending alert in the same micro-batch
+    /// when `collapse_id` matches exactly.
+    pub fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>, collapse_id: String) {
         if target_devices.is_empty() {
             return;
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(Event::Cancel {
             user,
             target_devices,
+            collapse_id: Some(collapse_id),
         }) {
             tracing::warn!("agent push queue full; dropping agent_cancel push");
         }
     }
 
     /// Enqueues a silent background wake for `POST /kem/v1/agents/runner/lease-wake`.
+    /// Never suppresses any pending `agent_alert` push.
     pub fn notify_lease_wake(&self, user: UserId, target_devices: Vec<DeviceId>) {
-        self.notify_cancel(user, target_devices);
+        if target_devices.is_empty() {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(Event::Cancel {
+            user,
+            target_devices,
+            collapse_id: None,
+        }) {
+            tracing::warn!("agent push queue full; dropping lease_wake push");
+        }
     }
 }
 
@@ -136,11 +151,12 @@ struct Worker<R, S> {
     flush_permits: Arc<Semaphore>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct AccountBatch {
-    devices: HashSet<DeviceId>,
-    alert: Option<(String, u32)>,
-    cancel: bool,
+    /// Pending alerts keyed by opaque `collapse_id` -> `(expiration_sec, target_devices)`.
+    alerts: HashMap<String, (u32, HashSet<DeviceId>)>,
+    /// Devices that need a silent background wake (unmatched cancels / lease-wake).
+    cancel_devices: HashSet<DeviceId>,
 }
 
 impl<R: PushRepo + 'static, S: SecretSeal + 'static> Worker<R, S> {
@@ -196,35 +212,32 @@ impl<R: PushRepo + 'static, S: SecretSeal + 'static> Worker<R, S> {
                 if target_devices.is_empty() {
                     return;
                 }
-                let entry = batch.entry(user).or_insert_with(|| AccountBatch {
-                    devices: HashSet::new(),
-                    alert: None,
-                    cancel: false,
-                });
-                entry.devices.extend(target_devices);
-                entry.alert = Some((collapse_id, expiration_sec));
-                entry.cancel = false;
+                let entry = batch.entry(user).or_default();
+                let slot = entry
+                    .alerts
+                    .entry(collapse_id)
+                    .or_insert_with(|| (expiration_sec, HashSet::new()));
+                slot.0 = slot.0.max(expiration_sec);
+                slot.1.extend(target_devices);
             }
             Event::Cancel {
                 user,
                 target_devices,
+                collapse_id,
             } => {
                 if target_devices.is_empty() {
                     return;
                 }
-                let entry = batch.entry(user).or_insert_with(|| AccountBatch {
-                    devices: HashSet::new(),
-                    alert: None,
-                    cancel: false,
-                });
-                entry.devices.extend(target_devices);
-                if entry.alert.take().is_some() {
-                    // Alert and Cancel arrived in the same 75 ms window before the alert left the
-                    // server: suppress both the buzzing alert and the redundant cancel wake.
-                    entry.cancel = false;
-                } else {
-                    entry.cancel = true;
+                let entry = batch.entry(user).or_default();
+                if let Some(cid) = collapse_id
+                    && entry.alerts.remove(&cid).is_some()
+                {
+                    // Exact matching Alert and Cancel arrived in the same 75 ms window before the
+                    // alert left the server: suppress both without disturbing any other runner's
+                    // pending alert or wake.
+                    return;
                 }
+                entry.cancel_devices.extend(target_devices);
             }
         }
     }
@@ -232,7 +245,7 @@ impl<R: PushRepo + 'static, S: SecretSeal + 'static> Worker<R, S> {
     async fn flush(&self, batch: HashMap<UserId, AccountBatch>) {
         let active_users: Vec<UserId> = batch
             .iter()
-            .filter(|(_, a)| !a.devices.is_empty() && (a.alert.is_some() || a.cancel))
+            .filter(|(_, a)| !a.alerts.is_empty() || !a.cancel_devices.is_empty())
             .map(|(u, _)| *u)
             .collect();
         if active_users.is_empty() {
@@ -247,7 +260,7 @@ impl<R: PushRepo + 'static, S: SecretSeal + 'static> Worker<R, S> {
         };
 
         // Partition registrations into alert vs silent cancel targets, strictly fail-closed on
-        // `account.devices` (never broadcast to unenrolled devices!).
+        // each alert/cancel's target devices (never broadcast to unenrolled devices!).
         let mut apns_alerts: Vec<(PushRegistration, String, u32)> = Vec::new();
         let mut apns_cancels: Vec<PushRegistration> = Vec::new();
         let mut up_alerts: HashMap<UserId, (u32, Vec<PushRegistration>)> = HashMap::new();
@@ -257,23 +270,34 @@ impl<R: PushRepo + 'static, S: SecretSeal + 'static> Worker<R, S> {
             let Some(account) = batch.get(&reg.user) else {
                 continue;
             };
-            if !account.devices.contains(&reg.device) {
+            let matching_alerts: Vec<(&String, u32)> = account
+                .alerts
+                .iter()
+                .filter(|(_, (_, devs))| devs.contains(&reg.device))
+                .map(|(cid, (exp, _))| (cid, *exp))
+                .collect();
+            let wants_cancel = account.cancel_devices.contains(&reg.device);
+            if matching_alerts.is_empty() && !wants_cancel {
                 continue;
             }
             match reg.kind {
                 PushKind::Apns => {
-                    if let Some((collapse_id, exp)) = &account.alert {
-                        apns_alerts.push((reg, collapse_id.clone(), *exp));
-                    } else if account.cancel {
+                    if !matching_alerts.is_empty() {
+                        for (collapse_id, exp) in matching_alerts {
+                            apns_alerts.push((reg.clone(), collapse_id.clone(), exp));
+                        }
+                    } else if wants_cancel {
                         apns_cancels.push(reg);
                     }
                 }
                 PushKind::UnifiedPush => {
-                    if let Some((_, exp)) = &account.alert {
-                        let entry = up_alerts.entry(reg.user).or_insert_with(|| (*exp, Vec::new()));
-                        entry.0 = entry.0.max(*exp);
+                    if let Some(max_exp) = matching_alerts.iter().map(|(_, e)| *e).max() {
+                        let entry = up_alerts
+                            .entry(reg.user)
+                            .or_insert_with(|| (max_exp, Vec::new()));
+                        entry.0 = entry.0.max(max_exp);
                         entry.1.push(reg);
-                    } else if account.cancel {
+                    } else if wants_cancel {
                         up_cancels.entry(reg.user).or_default().push(reg);
                     }
                 }
@@ -562,15 +586,20 @@ mod tests {
         assert_eq!(calls.len(), 2);
 
         // Alert push: apns-push-type: alert, apns-priority: 10, collapse-id, fixed payload.
-        assert_eq!(calls[0].headers.get("apns-push-type").map(String::as_str), Some("alert"));
-        assert_eq!(calls[0].headers.get("apns-priority").map(String::as_str), Some("10"));
+        assert_eq!(
+            calls[0].headers.get("apns-push-type").map(String::as_str),
+            Some("alert")
+        );
+        assert_eq!(
+            calls[0].headers.get("apns-priority").map(String::as_str),
+            Some("10")
+        );
         assert_eq!(
             calls[0].headers.get("apns-collapse-id").map(String::as_str),
             Some("opaque-collapse-123")
         );
         assert!(calls[0].headers.contains_key("apns-expiration"));
-        let alert_json: serde_json::Value =
-            serde_json::from_slice(&calls[0].body).expect("json");
+        let alert_json: serde_json::Value = serde_json::from_slice(&calls[0].body).expect("json");
         assert_eq!(alert_json["aps"]["alert"]["loc-key"], AGENT_ALERT_LOC_KEY);
         assert_eq!(alert_json["aps"]["sound"], "default");
         assert_eq!(alert_json["aps"]["interruption-level"], "time-sensitive");
@@ -581,7 +610,10 @@ mod tests {
             calls[1].headers.get("apns-push-type").map(String::as_str),
             Some("background")
         );
-        assert_eq!(calls[1].headers.get("apns-priority").map(String::as_str), Some("5"));
+        assert_eq!(
+            calls[1].headers.get("apns-priority").map(String::as_str),
+            Some("5")
+        );
     }
 
     #[tokio::test]
@@ -631,10 +663,16 @@ mod tests {
         let calls = state.calls.lock().expect("lock");
         assert_eq!(calls.len(), 2);
         assert!(calls[0].body.is_empty(), "empty body per RFC 8030 & §6.4");
-        assert_eq!(calls[0].headers.get("urgency").map(String::as_str), Some("high"));
+        assert_eq!(
+            calls[0].headers.get("urgency").map(String::as_str),
+            Some("high")
+        );
         assert_eq!(calls[0].headers.get("ttl").map(String::as_str), Some("300"));
         assert!(calls[1].body.is_empty());
-        assert_eq!(calls[1].headers.get("urgency").map(String::as_str), Some("normal"));
+        assert_eq!(
+            calls[1].headers.get("urgency").map(String::as_str),
+            Some("normal")
+        );
         assert_eq!(calls[1].headers.get("ttl").map(String::as_str), Some("300"));
     }
 
@@ -645,12 +683,18 @@ mod tests {
     }
 
     impl PushRepo for MemPushRepo {
-        async fn put_registration(&self, registration: &PushRegistration) -> Result<(), StoreError> {
+        async fn put_registration(
+            &self,
+            registration: &PushRegistration,
+        ) -> Result<(), StoreError> {
             self.regs.lock().expect("lock").push(registration.clone());
             Ok(())
         }
         async fn remove_registration(&self, device: DeviceId) -> Result<(), StoreError> {
-            self.regs.lock().expect("lock").retain(|r| r.device != device);
+            self.regs
+                .lock()
+                .expect("lock")
+                .retain(|r| r.device != device);
             Ok(())
         }
         async fn registrations_for(
@@ -669,7 +713,10 @@ mod tests {
         async fn installation(&self) -> Result<Option<PushInstallation>, StoreError> {
             Ok(self.inst.lock().expect("lock").clone())
         }
-        async fn set_installation(&self, installation: &PushInstallation) -> Result<(), StoreError> {
+        async fn set_installation(
+            &self,
+            installation: &PushInstallation,
+        ) -> Result<(), StoreError> {
             *self.inst.lock().expect("lock") = Some(installation.clone());
             Ok(())
         }
@@ -734,7 +781,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         let calls = state.calls.lock().expect("lock");
-        assert_eq!(calls.len(), 1, "only enrolled target device must be alerted");
+        assert_eq!(
+            calls.len(),
+            1,
+            "only enrolled target device must be alerted"
+        );
         assert_eq!(calls[0].path, "/3/device/ee01aa01");
     }
 
@@ -767,7 +818,7 @@ mod tests {
             Duration::from_millis(40),
         );
         sender.notify_alert(user, Vec::new(), "cid-empty".to_owned(), 300);
-        sender.notify_cancel(user, Vec::new());
+        sender.notify_cancel(user, Vec::new(), "cid-empty".to_owned());
 
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
@@ -805,12 +856,63 @@ mod tests {
             Duration::from_millis(80),
         );
         sender.notify_alert(user, vec![dev], "cid-cancel-race".to_owned(), 300);
-        sender.notify_cancel(user, vec![dev]);
+        sender.notify_cancel(user, vec![dev], "cid-cancel-race".to_owned());
 
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert!(
             state.calls.lock().expect("lock").is_empty(),
-            "alert cancelled before micro-batch flush must send zero pushes"
+            "alert cancelled with matching collapse_id before flush must send zero pushes"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_runner_cancel_or_lease_wake_does_not_suppress_alert() {
+        let (base, state) = start_mock(0).await;
+        let repo = MemPushRepo::default();
+        let user = UserId::random();
+        let dev = DeviceId::random();
+        repo.put_registration(&PushRegistration {
+            device: dev,
+            user,
+            kind: PushKind::Apns,
+            token: "ee55ff66".to_owned(),
+            keys: None,
+            updated_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .expect("put");
+
+        let direct = DirectSenders {
+            apns: Some(ApnsSender::with_base(test_apns_config(), &base).expect("apns")),
+            unified_push: UnifiedPushSender::allowing_local(),
+        };
+        let sender = AgentPushSender::start(
+            repo,
+            NoopSeal,
+            RelayClient::new("").expect("empty"),
+            direct,
+            Duration::from_millis(80),
+        );
+        // Runner A sends an alert; Runner B sends an unrelated cancel AND a lease-wake in the same
+        // micro-batch window. Runner A's alert must still be delivered!
+        sender.notify_alert(user, vec![dev], "cid-runner-a".to_owned(), 300);
+        sender.notify_cancel(user, vec![dev], "cid-runner-b".to_owned());
+        sender.notify_lease_wake(user, vec![dev]);
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let calls = state.calls.lock().expect("lock");
+        assert_eq!(
+            calls.len(),
+            1,
+            "Runner A's alert must not be suppressed by Runner B's cancel or lease-wake"
+        );
+        assert_eq!(
+            calls[0].headers.get("apns-push-type").map(String::as_str),
+            Some("alert")
+        );
+        assert_eq!(
+            calls[0].headers.get("apns-collapse-id").map(String::as_str),
+            Some("cid-runner-a")
         );
     }
 

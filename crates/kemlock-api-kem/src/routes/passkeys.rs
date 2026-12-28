@@ -1019,7 +1019,11 @@ where
 {
     let request: KeyStepOptionsRequest = body.json()?;
     let challenge = decode("challenge", &request.challenge)?;
-    limit_second_step(&api, proof.ip, &challenge, api.now())?;
+    let now = api.now();
+    limit_second_step(&api, proof.ip, &challenge, now)?;
+    if api.challenge_consumed(&challenge, now) {
+        return Err(AppError::ChallengeExpired.into());
+    }
     let options = key_step(&api, &runtime)
         .options(&challenge, &proof.jkt)
         .await?;
@@ -1052,6 +1056,9 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the answer is looked at.
     let user = step.challenge_user(&challenge)?;
+    if api.challenge_consumed(&challenge, now) {
+        return Err(AppError::ChallengeExpired.into());
+    }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(&api, user, now).await?;
@@ -1060,6 +1067,11 @@ where
     api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
         .await;
     let tokens = finished?;
+    match api.consume_challenge(&challenge, now) {
+        Ok(true) => {}
+        Ok(false) => return Err(AppError::ChallengeExpired.into()),
+        Err(crate::replay::Full) => return Err(Problem::overloaded()),
+    }
     announce(&api, &tokens, proof.ip).await;
     Ok(Json(token_response(&tokens, now)))
 }

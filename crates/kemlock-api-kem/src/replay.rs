@@ -40,8 +40,9 @@ struct Bucket {
     sources: Vec<Key>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
+    ttl_secs: i64,
     /// Oldest first.
     buckets: VecDeque<Bucket>,
     len: usize,
@@ -52,7 +53,6 @@ struct State {
 /// Values seen in the last `ttl_secs`, at most `cap` of them.
 #[derive(Debug)]
 pub struct TimedSet {
-    ttl_secs: i64,
     cap: usize,
     state: Mutex<State>,
 }
@@ -60,10 +60,31 @@ pub struct TimedSet {
 impl TimedSet {
     pub fn new(ttl_secs: i64, cap: usize) -> Self {
         TimedSet {
-            ttl_secs,
             cap,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                ttl_secs,
+                buckets: VecDeque::new(),
+                len: 0,
+                by_source: HashMap::new(),
+            }),
         }
+    }
+
+    /// Extends the TTL to at least `min_ttl_secs`. Never shrinks it, so recorded values are never
+    /// forgotten earlier than promised.
+    pub fn raise_ttl(&self, min_ttl_secs: i64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if min_ttl_secs > state.ttl_secs {
+            state.ttl_secs = min_ttl_secs;
+        }
+    }
+
+    /// The current TTL in seconds.
+    pub fn ttl_secs(&self) -> i64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ttl_secs
     }
 
     /// Remembers `value` as seen at `now` (Unix seconds). `Ok(true)` when it is new, `Ok(false)`
@@ -94,7 +115,7 @@ impl TimedSet {
     ) -> Result<bool, Full> {
         let key = digest(value);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.expire(now, self.ttl_secs);
+        state.expire(now);
         if state.buckets.iter().any(|b| b.values.contains(&key)) {
             return Ok(false);
         }
@@ -137,7 +158,7 @@ impl TimedSet {
     pub fn contains(&self, value: &[u8], now: i64) -> bool {
         let key = digest(value);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.expire(now, self.ttl_secs);
+        state.expire(now);
         state.buckets.iter().any(|b| b.values.contains(&key))
     }
 
@@ -155,9 +176,9 @@ impl TimedSet {
 }
 
 impl State {
-    fn expire(&mut self, now: i64, ttl_secs: i64) {
+    fn expire(&mut self, now: i64) {
         while let Some(front) = self.buckets.front() {
-            if front.start + BUCKET_SECS + ttl_secs > now {
+            if front.start + BUCKET_SECS + self.ttl_secs > now {
                 break;
             }
             self.len -= front.values.len();
@@ -281,5 +302,18 @@ mod tests {
         assert_eq!(set.insert(b"a", NOW), Ok(true));
         assert!(set.contains(b"a", NOW + 1));
         assert!(!set.contains(b"a", NOW + 400));
+    }
+
+    #[test]
+    fn raise_ttl_extends_retention_and_never_shrinks() {
+        let set = TimedSet::new(300, 10);
+        assert_eq!(set.ttl_secs(), 300);
+        assert_eq!(set.insert(b"a", NOW), Ok(true));
+        set.raise_ttl(100);
+        assert_eq!(set.ttl_secs(), 300);
+        set.raise_ttl(5_000);
+        assert_eq!(set.ttl_secs(), 5_000);
+        assert!(set.contains(b"a", NOW + 4_999));
+        assert!(!set.contains(b"a", NOW + 5_000 + BUCKET_SECS));
     }
 }

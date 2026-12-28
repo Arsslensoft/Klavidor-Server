@@ -205,6 +205,7 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
         let Some(origin) = origin else {
             return Ok(());
         };
+        let now = self.env.now();
         self.devices
             .record_sso_session(&crate::sso::SsoSession {
                 device: device.id,
@@ -212,9 +213,24 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 issuer: origin.issuer.clone(),
                 subject: origin.subject.clone(),
                 session_id: origin.session_id.clone(),
-                started_at: self.env.now(),
+                started_at: now,
             })
             .await?;
+        if let Some(email) = &origin.email {
+            match self
+                .devices
+                .touch_sso_identity(&origin.issuer, &origin.subject, email, now)
+                .await
+            {
+                Ok(()) | Err(StoreError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(assignments) = &origin.groups
+            && let Err(error) = self.devices.apply_sso_groups(user, assignments, now).await
+        {
+            tracing::warn!(%user, %error, "couldn't apply deferred SSO group rules");
+        }
         Ok(())
     }
 

@@ -17,8 +17,9 @@ use axum::http::request::Parts;
 use axum::http::{Request, StatusCode, header};
 use kemlock_api_fed::identity::{FILE_NAME, SUITES_FILE_NAME};
 use kemlock_api_fed::{
-    AdminActor, AdminGate, AdminState, FedEvent, FedState, FileRotator, GateRefusal, HomeGate,
-    IdentityParams, admin_router, default_suites, load_or_create, pair_router, refresh_due,
+    AdminActor, AdminGate, AdminState, FedEvent, FedState, FileRotator, GateRefusal, HomeAuth,
+    HomeGate, IdentityParams, admin_router, default_suites, load_or_create, pair_router,
+    refresh_due,
 };
 use kemlock_api_kem::extract::Authed;
 use kemlock_api_kem::{Api, JwsTokenSigner, Problem};
@@ -315,6 +316,7 @@ impl<L, Q, A> std::fmt::Debug for Server<L, Q, A> {
 /// the connector and the pairing link from the replica; `gate` decides who may use the admin
 /// routes; `files` is this server's file storage, which the engine serves and fills; `server` is
 /// the rest of this server.
+#[allow(clippy::too_many_arguments)]
 pub fn wire<C, F>(
     config: &Config,
     server_key: &[u8; 32],
@@ -326,6 +328,7 @@ pub fn wire<C, F>(
         impl Fn(Owner) + Send + Sync + 'static,
     >,
     gate: Arc<dyn AdminGate>,
+    home_auth: Arc<dyn HomeAuth>,
     make: F,
 ) -> Result<Federated, RunError>
 where
@@ -392,7 +395,8 @@ where
         replica.clone(),
         Arc::new(move |peer| for_gate.mark_dirty(peer)),
     )
-    .on_write(Arc::new(move || for_writes.note_write()));
+    .on_write(Arc::new(move || for_writes.note_write()))
+    .with_auth(home_auth);
     Ok(Federated {
         router,
         view,
@@ -1085,6 +1089,88 @@ where
             // The audit log failing must not undo what the admin asked for, but it is said.
             if let Err(e) = self.api.store.record(event).await {
                 tracing::warn!(error = %e, action, "a federation admin write could not be logged");
+            }
+        })
+    }
+}
+
+impl<S, P> HomeAuth for ApiGate<S, P>
+where
+    S: kemlock_api_kem::Store + SpaceRepo,
+    P: kemlock_api_kem::Crypto,
+{
+    fn check<'a>(
+        &'a self,
+        parts: &'a Parts,
+        vault: Owner,
+        admin_route: bool,
+    ) -> BoxFut<'a, Result<(), axum::response::Response>> {
+        use axum::http::HeaderValue;
+        use axum::response::IntoResponse;
+
+        Box::pin(async move {
+            let attach_nonce = |mut response: axum::response::Response| {
+                if !response.headers().contains_key("dpop-nonce")
+                    && let Ok(value) = HeaderValue::from_str(
+                        &self
+                            .api
+                            .dpop
+                            .current_nonce(self.api.crypto.now().unix_timestamp()),
+                    )
+                {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::HeaderName::from_static("dpop-nonce"), value);
+                }
+                response
+            };
+            let mut head = match copy_head(parts) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Err(attach_nonce(
+                        Problem::bad_request("the request can't be read").into_response(),
+                    ));
+                }
+            };
+            let authed = match Authed::from_request_parts(&mut head, &self.api).await {
+                Ok(a) => a,
+                Err(problem) => return Err(attach_nonce(problem.into_response())),
+            };
+            if admin_route {
+                if !authed.actor.admin {
+                    return Err(attach_nonce(
+                        Problem::from(kemlock_app::AppError::Forbidden).into_response(),
+                    ));
+                }
+                return Ok(());
+            }
+            match vault {
+                Owner::User(user) => {
+                    if authed.actor.user != user {
+                        return Err(attach_nonce(
+                            Problem::from(kemlock_app::AppError::Forbidden).into_response(),
+                        ));
+                    }
+                    Ok(())
+                }
+                Owner::Space(space) => {
+                    let rows = match SpaceRepo::memberships(&self.api.store, authed.actor.user)
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            tracing::warn!(%error, "couldn't check space membership in home_gate");
+                            return Err(attach_nonce(Problem::overloaded().into_response()));
+                        }
+                    };
+                    if rows.iter().any(|m| {
+                        m.space == space && m.state != kemlock_domain::spaces::MemberState::Revoked
+                    }) {
+                        Ok(())
+                    } else {
+                        Err(attach_nonce(Problem::not_found().into_response()))
+                    }
+                }
             }
         })
     }

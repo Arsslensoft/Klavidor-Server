@@ -15,7 +15,8 @@ use crate::sso::{
     DomainProofs, GroupRule, SsoSettings, SsoSettingsRepo, TxtLookup, VerifiedDomain,
     VerifiedDomainRepo,
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use url::{Host, Url};
 
 const MAX_GROUP_RULES: usize = 500;
 const MAX_SCOPES: usize = 20;
@@ -77,6 +78,9 @@ pub struct SsoAdmin<So, T, R, M, P> {
     pub env: P,
     /// `KEMLOCK_DOMAIN`.
     pub domain: String,
+    /// `KEMLOCK_SSO_ALLOW_PRIVATE`: permits RFC 1918 / ULA / loopback issuers. Cloud metadata and
+    /// link-local addresses stay rejected either way.
+    pub allow_private: bool,
 }
 
 fn invalid(why: &str) -> AdminError {
@@ -87,33 +91,189 @@ fn plain_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
 }
 
-/// An issuer URL: `https://`, or `http://` for a provider on this machine; a host; no spaces.
-fn issuer_ok(issuer: &str) -> bool {
+fn is_aws_imds_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0xfd00 && s[1] == 0x0ec2
+}
+
+fn is_unroutable_transition_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] == 0x2001 && s[1] == 0)
+        || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+        || s[..3] == [0x64, 0xff9b, 1]
+}
+
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = ip.segments();
+    let tail = Ipv4Addr::new(
+        (s[6] >> 8) as u8,
+        (s[6] & 0xff) as u8,
+        (s[7] >> 8) as u8,
+        (s[7] & 0xff) as u8,
+    );
+    if (!ip.is_loopback() && s[..6] == [0; 6]) || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(tail);
+    }
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    if is_unroutable_transition_v6(ip) || is_aws_imds_v6(ip) {
+        return false;
+    }
+    if let Some(v4) = embedded_v4(ip) {
+        return public_v4(v4);
+    }
+    let s = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || s[..4] == [0x100, 0, 0, 0]
+        || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x10))
+}
+
+fn is_never_dialled(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
+                return true;
+            }
+            if let Some(v4) = embedded_v4(v6) {
+                return is_never_dialled(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn is_allowed_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
+                return false;
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            if v6.segments()[0] == 0x2002 {
+                return false;
+            }
+            if let Some(v4) = embedded_v4(v6) {
+                return v4.is_private() || v4.is_loopback();
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_allowed_ip(ip: IpAddr, allow_private: bool) -> bool {
+    if is_never_dialled(ip) {
+        return false;
+    }
+    let public = match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => public_v6(v6),
+    };
+    public || (allow_private && is_allowed_private_ip(ip))
+}
+
+fn is_localhost_domain(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+/// An issuer URL: `https://` to a public address (or private/loopback, and `http://` for
+/// loopback, only when `allow_private` is enabled); no userinfo, query, fragment, backslash or
+/// whitespace; never cloud metadata, link-local or `0.0.0.0/8`.
+fn issuer_ok(issuer: &str, allow_private: bool) -> bool {
     if issuer.len() > 512 || issuer.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let (secure, rest) = if let Some(rest) = issuer.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = issuer.strip_prefix("http://") {
-        (false, rest)
-    } else {
+    if issuer.contains(['#', '?', '\\']) {
+        return false;
+    }
+    let Ok(url) = Url::parse(issuer) else {
         return false;
     };
-    if rest.contains(['#', '?', '\\']) {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    let Some(host) = url.host() else {
         return false;
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            if !allow_private {
+                return false;
+            }
+            let loopback_host = match host {
+                Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+                Host::Ipv4(v4) => v4 == Ipv4Addr::LOCALHOST,
+                Host::Ipv6(v6) => v6 == Ipv6Addr::LOCALHOST,
+            };
+            if !loopback_host {
+                return false;
+            }
+        }
+        _ => return false,
     }
-    if secure {
-        return true;
+    match host {
+        Host::Ipv4(v4) => is_allowed_ip(IpAddr::V4(v4), allow_private),
+        Host::Ipv6(v6) => is_allowed_ip(IpAddr::V6(v6), allow_private),
+        Host::Domain(domain) => {
+            !domain.is_empty() && (allow_private || !is_localhost_domain(domain))
+        }
     }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|h| h.split(']').next())
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or_default());
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 /// What the audit entry of a save says: the issuer, and each setting that decides who may sign in
@@ -210,10 +370,13 @@ where
             return Err(invalid("displayName must be 1 to 64 characters"));
         }
         let issuer = input.issuer.trim().to_owned();
-        if !issuer_ok(&issuer) {
-            return Err(invalid(
-                "issuer must be an https:// address (http:// only for localhost)",
-            ));
+        if !issuer_ok(&issuer, self.allow_private) {
+            let msg = if self.allow_private {
+                "issuer must be an https:// address (http:// only for localhost) and must not target link-local or metadata addresses"
+            } else {
+                "issuer must be a public https:// address (set KEMLOCK_SSO_ALLOW_PRIVATE=true for a private or local provider)"
+            };
+            return Err(invalid(msg));
         }
         let client_id = input.client_id.trim().to_owned();
         if !plain_text(&client_id, 256) || client_id.contains(char::is_whitespace) {
@@ -377,23 +540,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn issuers_must_be_https_or_local() {
-        assert!(issuer_ok("https://idp.example.org"));
-        assert!(issuer_ok("https://idp.example.org/realms/kemlock"));
-        assert!(issuer_ok("http://localhost:8081/realms/dev"));
-        assert!(issuer_ok("http://127.0.0.1/"));
+    fn issuers_must_be_public_https_by_default_and_never_metadata() {
+        assert!(issuer_ok("https://idp.example.org", false));
+        assert!(issuer_ok("https://idp.example.org/realms/kemlock", false));
+        assert!(issuer_ok("https://93.184.216.34/realms/kemlock", false));
+
+        // Private and loopback issuers are refused by default.
+        for private_or_local in [
+            "http://localhost:8081/realms/dev",
+            "https://localhost:8081/realms/dev",
+            "http://127.0.0.1/",
+            "https://127.0.0.1/realms/dev",
+            "https://[::1]/realms/dev",
+            "https://10.0.0.5/realms/lan",
+            "https://172.16.0.5/realms/lan",
+            "https://192.168.1.5/realms/lan",
+            "https://[fd12:3456:789a::1]/realms/lan",
+        ] {
+            assert!(
+                !issuer_ok(private_or_local, false),
+                "{private_or_local:?} must be refused when allow_private=false"
+            );
+            assert!(
+                issuer_ok(private_or_local, true),
+                "{private_or_local:?} must be allowed when allow_private=true"
+            );
+        }
+
+        // Malformed, non-loopback plain HTTP, userinfo, and metadata/link-local are always refused.
         for bad in [
             "",
             "idp.example.org",
             "http://idp.example.org",
+            "http://10.0.0.5/realms/lan",
             "ftp://idp.example.org",
             "https://",
             "https://user@idp.example.org",
             "https://idp.example.org/#frag",
             "https://idp.example.org?x=1",
             "https://idp example.org",
+            "https://169.254.169.254/latest/meta-data",
+            "http://169.254.169.254/latest/meta-data",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://[fe80::1]/realms/lan",
+            "https://0.0.0.0/realms/lan",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "https://[64:ff9b:1:a9fe:00a9:fe00:0808:0808]/latest/meta-data",
+            "https://[64:ff9b:1::8.8.8.8]/realms/lan",
+            "https://[2002:a9fe:a9fe::1]/latest/meta-data",
         ] {
-            assert!(!issuer_ok(bad), "{bad:?}");
+            assert!(!issuer_ok(bad, false), "{bad:?} (allow_private=false)");
+            assert!(!issuer_ok(bad, true), "{bad:?} (allow_private=true)");
+        }
+        for addr in ["64:ff9b:1:a9fe:00a9:fe00:0808:0808", "64:ff9b:1::8.8.8.8"] {
+            let parsed: IpAddr = addr.parse().expect("valid IP");
+            assert!(is_never_dialled(parsed), "{addr} must be never_dialled");
+            assert!(
+                !is_allowed_ip(parsed, false),
+                "{addr} (allow_private=false)"
+            );
+            assert!(!is_allowed_ip(parsed, true), "{addr} (allow_private=true)");
         }
     }
 
