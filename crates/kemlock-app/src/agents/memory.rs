@@ -4,11 +4,12 @@ use super::ports::{AgentError, AgentRepo, ReleaseFetchOutcome};
 use crate::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
-    EnrollPhoneSlot, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER,
-    MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
-    MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot, PendingAgentRequest,
-    RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
-    RunnerManifest, SasPairingSlot, StagedRunnerTokens,
+    CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot, MAX_CONTROLS_PER_RUNNER,
+    MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT,
+    MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
+    PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS,
+    RunnerApproverUpdate, RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot,
+    StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -886,6 +887,10 @@ impl AgentRepo for MemoryAgentRepo {
         if !active_runner {
             return Err(AgentError::NotFound);
         }
+        let cutoff = item.created_at - Duration::seconds(CONTROL_TTL_SECS);
+        inner
+            .controls
+            .retain(|(rid, _), c| *rid != item.runner_id || c.created_at >= cutoff);
         let key = (item.runner_id, item.control_id);
         if inner.controls.contains_key(&key) {
             return Err(AgentError::Conflict("control_id already exists"));
@@ -1038,6 +1043,20 @@ impl AgentRepo for MemoryAgentRepo {
             .collect();
         for id in req_ids {
             if inner.requests.remove(&id).is_some() {
+                deleted += 1;
+            }
+        }
+
+        let control_cutoff = now - Duration::seconds(CONTROL_TTL_SECS);
+        let control_keys: Vec<(RunnerId, ControlId)> = inner
+            .controls
+            .iter()
+            .filter(|(_, c)| c.created_at < control_cutoff)
+            .take(cap)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in control_keys {
+            if inner.controls.remove(&key).is_some() {
                 deleted += 1;
             }
         }

@@ -14,11 +14,12 @@ use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverNotice,
-    ApproverPendingRequest, EnrollPhoneSlot, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
-    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER,
-    MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot,
-    PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem,
-    RunnerInbox, RunnerManifest, SasPairingSlot, StagedRunnerTokens,
+    ApproverPendingRequest, CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
+    MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER,
+    MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
+    MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot, PendingAgentRequest,
+    RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
+    RunnerManifest, SasPairingSlot, StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use sea_orm::ActiveValue::Set;
@@ -2041,6 +2042,14 @@ impl AgentRepo for SqlStore {
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
             lock_active_runner_in(&txn, item.runner_id, item.user).await?;
+            let cutoff = item.created_at - Duration::seconds(CONTROL_TTL_SECS);
+            db_agent(
+                controls::Entity::delete_many()
+                    .filter(controls::Column::RunnerId.eq(item.runner_id.0))
+                    .filter(controls::Column::CreatedAt.lt(utc(cutoff)))
+                    .exec(&txn)
+                    .await,
+            )?;
             let count = db_agent(
                 controls::Entity::find()
                     .filter(controls::Column::RunnerId.eq(item.runner_id.0))
@@ -2316,6 +2325,28 @@ impl AgentRepo for SqlStore {
         if !req_ids.is_empty() {
             deleted += requests::Entity::delete_many()
                 .filter(requests::Column::RequestId.is_in(req_ids))
+                .exec(self.writer())
+                .await
+                .store()?
+                .rows_affected;
+        }
+
+        let control_cutoff = now - Duration::seconds(CONTROL_TTL_SECS);
+        let control_ids: Vec<Uuid> = controls::Entity::find()
+            .filter(controls::Column::CreatedAt.lt(utc(control_cutoff)))
+            .select_only()
+            .column(controls::Column::ControlId)
+            .limit(cap)
+            .into_tuple()
+            .all(self.writer())
+            .await
+            .store()?;
+        if !control_ids.is_empty() {
+            // The key is `(runner_id, control_id)`: the age test keeps another runner's newer
+            // control of the same id.
+            deleted += controls::Entity::delete_many()
+                .filter(controls::Column::ControlId.is_in(control_ids))
+                .filter(controls::Column::CreatedAt.lt(utc(control_cutoff)))
                 .exec(self.writer())
                 .await
                 .store()?

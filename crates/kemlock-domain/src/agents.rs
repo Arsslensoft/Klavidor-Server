@@ -56,6 +56,14 @@ pub const MAX_NOTICES_PER_RUNNER: usize = 200;
 pub const MAX_NOTICE_BYTES_PER_RUNNER: usize = 4 * 1024 * 1024;
 /// Maximum queued un-acked `RunnerControl` items per runner.
 pub const MAX_CONTROLS_PER_RUNNER: usize = 64;
+/// How long an un-acked `RunnerControl` is kept. A runner refuses one issued more than 300 s ago,
+/// so an older one only takes a place in the queue.
+pub const CONTROL_TTL_SECS: i64 = 600;
+/// How long a request whose release was fetched is remembered, without its boxes, so that the
+/// runner's results for it are accepted.
+pub const DELIVERED_REQUEST_RETENTION_SECS: i64 = 604_800;
+/// Maximum result notices a runner may post per hour.
+pub const MAX_RESULTS_PER_HOUR_PER_RUNNER: u32 = 120;
 /// Global cap on concurrent active unauthenticated SAS pairing slots.
 pub const MAX_GLOBAL_SAS_SLOTS: usize = 10_000;
 /// Maximum items returned per page by `GET /kem/v1/agents/notices`.
