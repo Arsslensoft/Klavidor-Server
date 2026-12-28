@@ -435,11 +435,13 @@ fn parse_exclude_kinds_str(raw: Option<&str>) -> Result<BTreeSet<String>, Proble
     parse_exclude_kinds_vec(parts)
 }
 
+fn too_many_exclude_kinds() -> Problem {
+    Problem::bad_request("excludeKinds may list at most 16 item kinds")
+}
+
 fn parse_exclude_kinds_vec(kinds: Vec<String>) -> Result<BTreeSet<String>, Problem> {
     if kinds.len() > MAX_EXCLUDE_KINDS {
-        return Err(Problem::bad_request(
-            "excludeKinds may list at most 16 item kinds",
-        ));
+        return Err(too_many_exclude_kinds());
     }
     let mut set = BTreeSet::new();
     for kind in kinds {
@@ -488,12 +490,14 @@ where
 
 /// `POST /kem/v1/sync` with `{"since": <cursor>, "limit": <n>}`: the same answers as the `GET`,
 /// for a cursor that fits neither a URL nor a header. Both members are optional; the
-/// `Kemlock-Sync-Cursor` header is read when the body has no `since`.
+/// `Kemlock-Sync-Cursor` header is read when the body has no `since`. `excludeKinds` may be in
+/// the body, in the URL as for the `GET`, or both: what either names is left out.
 async fn sync_post<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
     view: MaybeView,
     headers: HeaderMap,
+    query: Result<Query<SyncQuery>, QueryRejection>,
     body: Body,
 ) -> Result<Response, Problem>
 where
@@ -502,6 +506,7 @@ where
     K: TokenSigner + Clone + 'static,
     R: SpaceRepo + Clone + 'static,
 {
+    let Query(query) = query.map_err(|e| Problem::bad_request(e.body_text()))?;
     let request: SyncBody = if body.0.trim_ascii().is_empty() {
         SyncBody::default()
     } else {
@@ -511,7 +516,11 @@ where
         Some(text) => Some(text),
         None => cursor_header(&headers)?,
     };
-    let exclude_kinds = parse_exclude_kinds_vec(request.exclude_kinds)?;
+    let mut exclude_kinds = parse_exclude_kinds_str(query.exclude_kinds.as_deref())?;
+    exclude_kinds.extend(parse_exclude_kinds_vec(request.exclude_kinds)?);
+    if exclude_kinds.len() > MAX_EXCLUDE_KINDS {
+        return Err(too_many_exclude_kinds());
+    }
     run_sync(
         &env,
         &caller,

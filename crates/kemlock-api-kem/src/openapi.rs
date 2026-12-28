@@ -573,6 +573,7 @@ fn doc_sync() {}
     security(("dpop" = [])),
     request_body(content = SyncBody, description = "The cursor and page size, for a cursor too long for a URL or a header. An empty body is a first sync"),
     params(
+        ("excludeKinds" = Option<String>, Query, description = "Comma-separated item kinds to omit from the returned page, as for the `GET`; added to the body's `excludeKinds`"),
         ("Kemlock-Sync-Cursor" = Option<String>, Header, description = "The cursor, when the body has no `since`"),
         ("If-None-Match" = Option<String>, Header, description = "The ETag of the last response, as an alternative to `since`"),
     ),

@@ -2547,6 +2547,36 @@ async fn sync_with(
 }
 
 #[tokio::test]
+async fn a_post_sync_leaves_out_the_kinds_its_url_or_its_body_names() {
+    let (_app, client, session) = signed_in().await;
+    synced_cursor(&client, &session).await;
+    for (uri, body) in [
+        ("/kem/v1/sync?excludeKinds=login", json!({})),
+        ("/kem/v1/sync", json!({"excludeKinds": ["login"]})),
+        (
+            "/kem/v1/sync?excludeKinds=login",
+            json!({"excludeKinds": ["note"]}),
+        ),
+    ] {
+        let reply = sync_with(&client, &session, "POST", uri, vec![], Some(body)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert_eq!(reply.json()["items"], json!([]), "{uri}");
+    }
+
+    // A kind in the URL is checked as the `GET` checks it.
+    let reply = sync_with(
+        &client,
+        &session,
+        "POST",
+        "/kem/v1/sync?excludeKinds=Login",
+        vec![],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn the_sync_cursor_may_come_in_a_header_or_a_post_body() {
     let (_app, client, session) = signed_in().await;
     let (cursor, etag) = synced_cursor(&client, &session).await;
