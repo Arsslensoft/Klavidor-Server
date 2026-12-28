@@ -1,6 +1,6 @@
 //! `agent1/pair` (QR + sequential 7-word Vaudenay SAS) and `agent1/enroll-phone` (§4).
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     Error,
@@ -49,6 +49,13 @@ impl core::fmt::Debug for PairingKeys {
     }
 }
 
+/// One 32-byte key derived from `secret` for `info`, wiped when dropped.
+fn derive_key_in<B: Backend>(secret: &[u8; 32], info: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    B::hkdf_sha256(secret, None, info, &mut *key)?;
+    Ok(key)
+}
+
 impl PairingKeys {
     pub fn derive(pairing_secret: &[u8; 32]) -> Result<PairingKeys, Error> {
         Self::derive_in::<Active>(pairing_secret)
@@ -60,27 +67,24 @@ impl PairingKeys {
         id_in.extend_from_slice(pairing_secret);
         let pairing_id = B::sha256(&id_in);
 
-        let mut k_pair_phone = [0u8; 32];
         let mut info_phone = LABEL_PAIR_KEYS.to_vec();
         info_phone.extend_from_slice(b"phone");
-        B::hkdf_sha256(pairing_secret, None, &info_phone, &mut k_pair_phone)?;
+        let k_pair_phone = derive_key_in::<B>(pairing_secret, &info_phone)?;
 
-        let mut k_pair_runner = [0u8; 32];
         let mut info_runner = LABEL_PAIR_KEYS.to_vec();
         info_runner.extend_from_slice(b"runner");
-        B::hkdf_sha256(pairing_secret, None, &info_runner, &mut k_pair_runner)?;
+        let k_pair_runner = derive_key_in::<B>(pairing_secret, &info_runner)?;
 
-        let mut k_pair_poll = [0u8; 32];
         let mut info_poll = LABEL_PAIR_KEYS.to_vec();
         info_poll.extend_from_slice(b"poll");
-        B::hkdf_sha256(pairing_secret, None, &info_poll, &mut k_pair_poll)?;
+        let k_pair_poll = derive_key_in::<B>(pairing_secret, &info_poll)?;
 
         let poll_verifier = poll_verifier_in::<B>(&k_pair_poll);
         Ok(PairingKeys {
             pairing_id,
-            k_pair_phone,
-            k_pair_runner,
-            k_pair_poll,
+            k_pair_phone: *k_pair_phone,
+            k_pair_runner: *k_pair_runner,
+            k_pair_poll: *k_pair_poll,
             poll_verifier,
         })
     }
@@ -573,11 +577,10 @@ impl EnrollPhoneKeys {
         id_in.extend_from_slice(enroll_secret);
         let enroll_id = B::sha256(&id_in);
 
-        let mut k_enroll = [0u8; 32];
-        B::hkdf_sha256(enroll_secret, None, LABEL_ENROLL_KEYS, &mut k_enroll)?;
+        let k_enroll = derive_key_in::<B>(enroll_secret, LABEL_ENROLL_KEYS)?;
         Ok(EnrollPhoneKeys {
             enroll_id,
-            k_enroll,
+            k_enroll: *k_enroll,
         })
     }
 }
