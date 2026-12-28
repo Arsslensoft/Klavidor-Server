@@ -1,6 +1,6 @@
 //! Thread-safe in-memory [`AgentRepo`] implementation (for tests and ephemeral RAM storage).
 
-use super::ports::{AgentError, AgentRepo, ReleaseFetchOutcome};
+use super::ports::{AgentError, AgentRepo, ReleaseFetchOutcome, SpentRunnerRefresh};
 use crate::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
@@ -21,6 +21,8 @@ struct Inner {
     accounts: HashMap<UserId, AgentAccountState>,
     approvers: HashMap<(UserId, ApproverId), ApproverBinding>,
     runners: HashMap<RunnerId, PairedRunner>,
+    /// The refresh token each runner's current one replaced: its hash, the salt and when.
+    spent_refresh: HashMap<RunnerId, ([u8; 32], [u8; 32], OffsetDateTime)>,
     enroll_slots: HashMap<[u8; 32], EnrollPhoneSlot>,
     pairing_slots: HashMap<[u8; 32], PairingSlot>,
     sas_slots: HashMap<[u8; 32], SasPairingSlot>,
@@ -82,6 +84,7 @@ fn require_approver_set(
 }
 
 fn purge_runner_state(inner: &mut Inner, runner_id: RunnerId) {
+    inner.spent_refresh.remove(&runner_id);
     inner.requests.retain(|_, r| r.runner_id != runner_id);
     inner.notices.remove(&runner_id);
     inner.controls.retain(|(rid, _), _| *rid != runner_id);
@@ -149,6 +152,9 @@ impl AgentRepo for MemoryAgentRepo {
         inner.pairing_slots.retain(|_, s| s.user != user);
         inner.sas_slots.retain(|_, s| s.user != Some(user));
         inner.requests.retain(|_, r| r.user != user);
+        for runner_id in &revoked {
+            inner.spent_refresh.remove(runner_id);
+        }
         inner.notices.retain(|_, q| {
             q.retain(|n| n.user != user);
             !q.is_empty()
@@ -653,6 +659,25 @@ impl AgentRepo for MemoryAgentRepo {
             .cloned())
     }
 
+    async fn runner_by_spent_refresh_hash(
+        &self,
+        refresh_hash: [u8; 32],
+    ) -> Result<Option<SpentRunnerRefresh>, StoreError> {
+        let inner = self.lock();
+        Ok(inner
+            .spent_refresh
+            .iter()
+            .find(|(_, (spent, _, _))| *spent == refresh_hash)
+            .and_then(|(runner_id, (_, salt, rotated_at))| {
+                let runner = inner.runners.get(runner_id).filter(|r| !r.revoked)?;
+                Some(SpentRunnerRefresh {
+                    runner: runner.clone(),
+                    salt: *salt,
+                    rotated_at: *rotated_at,
+                })
+            }))
+    }
+
     async fn rotate_runner_tokens(
         &self,
         runner_id: RunnerId,
@@ -660,6 +685,8 @@ impl AgentRepo for MemoryAgentRepo {
         new_access_hash: [u8; 32],
         new_refresh_hash: [u8; 32],
         new_access_expires_at: OffsetDateTime,
+        salt: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<Option<PairedRunner>, StoreError> {
         let mut inner = self.lock();
         let Some(runner) = inner.runners.get_mut(&runner_id) else {
@@ -671,7 +698,11 @@ impl AgentRepo for MemoryAgentRepo {
         runner.access_token_hash = new_access_hash;
         runner.refresh_token_hash = new_refresh_hash;
         runner.access_expires_at = new_access_expires_at;
-        Ok(Some(runner.clone()))
+        let rotated = runner.clone();
+        inner
+            .spent_refresh
+            .insert(runner_id, (old_refresh_hash, salt, now));
+        Ok(Some(rotated))
     }
 
     async fn revoke_runner(

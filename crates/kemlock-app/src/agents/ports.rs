@@ -40,6 +40,25 @@ pub enum AgentError {
     Store(#[from] StoreError),
 }
 
+/// A runner found by the refresh token its current one replaced.
+#[derive(Clone)]
+pub struct SpentRunnerRefresh {
+    pub runner: PairedRunner,
+    /// The salt the current tokens were made with.
+    pub salt: [u8; 32],
+    /// When the token was replaced.
+    pub rotated_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for SpentRunnerRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpentRunnerRefresh")
+            .field("runner", &self.runner)
+            .field("rotated_at", &self.rotated_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Outcome of a runner polling `GET /kem/v1/agents/runner/requests/{requestId}`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ReleaseFetchOutcome {
@@ -280,8 +299,16 @@ pub trait AgentRepo: Send + Sync {
         refresh_hash: [u8; 32],
     ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
 
-    /// Atomically rotates a non-revoked runner's access and refresh token hashes.
+    /// The non-revoked runner whose current refresh token replaced `refresh_hash`, if any.
+    fn runner_by_spent_refresh_hash(
+        &self,
+        refresh_hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<SpentRunnerRefresh>, StoreError>> + Send;
+
+    /// Atomically rotates a non-revoked runner's access and refresh token hashes, keeping
+    /// `old_refresh_hash`, the `salt` of the new tokens and `now` as the spent token.
     /// Returns `Ok(None)` if the runner is revoked or `old_refresh_hash` no longer matches.
+    #[allow(clippy::too_many_arguments)]
     fn rotate_runner_tokens(
         &self,
         runner_id: RunnerId,
@@ -289,6 +316,8 @@ pub trait AgentRepo: Send + Sync {
         new_access_hash: [u8; 32],
         new_refresh_hash: [u8; 32],
         new_access_expires_at: OffsetDateTime,
+        salt: [u8; 32],
+        now: OffsetDateTime,
     ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
 
     /// Permanently revokes `runner_id` (tombstone) and purges all pending requests, notices,

@@ -33,11 +33,12 @@ use axum::routing::{delete, get, post};
 use kemlock_app::admin::Live;
 use kemlock_app::agents::{
     AgentError, AgentRepo, ReleaseFetchOutcome, generate_runner_tokens, hash_token,
-    is_runner_access_token, verify_approver_device_pop,
+    is_runner_access_token, successor_runner_tokens, verify_approver_device_pop,
 };
 use kemlock_app::federation_view::SharedView;
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::{DeviceRepo, TokenSigner, UserRepo};
+use kemlock_app::refresh::REUSE_GRACE;
 use kemlock_app::{AppError, b64url};
 use kemlock_crypto::agent1::approver::{
     ApproverEntry, ApproverSetBody, verify_initial_approver_set, verify_next_approver_set,
@@ -2880,14 +2881,43 @@ where
     let old_hash = hash_token(&req.refresh_token);
     let ip_k = ip_key(dpop.ip);
     let now_unix = env.api.now();
-    let Some(runner) = env
+    let now = env.api.crypto.now();
+    let current = env
         .agents
         .runner_by_refresh_hash(old_hash)
         .await
-        .map_err(AppError::from)?
-    else {
-        env.api.limits.proof.fail(&ip_k, now_unix);
-        return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+        .map_err(AppError::from)?;
+    // A token that was just replaced is answered again with its successor, as for device sessions
+    // (`kemlock_app::refresh`): the reply that carried it may not have arrived.
+    let (runner, replayed_salt) = if let Some(runner) = current {
+        (runner, None)
+    } else {
+        let Some(spent) = env
+            .agents
+            .runner_by_spent_refresh_hash(old_hash)
+            .await
+            .map_err(AppError::from)?
+        else {
+            env.api.limits.proof.fail(&ip_k, now_unix);
+            return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+        };
+        if !ct_eq(spent.runner.dpop_jkt.as_bytes(), dpop.jkt.as_bytes())
+            || now - spent.rotated_at >= REUSE_GRACE
+        {
+            // Anything else is reuse: two parties hold the chain.
+            env.agents
+                .revoke_runner(spent.runner.user, spent.runner.runner_id, now)
+                .await
+                .map_err(AppError::from)?;
+            env.api.hub.revoke_runner(spent.runner.runner_id);
+            tracing::warn!(
+                user = %spent.runner.user,
+                "a spent runner refresh token was used again: the runner is revoked"
+            );
+            env.api.limits.proof.fail(&ip_k, now_unix);
+            return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+        }
+        (spent.runner, Some(spent.salt))
     };
     if runner.revoked || !ct_eq(runner.dpop_jkt.as_bytes(), dpop.jkt.as_bytes()) {
         env.api.limits.proof.fail(&ip_k, now_unix);
@@ -2921,27 +2951,43 @@ where
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
 
-    let now = env.api.crypto.now();
-    let generated = generate_runner_tokens(&env.api.crypto);
-    let expires_at = now + Duration::seconds(RUNNER_ACCESS_TTL_SECS);
-    let updated = env
-        .agents
-        .rotate_runner_tokens(
-            runner.runner_id,
-            old_hash,
-            generated.access_hash,
-            generated.refresh_hash,
-            expires_at,
-        )
-        .await
-        .map_err(AppError::from)?;
-    if updated.is_none() {
-        return Err(invalid_token(Problem::from(AppError::Unauthorized)));
-    }
+    let (salt, expires_at) = if let Some(salt) = replayed_salt {
+        (salt, runner.access_expires_at)
+    } else {
+        let salt = env.api.crypto.bytes::<32>();
+        let next = successor_runner_tokens(&salt, &req.refresh_token);
+        let expires_at = now + Duration::seconds(RUNNER_ACCESS_TTL_SECS);
+        let rotated = env
+            .agents
+            .rotate_runner_tokens(
+                runner.runner_id,
+                old_hash,
+                next.access_hash,
+                next.refresh_hash,
+                expires_at,
+                salt,
+                now,
+            )
+            .await
+            .map_err(AppError::from)?;
+        if rotated.is_some() {
+            (salt, expires_at)
+        } else {
+            // Another renewal with this token got there first: join it.
+            let spent = env
+                .agents
+                .runner_by_spent_refresh_hash(old_hash)
+                .await
+                .map_err(AppError::from)?
+                .ok_or_else(|| invalid_token(Problem::from(AppError::Unauthorized)))?;
+            (spent.salt, spent.runner.access_expires_at)
+        }
+    };
+    let generated = successor_runner_tokens(&salt, &req.refresh_token);
     Ok(Json(RunnerTokenResponse {
         runner_id: runner.runner_id.0,
         access_token: generated.access_token,
-        expires_in: RUNNER_ACCESS_TTL_SECS,
+        expires_in: (expires_at - now).whole_seconds().max(0),
         refresh_token: generated.refresh_token,
     }))
 }

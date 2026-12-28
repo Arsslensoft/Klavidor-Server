@@ -117,6 +117,9 @@ pub(crate) mod runners {
         pub revoked: bool,
         pub created_at: TimeDateTimeWithTimeZone,
         pub revoked_at: Option<TimeDateTimeWithTimeZone>,
+        pub prev_refresh_hash: Option<Vec<u8>>,
+        pub refresh_salt: Option<Vec<u8>>,
+        pub refresh_rotated_at: Option<TimeDateTimeWithTimeZone>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

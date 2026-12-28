@@ -104,6 +104,9 @@ impl MigrationTrait for Migration {
                     .col(c::boolean("revoked"))
                     .col(time_col(backend, "created_at", false))
                     .col(time_col(backend, "revoked_at", true))
+                    .col(binary_len_null("prev_refresh_hash", 32))
+                    .col(binary_len_null("refresh_salt", 32))
+                    .col(time_col(backend, "refresh_rotated_at", true))
                     .foreign_key(
                         ForeignKey::create()
                             .name("fk_agent_runners_user_id")
@@ -118,6 +121,7 @@ impl MigrationTrait for Migration {
             ("idx_agent_runners_user_id", "user_id"),
             ("idx_agent_runners_access_hash", "access_token_hash"),
             ("idx_agent_runners_refresh_hash", "refresh_token_hash"),
+            ("idx_agent_runners_prev_refresh_hash", "prev_refresh_hash"),
         ] {
             manager
                 .create_index(

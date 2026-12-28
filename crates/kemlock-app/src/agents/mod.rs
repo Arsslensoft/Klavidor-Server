@@ -4,7 +4,7 @@ pub mod memory;
 pub mod ports;
 
 pub use memory::MemoryAgentRepo;
-pub use ports::{AgentError, AgentRepo, ReleaseFetchOutcome};
+pub use ports::{AgentError, AgentRepo, ReleaseFetchOutcome, SpentRunnerRefresh};
 
 use crate::b64url;
 use crate::platform::Platform;
@@ -76,13 +76,32 @@ pub fn generate_runner_tokens<P: Platform>(platform: &P) -> GeneratedRunnerToken
     let mut refresh_raw = [0u8; 32];
     platform.fill(&mut access_raw);
     platform.fill(&mut refresh_raw);
-    let access_token = format!(
-        "{RUNNER_ACCESS_TOKEN_PREFIX}{}",
-        b64url::encode(&access_raw)
-    );
+    runner_tokens(&access_raw, &refresh_raw)
+}
+
+/// Set the successors' digests apart from each other and from every other use of SHA-256.
+const RUNNER_ACCESS_SUCCESSOR_DOMAIN: &[u8] = b"klavidor/v1/agent-runner-access-successor";
+const RUNNER_REFRESH_SUCCESSOR_DOMAIN: &[u8] = b"klavidor/v1/agent-runner-refresh-successor";
+
+/// The tokens that follow `refresh_token`, made with the salt stored as it is used. So they can be
+/// answered again without being stored; neither the old token alone nor a copy of the database
+/// gives them.
+pub fn successor_runner_tokens(salt: &[u8; 32], refresh_token: &str) -> GeneratedRunnerTokens {
+    let derive = |domain: &[u8]| {
+        let input = [domain, salt.as_slice(), refresh_token.as_bytes()].concat();
+        hash::sha256(&input)
+    };
+    runner_tokens(
+        &derive(RUNNER_ACCESS_SUCCESSOR_DOMAIN),
+        &derive(RUNNER_REFRESH_SUCCESSOR_DOMAIN),
+    )
+}
+
+fn runner_tokens(access_raw: &[u8; 32], refresh_raw: &[u8; 32]) -> GeneratedRunnerTokens {
+    let access_token = format!("{RUNNER_ACCESS_TOKEN_PREFIX}{}", b64url::encode(access_raw));
     let refresh_token = format!(
         "{RUNNER_REFRESH_TOKEN_PREFIX}{}",
-        b64url::encode(&refresh_raw)
+        b64url::encode(refresh_raw)
     );
     let access_hash = hash::sha256(access_token.as_bytes());
     let refresh_hash = hash::sha256(refresh_token.as_bytes());

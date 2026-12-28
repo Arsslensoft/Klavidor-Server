@@ -10,7 +10,7 @@ use crate::tables::agents::{
     find_key_box, i64_to_u64, manifests, notices, pairing_slots, requests, runners, sas_slots,
     u64_to_i64,
 };
-use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome};
+use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome, SpentRunnerRefresh};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverNotice,
@@ -393,6 +393,9 @@ pub(crate) async fn revoke_account_in(
                 revoked_at: Set(Some(utc(now))),
                 access_token_hash: Set(zero_hash.clone()),
                 refresh_token_hash: Set(zero_hash),
+                prev_refresh_hash: Set(None),
+                refresh_salt: Set(None),
+                refresh_rotated_at: Set(None),
                 ..Default::default()
             })
             .filter(runners::Column::UserId.eq(user.0))
@@ -1139,6 +1142,9 @@ impl AgentRepo for SqlStore {
                 revoked: Set(false),
                 created_at: Set(utc(runner.created_at)),
                 revoked_at: Set(None),
+                prev_refresh_hash: Set(None),
+                refresh_salt: Set(None),
+                refresh_rotated_at: Set(None),
             };
             match runners::Entity::insert(runner_model).exec(&txn).await {
                 Ok(_) => Ok(()),
@@ -1550,6 +1556,9 @@ impl AgentRepo for SqlStore {
                 revoked: Set(false),
                 created_at: Set(utc(runner.created_at)),
                 revoked_at: Set(None),
+                prev_refresh_hash: Set(None),
+                refresh_salt: Set(None),
+                refresh_rotated_at: Set(None),
             };
             match runners::Entity::insert(runner_model).exec(&txn).await {
                 Ok(_) => Ok(()),
@@ -1654,6 +1663,35 @@ impl AgentRepo for SqlStore {
             .transpose()
     }
 
+    async fn runner_by_spent_refresh_hash(
+        &self,
+        refresh_hash: [u8; 32],
+    ) -> Result<Option<SpentRunnerRefresh>, StoreError> {
+        if refresh_hash == [0u8; 32] {
+            return Ok(None);
+        }
+        let Some(model) = runners::Entity::find()
+            .filter(runners::Column::PrevRefreshHash.eq(refresh_hash.to_vec()))
+            .filter(runners::Column::Revoked.eq(false))
+            .one(self.reader())
+            .await
+            .store()?
+        else {
+            return Ok(None);
+        };
+        let (Some(salt), Some(rotated_at)) =
+            (model.refresh_salt.as_deref(), model.refresh_rotated_at)
+        else {
+            return Ok(None);
+        };
+        let salt = array32(salt, "runner refresh salt")?;
+        Ok(Some(SpentRunnerRefresh {
+            runner: runner_from_model(model)?,
+            salt,
+            rotated_at,
+        }))
+    }
+
     async fn rotate_runner_tokens(
         &self,
         runner_id: RunnerId,
@@ -1661,6 +1699,8 @@ impl AgentRepo for SqlStore {
         new_access_hash: [u8; 32],
         new_refresh_hash: [u8; 32],
         new_access_expires_at: OffsetDateTime,
+        salt: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<Option<PairedRunner>, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
@@ -1669,6 +1709,9 @@ impl AgentRepo for SqlStore {
                     access_token_hash: Set(new_access_hash.to_vec()),
                     refresh_token_hash: Set(new_refresh_hash.to_vec()),
                     access_expires_at: Set(utc(new_access_expires_at)),
+                    prev_refresh_hash: Set(Some(old_refresh_hash.to_vec())),
+                    refresh_salt: Set(Some(salt.to_vec())),
+                    refresh_rotated_at: Set(Some(utc(now))),
                     ..Default::default()
                 })
                 .filter(runners::Column::RunnerId.eq(runner_id.0))
@@ -1708,6 +1751,9 @@ impl AgentRepo for SqlStore {
                     revoked_at: Set(Some(utc(now))),
                     access_token_hash: Set(zero_hash.clone()),
                     refresh_token_hash: Set(zero_hash),
+                    prev_refresh_hash: Set(None),
+                    refresh_salt: Set(None),
+                    refresh_rotated_at: Set(None),
                     ..Default::default()
                 })
                 .filter(runners::Column::RunnerId.eq(runner_id.0))
