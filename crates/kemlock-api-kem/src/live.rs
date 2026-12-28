@@ -209,6 +209,7 @@ pub enum RunnerWake {
 #[derive(Debug)]
 struct RunnerSub {
     id: u64,
+    user: UserId,
     wake: Arc<Notify>,
     revoked: watch::Sender<bool>,
 }
@@ -546,6 +547,7 @@ impl LiveHub {
                 .unwrap_or_else(PoisonError::into_inner);
             map.entry(runner_id).or_default().push(RunnerSub {
                 id,
+                user,
                 wake: Arc::clone(&wake),
                 revoked: revoked_tx,
             });
@@ -601,7 +603,22 @@ impl LiveHub {
                 .runners
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            map.remove(&runner_id)
+            let removed = map.remove(&runner_id);
+            // A runner's sockets are all of one user.
+            if let Some(sub) = removed.as_ref().and_then(|list| list.first()) {
+                let mut by_user = self
+                    .shards
+                    .user_runners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(set) = by_user.get_mut(&sub.user) {
+                    set.remove(&runner_id);
+                    if set.is_empty() {
+                        by_user.remove(&sub.user);
+                    }
+                }
+            }
+            removed
         };
         if let Some(list) = removed {
             for sub in list {
@@ -912,6 +929,29 @@ mod tests {
         assert_eq!(runner_a_sub.recv().await, Some(RunnerWake::Revoked));
         hub.wake_runner(runner_b);
         assert_eq!(runner_b_sub.recv().await, Some(RunnerWake::Wake));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_runner_leaves_its_users_list() {
+        let hub = LiveHub::new();
+        let user = UserId::random();
+        let first = RunnerId::random();
+        let second = RunnerId::random();
+        let _first_sub = hub.subscribe_runner(first, user);
+        let _second_sub = hub.subscribe_runner(second, user);
+        let listed = |hub: &LiveHub| {
+            hub.shards
+                .user_runners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&user)
+                .cloned()
+        };
+
+        hub.revoke_runner(first);
+        assert_eq!(listed(&hub), Some(HashSet::from([second])));
+        hub.revoke_runner(second);
+        assert_eq!(listed(&hub), None);
     }
 
     #[test]
