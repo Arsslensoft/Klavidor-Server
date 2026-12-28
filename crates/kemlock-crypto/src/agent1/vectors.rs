@@ -26,7 +26,7 @@ use super::{
     exec::{
         ActionKind, AgentNoticeBody, AgentReleaseBody, AgentRequestBody, AuditReceiptBody,
         ControlKind, ControlSignerKey, Decision, NoticeKind, PayloadKind, RunnerControlBody,
-        SecurityClass, SummaryField, release_flags, request_flags, sign_receipt_batch,
+        SecurityClass, SummaryField, release_flags, request_flags, sign_receipt_batch_in,
         wysiwys_git_sign_digest, wysiwys_http_digest_in, wysiwys_mtls_digest,
         wysiwys_passkey_digest, wysiwys_profile_pin_digest, wysiwys_profile_run_digest,
         wysiwys_ssh_digest, wysiwys_totp_digest,
@@ -509,7 +509,8 @@ pub fn generate_all() -> Result<Vec<(&'static str, Value)>, Error> {
             extra_payload_bytes: vec![],
         };
         let notice_env = notice.seal_in::<B>(&r_sk, &set1)?;
-        let batch_signed = sign_receipt_batch(&p1_sk, &[receipt1.clone(), receipt2.clone()])?;
+        let batch_signed =
+            sign_receipt_batch_in::<B>(&p1_sk, &[receipt1.clone(), receipt2.clone()])?;
 
         let ctrl_notice_doc = json!({
             "format": "agent1/control-and-notice",

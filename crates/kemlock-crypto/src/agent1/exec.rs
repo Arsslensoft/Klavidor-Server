@@ -1259,6 +1259,13 @@ pub fn sign_receipt_batch(
     approver_sig: &SigSigningKey,
     receipts: &[AuditReceiptBody],
 ) -> Result<Vec<u8>, Error> {
+    sign_receipt_batch_in::<Active>(approver_sig, receipts)
+}
+
+pub(crate) fn sign_receipt_batch_in<B: Backend>(
+    approver_sig: &SigSigningKey,
+    receipts: &[AuditReceiptBody],
+) -> Result<Vec<u8>, Error> {
     if receipts.is_empty() {
         return Err(Error::invalid());
     }
@@ -1277,7 +1284,7 @@ pub fn sign_receipt_batch(
         lp(&mut batch_bytes, &enc)?;
         prev_hash = Some(r.receipt_hash()?);
     }
-    encode_signed_envelope_in::<Active>(approver_sig, sig_ctx::AGENT_RECEIPT_BATCH, &batch_bytes)
+    encode_signed_envelope_in::<B>(approver_sig, sig_ctx::AGENT_RECEIPT_BATCH, &batch_bytes)
 }
 
 /// Verifies a checkpoint-signed `agent-receipt-batch` and its internal hash chain.
