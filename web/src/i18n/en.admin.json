@@ -992,6 +992,7 @@
   "admin.events.action.spaceKeysReseal": "Gave members new copies of a space's keys",
   "admin.events.action.spaceReportMeta": "Updated a space's security report data",
   "admin.sso.scopesHint": "What to ask the provider for, beside openid, which is always asked. Add groups to use the group rules.",
+  "admin.refused.ssoPrivate": "The issuer must be a public https:// address. For a provider on your own network, start the server with KEMLOCK_SSO_ALLOW_PRIVATE=true.",
   "admin.refused.ownAccount": "You can't do that to your own account.",
   "admin.refused.lastAdmin": "The last admin can't be erased.",
   "admin.refused.soleOwner": "This account is the only owner of a space. Make someone else its owner first, under Spaces below.",

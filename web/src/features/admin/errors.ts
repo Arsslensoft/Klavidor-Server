@@ -39,6 +39,7 @@ const REFUSALS: ReadonlyArray<readonly [string, MessageId]> = [
   ['passkey challenge has expired', 'admin.refused.passkeyExpired'],
   ['not waiting to be allowed', 'admin.refused.notKept'],
   ["can't be given back", 'admin.refused.notGivenBack'],
+  ['KEMLOCK_SSO_ALLOW_PRIVATE', 'admin.refused.ssoPrivate'],
 ];
 
 /** A failed call of the console: the server's own reason for a refusal, else as everywhere else. */
