@@ -239,6 +239,8 @@ trap 'rm -f "$unit" "$env_file"' EXIT
   echo "# Klavidor Server settings, such as KEMLOCK_DOMAIN, plus KEMLOCK_*."
   if [ -n "$DOMAIN" ]; then echo "KEMLOCK_DOMAIN=$DOMAIN"; else echo "#KEMLOCK_DOMAIN=https://vault.example.com"; fi
   echo "KEMLOCK_SIGNUPS_ALLOWED=false"
+  echo "# For a single sign-on provider on your own network:"
+  echo "#KEMLOCK_SSO_ALLOW_PRIVATE=true"
 } > "$env_file"
 pct push "$CTID" "$unit" /etc/systemd/system/kemlock.service
 pct push "$CTID" "$env_file" /etc/kemlock/kemlock.env --perms 0640

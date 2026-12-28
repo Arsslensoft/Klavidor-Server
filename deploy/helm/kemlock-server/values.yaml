@@ -79,6 +79,9 @@ persistence:
 extraEnv: []
 # - name: KEMLOCK_LOW_MEMORY
 #   value: "true"
+# A single sign-on provider on a private network (an in-cluster one too) is refused without:
+# - name: KEMLOCK_SSO_ALLOW_PRIVATE
+#   value: "true"
 
 service:
   type: ClusterIP
