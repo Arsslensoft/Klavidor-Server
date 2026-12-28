@@ -317,6 +317,50 @@ async fn lock_runner_row_in(
     Ok(())
 }
 
+/// Locks the account's `agent_accounts` row (on PostgreSQL/MySQL) inside `txn` and reads whether
+/// Agent Access is on and which signed approver set is current. Activation, disabling and key
+/// rotation all take it first, so none of them runs between another's check and its writes.
+async fn lock_account_in(
+    txn: &DatabaseTransaction,
+    user: UserId,
+) -> Result<Option<(bool, Vec<u8>)>, StoreError> {
+    let mut query = accounts::Entity::find_by_id(user.0)
+        .select_only()
+        .column(accounts::Column::Enabled)
+        .column(accounts::Column::ApproverSetSigned);
+    if !matches!(txn.get_database_backend(), DbBackend::Sqlite) {
+        query = query.lock_exclusive();
+    }
+    query
+        .into_tuple::<(bool, Vec<u8>)>()
+        .one(txn)
+        .await
+        .store()
+}
+
+/// Locks the account and checks that Agent Access is on and `approver_set_signed` is still its
+/// current set.
+async fn require_approver_set_in(
+    txn: &DatabaseTransaction,
+    user: UserId,
+    approver_set_signed: &[u8],
+) -> Result<(), AgentError> {
+    match lock_account_in(txn, user).await? {
+        Some((true, current)) if current == approver_set_signed => Ok(()),
+        _ => Err(AgentError::Conflict(
+            "agent access or its approver set changed since pairing started",
+        )),
+    }
+}
+
+/// Requests that still await an answer or a fetch. A row whose release was fetched is only kept so
+/// that the runner's results for it can be matched.
+fn undelivered() -> Condition {
+    Condition::any()
+        .add(requests::Column::ReleasedAt.is_null())
+        .add(requests::Column::ReleaseBox.is_not_null())
+}
+
 /// Atomically revokes all paired runners (preserving permanent tombstones), disables Agent Access,
 /// and purges all slots, open requests, releases, notices, controls, approver boxes, and manifests
 /// for `user` inside an existing database transaction.
@@ -328,6 +372,9 @@ pub(crate) async fn revoke_account_in(
     user: UserId,
     now: OffsetDateTime,
 ) -> Result<Vec<RunnerId>, StoreError> {
+    // Before any runner: an activation in progress finishes first or finds access turned off.
+    lock_account_in(txn, user).await?;
+
     let active_runners: Vec<Uuid> = runners::Entity::find()
         .filter(runners::Column::UserId.eq(user.0))
         .filter(runners::Column::Revoked.eq(false))
@@ -734,25 +781,46 @@ impl AgentRepo for SqlStore {
                 };
             }
 
-            // Validate every target runner belongs to user and is not revoked in a single query.
-            if !runner_boxes.is_empty() {
-                let target_ids: HashSet<Uuid> =
-                    runner_boxes.iter().map(|rb| rb.runner_id.0).collect();
-                let ids: Vec<Uuid> = target_ids.iter().copied().collect();
-                let mut runner_query = runners::Entity::find()
-                    .filter(runners::Column::RunnerId.is_in(ids))
-                    .filter(runners::Column::UserId.eq(user.0))
-                    .filter(runners::Column::Revoked.eq(false))
-                    .select_only()
-                    .column(runners::Column::RunnerId);
-                if !matches!(txn.get_database_backend(), DbBackend::Sqlite) {
-                    runner_query = runner_query.lock_exclusive();
-                }
-                let active_found: Vec<Uuid> = db_agent(runner_query.into_tuple().all(&txn).await)?;
-                if active_found.len() != target_ids.len() {
-                    return Err(AgentError::NotFound);
-                }
+            // Every target runner must be an active runner of the user, and every active runner
+            // must be a target: one left without its box would trust the old set for good.
+            let mut runner_query = runners::Entity::find()
+                .filter(runners::Column::UserId.eq(user.0))
+                .filter(runners::Column::Revoked.eq(false))
+                .order_by_asc(runners::Column::RunnerId)
+                .select_only()
+                .column(runners::Column::RunnerId);
+            if !matches!(txn.get_database_backend(), DbBackend::Sqlite) {
+                runner_query = runner_query.lock_exclusive();
             }
+            let active: Vec<Uuid> = db_agent(runner_query.into_tuple().all(&txn).await)?;
+            let targets: HashSet<Uuid> = runner_boxes.iter().map(|rb| rb.runner_id.0).collect();
+            if targets.iter().any(|id| !active.contains(id)) {
+                return Err(AgentError::NotFound);
+            }
+            let missing: Vec<RunnerId> = active
+                .iter()
+                .filter(|id| !targets.contains(id))
+                .map(|id| RunnerId(*id))
+                .collect();
+            if !missing.is_empty() {
+                return Err(AgentError::MissingRunnerBoxes(missing));
+            }
+
+            // Slots opened with the old set can't be activated any more.
+            db_agent(
+                pairing_slots::Entity::delete_many()
+                    .filter(pairing_slots::Column::UserId.eq(user.0))
+                    .filter(pairing_slots::Column::Activated.eq(false))
+                    .exec(&txn)
+                    .await,
+            )?;
+            db_agent(
+                sas_slots::Entity::delete_many()
+                    .filter(sas_slots::Column::UserId.eq(user.0))
+                    .filter(sas_slots::Column::Activated.eq(false))
+                    .exec(&txn)
+                    .await,
+            )?;
 
             // Mark all prior bindings inactive, then batch-upsert the new active set.
             db_agent(
@@ -1012,6 +1080,7 @@ impl AgentRepo for SqlStore {
         &self,
         user: UserId,
         pairing_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,
@@ -1020,6 +1089,7 @@ impl AgentRepo for SqlStore {
             seal_staged_tokens(self.columns(), "pairing_slots", &pairing_id, staged)?;
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
+            require_approver_set_in(&txn, user, approver_set_signed).await?;
             if runner_tombstone_exists(&txn, runner.runner_id).await? {
                 return Err(AgentError::Conflict(
                     "runner_id is already registered or permanently revoked",
@@ -1418,6 +1488,7 @@ impl AgentRepo for SqlStore {
         &self,
         user: UserId,
         sas_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,
@@ -1426,6 +1497,7 @@ impl AgentRepo for SqlStore {
             seal_staged_tokens(self.columns(), "sas_slots", &sas_id, staged)?;
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
+            require_approver_set_in(&txn, user, approver_set_signed).await?;
             if runner_tombstone_exists(&txn, runner.runner_id).await? {
                 return Err(AgentError::Conflict(
                     "runner_id is already registered or permanently revoked",

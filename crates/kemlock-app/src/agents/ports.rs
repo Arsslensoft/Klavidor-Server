@@ -25,6 +25,9 @@ pub enum AgentError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// An `ApproverSet` update left these active runners without their box.
+    #[error("conflict: an active runner has no approver set box")]
+    MissingRunnerBoxes(Vec<RunnerId>),
     #[error("expired")]
     Gone,
     #[error("too many open requests for this runner")]
@@ -111,8 +114,10 @@ pub trait AgentRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<DeviceId>, StoreError>> + Send;
 
     /// Atomically advances the account's `ApproverSet` from `expected_epoch` to
-    /// `next_state.current_approver_epoch` (CAS), updates active/revoked approver bindings, and
-    /// enqueues sealed `ApproverSetBox`es for active runners.
+    /// `next_state.current_approver_epoch` (CAS), updates active/revoked approver bindings,
+    /// enqueues sealed `ApproverSetBox`es for active runners, and deletes the account's pairing
+    /// slots that were not activated. Fails with [`AgentError::MissingRunnerBoxes`] unless every
+    /// active runner has a box.
     fn update_approver_set(
         &self,
         user: UserId,
@@ -169,10 +174,14 @@ pub trait AgentRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<PairingSlot, AgentError>> + Send;
 
+    /// Activates a committed slot and registers its runner. Fails with [`AgentError::Conflict`]
+    /// unless Agent Access is on and `approver_set_signed`, the set the slot was opened with, is
+    /// still the account's current one.
     fn activate_pairing_slot(
         &self,
         user: UserId,
         pairing_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,
@@ -236,10 +245,12 @@ pub trait AgentRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<SasPairingSlot, AgentError>> + Send;
 
+    /// As [`AgentRepo::activate_pairing_slot`], for a SAS slot.
     fn activate_sas_slot(
         &self,
         user: UserId,
         sas_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,

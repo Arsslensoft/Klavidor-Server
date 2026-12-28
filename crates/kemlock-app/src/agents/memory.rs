@@ -67,6 +67,20 @@ fn push_bounded_notice(inner: &mut Inner, notice: AgentNoticeItem) {
     }
 }
 
+/// Whether Agent Access is on and `approver_set_signed` is still the account's current set.
+fn require_approver_set(
+    inner: &Inner,
+    user: UserId,
+    approver_set_signed: &[u8],
+) -> Result<(), AgentError> {
+    match inner.accounts.get(&user) {
+        Some(s) if s.enabled && s.approver_set_signed == approver_set_signed => Ok(()),
+        _ => Err(AgentError::Conflict(
+            "agent access or its approver set changed since pairing started",
+        )),
+    }
+}
+
 fn purge_runner_state(inner: &mut Inner, runner_id: RunnerId) {
     inner.requests.retain(|_, r| r.runner_id != runner_id);
     inner.notices.remove(&runner_id);
@@ -204,6 +218,23 @@ impl AgentRepo for MemoryAgentRepo {
                 return Err(AgentError::NotFound);
             }
         }
+        let mut missing: Vec<RunnerId> = inner
+            .runners
+            .values()
+            .filter(|r| r.user == user && !r.revoked)
+            .map(|r| r.runner_id)
+            .filter(|id| !runner_boxes.iter().any(|rb| rb.runner_id == *id))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_by_key(|id| id.0);
+            return Err(AgentError::MissingRunnerBoxes(missing));
+        }
+        inner
+            .pairing_slots
+            .retain(|_, s| s.user != user || s.activated);
+        inner
+            .sas_slots
+            .retain(|_, s| s.user != Some(user) || s.activated);
         inner.accounts.insert(user, next_state.clone());
         for binding in inner.approvers.values_mut() {
             if binding.user == user {
@@ -330,11 +361,13 @@ impl AgentRepo for MemoryAgentRepo {
         &self,
         user: UserId,
         pairing_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
+        require_approver_set(&inner, user, approver_set_signed)?;
         inner.pairing_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(
@@ -526,11 +559,13 @@ impl AgentRepo for MemoryAgentRepo {
         &self,
         user: UserId,
         sas_id: [u8; 32],
+        approver_set_signed: &[u8],
         runner: &PairedRunner,
         staged: &StagedRunnerTokens,
         now: OffsetDateTime,
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
+        require_approver_set(&inner, user, approver_set_signed)?;
         inner.sas_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(

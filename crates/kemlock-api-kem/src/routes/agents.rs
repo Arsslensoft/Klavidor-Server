@@ -300,6 +300,16 @@ fn agent_problem(error: AgentError) -> Problem {
             "The operation conflicts with current Agent Access state",
         )
         .detail(detail),
+        AgentError::MissingRunnerBoxes(runners) => Problem::new(
+            StatusCode::CONFLICT,
+            "agent-conflict",
+            "The operation conflicts with current Agent Access state",
+        )
+        .detail("every active runner needs an entry in runnerBoxes")
+        .with(
+            "missingRunnerIds",
+            json!(runners.iter().map(|r| r.0).collect::<Vec<Uuid>>()),
+        ),
         AgentError::Gone => Problem::new(
             StatusCode::GONE,
             "agent-expired",
@@ -1813,6 +1823,18 @@ where
     }))
 }
 
+/// The signed `ApproverSet` a slot's `PhonePairInit` was opened with. Activation requires it to be
+/// the account's current one still.
+fn opened_approver_set(phone_init_body: &[u8]) -> Result<Vec<u8>, Problem> {
+    PhonePairInitBody::decode(phone_init_body)
+        .map(|init| init.approver_set_signed)
+        .map_err(|_| {
+            Problem::from(AppError::Store(
+                "stored phoneInitBody is malformed".to_owned(),
+            ))
+        })
+}
+
 async fn activate_pair<S, P, K, A>(
     State(env): State<Env<S, P, K, A>>,
     caller: EnrolledApprover,
@@ -1845,6 +1867,7 @@ where
             "runner has not committed to this pairing slot yet",
         )));
     };
+    let approver_set_signed = opened_approver_set(&slot.phone_init_body)?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -1864,7 +1887,14 @@ where
         expires_in: RUNNER_ACCESS_TTL_SECS,
     };
     env.agents
-        .activate_pairing_slot(caller.authed.actor.user, pairing_id, &runner, &staged, now)
+        .activate_pairing_slot(
+            caller.authed.actor.user,
+            pairing_id,
+            &approver_set_signed,
+            &runner,
+            &staged,
+            now,
+        )
         .await
         .map_err(agent_problem)?;
     Ok(StatusCode::NO_CONTENT)
@@ -2482,11 +2512,14 @@ where
             "Only the enrolling approver that ran this SAS handshake may activate it",
         ));
     }
-    let (Some(runner_id), Some(dpop_jkt)) = (slot.runner_id, slot.runner_dpop_jkt) else {
+    let (Some(runner_id), Some(dpop_jkt), Some(phone_init_body)) =
+        (slot.runner_id, slot.runner_dpop_jkt, slot.phone_init_body)
+    else {
         return Err(agent_problem(AgentError::Conflict(
             "SAS handshake is not ready to activate",
         )));
     };
+    let approver_set_signed = opened_approver_set(&phone_init_body)?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -2506,7 +2539,14 @@ where
         expires_in: RUNNER_ACCESS_TTL_SECS,
     };
     env.agents
-        .activate_sas_slot(caller.authed.actor.user, sas_id, &runner, &staged, now)
+        .activate_sas_slot(
+            caller.authed.actor.user,
+            sas_id,
+            &approver_set_signed,
+            &runner,
+            &staged,
+            now,
+        )
         .await
         .map_err(agent_problem)?;
     Ok(StatusCode::NO_CONTENT)
@@ -3522,7 +3562,7 @@ fn doc_get_enroll_candidate() {}
         (status = 400, description = "Invalid ApproverSet chain, duplicate device_id, key mutation, or bad runner boxes", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Not an active enrolled approver or signer mismatch", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "Target runner not found or revoked", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Stale epoch, split-brain conflict, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Stale epoch, split-brain conflict, an active runner without its box (missingRunnerIds), or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
