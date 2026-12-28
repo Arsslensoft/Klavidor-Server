@@ -68,7 +68,7 @@ test('the lists filter by type and by vault, and Trash and Duplicates say which 
   await page.getByLabel('Space name').fill('Lists space');
   await page.getByLabel('First collection').fill('Shared');
   await page.getByRole('button', { name: 'Make the space' }).click();
-  await expect(page.getByText('Lists space').first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: 'Lists space', level: 1 })).toBeVisible({ timeout: 60_000 });
 
   // Two logins, one in each vault, and two notes with the same text in the person's own.
   await saveLogin(page, 'Lists alpha', 'alpha@example.org');

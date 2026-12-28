@@ -28,7 +28,7 @@ test('the vault key is replaced with a new Secret Key, and the new sheet signs i
   await open.getByLabel('Space name').fill('Kept space');
   await open.getByLabel('First collection').fill('Shared');
   await open.getByRole('button', { name: 'Make the space' }).click();
-  await expect(open.getByText('Kept space').first()).toBeVisible({ timeout: 60_000 });
+  await expect(open.getByRole('heading', { name: 'Kept space', level: 1 })).toBeVisible({ timeout: 60_000 });
   await newItem(open, 'Login');
   const where = open.getByLabel('Save to');
   await expect(where).toBeVisible({ timeout: 60_000 });
