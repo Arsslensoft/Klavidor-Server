@@ -317,6 +317,44 @@ impl DeviceRepo for SqlStore {
         self.put_sso_session(session).await
     }
 
+    async fn touch_sso_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        match kemlock_app::sso::SsoIdentityRepo::touch_identity(self, issuer, subject, email, at)
+            .await
+        {
+            Ok(()) | Err(StoreError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn apply_sso_groups(
+        &self,
+        user: UserId,
+        assignments: &[kemlock_app::sso::GroupAssignment],
+        at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        struct FixedClock(OffsetDateTime);
+        impl kemlock_app::ports::Clock for FixedClock {
+            fn now(&self) -> OffsetDateTime {
+                self.0
+            }
+        }
+        kemlock_app::spaces::ApplyGroupRules {
+            spaces: self.clone(),
+            events: self.clone(),
+            clock: FixedClock(at),
+        }
+        .execute(user, assignments)
+        .await
+        .map(|_| ())
+        .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
     async fn sso_session_of(&self, id: DeviceId) -> Result<Option<SsoSession>, StoreError> {
         Ok(sso_sessions::Entity::find_by_id(id.0)
             .one(self.reader())

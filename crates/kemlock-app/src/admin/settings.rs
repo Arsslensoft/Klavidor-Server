@@ -391,6 +391,14 @@ pub const DEFINITIONS: &[Definition] = &[
         default: "true",
         env: "KEMLOCK_ALLOW_WEB_VAULT",
     },
+    // Klavidor Agent Access (`agent-access-1`): off by default; opt-in per account.
+    Definition {
+        key: "agent_access_1",
+        group: "security",
+        kind: Kind::Bool,
+        default: "false",
+        env: "KEMLOCK_AGENT_ACCESS_1",
+    },
     // What this server does with a promotion a replica signed for itself and announces unasked
     // (docs/federation.md, "Home epochs, promotion and the fence"): keep it for this server's admin
     // to accept or refuse (the default), or apply it at once. The home of a vault always holds a

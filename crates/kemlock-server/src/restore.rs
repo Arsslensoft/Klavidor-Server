@@ -829,6 +829,7 @@ pub async fn restore_check(
         max_connections: 0,
         max_connections_per_ip: 64,
         max_devices_per_account: kemlock_app::config::DEFAULT_MAX_DEVICES_PER_ACCOUNT,
+        sso_allow_private: false,
         config_file: None,
         settings_env: crate::config::settings_env(&|name| std::env::var(name).ok()),
     };

@@ -188,8 +188,43 @@ impl Tracker {
         drop(state);
         Some(Permit {
             tracker: Arc::clone(self),
-            address: (!exempt).then_some(key),
+            ip_slot: Arc::new(IpSlot {
+                tracker: Arc::clone(self),
+                address: Mutex::new((!exempt).then_some(key)),
+            }),
         })
+    }
+}
+
+/// Per-IP portion of a connection's [`Permit`], releasable once the connection upgrades to an
+/// authenticated `/kem/v1/live` WebSocket (which is bounded by per-account / per-runner socket
+/// caps and still holds the global connection permit until close).
+#[derive(Debug)]
+struct IpSlot {
+    tracker: Arc<Tracker>,
+    address: Mutex<Option<IpAddr>>,
+}
+
+impl IpSlot {
+    fn release(&self) {
+        let key = self
+            .address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(key) = key {
+            let mut state = self.tracker.lock();
+            let gone = match state.per_address.get_mut(&key) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                None => false,
+            };
+            if gone {
+                state.per_address.remove(&key);
+            }
+        }
     }
 }
 
@@ -197,26 +232,15 @@ impl Tracker {
 #[derive(Debug)]
 struct Permit {
     tracker: Arc<Tracker>,
-    address: Option<IpAddr>,
+    ip_slot: Arc<IpSlot>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        self.ip_slot.release();
         {
             let mut state = self.tracker.lock();
             state.total = state.total.saturating_sub(1);
-            if let Some(key) = self.address {
-                let gone = match state.per_address.get_mut(&key) {
-                    Some(count) => {
-                        *count = count.saturating_sub(1);
-                        *count == 0
-                    }
-                    None => false,
-                };
-                if gone {
-                    state.per_address.remove(&key);
-                }
-            }
         }
         self.tracker.freed.notify_one();
     }
@@ -481,15 +505,21 @@ async fn serve_connection(
 ) {
     let started = Arc::new(AtomicBool::new(false));
     let activity = Arc::new(Activity::new());
+    let ip_releaser = {
+        let ip_slot = Arc::clone(&permit.ip_slot);
+        kemlock_api_kem::live::IpPermitReleaser::new(move || ip_slot.release())
+    };
     let service = hyper::service::service_fn({
         let started = Arc::clone(&started);
         let activity = Arc::clone(&activity);
+        let ip_releaser = ip_releaser.clone();
         move |mut request: axum::http::Request<hyper::body::Incoming>| {
             started.store(true, Ordering::Relaxed);
             // What `into_make_service_with_connect_info` adds, for the handlers that name the peer.
             request
                 .extensions_mut()
                 .insert(axum::extract::ConnectInfo(peer));
+            request.extensions_mut().insert(ip_releaser.clone());
             let router = router.clone();
             let activity = Arc::clone(&activity);
             async move {
@@ -943,5 +973,37 @@ mod tests {
         // Longer than the timeout in all (40 reads of 20 ms), but never stalled for as long.
         io.write_all(&big).await.expect("slow but steady");
         assert_eq!(drain.await.expect("the reader"), 640);
+    }
+
+    #[test]
+    fn releasing_ip_slot_frees_per_address_cap_while_retaining_total_cap() {
+        let tracker = Tracker::new(&ServeLimits {
+            first_request_timeout: Duration::from_secs(1),
+            header_read_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
+            max_connections: 2,
+            max_connections_per_ip: 1,
+            exempt: Vec::new(),
+        });
+        let ip: IpAddr = "198.51.100.10".parse().expect("ip");
+        let p1 = tracker.admit(ip).expect("first connection admitted");
+        assert!(
+            tracker.admit(ip).is_none(),
+            "second connection from same IP blocked while per-IP permit held"
+        );
+        // Simulate authenticated `/kem/v1/live` WebSocket upgrade releasing only the per-IP count.
+        p1.ip_slot.release();
+        // Calling release a second time is idempotent.
+        p1.ip_slot.release();
+        let p2 = tracker
+            .admit(ip)
+            .expect("second connection from same IP allowed after per-IP release");
+        // Global `total` cap (2) is still enforced because p1 has not dropped!
+        assert!(tracker.full());
+        drop(p2);
+        assert!(!tracker.full());
+        drop(p1);
+        assert_eq!(tracker.lock().total, 0);
+        assert!(tracker.lock().per_address.is_empty());
     }
 }

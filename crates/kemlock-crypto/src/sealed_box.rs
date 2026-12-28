@@ -38,6 +38,18 @@ pub mod context {
     pub const EMERGENCY_ACCESS: &str = "emergency-access";
     /// A member's root key to a space's recovery key.
     pub const ACCOUNT_RECOVERY: &str = "account-recovery";
+    /// `agent1`: wrapping the 32-byte symmetric request key to an enrolled phone.
+    pub const AGENT_REQUEST_KEY: &str = "agent-request-key";
+    /// `agent1`: sealing the 32,768-byte padded `AgentRelease` to the runner's one-time `kx1` key.
+    pub const AGENT_RELEASE_BOX: &str = "agent-release-box";
+    /// `agent1`: wrapping the 32-byte symmetric notice/result key to an enrolled phone.
+    pub const AGENT_NOTICE_KEY: &str = "agent-notice-key";
+    /// `agent1`: sealing the 8,192-byte padded `RunnerControl` to the runner's static `kx1` key.
+    pub const AGENT_CONTROL_BOX: &str = "agent-control-box";
+    /// `agent1`: sealing `ApproverSetSigned` to the runner's static `kx1` key.
+    pub const AGENT_APPROVER_BOX: &str = "agent-approver-box";
+    /// `agent1`: sealing `CapabilityManifestSigned` to the runner's static `kx1` key.
+    pub const AGENT_MANIFEST_BOX: &str = "agent-manifest-box";
 }
 
 /// The AEAD key and additional data for one box.

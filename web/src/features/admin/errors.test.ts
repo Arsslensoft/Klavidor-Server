@@ -14,6 +14,8 @@ describe('the words of the console for a refusal', () => {
       id: 'admin.refused.passkeysOff',
     });
     expect(describeAdminError(refused('setting-read-only'))).toEqual({ id: 'admin.refused.readOnly' });
+    const issuer = 'issuer must be a public https:// address (set KEMLOCK_SSO_ALLOW_PRIVATE=true for a private or local provider)';
+    expect(describeAdminError(refused('invalid-request', issuer))).toEqual({ id: 'admin.refused.ssoPrivate' });
   });
 
   it('are those of every page otherwise', () => {

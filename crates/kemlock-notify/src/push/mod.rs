@@ -15,6 +15,7 @@
 //! turns it on.
 
 mod admin;
+mod agent;
 mod apns;
 mod b64;
 mod dispatch;
@@ -22,8 +23,10 @@ mod unifiedpush;
 mod webpush;
 
 pub use admin::{BuiltInPush, PushRelayAdmin};
+pub use agent::{AGENT_ALERT_DEFAULT_EXPIRATION_SEC, AgentPushSender, DEFAULT_AGENT_WINDOW};
 pub use apns::{
-    ApnsConfig, ApnsConfigError, ApnsKey, ApnsSender, DEFAULT_TOPIC, PRODUCTION_HOST, SANDBOX_HOST,
+    AGENT_ALERT_LOC_KEY, ApnsConfig, ApnsConfigError, ApnsKey, ApnsSender, DEFAULT_TOPIC,
+    PRODUCTION_HOST, SANDBOX_HOST,
 };
 pub use dispatch::{DEFAULT_WINDOW, DirectSenders, PushDispatcher};
 pub use unifiedpush::{UnifiedPushSender, is_public_ip};
@@ -31,8 +34,74 @@ pub use unifiedpush::{UnifiedPushSender, is_public_ip};
 use kemlock_app::ports::{SecretSeal, StoreError, Zeroizing};
 use kemlock_app::push::{PURPOSE_PUSH_INSTALLATION_KEY, PushInstallation, PushKind, PushRepo};
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Sentinel error message used by [`SsrfDnsResolver`] when a name resolves to a disallowed IP.
+pub(crate) const NON_PUBLIC_IP_ERR: &str = "resolved address is not allowed";
+
+/// Custom `reqwest::dns::Resolve` enforcing IP reachability rules on every connection while
+/// allowing a single persistent pooled HTTP/2 `reqwest::Client` to be reused across sends.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SsrfDnsResolver {
+    allow_private: bool,
+}
+
+impl SsrfDnsResolver {
+    pub(crate) const fn public_only() -> Self {
+        Self {
+            allow_private: false,
+        }
+    }
+
+    pub(crate) const fn with_private(allow_private: bool) -> Self {
+        Self { allow_private }
+    }
+
+    fn allowed(self, ip: IpAddr) -> bool {
+        is_public_ip(ip) || (self.allow_private && unifiedpush::is_lan_ip(ip))
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = *self;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let found =
+                tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                    .await;
+            let addrs: Vec<SocketAddr> = match found {
+                Ok(Ok(iter)) => iter.collect(),
+                _ => {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the name didn't resolve",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the name didn't resolve",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs.iter().any(|a| !resolver.allowed(a.ip())) {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    NON_PUBLIC_IP_ERR,
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let boxed: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(boxed)
+        })
+    }
+}
 
 /// How long a name lookup may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -137,9 +206,14 @@ struct TokenBody<'a> {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SendBody<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collapse_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiration_sec: Option<u32>,
     tokens: Vec<TokenBody<'a>>,
 }
 
@@ -150,12 +224,16 @@ struct SendResponse {
     rejected: Vec<String>,
 }
 
-/// The relay's HTTP client. Cheap to clone.
+/// The relay's HTTP client. Cheap to clone. Reuses persistent pooled HTTP/2 connections with an
+/// SSRF-validating custom DNS resolver (`SsrfDnsResolver`) for HTTPS relays.
 #[derive(Clone, Debug)]
 pub struct RelayClient {
-    http: reqwest::Client,
+    /// Pooled client for loopback plain-HTTP relays (tests / local proxies).
+    http_loopback: reqwest::Client,
+    /// Persistent pooled HTTP/2 client for HTTPS relays with SSRF-validating DNS resolution.
+    http_public: reqwest::Client,
     /// Shared by every clone, so a new address reaches the dispatcher and the console at once.
-    base: std::sync::Arc<std::sync::RwLock<String>>,
+    base: Arc<std::sync::RwLock<String>>,
 }
 
 /// Whether `url` names `push.kemlock.app`, the address earlier releases defaulted to. The name was
@@ -186,73 +264,67 @@ impl RelayClient {
     /// refused before it is made.
     pub fn new(base_url: &str) -> Result<Self, RelayError> {
         let base = relay_base(base_url)?;
-        let http = Self::builder()
+        let http_loopback = Self::builder()
+            .build()
+            .map_err(|e| RelayError::Transport(failure_text(e)))?;
+        let http_public = Self::builder()
+            .dns_resolver(Arc::new(SsrfDnsResolver::public_only()))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| RelayError::Transport(failure_text(e)))?;
         Ok(RelayClient {
-            http,
-            base: std::sync::Arc::new(std::sync::RwLock::new(base)),
+            http_loopback,
+            http_public,
+            base: Arc::new(std::sync::RwLock::new(base)),
         })
     }
 
     fn builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("kemlock-server/", env!("CARGO_PKG_VERSION")))
             // A redirect would carry the credentials somewhere the operator never chose.
             .redirect(reqwest::redirect::Policy::none())
-            // A proxy from the environment would resolve the name itself, past the check in
-            // `client`.
+            // A proxy from the environment would resolve the name itself, past the DNS resolver.
             .no_proxy()
     }
 
-    /// The client to send one request to the relay with. The relay's name is looked up here and
-    /// every address must be a public one, as for a UnifiedPush endpoint; the connection then goes
-    /// to the addresses that were checked, not to a fresh lookup. The setting that holds the URL is
-    /// checked as text only (and a saved name can resolve to anything), so this is the check that
-    /// keeps a changed setting from pointing the server, and the installation key, at its own
-    /// network. The loopback relay (plain `http`, for tests and a relay behind a local proxy) is
-    /// the operator's own and is not held to it.
-    async fn client(&self) -> Result<reqwest::Client, RelayError> {
+    /// Returns the persistent pooled client for this relay URL after validating literal IP hosts.
+    /// Domain hosts are validated on every connection by [`SsrfDnsResolver`] inside `http_public`.
+    fn client(&self) -> Result<reqwest::Client, RelayError> {
         let base = self.address().ok_or(RelayError::NotConfigured)?;
         let url = url::Url::parse(&base).map_err(|_| RelayError::BadUrl)?;
         if url.scheme() != "https" {
-            return Ok(self.http.clone());
+            return Ok(self.http_loopback.clone());
         }
-        let port = url.port_or_known_default().unwrap_or(443);
         match url.host() {
             None => Err(RelayError::BadUrl),
-            Some(url::Host::Ipv4(ip)) => Self::public_literal(IpAddr::V4(ip)),
-            Some(url::Host::Ipv6(ip)) => Self::public_literal(IpAddr::V6(ip)),
-            Some(url::Host::Domain(name)) => {
-                let found =
-                    tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, port)))
-                        .await;
-                let addresses: Vec<SocketAddr> = match found {
-                    Ok(Ok(found)) => found.collect(),
-                    _ => return Err(RelayError::Transport("the name didn't resolve".to_owned())),
-                };
-                if addresses.is_empty() {
-                    return Err(RelayError::Transport("the name didn't resolve".to_owned()));
-                }
-                if addresses.iter().any(|a| !is_public_ip(a.ip())) {
+            Some(url::Host::Ipv4(ip)) => {
+                if !is_public_ip(IpAddr::V4(ip)) {
                     return Err(RelayError::NotPublic);
                 }
-                Self::builder()
-                    .resolve_to_addrs(name, &addresses)
-                    .build()
-                    .map_err(|e| RelayError::Transport(failure_text(e)))
+                Ok(self.http_public.clone())
             }
+            Some(url::Host::Ipv6(ip)) => {
+                if !is_public_ip(IpAddr::V6(ip)) {
+                    return Err(RelayError::NotPublic);
+                }
+                Ok(self.http_public.clone())
+            }
+            Some(url::Host::Domain(_)) => Ok(self.http_public.clone()),
         }
     }
 
-    fn public_literal(ip: IpAddr) -> Result<reqwest::Client, RelayError> {
-        if !is_public_ip(ip) {
-            return Err(RelayError::NotPublic);
+    fn transport_error(error: reqwest::Error) -> RelayError {
+        let text = failure_text(error);
+        if text.contains(NON_PUBLIC_IP_ERR) {
+            RelayError::NotPublic
+        } else {
+            RelayError::Transport(text)
         }
-        Self::builder()
-            .build()
-            .map_err(|e| RelayError::Transport(failure_text(e)))
     }
 
     /// The relay's address now, or none when no relay is set.
@@ -303,42 +375,85 @@ impl RelayClient {
     /// request itself, so the relay learns the server's address and the time, as any web service
     /// does.
     pub async fn register_installation(&self) -> Result<Installation, RelayError> {
-        let http = self.client().await?;
+        let http = self.client()?;
         let response = http
             .post(self.url("/v1/installations"))
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e| RelayError::Transport(failure_text(e)))?;
+            .map_err(Self::transport_error)?;
         if !response.status().is_success() {
             return Err(Self::failure(&response));
         }
-        let registered: Registered = response
-            .json()
-            .await
-            .map_err(|e| RelayError::Transport(failure_text(e)))?;
+        let registered: Registered = response.json().await.map_err(Self::transport_error)?;
         Ok(Installation {
             id: registered.installation_id,
             key: Zeroizing::new(registered.installation_key),
         })
     }
 
-    /// Sends "sync now" to these devices, which is all the relay's contract knows (a sign-in
-    /// request goes as one too): `POST /v1/push`, in sends of at most
+    /// Sends "sync now" to these devices, which is all the non-agent relay contract carries (a
+    /// sign-in request goes as one too): `POST /v1/push`, in sends of at most
     /// [`MAX_TOKENS_PER_SEND`] tokens. Stops at the first failed send.
     pub async fn send_sync(
         &self,
         installation: &Installation,
         targets: &[PushTarget],
     ) -> Result<SendOutcome, RelayError> {
+        self.send_push(installation, "sync", None, None, targets, false)
+            .await
+    }
+
+    /// Sends a high-priority `"agent_alert"` push through the relay (`docs/push-relay.md`,
+    /// `docs/agent-access.md` §6.4), with one transient retry on `429`/`5xx`.
+    pub async fn send_agent_alert(
+        &self,
+        installation: &Installation,
+        targets: &[PushTarget],
+        collapse_id: Option<&str>,
+        expiration_sec: Option<u32>,
+    ) -> Result<SendOutcome, RelayError> {
+        self.send_push(
+            installation,
+            "agent_alert",
+            collapse_id,
+            expiration_sec,
+            targets,
+            true,
+        )
+        .await
+    }
+
+    /// Sends a silent background wake when an agent request is cancelled so the phone dismisses
+    /// any waiting alert without buzzing a second time.
+    pub async fn send_agent_cancel(
+        &self,
+        installation: &Installation,
+        targets: &[PushTarget],
+    ) -> Result<SendOutcome, RelayError> {
+        self.send_push(installation, "sync", None, None, targets, false)
+            .await
+    }
+
+    async fn send_push(
+        &self,
+        installation: &Installation,
+        kind: &'static str,
+        collapse_id: Option<&str>,
+        expiration_sec: Option<u32>,
+        targets: &[PushTarget],
+        retry_transient: bool,
+    ) -> Result<SendOutcome, RelayError> {
         let mut outcome = SendOutcome::default();
         if targets.is_empty() {
             return Ok(outcome);
         }
-        let http = self.client().await?;
+        let http = self.client()?;
         for chunk in targets.chunks(MAX_TOKENS_PER_SEND) {
             let body = SendBody {
-                kind: "sync",
+                kind,
+                collapse_id,
+                expiration_sec,
                 tokens: chunk
                     .iter()
                     .map(|t| TokenBody {
@@ -347,20 +462,32 @@ impl RelayClient {
                     })
                     .collect(),
             };
-            let response = http
-                .post(self.url("/v1/push"))
-                .basic_auth(&installation.id, Some(installation.key.as_str()))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| RelayError::Transport(failure_text(e)))?;
-            if !response.status().is_success() {
-                return Err(Self::failure(&response));
-            }
-            let sent: SendResponse = response
-                .json()
-                .await
-                .map_err(|e| RelayError::Transport(failure_text(e)))?;
+            let mut attempt = 0u8;
+            let sent: SendResponse = loop {
+                attempt += 1;
+                let response = http
+                    .post(self.url("/v1/push"))
+                    .basic_auth(&installation.id, Some(installation.key.as_str()))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(Self::transport_error)?;
+                if response.status().is_success() {
+                    break response.json().await.map_err(Self::transport_error)?;
+                }
+                let err = Self::failure(&response);
+                let transient =
+                    matches!(err, RelayError::SlowDown(_) | RelayError::Status(500..=599));
+                if retry_transient && transient && attempt == 1 {
+                    let wait_ms = match err {
+                        RelayError::SlowDown(secs) => secs.min(1).saturating_mul(100).max(50),
+                        _ => 100,
+                    };
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                return Err(err);
+            };
             outcome.accepted += sent.accepted;
             outcome.rejected.extend(sent.rejected);
         }
@@ -370,13 +497,13 @@ impl RelayClient {
     /// Erases this installation at the relay: `DELETE /v1/installations/{id}`. Already gone
     /// counts as done.
     pub async fn delete_installation(&self, installation: &Installation) -> Result<(), RelayError> {
-        let http = self.client().await?;
+        let http = self.client()?;
         let response = http
             .delete(self.url(&format!("/v1/installations/{}", installation.id)))
             .basic_auth(&installation.id, Some(installation.key.as_str()))
             .send()
             .await
-            .map_err(|e| RelayError::Transport(failure_text(e)))?;
+            .map_err(Self::transport_error)?;
         match response.status().as_u16() {
             200..=299 | 404 => Ok(()),
             _ => Err(Self::failure(&response)),

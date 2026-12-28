@@ -42,15 +42,15 @@ use crate::tables::space_report_meta;
 use crate::tables::space_tables;
 use crate::tables::sso;
 use crate::tables::{
-    account_bundles, admin, attachments, auth_requests, blob_deletions, change_password_requests,
-    changes, custom_fields, dedup_owners, device_key_copies, devices, duplicate_dismissals,
-    email_changes, email_confirmations, emergency_access, erased_owners, events, federation,
-    federation_insight, federation_keys, federation_logs, federation_wiring, item_tags, items,
-    opaque_epochs, passkeys, pending_erasures, policies, push_tokens, recovery_kits,
-    refresh_tokens, report_email_proofs, report_quotas, revoked_families, rotation_previous_keys,
-    rotation_staged_items, second_step_attempts, sends, server_meta, settings, sign_in_log,
-    sign_in_starts, signed_manifests, signed_writes, step_up_attempts, sync_horizon, two_factor,
-    two_factor_recovery, users, webauthn_challenges,
+    account_bundles, admin, agents, attachments, auth_requests, blob_deletions,
+    change_password_requests, changes, custom_fields, dedup_owners, device_key_copies, devices,
+    duplicate_dismissals, email_changes, email_confirmations, emergency_access, erased_owners,
+    events, federation, federation_insight, federation_keys, federation_logs, federation_wiring,
+    item_tags, items, opaque_epochs, passkeys, pending_erasures, policies, push_tokens,
+    recovery_kits, refresh_tokens, report_email_proofs, report_quotas, revoked_families,
+    rotation_previous_keys, rotation_staged_items, second_step_attempts, sends, server_meta,
+    settings, sign_in_log, sign_in_starts, signed_manifests, signed_writes, step_up_attempts,
+    sync_horizon, two_factor, two_factor_recovery, users, webauthn_challenges,
 };
 use kemlock_app::b64url;
 use kemlock_app::ports::StoreError;
@@ -70,11 +70,30 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+/// Ephemeral Agent Access tables excluded from snapshots that must still be cleared on restore
+/// so stale pre-restore pairing slots or request/release blobs cannot survive a rollback.
+const EPHEMERAL_AGENT_TABLES: [&str; 4] = [
+    "agent_enroll_slots",
+    "agent_pairing_slots",
+    "agent_sas_slots",
+    "agent_requests",
+];
+
 /// Tables that are no part of a snapshot: the lease table is this process's, the migration table is
 /// the migrator's, and `live_nudges` is a one-minute buffer of wake-ups for replicas. Its rows are
 /// worthless after a restore, and putting back ids a sequence handed out would leave a PostgreSQL
 /// sequence behind them.
-const EXCLUDED: [&str; 3] = ["job_leases", "seaql_migrations", "live_nudges"];
+const EXCLUDED: [&str; 7] = [
+    "job_leases",
+    "seaql_migrations",
+    "live_nudges",
+    // Ephemeral Agent Access pairing/enrollment slots and single-use request/release blobs
+    // (TTL <= 900s) are never persisted in long-term backup archives.
+    "agent_enroll_slots",
+    "agent_pairing_slots",
+    "agent_sas_slots",
+    "agent_requests",
+];
 
 /// Whether a snapshot's table has a shape this schema can't take: `learned_keys` from before it
 /// named a vault. A restore passes over such rows: a visit to each peer learns them again.
@@ -184,6 +203,13 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
     registry!(
         users::Entity,
         devices::Entity,
+        agents::accounts::Entity,
+        agents::approvers::Entity,
+        agents::runners::Entity,
+        agents::notices::Entity,
+        agents::controls::Entity,
+        agents::approver_boxes::Entity,
+        agents::manifests::Entity,
         push_tokens::Entity,
         refresh_tokens::Entity,
         revoked_families::Entity,
@@ -824,6 +850,15 @@ async fn restore_in(
     let live = live_tables(txn).await?;
     for spec in registry.iter().rev().filter(|s| live.contains(s.name)) {
         txn.execute(&Query::delete().from_table(Alias::new(spec.name)).to_owned())
+            .await
+            .store()?;
+    }
+    for table in EPHEMERAL_AGENT_TABLES
+        .iter()
+        .copied()
+        .filter(|name| live.contains(*name))
+    {
+        txn.execute(&Query::delete().from_table(Alias::new(table)).to_owned())
             .await
             .store()?;
     }

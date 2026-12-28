@@ -121,7 +121,7 @@ fn peer_address(parts: &Parts) -> IpAddr {
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
-fn peer_and_header<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
+pub(crate) fn peer_and_header<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
     parts: &Parts,
     api: &Api<S, P, K>,
 ) -> IpAddr {
@@ -215,7 +215,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
     }
 }
 
-fn dpop_problem<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
+pub(crate) fn dpop_problem<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
     api: &Api<S, P, K>,
     error: DpopError,
 ) -> Problem {
@@ -243,7 +243,7 @@ fn dpop_problem<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
 }
 
 /// The proof header's text: there must be exactly one.
-fn proof_header<'a, S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
+pub(crate) fn proof_header<'a, S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(
     parts: &'a Parts,
     api: &Api<S, P, K>,
 ) -> Result<&'a str, Problem> {
@@ -381,7 +381,7 @@ fn names_answer(headers: &HeaderMap, answer: &str) -> bool {
 }
 
 /// Marks a 401 as a refused token (RFC 9449, section 7.1); other problems pass unchanged.
-fn invalid_token(problem: Problem) -> Problem {
+pub(crate) fn invalid_token(problem: Problem) -> Problem {
     if problem.status == StatusCode::UNAUTHORIZED {
         problem.header(header::WWW_AUTHENTICATE, r#"DPoP error="invalid_token""#)
     } else {
@@ -389,7 +389,7 @@ fn invalid_token(problem: Problem) -> Problem {
     }
 }
 
-fn challenge(detail: &'static str) -> Problem {
+pub(crate) fn dpop_challenge(detail: &'static str) -> Problem {
     Problem::new(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
@@ -399,21 +399,28 @@ fn challenge(detail: &'static str) -> Problem {
     .header(header::WWW_AUTHENTICATE, r#"DPoP algs="ES256 EdDSA""#)
 }
 
+/// Extracts `<token>` from `Authorization: DPoP <token>`, if present and non-empty.
+pub(crate) fn dpop_auth_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("dpop"))
+        .map(|(_, token)| token.trim())
+        .filter(|token| !token.is_empty())
+}
+
 impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api<S, P, K>>
     for Authed
 {
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, api: &Api<S, P, K>) -> Result<Self, Problem> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("dpop"))
-            .map(|(_, token)| token.trim())
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| challenge("send Authorization: DPoP <access token>"))?;
+        if let Some(authed) = parts.extensions.get::<Authed>() {
+            return Ok(authed.clone());
+        }
+        let token = dpop_auth_token(&parts.headers)
+            .ok_or_else(|| dpop_challenge("send Authorization: DPoP <access token>"))?;
         // The token itself first (signature and expiry, no state): a request with a made-up or
         // expired token must not get as far as taking room in the proof replay set.
         let Ok(claims) = api.signer.verify(token, api.crypto.now()) else {

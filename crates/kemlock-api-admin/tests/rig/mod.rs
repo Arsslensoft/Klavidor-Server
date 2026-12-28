@@ -60,15 +60,25 @@ impl Rig {
 
     /// `mail`: whether an SMTP server is set up; `env`: variables the settings screen sees.
     pub(crate) fn with(mail: bool, env: &[(&str, &str)]) -> Rig {
-        Rig::build(mail, env, None)
+        Rig::build(mail, env, None, false)
     }
 
     /// A rig whose console can turn Klavidor's push relay on and off through `relay`.
     pub(crate) fn with_push_relay(relay: Arc<dyn PushRelayControl>) -> Rig {
-        Rig::build(true, &[], Some(relay))
+        Rig::build(true, &[], Some(relay), false)
     }
 
-    fn build(mail: bool, env: &[(&str, &str)], relay: Option<Arc<dyn PushRelayControl>>) -> Rig {
+    /// A rig with `KEMLOCK_SSO_ALLOW_PRIVATE=true`.
+    pub(crate) fn with_sso_allow_private() -> Rig {
+        Rig::build(true, &[], None, true)
+    }
+
+    fn build(
+        mail: bool,
+        env: &[(&str, &str)],
+        relay: Option<Arc<dyn PushRelayControl>>,
+        sso_allow_private: bool,
+    ) -> Rig {
         let notices = Sent::default();
         let app = App::mailing(true, Arc::new(notices.clone()));
         let spaces = FakeSpaces::new(app.store.clone());
@@ -102,7 +112,8 @@ impl Rig {
         .with_account_erasure(Arc::new(admin.clone()))
         .on_settings_saved(move || {
             saved.fetch_add(1, Ordering::SeqCst);
-        });
+        })
+        .with_sso_allow_private(sso_allow_private);
         if let Some(relay) = relay {
             runtime = runtime.with_push_relay(relay);
         }

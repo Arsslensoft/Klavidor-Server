@@ -193,35 +193,12 @@ where
         self.sessions
             .ensure_web_vault(&self.users, user.id, input.device.kind)
             .await?;
-        // An account with a second step is signed in by email each time and has no stored link to
-        // touch.
-        match self
-            .repos
-            .touch_identity(&claims.issuer, &claims.subject, email.as_str(), now)
-            .await
-        {
-            Ok(()) | Err(StoreError::NotFound) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if new_account {
-            self.sessions
-                .record("account.sso_created", user.id, None)
-                .await;
-        }
 
-        // 4. Groups to spaces and roles, as the admin's rules say. A failure here never stops
-        // the sign-in: the person is who the provider says.
-        if !settings.group_rules.is_empty() {
-            let assignments = map_groups(&settings.group_rules, &claims.groups);
-            if let Err(e) = self.groups.apply_groups(user.id, &assignments).await {
-                tracing::warn!(user = %user.id, error = %e, "couldn't apply the group rules");
-            }
-        }
-
-        // 5. Klavidor's own second step, unless the provider did multi-factor authentication.
+        // 4. Klavidor's own second step, unless the provider did multi-factor authentication.
         // Any method that is on is a second step, even one this server can't answer: the list the
         // person is shown keeps to what it can (and may be empty, the recovery code being the way
-        // in).
+        // in). Identity touch and group sync are deferred until after 2FA passes so a caller with
+        // only an IdP session cannot mutate space memberships, pending queues, or identity state.
         let rows: Vec<TwoFactor> = self
             .two_factor
             .list(user.id)
@@ -235,6 +212,8 @@ where
         // second step is asked at every sign-in with it, not only at the one that linked it (which
         // may have been abandoned at the challenge, leaving the link behind).
         let provider_did_mfa = amr_shows_mfa(&claims.amr) && amr_trusted;
+        let pending_groups = (!settings.group_rules.is_empty())
+            .then(|| map_groups(&settings.group_rules, &claims.groups));
         if !rows.is_empty() && !provider_did_mfa {
             // The device is registered only after the second step, as after a password.
             let device = input.device.resolve(&self.sessions.env);
@@ -252,11 +231,13 @@ where
                 stamp: user.security_stamp,
                 via_sso: true,
                 // The second step that finishes this sign-in records the session under this
-                // identity, so a logout for it ends the device.
+                // identity and runs the deferred touch and group sync.
                 sso: Some(SsoOrigin {
                     issuer: claims.issuer.clone(),
                     subject: claims.subject.clone(),
                     session_id: claims.session_id.clone(),
+                    email: Some(email.as_str().to_owned()),
+                    groups: pending_groups,
                 }),
                 approval: None,
             };
@@ -270,6 +251,26 @@ where
                 mfa_via_sso: false,
                 linked_to: linked.then(|| provider_of(&claims.issuer)),
             });
+        }
+
+        // 5. Post-authentication identity touch and group sync (no Kemlock 2FA pending).
+        match self
+            .repos
+            .touch_identity(&claims.issuer, &claims.subject, email.as_str(), now)
+            .await
+        {
+            Ok(()) | Err(StoreError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if new_account {
+            self.sessions
+                .record("account.sso_created", user.id, None)
+                .await;
+        }
+        if let Some(assignments) = &pending_groups
+            && let Err(e) = self.groups.apply_groups(user.id, assignments).await
+        {
+            tracing::warn!(user = %user.id, error = %e, "couldn't apply the group rules");
         }
 
         // 6. Tokens, bound to the device's DPoP key.

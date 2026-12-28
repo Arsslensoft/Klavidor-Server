@@ -30,6 +30,9 @@ fi
 if bashio::config.has_value 'database_url'; then
   export KEMLOCK_DATABASE_URL="$(bashio::config 'database_url')"
 fi
+if bashio::config.has_value 'sso_allow_private'; then
+  export KEMLOCK_SSO_ALLOW_PRIVATE="$(bashio::config 'sso_allow_private')"
+fi
 
 bashio::log.info "Starting Klavidor Server for ${KEMLOCK_DOMAIN}"
 # Not as root: su-exec drops to the kemlock user and replaces this shell, so signals reach the server.

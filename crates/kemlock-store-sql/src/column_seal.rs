@@ -179,6 +179,40 @@ impl Columns {
             .map(|value| self.seal(column, account, value))
             .transpose()
     }
+
+    /// Seals an ephemeral secret column under `server.key` using an explicit domain-separated
+    /// `purpose` (for tables whose rows are not keyed by a single user `Uuid`). When no seal is
+    /// configured (e.g., standalone unit tests), returns `value` unchanged.
+    pub(crate) fn seal_secret(&self, purpose: &str, value: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+        let Some(seal) = &self.0 else {
+            return Ok(value);
+        };
+        if value.is_empty() || value.starts_with(MARKER) {
+            return Ok(value);
+        }
+        let sealed = seal
+            .try_seal(purpose, &value)
+            .map_err(|_| StoreError::Backend("couldn't seal a stored secret".to_owned()))?;
+        let mut out = Vec::with_capacity(MARKER.len() + sealed.len());
+        out.extend_from_slice(MARKER);
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    /// Opens an ephemeral secret previously sealed with [`seal_secret`](Self::seal_secret).
+    pub(crate) fn open_secret(&self, purpose: &str, value: &[u8]) -> Result<Vec<u8>, StoreError> {
+        if !value.starts_with(MARKER) {
+            return Ok(value.to_vec());
+        }
+        let Some(seal) = &self.0 else {
+            return Err(StoreError::Backend(
+                "stored secret is sealed but server.key is not loaded".to_owned(),
+            ));
+        };
+        seal.open(purpose, &value[MARKER.len()..])
+            .map(|plain| plain.to_vec())
+            .map_err(|_| StoreError::Backend("couldn't open a sealed secret".to_owned()))
+    }
 }
 
 /// Whether `value` is in the sealed form.

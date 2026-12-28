@@ -30,11 +30,40 @@ use kemlock_app::{
     FirstRun, Platform, Prelogin, PutBatch, PutItem, Refresh, Register, Sessions, SetupCode,
     SetupState, SignIn, SyncDelta,
 };
-use kemlock_domain::{DeviceId, Email, Owner, UserId};
+use kemlock_domain::{DeviceId, Email, Owner, RunnerId, UserId};
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Live WebSocket authentication hook for `agent-runner` tokens on `/kem/v1/live`.
+pub trait RunnerLiveAuth: Send + Sync + std::fmt::Debug {
+    /// Verifies a runner access token hash + DPoP thumbprint at `now`, returning
+    /// `(runner_id, user_id, access_expires_at_unix)` if active, non-revoked, and account enabled.
+    fn authenticate_runner<'a>(
+        &'a self,
+        access_token_hash: [u8; 32],
+        jkt: &'a str,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, Option<(RunnerId, UserId, i64)>>;
+
+    /// Rechecks whether `runner_id` is still active and bound to `jkt`.
+    fn runner_is_live<'a>(&'a self, runner_id: RunnerId, jkt: &'a str) -> BoxFuture<'a, bool>;
+}
+
+/// Fast-path push notification hook for Agent Access events (bypasses 1s sync gather delay).
+pub trait AgentPushHook: Send + Sync + std::fmt::Debug {
+    fn notify_alert(
+        &self,
+        user: UserId,
+        target_devices: Vec<DeviceId>,
+        collapse_id: String,
+        expiration_sec: u32,
+    );
+    fn notify_cancel(&self, user: UserId, target_devices: Vec<DeviceId>, collapse_id: String);
+    fn notify_lease_wake(&self, user: UserId, target_devices: Vec<DeviceId>);
+}
 
 /// Every repository port in one bound. `SqlStore` implements all of them. `PrivacyLog` is the
 /// sign-in log: every sign-in attempt on every route writes a row through it.
@@ -378,6 +407,9 @@ pub struct Inner<S, P, K> {
     /// The same for the finishes nobody is signed in for (the password sign-in, a passkey sign-in),
     /// which anyone can start: a set of their own, so a flood of them can't refuse the other.
     pub used_states_open: TimedSet,
+    /// Two-step sign-in challenges that have already succeeded, remembered for at least their
+    /// lifetime so a consumed `Challenge` blob cannot be replayed across second-step endpoints.
+    pub(crate) used_challenges: TimedSet,
     /// The `/live` sockets each account holds open, which are capped per account.
     pub(crate) live_sockets: crate::live::LiveSockets,
     /// Devices whose use of this API was recorded in the last minute, so an authenticated request
@@ -404,6 +436,12 @@ pub struct Inner<S, P, K> {
     /// which decide the methods a password or single sign-on sign-in lists. Set once by the
     /// server (`set_two_step_settings`); unset, every method that is on is listed.
     pub(crate) two_step_settings: std::sync::OnceLock<TwoStepSettings>,
+    /// Live WebSocket authenticator for `agent-runner` tokens on `/kem/v1/live`; set once by
+    /// `agents_router`.
+    pub(crate) runner_live_auth: std::sync::OnceLock<Arc<dyn RunnerLiveAuth>>,
+    /// Fast-path push hook for Agent Access alerts and silent cancels; set once by the server or
+    /// tests.
+    pub(crate) agent_push: std::sync::OnceLock<Arc<dyn AgentPushHook>>,
 }
 
 /// The API's shared state: cheap to clone, handed to every handler. `S` is the store, `P` the
@@ -455,6 +493,37 @@ impl<S, P, K> Api<S, P, K> {
         let fresh = self.used_states.insert(state, now)?;
         Ok(fresh && !self.used_states_open.contains(state, now))
     }
+
+    /// Whether a two-step `Challenge` blob has already completed a second step.
+    pub(crate) fn challenge_consumed(&self, challenge: &[u8], now: i64) -> bool {
+        self.used_challenges.contains(challenge, now)
+    }
+
+    /// Marks a two-step `Challenge` blob as consumed upon successful 2FA completion.
+    pub(crate) fn consume_challenge(&self, challenge: &[u8], now: i64) -> Result<bool, Full> {
+        self.used_challenges.insert(challenge, now)
+    }
+
+    /// Raises `used_challenges`'s TTL so consumed challenges stay remembered for at least
+    /// `2 * email_expiration_secs + 60` seconds (matching `StepFilter::challenge_ttl` plus a
+    /// minute of margin) and never less than the initial floor.
+    pub(crate) fn raise_challenge_replay_ttl(&self, email_expiration_secs: u32) {
+        self.used_challenges
+            .raise_ttl(challenge_replay_ttl(email_expiration_secs));
+    }
+
+    /// The retention TTL (in seconds) of `used_challenges`.
+    pub fn challenge_replay_ttl_secs(&self) -> i64 {
+        self.used_challenges.ttl_secs()
+    }
+}
+
+/// Minimum replay-tracking TTL (seconds) for a two-step `Challenge` given `email_expiration_secs`.
+fn challenge_replay_ttl(email_expiration_secs: u32) -> i64 {
+    i64::from(email_expiration_secs)
+        .saturating_mul(2)
+        .saturating_add(60)
+        .max(3660)
 }
 
 impl<S, P, K> Deref for Api<S, P, K> {
@@ -493,6 +562,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             live,
             used_states: TimedSet::new(states_ttl, MAX_USED_STATES),
             used_states_open: TimedSet::new(states_ttl, MAX_OPEN_USED_STATES),
+            used_challenges: TimedSet::new(states_ttl.max(3660), MAX_USED_STATES),
             live_sockets: crate::live::LiveSockets::default(),
             recorded_use: TimedSet::new(USE_GRANULARITY.whole_seconds(), MAX_USED_STATES),
             resent_invitations: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),
@@ -502,7 +572,29 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             proofs: std::sync::OnceLock::new(),
             assertions: std::sync::OnceLock::new(),
             two_step_settings: std::sync::OnceLock::new(),
+            runner_live_auth: std::sync::OnceLock::new(),
+            agent_push: std::sync::OnceLock::new(),
         })))
+    }
+
+    /// Registers the runner token authenticator for `/kem/v1/live`. Set once by `agents_router`.
+    pub fn set_runner_live_auth(&self, auth: Arc<dyn RunnerLiveAuth>) {
+        let _ = self.runner_live_auth.set(auth);
+    }
+
+    /// The registered runner live authenticator, if `agents_router` has been wired.
+    pub(crate) fn runner_live_auth(&self) -> Option<Arc<dyn RunnerLiveAuth>> {
+        self.runner_live_auth.get().cloned()
+    }
+
+    /// Registers the fast-path push notification hook for Agent Access alerts and silent cancels.
+    pub fn set_agent_push(&self, push: Arc<dyn AgentPushHook>) {
+        let _ = self.agent_push.set(push);
+    }
+
+    /// The fast-path push hook, if configured.
+    pub(crate) fn agent_push(&self) -> Option<Arc<dyn AgentPushHook>> {
+        self.agent_push.get().cloned()
     }
 
     /// The server's notices, sent behind whatever asks for one: nothing waits for the mail
@@ -557,6 +649,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     /// they list are only those. Call it once at start, with the settings `two_step_router`'s
     /// runtime has; a second call changes nothing.
     pub fn set_two_step_settings(&self, settings: TwoStepSettings) {
+        self.raise_challenge_replay_ttl(settings.email_expiration_secs);
         let _ = self.two_step_settings.set(settings);
     }
 
@@ -867,5 +960,23 @@ mod tests {
         assert_eq!(take("2001:db8:1:200::1", 2), Ok(true));
         assert_eq!(take("2001:db8:1:300::1", 3), Err(Full));
         assert_eq!(take("2001:db8:2::1", 4), Ok(true));
+    }
+
+    #[test]
+    fn used_challenges_ttl_covers_configured_email_expiration() {
+        assert_eq!(challenge_replay_ttl(600), 3660);
+        assert_eq!(challenge_replay_ttl(1800), 3660);
+        assert_eq!(challenge_replay_ttl(1831), 2 * 1831 + 60);
+        assert_eq!(challenge_replay_ttl(3600), 2 * 3600 + 60);
+
+        let used_challenges = TimedSet::new(3660, MAX_USED_STATES);
+        let ttl = challenge_replay_ttl(3600);
+        used_challenges.raise_ttl(ttl);
+        assert_eq!(used_challenges.ttl_secs(), 7260);
+        let now = 1_800_000_000;
+        assert_eq!(used_challenges.insert(b"challenge-blob", now), Ok(true));
+        // Still remembered well past the old 3660s floor and up through 2 * 3600 + 59s.
+        assert!(used_challenges.contains(b"challenge-blob", now + 4000));
+        assert!(used_challenges.contains(b"challenge-blob", now + 2 * 3600 + 59));
     }
 }

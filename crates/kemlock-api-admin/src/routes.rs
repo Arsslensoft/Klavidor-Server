@@ -462,6 +462,7 @@ where
             .await?;
         // Its open apps and pages ask for changes at once, and learn that their session is over
         env.api.hub.wake(Owner::User(user));
+        env.api.hub.revoke_user_runners(user);
         Ok(StatusCode::NO_CONTENT)
     }
 
@@ -652,6 +653,7 @@ where
             .await?;
         // Its open apps and pages ask for changes at once, and learn that their session is over
         env.api.hub.wake(Owner::User(user));
+        env.api.hub.revoke_user_runners(user);
         Ok(StatusCode::NO_CONTENT)
     }
 

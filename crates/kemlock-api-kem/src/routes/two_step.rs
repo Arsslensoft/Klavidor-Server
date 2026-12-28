@@ -182,6 +182,9 @@ where
     limit_second_step(&api, proof.ip, &challenge, now)?;
     let step = step(&api, &runtime);
     let user = step.challenge_user(&challenge)?;
+    if api.challenge_consumed(&challenge, now) {
+        return Err(AppError::ChallengeExpired.into());
+    }
     guard(&api.limits.sign_in, &format!("email-code:{user}"), now)?;
     step.send_email_code(&challenge, &proof.jkt).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -210,12 +213,15 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
+    if api.challenge_consumed(&challenge, now) {
+        return Err(AppError::ChallengeExpired.into());
+    }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(api, user, now).await?;
     let finished = step
         .verify(TwoStepInput {
-            challenge,
+            challenge: challenge.clone(),
             method,
             code: request.code,
             jkt: proof.jkt,
@@ -225,6 +231,11 @@ where
     api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
         .await;
     let tokens = finished?;
+    match api.consume_challenge(&challenge, now) {
+        Ok(true) => {}
+        Ok(false) => return Err(AppError::ChallengeExpired.into()),
+        Err(crate::replay::Full) => return Err(Problem::overloaded()),
+    }
     announce(api, &tokens, proof.ip).await;
     Ok(Json(token_response(&tokens, now)))
 }
@@ -266,6 +277,9 @@ where
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
+    if api.challenge_consumed(&challenge, now) {
+        return Err(AppError::ChallengeExpired.into());
+    }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     attempts::reserve_second_step(&api, user, now).await?;
@@ -276,6 +290,11 @@ where
     api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
         .await;
     let tokens = finished?;
+    match api.consume_challenge(&challenge, now) {
+        Ok(true) => {}
+        Ok(false) => return Err(AppError::ChallengeExpired.into()),
+        Err(crate::replay::Full) => return Err(Problem::overloaded()),
+    }
     announce(&api, &tokens, proof.ip).await;
     Ok(Json(token_response(&tokens, now)))
 }
@@ -1268,6 +1287,7 @@ where
         api: api.downgrade(),
         challenges: runtime.challenges.clone(),
     }));
+    api.raise_challenge_replay_ttl(runtime.settings.email_expiration_secs);
     Router::new()
         .route(
             "/kem/v1/auth/two-factor/email/send",

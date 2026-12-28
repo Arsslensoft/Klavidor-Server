@@ -74,6 +74,17 @@ where
     /// answer to a second step.
     pub async fn options(&self, challenge: &[u8], jkt: &str) -> Result<Value, AppError> {
         let challenge = self.bound(challenge, jkt)?;
+        let user = self
+            .keys
+            .users
+            .by_id(challenge.user)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        challenge.require_current(&user)?;
+        if self.sessions.config.signups_verify && self.keys.users.email_unconfirmed(user.id).await?
+        {
+            return Err(AppError::EmailNotConfirmed);
+        }
         self.keys
             .start_login(challenge.user)
             .await
@@ -111,6 +122,10 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.keys.users, user.id).await?;
+        if self.sessions.config.signups_verify && self.keys.users.email_unconfirmed(user.id).await?
+        {
+            return Err(AppError::EmailNotConfirmed);
+        }
         let device = self
             .sessions
             .register_device(

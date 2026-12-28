@@ -12,7 +12,8 @@ use crate::tables::items::{owner_from, owner_parts};
 use crate::tables::{live_nudges, push_tokens, settings};
 use kemlock_app::ports::StoreError;
 use kemlock_app::push::{
-    NudgeEntry, NudgeLog, PushCapReached, PushInstallation, PushRegistration, PushRepo,
+    FanoutEvent, FanoutLogEntry, NudgeEntry, NudgeLog, PushCapReached, PushInstallation,
+    PushRegistration, PushRepo,
 };
 use kemlock_domain::{DeviceId, Owner, UserId};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -240,6 +241,7 @@ impl NudgeLog for SqlStore {
     async fn nudges_since(&self, after: i64, limit: u32) -> Result<Vec<NudgeEntry>, StoreError> {
         live_nudges::Entity::find()
             .filter(live_nudges::Column::Id.gt(after))
+            .filter(live_nudges::Column::OwnerType.is_in([1_i16, 2_i16]))
             .order_by_asc(live_nudges::Column::Id)
             .limit(u64::from(limit))
             .all(self.reader())
@@ -251,6 +253,51 @@ impl NudgeLog for SqlStore {
                     id: row.id,
                     owner: owner_from(row.owner_type, row.owner_id)?,
                 })
+            })
+            .collect()
+    }
+
+    async fn append_event(&self, event: FanoutEvent) -> Result<i64, StoreError> {
+        let (owner_type, owner_id) = event.to_db_parts();
+        let inserted = live_nudges::Entity::insert(live_nudges::ActiveModel {
+            id: NotSet,
+            owner_type: Set(owner_type),
+            owner_id: Set(owner_id),
+            created_at: Set(utc(OffsetDateTime::now_utc())),
+        })
+        .exec(self.writer())
+        .await
+        .store()?;
+        Ok(inserted.last_insert_id)
+    }
+
+    async fn events_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<FanoutLogEntry>, StoreError> {
+        live_nudges::Entity::find()
+            .filter(live_nudges::Column::Id.gt(after))
+            // A newer replica may append kinds this one doesn't know: they are passed over, so
+            // that they don't fail the page and hold back every event beside them.
+            .filter(live_nudges::Column::OwnerType.is_in([
+                FanoutEvent::TYPE_USER,
+                FanoutEvent::TYPE_SPACE,
+                FanoutEvent::TYPE_RUNNER_WAKE,
+                FanoutEvent::TYPE_RUNNER_REVOKE,
+                FanoutEvent::TYPE_USER_RUNNERS_REVOKE,
+                FanoutEvent::TYPE_USER_WS,
+            ]))
+            .order_by_asc(live_nudges::Column::Id)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(|row| {
+                let event = FanoutEvent::from_db_parts(row.owner_type, row.owner_id)
+                    .ok_or_else(|| corrupt("live_nudges event type"))?;
+                Ok(FanoutLogEntry { id: row.id, event })
             })
             .collect()
     }
@@ -287,5 +334,32 @@ mod tests {
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
         assert_eq!(from_hex("é1"), None);
+    }
+
+    #[tokio::test]
+    async fn an_event_of_an_unknown_kind_is_passed_over() {
+        let store = SqlStore::connect("sqlite::memory:").await.expect("a store");
+        let owner = Owner::User(UserId::random());
+        let first = store.append_nudge(owner).await.expect("append");
+        live_nudges::Entity::insert(live_nudges::ActiveModel {
+            id: NotSet,
+            owner_type: Set(99),
+            owner_id: Set(UserId::random().0),
+            created_at: Set(utc(OffsetDateTime::now_utc())),
+        })
+        .exec(store.writer())
+        .await
+        .expect("insert");
+        let last = store.append_nudge(owner).await.expect("append");
+
+        // With the limit below the rows in the table, the one behind it is still reached.
+        let page = store.events_since(first, 1).await.expect("events");
+        assert_eq!(
+            page,
+            vec![FanoutLogEntry {
+                id: last,
+                event: FanoutEvent::Owner(owner),
+            }]
+        );
     }
 }

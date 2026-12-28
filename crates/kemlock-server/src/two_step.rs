@@ -18,6 +18,8 @@ use kemlock_store_sql::SqlStore;
 
 /// The lowest number of digits an emailed code may have.
 const MIN_TOKEN_SIZE: u8 = 6;
+/// The longest time an emailed code may live: 24 hours.
+const MAX_EMAIL_EXPIRATION_SECS: u32 = 86_400;
 
 fn flag(get: &dyn Fn(&str) -> Option<String>, name: &'static str) -> Result<Option<bool>, String> {
     match get(name) {
@@ -64,11 +66,17 @@ pub fn settings_from(
         // Codes are off now but may come on with the mailer: they get the shortest size allowed.
         email_token_size = MIN_TOKEN_SIZE;
     }
+    let email_expiration_secs = number(get, "KEMLOCK_EMAIL_EXPIRATION_TIME", 600u32)?;
+    if email_expiration_secs == 0 || email_expiration_secs > MAX_EMAIL_EXPIRATION_SECS {
+        return Err(format!(
+            "KEMLOCK_EMAIL_EXPIRATION_TIME must be between 1 and {MAX_EMAIL_EXPIRATION_SECS} seconds"
+        ));
+    }
     Ok(TwoStepSettings {
         email_enabled,
         email_follows_mailer,
         email_token_size,
-        email_expiration_secs: number(get, "KEMLOCK_EMAIL_EXPIRATION_TIME", 600u32)?,
+        email_expiration_secs,
         email_attempts_limit: number(get, "KEMLOCK_EMAIL_ATTEMPTS_LIMIT", 3u8)?,
         email_mail: kemlock_app::two_step::MailReady::default(),
     })
@@ -206,5 +214,14 @@ mod tests {
         let count = settings_from(&lookup(&[("KEMLOCK_EMAIL_ATTEMPTS_LIMIT", "many")]), false)
             .expect_err("count");
         assert!(count.contains("KEMLOCK_EMAIL_ATTEMPTS_LIMIT"), "{count}");
+        let zero = settings_from(&lookup(&[("KEMLOCK_EMAIL_EXPIRATION_TIME", "0")]), false)
+            .expect_err("zero");
+        assert!(zero.contains("KEMLOCK_EMAIL_EXPIRATION_TIME"), "{zero}");
+        let huge = settings_from(
+            &lookup(&[("KEMLOCK_EMAIL_EXPIRATION_TIME", "86401")]),
+            false,
+        )
+        .expect_err("huge");
+        assert!(huge.contains("KEMLOCK_EMAIL_EXPIRATION_TIME"), "{huge}");
     }
 }

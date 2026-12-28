@@ -72,10 +72,10 @@ pub type Runtime = SsoRuntime<SqlStore, Arc<OidcClient>, ServerSpaces>;
 
 /// Builds the runtime the SSO routes use. The client discovers the provider on first use, so a
 /// provider that is down at start doesn't stop the server.
-pub fn runtime(store: SqlStore) -> Result<Runtime, SsoError> {
+pub fn runtime(store: SqlStore, allow_private: bool) -> Result<Runtime, SsoError> {
     Ok(SsoRuntime::new(
         store.clone(),
-        Arc::new(OidcClient::new()?),
+        Arc::new(OidcClient::allowing_private(allow_private)?),
         ServerSpaces::new(store),
     ))
 }

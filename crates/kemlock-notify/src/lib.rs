@@ -23,7 +23,7 @@ pub mod push;
 #[cfg(test)]
 mod testing;
 
-use kemlock_app::push::Nudge;
+use kemlock_app::push::{FanoutEvent, Nudge};
 use kemlock_domain::Owner;
 
 /// What a commit calls: nudges every replica's sockets, and wakes the owner's phones through the
@@ -45,6 +45,12 @@ impl Notify {
         if let Some(push) = &self.push {
             push.nudge_for(owner, nudge);
         }
+    }
+
+    /// Publishes an Agent Access cross-replica fanout event (WS-only user wake, runner wake, or
+    /// runner revocation) without entering the 1-second `sync` push dispatcher. Never waits.
+    pub fn publish(&self, event: FanoutEvent) {
+        self.fanout.publish(event);
     }
 }
 

@@ -963,6 +963,7 @@ async fn erase_in(
         .exec(txn)
         .await
         .store()?;
+    super::agents::erase_account_in(txn, user.id).await?;
     report_email_proofs::Entity::delete_many()
         .filter(report_email_proofs::Column::UserId.eq(uid))
         .exec(txn)

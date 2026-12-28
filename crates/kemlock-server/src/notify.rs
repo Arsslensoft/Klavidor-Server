@@ -31,8 +31,9 @@ use kemlock_notify::mail::{
     AdminMail, Branding, LogMailer, MailOutbox, Mailer, SmtpConfig, SmtpMailer,
 };
 use kemlock_notify::push::{
-    ApnsConfig, ApnsSender, BuiltInPush, DirectSenders, PushDispatcher, PushRelayAdmin,
-    RelayClient, UnifiedPushSender, enable_relay, is_retired_relay_url,
+    AgentPushSender, ApnsConfig, ApnsSender, BuiltInPush, DEFAULT_AGENT_WINDOW, DirectSenders,
+    PushDispatcher, PushRelayAdmin, RelayClient, UnifiedPushSender, enable_relay,
+    is_retired_relay_url,
 };
 use kemlock_store_sql::SqlStore;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,6 +56,8 @@ pub struct Notifications {
     pub push_relay: Arc<dyn PushRelayControl>,
     /// Applies the saved push settings to the running relays.
     pub push_follower: PushFollower,
+    /// Fast-path push sender for Agent Access alerts and silent cancels.
+    pub agent_push: AgentPushSender,
 }
 
 impl std::fmt::Debug for Notifications {
@@ -109,6 +112,10 @@ pub async fn start(
     let sink = {
         let hub = local.clone();
         let hub_all = local.clone();
+        let hub_user_ws = local.clone();
+        let hub_runner_wake = local.clone();
+        let hub_runner_revoke = local.clone();
+        let hub_user_runners_revoke = local.clone();
         Sink::new(
             move |owner| {
                 match owner {
@@ -128,6 +135,12 @@ pub async fn start(
             move || {
                 hub_all.nudge_all();
             },
+        )
+        .with_agent_handlers(
+            move |user| hub_user_ws.nudge(Owner::User(user)),
+            move |runner| hub_runner_wake.deliver_runner_wake(runner),
+            move |runner| hub_runner_revoke.deliver_runner_revoke(runner),
+            move |user| hub_user_runners_revoke.deliver_user_runners_revoke(user),
         )
     };
     let fanout = Fanout::connect(store, sink, FanoutOptions::default())
@@ -170,6 +183,13 @@ pub async fn start(
         relay_url.clone(),
         built_in,
     ));
+    let agent_push = AgentPushSender::start(
+        store.clone(),
+        crypto.clone(),
+        client.clone(),
+        direct.clone(),
+        DEFAULT_AGENT_WINDOW,
+    );
     let push = PushDispatcher::start(
         store.clone(),
         SpaceMembers(store.clone()),
@@ -179,10 +199,15 @@ pub async fn start(
         kemlock_notify::push::DEFAULT_WINDOW,
     );
     let notify = Notify::new(fanout, Some(push));
+    let notify_agent = notify.clone();
 
     // A commit goes to `notify`, which nudges every replica's sockets (this one's included, by
-    // calling back into `local`) and wakes the phones from here only.
-    let hub = local.with_outbound(move |owner, nudge| notify.nudge(owner, nudge));
+    // calling back into `local`) and wakes the phones from here only. Agent Access runner wakes,
+    // revocations, and WS-only phone wakes propagate via cross-replica fanout without entering the
+    // 1-second sync push batcher.
+    let hub = local
+        .with_outbound(move |owner, nudge| notify.nudge(owner, nudge))
+        .with_agent_outbound(move |event| notify_agent.publish(event));
 
     let push_follower = PushFollower::new(client, store.clone(), crypto.clone());
     Ok(Notifications {
@@ -192,6 +217,7 @@ pub async fn start(
         admin_mail,
         push_relay,
         push_follower,
+        agent_push,
     })
 }
 

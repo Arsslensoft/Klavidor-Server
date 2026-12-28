@@ -2,6 +2,7 @@
 //! port bounds once. `router::router` wires them to paths.
 
 pub(crate) mod account;
+pub(crate) mod agents;
 pub(crate) mod attempts;
 mod auth;
 pub(crate) mod change_password;

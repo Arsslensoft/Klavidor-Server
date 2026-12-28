@@ -369,6 +369,7 @@ impl Node {
 
 struct Reply {
     status: StatusCode,
+    headers: axum::http::HeaderMap,
     body: Vec<u8>,
 }
 
@@ -456,6 +457,7 @@ impl Phone {
         }
         Reply {
             status: parts.status,
+            headers: parts.headers,
             body: axum::body::to_bytes(body, usize::MAX)
                 .await
                 .expect("a readable body")
@@ -1187,15 +1189,111 @@ async fn a_space_follows_its_home_in_roles_keys_and_policies_and_stale_writes_ar
             .two_step
     );
 
-    // A replica refuses a home-only write and names the home.
-    let phone = Phone::new(&b, &Arc::new(DpopSigner::es256()));
-    let refused = phone
+    // An unauthenticated caller and a non-member do not learn the space's home from a replica.
+    let unauth_phone = Phone::new(&b, &Arc::new(DpopSigner::es256()));
+    let unauth = unauth_phone
         .once(
             "POST",
             &format!("/kem/v1/spaces/{}/members", space.0),
             None,
             &[],
             Some(&json!({})),
+        )
+        .await;
+    assert_eq!(
+        unauth.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        unauth.json()
+    );
+    assert_ne!(unauth.json()["type"], "urn:kemlock:problem:home-only");
+
+    let outsider_account = new_user("outsider@example.org");
+    UserRepo::insert(b.store(), &outsider_account)
+        .await
+        .expect("outsider");
+    let outsider_key = Arc::new(DpopSigner::es256());
+    let outsider_dev = phone_of(&b, outsider_account.id, &outsider_key).await;
+    let outsider_tok = signed_in(&b, outsider_account.id, outsider_dev).await;
+    let outsider = Phone::new(&b, &outsider_key)
+        .send(
+            "POST",
+            &format!("/kem/v1/spaces/{}/members", space.0),
+            Some(&outsider_tok),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        outsider.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        outsider.json()
+    );
+    assert_ne!(outsider.json()["type"], "urn:kemlock:problem:home-only");
+    assert!(outsider.headers.get("x-kemlock-home").is_none());
+
+    // A revoked former member of the space also gets 404 without X-Kemlock-Home.
+    let revoked_account = new_user("revoked-former@example.org");
+    UserRepo::insert(b.store(), &revoked_account)
+        .await
+        .expect("revoked user");
+    SpaceRepo::apply(
+        b.store(),
+        SpaceChanges {
+            members: vec![Member {
+                space,
+                user: revoked_account.id,
+                role: SpaceRole::Member,
+                custom: CustomPermissions::NONE,
+                state: MemberState::Revoked,
+                invited_by: owner_account.id,
+                invited_at: now,
+                accepted_at: Some(now),
+                sealed_space_key: None,
+                sealed_by: None,
+                key_version: None,
+                confirmation: None,
+                revoked_at: Some(now),
+            }],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("revoked membership");
+    let revoked_key = Arc::new(DpopSigner::es256());
+    let revoked_dev = phone_of(&b, revoked_account.id, &revoked_key).await;
+    let revoked_tok = signed_in(&b, revoked_account.id, revoked_dev).await;
+    let revoked = Phone::new(&b, &revoked_key)
+        .send(
+            "POST",
+            &format!("/kem/v1/spaces/{}/members", space.0),
+            Some(&revoked_tok),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        revoked.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        revoked.json()
+    );
+    assert_ne!(revoked.json()["type"], "urn:kemlock:problem:home-only");
+    assert!(revoked.headers.get("x-kemlock-home").is_none());
+
+    // A replica refuses a home-only write from a member and names the home.
+    let member_key = Arc::new(DpopSigner::es256());
+    let member_dev = phone_of(&b, owner_account.id, &member_key).await;
+    let member_tok = signed_in(&b, owner_account.id, member_dev).await;
+    let phone = Phone::new(&b, &member_key);
+    let refused = phone
+        .send(
+            "POST",
+            &format!("/kem/v1/spaces/{}/members", space.0),
+            Some(&member_tok),
+            &[],
+            Some(json!({})),
         )
         .await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
@@ -1261,14 +1359,17 @@ async fn a_space_follows_its_home_in_roles_keys_and_policies_and_stale_writes_ar
             .expect("no record"),
         0
     );
-    let phone_a = Phone::new(&a, &Arc::new(DpopSigner::es256()));
+    let a_key = Arc::new(DpopSigner::es256());
+    let a_dev = phone_of(&a, owner_account.id, &a_key).await;
+    let a_tok = signed_in(&a, owner_account.id, a_dev).await;
+    let phone_a = Phone::new(&a, &a_key);
     let refused = phone_a
-        .once(
+        .send(
             "POST",
             &format!("/kem/v1/spaces/{}/grants", space.0),
-            None,
+            Some(&a_tok),
             &[],
-            Some(&json!({})),
+            Some(json!({})),
         )
         .await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());

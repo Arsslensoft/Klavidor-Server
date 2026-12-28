@@ -268,6 +268,89 @@ pub trait PushRepo: Send + Sync {
     }
 }
 
+/// One cross-replica live wake or revocation event propagated via PostgreSQL `NOTIFY` or MySQL
+/// `live_nudges`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FanoutEvent {
+    /// Vault or space changed: wake every connected account socket for `Owner`.
+    Owner(Owner),
+    /// Wake connected account WebSockets for `UserId` without triggering the slow sync push path.
+    UserWs(UserId),
+    /// Wake open `/kem/v1/live` WebSockets belonging to `RunnerId`.
+    RunnerWake(kemlock_domain::RunnerId),
+    /// Immediately terminate open `/kem/v1/live` WebSockets belonging to `RunnerId`.
+    RunnerRevoke(kemlock_domain::RunnerId),
+    /// Immediately terminate every open `/kem/v1/live` runner WebSocket belonging to `UserId`.
+    UserRunnersRevoke(UserId),
+}
+
+impl FanoutEvent {
+    pub const TYPE_USER: i16 = 1;
+    pub const TYPE_SPACE: i16 = 2;
+    pub const TYPE_RUNNER_WAKE: i16 = 3;
+    pub const TYPE_RUNNER_REVOKE: i16 = 4;
+    pub const TYPE_USER_RUNNERS_REVOKE: i16 = 5;
+    pub const TYPE_USER_WS: i16 = 6;
+
+    pub fn to_db_parts(self) -> (i16, uuid::Uuid) {
+        match self {
+            FanoutEvent::Owner(Owner::User(u)) => (Self::TYPE_USER, u.0),
+            FanoutEvent::Owner(Owner::Space(s)) => (Self::TYPE_SPACE, s.0),
+            FanoutEvent::RunnerWake(r) => (Self::TYPE_RUNNER_WAKE, r.0),
+            FanoutEvent::RunnerRevoke(r) => (Self::TYPE_RUNNER_REVOKE, r.0),
+            FanoutEvent::UserRunnersRevoke(u) => (Self::TYPE_USER_RUNNERS_REVOKE, u.0),
+            FanoutEvent::UserWs(u) => (Self::TYPE_USER_WS, u.0),
+        }
+    }
+
+    pub fn from_db_parts(kind: i16, id: uuid::Uuid) -> Option<Self> {
+        match kind {
+            Self::TYPE_USER => Some(FanoutEvent::Owner(Owner::User(UserId(id)))),
+            Self::TYPE_SPACE => Some(FanoutEvent::Owner(Owner::Space(kemlock_domain::SpaceId(
+                id,
+            )))),
+            Self::TYPE_RUNNER_WAKE => Some(FanoutEvent::RunnerWake(kemlock_domain::RunnerId(id))),
+            Self::TYPE_RUNNER_REVOKE => {
+                Some(FanoutEvent::RunnerRevoke(kemlock_domain::RunnerId(id)))
+            }
+            Self::TYPE_USER_RUNNERS_REVOKE => Some(FanoutEvent::UserRunnersRevoke(UserId(id))),
+            Self::TYPE_USER_WS => Some(FanoutEvent::UserWs(UserId(id))),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FanoutEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FanoutEvent::Owner(o) => write!(f, "{o}"),
+            FanoutEvent::UserWs(u) => write!(f, "user-ws:{u}"),
+            FanoutEvent::RunnerWake(r) => write!(f, "runner-wake:{r}"),
+            FanoutEvent::RunnerRevoke(r) => write!(f, "runner-revoke:{r}"),
+            FanoutEvent::UserRunnersRevoke(u) => write!(f, "user-runners-revoke:{u}"),
+        }
+    }
+}
+
+impl std::str::FromStr for FanoutEvent {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(owner) = s.parse::<Owner>() {
+            return Ok(FanoutEvent::Owner(owner));
+        }
+        let (kind, id) = s.split_once(':').ok_or("malformed fanout payload")?;
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| "fanout id is not a UUID")?;
+        match kind {
+            "user-ws" => Ok(FanoutEvent::UserWs(UserId(uuid))),
+            "runner-wake" => Ok(FanoutEvent::RunnerWake(kemlock_domain::RunnerId(uuid))),
+            "runner-revoke" => Ok(FanoutEvent::RunnerRevoke(kemlock_domain::RunnerId(uuid))),
+            "user-runners-revoke" => Ok(FanoutEvent::UserRunnersRevoke(UserId(uuid))),
+            _ => Err("unknown fanout payload kind"),
+        }
+    }
+}
+
 /// One entry of the nudge log: a change reached `owner`'s vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NudgeEntry {
@@ -275,8 +358,15 @@ pub struct NudgeEntry {
     pub owner: Owner,
 }
 
+/// One typed event entry from the cross-replica nudge log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanoutLogEntry {
+    pub id: i64,
+    pub event: FanoutEvent,
+}
+
 /// A small table every replica appends to and polls, for a database with no notification
-/// channel (MySQL). It carries only the owner, never what changed.
+/// channel (MySQL). It carries only the owner or runner id, never what changed.
 pub trait NudgeLog: Send + Sync {
     /// Appends an entry and returns its id.
     fn append_nudge(&self, owner: Owner) -> impl Future<Output = Result<i64, StoreError>> + Send;
@@ -287,6 +377,38 @@ pub trait NudgeLog: Send + Sync {
         after: i64,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<NudgeEntry>, StoreError>> + Send;
+
+    /// Appends any [`FanoutEvent`] and returns its log id.
+    fn append_event(
+        &self,
+        event: FanoutEvent,
+    ) -> impl Future<Output = Result<i64, StoreError>> + Send {
+        async move {
+            match event {
+                FanoutEvent::Owner(owner) => self.append_nudge(owner).await,
+                FanoutEvent::UserWs(u) => self.append_nudge(Owner::User(u)).await,
+                _ => Ok(0),
+            }
+        }
+    }
+
+    /// Typed fanout entries after `after`, oldest first, at most `limit`.
+    fn events_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<FanoutLogEntry>, StoreError>> + Send {
+        async move {
+            let entries = self.nudges_since(after, limit).await?;
+            Ok(entries
+                .into_iter()
+                .map(|e| FanoutLogEntry {
+                    id: e.id,
+                    event: FanoutEvent::Owner(e.owner),
+                })
+                .collect())
+        }
+    }
 
     /// The newest entry's id, 0 for an empty log: where a replica starts listening.
     fn latest_nudge(&self) -> impl Future<Output = Result<i64, StoreError>> + Send;

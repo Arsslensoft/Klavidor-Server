@@ -95,6 +95,10 @@ struct StoreInner {
     recovery: HashMap<UserId, Vec<u8>>,
     /// The accounts that may not sign in.
     disabled: HashSet<UserId>,
+    /// Deferred SSO identity touches performed after 2FA completes.
+    sso_touches: Vec<(String, String, String)>,
+    /// Deferred SSO group assignments applied after 2FA completes.
+    sso_groups: Vec<(UserId, Vec<kemlock_app::sso::GroupAssignment>)>,
     secret_key_copies: HashMap<UserId, kemlock_domain::SecretKeyCopy>,
     /// The accounts with at least one confirmed single sign-on identity.
     confirmed_sso: HashSet<UserId>,
@@ -139,6 +143,14 @@ impl FakeStore {
     /// The devices an SSO sign-in started that a second step finished.
     pub(crate) fn sso_sessions(&self) -> Vec<kemlock_app::sso::SsoSession> {
         self.lock().sso_sessions.clone()
+    }
+
+    pub(crate) fn sso_touches(&self) -> Vec<(String, String, String)> {
+        self.lock().sso_touches.clone()
+    }
+
+    pub(crate) fn sso_groups(&self) -> Vec<(UserId, Vec<kemlock_app::sso::GroupAssignment>)> {
+        self.lock().sso_groups.clone()
     }
 
     pub(crate) fn user(&self, id: UserId) -> Option<User> {
@@ -711,6 +723,29 @@ impl DeviceRepo for FakeStore {
         let mut g = self.lock();
         g.sso_sessions.retain(|s| s.device != session.device);
         g.sso_sessions.push(session.clone());
+        Ok(())
+    }
+
+    async fn touch_sso_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        _at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.lock()
+            .sso_touches
+            .push((issuer.to_owned(), subject.to_owned(), email.to_owned()));
+        Ok(())
+    }
+
+    async fn apply_sso_groups(
+        &self,
+        user: UserId,
+        assignments: &[kemlock_app::sso::GroupAssignment],
+        _at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.lock().sso_groups.push((user, assignments.to_vec()));
         Ok(())
     }
 

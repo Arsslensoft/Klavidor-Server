@@ -1221,7 +1221,7 @@ async fn a_security_key_answers_the_second_step_of_a_password_sign_in() {
     assert_eq!(s2.user_id, s1.user_id);
     assert_ne!(s2.device_id, s1.device_id);
 
-    // The same answer again finds no challenge to answer.
+    // The consumed challenge cannot be replayed to verify or fetch new WebAuthn options.
     let replay = pk
         .call(
             &d2,
@@ -1233,10 +1233,27 @@ async fn a_security_key_answers_the_second_step_of_a_password_sign_in() {
         .await;
     assert_eq!(
         replay.status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::BAD_REQUEST,
         "{:?}",
         replay.json()
     );
+    assert_eq!(replay.problem(), "challenge-expired");
+    let replay_opts = pk
+        .call(
+            &d2,
+            "POST",
+            "/kem/v1/auth/two-factor/webauthn/options",
+            None,
+            Some(json!({"challenge": challenge})),
+        )
+        .await;
+    assert_eq!(
+        replay_opts.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        replay_opts.json()
+    );
+    assert_eq!(replay_opts.problem(), "challenge-expired");
 }
 
 #[tokio::test]

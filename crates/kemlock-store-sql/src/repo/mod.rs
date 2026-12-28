@@ -1,6 +1,7 @@
 //! The `SqlStore` repositories: one module per port, all implemented on the same handle.
 
 mod admin;
+pub(crate) mod agents;
 mod approvals;
 mod attachments;
 mod change_password_requests;

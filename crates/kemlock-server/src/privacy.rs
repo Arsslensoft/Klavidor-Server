@@ -145,6 +145,30 @@ pub async fn retention_once(
     holder: &str,
     notices: &Notices,
 ) -> Result<Option<kemlock_app::privacy::RetentionReport>, String> {
+    retention_once_inner(store, crypto, files, holder, notices, None).await
+}
+
+/// Like [`retention_once`], and additionally push-revokes any connected Agent Access runners
+/// belonging to accounts whose due erasure completes during this pass.
+pub async fn retention_once_with_hub(
+    store: &SqlStore,
+    crypto: &ServerCrypto,
+    files: &ServerFiles,
+    holder: &str,
+    notices: &Notices,
+    hub: &kemlock_api_kem::LiveHub,
+) -> Result<Option<kemlock_app::privacy::RetentionReport>, String> {
+    retention_once_inner(store, crypto, files, holder, notices, Some(hub)).await
+}
+
+async fn retention_once_inner(
+    store: &SqlStore,
+    crypto: &ServerCrypto,
+    files: &ServerFiles,
+    holder: &str,
+    notices: &Notices,
+    hub: Option<&kemlock_api_kem::LiveHub>,
+) -> Result<Option<kemlock_app::privacy::RetentionReport>, String> {
     if !store
         .try_lease(RETENTION_LEASE, holder, LEASE_TTL)
         .await
@@ -152,7 +176,7 @@ pub async fn retention_once(
     {
         return Ok(None);
     }
-    let outcome = run_retention(store, crypto, files, notices).await;
+    let outcome = run_retention(store, crypto, files, notices, hub).await;
     // Given back at once, so the next day's run never waits for it to lapse.
     if let Err(e) = store.release_lease(RETENTION_LEASE, holder).await {
         tracing::warn!(error = %e, "couldn't release the retention lease");
@@ -165,6 +189,7 @@ async fn run_retention(
     crypto: &ServerCrypto,
     files: &ServerFiles,
     notices: &Notices,
+    hub: Option<&kemlock_api_kem::LiveHub>,
 ) -> Result<kemlock_app::privacy::RetentionReport, String> {
     let report = RunRetention {
         settings: store.clone(),
@@ -193,7 +218,12 @@ async fn run_retention(
         };
         for user in due {
             match eraser.erase_due(user).await {
-                Ok(Some(_)) => tracing::info!("erased an account whose grace period ended"),
+                Ok(Some(_)) => {
+                    if let Some(hub) = hub {
+                        hub.revoke_user_runners(user);
+                    }
+                    tracing::info!("erased an account whose grace period ended");
+                }
                 Ok(None) => tracing::info!("a due erasure was cancelled"),
                 Err(e) => tracing::warn!(error = %e, "couldn't erase an account that was due"),
             }
@@ -208,6 +238,7 @@ pub fn spawn_retention(
     crypto: ServerCrypto,
     files: ServerFiles,
     notices: Notices,
+    hub: kemlock_api_kem::LiveHub,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let holder = holder_name();
@@ -216,7 +247,7 @@ pub fn spawn_retention(
         every.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            match retention_once(&store, &crypto, &files, &holder, &notices).await {
+            match retention_once_with_hub(&store, &crypto, &files, &holder, &notices, &hub).await {
                 Ok(Some(report)) => tracing::info!(?report, "retention applied"),
                 Ok(None) => tracing::debug!("another replica holds the retention lease"),
                 Err(e) => tracing::warn!(error = %e, "the retention job failed"),

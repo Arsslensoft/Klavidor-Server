@@ -16,7 +16,8 @@
 mod polling;
 mod postgres;
 
-use kemlock_domain::Owner;
+use kemlock_app::push::FanoutEvent;
+use kemlock_domain::{Owner, RunnerId, UserId};
 use kemlock_store_sql::{Dialect, SqlStore};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,10 @@ use kemlock_app::ports::StoreError;
 #[derive(Clone)]
 pub struct Sink {
     owner: Arc<dyn Fn(Owner) + Send + Sync>,
+    user_ws: Option<Arc<dyn Fn(UserId) + Send + Sync>>,
+    runner_wake: Option<Arc<dyn Fn(RunnerId) + Send + Sync>>,
+    runner_revoke: Option<Arc<dyn Fn(RunnerId) + Send + Sync>>,
+    user_runners_revoke: Option<Arc<dyn Fn(UserId) + Send + Sync>>,
     everyone: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -48,12 +53,56 @@ impl Sink {
     ) -> Self {
         Sink {
             owner: Arc::new(owner),
+            user_ws: None,
+            runner_wake: None,
+            runner_revoke: None,
+            user_runners_revoke: None,
             everyone: Arc::new(everyone),
         }
     }
 
-    pub(crate) fn owner(&self, owner: Owner) {
-        (self.owner)(owner);
+    /// Adds handlers for Klavidor Agent Access cross-replica events (WS-only phone nudges,
+    /// runner wakes, single-runner revocations, and account-wide runner revocations).
+    pub fn with_agent_handlers(
+        mut self,
+        user_ws: impl Fn(UserId) + Send + Sync + 'static,
+        runner_wake: impl Fn(RunnerId) + Send + Sync + 'static,
+        runner_revoke: impl Fn(RunnerId) + Send + Sync + 'static,
+        user_runners_revoke: impl Fn(UserId) + Send + Sync + 'static,
+    ) -> Self {
+        self.user_ws = Some(Arc::new(user_ws));
+        self.runner_wake = Some(Arc::new(runner_wake));
+        self.runner_revoke = Some(Arc::new(runner_revoke));
+        self.user_runners_revoke = Some(Arc::new(user_runners_revoke));
+        self
+    }
+
+    pub(crate) fn event(&self, event: FanoutEvent) {
+        match event {
+            FanoutEvent::Owner(owner) => (self.owner)(owner),
+            FanoutEvent::UserWs(user) => {
+                if let Some(handler) = &self.user_ws {
+                    handler(user);
+                } else {
+                    (self.owner)(Owner::User(user));
+                }
+            }
+            FanoutEvent::RunnerWake(runner) => {
+                if let Some(handler) = &self.runner_wake {
+                    handler(runner);
+                }
+            }
+            FanoutEvent::RunnerRevoke(runner) => {
+                if let Some(handler) = &self.runner_revoke {
+                    handler(runner);
+                }
+            }
+            FanoutEvent::UserRunnersRevoke(user) => {
+                if let Some(handler) = &self.user_runners_revoke {
+                    handler(user);
+                }
+            }
+        }
     }
 
     pub(crate) fn everyone(&self) {
@@ -108,7 +157,7 @@ impl Drop for Tasks {
 #[derive(Clone)]
 enum Route {
     Local(Sink),
-    Queue(mpsc::UnboundedSender<Owner>),
+    Queue(mpsc::UnboundedSender<FanoutEvent>),
 }
 
 /// Publishes nudges to every replica, this one included. Cheap to clone.
@@ -187,11 +236,17 @@ impl Fanout {
 
     /// Nudges the owner's sockets on every replica. Never waits: the work is queued.
     pub fn nudge(&self, owner: Owner) {
+        self.publish(FanoutEvent::Owner(owner));
+    }
+
+    /// Publishes any cross-replica [`FanoutEvent`] (owner nudge, WS-only phone wake, runner wake,
+    /// or runner revocation). Never waits: the work is queued.
+    pub fn publish(&self, event: FanoutEvent) {
         match &self.route {
-            Route::Local(sink) => sink.owner(owner),
+            Route::Local(sink) => sink.event(event),
             Route::Queue(tx) => {
                 // The worker is gone only at shutdown.
-                let _ = tx.send(owner);
+                let _ = tx.send(event);
             }
         }
     }
@@ -207,12 +262,20 @@ pub(crate) mod testing {
     #[derive(Clone, Default)]
     pub(crate) struct Heard {
         pub(crate) owners: Arc<Mutex<Vec<Owner>>>,
+        pub(crate) user_ws: Arc<Mutex<Vec<UserId>>>,
+        pub(crate) runner_wakes: Arc<Mutex<Vec<RunnerId>>>,
+        pub(crate) runner_revokes: Arc<Mutex<Vec<RunnerId>>>,
+        pub(crate) user_runners_revokes: Arc<Mutex<Vec<UserId>>>,
         pub(crate) everyone: Arc<AtomicUsize>,
     }
 
     impl Heard {
         pub(crate) fn sink(&self) -> Sink {
             let owners = self.owners.clone();
+            let user_ws = self.user_ws.clone();
+            let runner_wakes = self.runner_wakes.clone();
+            let runner_revokes = self.runner_revokes.clone();
+            let user_runners_revokes = self.user_runners_revokes.clone();
             let everyone = self.everyone.clone();
             Sink::new(
                 move |owner| owners.lock().expect("lock").push(owner),
@@ -220,10 +283,32 @@ pub(crate) mod testing {
                     everyone.fetch_add(1, Ordering::SeqCst);
                 },
             )
+            .with_agent_handlers(
+                move |u| user_ws.lock().expect("lock").push(u),
+                move |r| runner_wakes.lock().expect("lock").push(r),
+                move |r| runner_revokes.lock().expect("lock").push(r),
+                move |u| user_runners_revokes.lock().expect("lock").push(u),
+            )
         }
 
         pub(crate) fn owners(&self) -> Vec<Owner> {
             self.owners.lock().expect("lock").clone()
+        }
+
+        pub(crate) fn user_ws(&self) -> Vec<UserId> {
+            self.user_ws.lock().expect("lock").clone()
+        }
+
+        pub(crate) fn runner_wakes(&self) -> Vec<RunnerId> {
+            self.runner_wakes.lock().expect("lock").clone()
+        }
+
+        pub(crate) fn runner_revokes(&self) -> Vec<RunnerId> {
+            self.runner_revokes.lock().expect("lock").clone()
+        }
+
+        pub(crate) fn user_runners_revokes(&self) -> Vec<UserId> {
+            self.user_runners_revokes.lock().expect("lock").clone()
         }
 
         pub(crate) fn everyone_count(&self) -> usize {

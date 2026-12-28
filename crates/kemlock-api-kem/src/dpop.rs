@@ -161,6 +161,18 @@ fn jwk_thumbprint(canonical: &str) -> String {
     b64url::encode(&hash::sha256(canonical.as_bytes()))
 }
 
+/// Parses a JSON-encoded public JWK (ES256 or EdDSA, rejecting private keys and weak points) and
+/// returns its RFC 7638 thumbprint.
+pub(crate) fn jwk_thumbprint_from_json(raw: &str) -> Result<String, DpopError> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|_| DpopError::Invalid("the jwk isn't JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or(DpopError::Invalid("the jwk isn't an object"))?;
+    let (_key, jkt) = parse_jwk(object)?;
+    Ok(jkt)
+}
+
 fn parse_part(part: &str) -> Result<Value, DpopError> {
     let bytes = b64url::decode(part).ok_or(DpopError::Invalid("the proof isn't base64url"))?;
     serde_json::from_slice(&bytes).map_err(|_| DpopError::Invalid("the proof isn't JSON"))

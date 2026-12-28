@@ -2501,15 +2501,61 @@ async fn sso_settings_are_checked() {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{field}={value}");
     }
     assert!(rig.sso.settings().is_none(), "nothing was stored");
-    // A provider on this machine may use http.
-    let mut local = sso_body();
-    local["issuer"] = json!("http://localhost:8081/realms/dev");
-    assert_eq!(
-        root.write("PUT", "/admin/v1/sso", Some(local), &token)
-            .await
-            .status,
-        StatusCode::OK
-    );
+    // By default, loopback, private LAN, and cloud metadata issuers are all refused.
+    for blocked in [
+        "http://localhost:8081/realms/dev",
+        "https://10.0.0.5/realms/lan",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fd00:ec2::254]/latest/meta-data",
+    ] {
+        let mut body = sso_body();
+        body["issuer"] = json!(blocked);
+        assert_eq!(
+            root.write("PUT", "/admin/v1/sso", Some(body), &token)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST,
+            "{blocked}"
+        );
+    }
+
+    // With KEMLOCK_SSO_ALLOW_PRIVATE=true, loopback and private LAN issuers are accepted, while
+    // cloud metadata addresses stay refused.
+    let private_rig = Rig::with_sso_allow_private();
+    let private_root = private_rig.admin(ADMIN).await;
+    let private_token = private_root.step_up(&private_rig).await;
+    for allowed in [
+        "http://localhost:8081/realms/dev",
+        "https://10.0.0.5/realms/lan",
+    ] {
+        let mut body = sso_body();
+        body["issuer"] = json!(allowed);
+        assert_eq!(
+            private_root
+                .write("PUT", "/admin/v1/sso", Some(body), &private_token)
+                .await
+                .status,
+            StatusCode::OK,
+            "{allowed}"
+        );
+    }
+    for metadata in [
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://[fe80::1]/realms/lan",
+        "https://0.0.0.0/realms/lan",
+    ] {
+        let mut body = sso_body();
+        body["issuer"] = json!(metadata);
+        assert_eq!(
+            private_root
+                .write("PUT", "/admin/v1/sso", Some(body), &private_token)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST,
+            "{metadata}"
+        );
+    }
 }
 
 #[tokio::test]

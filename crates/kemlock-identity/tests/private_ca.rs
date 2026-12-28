@@ -33,7 +33,7 @@ async fn ask_the_provider() {
         redirect_uri: "https://kemlock.test/kem/v1/auth/sso/callback".to_owned(),
     };
     // The provider hangs up after the handshake, which is all the test looks at.
-    let _ = OidcClient::new()
+    let _ = OidcClient::allowing_private(true)
         .expect("the client builds")
         .authorization_url(&config, &request)
         .await;

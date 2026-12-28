@@ -137,6 +137,7 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --locked -p kemlock-crypto --features vectors --bin kemlock-vectors -- --out test-vectors
+      - run: cargo run --locked -p kemlock-crypto --features vectors --bin agent1-vectors -- --out test-vectors/agent1
       - run: cargo run --locked -p kemlock-federation --features vectors --bin kemlock-fed-vectors -- --out test-vectors
       - run: git diff --exit-code -- test-vectors
 

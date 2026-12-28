@@ -1005,6 +1005,14 @@ async fn wrong_second_step_codes_slow_the_account_down_whatever_challenge_or_add
     let right = totp_now(&app, &secret);
     let ok = second_step_from(&client, &challenge, &right, peer(61)).await;
     assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+
+    // Replaying the same consumed challenge with a fresh valid TOTP code on the next 30s step
+    // must still be refused (KS-L03).
+    app.clock.advance(Duration::seconds(30));
+    let next_code = totp_now(&app, &secret);
+    let replayed = second_step_from(&client, &challenge, &next_code, peer(61)).await;
+    assert_eq!(replayed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.problem(), "challenge-expired");
 }
 
 #[tokio::test]
@@ -2536,6 +2544,36 @@ async fn sync_with(
             },
         )
         .await
+}
+
+#[tokio::test]
+async fn a_post_sync_leaves_out_the_kinds_its_url_or_its_body_names() {
+    let (_app, client, session) = signed_in().await;
+    synced_cursor(&client, &session).await;
+    for (uri, body) in [
+        ("/kem/v1/sync?excludeKinds=login", json!({})),
+        ("/kem/v1/sync", json!({"excludeKinds": ["login"]})),
+        (
+            "/kem/v1/sync?excludeKinds=login",
+            json!({"excludeKinds": ["note"]}),
+        ),
+    ] {
+        let reply = sync_with(&client, &session, "POST", uri, vec![], Some(body)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert_eq!(reply.json()["items"], json!([]), "{uri}");
+    }
+
+    // A kind in the URL is checked as the `GET` checks it.
+    let reply = sync_with(
+        &client,
+        &session,
+        "POST",
+        "/kem/v1/sync?excludeKinds=Login",
+        vec![],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

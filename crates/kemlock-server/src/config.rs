@@ -116,6 +116,10 @@ pub struct Config {
     /// `KEMLOCK_MAX_DEVICES_PER_ACCOUNT`: how many devices one account may have. Past it a new
     /// sign-in signs out the device the account used longest ago. 0 is no limit. Default 64.
     pub max_devices_per_account: usize,
+    /// `KEMLOCK_SSO_ALLOW_PRIVATE`, default false: permits outbound OIDC requests and admin SSO
+    /// issuer configuration targeting private (RFC 1918 / ULA) or loopback addresses. Cloud
+    /// metadata and link-local addresses stay blocked either way.
+    pub sso_allow_private: bool,
     /// The TOML file that was read, if any.
     pub config_file: Option<PathBuf>,
     /// The `KEMLOCK_` variables the admin console's settings can be set by (`KEMLOCK_SIGNUPS_ALLOWED`,
@@ -144,6 +148,7 @@ pub(crate) const FILE_KEYS: &[&str] = &[
     "max_connections",
     "max_connections_per_ip",
     "max_devices_per_account",
+    "sso_allow_private",
 ];
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,6 +170,7 @@ struct FileConfig {
     max_connections: Option<usize>,
     max_connections_per_ip: Option<usize>,
     max_devices_per_account: Option<usize>,
+    sso_allow_private: Option<bool>,
 }
 
 fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
@@ -521,6 +527,10 @@ impl Config {
                 .max_devices_per_account
                 .unwrap_or(DEFAULT_MAX_DEVICES_PER_ACCOUNT),
         };
+        let sso_allow_private = match lookup(env, "KEMLOCK_SSO_ALLOW_PRIVATE") {
+            Some(value) => parse_bool("KEMLOCK_SSO_ALLOW_PRIVATE", &value)?,
+            None => file.sso_allow_private.unwrap_or(false),
+        };
         let settings_env = settings_env(env);
 
         Ok(Config {
@@ -545,6 +555,7 @@ impl Config {
             max_connections,
             max_connections_per_ip,
             max_devices_per_account,
+            sso_allow_private,
             config_file: None,
             settings_env,
         })
@@ -590,6 +601,7 @@ mod tests {
         assert_eq!(c.address, "::");
         assert_eq!(c.port, 8080);
         assert!(!c.signups_allowed);
+        assert!(!c.sso_allow_private);
         assert_eq!(c.log_level, "info");
         assert_eq!(c.log_format, LogFormat::Text);
         assert_eq!(c.server_key, None);
@@ -1074,6 +1086,34 @@ mod tests {
                 ("KEMLOCK_CONFIG", "/etc/k.toml")
             ]),
             PathBuf::from("/etc/k.toml")
+        );
+    }
+
+    #[test]
+    fn sso_allow_private_defaults_false_and_reads_env_or_file() {
+        assert!(!config(&[], None).expect("default").sso_allow_private);
+        assert!(
+            config(&[("KEMLOCK_SSO_ALLOW_PRIVATE", "true")], None)
+                .expect("env true")
+                .sso_allow_private
+        );
+        assert!(
+            config(&[], Some("sso_allow_private = true\n"))
+                .expect("file true")
+                .sso_allow_private
+        );
+        assert!(
+            !config(
+                &[("KEMLOCK_SSO_ALLOW_PRIVATE", "false")],
+                Some("sso_allow_private = true\n")
+            )
+            .expect("env overrides file")
+            .sso_allow_private
+        );
+        let err = config(&[("KEMLOCK_SSO_ALLOW_PRIVATE", "maybe")], None).expect_err("invalid");
+        assert!(
+            err.to_string().contains("KEMLOCK_SSO_ALLOW_PRIVATE"),
+            "{err}"
         );
     }
 }

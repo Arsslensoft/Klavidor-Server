@@ -95,6 +95,9 @@ where
             .await?
             .ok_or(AppError::Unauthorized)?;
         challenge.require_current(&user)?;
+        if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
+            return Err(AppError::EmailNotConfirmed);
+        }
         let left = challenge.expires_at - self.sessions.env.now().unix_timestamp();
         if left < i64::from(self.two_step.settings.email_expiration_secs)
             && self
@@ -137,6 +140,9 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
+        if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
+            return Err(AppError::EmailNotConfirmed);
+        }
         let factor = self
             .two_step
             .two_factor
@@ -249,6 +255,9 @@ where
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
+        if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
+            return Err(AppError::EmailNotConfirmed);
+        }
         self.recovery
             .recover(user.id, code)
             .await

@@ -621,6 +621,31 @@ pub trait DeviceRepo: Send + Sync {
         async { Ok(()) }
     }
 
+    /// Touches the linked SSO identity's email and last-login timestamp after a deferred 2FA
+    /// challenge passes. Default is a no-op for stores without SSO.
+    fn touch_sso_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (issuer, subject, email, at);
+        async { Ok(()) }
+    }
+
+    /// Applies deferred SSO group-to-space assignments after a 2FA challenge passes. Default is
+    /// a no-op for stores without spaces/SSO.
+    fn apply_sso_groups(
+        &self,
+        user: UserId,
+        assignments: &[crate::sso::GroupAssignment],
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (user, assignments, at);
+        async { Ok(()) }
+    }
+
     /// The single sign-on that started the device's session, if one did. The default knows none.
     fn sso_session_of(
         &self,

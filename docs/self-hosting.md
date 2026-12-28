@@ -69,7 +69,8 @@ add a key.
 
 Two-step login offers an authenticator app, security keys (WebAuthn and the older U2F) and emailed
 codes. Emailed codes are offered when `KEMLOCK_SMTP_HOST` is set (`KEMLOCK_EMAIL_2FA`,
-`KEMLOCK_EMAIL_TOKEN_SIZE`, `KEMLOCK_EMAIL_EXPIRATION_TIME` and `KEMLOCK_EMAIL_ATTEMPTS_LIMIT` tune them). A sign-in
+`KEMLOCK_EMAIL_TOKEN_SIZE`, `KEMLOCK_EMAIL_EXPIRATION_TIME` and `KEMLOCK_EMAIL_ATTEMPTS_LIMIT` tune them;
+the expiration time is in seconds, 600 by default, and the server doesn't start with 0 or more than 86400). A sign-in
 that may use an emailed code waits for it for twice as long as a code lives, and mails no new code
 in the second half: the person signs in again instead. Yubico cloud OTP
 and Duo are not supported. Use a YubiKey as a security key (FIDO2) instead.
@@ -248,6 +249,11 @@ in, but nobody new gets in.
 To open it again after the last admin signed out, start the server with `KEMLOCK_ALLOW_WEB_VAULT=true`. The
 variable wins over what the console saved, so the web vault stays on for as long as it is set.
 
+### Agent access (`KEMLOCK_AGENT_ACCESS_1`)
+
+Off by default. With `KEMLOCK_AGENT_ACCESS_1=true` the server offers the `/kem/v1/agents` routes, and each
+account then turns agent access on for itself. [agent-access.md](agent-access.md) describes the protocol.
+
 ### Verifying the email of a new account (`KEMLOCK_SIGNUPS_VERIFY`)
 
 Off by default. When it is on and the server can send mail (`KEMLOCK_SMTP_HOST` is set), an account made on
@@ -299,6 +305,18 @@ console (a stored setting is never changed by an update).
 Safer settings: set `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL=false` and let SSO make its own accounts (an existing
 account then stays out of SSO and the sign-in answers `sso-linking-off`); or keep it on, require a
 proven domain (the console's "Only accept people whose email domain is verified here") and turn `KEMLOCK_SIGNUPS_VERIFY` on.
+
+**A provider on your own network (`KEMLOCK_SSO_ALLOW_PRIVATE`).** By default the server only talks to
+a provider at a public address. A provider on a private network (`10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `fc00::/7`), on Tailscale or behind carrier-grade NAT (`100.64.0.0/10`) or on the
+server's own machine is refused until you set `KEMLOCK_SSO_ALLOW_PRIVATE=true` (`sso_allow_private = true`
+in `kemlock.toml`, the `sso_allow_private` option of the Home Assistant add-on). It counts the address the
+provider's name resolves to, and each address the provider's own metadata points at. `http://` is taken
+only for a provider on the same machine, and only with this setting. Cloud metadata and link-local
+addresses are refused either way.
+
+**The provider is reached directly.** `HTTP_PROXY` and `HTTPS_PROXY` are not used for single sign-on: a
+proxy would look the name up itself, past the check above.
 
 **A provider with a certificate of your own authority.** The server trusts the public authorities and
 those of the machine it runs on. In a container, mount a file that holds both the public authorities
@@ -810,6 +828,15 @@ Older apps and extensions also differ in these places until they are updated:
 - Creating an account is refused.
 - App 0.2.2 or older on a new device of an account with two-step login shows a server error once
   its sign-in is approved, and the sign-in has to be started again.
+
+Check these settings of the server too:
+
+- **Single sign-on with a provider on a private network or on this machine** needs
+  `KEMLOCK_SSO_ALLOW_PRIVATE=true`, and single sign-on no longer goes through `HTTP_PROXY` or
+  `HTTPS_PROXY`: see [Single sign-on](#single-sign-on-and-linking-by-email-kemlock_sso_).
+- **`KEMLOCK_EMAIL_EXPIRATION_TIME`** has to be between 1 and 86400 seconds, or the server doesn't start.
+- **With several replicas,** stop all of them before you start the new version. An older replica on a
+  MySQL database fails to read a newer one's events.
 
 ## Limits
 

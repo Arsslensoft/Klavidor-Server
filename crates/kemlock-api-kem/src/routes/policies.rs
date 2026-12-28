@@ -9,10 +9,11 @@
 //!   master password rules, the shortest session timeout, and which policies are on. Owners and
 //!   admins are exempt from the joining, sign-in and Send policies of their own space.
 //! - [`with_join_guard`] wraps the spaces router. A `POST` that accepts an invitation
-//!   (`…/members/{user}/accept`) or confirms a member (`…/members/{user}/confirm`) is refused with
-//!   403 when the space requires two-step login and the person has none, or when one space per
-//!   member rules the join out. The guard reads the caller from the access token's signature and
-//!   leaves the handler to authenticate, so a bad token passes through to be refused there.
+//!   (`…/members/{user}/accept`) or confirms a member (`…/members/{user}/confirm`) is
+//!   authenticated once with [`Authed`] (reused by the downstream handler via request extensions),
+//!   then refused with 403 when the space requires two-step login and the person has none, or when
+//!   one space per member rules the join out. Unauthenticated or unauthorized requests are refused
+//!   directly and never fail open.
 //!
 //! The routes need a policy store besides the API's own state, so they are a router of their own,
 //! [`policies_router`], merged by the server beside the spaces router. Booleans are plain JSON
@@ -24,7 +25,7 @@ use crate::problem::Problem;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -402,13 +403,20 @@ enum MemberRef {
     Me,
 }
 
+/// Which join endpoint a request targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinAction {
+    Accept,
+    Confirm,
+}
+
 /// What a request is to the join guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JoinRoute {
     /// Not a request that accepts an invitation or confirms a member.
     Other,
     /// Accepting or confirming `member` in `space`.
-    Join(SpaceId, MemberRef),
+    Join(SpaceId, MemberRef, JoinAction),
     /// Accepting or confirming, but the space or the member in the address can't be read. The
     /// router would read the same text its own way, so the request is refused, not passed.
     Unreadable,
@@ -451,8 +459,13 @@ fn join_target(path: &str) -> JoinRoute {
             space,
             "members",
             member,
-            "accept" | "confirm",
+            action @ ("accept" | "confirm"),
         ] => {
+            let kind = if *action == "accept" {
+                JoinAction::Accept
+            } else {
+                JoinAction::Confirm
+            };
             let parsed = (|| {
                 let space: SpaceId = decode_segment(space)?.parse().ok()?;
                 let member = decode_segment(member)?;
@@ -464,11 +477,27 @@ fn join_target(path: &str) -> JoinRoute {
                 Some((space, member))
             })();
             match parsed {
-                Some((space, member)) => JoinRoute::Join(space, member),
+                Some((space, member)) => JoinRoute::Join(space, member, kind),
                 None => JoinRoute::Unreadable,
             }
         }
         _ => JoinRoute::Other,
+    }
+}
+
+fn can_confirm_member(
+    actor: &kemlock_domain::spaces::Member,
+    target: &kemlock_domain::spaces::Member,
+) -> bool {
+    use kemlock_domain::spaces::{CustomPermissions, SpaceRole};
+    match actor.role {
+        SpaceRole::Owner => true,
+        SpaceRole::Admin => target.role != SpaceRole::Owner,
+        SpaceRole::Custom => {
+            actor.custom.contains(CustomPermissions::MANAGE_USERS)
+                && matches!(target.role, SpaceRole::Custom | SpaceRole::Member)
+        }
+        SpaceRole::Member => false,
     }
 }
 
@@ -480,58 +509,91 @@ where
     R: SpaceRepo + SpaceChainRepo + Clone + 'static,
     Pol: PolicyRepo + Clone + 'static,
 {
-    /// The account an access token names, by its signature and expiry alone. No proof is checked
-    /// and none is used up: the handler authenticates the request itself.
-    fn token_user(&self, request: &Request) -> Option<UserId> {
-        let token = request
-            .headers()
-            .get(header::AUTHORIZATION)?
-            .to_str()
-            .ok()?
-            .split_once(' ')
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("dpop"))
-            .map(|(_, token)| token.trim())?;
-        self.api
-            .signer
-            .verify(token, self.api.crypto.now())
-            .ok()
-            .map(|claims| claims.user)
-    }
-
     /// Whether the person may join `space` under its policies and those of the spaces they are in.
-    /// What is not a join the guard can judge (no such member, no token) is left to the handler.
+    /// Runs ONLY after `Authed` has authenticated the caller and only when the caller is
+    /// authorized for an eligible `(space, member, action)` transition, so unauthenticated callers
+    /// (`401`/`403`), outsiders (`404`/`403`), and revoked former members learn nothing about
+    /// space membership, 2FA status, or policies.
     async fn check_join(
         &self,
-        caller: Option<UserId>,
+        caller: UserId,
         space: SpaceId,
         member: MemberRef,
+        action: JoinAction,
     ) -> Result<(), Problem> {
+        use kemlock_domain::spaces::MemberState;
+
         let user = match member {
             MemberRef::User(user) => user,
-            MemberRef::Me => match caller {
-                Some(user) => user,
-                None => return Ok(()),
-            },
+            MemberRef::Me => caller,
         };
-        // A store that can't be read can't say whether the join is allowed: the request waits, it
-        // is not let through.
-        let rows = self.spaces.memberships(user).await.map_err(|error| {
-            tracing::warn!(%error, "the join check could not read the memberships");
-            Problem::overloaded()
-        })?;
-        let Some(row) = rows.into_iter().find(|m| m.space == space) else {
-            return Ok(());
+        let role = match action {
+            JoinAction::Accept => {
+                // Only the invited person may accept; leave cross-user attempts to the handler's
+                // generic 403 without probing the target user's policies or 2FA state.
+                if user != caller {
+                    return Ok(());
+                }
+                // A store that can't be read can't say whether the join is allowed: the request
+                // waits, it is not let through.
+                let rows = self.spaces.memberships(user).await.map_err(|error| {
+                    tracing::warn!(%error, "the join check could not read the memberships");
+                    Problem::overloaded()
+                })?;
+                let Some(row) = rows
+                    .into_iter()
+                    .find(|m| m.space == space && m.state == MemberState::Invited)
+                else {
+                    return Ok(());
+                };
+                row.role
+            }
+            JoinAction::Confirm => {
+                if user == caller {
+                    return Ok(());
+                }
+                let state = self.spaces.load(space).await.map_err(|error| {
+                    tracing::warn!(%error, "the join check could not load the space");
+                    Problem::overloaded()
+                })?;
+                let Some(state) = state else {
+                    return Ok(());
+                };
+                let Ok(actor) = state.confirmed_actor(caller) else {
+                    return Ok(());
+                };
+                let Some(target) = state.member(user) else {
+                    return Ok(());
+                };
+                if !matches!(target.state, MemberState::Accepted | MemberState::Confirmed)
+                    || !can_confirm_member(actor, target)
+                {
+                    return Ok(());
+                }
+                target.role
+            }
         };
         let guard = JoinGuard {
             spaces: self.spaces.clone(),
             policies: self.policies.clone(),
             two_factor: self.api.store.clone(),
         };
-        guard
-            .check(user, space, row.role)
-            .await
-            .map_err(Problem::from)
+        guard.check(user, space, role).await.map_err(Problem::from)
     }
+}
+
+fn attach_nonce<S, P, K>(api: &Api<S, P, K>, mut response: Response) -> Response
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    if !response.headers().contains_key(DPOP_NONCE)
+        && let Ok(value) = HeaderValue::from_str(&api.dpop.current_nonce(api.now()))
+    {
+        response.headers_mut().insert(DPOP_NONCE, value);
+    }
+    response
 }
 
 async fn join_guard<S, P, K, R, Pol>(
@@ -546,26 +608,39 @@ where
     R: SpaceRepo + SpaceChainRepo + Clone + 'static,
     Pol: PolicyRepo + Clone + 'static,
 {
-    // Read before awaiting: the request's body isn't Sync, so a borrow of it can't cross an await.
     let target = if request.method() == Method::POST {
         join_target(request.uri().path())
     } else {
         JoinRoute::Other
     };
-    let caller = env.token_user(&request);
+    if target == JoinRoute::Other {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let authed = match Authed::from_request_parts(&mut parts, &env.api).await {
+        Ok(authed) => authed,
+        Err(problem) => return attach_nonce(&env.api, problem.into_response()),
+    };
     match target {
         JoinRoute::Other => {}
         JoinRoute::Unreadable => {
-            return Problem::bad_request("the space or the member in the address isn't an id")
-                .into_response();
+            return attach_nonce(
+                &env.api,
+                Problem::bad_request("the space or the member in the address isn't an id")
+                    .into_response(),
+            );
         }
-        JoinRoute::Join(space, member) => {
-            if let Err(problem) = env.check_join(caller, space, member).await {
-                return problem.into_response();
+        JoinRoute::Join(space, member, action) => {
+            if let Err(problem) = env
+                .check_join(authed.actor.user, space, member, action)
+                .await
+            {
+                return attach_nonce(&env.api, problem.into_response());
             }
         }
     }
-    next.run(request).await
+    parts.extensions.insert(authed);
+    next.run(Request::from_parts(parts, body)).await
 }
 
 /// Wraps a router that serves the spaces routes so that accepting an invitation and confirming a
@@ -706,11 +781,11 @@ mod tests {
         let user: UserId = USER.parse().expect("a user id");
         assert_eq!(
             join_target(&format!("/kem/v1/spaces/{SPACE}/members/me/accept")),
-            JoinRoute::Join(space, MemberRef::Me)
+            JoinRoute::Join(space, MemberRef::Me, JoinAction::Accept)
         );
         assert_eq!(
             join_target(&format!("/kem/v1/spaces/{SPACE}/members/{USER}/confirm")),
-            JoinRoute::Join(space, MemberRef::User(user))
+            JoinRoute::Join(space, MemberRef::User(user), JoinAction::Confirm)
         );
         for other in [
             format!("/kem/v1/spaces/{SPACE}/members/{USER}/revoke"),
@@ -729,13 +804,13 @@ mod tests {
         // `%6De` is `me` to the handler: it must be to the guard too.
         assert_eq!(
             join_target(&format!("/kem/v1/spaces/{SPACE}/members/%6De/accept")),
-            JoinRoute::Join(space, MemberRef::Me)
+            JoinRoute::Join(space, MemberRef::Me, JoinAction::Accept)
         );
         // So is an encoded digit of an id.
         let encoded = SPACE.replacen('7', "%37", 1);
         assert_eq!(
             join_target(&format!("/kem/v1/spaces/{encoded}/members/me/accept")),
-            JoinRoute::Join(space, MemberRef::Me)
+            JoinRoute::Join(space, MemberRef::Me, JoinAction::Accept)
         );
         // What can't be read is refused, not passed on.
         for unreadable in [

@@ -17,8 +17,26 @@ Secret Key: app 0.2.2 and extension 0.12.13, and older ones, refuse to sign in t
 that are already signed in keep working. See "Upgrading" in
 [the self-hosting guide](docs/self-hosting.md#upgrading).
 
+**Single sign-on with a provider on a private network or on this machine needs
+`KEMLOCK_SSO_ALLOW_PRIVATE=true`**, which is new and off by default. Without it, every sign-in with a
+provider on your LAN, on Tailscale (100.64.0.0/10) or on localhost is refused. Set it before you update,
+also when the provider's name resolves to such an address.
+
+**Single sign-on no longer goes through a proxy.** `HTTP_PROXY` and `HTTPS_PROXY` are not used for the
+requests to your identity provider, because a proxy would look the provider's name up itself and undo the
+check of its address. A server that reached its provider only through such a proxy needs a direct route.
+
+**Update all replicas together:** stop every one before you start the new version. An older replica that
+shares a MySQL database with a newer one fails to read the newer one's events, so live updates stop
+reaching the devices connected to it.
+
+**`KEMLOCK_EMAIL_EXPIRATION_TIME` has to be between 1 and 86400 seconds** (a day). The server no longer
+starts with 0 or with a longer time.
+
 ### Added
 
+- **Agent access,** off by default: `KEMLOCK_AGENT_ACCESS_1=true` turns on the `/kem/v1/agents` routes,
+  and each account then turns it on for itself. See [docs/agent-access.md](docs/agent-access.md).
 - **A Secret Key for every new account.** It opens the vault together with the master password and is on
   the Emergency Sheet. Existing accounts can add one on the Security page.
 - **Replacing the vault key covers the whole account:** shared spaces, copies on paired servers, passkeys,

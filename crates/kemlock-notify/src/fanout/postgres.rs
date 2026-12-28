@@ -7,7 +7,7 @@
 use super::Sink;
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::StoreError;
-use kemlock_domain::Owner;
+use kemlock_app::push::FanoutEvent;
 use kemlock_store_sql::{NudgeListener, SqlStore};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,7 +57,7 @@ pub(crate) async fn start(
     channel: Arc<dyn Channel>,
     sink: Sink,
     retry_after: Duration,
-) -> Result<(mpsc::UnboundedSender<Owner>, Vec<JoinHandle<()>>), StoreError> {
+) -> Result<(mpsc::UnboundedSender<FanoutEvent>, Vec<JoinHandle<()>>), StoreError> {
     let listening = channel.listen().await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let publisher = tokio::spawn(publish_loop(channel.clone(), sink.clone(), rx));
@@ -68,13 +68,13 @@ pub(crate) async fn start(
 async fn publish_loop(
     channel: Arc<dyn Channel>,
     sink: Sink,
-    mut queue: mpsc::UnboundedReceiver<Owner>,
+    mut queue: mpsc::UnboundedReceiver<FanoutEvent>,
 ) {
-    while let Some(owner) = queue.recv().await {
-        if let Err(error) = channel.notify(owner.to_string()).await {
+    while let Some(event) = queue.recv().await {
+        if let Err(error) = channel.notify(event.to_string()).await {
             // Our own sockets still hear of it; other replicas catch up at their next sync.
-            tracing::warn!(%error, "couldn't NOTIFY a nudge; delivering it locally only");
-            sink.owner(owner);
+            tracing::warn!(%error, "couldn't NOTIFY a fanout event; delivering it locally only");
+            sink.event(event);
         }
     }
 }
@@ -87,9 +87,11 @@ async fn listen_loop(
 ) {
     loop {
         match listening.recv().await {
-            Ok(Some(payload)) => match payload.parse::<Owner>() {
-                Ok(owner) => sink.owner(owner),
-                Err(_) => tracing::warn!("ignored a nudge with a payload that names no owner"),
+            Ok(Some(payload)) => match payload.parse::<FanoutEvent>() {
+                Ok(event) => sink.event(event),
+                Err(_) => {
+                    tracing::warn!("ignored a nudge with a payload that names no known event")
+                }
             },
             Ok(None) => {
                 tracing::warn!("the LISTEN connection was lost and re-made; nudging every socket");
@@ -183,7 +185,7 @@ mod tests {
     use super::super::{Fanout, FanoutOptions, Transport};
     use super::fake::Bus;
     use super::*;
-    use kemlock_domain::UserId;
+    use kemlock_domain::{Owner, UserId};
     use std::sync::atomic::Ordering;
 
     fn options() -> FanoutOptions {
@@ -301,5 +303,33 @@ mod tests {
         bus.fail_listen.store(true, Ordering::SeqCst);
         let result = Fanout::over_channel(bus, Heard::default().sink(), options()).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_runner_events_propagate_across_postgres_replicas() {
+        let bus = Arc::new(Bus::default());
+        let (a, b) = (Heard::default(), Heard::default());
+        let fa = Fanout::over_channel(bus.clone(), a.sink(), options())
+            .await
+            .expect("a");
+        let _fb = Fanout::over_channel(bus, b.sink(), options())
+            .await
+            .expect("b");
+        let u = UserId::random();
+        let r1 = kemlock_domain::RunnerId::random();
+        let r2 = kemlock_domain::RunnerId::random();
+        fa.publish(FanoutEvent::UserWs(u));
+        fa.publish(FanoutEvent::RunnerWake(r1));
+        fa.publish(FanoutEvent::RunnerRevoke(r2));
+        fa.publish(FanoutEvent::UserRunnersRevoke(u));
+        eventually(|| {
+            b.user_ws() == vec![u]
+                && b.runner_wakes() == vec![r1]
+                && b.runner_revokes() == vec![r2]
+                && b.user_runners_revokes() == vec![u]
+        })
+        .await;
+        assert_eq!(a.runner_wakes(), vec![r1]);
+        assert_eq!(a.runner_revokes(), vec![r2]);
     }
 }

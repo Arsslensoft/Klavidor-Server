@@ -27,6 +27,8 @@ Environment=KEMLOCK_SIGNUPS_ALLOWED=false
 # Behind a proxy on this host, so real client addresses reach the rate limits:
 # Environment=KEMLOCK_IP_HEADER=X-Forwarded-For
 # Environment=KEMLOCK_TRUSTED_PROXIES=10.0.2.2
+# A single sign-on provider on a private network or on this machine is refused without:
+# Environment=KEMLOCK_SSO_ALLOW_PRIVATE=true
 # The server key, from a Podman secret instead of /data/server.key. A server that has data already
 # must get its own key: `podman secret create kemlock-server-key <its server.key>`, then delete
 # the file from the volume once a start with the secret works.

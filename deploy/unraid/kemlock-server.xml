@@ -41,5 +41,6 @@ Put it behind a reverse proxy with TLS (Nginx Proxy Manager, SWAG, Caddy or Trae
   <Config Name="Log level" Target="KEMLOCK_LOG_LEVEL" Default="info" Mode="" Description="error, warn, info, debug or trace." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
   <Config Name="Client IP header" Target="KEMLOCK_IP_HEADER" Default="" Mode="" Description="Behind a proxy, the header that carries the client address, such as X-Forwarded-For." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Trusted proxies" Target="KEMLOCK_TRUSTED_PROXIES" Default="" Mode="" Description="Comma-separated proxy addresses the client IP header is trusted from, such as your proxy container's IP." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Private SSO provider" Target="KEMLOCK_SSO_ALLOW_PRIVATE" Default="false" Mode="" Description="true allows a single sign-on provider on your own network or on this machine. Needed for such a provider." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="Database URL" Target="KEMLOCK_DATABASE_URL" Default="" Mode="" Description="Empty uses SQLite in /data. Or postgres://user:password@host/kemlock." Type="Variable" Display="advanced" Required="false" Mask="true"/>
 </Container>

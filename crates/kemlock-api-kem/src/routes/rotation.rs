@@ -1020,6 +1020,8 @@ where
             }
             spend(&api, &authed, gated).await?;
             let after = rotation.install(&authed.actor, request).await?;
+            // Immediately close any open Agent Access runner WebSockets for this account.
+            api.hub.revoke_user_runners(user);
             // The keys are rotated: nothing from here on can say they were not. The new security
             // stamp ended every session, this device's too, so it gets new ones.
             let tokens = other_devices(&api)

@@ -32,6 +32,7 @@ pub use jws::JwsTokenSigner;
 pub use live::LiveHub;
 pub use problem::Problem;
 pub use routes::account::{AccountServices, router as account_router};
+pub use routes::agents::{AgentsApiDoc, router as agents_router};
 pub use routes::attempts::{
     forget_second_step, forget_step_up, reserve_second_step, reserve_step_up,
 };

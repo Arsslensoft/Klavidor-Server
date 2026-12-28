@@ -13,11 +13,11 @@ mod space_fakes;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{App, Client, Reply, Req, Session, b64, register_and_sign_in_with};
-use kemlock_api_kem::testing::DpopSigner;
+use common::{App, Client, DOMAIN, Reply, Req, Session, b64, register_and_sign_in_with};
+use kemlock_api_kem::testing::{DpopSigner, ProofClaims};
 use kemlock_api_kem::{policies_router, spaces_router, with_join_guard};
 use kemlock_app::Actor;
-use kemlock_app::ports::{TwoFactor, TwoFactorMethod, TwoFactorRepo};
+use kemlock_app::ports::{Clock, DeviceRepo, TwoFactor, TwoFactorMethod, TwoFactorRepo, UserRepo};
 use kemlock_app::spaces::{
     CreateSpace, CreateSpaceInput, KeyBoxFacts, KeyBoxVerifier, NewCollection, SpacesError,
 };
@@ -589,4 +589,251 @@ async fn the_guard_leaves_everything_else_alone() {
     let list = sam.call("GET", "/kem/v1/spaces", None).await;
     assert_eq!(list.status, StatusCode::OK);
     assert_eq!(list.json().as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn join_guard_does_not_leak_membership_or_policy_to_unauthenticated_or_outsiders() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let eve = rig.person("eve@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    set_policies(&sam, space, json!({"twoStep": true})).await;
+    invite(&sam, &ana, space).await;
+
+    // P1 (unauthenticated) must receive 401 on both accept and confirm, never 403 policy error.
+    let anon = Client::new(
+        rig.router.clone(),
+        rig.app.clock.clone(),
+        DpopSigner::es256(),
+    );
+    for path in [
+        format!("/kem/v1/spaces/{space}/members/{}/accept", ana.id),
+        format!("/kem/v1/spaces/{space}/members/{}/confirm", ana.id),
+    ] {
+        let reply = anon
+            .send(
+                "POST",
+                &path,
+                Req {
+                    body: Some(json!({})),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // P2 (authenticated outsider) must NOT get policy-two-step-required for Ana.
+    let eve_confirm = confirm(&eve, &ana, space).await;
+    assert_eq!(eve_confirm.status, StatusCode::NOT_FOUND);
+    let eve_accept = eve
+        .call(
+            "POST",
+            &format!("/kem/v1/spaces/{space}/members/{}/accept", ana.id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(eve_accept.status, StatusCode::FORBIDDEN);
+    assert_ne!(
+        eve_accept.problem(),
+        "policy-two-step-required",
+        "outsider must not learn Ana's 2FA/policy state"
+    );
+
+    // Ana herself (authenticated invitee) still hits the policy check.
+    let ana_accept = accept(&ana, space).await;
+    assert_eq!(ana_accept.status, StatusCode::FORBIDDEN);
+    assert_eq!(ana_accept.problem(), "policy-two-step-required");
+}
+
+#[tokio::test]
+async fn revoked_former_member_does_not_leak_space_policy_on_accept_or_confirm() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let (space, _) = make_space(&sam).await;
+
+    invite(&sam, &ana, space).await;
+    assert_eq!(accept(&ana, space).await.status, StatusCode::OK);
+    assert_eq!(confirm(&sam, &ana, space).await.status, StatusCode::OK);
+
+    // Revoke Ana, then turn on a two-step policy (Ana has no two-step enrolled).
+    let revoked = sam
+        .call(
+            "POST",
+            &format!("/kem/v1/spaces/{space}/members/{}/revoke", ana.id),
+            None,
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.json());
+    assert_eq!(
+        set_policies(&sam, space, json!({"twoStep": true}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // A revoked former member calling accept must NOT receive the space's policy error.
+    let ana_accept = accept(&ana, space).await;
+    assert_eq!(ana_accept.status, StatusCode::CONFLICT);
+    assert_ne!(
+        ana_accept.problem(),
+        "policy-two-step-required",
+        "revoked former member must not probe space policies"
+    );
+
+    // Confirming a revoked former member must also skip the policy check.
+    let sam_confirm = confirm(&sam, &ana, space).await;
+    assert_ne!(
+        sam_confirm.problem(),
+        "policy-two-step-required",
+        "confirm on a revoked member must not hit join policy guard"
+    );
+}
+
+#[tokio::test]
+async fn join_guard_enforces_device_dpop_jkt_and_email_confirmation_before_policies() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let ben = rig.person("ben@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    assert_eq!(
+        set_policies(&sam, space, json!({"twoStep": true}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    invite(&sam, &ana, space).await;
+    invite(&sam, &ben, space).await;
+
+    // 1. Revoked device session (cleared dpop_jkt) gets 401 session-ended, NOT policy error.
+    let device_id = DeviceId(Uuid::parse_str(&ana.session.device_id).expect("device uuid"));
+    let mut device = DeviceRepo::get(&rig.app.store, device_id)
+        .await
+        .expect("read")
+        .expect("device exists");
+    device.dpop_jkt = None;
+    DeviceRepo::upsert(&rig.app.store, &device)
+        .await
+        .expect("device updated");
+    let revoked_session = accept(&ana, space).await;
+    assert_eq!(revoked_session.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked_session.problem(), "session-ended");
+    assert!(revoked_session.header("dpop-nonce").is_some());
+
+    // 2. Unconfirmed email account gets 403 email-not-confirmed, NOT policy error.
+    rig.app.api.live.set_signups_verify(true);
+    let now = rig.app.clock.now();
+    UserRepo::hold_unconfirmed(
+        &rig.app.store,
+        ben.id,
+        [7u8; 32],
+        now,
+        now + time::Duration::hours(1),
+    )
+    .await
+    .expect("held unconfirmed");
+    let unconfirmed = accept(&ben, space).await;
+    assert_eq!(unconfirmed.status, StatusCode::FORBIDDEN);
+    assert_eq!(unconfirmed.problem(), "email-not-confirmed");
+    assert!(unconfirmed.header("dpop-nonce").is_some());
+}
+
+#[tokio::test]
+async fn join_guard_never_fails_open_on_missing_invalid_or_expired_dpop() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    assert_eq!(
+        set_policies(&sam, space, json!({"twoStep": true}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    invite(&sam, &ana, space).await;
+
+    let accept_path = format!("/kem/v1/spaces/{space}/members/me/accept");
+    let confirm_path = format!("/kem/v1/spaces/{space}/members/{}/confirm", ana.id);
+    let unreadable_path = "/kem/v1/spaces/nope/members/me/accept";
+
+    // Missing Authorization header must return 401 directly (even on unreadable join path).
+    for path in [&accept_path[..], &confirm_path[..], unreadable_path] {
+        let reply = ana
+            .client
+            .send(
+                "POST",
+                path,
+                Req {
+                    body: Some(json!({})),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(reply.header("dpop-nonce").is_some(), "{path}");
+    }
+
+    // Missing DPoP proof header with a valid access token must return 401.
+    let no_proof = ana
+        .client
+        .once(
+            "POST",
+            &accept_path,
+            &Req {
+                access_token: Some(ana.session.access_token.as_str()),
+                no_proof: true,
+                body: Some(json!({})),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(no_proof.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(no_proof.problem(), "invalid-dpop-proof");
+    assert!(no_proof.header("dpop-nonce").is_some());
+
+    // Malformed DPoP proof must return 401 directly.
+    let bad_proof = ana
+        .client
+        .once(
+            "POST",
+            unreadable_path,
+            &Req {
+                access_token: Some(ana.session.access_token.as_str()),
+                proof: Some("not-a-valid-jwt".to_owned()),
+                body: Some(json!({})),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(bad_proof.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_proof.problem(), "invalid-dpop-proof");
+
+    // Expired DPoP proof (iat = now - 120) must return 401 and never fail open to the handler.
+    let expired_proof = ana.client.key.proof(&ProofClaims {
+        method: "POST",
+        htu: &format!("{DOMAIN}{accept_path}"),
+        iat: rig.app.clock.now().unix_timestamp() - 120,
+        jti: "jti-expired-join-guard",
+        access_token: Some(ana.session.access_token.as_str()),
+        nonce: ana.client.nonce().as_deref(),
+    });
+    let expired = ana
+        .client
+        .once(
+            "POST",
+            &accept_path,
+            &Req {
+                access_token: Some(ana.session.access_token.as_str()),
+                proof: Some(expired_proof),
+                body: Some(json!({})),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(expired.problem(), "invalid-dpop-proof");
+    assert!(expired.header("dpop-nonce").is_some());
 }
