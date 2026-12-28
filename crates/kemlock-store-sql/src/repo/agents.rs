@@ -538,7 +538,12 @@ async fn append_notice_in(
     txn: &DatabaseTransaction,
     notice: AgentNoticeItem,
 ) -> Result<(), StoreError> {
-    lock_runner_row_in(txn, notice.runner_id).await?;
+    // The lock also serializes the cap below. A runner revoked meanwhile keeps no notice.
+    match lock_active_runner_in(txn, notice.runner_id, notice.user).await {
+        Ok(()) => {}
+        Err(AgentError::Store(e)) => return Err(e),
+        Err(_) => return Ok(()),
+    }
     let encoded_boxes = encode_key_boxes(&notice.key_boxes)?;
     let byte_size = i64::try_from(notice.byte_size()).map_err(|_| corrupt("notice size"))?;
     let runner_id = notice.runner_id.0;
@@ -1833,7 +1838,7 @@ impl AgentRepo for SqlStore {
             let open_count = db_agent(
                 requests::Entity::find()
                     .filter(requests::Column::RunnerId.eq(request.runner_id.0))
-                    .filter(requests::Column::ReleaseBox.is_null())
+                    .filter(requests::Column::ReleasedAt.is_null())
                     .filter(requests::Column::ExpiresAt.gt(utc(now)))
                     .count(&txn)
                     .await,
@@ -1880,7 +1885,7 @@ impl AgentRepo for SqlStore {
         loop {
             let mut query = requests::Entity::find()
                 .filter(requests::Column::UserId.eq(user.0))
-                .filter(requests::Column::ReleaseBox.is_null())
+                .filter(requests::Column::ReleasedAt.is_null())
                 .filter(requests::Column::ExpiresAt.gt(utc(now)))
                 .order_by_asc(requests::Column::CreatedAt)
                 .order_by_asc(requests::Column::RequestId)
@@ -1944,7 +1949,7 @@ impl AgentRepo for SqlStore {
                     })
                     .filter(requests::Column::RequestId.eq(request_id.0))
                     .filter(requests::Column::UserId.eq(user.0))
-                    .filter(requests::Column::ReleaseBox.is_null())
+                    .filter(requests::Column::ReleasedAt.is_null())
                     .filter(requests::Column::ExpiresAt.gt(utc(now)))
                     .exec(&txn)
                     .await,
@@ -1973,6 +1978,22 @@ impl AgentRepo for SqlStore {
         finish_agent(txn, outcome).await
     }
 
+    async fn runner_owns_request(
+        &self,
+        runner_id: RunnerId,
+        request_id: AgentRequestId,
+    ) -> Result<bool, StoreError> {
+        Ok(requests::Entity::find_by_id(request_id.0)
+            .filter(requests::Column::RunnerId.eq(runner_id.0))
+            .select_only()
+            .column(requests::Column::RequestId)
+            .into_tuple::<Uuid>()
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some())
+    }
+
     async fn take_release(
         &self,
         runner_id: RunnerId,
@@ -1985,6 +2006,7 @@ impl AgentRepo for SqlStore {
         let peek: Option<(Option<OffsetDateTime>, OffsetDateTime)> =
             requests::Entity::find_by_id(request_id.0)
                 .filter(requests::Column::RunnerId.eq(runner_id.0))
+                .filter(undelivered())
                 .select_only()
                 .column(requests::Column::ReleasedAt)
                 .column(requests::Column::ExpiresAt)
@@ -2005,6 +2027,7 @@ impl AgentRepo for SqlStore {
         let outcome = async {
             let Some(row) = requests::Entity::find_by_id(request_id.0)
                 .filter(requests::Column::RunnerId.eq(runner_id.0))
+                .filter(undelivered())
                 .one(&txn)
                 .await
                 .store()?
@@ -2012,16 +2035,33 @@ impl AgentRepo for SqlStore {
                 return Ok(ReleaseFetchOutcome::NotFound);
             };
             if let Some(release_box) = row.release_box {
-                let deleted = requests::Entity::delete_many()
+                if now > row.expires_at + grace {
+                    let deleted = requests::Entity::delete_many()
+                        .filter(requests::Column::RequestId.eq(request_id.0))
+                        .exec(&txn)
+                        .await
+                        .store()?;
+                    return Ok(if deleted.rows_affected == 1 {
+                        ReleaseFetchOutcome::Expired
+                    } else {
+                        ReleaseFetchOutcome::NotFound
+                    });
+                }
+                // Erase the box on read and keep the ids for the runner's results.
+                let kept_until = now + Duration::seconds(DELIVERED_REQUEST_RETENTION_SECS);
+                let delivered = requests::Entity::update_many()
+                    .set(requests::ActiveModel {
+                        release_box: Set(None),
+                        expires_at: Set(utc(kept_until)),
+                        ..Default::default()
+                    })
                     .filter(requests::Column::RequestId.eq(request_id.0))
+                    .filter(requests::Column::ReleaseBox.is_not_null())
                     .exec(&txn)
                     .await
                     .store()?;
-                if deleted.rows_affected != 1 {
+                if delivered.rows_affected != 1 {
                     return Ok(ReleaseFetchOutcome::NotFound);
-                }
-                if now > row.expires_at + grace {
-                    return Ok(ReleaseFetchOutcome::Expired);
                 }
                 return Ok(ReleaseFetchOutcome::Released(release_box));
             }
@@ -2048,9 +2088,12 @@ impl AgentRepo for SqlStore {
     ) -> Result<bool, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
+            // The runner first, then its request, as `create_request` and `revoke_runner` do.
+            lock_runner_row_in(&txn, runner_id).await?;
             let deleted = requests::Entity::delete_many()
                 .filter(requests::Column::RequestId.eq(request_id.0))
                 .filter(requests::Column::RunnerId.eq(runner_id.0))
+                .filter(undelivered())
                 .exec(&txn)
                 .await
                 .store()?;

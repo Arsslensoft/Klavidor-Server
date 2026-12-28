@@ -756,7 +756,7 @@ impl AgentRepo for MemoryAgentRepo {
             .requests
             .values()
             .filter(|r| {
-                r.runner_id == request.runner_id && r.release_box.is_none() && r.expires_at > now
+                r.runner_id == request.runner_id && r.released_at.is_none() && r.expires_at > now
             })
             .count();
         if open_count >= MAX_OPEN_REQUESTS_PER_RUNNER {
@@ -786,7 +786,7 @@ impl AgentRepo for MemoryAgentRepo {
         let mut out: Vec<ApproverPendingRequest> = inner
             .requests
             .values()
-            .filter(|r| r.user == user && r.release_box.is_none() && r.expires_at > now)
+            .filter(|r| r.user == user && r.released_at.is_none() && r.expires_at > now)
             .filter_map(|r| {
                 let kb = r
                     .key_boxes
@@ -821,7 +821,7 @@ impl AgentRepo for MemoryAgentRepo {
                 "request not open (answered, cancelled, or expired)",
             ));
         };
-        if req.user != user || req.release_box.is_some() || req.expires_at <= now {
+        if req.user != user || req.released_at.is_some() || req.expires_at <= now {
             return Err(AgentError::Conflict(
                 "request not open (answered, cancelled, or expired)",
             ));
@@ -835,6 +835,18 @@ impl AgentRepo for MemoryAgentRepo {
         Ok(runner_id)
     }
 
+    async fn runner_owns_request(
+        &self,
+        runner_id: RunnerId,
+        request_id: AgentRequestId,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .requests
+            .get(&request_id)
+            .is_some_and(|r| r.runner_id == runner_id))
+    }
+
     async fn take_release(
         &self,
         runner_id: RunnerId,
@@ -843,20 +855,21 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<ReleaseFetchOutcome, StoreError> {
         let mut inner = self.lock();
         let grace = Duration::seconds(RELEASE_TRANSIT_GRACE_SECS);
-        let Some(req) = inner.requests.get(&request_id) else {
+        let Some(req) = inner.requests.get_mut(&request_id) else {
             return Ok(ReleaseFetchOutcome::NotFound);
         };
-        if req.runner_id != runner_id {
+        if req.runner_id != runner_id || (req.released_at.is_some() && req.release_box.is_none()) {
             return Ok(ReleaseFetchOutcome::NotFound);
         }
         if req.release_box.is_some() {
-            let expired = now > req.expires_at + grace;
-            let removed = inner.requests.remove(&request_id);
-            if expired {
+            if now > req.expires_at + grace {
+                inner.requests.remove(&request_id);
                 return Ok(ReleaseFetchOutcome::Expired);
             }
-            return Ok(removed
-                .and_then(|r| r.release_box)
+            req.expires_at = now + Duration::seconds(DELIVERED_REQUEST_RETENTION_SECS);
+            return Ok(req
+                .release_box
+                .take()
                 .map_or(ReleaseFetchOutcome::NotFound, ReleaseFetchOutcome::Released));
         }
         if now > req.expires_at {
@@ -874,10 +887,9 @@ impl AgentRepo for MemoryAgentRepo {
         _now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let mut inner = self.lock();
-        let existed = inner
-            .requests
-            .get(&request_id)
-            .is_some_and(|r| r.runner_id == runner_id);
+        let existed = inner.requests.get(&request_id).is_some_and(|r| {
+            r.runner_id == runner_id && (r.released_at.is_none() || r.release_box.is_some())
+        });
         if existed {
             inner.requests.remove(&request_id);
             push_bounded_notice(&mut inner, notice);
@@ -887,7 +899,13 @@ impl AgentRepo for MemoryAgentRepo {
 
     async fn append_notice(&self, notice: AgentNoticeItem) -> Result<(), StoreError> {
         let mut inner = self.lock();
-        push_bounded_notice(&mut inner, notice);
+        if inner
+            .runners
+            .get(&notice.runner_id)
+            .is_some_and(|r| r.user == notice.user && !r.revoked)
+        {
+            push_bounded_notice(&mut inner, notice);
+        }
         Ok(())
     }
 

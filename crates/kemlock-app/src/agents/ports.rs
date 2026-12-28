@@ -357,6 +357,13 @@ pub trait AgentRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<RunnerId, AgentError>> + Send;
 
+    /// Whether `request_id` is a request of `runner_id`: open, released, or already delivered.
+    fn runner_owns_request(
+        &self,
+        runner_id: RunnerId,
+        request_id: AgentRequestId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// Runner fetches release status (`Pending`, `Expired`, `Released(bytes)` atomically deleted on
     /// read, or `NotFound`).
     fn take_release(
@@ -378,6 +385,7 @@ pub trait AgentRepo: Send + Sync {
 
     // ---- Bounded runner-to-phone notice inbox ----
 
+    /// Keeps `notice`, unless its runner has been revoked.
     fn append_notice(
         &self,
         notice: AgentNoticeItem,

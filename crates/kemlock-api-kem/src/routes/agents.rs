@@ -53,9 +53,10 @@ use kemlock_domain::agents::{
     AgentRequestUploadFrame, ApproverBinding, CONTROL_BOX_LEN, ENROLL_PHONE_TTL_SECS, FrameError,
     LEASE_WAKE_WINDOW_SECS, MAX_APPROVER_SET_BOX_LEN, MAX_MANIFEST_BOX_LEN, MAX_NOTICES_PAGE_LIMIT,
     MAX_PENDING_REQUESTS_PAGE_LIMIT, MAX_REQUEST_TTL_SECS, MAX_REQUESTS_PER_HOUR_PER_RUNNER,
-    PairedRunner, PairingSlot, PendingAgentRequest, QR_EXTEND_TTL_SECS, QR_MAX_TOTAL_TTL_SECS,
-    QR_SCAN_TTL_SECS, RELEASE_BOX_LEN, RUNNER_ACCESS_TTL_SECS, RunnerApproverUpdate,
-    RunnerControlItem, RunnerManifest, SAS_TTL_SECS, SasPairingSlot, StagedRunnerTokens,
+    MAX_RESULTS_PER_HOUR_PER_RUNNER, PairedRunner, PairingSlot, PendingAgentRequest,
+    QR_EXTEND_TTL_SECS, QR_MAX_TOTAL_TTL_SECS, QR_SCAN_TTL_SECS, RELEASE_BOX_LEN,
+    RUNNER_ACCESS_TTL_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SAS_TTL_SECS,
+    SasPairingSlot, StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use serde::de::DeserializeOwned;
@@ -96,6 +97,8 @@ struct AgentLimits {
     request_hour: Limiter,
     /// 60 cancels/hour per runner (`POST /kem/v1/agents/runner/requests/{id}/cancel`).
     cancel_hour: Limiter,
+    /// 120 results/hour per runner (`POST /kem/v1/agents/runner/requests/{id}/result`).
+    result_hour: Limiter,
     /// 1 lease-wake/hour per runner (`POST /kem/v1/agents/runner/lease-wake`).
     lease_wake: Limiter,
     /// Unauthenticated pairing polling/commits per IP: flat 60/min (no exponential backoff on
@@ -110,6 +113,7 @@ impl Default for AgentLimits {
         AgentLimits {
             request_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
             cancel_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
+            result_hour: Limiter::new(MAX_RESULTS_PER_HOUR_PER_RUNNER, 3_600),
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
@@ -3184,6 +3188,19 @@ where
     let request_id = AgentRequestId(parse_uuid_param("requestId", &request_id_raw)?);
     let frame = AgentNoticeUploadFrame::decode(&body.0).map_err(frame_problem)?;
     let now = env.api.crypto.now();
+    let limiter_key = format!("runner:{}", runner.runner_id.0);
+    env.limits
+        .result_hour
+        .flat(&limiter_key, now.unix_timestamp())
+        .map_err(rate_limited)?;
+    let owned = env
+        .agents
+        .runner_owns_request(runner.runner_id, request_id)
+        .await
+        .map_err(AppError::from)?;
+    if !owned {
+        return Err(Problem::not_found());
+    }
     let notice = AgentNoticeItem {
         notice_id: NoticeId::random(),
         user: runner.user,
@@ -4003,7 +4020,9 @@ fn doc_runner_cancel_request() {}
     request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "Binary AgentNoticeUploadFrame (result or human_required)"),
     responses(
         (status = 204, description = "Notice stored in bounded FIFO inbox"),
+        (status = 404, description = "No such request of this runner", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "Replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Hourly limit (120/hr) exceeded", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
