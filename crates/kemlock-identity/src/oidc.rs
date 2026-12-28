@@ -44,6 +44,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a DNS lookup for an OIDC endpoint may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a refusal says when `KEMLOCK_SSO_ALLOW_PRIVATE` is all that would have allowed it.
+const PRIVATE_HINT: &str =
+    "set KEMLOCK_SSO_ALLOW_PRIVATE=true for a provider on a private or local network";
+
 /// Whether `ip` is in AWS EC2's IPv6 instance metadata prefix (`fd00:ec2::/32`).
 fn is_aws_imds_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
@@ -220,6 +224,32 @@ fn is_localhost_domain(domain: &str) -> bool {
     lower == "localhost" || lower.ends_with(".localhost")
 }
 
+/// Refuses an address literal the policy doesn't allow.
+fn check_literal_ip(ip: IpAddr, allow_private: bool) -> Result<(), String> {
+    if is_allowed_ip(ip, allow_private) {
+        return Ok(());
+    }
+    if !allow_private && is_allowed_ip(ip, true) {
+        return Err(format!(
+            "OIDC endpoint IP {ip} is a private address: {PRIVATE_HINT}"
+        ));
+    }
+    Err(format!("OIDC endpoint IP {ip} is not allowed"))
+}
+
+/// Why a host that resolved to `addrs` is refused, `None` when every address is allowed.
+fn refused_resolution(addrs: &[SocketAddr], allow_private: bool) -> Option<String> {
+    if addrs.iter().all(|a| is_allowed_ip(a.ip(), allow_private)) {
+        return None;
+    }
+    if !allow_private && addrs.iter().all(|a| is_allowed_ip(a.ip(), true)) {
+        return Some(format!(
+            "OIDC host resolved to a private address: {PRIVATE_HINT}"
+        ));
+    }
+    Some("OIDC endpoint resolved to a disallowed address".to_owned())
+}
+
 /// Validates an outbound OIDC request URL (discovery, `jwks_uri`, `token_endpoint`).
 pub(crate) fn validate_outbound_url(raw: &str, allow_private: bool) -> Result<(), String> {
     let url = Url::parse(raw).map_err(|_| "invalid OIDC endpoint URL".to_owned())?;
@@ -232,21 +262,18 @@ pub(crate) fn validate_outbound_url(raw: &str, allow_private: bool) -> Result<()
     match url.scheme() {
         "https" => {}
         "http" if allow_private && is_loopback_host(&host) => {}
+        "http" if is_loopback_host(&host) => {
+            return Err(format!(
+                "OIDC endpoint URL is on this machine: {PRIVATE_HINT}"
+            ));
+        }
         _ => {
             return Err("OIDC endpoint URL must use https://".to_owned());
         }
     }
     match host {
-        Host::Ipv4(v4) => {
-            if !is_allowed_ip(IpAddr::V4(v4), allow_private) {
-                return Err(format!("OIDC endpoint IP {v4} is not allowed"));
-            }
-        }
-        Host::Ipv6(v6) => {
-            if !is_allowed_ip(IpAddr::V6(v6), allow_private) {
-                return Err(format!("OIDC endpoint IP {v6} is not allowed"));
-            }
-        }
+        Host::Ipv4(v4) => check_literal_ip(IpAddr::V4(v4), allow_private)?,
+        Host::Ipv6(v6) => check_literal_ip(IpAddr::V6(v6), allow_private)?,
         Host::Domain(domain) => {
             if domain.is_empty() {
                 return Err("OIDC endpoint URL must name a host".to_owned());
@@ -293,12 +320,9 @@ impl reqwest::dns::Resolve for OidcDnsResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            if addrs.iter().any(|a| !is_allowed_ip(a.ip(), allow_private)) {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "OIDC endpoint resolved to a disallowed address",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
+            if let Some(why) = refused_resolution(&addrs, allow_private) {
+                let refused = io::Error::new(io::ErrorKind::PermissionDenied, why);
+                return Err(Box::new(refused) as Box<dyn std::error::Error + Send + Sync>);
             }
             let boxed: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(boxed)
@@ -770,7 +794,31 @@ mod tests {
             .authorization_url(&cfg, &req)
             .await
             .expect_err("loopback must be blocked when allow_private=false");
-        assert!(matches!(err, SsoError::Provider(_)), "{err:?}");
+        assert!(
+            matches!(&err, SsoError::Provider(msg) if msg.contains("KEMLOCK_SSO_ALLOW_PRIVATE")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_private_address_names_the_setting() {
+        let addr = |s: &str| SocketAddr::new(ip(s), 0);
+        for private in ["192.168.1.10", "127.0.0.1", "fd12:3456:789a::1"] {
+            let why = refused_resolution(&[addr(private)], false).expect("refused");
+            assert!(why.contains("KEMLOCK_SSO_ALLOW_PRIVATE"), "{why}");
+            assert_eq!(refused_resolution(&[addr(private)], true), None);
+            let why = check_literal_ip(ip(private), false).expect_err("refused");
+            assert!(why.contains("KEMLOCK_SSO_ALLOW_PRIVATE"), "{why}");
+        }
+        // The setting would not help with these, alone or beside a private address.
+        for addrs in [
+            vec![addr("169.254.169.254")],
+            vec![addr("10.0.0.1"), addr("169.254.169.254")],
+        ] {
+            let why = refused_resolution(&addrs, false).expect("refused");
+            assert!(!why.contains("KEMLOCK_SSO_ALLOW_PRIVATE"), "{why}");
+        }
+        assert_eq!(refused_resolution(&[addr("93.184.216.34")], false), None);
     }
 
     #[tokio::test]
