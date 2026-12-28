@@ -89,7 +89,9 @@ async fn listen_loop(
         match listening.recv().await {
             Ok(Some(payload)) => match payload.parse::<FanoutEvent>() {
                 Ok(event) => sink.event(event),
-                Err(_) => tracing::warn!("ignored a nudge with a payload that names no known event"),
+                Err(_) => {
+                    tracing::warn!("ignored a nudge with a payload that names no known event")
+                }
             },
             Ok(None) => {
                 tracing::warn!("the LISTEN connection was lost and re-made; nudging every socket");

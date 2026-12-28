@@ -257,3 +257,9 @@ test-vectors/send-v2.json:generic-api-key:65
 test-vectors/send-v2.json:generic-api-key:68
 test-vectors/send-v2.json:generic-api-key:73
 test-vectors/send-v2.json:generic-api-key:78
+
+# Deterministic agent1 vectors (fixed seeds, crates/kemlock-crypto/src/bin): made-up keys and digests,
+# opening nothing real.
+test-vectors/agent1/control_and_notice.json:generic-api-key:9
+test-vectors/agent1/request_envelope.json:generic-api-key:9
+test-vectors/agent1/wysiwys_digest.json:generic-api-key:7

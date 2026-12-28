@@ -261,7 +261,8 @@ impl PhonePairInitBody {
             return Err(Error::invalid());
         }
         let body = PhonePairInitBody::decode(body_bytes)?;
-        let (approver_set, set_hash) = verify_initial_approver_set_in::<B>(&body.approver_set_signed)?;
+        let (approver_set, set_hash) =
+            verify_initial_approver_set_in::<B>(&body.approver_set_signed)?;
         if approver_set.account_id != body.account_id
             || approver_set.account_key_version != body.account_key_version
         {
@@ -310,7 +311,8 @@ impl RunnerPairCommitBody {
         }
         validate_printable_utf8(self.runner_hostname.as_bytes(), 128)?;
         validate_printable_utf8(self.os_summary.as_bytes(), 128)?;
-        let mut out = Vec::with_capacity(512 + self.runner_sig_pk.as_bytes().len() + kx1::PUBLIC_KEY_LEN);
+        let mut out =
+            Vec::with_capacity(512 + self.runner_sig_pk.as_bytes().len() + kx1::PUBLIC_KEY_LEN);
         out.push(PROTOCOL_VERSION);
         out.push(self.sig_suite.to_wire_byte());
         lp16(&mut out, self.server_origin.as_bytes())?;
@@ -346,7 +348,8 @@ impl RunnerPairCommitBody {
         if key_suite != sig_suite {
             return Err(Error::invalid());
         }
-        let runner_sig_pk = SigPublicKey::from_bytes(sig_suite, read_lp(&mut r, sig_suite.public_key_len())?)?;
+        let runner_sig_pk =
+            SigPublicKey::from_bytes(sig_suite, read_lp(&mut r, sig_suite.public_key_len())?)?;
         let kx_suite = KxSuite::from_wire_byte(r.u8()?)?;
         let runner_kx_pk = kx1::PublicKey::from_bytes(read_lp(&mut r, kx1::PUBLIC_KEY_LEN)?)?;
         let dpop_jwk_json = core::str::from_utf8(read_lp(&mut r, 2_048)?)
@@ -425,7 +428,11 @@ impl RunnerPairCommitBody {
     }
 }
 
-fn framed_pair_mac_in<B: Backend>(key: &[u8; 32], body: &[u8], sig: &[u8]) -> Result<[u8; 32], Error> {
+fn framed_pair_mac_in<B: Backend>(
+    key: &[u8; 32],
+    body: &[u8],
+    sig: &[u8],
+) -> Result<[u8; 32], Error> {
     let mut mac_in = Vec::with_capacity(8 + body.len() + sig.len());
     lp(&mut mac_in, body)?;
     lp(&mut mac_in, sig)?;
@@ -446,7 +453,9 @@ pub(crate) fn pairing_check_code_in<B: Backend>(
     phone_init_body: &[u8],
     runner_commit_body: &[u8],
 ) -> Result<String, Error> {
-    let mut buf = Vec::with_capacity(LABEL_PAIR_CHECK.len() + 8 + phone_init_body.len() + runner_commit_body.len());
+    let mut buf = Vec::with_capacity(
+        LABEL_PAIR_CHECK.len() + 8 + phone_init_body.len() + runner_commit_body.len(),
+    );
     buf.extend_from_slice(LABEL_PAIR_CHECK);
     lp(&mut buf, phone_init_body)?;
     lp(&mut buf, runner_commit_body)?;
@@ -471,7 +480,9 @@ pub(crate) fn sas_phone_commit_in<B: Backend>(
     phone_sig: &[u8],
     r_phone: &[u8; 32],
 ) -> Result<[u8; 32], Error> {
-    let mut buf = Vec::with_capacity(LABEL_PAIR_COMMIT.len() + 8 + phone_init_body.len() + phone_sig.len() + 32);
+    let mut buf = Vec::with_capacity(
+        LABEL_PAIR_COMMIT.len() + 8 + phone_init_body.len() + phone_sig.len() + 32,
+    );
     buf.extend_from_slice(LABEL_PAIR_COMMIT);
     lp(&mut buf, phone_init_body)?;
     lp(&mut buf, phone_sig)?;
@@ -488,7 +499,13 @@ pub fn sas_word_indexes(
     phone_init_body: &[u8],
     runner_commit_body: &[u8],
 ) -> Result<[u16; 7], Error> {
-    sas_word_indexes_in::<Active>(c_phone, r_phone, r_runner, phone_init_body, runner_commit_body)
+    sas_word_indexes_in::<Active>(
+        c_phone,
+        r_phone,
+        r_runner,
+        phone_init_body,
+        runner_commit_body,
+    )
 }
 
 pub(crate) fn sas_word_indexes_in<B: Backend>(
@@ -548,7 +565,9 @@ impl EnrollPhoneKeys {
         Self::derive_in::<Active>(enroll_secret)
     }
 
-    pub(crate) fn derive_in<B: Backend>(enroll_secret: &[u8; 32]) -> Result<EnrollPhoneKeys, Error> {
+    pub(crate) fn derive_in<B: Backend>(
+        enroll_secret: &[u8; 32],
+    ) -> Result<EnrollPhoneKeys, Error> {
         let mut id_in = Vec::with_capacity(LABEL_ENROLL_ID.len() + 32);
         id_in.extend_from_slice(LABEL_ENROLL_ID);
         id_in.extend_from_slice(enroll_secret);
@@ -569,7 +588,8 @@ pub fn approver_pk_hash(entry: &ApproverEntry) -> Result<[u8; 32], Error> {
 }
 
 pub(crate) fn approver_pk_hash_in<B: Backend>(entry: &ApproverEntry) -> Result<[u8; 32], Error> {
-    let mut buf = Vec::with_capacity(128 + entry.approver_sig_pk.as_bytes().len() * 2 + kx1::PUBLIC_KEY_LEN);
+    let mut buf =
+        Vec::with_capacity(128 + entry.approver_sig_pk.as_bytes().len() * 2 + kx1::PUBLIC_KEY_LEN);
     buf.extend_from_slice(LABEL_APPROVER_HASH);
     buf.extend_from_slice(&entry.approver_id);
     buf.extend_from_slice(&entry.device_id);
@@ -661,7 +681,8 @@ mod tests {
 
         let runner_id = [0x11u8; 16];
         let account_id = [0x22u8; 16];
-        let r_hash = runner_pk_hash(&runner_id, &runner_sig_pk, &runner_kx_pk, "jkt_thumb").expect("hash");
+        let r_hash =
+            runner_pk_hash(&runner_id, &runner_sig_pk, &runner_kx_pk, "jkt_thumb").expect("hash");
 
         let entry = ApproverEntry {
             approver_id: [0x33u8; 16],
@@ -702,7 +723,9 @@ mod tests {
             issued_at: 1_800_000_000,
             expires_at: 1_800_000_120,
         };
-        let (init_b, init_sig, init_mac) = init.sign_and_mac(&phone_sk, &keys.k_pair_phone).expect("init");
+        let (init_b, init_sig, init_mac) = init
+            .sign_and_mac(&phone_sk, &keys.k_pair_phone)
+            .expect("init");
         let (dec_init, dec_aset, _) =
             PhonePairInitBody::verify_with_mac(&init_b, &init_sig, &init_mac, &keys.k_pair_phone)
                 .expect("verify init");
@@ -724,7 +747,9 @@ mod tests {
             phone_binding_hash: Active::sha256(&init_b),
             issued_at: 1_800_000_010,
         };
-        let (com_b, com_sig, com_mac) = commit.sign_and_mac(&runner_sk, &keys.k_pair_runner).expect("commit");
+        let (com_b, com_sig, com_mac) = commit
+            .sign_and_mac(&runner_sk, &keys.k_pair_runner)
+            .expect("commit");
         let dec_com =
             RunnerPairCommitBody::verify_with_mac(&com_b, &com_sig, &com_mac, &keys.k_pair_runner)
                 .expect("verify commit");
@@ -738,15 +763,17 @@ mod tests {
         let r_phone = [0xAAu8; 32];
         let r_runner = [0xBBu8; 32];
         let c_phone = sas_phone_commit(&init_b, &init_sig, &r_phone).expect("c_phone");
-        let words = sas_word_indexes(&c_phone, &r_phone, &r_runner, &init_b, &com_b).expect("words");
+        let words =
+            sas_word_indexes(&c_phone, &r_phone, &r_runner, &init_b, &com_b).expect("words");
         assert!(words.iter().all(|&w| w < 7776));
 
         // Phone-to-phone enrollment
         let ek = EnrollPhoneKeys::derive(&[0x77u8; 32]).expect("ek");
         let pk_hash = approver_pk_hash(&entry).expect("pk_hash");
-        let (eb, esig, emac) = sign_enroll_candidate(&entry, &phone_sk, &ek.k_enroll).expect("enroll sign");
-        let verified_entry =
-            verify_enroll_candidate(&eb, &esig, &emac, &ek.k_enroll, &pk_hash).expect("enroll verify");
+        let (eb, esig, emac) =
+            sign_enroll_candidate(&entry, &phone_sk, &ek.k_enroll).expect("enroll sign");
+        let verified_entry = verify_enroll_candidate(&eb, &esig, &emac, &ek.k_enroll, &pk_hash)
+            .expect("enroll verify");
         assert_eq!(verified_entry, entry);
     }
 }

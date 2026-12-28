@@ -344,7 +344,12 @@ pub struct AgentNoticeItem {
 impl AgentNoticeItem {
     /// Total ciphertext bytes counted against the 4 MiB per-runner notice inbox budget.
     pub fn byte_size(&self) -> usize {
-        self.body_ct.len() + self.key_boxes.iter().map(|b| 16 + b.key_box.len()).sum::<usize>()
+        self.body_ct.len()
+            + self
+                .key_boxes
+                .iter()
+                .map(|b| 16 + b.key_box.len())
+                .sum::<usize>()
     }
 }
 
@@ -666,7 +671,10 @@ mod tests {
         // Trailing byte rejected.
         let mut extra = encoded.clone();
         extra.push(0);
-        assert_eq!(AgentRequestUploadFrame::decode(&extra), Err(FrameError::Length));
+        assert_eq!(
+            AgentRequestUploadFrame::decode(&extra),
+            Err(FrameError::Length)
+        );
 
         // Wrong version rejected.
         let mut bad_ver = encoded;

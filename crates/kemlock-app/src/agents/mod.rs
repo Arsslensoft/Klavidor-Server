@@ -44,7 +44,9 @@ pub fn verify_approver_device_pop(
     let msg = approver_device_pop_message(account_id, device_id, approver_id, dpop_jkt);
     approver_sig_pk
         .verify(sig_ctx::AGENT_ENROLL_PHONE, &msg, signature)
-        .map_err(|_| AgentError::Invalid("approver device proof-of-possession signature is invalid"))
+        .map_err(|_| {
+            AgentError::Invalid("approver device proof-of-possession signature is invalid")
+        })
 }
 
 /// Returns `true` when `token` carries the `agent-runner` access token prefix.
@@ -74,7 +76,10 @@ pub fn generate_runner_tokens<P: Platform>(platform: &P) -> GeneratedRunnerToken
     let mut refresh_raw = [0u8; 32];
     platform.fill(&mut access_raw);
     platform.fill(&mut refresh_raw);
-    let access_token = format!("{RUNNER_ACCESS_TOKEN_PREFIX}{}", b64url::encode(&access_raw));
+    let access_token = format!(
+        "{RUNNER_ACCESS_TOKEN_PREFIX}{}",
+        b64url::encode(&access_raw)
+    );
     let refresh_token = format!(
         "{RUNNER_REFRESH_TOKEN_PREFIX}{}",
         b64url::encode(&refresh_raw)

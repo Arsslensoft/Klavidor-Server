@@ -15,9 +15,9 @@ use super::{SendOutcome, webpush};
 use kemlock_app::push::{Nudge, PushKeys, check_unifiedpush_endpoint};
 use kemlock_domain::UserId;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(test)]
 use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -338,7 +338,11 @@ impl UnifiedPushSender {
 
     /// Sends a silent background UnifiedPush wake when an Agent Access request is cancelled or a
     /// 7-day lease wake is requested (`Urgency: normal`, `TTL: 300`, empty body).
-    pub async fn send_agent_cancel_for(&self, account: UserId, endpoints: &[String]) -> SendOutcome {
+    pub async fn send_agent_cancel_for(
+        &self,
+        account: UserId,
+        endpoints: &[String],
+    ) -> SendOutcome {
         self.send_agent_empty(account, endpoints, "normal", "300".to_owned(), false)
             .await
     }

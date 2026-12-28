@@ -301,7 +301,11 @@ pub(crate) fn verify_next_approver_set_in<B: Backend>(
     }
     if next.account_id != current.account_id
         || next.account_key_version != current.account_key_version
-        || next.approver_epoch != current.approver_epoch.checked_add(1).ok_or_else(Error::invalid)?
+        || next.approver_epoch
+            != current
+                .approver_epoch
+                .checked_add(1)
+                .ok_or_else(Error::invalid)?
         || &next.prev_approver_set_hash != current_hash
     {
         return Err(Error::invalid());
@@ -520,10 +524,7 @@ impl AgentVaultEnvelope {
     }
 
     /// Verifies an `"agent-vault-state"` signed envelope against an active enrolled phone in `approvers`.
-    pub fn verify(
-        approvers: &ApproverSetBody,
-        signed: &[u8],
-    ) -> Result<AgentVaultEnvelope, Error> {
+    pub fn verify(approvers: &ApproverSetBody, signed: &[u8]) -> Result<AgentVaultEnvelope, Error> {
         Self::verify_in::<Active>(approvers, signed)
     }
 
@@ -539,7 +540,11 @@ impl AgentVaultEnvelope {
         let signer = approvers
             .find_active(&env.approver_id)
             .ok_or_else(Error::invalid)?;
-        verify_signed_envelope_in::<B>(&signer.approver_sig_pk, sig_ctx::AGENT_VAULT_STATE, signed)?;
+        verify_signed_envelope_in::<B>(
+            &signer.approver_sig_pk,
+            sig_ctx::AGENT_VAULT_STATE,
+            signed,
+        )?;
         Ok(env)
     }
 }
@@ -632,7 +637,8 @@ impl CapabilityManifestBody {
             return Err(Error::invalid());
         }
         let body = self.encode()?;
-        let signed = encode_signed_envelope_in::<B>(approver_sig_key, sig_ctx::AGENT_MANIFEST, &body)?;
+        let signed =
+            encode_signed_envelope_in::<B>(approver_sig_key, sig_ctx::AGENT_MANIFEST, &body)?;
         if signed.len() + sealed_box::OVERHEAD > MAX_MANIFEST_BOX_LEN {
             return Err(Error::invalid());
         }
@@ -695,9 +701,14 @@ mod tests {
     use super::*;
     use crate::sig2;
 
-    fn make_phone(id_byte: u8, label: &str) -> (ApproverEntry, SigSigningKey, SigSigningKey, kx1::PrivateKey) {
+    fn make_phone(
+        id_byte: u8,
+        label: &str,
+    ) -> (ApproverEntry, SigSigningKey, SigSigningKey, kx1::PrivateKey) {
         let approver_sk = SigSigningKey::Sig2(sig2::SigningKey::from_bytes(&[id_byte; 64]));
-        let lease_sk = SigSigningKey::Sig2(sig2::SigningKey::from_bytes(&[id_byte.wrapping_add(100); 64]));
+        let lease_sk = SigSigningKey::Sig2(sig2::SigningKey::from_bytes(
+            &[id_byte.wrapping_add(100); 64],
+        ));
         let kx_sk = kx1::PrivateKey::from_bytes(&[id_byte.wrapping_add(50); 96]);
         let entry = ApproverEntry {
             approver_id: [id_byte; 16],
@@ -826,7 +837,10 @@ mod tests {
             inner_json: br#"{"handle":"github-release"}"#.to_vec(),
         };
         let signed_env = env.sign(&p1_sk).expect("sign env");
-        assert_eq!(AgentVaultEnvelope::verify(&set1, &signed_env).expect("verify"), env);
+        assert_eq!(
+            AgentVaultEnvelope::verify(&set1, &signed_env).expect("verify"),
+            env
+        );
 
         let rogue_sk = SigSigningKey::Sig2(sig2::SigningKey::from_bytes(&[99u8; 64]));
         let forged = env.sign(&rogue_sk).expect("sign rogue");
@@ -845,10 +859,14 @@ mod tests {
             issued_at: 1_800_000_010,
             manifest_json: br#"{"agents":[{"slug":"release-bot"}]}"#.to_vec(),
         };
-        let mbox = manifest.seal_box(&p1_sk, &runner_kx_pk).expect("seal manifest");
+        let mbox = manifest
+            .seal_box(&p1_sk, &runner_kx_pk)
+            .expect("seal manifest");
         let opened = CapabilityManifestBody::open_box(&runner_kx_sk, &set1, &runner_id, 1, &mbox)
             .expect("open manifest");
         assert_eq!(opened, manifest);
-        assert!(CapabilityManifestBody::open_box(&runner_kx_sk, &set1, &runner_id, 2, &mbox).is_err());
+        assert!(
+            CapabilityManifestBody::open_box(&runner_kx_sk, &set1, &runner_id, 2, &mbox).is_err()
+        );
     }
 }

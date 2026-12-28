@@ -2,8 +2,8 @@
 
 use crate::convert::{corrupt, from_i64, to_i64};
 use kemlock_app::ports::StoreError;
-use kemlock_domain::agents::{ApproverKeyBox, KEY_BOX_LEN, MAX_APPROVERS};
 use kemlock_domain::ApproverId;
+use kemlock_domain::agents::{ApproverKeyBox, KEY_BOX_LEN, MAX_APPROVERS};
 
 pub(crate) fn array32(bytes: &[u8], what: &str) -> Result<[u8; 32], StoreError> {
     bytes.try_into().map_err(|_| corrupt(what))

@@ -517,17 +517,21 @@ pub fn spawn_all(
     ));
 
     let (s, e, h) = (store.clone(), env.clone(), holder.clone());
-    handles.push(spawn_every(FIRST_RUN_AFTER, PURGE_AGENTS_EVERY, move || {
-        let (s, e, h) = (s.clone(), e.clone(), h.clone());
-        async move {
-            let outcome = purge_agents_once(&s, &e, &h).await;
-            report(
-                "agent ephemeral purge",
-                outcome,
-                "purged expired agent slots and requests",
-            );
-        }
-    }));
+    handles.push(spawn_every(
+        FIRST_RUN_AFTER,
+        PURGE_AGENTS_EVERY,
+        move || {
+            let (s, e, h) = (s.clone(), e.clone(), h.clone());
+            async move {
+                let outcome = purge_agents_once(&s, &e, &h).await;
+                report(
+                    "agent ephemeral purge",
+                    outcome,
+                    "purged expired agent slots and requests",
+                );
+            }
+        },
+    ));
 
     let (s, f, h) = (store.clone(), files, holder);
     handles.push(spawn_every(FIRST_RUN_AFTER, PURGE_FILES_EVERY, move || {

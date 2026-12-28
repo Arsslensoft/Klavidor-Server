@@ -240,7 +240,8 @@ pub fn generate_all() -> Result<Vec<(&'static str, Value)>, Error> {
         let enroll_secret = [0x66u8; 32];
         let ek = EnrollPhoneKeys::derive_in::<B>(&enroll_secret)?;
         let p2_hash = approver_pk_hash_in::<B>(&p2_entry)?;
-        let (p2_eb, p2_esig, p2_emac) = sign_enroll_candidate_in::<B>(&p2_entry, &p2_sk, &ek.k_enroll)?;
+        let (p2_eb, p2_esig, p2_emac) =
+            sign_enroll_candidate_in::<B>(&p2_entry, &p2_sk, &ek.k_enroll)?;
         let enroll_doc = json!({
             "format": "agent1/enroll-phone",
             "version": 1,
@@ -265,17 +266,26 @@ pub fn generate_all() -> Result<Vec<(&'static str, Value)>, Error> {
             &[
                 ("X-Custom".into(), "  val ".into()),
                 ("Authorization".into(), "Bearer ignored".into()),
-                ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
             ],
             Some("authorization"),
             b"amount=4200&charge=ch_123",
         )?;
-        let prof_d = wysiwys_profile_run_digest(&[0xAAu8; 32], br#"{"tag":"latest"}"#, "/work", &[0xBBu8; 32])?;
+        let prof_d = wysiwys_profile_run_digest(
+            &[0xAAu8; 32],
+            br#"{"tag":"latest"}"#,
+            "/work",
+            &[0xBBu8; 32],
+        )?;
         let totp_d = wysiwys_totp_digest(&request_id, "GitHub.com")?;
         let pk_d = wysiwys_passkey_digest("https://github.com", "github.com", b"chal-123")?;
         let ssh_d = wysiwys_ssh_digest(b"ssh-ed25519-hostkey", b"sess-id", "git", "ssh-ed25519")?;
         let git_d = wysiwys_git_sign_digest("commit", b"tree abc\n\nrelease v2.1.0\n")?;
-        let mtls_d = wysiwys_mtls_digest("Proxmox.LAN", b"leaf-der-bytes", 0x0807, b"transcript-hash")?;
+        let mtls_d =
+            wysiwys_mtls_digest("Proxmox.LAN", b"leaf-der-bytes", 0x0807, b"transcript-hash")?;
         let pin_d = wysiwys_profile_pin_digest(&[0xCCu8; 32], &[0u8; 32]);
         let wysiwys_doc = json!({
             "format": "agent1/wysiwys-digest",
@@ -348,8 +358,14 @@ pub fn generate_all() -> Result<Vec<(&'static str, Value)>, Error> {
             profile_or_policy_hash: [0u8; 32],
             action_digest: http_d,
             summary_fields: vec![
-                SummaryField { key: "method".into(), value: "POST".into() },
-                SummaryField { key: "amount".into(), value: "4200".into() },
+                SummaryField {
+                    key: "method".into(),
+                    value: "POST".into(),
+                },
+                SummaryField {
+                    key: "amount".into(),
+                    value: "4200".into(),
+                },
             ],
             requested_duration_sec: 0,
             one_time_kx_suite: KxSuite::Kx1,

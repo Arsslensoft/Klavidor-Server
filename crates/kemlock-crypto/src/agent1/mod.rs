@@ -396,7 +396,11 @@ mod tests {
 
     #[test]
     fn padding_round_trips_and_rejects_nonzero_trailing_bytes() {
-        for bucket in [CONTROL_BUCKET_SIZE, REQUEST_BUCKET_SIZE, RELEASE_BUCKET_SIZE] {
+        for bucket in [
+            CONTROL_BUCKET_SIZE,
+            REQUEST_BUCKET_SIZE,
+            RELEASE_BUCKET_SIZE,
+        ] {
             let payload = b"hello agent1";
             let padded = pad(payload, bucket).expect("pad");
             assert_eq!(padded.len(), bucket);

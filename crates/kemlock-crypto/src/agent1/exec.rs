@@ -33,8 +33,11 @@ pub mod request_flags {
     pub const WYSIWYS_PRESENT: u8 = 1 << 2;
     pub const PARENT_REQUEST_PRESENT: u8 = 1 << 3;
     pub const INLINE_WYSIWYS_STEPUP: u8 = 1 << 4;
-    pub const KNOWN_MASK: u8 =
-        SANDBOX_VERIFIED | RAW_CDP_REQUESTED | WYSIWYS_PRESENT | PARENT_REQUEST_PRESENT | INLINE_WYSIWYS_STEPUP;
+    pub const KNOWN_MASK: u8 = SANDBOX_VERIFIED
+        | RAW_CDP_REQUESTED
+        | WYSIWYS_PRESENT
+        | PARENT_REQUEST_PRESENT
+        | INLINE_WYSIWYS_STEPUP;
 }
 
 /// Release narrowed flags bitmask (`AgentReleaseBody.narrowed_flags`, §5.4).
@@ -345,7 +348,10 @@ pub fn wysiwys_profile_run_digest(
 }
 
 /// Computes canonical `action_digest` for `0x05 totp_code` (§5.2).
-pub fn wysiwys_totp_digest(parent_request_id: &[u8; 16], sign_in_host: &str) -> Result<[u8; 32], Error> {
+pub fn wysiwys_totp_digest(
+    parent_request_id: &[u8; 16],
+    sign_in_host: &str,
+) -> Result<[u8; 32], Error> {
     let mut buf = Vec::with_capacity(64 + sign_in_host.len());
     buf.extend_from_slice(LABEL_WYSIWYS);
     buf.push(ActionKind::TotpCode as u8);
@@ -355,7 +361,11 @@ pub fn wysiwys_totp_digest(parent_request_id: &[u8; 16], sign_in_host: &str) -> 
 }
 
 /// Computes canonical `action_digest` for `0x06 passkey_assert` (§5.2).
-pub fn wysiwys_passkey_digest(origin_exact: &str, rp_id: &str, challenge: &[u8]) -> Result<[u8; 32], Error> {
+pub fn wysiwys_passkey_digest(
+    origin_exact: &str,
+    rp_id: &str,
+    challenge: &[u8],
+) -> Result<[u8; 32], Error> {
     let mut buf = Vec::with_capacity(64 + origin_exact.len() + rp_id.len() + challenge.len());
     buf.extend_from_slice(LABEL_WYSIWYS);
     buf.push(ActionKind::PasskeyAssert as u8);
@@ -372,7 +382,9 @@ pub fn wysiwys_ssh_digest(
     username: &str,
     ssh_sig_alg: &str,
 ) -> Result<[u8; 32], Error> {
-    let mut buf = Vec::with_capacity(64 + host_key_blob.len() + ssh_session_id.len() + username.len() + ssh_sig_alg.len());
+    let mut buf = Vec::with_capacity(
+        64 + host_key_blob.len() + ssh_session_id.len() + username.len() + ssh_sig_alg.len(),
+    );
     buf.extend_from_slice(LABEL_WYSIWYS);
     buf.push(ActionKind::SshLogin as u8);
     lp(&mut buf, host_key_blob)?;
@@ -383,7 +395,10 @@ pub fn wysiwys_ssh_digest(
 }
 
 /// Computes canonical `action_digest` for `0x09 git_sign` (`SSHSIG` namespace `"git"`, SHA-512, §5.2).
-pub fn wysiwys_git_sign_digest(object_type: &str, git_object_bytes: &[u8]) -> Result<[u8; 32], Error> {
+pub fn wysiwys_git_sign_digest(
+    object_type: &str,
+    git_object_bytes: &[u8],
+) -> Result<[u8; 32], Error> {
     if object_type != "commit" && object_type != "tag" {
         return Err(Error::invalid());
     }
@@ -475,8 +490,7 @@ impl AgentRequestBody {
         {
             return Err(Error::invalid());
         }
-        if self.action_kind.requires_wysiwys()
-            && (self.flags & request_flags::WYSIWYS_PRESENT == 0)
+        if self.action_kind.requires_wysiwys() && (self.flags & request_flags::WYSIWYS_PRESENT == 0)
         {
             return Err(Error::invalid());
         }
@@ -589,11 +603,13 @@ impl AgentRequestBody {
 
         let requested_duration_sec = r.u32()?;
         let one_time_kx_suite = KxSuite::from_wire_byte(r.u8()?)?;
-        let one_time_kx1_public_key = kx1::PublicKey::from_bytes(read_lp(&mut r, kx1::PUBLIC_KEY_LEN)?)?;
+        let one_time_kx1_public_key =
+            kx1::PublicKey::from_bytes(read_lp(&mut r, kx1::PUBLIC_KEY_LEN)?)?;
         let created_at = read_i64(&mut r)?;
         let expires_at = read_i64(&mut r)?;
         let agent_reason =
-            validate_printable_utf8(read_lp16(&mut r, MAX_REASON_BYTES)?, MAX_REASON_BYTES)?.to_owned();
+            validate_printable_utf8(read_lp16(&mut r, MAX_REASON_BYTES)?, MAX_REASON_BYTES)?
+                .to_owned();
         let self_reported_run_id = validate_printable_utf8(read_lp16(&mut r, 64)?, 64)?.to_owned();
         let action_payload_kind = r.u8()?;
         let action_payload_bytes = read_lp(&mut r, MAX_ACTION_PAYLOAD_BYTES)?.to_vec();
@@ -667,7 +683,8 @@ impl AgentRequestBody {
         }
         let body_bytes = self.encode()?;
         let body_hash = B::sha256(&body_bytes);
-        let signed = encode_signed_envelope_in::<B>(runner_sig, sig_ctx::AGENT_REQUEST, &body_bytes)?;
+        let signed =
+            encode_signed_envelope_in::<B>(runner_sig, sig_ctx::AGENT_REQUEST, &body_bytes)?;
         let padded = pad(&signed, REQUEST_BUCKET_SIZE)?;
         let recipients: Vec<([u8; 16], &kx1::PublicKey)> = approvers
             .active
@@ -1046,7 +1063,10 @@ impl AgentReleaseBody {
             {
                 return Err(Error::invalid());
             }
-            if matches!(body.security_class, SecurityClass::ClassB | SecurityClass::ClassC) {
+            if matches!(
+                body.security_class,
+                SecurityClass::ClassB | SecurityClass::ClassC
+            ) {
                 if now >= body.expires_at {
                     return Err(Error::invalid());
                 }
@@ -1061,15 +1081,43 @@ impl AgentReleaseBody {
             }
             let valid_combo = matches!(
                 (request.action_kind, body.security_class, body.payload_kind),
-                (ActionKind::HttpTask | ActionKind::HttpOnce, SecurityClass::ClassB, PayloadKind::HttpSecret)
-                    | (ActionKind::ProfileRun, SecurityClass::ClassB | SecurityClass::ClassC, PayloadKind::ProfileSecrets)
-                    | (ActionKind::BrowserSignIn | ActionKind::BrowserCreateLogin, SecurityClass::ClassB, PayloadKind::BrowserLogin)
-                    | (ActionKind::TotpCode, SecurityClass::ClassB, PayloadKind::TotpCode)
-                    | (ActionKind::PasskeyAssert, SecurityClass::ClassA, PayloadKind::PasskeyAssertion)
-                    | (ActionKind::SshLogin, SecurityClass::ClassA, PayloadKind::SshSignature)
-                    | (ActionKind::GitSign, SecurityClass::ClassA, PayloadKind::GitSignature)
-                    | (ActionKind::MtlsHandshake, SecurityClass::ClassA, PayloadKind::MtlsCertVerify)
-                    | (ActionKind::ProfilePin, SecurityClass::None, PayloadKind::ProfilePinAck)
+                (
+                    ActionKind::HttpTask | ActionKind::HttpOnce,
+                    SecurityClass::ClassB,
+                    PayloadKind::HttpSecret
+                ) | (
+                    ActionKind::ProfileRun,
+                    SecurityClass::ClassB | SecurityClass::ClassC,
+                    PayloadKind::ProfileSecrets
+                ) | (
+                    ActionKind::BrowserSignIn | ActionKind::BrowserCreateLogin,
+                    SecurityClass::ClassB,
+                    PayloadKind::BrowserLogin
+                ) | (
+                    ActionKind::TotpCode,
+                    SecurityClass::ClassB,
+                    PayloadKind::TotpCode
+                ) | (
+                    ActionKind::PasskeyAssert,
+                    SecurityClass::ClassA,
+                    PayloadKind::PasskeyAssertion
+                ) | (
+                    ActionKind::SshLogin,
+                    SecurityClass::ClassA,
+                    PayloadKind::SshSignature
+                ) | (
+                    ActionKind::GitSign,
+                    SecurityClass::ClassA,
+                    PayloadKind::GitSignature
+                ) | (
+                    ActionKind::MtlsHandshake,
+                    SecurityClass::ClassA,
+                    PayloadKind::MtlsCertVerify
+                ) | (
+                    ActionKind::ProfilePin,
+                    SecurityClass::None,
+                    PayloadKind::ProfilePinAck
+                )
             );
             if !valid_combo {
                 return Err(Error::invalid());
@@ -1237,8 +1285,11 @@ pub fn verify_receipt_batch(
     approver_sig_pk: &SigPublicKey,
     signed_batch: &[u8],
 ) -> Result<Vec<AuditReceiptBody>, Error> {
-    let (_suite, body_bytes) =
-        verify_signed_envelope_in::<Active>(approver_sig_pk, sig_ctx::AGENT_RECEIPT_BATCH, signed_batch)?;
+    let (_suite, body_bytes) = verify_signed_envelope_in::<Active>(
+        approver_sig_pk,
+        sig_ctx::AGENT_RECEIPT_BATCH,
+        signed_batch,
+    )?;
     let mut r = Reader::new(body_bytes);
     if r.u8()? != PROTOCOL_VERSION {
         return Err(Error::invalid());
@@ -1280,10 +1331,14 @@ pub struct AgentNoticeBody {
 
 impl AgentNoticeBody {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if self.audit_receipt_bytes.len() > 2_048 || self.extra_payload_bytes.len() > MAX_NOTICE_EXTRA_BYTES {
+        if self.audit_receipt_bytes.len() > 2_048
+            || self.extra_payload_bytes.len() > MAX_NOTICE_EXTRA_BYTES
+        {
             return Err(Error::invalid());
         }
-        let mut out = Vec::with_capacity(128 + self.audit_receipt_bytes.len() + self.extra_payload_bytes.len());
+        let mut out = Vec::with_capacity(
+            128 + self.audit_receipt_bytes.len() + self.extra_payload_bytes.len(),
+        );
         out.push(PROTOCOL_VERSION);
         out.push(self.sig_suite.to_wire_byte());
         out.extend_from_slice(&self.account_id);
@@ -1451,9 +1506,10 @@ fn control_aad(account_id: &[u8; 16], runner_id: &[u8; 16], control_id: &[u8; 16
 impl RunnerControlBody {
     fn signing_context(&self) -> Result<&'static str, Error> {
         match (self.control_kind, self.signer_key_kind) {
-            (ControlKind::AgentStop | ControlKind::LeaseRefresh, ControlSignerKey::LeaseSig | ControlSignerKey::ApproverSig) => {
-                Ok(sig_ctx::AGENT_CONTROL_LEASE)
-            }
+            (
+                ControlKind::AgentStop | ControlKind::LeaseRefresh,
+                ControlSignerKey::LeaseSig | ControlSignerKey::ApproverSig,
+            ) => Ok(sig_ctx::AGENT_CONTROL_LEASE),
             // `AgentUnpause` MUST ONLY be signed by biometric `approver_sig`!
             (ControlKind::AgentUnpause, ControlSignerKey::ApproverSig) => {
                 Ok(sig_ctx::AGENT_CONTROL_ADMIN)
@@ -1696,7 +1752,10 @@ mod tests {
             "api.stripe.com",
             443,
             "/v1/refunds",
-            &[("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+            &[(
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            )],
             Some("authorization"),
             b"amount=4200&charge=ch_123",
         )
@@ -1719,8 +1778,14 @@ mod tests {
             profile_or_policy_hash: [0u8; 32],
             action_digest: digest,
             summary_fields: vec![
-                SummaryField { key: "method".into(), value: "POST".into() },
-                SummaryField { key: "amount".into(), value: "4200".into() },
+                SummaryField {
+                    key: "method".into(),
+                    value: "POST".into(),
+                },
+                SummaryField {
+                    key: "amount".into(),
+                    value: "4200".into(),
+                },
             ],
             requested_duration_sec: 0,
             one_time_kx_suite: KxSuite::Kx1,
@@ -1821,7 +1886,10 @@ mod tests {
             &box_approve,
         )
         .expect("open approve");
-        assert_eq!(opened_app.payload_bytes.as_slice(), b"sk_live_canary_secret");
+        assert_eq!(
+            opened_app.payload_bytes.as_slice(),
+            b"sk_live_canary_secret"
+        );
 
         let opened_den = AgentReleaseBody::open_and_verify(
             ot_sk,
@@ -1958,8 +2026,10 @@ mod tests {
             prev_receipt_hash: receipt.receipt_hash().expect("rh1"),
             ..receipt.clone()
         };
-        let signed_batch = sign_receipt_batch(&p_sk, &[receipt.clone(), receipt2.clone()]).expect("batch");
-        let verified_batch = verify_receipt_batch(&aset.active[0].approver_sig_pk, &signed_batch).expect("vbatch");
+        let signed_batch =
+            sign_receipt_batch(&p_sk, &[receipt.clone(), receipt2.clone()]).expect("batch");
+        let verified_batch =
+            verify_receipt_batch(&aset.active[0].approver_sig_pk, &signed_batch).expect("vbatch");
         assert_eq!(verified_batch, vec![receipt, receipt2]);
     }
 
@@ -2020,7 +2090,10 @@ mod tests {
             action_payload_kind: 0,
             action_payload_bytes: vec![],
         };
-        assert!(req.encode().is_err(), "HttpOnce without WYSIWYS_PRESENT must fail");
+        assert!(
+            req.encode().is_err(),
+            "HttpOnce without WYSIWYS_PRESENT must fail"
+        );
 
         // Valid request with WYSIWYS_PRESENT.
         req.flags |= request_flags::WYSIWYS_PRESENT;

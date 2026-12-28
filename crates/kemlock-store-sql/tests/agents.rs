@@ -141,7 +141,10 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
         created_at: T0,
         expires_at: T0 + Duration::seconds(180),
     };
-    store.create_pairing_slot(&slot, T0).await.expect("create slot");
+    store
+        .create_pairing_slot(&slot, T0)
+        .await
+        .expect("create slot");
     store
         .commit_pairing_slot(
             pairing_id,
@@ -171,7 +174,9 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
         .expect("claim once");
     assert_eq!(claimed.access_token, "klv_ra_test");
     assert_eq!(
-        store.claim_pairing_slot(pairing_id, "jkt-runner-1", T0).await,
+        store
+            .claim_pairing_slot(pairing_id, "jkt-runner-1", T0)
+            .await,
         Err(AgentError::NotFound),
         "second claim must fail after slot deletion"
     );
@@ -203,7 +208,11 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
         .await
         .expect("cas epoch 1 -> 2");
     assert_eq!(
-        store.active_approver_devices(u.id).await.expect("devices").len(),
+        store
+            .active_approver_devices(u.id)
+            .await
+            .expect("devices")
+            .len(),
         2
     );
 
@@ -222,7 +231,10 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
 
     let target = created_ids[0];
     assert_eq!(
-        store.take_release(runner_id, target, T0).await.expect("pending"),
+        store
+            .take_release(runner_id, target, T0)
+            .await
+            .expect("pending"),
         ReleaseFetchOutcome::Pending
     );
     let release = vec![0xCC; RELEASE_BOX_LEN];
@@ -239,11 +251,17 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
     ));
     // Delete-on-read: first read returns 34,397 B, second read returns NotFound.
     assert_eq!(
-        store.take_release(runner_id, target, T0).await.expect("read release"),
+        store
+            .take_release(runner_id, target, T0)
+            .await
+            .expect("read release"),
         ReleaseFetchOutcome::Released(release)
     );
     assert_eq!(
-        store.take_release(runner_id, target, T0).await.expect("already deleted"),
+        store
+            .take_release(runner_id, target, T0)
+            .await
+            .expect("already deleted"),
         ReleaseFetchOutcome::NotFound
     );
 
@@ -278,7 +296,12 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
     assert_eq!(page1.len(), 100);
     assert!(has_more1);
     let (page2, has_more2) = store
-        .list_notices_for_approver(u.id, approver1, 100, Some(page1.last().expect("last").notice_id))
+        .list_notices_for_approver(
+            u.id,
+            approver1,
+            100,
+            Some(page1.last().expect("last").notice_id),
+        )
         .await
         .expect("list notices page 2");
     assert_eq!(page2.len(), 100);
@@ -287,11 +310,15 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
     all_listed.extend(page2);
     assert_eq!(all_listed.len(), MAX_NOTICES_PER_RUNNER);
     assert!(
-        !all_listed.iter().any(|n| Some(n.notice_id) == first_notice_id),
+        !all_listed
+            .iter()
+            .any(|n| Some(n.notice_id) == first_notice_id),
         "oldest notice must be FIFO-evicted"
     );
     assert!(
-        all_listed.iter().any(|n| Some(n.notice_id) == last_notice_id),
+        all_listed
+            .iter()
+            .any(|n| Some(n.notice_id) == last_notice_id),
         "newest notice must remain"
     );
 
@@ -334,7 +361,12 @@ async fn sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices() {
     assert_eq!(inbox.approver_updates.len(), 1);
     assert_eq!(inbox.approver_updates[0].approver_epoch, 2);
     assert_eq!(inbox.latest_manifest_seq, Some(1));
-    assert!(store.ack_control(runner_id, ctrl_id).await.expect("ack ctrl"));
+    assert!(
+        store
+            .ack_control(runner_id, ctrl_id)
+            .await
+            .expect("ack ctrl")
+    );
     assert!(
         store
             .ack_approver_update(runner_id, 2)
@@ -384,7 +416,15 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
     };
     store.create_pairing_slot(&slot, T0).await.expect("slot");
     store
-        .commit_pairing_slot(pairing_id, runner_id, "jkt-rot", vec![1], vec![2], [4; 32], T0)
+        .commit_pairing_slot(
+            pairing_id,
+            runner_id,
+            "jkt-rot",
+            vec![1],
+            vec![2],
+            [4; 32],
+            T0,
+        )
         .await
         .expect("commit");
     let runner = make_runner(sam.id, runner_id, 9);
@@ -582,7 +622,10 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
             .enabled
     );
     assert_eq!(
-        store.take_release(runner_id, req_id, T0).await.expect("purged"),
+        store
+            .take_release(runner_id, req_id, T0)
+            .await
+            .expect("purged"),
         ReleaseFetchOutcome::NotFound
     );
     assert!(
@@ -593,8 +636,20 @@ async fn account_rotation_atomically_revokes_runners_and_purges_agent_state() {
             .controls
             .is_empty()
     );
-    assert!(store.get_manifest(runner_id).await.expect("manifest").is_none());
-    assert!(store.get_sas_slot([0x88; 32], T0).await.expect("sas").is_none());
+    assert!(
+        store
+            .get_manifest(runner_id)
+            .await
+            .expect("manifest")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_sas_slot([0x88; 32], T0)
+            .await
+            .expect("sas")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -625,12 +680,7 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
         .expect("bob enable");
 
     // Helper to pair a runner into an account.
-    async fn pair_sql(
-        store: &SqlStore,
-        user: UserId,
-        approver: ApproverId,
-        seed: u8,
-    ) -> RunnerId {
+    async fn pair_sql(store: &SqlStore, user: UserId, approver: ApproverId, seed: u8) -> RunnerId {
         let runner_id = RunnerId::random();
         let pid = [seed; 32];
         store
@@ -658,7 +708,15 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
             .await
             .expect("slot");
         store
-            .commit_pairing_slot(pid, runner_id, &format!("jkt-{seed}"), vec![1], vec![2], [4; 32], T0)
+            .commit_pairing_slot(
+                pid,
+                runner_id,
+                &format!("jkt-{seed}"),
+                vec![1],
+                vec![2],
+                [4; 32],
+                T0,
+            )
             .await
             .expect("commit");
         store
@@ -794,7 +852,12 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
         .await
         .expect("update seq 6");
     assert_eq!(
-        store.get_manifest(alice_r).await.expect("get").expect("mf").manifest_seq,
+        store
+            .get_manifest(alice_r)
+            .await
+            .expect("get")
+            .expect("mf")
+            .manifest_seq,
         6
     );
 
@@ -804,7 +867,13 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
     store.create_request(bob_req, T0).await.expect("bob req");
     assert!(matches!(
         store
-            .submit_release(alice.id, alice_app, bob_req_id, vec![0xCC; RELEASE_BOX_LEN], T0)
+            .submit_release(
+                alice.id,
+                alice_app,
+                bob_req_id,
+                vec![0xCC; RELEASE_BOX_LEN],
+                T0
+            )
             .await,
         Err(AgentError::Conflict(_))
     ));
@@ -824,9 +893,23 @@ async fn cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preserv
     // 6. Idempotent revoke_runner preserves original revoked_at and blocks future push_control/put_manifest.
     let t_rev1 = T0 + Duration::seconds(10);
     let t_rev2 = T0 + Duration::seconds(999);
-    assert!(store.revoke_runner(alice.id, alice_r, t_rev1).await.expect("revoke 1"));
-    assert!(store.revoke_runner(alice.id, alice_r, t_rev2).await.expect("revoke 2"));
-    let tomb = store.runner_by_id(alice_r).await.expect("by id").expect("row");
+    assert!(
+        store
+            .revoke_runner(alice.id, alice_r, t_rev1)
+            .await
+            .expect("revoke 1")
+    );
+    assert!(
+        store
+            .revoke_runner(alice.id, alice_r, t_rev2)
+            .await
+            .expect("revoke 2")
+    );
+    let tomb = store
+        .runner_by_id(alice_r)
+        .await
+        .expect("by id")
+        .expect("row");
     assert!(tomb.revoked);
     assert_eq!(
         tomb.revoked_at.expect("revoked_at").unix_timestamp(),
@@ -869,7 +952,10 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
     let dev = DeviceId::random();
     let runner_id = RunnerId::random();
     store
-        .enable_account(&make_account_state(u.id, 1, 3), &[make_approver(u.id, approver, dev)])
+        .enable_account(
+            &make_account_state(u.id, 1, 3),
+            &[make_approver(u.id, approver, dev)],
+        )
         .await
         .expect("enable");
 
@@ -900,7 +986,15 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
         .await
         .expect("slot");
     store
-        .commit_pairing_slot(pid_setup, runner_id, "jkt-gc", vec![1], vec![2], [4; 32], T0)
+        .commit_pairing_slot(
+            pid_setup,
+            runner_id,
+            "jkt-gc",
+            vec![1],
+            vec![2],
+            [4; 32],
+            T0,
+        )
         .await
         .expect("commit");
     store
@@ -918,12 +1012,18 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
         )
         .await
         .expect("activate");
-    let _ = store.claim_pairing_slot(pid_setup, "jkt-gc", T0).await.expect("claim");
+    let _ = store
+        .claim_pairing_slot(pid_setup, "jkt-gc", T0)
+        .await
+        .expect("claim");
 
     // Seed expired enroll, pairing, SAS slots + live slots.
     let exp_enroll = [0x11; 32];
     let live_enroll = [0x12; 32];
-    for (id, exp) in [(exp_enroll, T0 + Duration::seconds(5)), (live_enroll, T0 + Duration::seconds(300))] {
+    for (id, exp) in [
+        (exp_enroll, T0 + Duration::seconds(5)),
+        (live_enroll, T0 + Duration::seconds(300)),
+    ] {
         store
             .create_enroll_slot(
                 &EnrollPhoneSlot {
@@ -1001,13 +1101,25 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
     // (c) unanswered live at T0+300
     let req_unanswered_exp = make_request(u.id, runner_id, approver, T0 + Duration::seconds(10));
     let id_unanswered_exp = req_unanswered_exp.request_id;
-    store.create_request(req_unanswered_exp, T0).await.expect("a");
+    store
+        .create_request(req_unanswered_exp, T0)
+        .await
+        .expect("a");
 
     let req_released_grace = make_request(u.id, runner_id, approver, T0 + Duration::seconds(10));
     let id_released_grace = req_released_grace.request_id;
-    store.create_request(req_released_grace, T0).await.expect("b");
     store
-        .submit_release(u.id, approver, id_released_grace, vec![0xDD; RELEASE_BOX_LEN], T0 + Duration::seconds(5))
+        .create_request(req_released_grace, T0)
+        .await
+        .expect("b");
+    store
+        .submit_release(
+            u.id,
+            approver,
+            id_released_grace,
+            vec![0xDD; RELEASE_BOX_LEN],
+            T0 + Duration::seconds(5),
+        )
         .await
         .expect("release b");
 
@@ -1019,22 +1131,40 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
     let t_grace = T0 + Duration::seconds(20);
     let purged_1 = store.purge_expired(t_grace, 500).await.expect("purge 1");
     assert_eq!(purged_1, 4);
-    assert!(store.get_enroll_slot(u.id, live_enroll, t_grace).await.expect("live enroll").is_some());
+    assert!(
+        store
+            .get_enroll_slot(u.id, live_enroll, t_grace)
+            .await
+            .expect("live enroll")
+            .is_some()
+    );
     assert_eq!(
-        store.take_release(runner_id, id_unanswered_exp, t_grace).await.expect("a gone"),
+        store
+            .take_release(runner_id, id_unanswered_exp, t_grace)
+            .await
+            .expect("a gone"),
         ReleaseFetchOutcome::NotFound
     );
     assert_eq!(
-        store.take_release(runner_id, id_live, t_grace).await.expect("c pending"),
+        store
+            .take_release(runner_id, id_live, t_grace)
+            .await
+            .expect("c pending"),
         ReleaseFetchOutcome::Pending
     );
 
     // At T0+30 (> expires_at + 15s grace): released request past grace is reaped!
     let t_after_grace = T0 + Duration::seconds(30);
-    let purged_2 = store.purge_expired(t_after_grace, 500).await.expect("purge 2");
+    let purged_2 = store
+        .purge_expired(t_after_grace, 500)
+        .await
+        .expect("purge 2");
     assert_eq!(purged_2, 1);
     assert_eq!(
-        store.take_release(runner_id, id_released_grace, t_after_grace).await.expect("b gone"),
+        store
+            .take_release(runner_id, id_released_grace, t_after_grace)
+            .await
+            .expect("b gone"),
         ReleaseFetchOutcome::NotFound
     );
 }
@@ -1054,7 +1184,10 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
     let approver = ApproverId::random();
     let dev = DeviceId::random();
     store
-        .enable_account(&make_account_state(u.id, 1, 9), &[make_approver(u.id, approver, dev)])
+        .enable_account(
+            &make_account_state(u.id, 1, 9),
+            &[make_approver(u.id, approver, dev)],
+        )
         .await
         .expect("enable");
 
@@ -1140,10 +1273,7 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
     // 2. Backup restore clears ephemeral agent tables (`agent_enroll_slots`,
     //    `agent_pairing_slots`, `agent_sas_slots`, `agent_requests`).
     let snap_dir = tempfile::tempdir().expect("snap dir");
-    let snapshot = store
-        .snapshot_to(snap_dir.path())
-        .await
-        .expect("snapshot");
+    let snapshot = store.snapshot_to(snap_dir.path()).await.expect("snapshot");
 
     // Seed stale ephemeral rows into `target` before restoring `snapshot`.
     let target = memory().await;
@@ -1259,11 +1389,32 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
         .restore_from(snap_dir.path(), &snapshot.tables)
         .await
         .expect("restore");
-    assert!(target.get_enroll_slot(stale_u.id, stale_enroll, T0).await.expect("check").is_none());
-    assert!(target.get_pairing_slot(stale_pair, T0).await.expect("check").is_none());
-    assert!(target.get_sas_slot(stale_sas, T0).await.expect("check").is_none());
+    assert!(
+        target
+            .get_enroll_slot(stale_u.id, stale_enroll, T0)
+            .await
+            .expect("check")
+            .is_none()
+    );
+    assert!(
+        target
+            .get_pairing_slot(stale_pair, T0)
+            .await
+            .expect("check")
+            .is_none()
+    );
+    assert!(
+        target
+            .get_sas_slot(stale_sas, T0)
+            .await
+            .expect("check")
+            .is_none()
+    );
     assert_eq!(
-        target.take_release(r1, stale_req_id, T0).await.expect("check"),
+        target
+            .take_release(r1, stale_req_id, T0)
+            .await
+            .expect("check"),
         ReleaseFetchOutcome::NotFound
     );
 }

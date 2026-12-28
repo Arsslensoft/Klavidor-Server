@@ -87,13 +87,15 @@ impl reqwest::dns::Resolve for SsrfDnsResolver {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::NotFound,
                     "the name didn't resolve",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             if addrs.iter().any(|a| !resolver.allowed(a.ip())) {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     NON_PUBLIC_IP_ERR,
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let boxed: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(boxed)
@@ -383,10 +385,7 @@ impl RelayClient {
         if !response.status().is_success() {
             return Err(Self::failure(&response));
         }
-        let registered: Registered = response
-            .json()
-            .await
-            .map_err(Self::transport_error)?;
+        let registered: Registered = response.json().await.map_err(Self::transport_error)?;
         Ok(Installation {
             id: registered.installation_id,
             key: Zeroizing::new(registered.installation_key),
@@ -477,7 +476,8 @@ impl RelayClient {
                     break response.json().await.map_err(Self::transport_error)?;
                 }
                 let err = Self::failure(&response);
-                let transient = matches!(err, RelayError::SlowDown(_) | RelayError::Status(500..=599));
+                let transient =
+                    matches!(err, RelayError::SlowDown(_) | RelayError::Status(500..=599));
                 if retry_transient && transient && attempt == 1 {
                     let wait_ms = match err {
                         RelayError::SlowDown(secs) => secs.min(1).saturating_mul(100).max(50),
