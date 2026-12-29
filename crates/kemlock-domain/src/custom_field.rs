@@ -295,6 +295,18 @@ mod tests {
     }
 
     #[test]
+    fn a_safe_code_takes_fields_and_follows_the_mfa_code() {
+        let kinds = FieldKinds::from_ids(&["ssh-key", "safe-code", "otp"]).expect("kinds");
+        assert_eq!(kinds.to_stored(), "otp,safe-code,ssh-key");
+        assert_eq!(
+            FieldKinds::from_stored("otp,safe-code,ssh-key"),
+            Some(kinds)
+        );
+        // What was stored before the kind was added still reads.
+        assert!(FieldKinds::from_stored("otp,ssh-key").is_some());
+    }
+
+    #[test]
     fn a_field_applies_to_the_kinds_it_names() {
         let everywhere = CustomField::create(
             CustomFieldId::random(),
