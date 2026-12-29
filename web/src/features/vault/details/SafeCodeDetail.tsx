@@ -32,7 +32,6 @@ import { Card, Row } from './rows';
 export interface Rotate {
   run: () => Promise<unknown>;
   pending: boolean;
-  error?: unknown;
 }
 
 interface Values {
@@ -187,13 +186,22 @@ export function SafeCodeDetail({ item, hidden, rotate }: { item: VaultItem; hidd
   const [shown, setShown] = useState(false);
   const [asking, setAsking] = useState(false);
   const [rotated, setRotated] = useState(false);
+  // Why the last try in this dialog failed; a failure of anything else is not the dialog's to show.
+  const [failure, setFailure] = useState<unknown>(undefined);
+
+  function ask(open: boolean) {
+    setFailure(undefined);
+    setAsking(open);
+  }
 
   async function confirm() {
     if (!rotate) return;
+    setFailure(undefined);
     try {
       await rotate.run();
-    } catch {
-      // Why it failed is shown in the dialog, which stays open.
+    } catch (error) {
+      // The dialog stays open and says why.
+      setFailure(error);
       return;
     }
     setAsking(false);
@@ -227,7 +235,7 @@ export function SafeCodeDetail({ item, hidden, rotate }: { item: VaultItem; hidd
       {rotate && !hidden ? (
         <div className="row">
           <div className="grow">
-            <Button onPress={() => setAsking(true)}>{t('detail.safeCode.rotate')}</Button>
+            <Button onPress={() => ask(true)}>{t('detail.safeCode.rotate')}</Button>
             <p className="muted" role="status">
               {rotated ? t('detail.safeCode.rotated') : ''}
             </p>
@@ -237,12 +245,12 @@ export function SafeCodeDetail({ item, hidden, rotate }: { item: VaultItem; hidd
       {rotate ? (
         <ConfirmDialog
           isOpen={asking}
-          onOpenChange={setAsking}
+          onOpenChange={ask}
           title={t('detail.safeCode.rotateTitle')}
           confirmLabel={t('detail.safeCode.rotateConfirm')}
           onConfirm={() => void confirm()}
           pending={rotate.pending}
-          {...(rotate.error ? { error: <ErrorText error={rotate.error} /> } : {})}
+          {...(failure ? { error: <ErrorText error={failure} /> } : {})}
         >
           <p>{t(space === null ? 'detail.safeCode.rotateLocal' : 'detail.safeCode.rotateSpace', { name: code.name })}</p>
         </ConfirmDialog>

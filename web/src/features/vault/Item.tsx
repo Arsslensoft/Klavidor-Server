@@ -135,7 +135,6 @@ export default function Item() {
     item.kind === 'safe-code' && canChange
       ? {
           pending: save.isPending,
-          error: save.error,
           run: () =>
             save.mutateAsync({
               existing: item,

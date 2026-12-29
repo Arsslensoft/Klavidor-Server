@@ -127,6 +127,20 @@ describe('a safe code', () => {
     expect(screen.getByRole('img', { name: QR })).toBeInTheDocument();
   });
 
+  it('keeps the dialog open when the rotation fails, and forgets why once it closes', async () => {
+    const rotate = { run: vi.fn(() => Promise.reject(new Error('refused'))), pending: false };
+    const user = show(item(), { rotate });
+    await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate now' }));
+    expect(await screen.findByText('Something went wrong. Try again.')).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByText('Secret rotated.')).toBeNull();
+    expect(screen.queryByRole('img', { name: QR })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('Something went wrong');
+  });
+
   it('says when the secret was last replaced', () => {
     show(item({ rotatedAt: Date.UTC(2026, 11, 28, 12) }));
     expect(screen.getByText('Secret last rotated on Dec 28, 2026')).toBeInTheDocument();
