@@ -7,7 +7,7 @@
 # proxy on the same host (deploy/proxy/ has examples for Caddy, Traefik, nginx and HAProxy).
 services:
   kemlock:
-    image: ghcr.io/arsslensoft/klavidor-server:0.6
+    image: ghcr.io/arsslensoft/klavidor-server:0.7
     restart: unless-stopped
     # A stop waits for the requests in flight and for the mail still to send (30 s each); Docker
     # would kill the server after 10.
