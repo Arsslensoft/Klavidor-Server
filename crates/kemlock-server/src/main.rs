@@ -1,6 +1,6 @@
 //! Klavidor Server: configuration, wiring and the HTTP server.
 //!
-//! `kemlock-server healthcheck` asks the running server's `/alive` and exits 0 or 1: the image's
+//! `klavidor-server healthcheck` asks the running server's `/alive` and exits 0 or 1: the image's
 //! `HEALTHCHECK`, so the image needs no second binary. Any other argument is refused.
 
 use kemlock_server::healthcheck::healthy;
@@ -14,14 +14,14 @@ async fn main() -> ExitCode {
         [] => false,
         [one] if one == "healthcheck" => true,
         _ => {
-            eprintln!("kemlock-server: usage: kemlock-server [healthcheck]");
+            eprintln!("klavidor-server: usage: klavidor-server [healthcheck]");
             return ExitCode::from(2);
         }
     };
     let config = match Config::load() {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("kemlock-server: {e}");
+            eprintln!("klavidor-server: {e}");
             return ExitCode::from(2);
         }
     };
@@ -30,7 +30,7 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         } else {
             eprintln!(
-                "kemlock-server: nothing answered /alive on port {}",
+                "klavidor-server: nothing answered /alive on port {}",
                 config.port
             );
             ExitCode::FAILURE
@@ -40,8 +40,8 @@ async fn main() -> ExitCode {
     match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            tracing::error!(error = %e, "kemlock-server stopped");
-            eprintln!("kemlock-server: {e}");
+            tracing::error!(error = %e, "klavidor-server stopped");
+            eprintln!("klavidor-server: {e}");
             ExitCode::FAILURE
         }
     }

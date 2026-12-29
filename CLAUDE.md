@@ -19,7 +19,7 @@ The Kemlock app lives in the sibling repo `../kemlock` (git@github.com:Arsslenso
   - adapters: `kemlock-store-sql`, `kemlock-blob`, `kemlock-identity`, `kemlock-notify`,
     `kemlock-federation`;
   - web: `kemlock-api-kem`, `kemlock-api-fed`, `kemlock-api-admin`;
-  - binaries: `kemlock-server`, `kemlock-cli`;
+  - binaries: `kemlock-server`, `kemlock-cli` (the programs are `klavidor-server` and `klavidor-cli`);
   - shared with other clients: `kemlock-client`, `kemlock-import`.
 - `web/`: the React and TypeScript web vault and admin console, built into the server binary.
 - `docs/`: design notes that are part of the repo.

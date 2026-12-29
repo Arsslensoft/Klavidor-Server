@@ -2,7 +2,7 @@
 # S-16: takes a backup of server A while it runs, checks it, restores it into an empty folder and starts that as
 # server C on 9445. Server B is stopped meanwhile: the copy has A's own identity and must not call it.
 # restore.sh start | stop
-W=$HOME/.cache/klavidor-sim; C=$W/srv/data-c; K=$W/srv/keys-c; cli=$HOME/.cache/klavidor-rust/target/debug/kemlock-cli
+W=$HOME/.cache/klavidor-sim; C=$W/srv/data-c; K=$W/srv/keys-c; cli=$HOME/.cache/klavidor-rust/target/debug/klavidor-cli
 if [ "$1" = stop ]; then
   for p in $(pgrep -x kemlock-relay); do tr '\0' '\n' < /proc/$p/environ | grep -qx "KEMLOCK_PORT=19445" && kill $p; done; [ -f $K/proxy.pid ] && kill "$(cat $K/proxy.pid)"
   rm -rf "$C" "$K"; (cd $W; setsid nohup ./one.sh b start >/dev/null 2>&1 &); exit

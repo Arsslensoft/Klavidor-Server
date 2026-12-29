@@ -4,7 +4,7 @@
 //! sealed under it; `adapters` implements the crypto and platform ports over `kemlock-crypto`;
 //! `health` serves `/alive` and `/health`; `source` says where the source and the licence texts
 //! are; `app` wires the store and the API together and serves until it is asked to stop.
-//! `kemlock-cli` reuses `config` and the store.
+//! `klavidor-cli` reuses `config` and the store.
 
 pub mod adapters;
 pub mod alive;

@@ -75,7 +75,7 @@ describe('the settings form', () => {
     expect(text('backup_recipient', age)).toBeUndefined();
     // What age-keygen makes since 1.3 unless told otherwise
     expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.ageRecipient');
-    // What `kemlock-cli backup keygen` prints; cut short it is nothing.
+    // What `klavidor-cli backup keygen` prints; cut short it is nothing.
     const long = (value: string) => errorOf({ ...SETTINGS[0]!, key: 'backup_recipient', kind: 'text', maxLength: 4000 }, value);
     expect(long(`klavidor1-backup-${'A'.repeat(2134)}`)).toBeUndefined();
     expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.ageRecipient');

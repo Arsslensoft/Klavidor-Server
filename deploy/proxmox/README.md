@@ -45,11 +45,12 @@ pinned, only when it is set explicitly).
 ## What it installs
 
 - The release binary, not a build from source. The install script picks the archive for the
-  machine (`uname -m`): `kemlock-<version>-x86_64-unknown-linux-musl.tar.gz` or
-  `kemlock-<version>-aarch64-unknown-linux-musl.tar.gz`, downloads it with `SHA256SUMS` from the
+  machine (`uname -m`): `klavidor-server-<version>-x86_64-unknown-linux-musl.tar.gz` or
+  `klavidor-server-<version>-aarch64-unknown-linux-musl.tar.gz` (`kemlock-<version>-…` up to 0.6.0), downloads it with `SHA256SUMS` from the
   latest GitHub release, and stops if the SHA-256 does not match. Both are the assets
   `.github/workflows/release.yml` publishes.
-- `kemlock-server` and `kemlock-cli` in `/opt/kemlock-server/bin`, run by the system user
+- `klavidor-server` and `klavidor-cli` in `/opt/kemlock-server/bin`, with `kemlock-server` and
+  `kemlock-cli`, their names up to 0.6.0, as links to them, run by the system user
   `kemlock`. The data (SQLite file, `server.key`) is in `/opt/kemlock-server/data`.
 - `/opt/kemlock-server/.env`, with the setting names `KEMLOCK_DOMAIN`, `KEMLOCK_DATA_FOLDER`,
   `KEMLOCK_ADDRESS` (`127.0.0.1`), `KEMLOCK_PORT` (`8080`), `KEMLOCK_IP_HEADER` and

@@ -366,7 +366,7 @@ where
         .map_err(|e| RunError::Store(e.to_string()))?
     {
         return Err(RunError::Config(
-            "a restore into this database did not finish: run the same `kemlock-cli restore` again \
+            "a restore into this database did not finish: run the same `klavidor-cli restore` again \
              before starting the server"
                 .to_owned(),
         ));
@@ -400,7 +400,7 @@ where
         if claim != crate::rotate::claim_of(&server_key) {
             return Err(RunError::Config(
                 "a server key rotation is under way on this database: let it finish, then start \
-                 the server. If it stopped, run `kemlock-cli server-key rotate --yes` again (with \
+                 the server. If it stopped, run `klavidor-cli server-key rotate --yes` again (with \
                  --force if it says another one holds the database)"
                     .to_owned(),
             ));
@@ -1040,7 +1040,7 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     let local = listener
         .local_addr()
         .map_or_else(|_| config.address.clone(), |a| a.to_string());
-    tracing::info!(address = %local, domain = %config.domain, "kemlock-server {} listening", env!("CARGO_PKG_VERSION"));
+    tracing::info!(address = %local, domain = %config.domain, "klavidor-server {} listening", env!("CARGO_PKG_VERSION"));
 
     // With no admin yet, the setup code is the one thing an operator needs from this log, so it
     // is logged as a warning: it shows at any level but `error`.

@@ -163,8 +163,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     features=""; \
     if [ -f "/src/${WEB_DIST_DIR}/index.html" ]; then features="--features kemlock-server/web"; fi; \
     cargo zigbuild --release --locked --target "${rust_target}" -p kemlock-server -p kemlock-cli ${features}; \
-    mkdir -p /out; \
-    cp "/cache/target/${rust_target}/release/kemlock-server" "/cache/target/${rust_target}/release/kemlock-cli" /out/;
+    mkdir -p /out /image /tools; \
+    cp "/cache/target/${rust_target}/release/klavidor-server" "/cache/target/${rust_target}/release/klavidor-cli" /out/; \
+    # What goes in /usr/local/bin of the images. The names up to 0.6.0 stay as links: health checks and
+    # commands outside the image (TrueNAS, Home Assistant, Quadlet units) use them.
+    cp /out/klavidor-server /image/; \
+    ln -s klavidor-server /image/kemlock-server; \
+    cp /out/klavidor-server /out/klavidor-cli /tools/; \
+    ln -s klavidor-server /tools/kemlock-server; \
+    ln -s klavidor-cli /tools/kemlock-cli
 
 # `--target binaries` writes just the executables, one folder per platform: what the release
 # archives and tools/verify.sh use, built by the same stage as the image.
@@ -238,19 +245,19 @@ EXPOSE 8080
 STOPSIGNAL SIGTERM
 # The image has no shell and no curl: the server asks its own /alive over loopback and exits 0 or 1.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["/usr/local/bin/kemlock-server", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/kemlock-server"]
+    CMD ["/usr/local/bin/klavidor-server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/klavidor-server"]
 
 # ---------------------------------------------------------------------------------------------
-# `--target tools`: the image plus kemlock-cli (restore, the restore drill, migrate), for one-off runs:
-#   docker run --rm -v ./kemlock-data:/data --entrypoint /usr/local/bin/kemlock-cli <tools> restore ...
+# `--target tools`: the image plus klavidor-cli (restore, the restore drill, migrate), for one-off runs:
+#   docker run --rm -v ./kemlock-data:/data --entrypoint /usr/local/bin/klavidor-cli <tools> restore ...
 # The CLI links the whole server library, so shipping it in the default image doubled its size.
 # ---------------------------------------------------------------------------------------------
 FROM base AS tools
-COPY --from=build /out/kemlock-server /out/kemlock-cli /usr/local/bin/
+COPY --from=build /tools/ /usr/local/bin/
 
 # ---------------------------------------------------------------------------------------------
 # The image: the server binary and nothing else. Last, so a plain `docker build` makes it.
 # ---------------------------------------------------------------------------------------------
 FROM base AS image
-COPY --from=build /out/kemlock-server /usr/local/bin/
+COPY --from=build /image/ /usr/local/bin/

@@ -897,7 +897,7 @@
   "admin.settings.hint.kemlock_push_relay_url": "An https: address of your own push relay. Leave it empty to use none.",
   "admin.settings.relayNoAddress": "Set a push relay address first.",
   "admin.settings.hint.backup_destination": "Inside the data folder. Empty means a folder called backups.",
-  "admin.settings.hint.backup_recipient": "The public half of a backup key, so only its owner can open the backups. kemlock-cli backup keygen backup.key makes one, and so does age-keygen -pq=false.",
+  "admin.settings.hint.backup_recipient": "The public half of a backup key, so only its owner can open the backups. klavidor-cli backup keygen backup.key makes one, and so does age-keygen -pq=false.",
   "admin.settings.hint.user_storage_limit_mib": "Items, Sends and files together, spaces the account has owned longest included. 0 means no limit.",
   "admin.settings.hint.user_vault_limit_mib": "Items and text Sends only. 0 means no limit.",
   "admin.settings.hint.user_space_limit": "0 means no limit.",

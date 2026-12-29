@@ -1,4 +1,4 @@
-//! `kemlock-cli reset-admin`, run as a program: it refuses without `--yes`, and with it demotes
+//! `klavidor-cli reset-admin`, run as a program: it refuses without `--yes`, and with it demotes
 //! every admin, clears the first-admin marker and leaves an `admin.reset` event.
 
 use kemlock_app::FirstAdminRepo;
@@ -21,7 +21,7 @@ fn url(data: &Path) -> String {
 }
 
 fn run(data: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kemlock-cli"))
+    Command::new(env!("CARGO_BIN_EXE_klavidor-cli"))
         .arg("reset-admin")
         .args(args)
         .env("KEMLOCK_DATABASE_URL", url(data))

@@ -1,4 +1,4 @@
-//! `kemlock-cli server-key rotate`.
+//! `klavidor-cli server-key rotate`.
 
 use kemlock_server::Config;
 use kemlock_server::healthcheck::healthy;
@@ -109,13 +109,13 @@ pub(crate) async fn run(config: &Config, args: ServerKeyArgs) -> u8 {
     let dry_run = args.options.dry_run;
     if !dry_run && healthy(config.port) {
         eprintln!(
-            "kemlock-cli: a server answers on port {}: stop every server on this database first",
+            "klavidor-cli: a server answers on port {}: stop every server on this database first",
             config.port
         );
         return 1;
     }
     if !dry_run && args.options.force {
-        eprintln!("kemlock-cli: {FORCED}");
+        eprintln!("klavidor-cli: {FORCED}");
     }
     match rotate_server_key(config, &args.options).await {
         Ok(done) => {
@@ -123,7 +123,7 @@ pub(crate) async fn run(config: &Config, args: ServerKeyArgs) -> u8 {
             0
         }
         Err(e) => {
-            eprintln!("kemlock-cli: server-key rotate failed: {e}");
+            eprintln!("klavidor-cli: server-key rotate failed: {e}");
             1
         }
     }

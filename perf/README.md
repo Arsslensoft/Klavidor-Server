@@ -36,7 +36,7 @@ Or by hand:
 ```bash
 KEMLOCK_DOMAIN=http://127.0.0.1:8080 KEMLOCK_SIGNUPS_ALLOWED=true KEMLOCK_LOG_LEVEL=warn \
   KEMLOCK_IP_HEADER=X-Forwarded-For KEMLOCK_TRUSTED_PROXIES=127.0.0.1,::1 \
-  KEMLOCK_DATA_FOLDER=/tmp/kemlock target/release/kemlock-server &
+  KEMLOCK_DATA_FOLDER=/tmp/kemlock target/release/klavidor-server &
 
 LG="target/release/kemlock-loadgen --ip-header X-Forwarded-For"
 $LG seed --accounts 100 --items 500 --out accounts.json
@@ -74,7 +74,7 @@ so the paths below are placeholders; use the ones its OpenAPI document lists.
 
 ```bash
 head -c 268435456 /dev/urandom > 256MiB.bin
-pid=$(pgrep -x kemlock-server)
+pid=$(pgrep -x klavidor-server)
 
 # Upload, 4 transfers at a time.
 oha -n 8 -c 4 --no-tui -m PUT -T application/octet-stream -D 256MiB.bin \

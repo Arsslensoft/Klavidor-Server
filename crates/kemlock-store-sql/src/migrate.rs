@@ -217,7 +217,7 @@ pub(crate) async fn repair_future_clock(
 }
 
 /// The file a SQLite database is copied to before migrations change it, inside the database's own
-/// folder: `<data>/backups/pre-<version>.sqlite3`, where `kemlock-cli restore --pre-migration`
+/// folder: `<data>/backups/pre-<version>.sqlite3`, where `klavidor-cli restore --pre-migration`
 /// looks for it.
 pub fn pre_migration_path(database_file: &Path) -> std::path::PathBuf {
     database_file

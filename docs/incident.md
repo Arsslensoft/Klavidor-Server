@@ -31,8 +31,8 @@ at the websites themselves.
 Take a backup, stop every server on the database, then:
 
 ```bash
-kemlock-cli server-key rotate --dry-run
-kemlock-cli server-key rotate --yes
+klavidor-cli server-key rotate --dry-run
+klavidor-cli server-key rotate --yes
 ```
 
 This seals everything under a new `server.key` and makes a new token signing key, so every access
@@ -47,15 +47,15 @@ what the database holds.
 Then give the password exchange a new key:
 
 ```bash
-kemlock-cli opaque-epoch rotate      # then restart the server
-kemlock-cli opaque-epoch list        # how many accounts still use each epoch
+klavidor-cli opaque-epoch rotate      # then restart the server
+klavidor-cli opaque-epoch list        # how many accounts still use each epoch
 ```
 
 Accounts move to the new epoch as people sign in. Once `list` shows no account on an old one,
-remove it with `kemlock-cli opaque-epoch purge <epoch> --yes`. Never delete the `opaque` or
+remove it with `klavidor-cli opaque-epoch purge <epoch> --yes`. Never delete the `opaque` or
 `opaque2` files by hand: no password would work again.
 
-Make a new backup key (`kemlock-cli backup keygen <file>`, `docs/backups.md`) if the identity file
+Make a new backup key (`klavidor-cli backup keygen <file>`, `docs/backups.md`) if the identity file
 was on the machine, and set `KEMLOCK_BACKUP_RECIPIENT` to it.
 
 ## 3. Replace the secrets the server holds for others

@@ -97,11 +97,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     features=""; \
     if [ -f "/src/${WEB_DIST_DIR}/index.html" ]; then features="--features kemlock-server/web"; fi; \
     cargo build --release --locked -p kemlock-server -p kemlock-cli ${features}; \
-    cp /cache/target/release/kemlock-server /cache/target/release/kemlock-cli /out/; \
+    cp /cache/target/release/klavidor-server /cache/target/release/klavidor-cli /out/; \
+    mkdir -p /image; \
+    cp /out/klavidor-server /image/; \
+    ln -s klavidor-server /image/kemlock-server; \
     mkdir -p /rootfs/data
 
 FROM scratch AS binaries
-COPY --from=build /out/kemlock-server /out/kemlock-cli /
+COPY --from=build /out/klavidor-server /out/klavidor-cli /
 
 # The licence notices the image carries (/usr/share/doc/kemlock-server). THIRD-PARTY-NOTICES.txt is
 # generated, not committed: release.yml runs tools/third-party-notices.sh before the build, and a
@@ -125,7 +128,7 @@ LABEL org.opencontainers.image.title="Klavidor Server (FIPS)" \
       org.opencontainers.image.description="Klavidor Server built on the AWS-LC FIPS module (aws-lc-rs 1.17.x)" \
       org.opencontainers.image.source="https://github.com/arsslensoft/klavidor-server" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
-COPY --from=build /out/kemlock-server /usr/local/bin/
+COPY --from=build /image/ /usr/local/bin/
 COPY --from=notices /out/ /usr/share/doc/kemlock-server/
 COPY --from=build /out/fips-overlay.diff /out/fips-tree.txt /out/fips-features.txt /usr/share/kemlock/
 COPY --from=build --chown=65532:65532 /rootfs/data /data
@@ -136,5 +139,5 @@ USER 65532:65532
 EXPOSE 8080
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["/usr/local/bin/kemlock-server", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/kemlock-server"]
+    CMD ["/usr/local/bin/klavidor-server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/klavidor-server"]

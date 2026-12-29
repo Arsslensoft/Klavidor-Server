@@ -88,7 +88,12 @@ case "$(dpkg --print-architecture)" in
   *) echo "no Klavidor release binary for $(dpkg --print-architecture)" >&2; exit 1 ;;
 esac
 version="${tag#v}"
-archive="kemlock-${version}-${target}.tar.gz"
+# The archive had another name up to 0.6.0.
+case "$version" in
+  0.[0-5].* | 0.6.0) name="kemlock-${version}-${target}" ;;
+  *) name="klavidor-server-${version}-${target}" ;;
+esac
+archive="${name}.tar.gz"
 base="https://github.com/${repo}/releases/download/${tag}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -149,11 +154,20 @@ curl -fsSL -o "$tmp/$archive.sigstore.json" "$base/$archive.sigstore.json"
   --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null \
   || { echo "the cosign signature of $archive does not verify" >&2; exit 1; }
 tar -xzf "$tmp/$archive" -C "$tmp"
-install -m 0755 "$tmp"/kemlock-*/kemlock-server "$tmp"/kemlock-*/kemlock-cli /usr/local/bin/
+# The service of an earlier container uses the programs' names up to 0.6.0. In a later release they are
+# links to klavidor-server and klavidor-cli.
+for f in server cli; do
+  if [ -f "$tmp/$name/klavidor-$f" ]; then
+    install -m 0755 "$tmp/$name/klavidor-$f" /usr/local/bin/
+    ln -sfn "klavidor-$f" "/usr/local/bin/kemlock-$f"
+  else
+    install -m 0755 "$tmp/$name/kemlock-$f" /usr/local/bin/
+  fi
+done
 # The licence texts the archive carries (releases before they were added have none).
 install -d /usr/share/doc/kemlock-server
 for f in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
-  [ ! -f "$tmp"/kemlock-*/"$f" ] || install -m 0644 "$tmp"/kemlock-*/"$f" /usr/share/doc/kemlock-server/
+  [ ! -f "$tmp/$name/$f" ] || install -m 0644 "$tmp/$name/$f" /usr/share/doc/kemlock-server/
 done
 echo "installed Klavidor Server ${tag}"
 INSTALL

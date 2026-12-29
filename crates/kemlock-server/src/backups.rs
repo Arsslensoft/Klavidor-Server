@@ -1,5 +1,5 @@
 //! Backups, wired into the server: the settings (from the environment), the schedule, the archive
-//! written before a migration on PostgreSQL and MySQL, and `kemlock-cli backup`.
+//! written before a migration on PostgreSQL and MySQL, and `klavidor-cli backup`.
 //!
 //! Read: `KEMLOCK_BACKUP_SCHEDULE` (`off`, the default, `nightly` for 03:00 UTC or `6h` for 03:00,
 //! 09:00, 15:00 and 21:00 UTC), `KEMLOCK_BACKUP_RECIPIENT` (the age public key the archives are
@@ -19,7 +19,7 @@ use kemlock_app::admin::EnvSettings;
 use kemlock_app::admin::settings::{DEFINITIONS, KEY_PREFIX};
 use kemlock_app::ports::{OpaqueEpochRepo, Zeroizing};
 use kemlock_app::privacy::PrivacySettings;
-/// Makes a hybrid backup key, for `kemlock-cli backup keygen`.
+/// Makes a hybrid backup key, for `klavidor-cli backup keygen`.
 pub use kemlock_backup::new_backup_key;
 use kemlock_backup::{
     BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Destination, DestinationConfig, Kind,
@@ -428,7 +428,7 @@ pub async fn open_store(config: &Config) -> Result<SqlStore, String> {
 }
 
 /// One backup now, with the retention period from the saved settings, and its outcome saved for
-/// the admin console. `kemlock-cli backup` and the schedule call it.
+/// the admin console. `klavidor-cli backup` and the schedule call it.
 pub async fn run_backup(
     store: &SqlStore,
     settings: &BackupSettings,

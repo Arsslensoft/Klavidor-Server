@@ -2,7 +2,7 @@
 //! archive, store it at the destination and prune old archives.
 //!
 //! Backups run nightly at 03:00 (UTC) or every 6 hours (03:00, 09:00, 15:00 and 21:00 UTC), set in
-//! the admin console or by `KEMLOCK_BACKUP_SCHEDULE`, and `kemlock-cli backup` runs one now. The
+//! the admin console or by `KEMLOCK_BACKUP_SCHEDULE`, and `klavidor-cli backup` runs one now. The
 //! server holds only the public recipient.
 
 use crate::archive::{ArchiveSpec, write_archive};
@@ -15,7 +15,7 @@ use kemlock_store_sql::{Snapshot, SqlStore};
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
-/// The prefix of the archives the schedule and `kemlock-cli backup` make.
+/// The prefix of the archives the schedule and `klavidor-cli backup` make.
 pub const BACKUP_PREFIX: &str = "kemlock-backup-";
 /// The prefix of the archive written before a migration on PostgreSQL or MySQL.
 pub const PRE_MIGRATION_PREFIX: &str = "kemlock-premigration-";

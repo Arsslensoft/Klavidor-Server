@@ -4,7 +4,7 @@
 #   perf/run.sh --profile ci                 # the short suite every pull request runs
 #   perf/run.sh --profile full --rig vps --database-url postgres://kemlock:kemlock@127.0.0.1/kemlock
 #
-# Needs release builds of kemlock-server, kemlock-cli and kemlock-loadgen (--bin, default
+# Needs release builds of klavidor-server, klavidor-cli and kemlock-loadgen (--bin, default
 # target/release), k6 and oha on PATH, and curl, node and jq. See perf/README.md.
 set -euo pipefail
 
@@ -69,7 +69,7 @@ start_server() {
   env KEMLOCK_DATA_FOLDER="$work/data" KEMLOCK_DOMAIN="$base" KEMLOCK_ADDRESS=127.0.0.1 KEMLOCK_PORT="$port" \
     KEMLOCK_SIGNUPS_ALLOWED=true KEMLOCK_LOG_LEVEL=warn KEMLOCK_IP_HEADER="$ip_header" \
     KEMLOCK_TRUSTED_PROXIES="127.0.0.1,::1" ${database_url:+KEMLOCK_DATABASE_URL="$database_url"} \
-    "$bin/kemlock-server" > "$work/server.log" 2>&1 &
+    "$bin/klavidor-server" > "$work/server.log" 2>&1 &
   server_pid=$!
 }
 wait_alive() {
@@ -154,7 +154,7 @@ cat > "$results/system.json" <<JSON
   "profile": "$profile",
   "idle_rss_mib": $(awk "BEGIN {printf \"%.1f\", $idle_kib / 1024}"),
   "load_peak_rss_mib": $(awk "BEGIN {printf \"%.1f\", $peak_kib / 1024}"),
-  "binary_mib": $(awk "BEGIN {printf \"%.2f\", $(stat -c %s "$bin/kemlock-server") / 1048576}"),
+  "binary_mib": $(awk "BEGIN {printf \"%.2f\", $(stat -c %s "$bin/klavidor-server") / 1048576}"),
   "cold_start_ms": $cold_ms
 }
 JSON

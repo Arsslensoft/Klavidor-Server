@@ -83,7 +83,7 @@ fn invalid(key: &str) -> AppError {
         "smtp_username" => "server basics: the mail user is too long or has odd characters",
         "backup_keep" => "server basics: backups keep 7, 14 or 30",
         "backup_recipient" => {
-            "server basics: the backup recipient must be a Klavidor backup key (klavidor1-backup-..., from kemlock-cli backup keygen) or an age public key (age1 and 58 more characters)"
+            "server basics: the backup recipient must be a Klavidor backup key (klavidor1-backup-..., from klavidor-cli backup keygen) or an age public key (age1 and 58 more characters)"
         }
         _ => "server basics: a value isn't valid",
     })

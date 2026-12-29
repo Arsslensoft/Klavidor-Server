@@ -1,14 +1,14 @@
-//! `kemlock-cli backup` and `kemlock-cli restore`.
+//! `klavidor-cli backup` and `klavidor-cli restore`.
 //!
 //! ```text
-//! kemlock-cli backup [--to <folder|s3://bucket/prefix>] [--recipient <age1...>]
+//! klavidor-cli backup [--to <folder|s3://bucket/prefix>] [--recipient <age1...>]
 //!                    [--allow-unauthenticated]
-//! kemlock-cli restore <archive> --identity <file> [--server-key <file>]
+//! klavidor-cli restore <archive> --identity <file> [--server-key <file>]
 //!                      [--allow-unauthenticated] --yes
-//! kemlock-cli restore --check <archive> --identity <file> --server-key <file> [--record]
+//! klavidor-cli restore --check <archive> --identity <file> --server-key <file> [--record]
 //!                      [--allow-unauthenticated]
-//! kemlock-cli restore --pre-migration <version> --yes
-//! kemlock-cli backup keygen <identity-file>
+//! klavidor-cli restore --pre-migration <version> --yes
+//! klavidor-cli backup keygen <identity-file>
 //! ```
 //!
 //! `backup` takes one backup now with the server's backup settings (`KEMLOCK_BACKUP_*`), the
@@ -191,7 +191,7 @@ pub(crate) fn keygen(path: &Path) -> u8 {
     let (file, recipient) = match new_backup_key() {
         Ok(key) => key,
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             return 1;
         }
     };
@@ -207,7 +207,7 @@ pub(crate) fn keygen(path: &Path) -> u8 {
         out.sync_all()
     });
     if let Err(e) = written {
-        eprintln!("kemlock-cli: can't write {}: {e}", path.display());
+        eprintln!("klavidor-cli: can't write {}: {e}", path.display());
         return 1;
     }
     println!(
@@ -241,7 +241,7 @@ async fn fit_for_backup(config: &Config, store: &SqlStore) -> Result<(), String>
     Ok(())
 }
 
-/// `kemlock-cli backup`.
+/// `klavidor-cli backup`.
 pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 {
     let settings = settings_from_env(
         &|name| match name {
@@ -254,40 +254,40 @@ pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 
     let settings = match settings {
         Ok(settings) => settings,
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             return 2;
         }
     };
     // A key that is there and can't be read is not a missing one.
     if let Err(e) = server_key_of(config) {
-        eprintln!("kemlock-cli: {e}");
+        eprintln!("klavidor-cli: {e}");
         return 2;
     }
     let layout = match layout(config) {
         Ok(layout) => layout,
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             return 2;
         }
     };
     match without_server_key(layout.mac_key.is_some(), args.allow_unauthenticated) {
-        Ok(Some(warning)) => eprintln!("kemlock-cli: warning: {warning}"),
+        Ok(Some(warning)) => eprintln!("klavidor-cli: warning: {warning}"),
         Ok(None) => {}
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             return 2;
         }
     }
     let store = match open_store(config).await {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("kemlock-cli: can't open the database: {e}");
+            eprintln!("klavidor-cli: can't open the database: {e}");
             return 1;
         }
     };
     if let Err(e) = fit_for_backup(config, &store).await {
         let _ = store.close().await;
-        eprintln!("kemlock-cli: {e}");
+        eprintln!("klavidor-cli: {e}");
         return 1;
     }
     let outcome = run_backup(&store, &settings, &layout).await;
@@ -309,7 +309,7 @@ pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 
             0
         }
         Err(e) => {
-            eprintln!("kemlock-cli: the backup failed: {e}");
+            eprintln!("klavidor-cli: the backup failed: {e}");
             1
         }
     }
@@ -322,12 +322,12 @@ fn need(value: &Option<String>, what: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("restore needs {what}"))
 }
 
-/// `kemlock-cli restore`.
+/// `klavidor-cli restore`.
 pub(crate) async fn run_restore_command(config: &Config, args: RestoreArgs) -> u8 {
     match run_restore(config, args).await {
         Ok(()) => 0,
         Err((code, message)) => {
-            eprintln!("kemlock-cli: {message}");
+            eprintln!("klavidor-cli: {message}");
             code
         }
     }
@@ -375,10 +375,10 @@ async fn run_restore(config: &Config, args: RestoreArgs) -> Result<(), (u8, Stri
                             .await;
                         let _ = store.close().await;
                         if let Err(e) = saved {
-                            eprintln!("kemlock-cli: couldn't record the drill: {e}");
+                            eprintln!("klavidor-cli: couldn't record the drill: {e}");
                         }
                     }
-                    Err(e) => eprintln!("kemlock-cli: couldn't record the drill: {e}"),
+                    Err(e) => eprintln!("klavidor-cli: couldn't record the drill: {e}"),
                 }
             }
             let report = outcome.map_err(|e| (1, format!("the drill failed: {e}")))?;

@@ -1,6 +1,6 @@
-// Starts a fresh kemlock-server for the journeys and reads the setup code from its log.
+// Starts a fresh klavidor-server for the journeys and reads the setup code from its log.
 //
-//   KEMLOCK_BIN      path to the server binary (default ../target/debug/kemlock-server)
+//   KEMLOCK_BIN      path to the server binary (default ../target/debug/klavidor-server)
 //   BASE_URL         use a server that is already running instead (E2E_BASE_URL works too). It must
 //                    have been started with KEMLOCK_DOMAIN set to this same address. Give E2E_SETUP_CODE too
 //                    when it is a fresh server and the setup journey is to run
@@ -16,7 +16,7 @@ const ANSI = /\u001b\[[0-9;]*m/g;
 
 function defaultBinary(): string {
   const here = fileURLToPath(new URL('.', import.meta.url));
-  const name = process.platform === 'win32' ? 'kemlock-server.exe' : 'kemlock-server';
+  const name = process.platform === 'win32' ? 'klavidor-server.exe' : 'klavidor-server';
   return resolve(here, '..', '..', 'target', 'debug', name);
 }
 

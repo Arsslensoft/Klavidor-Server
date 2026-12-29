@@ -1,4 +1,4 @@
-//! `kemlock-cli server-key rotate`: moves a server from one `server.key` to a new one.
+//! `klavidor-cli server-key rotate`: moves a server from one `server.key` to a new one.
 //!
 //! The order lets it be cut off anywhere and run again:
 //!
@@ -80,7 +80,7 @@ pub fn unfinished_rotation(data: &Path) -> Option<String> {
     data.join(NEW_KEY_FILE).exists().then(|| {
         format!(
             "a server key rotation did not finish ({NEW_KEY_FILE} is in the data folder): run \
-             `kemlock-cli server-key rotate --yes` again before starting the server"
+             `klavidor-cli server-key rotate --yes` again before starting the server"
         )
     })
 }
@@ -528,7 +528,7 @@ async fn replace(
         .map_err(|e| e.to_string())?
     {
         return Err(
-            "a restore into this database did not finish: run the same `kemlock-cli restore` \
+            "a restore into this database did not finish: run the same `klavidor-cli restore` \
              again first"
                 .to_owned(),
         );
@@ -600,12 +600,12 @@ async fn replace(
     let (old, again) = if plan.external {
         (
             "in the server's setting".to_owned(),
-            format!("kemlock-cli server-key rotate --yes --new-key-file {new}"),
+            format!("klavidor-cli server-key rotate --yes --new-key-file {new}"),
         )
     } else {
         (
             format!("in {}", plan.data.join(SERVER_KEY_FILE).display()),
-            "kemlock-cli server-key rotate --yes".to_owned(),
+            "klavidor-cli server-key rotate --yes".to_owned(),
         )
     };
     Err(format!(

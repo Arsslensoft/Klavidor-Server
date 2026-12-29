@@ -1,4 +1,4 @@
-//! `kemlock-cli reset-admin`: start over with a new first admin, or hand the role to an account
+//! `klavidor-cli reset-admin`: start over with a new first admin, or hand the role to an account
 //! that exists.
 //!
 //! Every account with the admin role becomes a plain user, and the first-admin marker is

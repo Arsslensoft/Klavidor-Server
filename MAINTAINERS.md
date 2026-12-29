@@ -30,3 +30,7 @@ from `deploy/proxmox/ct/kemlock-server.sh`, `kemlock_verifier_tag`). A change of
 signs releases, or of the cosign version that verifier pins, leaves installed containers unable to
 verify the next release until that script on `main` says where to take a newer verifier from. Make
 that change with the release that needs it.
+
+That verifier is also why a release carries the `x86_64`, `aarch64` and `armv7` Linux archives twice, as
+`klavidor-server-<version>-…` and as `kemlock-<version>-…`: the one of 0.6.0 and before asks for the
+second name. Dropping it leaves those containers unable to update.
