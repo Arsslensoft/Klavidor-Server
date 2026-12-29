@@ -329,6 +329,27 @@ describe('what an export holds is stored where every client reads it', () => {
     expect(left).toEqual([{ name: 'scan.pdf', reason: 'file' }]);
   });
 
+  it('restores a safe code with its secret and all it holds', () => {
+    const data = {
+      name: 'Family',
+      secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+      period: 300,
+      wordlist: 'eff_en',
+      rotatedAt: 1_700_000_000_000,
+      addedByAnotherApp: { kept: true },
+    };
+    const { items, left, warnings } = batchToItems(
+      batch({ kemlock: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'safe-code', data }] }),
+      ids(),
+      NOW,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.kind).toBe('safe-code');
+    expect(items[0]?.data).toEqual({ ...data, id: items[0]?.id });
+    expect(left).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
   it('names what the server would refuse, and the entries over the limit, each by itself', () => {
     const big = 'x'.repeat(1024 * 1024);
     const { items, warnings, left } = batchToItems(

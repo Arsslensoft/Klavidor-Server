@@ -16,6 +16,15 @@ describe('toCsv', () => {
     expect(csv.endsWith('\r\n')).toBe(true);
   });
 
+  it('has no row for a safe code, so its secret is not in a CSV', () => {
+    const code = vaultItem('safe-code', { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 });
+    const { csv, written, left } = toCsv([code]);
+    expect([written, left]).toEqual([0, 1]);
+    expect(csv).not.toContain('GEZDGNBV');
+    // The Klavidor and Bitwarden exports take it as the vault holds it.
+    expect(exportItemsOf([code], new Set([ME]))).toEqual([{ id: code.id, kind: 'safe-code', data: code.data }]);
+  });
+
   it('writes custom fields, the note and a pin under the names the items hold', () => {
     const a = login('Mail', 'sam', 'pw', ['https://mail.example', 'https://a.example/x,y'], {
       note: 'kept',
