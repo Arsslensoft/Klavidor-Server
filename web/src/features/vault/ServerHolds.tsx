@@ -6,7 +6,7 @@ import { AppDialog } from '@/ui/AppDialog';
 import { Button } from '@/ui/Button';
 import { TechnicalDetails } from '@/ui/TechnicalDetails';
 import '@/styles/item.css';
-import type { VaultItem } from './vault';
+import { type VaultItem, heldName } from './vault';
 
 type T = (id: MessageId, values?: Record<string, string | number>) => string;
 
@@ -52,7 +52,7 @@ export function ServerHolds({
       icon="server"
       footer={<Button onPress={onClose}>{t('detail.close')}</Button>}
     >
-      <p className="muted">{t('detail.server.lede', { name })}</p>
+      <p className="muted">{t(heldName(item) ? 'detail.server.lede' : 'detail.server.ledeUnnamed', { name })}</p>
       <pre className="server-record" data-testid="server-record">
         {serverRecord(item, t)}
       </pre>

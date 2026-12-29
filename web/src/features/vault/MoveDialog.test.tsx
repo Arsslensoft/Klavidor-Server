@@ -101,6 +101,12 @@ describe('Move to a space', () => {
     expect(radios[0]).toBeChecked();
   });
 
+  it('does not put the kind of an item with no name into its sentence', () => {
+    state.all = [];
+    renderWithIntl(<MoveDialog item={make('login', {})} name="Login" onClose={vi.fn()} />);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Choose where this item should be kept.');
+  });
+
   it('moves it to the first place, with the items that link to it, then goes to it, then closes', async () => {
     const login = make('login', { name: 'GitHub', links: [{ id: CODE }] });
     const code = make('otp', { name: 'GitHub code', links: [{ id: LOGIN }] }, { id: CODE });

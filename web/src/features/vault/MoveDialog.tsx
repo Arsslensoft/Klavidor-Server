@@ -21,7 +21,7 @@ import { useCanWrite, useVault, useVaultActions, useWritableCollections } from '
 import { hasSecrets } from './secrets';
 import { isLinked, linkedItems } from './links';
 import { MAX_RELINKS, type MoveTarget, holdsFiles, isHere, moveRefusal, passkeySite, sharesPasskey } from './move';
-import { type VaultItem, spaceOf } from './vault';
+import { type VaultItem, heldName, spaceOf } from './vault';
 
 interface Place {
   value: string;
@@ -114,7 +114,7 @@ export function MoveDialog({ item, name, onClose }: { item: VaultItem; name: str
         </>
       }
     >
-      <p className="muted">{t('detail.move.lede', { name })}</p>
+      <p className="muted">{t(heldName(item) ? 'detail.move.lede' : 'detail.move.ledeUnnamed', { name })}</p>
       {keyHidden && refusal === undefined ? (
         <Notice>
           <p>

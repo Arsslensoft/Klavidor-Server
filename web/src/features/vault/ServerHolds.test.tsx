@@ -65,6 +65,11 @@ describe('ServerHolds', () => {
     return onClose;
   }
 
+  it('does not put the kind of an item with no name into its sentence', () => {
+    renderWithIntl(<ServerHolds item={{ ...item, data: null }} name="Login" onClose={vi.fn()} />);
+    expect(screen.getByRole('dialog')).toHaveTextContent('This is everything the server stores for this item.');
+  });
+
   it('is a modal dialog named by its heading, with the record and what it leaves out', () => {
     open();
     const dialog = screen.getByRole('dialog', { name: 'What the server holds' });
