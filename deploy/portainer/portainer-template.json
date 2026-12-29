@@ -1,0 +1,27 @@
+{
+  "version": "3",
+  "templates": [
+    {
+      "id": 1,
+      "type": 3,
+      "title": "Klavidor Server",
+      "name": "klavidor-server",
+      "description": "Self-hosted, end-to-end encrypted server and web vault for the Klavidor password manager and authenticator",
+      "note": "<p>The web vault needs HTTPS: put a reverse proxy with a certificate in front of port 8080 before you open it.</p><p>The first start writes a one-time setup code to the container's log. The setup page asks for it.</p><p>Back up the file <code>server.key</code> apart from the rest of the data. If it is lost, people can't sign in any more.</p>",
+      "categories": ["Security"],
+      "platform": "linux",
+      "logo": "https://raw.githubusercontent.com/Arsslensoft/Klavidor-Server/main/deploy/listing/icon.png",
+      "repository": {
+        "url": "https://github.com/Arsslensoft/Klavidor-Server",
+        "stackfile": "deploy/listing/compose.yaml"
+      },
+      "env": [
+        {
+          "name": "KLAVIDOR_URL",
+          "label": "Address",
+          "description": "The https:// address people open, such as https://vault.example.com"
+        }
+      ]
+    }
+  ]
+}

@@ -624,6 +624,18 @@ file in that folder that someone else owns (a restored backup, or data an earlie
 root) to that user. Everything the server writes must be inside `/data/kemlock`: if you set
 `database_url` to a SQLite file, put the file in that folder.
 
+## Portainer
+
+1. In Portainer, open Settings, General, App Templates, and set the URL to
+   `https://raw.githubusercontent.com/Arsslensoft/Klavidor-Server/main/deploy/portainer/portainer-template.json`.
+   This replaces the list Portainer shows. To keep your list, use Stacks, Add stack, Repository
+   instead, with `https://github.com/Arsslensoft/Klavidor-Server` and the compose path
+   `deploy/listing/compose.yaml`.
+2. Open Templates, Application, Klavidor Server. Type the `https://` address people will open, and
+   deploy.
+3. Put a reverse proxy with a certificate in front of port 8080 (see Reverse proxies below).
+4. Read the container's log for the setup code.
+
 ## Synology Container Manager
 
 1. Container Manager, Project, Create. Name it `kemlock`, and choose a path such as
