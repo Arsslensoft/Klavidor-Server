@@ -80,6 +80,7 @@ check_series() {
 }
 check_series compose.yaml "$(tag_in compose.yaml 's#^ *image: ghcr.io/arsslensoft/klavidor-server:\([^ ]*\) *$#\1#p')"
 check_series deploy/proxy/traefik/compose.yaml "$(tag_in deploy/proxy/traefik/compose.yaml 's#^ *image: ghcr.io/arsslensoft/klavidor-server:\([^ ]*\) *$#\1#p')"
+check_series deploy/listing/compose.yaml "$(tag_in deploy/listing/compose.yaml 's#^ *image: ghcr.io/arsslensoft/klavidor-server:\([^ ]*\) *$#\1#p')"
 check_series deploy/podman/kemlock.container "$(tag_in deploy/podman/kemlock.container 's#^Image=ghcr.io/arsslensoft/klavidor-server:\(.*\)$#\1#p')"
 check_series deploy/unraid/kemlock-server.xml "$(tag_in deploy/unraid/kemlock-server.xml 's#^ *<Repository>ghcr.io/arsslensoft/klavidor-server:\([^<]*\)</Repository>#\1#p')"
 check_series deploy/truenas/kemlock-server/ix_values.yaml "$(tag_in deploy/truenas/kemlock-server/ix_values.yaml 's#^ *tag: "\([^"]*\)" *$#\1#p')"
