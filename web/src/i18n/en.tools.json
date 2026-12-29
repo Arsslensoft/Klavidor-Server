@@ -212,6 +212,7 @@
   "dup.same.identityFull": "Name, document number and dates",
   "dup.field.label": "Account",
   "dup.field.issuer": "Issuer",
+  "dup.field.period": "Period in seconds",
   "dup.field.cardholder": "Cardholder",
   "dup.field.code": "Security code",
   "dup.field.pin": "PIN",
