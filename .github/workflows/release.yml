@@ -622,6 +622,17 @@ jobs:
           sbom-path: image.spdx.json
           push-to-registry: true
 
+  # The Helm chart of the release (chart.yml), once the image it installs is published.
+  chart:
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.outputs.is_tag == 'true' && needs.publish.result == 'success' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/chart.yml
+
   # The FIPS image: the two native digests joined into one manifest list, tagged <tag>-fips
   # (1.4.2-fips, 1.4-fips, 1-fips, latest-fips, testing-fips), and signed by digest.
   publish-fips:

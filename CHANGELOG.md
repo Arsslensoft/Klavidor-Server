@@ -10,6 +10,16 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Added
+
+- **The Helm chart is published** at `oci://ghcr.io/arsslensoft/charts/kemlock-server`, signed.
+
+### Fixed
+
+- Home Assistant accepts this repository's address in the add-on store. It refused it, because
+  `repository.yaml` was not at the top of the repository.
+- The Unraid template and the TrueNAS listing show Klavidor's icon.
+
 ## [0.6.0] - 2026-12-29
 
 ### Upgrading

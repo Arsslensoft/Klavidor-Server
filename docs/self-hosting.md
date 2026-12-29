@@ -513,7 +513,7 @@ journalctl --user -u kemlock                                      # the setup co
 One replica on SQLite with a PersistentVolumeClaim, or several on PostgreSQL and S3.
 
 ```bash
-helm install kemlock deploy/helm/kemlock-server \
+helm install kemlock oci://ghcr.io/arsslensoft/charts/kemlock-server --version 0.6.0 \
   --set domain=https://vault.example.com \
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
@@ -521,6 +521,9 @@ helm install kemlock deploy/helm/kemlock-server \
   --set 'trustedProxies={10.244.0.0/16}'
 kubectl logs deploy/kemlock-kemlock-server | grep -i "setup code"
 ```
+
+The chart is published from 0.6.0 on, signed with cosign as this repository's `chart.yml`. From a
+checkout of the repository, use `deploy/helm/kemlock-server` in place of the address and the version.
 
 With the ingress on, `trustedProxies` is required: the network of your ingress controller's pods
 (`kubectl get pods -A -o wide` shows their addresses). The server believes `X-Forwarded-For` from
@@ -602,7 +605,7 @@ the same check, with the same pinned cosign, on install and on update.
 ## Home Assistant
 
 Add `https://github.com/arsslensoft/klavidor-server` under Settings, Add-ons, Add-on Store, Repositories (the
-add-on repository is `deploy/home-assistant/`). Install Klavidor Server, set the `domain` option and
+add-on is in `deploy/home-assistant/`). Install Klavidor Server, set the `domain` option and
 start it. Stop the add-on while taking a backup (the add-on sets `backup: cold`).
 
 If you added the repository as `https://github.com/arsslensoft/kemlock-server`, leave that entry as
