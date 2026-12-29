@@ -1207,8 +1207,8 @@ item_key   = AES-256-GCM(owner's "kemlock/v1/item-wrap" child key, nonce, item k
 ```
 
 - `kind` is the item's kind as ASCII, 1 to 64 bytes of `[a-z0-9_-]`, such as `login`, `note`,
-  `file`, `otp` (the MFA code), `backup-codes`, `passkey`, `card`, `identity`, `contact`,
-  `certificate`, `ssh-key`, `pgp-key`. The server checks only the alphabet and the length, so a
+  `file`, `otp` (the MFA code), `safe-code`, `backup-codes`, `passkey`, `card`, `identity`,
+  `contact`, `certificate`, `ssh-key`, `pgp-key`. The server checks only the alphabet and the length, so a
   kind it has never heard of is stored as it is; "Item bodies" below says what each kind holds.
 - The item key wrap is not bound to the revision, so an edit may keep the item key.
 - What the server can check: lengths, that a sealed value is at least 28 bytes, the kind's
@@ -1507,6 +1507,21 @@ A login written before `uris` has `urls` alone, and every address in it is on th
 - `websites` (optional): the hosts a code is used on, as on a login. A code linked to an item that has
   websites shows that item's websites and doesn't write its own; unlinked, it writes the hosts
   typed. `backup-codes` have no `websites` in `kemlock-core`, so there it is a member that app keeps.
+
+### `safe-code`: a safe code
+
+Two people hold one secret, and on a call one asks the other to read two words or six digits. The
+body is `kemlock-core`'s `SafeCode`, and every client derives the same values from it
+(`safe_code_otp.dart`, with its vectors):
+
+- `name`; `secret`: upper-case base32, 20 random bytes when a client makes it; `period`: seconds,
+  `300`, or `30` in compatibility mode (a reader takes `300` for one outside 15 to 86400);
+  `wordlist`: `eff_en`, the only list there is.
+- `note`, `rotatedAt` (when the secret was last replaced, epoch ms) and the members other kinds have.
+
+Editing a safe code keeps its secret. Replacing it is an action of its own, which writes `secret`,
+`rotatedAt` and `updatedAt`. A space that hides secrets from a member shows them the words and
+digits, and neither the secret nor its QR code.
 
 ### `file`: a File item
 
@@ -3771,8 +3786,8 @@ unchanged; a client that doesn't know the envelope shows the JSON as text.
 
 - `kemlockSend` is the envelope version, `1`. A reader that finds another value treats the text as
   plain text.
-- `kind` is the item's kind: `login`, `note`, `card`, `identity`, `otp`, `backup-codes`, `ssh-key`,
-  `pgp-key`, `certificate` or `contact`. `name` is the item's name.
+- `kind` is the item's kind: `login`, `note`, `card`, `identity`, `otp`, `safe-code`,
+  `backup-codes`, `ssh-key`, `pgp-key`, `certificate` or `contact`. `name` is the item's name.
 - `fields` maps a field key to a non-empty string. Each kind sends only the keys it names, in this
   order, and nothing else: no id, history, favorite, pin or timestamp.
 
@@ -3783,6 +3798,7 @@ unchanged; a client that doesn't know the envelope shows the JSON as text.
 | `card` | `cardholder`, `number`, `brand`, `expiry` (`MM/YYYY`), `code`, `pin`, `note` |
 | `identity` | `title`, `givenName`, `middleName`, `familyName`, `company`, `email`, `phone`, `username`, `birthDate`, `address` (lines, one per line), `city`, `region`, `postalCode`, `country`, `note` |
 | `otp` | `type`, `issuer`, `label`, `secret`, `algorithm`, `digits`, `period`, `counter`, `note` |
+| `safe-code` | `secret`, `period`, `note` |
 | `backup-codes` | `serviceName`, `codes` (the unused ones, one per line), `note` |
 | `ssh-key` | `algorithm`, `public`, `private`, `note` |
 | `pgp-key` | `public`, `private`, `note` |

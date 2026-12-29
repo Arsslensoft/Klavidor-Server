@@ -17,7 +17,7 @@ and no definition has a "required" flag.
 | `id` | A UUID, stable across renames. An item that carries a value for the field names it by this id. |
 | `name` | 1 to 64 characters, no control characters, white space collapsed. Unique across the server, whatever the case. |
 | `type` | `text`, `hidden` (masked until shown) or `checkbox`. |
-| `kinds` | The word `"all"` (every type that takes custom fields, now and later), or a list of item kind ids from `login`, `note`, `otp` (MFA code), `backup-codes`, `card`, `identity`, `contact`, `certificate`, `ssh-key`, `pgp-key`, in that order. A file and a passkey take no custom fields. |
+| `kinds` | The word `"all"` (every type that takes custom fields, now and later), or a list of item kind ids from `login`, `note`, `otp` (MFA code), `safe-code`, `backup-codes`, `card`, `identity`, `contact`, `certificate`, `ssh-key`, `pgp-key`, in that order. A file and a passkey take no custom fields. |
 
 A server holds at most 100 definitions.
 
