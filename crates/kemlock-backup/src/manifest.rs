@@ -1,5 +1,5 @@
 //! The manifest: what an archive says it holds. Row counts of every table and the size and SHA-256
-//! of every file, so a restore (and the drill, `kemlock-cli restore --check`) can tell whether what
+//! of every file, so a restore (and the drill, `klavidor-cli restore --check`) can tell whether what
 //! came out of an archive is what went into it.
 
 use crate::error::BackupError;

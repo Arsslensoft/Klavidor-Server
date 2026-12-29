@@ -1,4 +1,4 @@
-//! `kemlock-cli opaque-epoch`: list, rotate, and purge versioned OPRF `ServerSetup` epochs.
+//! `klavidor-cli opaque-epoch`: list, rotate, and purge versioned OPRF `ServerSetup` epochs.
 
 use kemlock_app::ports::OpaqueEpochRepo;
 use kemlock_crypto::opaque::OpaqueServer;
@@ -48,7 +48,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<OpaqueEpochArgs, String> {
             Ok(OpaqueEpochArgs::Purge { epoch, yes })
         }
         _ => {
-            Err("usage: kemlock-cli opaque-epoch <list | rotate | purge <epoch> --yes>".to_owned())
+            Err("usage: klavidor-cli opaque-epoch <list | rotate | purge <epoch> --yes>".to_owned())
         }
     }
 }
@@ -57,14 +57,14 @@ pub(crate) async fn run(config: &Config, cmd: OpaqueEpochArgs) -> u8 {
     let store = match kemlock_server::backups::open_store(config).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("kemlock-cli: database: {e}");
+            eprintln!("klavidor-cli: database: {e}");
             return 1;
         }
     };
     let code = match keyed(&store, config).await {
         Ok(seal) => exec(&store, &seal, config, cmd).await,
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             1
         }
     };
@@ -90,7 +90,7 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
     let mut rows = match store.list_opaque_epochs().await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("kemlock-cli: couldn't list opaque epochs: {e}");
+            eprintln!("klavidor-cli: couldn't list opaque epochs: {e}");
             return 1;
         }
     };
@@ -98,14 +98,14 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
         let initial = match load_opaque_server(&config.data_folder, seal) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("kemlock-cli: couldn't load initial opaque-setup: {e}");
+                eprintln!("klavidor-cli: couldn't load initial opaque-setup: {e}");
                 return 1;
             }
         };
         let initial2 = match load_opaque2_server(&config.data_folder, seal) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("kemlock-cli: couldn't load initial opaque2-setup: {e}");
+                eprintln!("klavidor-cli: couldn't load initial opaque2-setup: {e}");
                 return 1;
             }
         };
@@ -118,11 +118,11 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
         let sealed = seal_opaque_epoch(seal, 1, &initial);
         let sealed2 = seal_opaque2_epoch(seal, 1, &initial2);
         if let Err(e) = store.put_opaque_epoch(&meta, &sealed).await {
-            eprintln!("kemlock-cli: couldn't seed epoch 1: {e}");
+            eprintln!("klavidor-cli: couldn't seed epoch 1: {e}");
             return 1;
         }
         if let Err(e) = store.put_opaque2_epoch(1, &sealed2).await {
-            eprintln!("kemlock-cli: couldn't seed opaque2 epoch 1: {e}");
+            eprintln!("klavidor-cli: couldn't seed opaque2 epoch 1: {e}");
             return 1;
         }
         rows.push((meta, sealed));
@@ -154,7 +154,7 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
                         .await
                 {
                     eprintln!(
-                        "kemlock-cli: couldn't mark epoch {} retiring: {e}",
+                        "klavidor-cli: couldn't mark epoch {} retiring: {e}",
                         meta.epoch
                     );
                     return 1;
@@ -164,7 +164,7 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
             let fresh2 = match Opaque2ServerSetup::generate(next_epoch) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("kemlock-cli: couldn't generate opaque2 epoch {next_epoch}: {e}");
+                    eprintln!("klavidor-cli: couldn't generate opaque2 epoch {next_epoch}: {e}");
                     return 1;
                 }
             };
@@ -177,46 +177,46 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
             let sealed = seal_opaque_epoch(seal, next_epoch, &fresh);
             let sealed2 = seal_opaque2_epoch(seal, next_epoch, &fresh2);
             if let Err(e) = store.put_opaque_epoch(&new_meta, &sealed).await {
-                eprintln!("kemlock-cli: couldn't store epoch {next_epoch}: {e}");
+                eprintln!("klavidor-cli: couldn't store epoch {next_epoch}: {e}");
                 return 1;
             }
             if let Err(e) = store.put_opaque2_epoch(next_epoch, &sealed2).await {
-                eprintln!("kemlock-cli: couldn't store opaque2 epoch {next_epoch}: {e}");
+                eprintln!("klavidor-cli: couldn't store opaque2 epoch {next_epoch}: {e}");
                 return 1;
             }
             println!(
-                "rotated OPRF keyring to active epoch {next_epoch}; restart kemlock-server so active nodes pick it up"
+                "rotated OPRF keyring to active epoch {next_epoch}; restart klavidor-server so active nodes pick it up"
             );
             0
         }
         OpaqueEpochArgs::Purge { epoch, yes } => {
             if !yes {
-                eprintln!("kemlock-cli: refusing to purge epoch {epoch} without --yes");
+                eprintln!("klavidor-cli: refusing to purge epoch {epoch} without --yes");
                 return 2;
             }
             let Some((meta, _)) = rows.iter().find(|(m, _)| m.epoch == epoch) else {
-                eprintln!("kemlock-cli: epoch {epoch} does not exist");
+                eprintln!("klavidor-cli: epoch {epoch} does not exist");
                 return 1;
             };
             if meta.status == OpaqueEpochStatus::Active {
-                eprintln!("kemlock-cli: cannot purge the active epoch ({epoch}); rotate first");
+                eprintln!("klavidor-cli: cannot purge the active epoch ({epoch}); rotate first");
                 return 1;
             }
             let remaining = match store.count_users_in_opaque_epoch(epoch).await {
                 Ok(n) => n,
                 Err(e) => {
-                    eprintln!("kemlock-cli: couldn't count accounts in epoch {epoch}: {e}");
+                    eprintln!("klavidor-cli: couldn't count accounts in epoch {epoch}: {e}");
                     return 1;
                 }
             };
             if remaining > 0 {
                 eprintln!(
-                    "kemlock-cli: refusing to purge epoch {epoch}: {remaining} account(s) still reference it"
+                    "klavidor-cli: refusing to purge epoch {epoch}: {remaining} account(s) still reference it"
                 );
                 return 1;
             }
             if let Err(e) = store.delete_opaque_epoch(epoch).await {
-                eprintln!("kemlock-cli: couldn't delete epoch {epoch}: {e}");
+                eprintln!("klavidor-cli: couldn't delete epoch {epoch}: {e}");
                 return 1;
             }
             println!("purged OPRF epoch {epoch}");

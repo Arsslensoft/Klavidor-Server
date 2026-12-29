@@ -75,6 +75,11 @@ docker buildx version >/dev/null 2>&1 || die "docker buildx is needed"
 work="$(mktemp -d)"
 cleanup() { if [ "$keep" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi; }
 trap cleanup EXIT
+# The names of the archive and of the programs: up to 0.6.0 they were others.
+case "$version" in
+  0.[0-5].* | 0.6.0) name="kemlock-$version-$target"; programs=(kemlock-server kemlock-cli) ;;
+  *) name="klavidor-server-$version-$target"; programs=(klavidor-server klavidor-cli) ;;
+esac
 export MSYS_NO_PATHCONV=1
 
 # 1. The source at the tag.
@@ -122,23 +127,22 @@ published="$work/published"
 mkdir -p "$published"
 if [ "$mode" = image ]; then
   cid="$(docker create --platform "$platform" "$IMAGE_NAME:$version")"
-  for f in kemlock-server kemlock-cli; do
+  for f in "${programs[@]}"; do
     docker cp "$cid:/usr/local/bin/$f" "$published/$f" >/dev/null
   done
   docker rm "$cid" >/dev/null
 else
-  name="kemlock-$version-$target"
   curl -fsSL -o "$work/$name.tar.gz" "$RELEASES/$tag/$name.tar.gz"
   curl -fsSL -o "$work/SHA256SUMS" "$RELEASES/$tag/SHA256SUMS"
   (cd "$work" && grep " $name.tar.gz\$" SHA256SUMS | sha256sum -c - >/dev/null) \
     || die "the downloaded archive doesn't match the release's SHA256SUMS"
   tar -xzf "$work/$name.tar.gz" -C "$work"
-  for f in kemlock-server kemlock-cli; do cp "$work/$name/$f" "$published/$f"; done
+  for f in "${programs[@]}"; do cp "$work/$name/$f" "$published/$f"; done
 fi
 
 # 4. Compare.
 differ=()
-for f in kemlock-server kemlock-cli; do
+for f in "${programs[@]}"; do
   a="$(sha256sum "$rebuilt/$f" | cut -d' ' -f1)"
   b="$(sha256sum "$published/$f" | cut -d' ' -f1)"
   if [ "$a" != "$b" ]; then

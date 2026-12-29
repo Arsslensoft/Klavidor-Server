@@ -1,7 +1,7 @@
-//! `kemlock-server healthcheck`: the image's `HEALTHCHECK`, with no shell and no curl.
+//! `klavidor-server healthcheck`: the image's `HEALTHCHECK`, with no shell and no curl.
 //!
 //! One `GET /alive` to the server's own port over loopback. It lives in the server binary so the
-//! image carries one executable; `kemlock-cli healthcheck` calls the same code.
+//! image carries one executable; `klavidor-cli healthcheck` calls the same code.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};

@@ -232,12 +232,26 @@ jobs:
             --build-arg SOURCE_DATE_EPOCH="$EPOCH" --build-arg WITH_WEB="$WITH_WEB" \
             --build-arg KEMLOCK_GIT_COMMIT="$GITHUB_SHA" \
             --output type=local,dest=bin .
-          name="kemlock-$VERSION-$TARGET"
-          mkdir -p "pkg/$name" dist
-          cp bin/kemlock-server bin/kemlock-cli LICENSE NOTICE THIRD-PARTY-NOTICES.txt README.md "pkg/$name/"
-          # A fixed order, owner and time: the archive of the same binaries is the same bytes.
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" \
-            -C pkg -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+          mkdir -p dist
+          package() {
+            local name="$1"
+            mkdir -p "pkg/$name"
+            cp bin/klavidor-server bin/klavidor-cli LICENSE NOTICE THIRD-PARTY-NOTICES.txt README.md "pkg/$name/"
+            # The programs' names up to 0.6.0, for services and scripts that use them.
+            ln -s klavidor-server "pkg/$name/kemlock-server"
+            ln -s klavidor-cli "pkg/$name/kemlock-cli"
+            # A fixed order, owner and time: the archive of the same binaries is the same bytes.
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" \
+              -C pkg -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+          }
+          package "klavidor-server-$VERSION-$TARGET"
+          # The archive's name up to 0.6.0 as well. A Proxmox container installed with 0.6.0 or
+          # before checks the next release with the verifier it was installed with, which asks for
+          # this name: without it, it could never update.
+          case "$TARGET" in
+            x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | armv7-unknown-linux-musleabihf)
+              package "kemlock-$VERSION-$TARGET" ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.is_tag == 'true'
         with:
@@ -352,7 +366,9 @@ jobs:
             --security-opt no-new-privileges:true -v kdata:/data -p 127.0.0.1:8080:8080 \
             -e KEMLOCK_DOMAIN=http://localhost:8080 "$IMAGE" >/dev/null
           for _ in $(seq 1 90); do
-            if docker exec kemlock /usr/local/bin/kemlock-server healthcheck 2>/dev/null; then
+            if docker exec kemlock /usr/local/bin/klavidor-server healthcheck 2>/dev/null; then
+              # Health checks outside the image also use the program's name up to 0.6.0.
+              docker exec kemlock /usr/local/bin/kemlock-server healthcheck
               echo "started on $PLATFORM"; exit 0
             fi
             sleep 2
@@ -395,12 +411,12 @@ jobs:
           docker pull --platform "$PLATFORM" "$IMAGE" >/dev/null
           disk="$(docker image inspect "$IMAGE" --format '{{.Size}}')"
           cid="$(docker create --platform "$PLATFORM" "$IMAGE")"
-          bin="$(docker cp "$cid:/usr/local/bin/kemlock-server" - | wc -c)"
+          bin="$(docker cp "$cid:/usr/local/bin/klavidor-server" - | wc -c)"
           docker rm "$cid" >/dev/null
           manifest="$(docker buildx imagetools inspect "$IMAGE" --raw \
             | jq -r --arg a "$ARCH" '.manifests[] | select(.platform.architecture==$a and .platform.os=="linux") | .digest' | head -n1)"
           pull="$(docker buildx imagetools inspect "${IMAGE%@*}@$manifest" --raw | jq '[.config.size] + [.layers[].size] | add')"
-          echo "kemlock-server $bin B (tar stream), image on disk $disk B, pull $pull B"
+          echo "klavidor-server $bin B (tar stream), image on disk $disk B, pull $pull B"
           [ "$bin" -le $((40*1024*1024)) ] || { echo "the binary is over 40 MiB (target 25, #27)" >&2; exit 1; }
           [ "$disk" -le $((42*1024*1024)) ] || { echo "the image on disk is over 42 MiB (target 30, #27)" >&2; exit 1; }
           [ "$pull" -le $((22*1024*1024)) ] || { echo "the pull size is over 22 MiB (target 15, #27)" >&2; exit 1; }
@@ -424,13 +440,13 @@ jobs:
               if [ -f "$candidate" ]; then f="$candidate"; break; fi
             done
             [ -n "$f" ] || { echo "no SBOM written for $crate" >&2; exit 1; }
-            cp "$f" "sbom/$crate.cdx.json"
+            cp "$f" "sbom/${crate/kemlock/klavidor}.cdx.json"
           done
       - name: CycloneDX SBOM of the web vault's npm tree
         run: |
           set -euo pipefail
           if [ -f web/package-lock.json ]; then
-            (cd web && npm sbom --sbom-format cyclonedx --omit dev --package-lock-only) > sbom/kemlock-web.cdx.json
+            (cd web && npm sbom --sbom-format cyclonedx --omit dev --package-lock-only) > sbom/klavidor-web.cdx.json
           else
             echo "web/ has not landed: no npm SBOM"
           fi
@@ -869,14 +885,17 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          name="kemlock-$VERSION-${{ matrix.target }}"
+          name="klavidor-server-$VERSION-${{ matrix.target }}"
           mkdir -p "pkg/$name" dist
-          cp "target/${{ matrix.target }}/release/kemlock-server${{ matrix.exe }}" \
-             "target/${{ matrix.target }}/release/kemlock-cli${{ matrix.exe }}" \
+          cp "target/${{ matrix.target }}/release/klavidor-server${{ matrix.exe }}" \
+             "target/${{ matrix.target }}/release/klavidor-cli${{ matrix.exe }}" \
              LICENSE NOTICE THIRD-PARTY-NOTICES.txt README.md "pkg/$name/"
           if [ "${{ matrix.ext }}" = zip ]; then
             (cd pkg && 7z a -tzip "../dist/$name.zip" "$name")
           else
+            # The programs' names up to 0.6.0, for services and scripts that use them.
+            ln -s klavidor-server "pkg/$name/kemlock-server"
+            ln -s klavidor-cli "pkg/$name/kemlock-cli"
             tar -C pkg -czf "dist/$name.tar.gz" "$name"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

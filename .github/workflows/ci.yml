@@ -286,7 +286,7 @@ jobs:
       - name: Run the journeys
         working-directory: web
         env:
-          KEMLOCK_BIN: ${{ github.workspace }}/target/debug/kemlock-server
+          KEMLOCK_BIN: ${{ github.workspace }}/target/debug/klavidor-server
         run: npm run e2e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -332,7 +332,11 @@ jobs:
           docker run -d --name kemlock --read-only --cap-drop ALL             --security-opt no-new-privileges:true -v kdata:/data             -p 127.0.0.1:8080:8080 -e KEMLOCK_DOMAIN=http://localhost:8080 kemlock-server:ci >/dev/null
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/alive; then
-              echo; echo "answered /alive"; exit 0
+              echo; echo "answered /alive"
+              # Health checks outside the image also use the program's name up to 0.6.0.
+              docker exec kemlock /usr/local/bin/klavidor-server healthcheck
+              docker exec kemlock /usr/local/bin/kemlock-server healthcheck
+              exit 0
             fi
             sleep 2
           done

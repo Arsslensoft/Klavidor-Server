@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// The journeys run against a real kemlock-server that embeds the built web vault
+// The journeys run against a real klavidor-server that embeds the built web vault
 // (`cargo build -p kemlock-server --features web` after `npm run build`), so the CSP, the
 // isolation headers and the real crypto worker are all in play. e2e/global-setup.ts starts it on
 // a free port with a fresh data folder; see the README for the environment variables.

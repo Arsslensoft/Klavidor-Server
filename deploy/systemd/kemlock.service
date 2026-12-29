@@ -1,7 +1,7 @@
-# systemd unit for the static kemlock-server binary (also what the .deb and .rpm packages install).
+# systemd unit for the static klavidor-server binary (also what the .deb and .rpm packages install).
 #
 #   useradd --system --home-dir /var/lib/kemlock --shell /usr/sbin/nologin kemlock
-#   install -m 0755 kemlock-server kemlock-cli /usr/local/bin/
+#   install -m 0755 klavidor-server klavidor-cli /usr/local/bin/
 #   install -m 0644 kemlock.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now kemlock
 #
@@ -24,7 +24,7 @@ Environment=KEMLOCK_DATA_FOLDER=/var/lib/kemlock
 # /etc/kemlock/server.key (owned by root, mode 0600), then uncomment these two lines.
 #LoadCredential=server.key:/etc/kemlock/server.key
 #Environment=KEMLOCK_SERVER_KEY_FILE=%d/server.key
-ExecStart=/usr/local/bin/kemlock-server
+ExecStart=/usr/local/bin/klavidor-server
 Restart=on-failure
 RestartSec=5
 # Requests in flight and mail still to send get 30 s each.

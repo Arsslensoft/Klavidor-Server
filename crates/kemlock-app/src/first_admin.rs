@@ -11,7 +11,7 @@ use crate::ports::StoreError;
 use kemlock_domain::{SecretKeyCopy, User, UserId, UserResilience};
 use std::future::Future;
 
-/// The `settings` key of the marker. `kemlock-cli reset-admin` deletes it to start over.
+/// The `settings` key of the marker. `klavidor-cli reset-admin` deletes it to start over.
 pub const MARKER_KEY: &str = "first_admin";
 
 pub trait FirstAdminRepo: Send + Sync {

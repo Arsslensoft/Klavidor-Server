@@ -1,8 +1,8 @@
-//! kemlock-cli: migrate, healthcheck, reset-admin, backup, restore, forget-key-copy,
+//! klavidor-cli: migrate, healthcheck, reset-admin, backup, restore, forget-key-copy,
 //! opaque-epoch, server-key.
 //!
 //! It reads the same configuration as the server (environment, then the TOML file), so
-//! `kemlock-cli migrate` and the container's `HEALTHCHECK` need nothing more.
+//! `klavidor-cli migrate` and the container's `HEALTHCHECK` need nothing more.
 
 mod backup_cmd;
 mod opaque_epoch_cmd;
@@ -14,9 +14,9 @@ use kemlock_server::keys;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-kemlock-cli: administration for Klavidor Server
+klavidor-cli: administration for Klavidor Server
 
-usage: kemlock-cli <command>
+usage: klavidor-cli <command>
 
 commands:
   migrate        apply pending database migrations, then exit
@@ -152,7 +152,7 @@ fn parse_forget_key_copy(rest: &[String]) -> Result<Command, String> {
 async fn forget_key_copy(config: &Config, file: &str, yes: bool) -> u8 {
     if !yes {
         eprintln!(
-            "kemlock-cli: refusing without --yes: the next start of a server replaces the copy of \
+            "klavidor-cli: refusing without --yes: the next start of a server replaces the copy of \
              {file} with its own file, or makes a new key"
         );
         return 2;
@@ -160,7 +160,7 @@ async fn forget_key_copy(config: &Config, file: &str, yes: bool) -> u8 {
     let store = match kemlock_server::backups::open_store(config).await {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("kemlock-cli: can't open the database: {e}");
+            eprintln!("klavidor-cli: can't open the database: {e}");
             return 1;
         }
     };
@@ -176,7 +176,7 @@ async fn forget_key_copy(config: &Config, file: &str, yes: bool) -> u8 {
             0
         }
         Err(e) => {
-            eprintln!("kemlock-cli: forget-key-copy failed: {e}");
+            eprintln!("klavidor-cli: forget-key-copy failed: {e}");
             1
         }
     }
@@ -187,7 +187,7 @@ fn healthcheck(config: &Config) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         eprintln!(
-            "kemlock-cli: nothing answered /alive on port {}",
+            "klavidor-cli: nothing answered /alive on port {}",
             config.port
         );
         ExitCode::FAILURE
@@ -207,13 +207,13 @@ async fn migrate(config: &Config) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("kemlock-cli: migration failed: {e}");
+                    eprintln!("klavidor-cli: migration failed: {e}");
                     ExitCode::FAILURE
                 }
             }
         }
         Err(e) => {
-            eprintln!("kemlock-cli: can't open the database: {e}");
+            eprintln!("klavidor-cli: can't open the database: {e}");
             ExitCode::FAILURE
         }
     }
@@ -249,14 +249,14 @@ async fn reset_admin(config: &Config, yes: bool, promote: Option<String>) -> u8 
     );
     if !yes {
         eprintln!(
-            "kemlock-cli: refusing without --yes: this changes who can administer the server"
+            "klavidor-cli: refusing without --yes: this changes who can administer the server"
         );
         return 2;
     }
     let promote = match promote.as_deref().map(kemlock_domain::Email::parse) {
         Some(Ok(email)) => Some(email),
         Some(Err(_)) => {
-            eprintln!("kemlock-cli: --promote needs an email address");
+            eprintln!("klavidor-cli: --promote needs an email address");
             return 2;
         }
         None => None,
@@ -264,7 +264,7 @@ async fn reset_admin(config: &Config, yes: bool, promote: Option<String>) -> u8 
     let store = match kemlock_server::backups::open_store(config).await {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("kemlock-cli: can't open the database: {e}");
+            eprintln!("klavidor-cli: can't open the database: {e}");
             return 1;
         }
     };
@@ -302,7 +302,7 @@ async fn reset_admin(config: &Config, yes: bool, promote: Option<String>) -> u8 
             0
         }
         Err(e) => {
-            eprintln!("kemlock-cli: reset-admin failed: {e}");
+            eprintln!("klavidor-cli: reset-admin failed: {e}");
             1
         }
     }
@@ -314,7 +314,7 @@ async fn main() -> ExitCode {
     let command = match parse(&args) {
         Ok(command) => command,
         Err(message) => {
-            eprintln!("kemlock-cli: {message}\n\n{USAGE}");
+            eprintln!("klavidor-cli: {message}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -329,7 +329,7 @@ async fn main() -> ExitCode {
     let config = match Config::load() {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("kemlock-cli: {e}");
+            eprintln!("klavidor-cli: {e}");
             return ExitCode::from(2);
         }
     };

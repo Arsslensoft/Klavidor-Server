@@ -1,5 +1,5 @@
 //! Restoring from a backup, the restore drill, and putting a pre-migration copy back
-//! (`kemlock-cli restore`).
+//! (`klavidor-cli restore`).
 //!
 //! - [`restore`] replaces this server's database and files with an archive's. It needs the age
 //!   identity (the secret half of the recipient the archive was encrypted to) and, when the data
@@ -252,7 +252,7 @@ pub fn unfinished_restore(data_folder: &Path) -> Option<String> {
     let note = data_folder.join(UNFINISHED_RESTORE_FILE);
     note.try_exists().unwrap_or(true).then(|| {
         format!(
-            "a restore did not finish ({} is there): run the same `kemlock-cli restore` again \
+            "a restore did not finish ({} is there): run the same `klavidor-cli restore` again \
              before starting the server",
             note.display()
         )
@@ -409,7 +409,7 @@ pub struct ArchiveInfo {
 
 /// Opens the archive far enough to say what it is, changing nothing: decrypts and unpacks it into a
 /// scratch folder under the data folder, checks its authentication code (as `restore` does, with
-/// the key given or the data folder's own) and its manifest, and reports. `kemlock-cli restore`
+/// the key given or the data folder's own) and its manifest, and reports. `klavidor-cli restore`
 /// shows this before it asks for `--yes`.
 pub async fn inspect_archive(
     config: &Config,
@@ -936,7 +936,7 @@ fn unused_replaced_name(folder: &Path, at: i64) -> PathBuf {
 }
 
 /// Puts the copy the server made before the upgrade to `version` back as the SQLite database
-/// (`kemlock-cli restore --pre-migration <version>`). Stop the server first. The database it
+/// (`klavidor-cli restore --pre-migration <version>`). Stop the server first. The database it
 /// replaces, with its `-wal` and `-shm` files, is moved to `backups/replaced-<time>.sqlite3`, so
 /// nothing is lost but the writes made since the upgrade are not in the copy. A copy SQLite finds
 /// damaged is refused and nothing moves. The database put back is marked as restored, so devices

@@ -698,7 +698,7 @@ fn is_age_recipient(value: &str) -> bool {
     })
 }
 
-/// A Klavidor backup key, as `kemlock-cli backup keygen` prints it: the prefix and the 1600 bytes
+/// A Klavidor backup key, as `klavidor-cli backup keygen` prints it: the prefix and the 1600 bytes
 /// of a hybrid public key.
 fn is_backup_key(value: &str) -> bool {
     value

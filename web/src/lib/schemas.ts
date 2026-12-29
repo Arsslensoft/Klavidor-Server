@@ -56,7 +56,7 @@ export const serverBasicsSchema = z.object({
 export type ServerBasicsValues = z.infer<typeof serverBasicsSchema>;
 
 /**
- * What backups can be encrypted to: a Klavidor backup key, as `kemlock-cli backup keygen` prints it
+ * What backups can be encrypted to: a Klavidor backup key, as `klavidor-cli backup keygen` prints it
  * (the prefix and 1600 bytes), or an age public key.
  */
 export const BACKUP_RECIPIENT = /^(?:age1[a-z0-9]{58}|klavidor1-backup-[A-Za-z0-9_-]{2134})$/;

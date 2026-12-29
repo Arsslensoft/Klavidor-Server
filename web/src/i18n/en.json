@@ -23,7 +23,7 @@
   "field.masterPassword": "Master password",
 
   "admin.reauth.wrong": "That code didn't match. Wait for the next one and try again.",
-  "error.ageRecipient": "That isn't a key backups can use: a Klavidor backup key (klavidor1-backup-...) or an age key (age1 and 58 more characters). If yours starts with age1pq1, make another with kemlock-cli backup keygen.",
+  "error.ageRecipient": "That isn't a key backups can use: a Klavidor backup key (klavidor1-backup-...) or an age key (age1 and 58 more characters). If yours starts with age1pq1, make another with klavidor-cli backup keygen.",
   "error.code": "Type the 6 digits from your authenticator app.",
   "error.credentials": "The email or password is wrong, or the code has expired.",
   "error.credentialsOrKey": "The email or password is wrong, or this account has a Secret Key. If it has one, enter it too.",
@@ -165,7 +165,7 @@
   "setup.code.label": "Setup code",
   "setup.code.hint": "Wrong tries slow it down: after a few, you wait a little longer before each new one.",
   "setup.code.note1": "<b>The code makes the first admin, and nothing else.</b> It stops working the moment that account exists.",
-  "setup.code.note2": "Lose the admin account later? Run <code>kemlock-cli reset-admin</code> on the server.",
+  "setup.code.note2": "Lose the admin account later? Run <code>klavidor-cli reset-admin</code> on the server.",
   "setup.code.insecure": "<b>This address isn't HTTPS or localhost.</b> The keys this browser makes need a secure connection, and the server refuses setup without one. Open this page at your reverse proxy's HTTPS address.",
 
   "invite.title": "Make your account",
@@ -271,7 +271,7 @@
   "setup.server.backupSixHours": "6 hours",
   "setup.server.backupKeep": "Keep",
   "setup.server.backupRecipient": "Encrypt backups to this key",
-  "setup.server.backupRecipientHint": "kemlock-cli backup keygen backup.key makes one, and so does age-keygen -pq=false. Only the matching identity file can open the backups. Keep that file off this server.",
+  "setup.server.backupRecipientHint": "klavidor-cli backup keygen backup.key makes one, and so does age-keygen -pq=false. Only the matching identity file can open the backups. Keep that file off this server.",
   "setup.server.keyTitle": "Store <mono>server.key</mono> on its own",
   "setup.server.keyBody": "Backups leave out this server's own key on purpose, and a restore needs it. Keep a copy apart from the backups and off this machine, such as on an offline drive.",
   "setup.server.keyPath": "It's at <mono>/data/server.key</mono> in the data volume.",
