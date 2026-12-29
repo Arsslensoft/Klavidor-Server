@@ -389,6 +389,15 @@ describe('a safe code', () => {
     expect(screen.queryByRole('menuitem', { name: 'Make a copy' })).toBeNull();
   });
 
+  it('tells a member who may only read it that its secret is hidden, not a password', () => {
+    state.hidesSecrets = () => true;
+    state.canWrite = () => false;
+    show(make('safe-code', data, shared));
+    state.hidesSecrets = () => false;
+    expect(screen.getByText(/view access only, with its secret hidden/)).toBeInTheDocument();
+    expect(screen.queryByText(/with its password hidden/)).toBeNull();
+  });
+
   it('offers no copy of a safe code its space does not let out', async () => {
     state.stays = true;
     show(make('safe-code', data, shared));

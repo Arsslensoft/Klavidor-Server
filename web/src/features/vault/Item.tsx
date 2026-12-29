@@ -295,7 +295,15 @@ export default function Item() {
       ) : null}
       {readable && !writable && !trashed ? (
         <Notice>
-          <p>{t(hidden && hasSecrets(item) ? 'detail.readOnlyHidden' : 'detail.readOnly')}</p>
+          <p>
+            {t(
+              !(hidden && hasSecrets(item))
+                ? 'detail.readOnly'
+                : item.kind === 'safe-code'
+                  ? 'detail.safeCode.readOnlyHidden'
+                  : 'detail.readOnlyHidden',
+            )}
+          </p>
         </Notice>
       ) : null}
 
