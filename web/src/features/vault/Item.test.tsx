@@ -31,6 +31,8 @@ const state = vi.hoisted(() => ({
   askFailed: false,
   askError: undefined as unknown,
   homeOnly: false,
+  // Whether the space of a safe code forbids export (exportRule.ts, tested by itself).
+  stays: false,
 }));
 
 vi.mock('@/app/services', () => ({
@@ -43,6 +45,10 @@ vi.mock('@/features/reports/useSpaceRequests', () => ({
   useAskChangePassword: () => ({ mutate: state.ask, isPending: false, isError: state.askFailed, error: state.askError }),
 }));
 vi.mock('./backNav', () => ({ useBackToList: () => state.backToList }));
+vi.mock('./exportRule', () => ({
+  useExportRule: () => ({ stays: (item: VaultItem) => item.kind === 'safe-code' && state.stays, checking: false }),
+  useSpaceShares: () => !state.stays,
+}));
 vi.mock('./hooks', () => ({
   useVaultItem: () => ({ item: state.item, isLoading: false }),
   useVault: () => ({ all: state.all }),
@@ -127,6 +133,7 @@ beforeEach(() => {
   state.adminFields = [];
   state.canWrite = () => true;
   state.trashing = false;
+  state.stays = false;
 });
 
 describe('the item page header', () => {
@@ -367,6 +374,27 @@ describe('a safe code', () => {
     state.canWrite = () => false;
     show(make('safe-code', data));
     expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
+  });
+
+  const shared = { owner: 'space:00000000-0000-4000-8000-0000000000bb', collectionId: '00000000-0000-4000-8000-0000000000cc' };
+
+  it('gives no QR code, new secret or copy to a member whose space hides its secret', async () => {
+    state.hidesSecrets = () => true;
+    show(make('safe-code', data, shared));
+    state.hidesSecrets = () => false;
+    expect(screen.queryByRole('button', { name: 'Share QR code in person' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Family' }));
+    await screen.findAllByRole('menuitem');
+    expect(screen.queryByRole('menuitem', { name: 'Make a copy' })).toBeNull();
+  });
+
+  it('offers no copy of a safe code its space does not let out', async () => {
+    state.stays = true;
+    show(make('safe-code', data, shared));
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Family' }));
+    expect(await screen.findByRole('menuitem', { name: 'Move to a space' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Make a copy' })).toBeNull();
   });
 });
 

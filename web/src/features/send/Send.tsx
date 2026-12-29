@@ -1,7 +1,7 @@
 // Send (canvas: Send): share a text, a small file or an item of the vault through a link. It is encrypted in this
 // browser and the key travels after the `#` in the link, which never reaches the server.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createSendsApi, type SendFormat } from '@/api/sends';
 import type { SendDto, SendKind } from '@/api/sends';
 import { ApiError } from '@/api/errors';
@@ -20,6 +20,7 @@ import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { PasswordInput } from '@/ui/PasswordInput';
 import '@/styles/tools.css';
+import { useExportRule } from '@/features/vault/exportRule';
 import { useHidesSecrets, useVault } from '@/features/vault/hooks';
 import { hasSecrets } from '@/features/vault/secrets';
 import { SENDABLE_KIND_ORDER, type SendableKind, kindIcon, kindLabel, timeAgo } from '@/features/vault/kinds';
@@ -488,8 +489,10 @@ export default function Send() {
   const client = useQueryClient();
   const { active } = useVault();
   const hidesSecrets = useHidesSecrets();
-  // An item whose password its space hides is not offered: the Send would show it.
-  const sendable = useMemo(() => active.filter((item) => !(hidesSecrets(item) && hasSecrets(item))), [active, hidesSecrets]);
+  // An item whose password its space hides is not offered, nor a safe code its space doesn't let out: the Send
+  // would hand over the secret.
+  const exportRule = useExportRule(active);
+  const sendable = active.filter((item) => !(hidesSecrets(item) && hasSecrets(item)) && !exportRule.stays(item));
   const [created, setCreated] = useState<string | undefined>(undefined);
   const [copied, setCopied] = useState<string | undefined>(undefined);
   const config = useQuery(configQuery);

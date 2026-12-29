@@ -22,10 +22,15 @@ const state = vi.hoisted(() => ({
   save: vi.fn(),
   remove: vi.fn(),
   navigate: vi.fn(),
+  // Whether the space of a safe code forbids export (exportRule.ts, tested by itself).
+  stays: false,
 }));
 
 vi.mock('@/app/services', () => ({
   session: { getState: () => ({ userId: '00000000-0000-4000-8000-0000000000aa' }) },
+}));
+vi.mock('./exportRule', () => ({
+  useExportRule: () => ({ stays: (item: VaultItem) => item.kind === 'safe-code' && state.stays, checking: false }),
 }));
 vi.mock('./hooks', () => ({
   useHidesSecrets: () => () => false,
@@ -91,6 +96,7 @@ beforeEach(() => {
   state.itemId = undefined;
   state.search = {};
   state.collections = [];
+  state.stays = false;
 });
 
 async function save() {
@@ -215,6 +221,15 @@ describe('Make a copy', () => {
     state.search = { kind: 'login', copyOf: SOURCE };
     renderWithIntl(<NewItem />);
     expect(screen.getByText(/This app can't read this item/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+
+  it('does not copy a safe code its space does not let out, and says why', () => {
+    state.stays = true;
+    state.item = source('safe-code', { name: 'Home', secret: 'GEZDGNBVGY3TQOJQ' }, { owner: `space:${SPACE}`, collectionId: COLLECTION });
+    state.search = { kind: 'safe-code', copyOf: SOURCE };
+    renderWithIntl(<NewItem />);
+    expect(screen.getByText('This shared space does not allow exporting or sharing its safe code secret.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
   });
 

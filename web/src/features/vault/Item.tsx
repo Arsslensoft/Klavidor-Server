@@ -26,6 +26,7 @@ import { KindDetails } from './details/KindDetails';
 import type { AttachedFile } from './details/files';
 import { downloadFile } from './details/fileDownload';
 import { otpParamsOf } from './details/otp';
+import { useExportRule } from './exportRule';
 import { itemFiles, useAdminFields, useCanWrite, useHidesSecrets, useVault, useVaultActions, useVaultItem } from './hooks';
 import { siteInfoOf } from './itemLinks';
 import { ItemMissing } from './ItemMissing';
@@ -73,6 +74,7 @@ export default function Item() {
   const { all } = useVault();
   const canWrite = useCanWrite();
   const hidesSecrets = useHidesSecrets();
+  const exportRule = useExportRule(item ? [item] : []);
   const adminFields = useAdminFields();
   const { trash, restore, link, save } = useVaultActions();
   const [dialog, setDialog] = useState<'server' | 'move' | null>(null);
@@ -224,7 +226,8 @@ export default function Item() {
               websites: item.kind === 'login' && canChange,
               move: canChange,
               // A person who may only read an item can copy it; an item in the Trash is restored first.
-              copy: !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)),
+              copy:
+              !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)) && !exportRule.stays(item),
               ask: login !== undefined && managed && !trashed && request === undefined && !homeOnly,
               trash: canChange,
             }}
