@@ -50,6 +50,9 @@ The latest release gets security fixes. Until 1.0, that is the only one.
 
 ## What counts
 
+What we defend against, from whom, and what is left out on purpose is written down in the
+[threat model](THREAT-MODEL.md).
+
 In scope: the server and the web vault it serves, the Klavidor API (`/kem/v1`), the admin console
 API, federation between servers, the release artefacts (images, binaries, their signatures and
 SBOMs), and our CI.
