@@ -16,10 +16,11 @@ pub const MAX_FIELDS: usize = 100;
 
 /// The item kinds a custom field may apply to, in the order the apps list their types. A file and
 /// a passkey have no custom fields.
-pub const FIELD_KINDS: [&str; 10] = [
+pub const FIELD_KINDS: [&str; 11] = [
     "login",
     "note",
     "otp",
+    "safe-code",
     "backup-codes",
     "card",
     "identity",
