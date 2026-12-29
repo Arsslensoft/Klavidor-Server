@@ -160,8 +160,17 @@ kemlock_stage_release() {
 
 # With the service stopped: puts the verified binaries in place.
 kemlock_swap_binaries() {
-  install -m 0755 "$KEMLOCK_STAGE/kemlock-server" /opt/kemlock-server/bin/kemlock-server
-  install -m 0755 "$KEMLOCK_STAGE/kemlock-cli" /opt/kemlock-server/bin/kemlock-cli
+  local f bin=/opt/kemlock-server/bin
+  # The service uses the programs' names up to 0.6.0. In a later release they are links to
+  # klavidor-server and klavidor-cli.
+  for f in server cli; do
+    if [[ -f "$KEMLOCK_STAGE/klavidor-$f" ]]; then
+      install -m 0755 "$KEMLOCK_STAGE/klavidor-$f" "$bin/klavidor-$f"
+      ln -sfn "klavidor-$f" "$bin/kemlock-$f"
+    else
+      install -m 0755 "$KEMLOCK_STAGE/kemlock-$f" "$bin/kemlock-$f"
+    fi
+  done
   rm -rf "$KEMLOCK_STAGE"
   # check_for_gh_release compares against this file.
   echo "$KEMLOCK_VERSION" >"$HOME/.kemlock-server"

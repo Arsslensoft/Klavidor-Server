@@ -33,7 +33,7 @@ container_ip() {
 # (ct/kemlock-server.sh) both use, so a release is verified the same way each time: it downloads the
 # latest release archive for this machine and SHA256SUMS, checks the SHA-256, unpacks into the
 # directory it is given and prints the version. It exits non-zero, touching nothing else, if
-# anything fails. The release assets are kemlock-<version>-<target>.tar.gz and SHA256SUMS
+# anything fails. The release assets are klavidor-server-<version>-<target>.tar.gz and SHA256SUMS
 # (.github/workflows/release.yml), each with a cosign bundle (<file>.sigstore.json). It always
 # checks the archive's cosign signature against the release workflow's identity too, and fails if
 # that does not verify: SHA256SUMS sits in the same release as the archive, so the SHA-256 alone
@@ -82,7 +82,12 @@ v[0-9]*.[0-9]*.[0-9]* | [0-9]*.[0-9]*.[0-9]*) ;;
   ;;
 esac
 version="${tag#v}"
-asset="kemlock-${version}-${target}.tar.gz"
+# The archive had another name up to 0.6.0.
+case "$version" in
+0.[0-5].* | 0.6.0) name="kemlock-${version}-${target}" ;;
+*) name="klavidor-server-${version}-${target}" ;;
+esac
+asset="${name}.tar.gz"
 base="https://github.com/${REPO}/releases/download/${tag}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -144,7 +149,7 @@ if ! "$cosign" verify-blob "${tmp}/${asset}" \
 fi
 mkdir -p "${tmp}/unpacked"
 tar -xzf "${tmp}/${asset}" -C "${tmp}/unpacked"
-cp -R "${tmp}"/unpacked/kemlock-*/. "$stage"/
+cp -R "${tmp}/unpacked/${name}/." "$stage"/
 echo "$version"
 EOT
   chmod 0755 /usr/local/bin/kemlock-fetch-release
@@ -164,8 +169,16 @@ install_release() {
 
   msg_info "Installing Klavidor Server"
   install -d -m 0755 "${APP_DIR}/bin"
-  install -m 0755 "${stage}/kemlock-server" "${APP_DIR}/bin/kemlock-server"
-  install -m 0755 "${stage}/kemlock-cli" "${APP_DIR}/bin/kemlock-cli"
+  # The service and the update script use the programs' names up to 0.6.0. In a later release they
+  # are links to klavidor-server and klavidor-cli.
+  for f in server cli; do
+    if [[ -f "${stage}/klavidor-${f}" ]]; then
+      install -m 0755 "${stage}/klavidor-${f}" "${APP_DIR}/bin/klavidor-${f}"
+      ln -sfn "klavidor-${f}" "${APP_DIR}/bin/kemlock-${f}"
+    else
+      install -m 0755 "${stage}/kemlock-${f}" "${APP_DIR}/bin/kemlock-${f}"
+    fi
+  done
   install -d -m 0755 /usr/share/doc/kemlock-server
   for f in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
     [[ ! -f "${stage}/$f" ]] || install -m 0644 "${stage}/$f" /usr/share/doc/kemlock-server/
