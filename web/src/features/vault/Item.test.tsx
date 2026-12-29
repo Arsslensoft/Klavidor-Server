@@ -132,6 +132,7 @@ beforeEach(() => {
   state.collections = [];
   state.adminFields = [];
   state.canWrite = () => true;
+  state.hidesSecrets = () => false;
   state.trashing = false;
   state.stays = false;
 });
@@ -381,7 +382,6 @@ describe('a safe code', () => {
   it('gives no QR code, new secret or copy to a member whose space hides its secret', async () => {
     state.hidesSecrets = () => true;
     show(make('safe-code', data, shared));
-    state.hidesSecrets = () => false;
     expect(screen.queryByRole('button', { name: 'Share QR code in person' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
     await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Family' }));
@@ -393,7 +393,6 @@ describe('a safe code', () => {
     state.hidesSecrets = () => true;
     state.canWrite = () => false;
     show(make('safe-code', data, shared));
-    state.hidesSecrets = () => false;
     expect(screen.getByText(/view access only, with its secret hidden/)).toBeInTheDocument();
     expect(screen.queryByText(/with its password hidden/)).toBeNull();
   });
