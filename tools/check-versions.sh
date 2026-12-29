@@ -84,4 +84,9 @@ check_series deploy/podman/kemlock.container "$(tag_in deploy/podman/kemlock.con
 check_series deploy/unraid/kemlock-server.xml "$(tag_in deploy/unraid/kemlock-server.xml 's#^ *<Repository>ghcr.io/arsslensoft/klavidor-server:\([^<]*\)</Repository>#\1#p')"
 check_series deploy/truenas/kemlock-server/ix_values.yaml "$(tag_in deploy/truenas/kemlock-server/ix_values.yaml 's#^ *tag: "\([^"]*\)" *$#\1#p')"
 
+# Home Assistant takes an add-on repository only when repository.yaml is at the repository's root.
+[ -f repository.yaml ] || problem "repository.yaml is not at the root: Home Assistant refuses the add-on repository"
+# The Unraid template and the TrueNAS listing show this icon from main.
+[ -f deploy/unraid/kemlock-server.png ] || problem "deploy/unraid/kemlock-server.png is missing: Unraid and TrueNAS show it"
+
 exit "$fail"
