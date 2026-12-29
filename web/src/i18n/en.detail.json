@@ -31,6 +31,7 @@
   "detail.safeCode.interopCompat": "30-second compatibility mode is on: Apple Passwords, Google Authenticator and other authenticator apps can scan this QR for the 6-digit code.",
   "detail.safeCode.blocked": "This shared space does not allow exporting or sharing its safe code secret.",
   "detail.safeCode.readOnlyHidden": "You can read this item but not change it: its space gives you view access only, with its secret hidden. You see the words and digits.",
+  "detail.safeCode.readOnlyKept": "You can read this item but not change it: its space gives you view access only.",
   "detail.safeCode.rotatedOn": "Secret last rotated on {date}",
   "detail.safeCode.rotate": "Rotate secret",
   "detail.safeCode.rotateTitle": "Rotate safe code secret?",

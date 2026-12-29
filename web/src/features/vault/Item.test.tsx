@@ -397,6 +397,14 @@ describe('a safe code', () => {
     expect(screen.queryByText(/with its password hidden/)).toBeNull();
   });
 
+  it('does not tell a reader to copy a safe code its space does not let out', () => {
+    state.stays = true;
+    state.canWrite = () => false;
+    show(make('safe-code', data, shared));
+    expect(screen.getByText(/its space gives you view access only\./)).toBeInTheDocument();
+    expect(screen.queryByText(/You can still copy it/)).toBeNull();
+  });
+
   it('offers no copy of a safe code its space does not let out', async () => {
     state.stays = true;
     show(make('safe-code', data, shared));

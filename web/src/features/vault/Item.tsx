@@ -296,11 +296,14 @@ export default function Item() {
         <Notice>
           <p>
             {t(
-              !(hidden && hasSecrets(item))
-                ? 'detail.readOnly'
-                : item.kind === 'safe-code'
+              hidden && hasSecrets(item)
+                ? item.kind === 'safe-code'
                   ? 'detail.safeCode.readOnlyHidden'
-                  : 'detail.readOnlyHidden',
+                  : 'detail.readOnlyHidden'
+                : // A safe code that stays in its space has no copy to offer.
+                  exportRule.stays(item)
+                  ? 'detail.safeCode.readOnlyKept'
+                  : 'detail.readOnly',
             )}
           </p>
         </Notice>
