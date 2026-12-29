@@ -1521,7 +1521,9 @@ body is `kemlock-core`'s `SafeCode`, and every client derives the same values fr
 
 Editing a safe code keeps its secret. Replacing it is an action of its own, which writes `secret`,
 `rotatedAt` and `updatedAt`. A space that hides secrets from a member shows them the words and
-digits, and neither the secret nor its QR code.
+digits, and neither the secret nor its QR code. In a space that forbids export, or whose rule can't
+be read, the web vault offers nobody the QR code, a copy, a Send or a move out of the space. This is
+the client's rule: whoever can open the item can read its secret.
 
 ### `file`: a File item
 
