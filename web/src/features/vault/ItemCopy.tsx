@@ -8,7 +8,7 @@ import { CopyButton } from '@/ui/CopyButton';
 import { Icon } from '@/ui/Icon';
 import { codeAt, otpParamsOf } from './details/otp';
 import { counterAt, digitsAt, isValidSecret, safeCodeOf } from './safeCode';
-import { type VaultItem, itemName, loginOf } from './vault';
+import { type VaultItem, heldName, loginOf } from './vault';
 
 /** Copies the code an item shows at the moment of the press, not one made earlier. */
 function CopyCode({ item, make }: { item: VaultItem; make: () => Promise<string | undefined> }) {
@@ -16,10 +16,15 @@ function CopyCode({ item, make }: { item: VaultItem; make: () => Promise<string 
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  // An item with no name of its own is not called by its kind here: "Copy the Safe code".
+  const name = heldName(item);
+  const label = !name
+    ? t('lists.copyCodePlain')
+    : t(/code$/i.test(name.trim()) ? 'lists.copyCodeNamed' : 'lists.copyCode', { name });
   return (
     <>
       <IconButton
-        aria-label={t(/code$/i.test(itemName(item).trim()) ? 'lists.copyCodeNamed' : 'lists.copyCode', { name: itemName(item) })}
+        aria-label={label}
         onPress={() => {
           void make()
             .then((code) => (code === undefined ? false : copyText(code, { secret: true })))
@@ -45,8 +50,9 @@ export function RowCopy({ item, hidden = false }: { item: VaultItem; hidden?: bo
   const t = useT();
   if (item.kind === 'login') {
     const { password } = loginOf(item);
+    const name = heldName(item);
     return password && !hidden ? (
-      <CopyButton value={password} secret label={t('main.copyPassword', { name: itemName(item) })} />
+      <CopyButton value={password} secret label={name ? t('main.copyPassword', { name }) : t('main.copyPasswordPlain')} />
     ) : null;
   }
   // A counter code has no code of the moment to copy: the counter moves when it is used.

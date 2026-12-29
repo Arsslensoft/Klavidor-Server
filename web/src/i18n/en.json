@@ -501,6 +501,7 @@
   "main.noMatch.body": "Nothing in this view fits. Try another word, or clear the search.",
   "main.showing": "Showing {shown} of {total}",
   "main.copyPassword": "Copy the {name} password",
+  "main.copyPasswordPlain": "Copy the password",
   "main.details.item": "Item",
   "main.details.note": "Secure note",
   "main.details.noAccess": "You can't open this one",

@@ -447,7 +447,7 @@ describe('an item that cannot be read', () => {
     // No empty cards either: they would say the item holds nothing.
     expect(screen.queryByText('Username')).not.toBeInTheDocument();
     expect(screen.queryByText('Linked items')).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for login' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Login' }));
     const entries = await screen.findAllByRole('menuitem');
     expect(entries.map((entry) => entry.textContent)).toEqual(['What the server holds']);
   });

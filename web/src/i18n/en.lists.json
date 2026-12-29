@@ -28,6 +28,7 @@
   "lists.trash.vaultNone.body": "Items deleted from other vaults are still in the Trash. Pick All vaults to see them.",
   "lists.copyCode": "Copy the {name} code",
   "lists.copyCodeNamed": "Copy the {name}",
+  "lists.copyCodePlain": "Copy the code",
   "lists.details.codes": "{total, plural, one {# code} other {# codes}}, {unused} unused",
   "lists.details.cardEnding": "{brand} ending {last4}",
   "lists.details.cardEndingNoBrand": "ending {last4}",
