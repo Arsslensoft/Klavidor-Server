@@ -1,0 +1,23 @@
+# Klavidor Server for app catalogues and home server platforms: one container, one volume, one port.
+# For a server of your own, start from compose.yaml at the root of the repository instead: it also
+# tells the server which reverse proxy to trust.
+services:
+  klavidor-server:
+    image: ghcr.io/arsslensoft/klavidor-server:0.6
+    restart: unless-stopped
+    # The server finishes requests and mail for up to 65 seconds before it stops.
+    stop_grace_period: 70s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      # The address people open, with https://. The web vault does not work over plain HTTP.
+      KEMLOCK_DOMAIN: ${KLAVIDOR_URL:?set it to the https:// address people open}
+      KEMLOCK_SIGNUPS_ALLOWED: "false"
+    volumes:
+      - klavidor-data:/data
+    ports:
+      - "8080:8080"
+
+volumes:
+  klavidor-data:
