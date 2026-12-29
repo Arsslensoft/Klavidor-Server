@@ -10,9 +10,31 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Upgrading
+
+**The programs are called `klavidor-server` and `klavidor-cli`, and the downloads
+`klavidor-server-<version>-<target>`.** The image and the `.tar.gz` archives still have `kemlock-server`
+and `kemlock-cli` as links to them, so services, health checks and scripts that use those names keep
+working. The settings, the service names and the data folders do not change.
+
+**On Windows the `.zip` has the new names only.** Change a service or a script that starts
+`kemlock-server.exe`.
+
+A script of yours that downloads a release by its file name needs the new name. The `x86_64`, `aarch64`
+and `armv7` Linux archives are also published under the earlier name, so Proxmox containers update as
+before.
+
 ### Added
 
 - **The Helm chart is published** at `oci://ghcr.io/arsslensoft/charts/klavidor-server`, signed.
+- **A Portainer app template.** See "Portainer" in [the self-hosting guide](docs/self-hosting.md#portainer).
+- `deploy/listing/` has the icon, screenshots, texts and a small Compose file for app catalogues.
+
+### Changed
+
+- The programs and the downloads have Klavidor's name (see Upgrading).
 
 ### Removed
 
@@ -1142,7 +1164,8 @@ The first release.
   - Contributing guide, DCO, code of conduct, governance, maintainers, support page, issue forms,
     a pull request template and code owners.
 
-[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.0...v0.5.1

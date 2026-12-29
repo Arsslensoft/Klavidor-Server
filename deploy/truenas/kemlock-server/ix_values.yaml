@@ -1,7 +1,7 @@
 images:
   image:
     repository: ghcr.io/arsslensoft/klavidor-server
-    tag: "0.6"
+    tag: "0.7"
 
 consts:
   kemlock_container_name: kemlock
