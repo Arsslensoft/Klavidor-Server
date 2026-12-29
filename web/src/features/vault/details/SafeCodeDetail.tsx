@@ -12,6 +12,7 @@ import { useSpaceShares } from '../exportRule';
 import { mediumDate } from '../kinds';
 import {
   type SafeCode,
+  WORDLIST,
   counterAt,
   digitsAt,
   formatDigits,
@@ -81,27 +82,30 @@ function LiveRows({ code }: { code: SafeCode }) {
       : t('detail.safeCode.every', { seconds: code.period });
   const words = values?.now.words;
   const digits = values?.now.digits;
+  // Words of a list this app doesn't have, or one that didn't load. Until then the row stays, so it
+  // doesn't leave the page at each change of code.
+  const noWords = code.wordlist !== WORDLIST || (values !== undefined && !words);
   return (
     <>
       <div className="row">
         <p className="grow muted">{t('detail.safeCode.prompt')}</p>
       </div>
-      {words ? (
+      {noWords ? (
+        <div className="row">
+          <p className="grow muted">{t('detail.safeCode.noWords')}</p>
+        </div>
+      ) : (
         <Row
           label={t('detail.safeCode.words')}
-          copy={words}
+          {...(words ? { copy: words } : {})}
           copyLabel={t('detail.copy', { field: t('detail.safeCode.words').toLowerCase() })}
           secret
         >
           <div className="safe-value" data-testid="safe-words">
-            {words}
+            {words ?? '…'}
           </div>
         </Row>
-      ) : values ? (
-        <div className="row">
-          <p className="grow muted">{t('detail.safeCode.noWords')}</p>
-        </div>
-      ) : null}
+      )}
       <Row
         label={t('detail.safeCode.digits')}
         {...(digits ? { copy: digits } : {})}

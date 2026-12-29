@@ -60,6 +60,15 @@ describe('a safe code', () => {
     expect(copyText).toHaveBeenLastCalledWith('overwrite · sugar', { secret: true });
   });
 
+  it('keeps the words row on the page while the next code is worked out', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1700000099000);
+    show(item());
+    const words = await screen.findByText('handclap · deserve');
+    vi.spyOn(Date, 'now').mockReturnValue(1700000100000);
+    await waitFor(() => expect(words).toHaveTextContent('overwrite · sugar'), { timeout: 3000 });
+    expect(screen.getByTestId('safe-words')).toBe(words);
+  });
+
   it('shows the digits only for a word list it does not have', async () => {
     show(item({ wordlist: 'eff_fr' }));
     await waitFor(() => expect(screen.getByTestId('safe-digits')).toHaveTextContent('446 085'));
