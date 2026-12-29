@@ -24,7 +24,7 @@
   <a href="DCO"><img alt="DCO: signed off" src="https://img.shields.io/badge/DCO-signed--off-3fb950"></a>
   <img alt="SQLite, PostgreSQL, MySQL" src="https://img.shields.io/badge/database-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL-336791">
   <img alt="ML-KEM-1024 + X25519" src="https://img.shields.io/badge/crypto-ML--KEM--1024%20%2B%20X25519-6f42c1">
-  <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-orange">
+  <a href="https://github.com/Arsslensoft/Klavidor-Server/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Arsslensoft/Klavidor-Server?label=release&color=3fb950"></a>
 </p>
 
 <p align="center">
@@ -70,7 +70,14 @@ built into the binary.
 
 ## Status
 
-The design is done and implementation is starting. Nothing here is ready to run yet.
+Klavidor Server is released and runs: [the latest release](https://github.com/Arsslensoft/Klavidor-Server/releases/latest)
+has the image and the programs, and [Self-hosting](docs/self-hosting.md) says how to install them.
+Until 1.0 a new minor version may change how something works, so read its notes before you update, and
+keep backups.
+
+It has had no independent security audit yet; one is planned before 1.0. The
+[threat model](THREAT-MODEL.md) says what the server protects and what it does not. Parts of the code
+are written with AI tools.
 
 ## Contributing
 
