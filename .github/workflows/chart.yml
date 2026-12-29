@@ -2,7 +2,7 @@ name: chart
 
 # The Helm chart (deploy/helm/kemlock-server) as an OCI artifact on ghcr.io, signed and attested:
 #
-#   helm install kemlock oci://ghcr.io/arsslensoft/charts/kemlock-server --version <x.y.z>
+#   helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version <x.y.z>
 #
 # release.yml calls it for a version tag, once the image the chart installs is published. Run it by
 # hand on main to publish the chart of a version whose image is already out. A version that is
@@ -55,11 +55,14 @@ jobs:
           [ -n "$version" ] && [ -n "$app" ]
           docker buildx imagetools inspect "$IMAGE:$app" >/dev/null \
             || { echo "::error::$IMAGE:$app is not published, so the chart would install nothing"; exit 1; }
-          if docker buildx imagetools inspect --raw "$REGISTRY/kemlock-server:$version" >/dev/null 2>&1; then
+          if docker buildx imagetools inspect --raw "$REGISTRY/klavidor-server:$version" >/dev/null 2>&1; then
             echo "::error::chart $version is already published"; exit 1
           fi
           helm lint "$chart" --set domain=https://vault.example.com
-          helm template kemlock "$chart" --set domain=https://vault.example.com >/dev/null
+          helm template kemlock "$chart" --set domain=https://vault.example.com > "$RUNNER_TEMP/chart.yaml"
+          # An upgrade finds its volume by this name (templates/_helpers.tpl)
+          grep -qx '  name: kemlock-kemlock-server' "$RUNNER_TEMP/chart.yaml" \
+            || { echo "::error::the resources' names changed, so an upgrade would start on an empty volume"; exit 1; }
           helm package "$chart" --destination "$RUNNER_TEMP"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Push and sign the chart
@@ -68,13 +71,13 @@ jobs:
           VERSION: ${{ steps.package.outputs.version }}
         run: |
           set -euo pipefail
-          helm push "$RUNNER_TEMP/kemlock-server-$VERSION.tgz" "oci://$REGISTRY" 2>&1 | tee "$RUNNER_TEMP/push.log"
+          helm push "$RUNNER_TEMP/klavidor-server-$VERSION.tgz" "oci://$REGISTRY" 2>&1 | tee "$RUNNER_TEMP/push.log"
           digest="$(sed -n 's/^Digest: *\(sha256:[0-9a-f]\{64\}\)$/\1/p' "$RUNNER_TEMP/push.log")"
           [ -n "$digest" ]
-          cosign sign --yes "$REGISTRY/kemlock-server@$digest"
+          cosign sign --yes "$REGISTRY/klavidor-server@$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/arsslensoft/charts/kemlock-server
+          subject-name: ghcr.io/arsslensoft/charts/klavidor-server
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
