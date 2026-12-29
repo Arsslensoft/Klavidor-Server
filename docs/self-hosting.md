@@ -478,7 +478,7 @@ a replaced pod use the same ones. The copy and the file are kept the same: a fil
 or only behind is written again from the copy. To put a file of your own in its place, stop the
 server, replace the file and start it: a file that changed while the database did not is stored.
 To have the copy dropped, stop every server and run
-`kemlock-cli forget-key-copy <file> --yes`; the next start stores the file it finds, or makes a new
+`klavidor-cli forget-key-copy <file> --yes`; the next start stores the file it finds, or makes a new
 key when there is none. A new token signing key signs everybody out and a new federation identity
 unpairs every peer. Never make `opaque-setup.sealed` or the `opaque2` files anew on a server with
 accounts: no password would work again. Get those back from a backup.
@@ -659,7 +659,7 @@ packages list but not published yet.
 
 ## Release binaries
 
-Each release attaches `kemlock-<version>-<target>.tar.gz` (a `.zip` on Windows) for these targets,
+Each release attaches `klavidor-server-<version>-<target>.tar.gz` (a `.zip` on Windows) for these targets,
 with a `SHA256SUMS` file, one cosign bundle per file and the SBOMs. Their build
 provenance is kept by GitHub.
 
@@ -667,6 +667,13 @@ provenance is kept by GitHub.
 |---|---|
 | First class | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `arm-unknown-linux-musleabihf` (ARMv6) |
 | Best effort | `i686`, `powerpc64le`, `riscv64gc` on Linux musl; `x86_64-unknown-freebsd`; `aarch64-apple-darwin`, `x86_64-apple-darwin`; `x86_64-pc-windows-msvc` |
+
+The archive holds `klavidor-server` and `klavidor-cli`. Up to 0.6.0 the programs were named
+`kemlock-server` and `kemlock-cli`, and the archive `kemlock-<version>-<target>.tar.gz`. A service or
+a script that uses those names goes on working: the `.tar.gz` archives and the image have both old
+program names as links to the new ones, and the archives for `x86_64`, `aarch64` and `armv7` on Linux
+are published under the old name too. If you copy the programs by hand, copy the links as well
+(`cp -P`), or change your service to the new names.
 
 There is no `s390x` build: Rust ships no prebuilt standard library for `s390x-unknown-linux-musl`
 (a Tier 3 target), and building one needs a nightly toolchain.
@@ -766,7 +773,7 @@ holds keys only.
 - After a break-in, or a lost machine or backup: `docs/incident.md` says what to replace and what
   to tell people.
 - Health: `/alive` is 200 while the process serves requests; `/health` also checks the database,
-  migrations and file storage. The image's `HEALTHCHECK` runs `kemlock-server healthcheck`, because
+  migrations and file storage. The image's `HEALTHCHECK` runs `klavidor-server healthcheck`, because
   the image has no shell or curl.
 - Logs: text, or `KEMLOCK_LOG_FORMAT=json`.
 - Direct uploads to a bucket are off. `KEMLOCK_ATTACHMENT_PRESIGN` and
@@ -800,7 +807,7 @@ holds keys only.
   (`strategy.type: Recreate`, the default); change it to `RollingUpdate` only for a release whose
   notes say that old and new may run together.
 - Going back to the release before: stop the server, then on SQLite run
-  `kemlock-cli restore --pre-migration <the version you upgraded to> --yes`, which puts that
+  `klavidor-cli restore --pre-migration <the version you upgraded to> --yes`, which puts that
   version's copy back and keeps the database it replaces; on PostgreSQL or MySQL restore the dump
   or the archive written before the upgrade into an empty database (see `docs/backups.md`). Then
   start the previous release. What was written since the upgrade is not in the copy. Do not roll
@@ -978,8 +985,8 @@ a version tag. Do not tag a release from a branch.
 Binaries, with the bundle that sits beside each file:
 
 ```bash
-cosign verify-blob kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz \
-  --bundle kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz.sigstore.json \
+cosign verify-blob klavidor-server-1.4.2-x86_64-unknown-linux-musl.tar.gz \
+  --bundle klavidor-server-1.4.2-x86_64-unknown-linux-musl.tar.gz.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/Arsslensoft/Klavidor-Server/\.github/workflows/release\.yml@refs/tags/v1\.4\.2$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c --ignore-missing SHA256SUMS
@@ -1002,7 +1009,7 @@ at which commit, made them. The [GitHub CLI](https://cli.github.com) checks it, 
 gh attestation verify oci://ghcr.io/arsslensoft/klavidor-server:1.4.2 \
   --repo Arsslensoft/Klavidor-Server --source-ref refs/tags/v1.4.2 \
   --signer-workflow Arsslensoft/Klavidor-Server/.github/workflows/release.yml
-gh attestation verify kemlock-1.4.2-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify klavidor-server-1.4.2-x86_64-unknown-linux-musl.tar.gz \
   --repo Arsslensoft/Klavidor-Server --source-ref refs/tags/v1.4.2 \
   --signer-workflow Arsslensoft/Klavidor-Server/.github/workflows/release.yml
 ```

@@ -44,8 +44,8 @@ If someone may have read the key, give the server a new one. Take a backup, stop
 the database, then:
 
 ```bash
-kemlock-cli server-key rotate --dry-run   # says what would move, and changes nothing
-kemlock-cli server-key rotate --yes
+klavidor-cli server-key rotate --dry-run   # says what would move, and changes nothing
+klavidor-cli server-key rotate --yes
 ```
 
 Everything the database and the data folder keep sealed moves to the new key, in one transaction.
@@ -61,7 +61,7 @@ of a release before this one don't say that they run, so stop those by hand.
 
 If it stops half way, both keys are kept and the message says what to run: put right what stopped
 it and run that command again. Until it finishes, the server does not start. A dry run keeps
-nothing, but like every `kemlock-cli` command it brings the database up to this release first. If
+nothing, but like every `klavidor-cli` command it brings the database up to this release first. If
 the message says the database is still under the old key, you may instead give up by deleting
 `server.key.new`.
 
@@ -115,7 +115,7 @@ spec:
   containers:
     - name: rotate
       image: <registry>/kemlock-tools
-      command: ["/usr/local/bin/kemlock-cli"]
+      command: ["/usr/local/bin/klavidor-cli"]
       args: ["server-key", "rotate", "--yes", "--new-key-file", "/keys/next.key"]
       env:
         - { name: KEMLOCK_DATA_FOLDER, value: /data }
@@ -143,7 +143,7 @@ spec:
 docker compose stop
 docker run --rm -v ./kemlock-data:/data -v ./secrets:/run/secrets:ro \
   -e KEMLOCK_SERVER_KEY_FILE=/run/secrets/server.key \
-  --entrypoint /usr/local/bin/kemlock-cli kemlock-tools \
+  --entrypoint /usr/local/bin/klavidor-cli kemlock-tools \
   server-key rotate --yes --new-key-file /run/secrets/next.key
 sudo cp secrets/server.key secrets/server.key.old
 sudo cp secrets/next.key secrets/server.key   # keeps the owner and mode server.key had
@@ -165,7 +165,7 @@ podman run --rm -v kemlock-data:/data \
   --secret kemlock-server-key,type=mount,target=server.key,uid=65532,gid=65532,mode=0400 \
   --secret kemlock-next-key,type=mount,target=next.key,uid=65532,gid=65532,mode=0400 \
   -e KEMLOCK_SERVER_KEY_FILE=/run/secrets/server.key \
-  --entrypoint /usr/local/bin/kemlock-cli kemlock-tools \
+  --entrypoint /usr/local/bin/klavidor-cli kemlock-tools \
   server-key rotate --yes --new-key-file /run/secrets/next.key
 podman secret create --replace kemlock-server-key next.key
 systemctl --user start kemlock
@@ -177,10 +177,10 @@ network to any of these when it is PostgreSQL or MySQL.
 
 ## Turn backups on
 
-Make a backup key on a machine of your own, or anywhere `kemlock-cli` runs:
+Make a backup key on a machine of your own, or anywhere `klavidor-cli` runs:
 
 ```bash
-kemlock-cli backup keygen kemlock-backup-identity.txt    # keep this file away from the server
+klavidor-cli backup keygen kemlock-backup-identity.txt    # keep this file away from the server
 ```
 
 It writes the secret half to the file, which must not exist yet, and prints the public half,
@@ -197,7 +197,7 @@ age-keygen -pq=false -o kemlock-backup-identity.txt
 It protects against today's computers only. `-pq=false` asks for `age1` and 58 more characters;
 since 1.3 `age-keygen` makes a longer key (`age1pq1…`) without it, which Klavidor can't use.
 
-An archive made to a `klavidor1-backup-…` key is opened by `kemlock-cli restore` and not by the
+An archive made to a `klavidor1-backup-…` key is opened by `klavidor-cli restore` and not by the
 `age` tool. It starts with the line `klavidor-backup/1`, then four bytes of length, then a sealed
 box holding the passphrase of the age file that follows. A release older than the one that added
 this key can't restore such an archive.
@@ -222,15 +222,15 @@ is also written before an upgrade migrates the database, when a recipient is set
 
 ## The command-line tool
 
-`kemlock-cli` reads the same variables as the server and needs the same database and data folder.
-It is in every release archive (`kemlock-<version>-<target>.tar.gz`), and in the `tools` target of
+`klavidor-cli` reads the same variables as the server and needs the same database and data folder.
+It is in every release archive (`klavidor-server-<version>-<target>.tar.gz`), and in the `tools` target of
 the image, which is not published: build it from a checkout with
 `tools/third-party-notices.sh` and then
 `docker build -f docker/Dockerfile --target tools -t kemlock-tools .`:
 
 ```bash
 docker run --rm -v ./kemlock-data:/data \
-  --entrypoint /usr/local/bin/kemlock-cli kemlock-tools <command>
+  --entrypoint /usr/local/bin/klavidor-cli kemlock-tools <command>
 ```
 
 The image runs as user 65532. Where the server runs as another, add `--user` with the same one, or
@@ -251,21 +251,21 @@ as root and name the file:
 
 ```bash
 sudo env KEMLOCK_DATA_FOLDER=/var/lib/kemlock KEMLOCK_SERVER_KEY_FILE=/etc/kemlock/server.key \
-  kemlock-cli server-key rotate --yes --new-key-file /etc/kemlock/server.key.next
+  klavidor-cli server-key rotate --yes --new-key-file /etc/kemlock/server.key.next
 ```
 
 and then put the new file where `LoadCredential` reads it, keeping the old one.
 
-The Home Assistant add-on carries the server alone, without `kemlock-cli`, and keeps its files
+The Home Assistant add-on carries the server alone, without `klavidor-cli`, and keeps its files
 where other add-ons can't reach them. Running a command there needs access to the host: stop the
-add-on and run the `kemlock-cli` of the release archive against the add-on's `data/kemlock` folder,
+add-on and run the `klavidor-cli` of the release archive against the add-on's `data/kemlock` folder,
 as uid 10001 or root. We have not tried this.
 
 ## Take one now
 
 ```bash
-kemlock-cli backup
-kemlock-cli backup --to /mnt/nas/kemlock --recipient age1…
+klavidor-cli backup
+klavidor-cli backup --to /mnt/nas/kemlock --recipient age1…
 ```
 
 The server may be running.
@@ -273,7 +273,7 @@ The server may be running.
 ## Check that it restores
 
 ```bash
-kemlock-cli restore --check <archive> --identity kemlock-backup-identity.txt --server-key server.key
+klavidor-cli restore --check <archive> --identity kemlock-backup-identity.txt --server-key server.key
 ```
 
 This restores into a scratch folder, starts a read-only server there, checks it answers and removes
@@ -290,7 +290,7 @@ it after setting backups up, and again from time to time.
 3. Run
 
    ```bash
-   kemlock-cli restore <archive> --identity kemlock-backup-identity.txt \
+   klavidor-cli restore <archive> --identity kemlock-backup-identity.txt \
      --server-key server.key --yes
    ```
 
@@ -308,7 +308,7 @@ on it with a data folder of its own doesn't start either. Run the same restore a
 
 Every device reads everything again after a restore, because it may have seen changes the archive
 doesn't have. A device that holds newer signed records than the restored server asks its owner
-before going back to them. Both depend on `kemlock-cli restore`: a volume snapshot or a database
+before going back to them. Both depend on `klavidor-cli restore`: a volume snapshot or a database
 dump put back by hand does not tell devices anything, and they can miss later changes. Restore from
 an archive where you can.
 
@@ -318,9 +318,9 @@ A release that has migrated the database can't be followed by an older one (see 
 [self-hosting.md](self-hosting.md)). On SQLite:
 
 ```bash
-kemlock-cli restore --pre-migration <the version you upgraded to> --yes
+klavidor-cli restore --pre-migration <the version you upgraded to> --yes
 ```
 
 puts the copy taken before that upgrade back and moves the database it replaces to
 `backups/replaced-<time>.sqlite3`. On PostgreSQL and MySQL, restore the
-`kemlock-premigration-…` archive with the previous release's `kemlock-cli` into an empty database.
+`kemlock-premigration-…` archive with the previous release's `klavidor-cli` into an empty database.
