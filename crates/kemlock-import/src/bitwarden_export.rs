@@ -1694,6 +1694,45 @@ mod tests {
     }
 
     #[test]
+    fn a_safe_code_comes_back_whole_from_a_kemlock_export() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let items = [item(
+            "99999999-9999-4999-8999-999999999999",
+            "safe-code",
+            json!({"name": "Family", "secret": secret, "period": 300, "wordlist": "eff_en",
+                   "rotatedAt": 1_700_000_000_000_u64, "addedByAnotherApp": {"kept": true}}),
+        )];
+
+        // Bitwarden has no item for it: a secure note, with the secret in a hidden field.
+        let clear = plain_json(ExportKind::Bitwarden, &items).expect("plain");
+        let root: Value = serde_json::from_str(&clear).expect("json");
+        assert_eq!(root["items"][0]["type"], 2);
+        assert!(
+            root["items"][0]["fields"]
+                .as_array()
+                .expect("fields")
+                .iter()
+                .any(|f| f["name"] == "secret" && f["value"] == secret && f["type"] == 1)
+        );
+
+        let text =
+            write_with(ExportKind::Kemlock, &items, PASSWORD, FAST, &entropy()).expect("write");
+        let batch = read_back(&text);
+        assert_eq!(batch.kemlock.len(), 1);
+        assert_eq!(batch.kemlock[0].kind, "safe-code");
+        assert_eq!(
+            Value::Object(
+                batch.kemlock[0]
+                    .data
+                    .as_object()
+                    .cloned()
+                    .expect("an object")
+            ),
+            items[0].data
+        );
+    }
+
+    #[test]
     fn a_kemlock_export_keeps_every_item_beside_the_bitwarden_part() {
         let items = vault();
         let clear = plain_json(ExportKind::Kemlock, &items).expect("plain");

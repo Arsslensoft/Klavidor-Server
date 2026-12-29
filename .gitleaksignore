@@ -263,3 +263,25 @@ test-vectors/send-v2.json:generic-api-key:78
 test-vectors/agent1/control_and_notice.json:generic-api-key:9
 test-vectors/agent1/request_envelope.json:generic-api-key:9
 test-vectors/agent1/wysiwys_digest.json:generic-api-key:7
+
+# Tests of safe codes: the secret of RFC 6238 itself ("12345678901234567890"), opening nothing real.
+crates/kemlock-import/src/bitwarden_export.rs:generic-api-key:1698
+web/src/features/duplicates/detectKinds.test.ts:generic-api-key:29
+web/src/features/duplicates/DuplicatesEveryKind.test.tsx:generic-api-key:120
+web/src/features/duplicates/DuplicatesEveryKind.test.tsx:generic-api-key:37
+web/src/features/duplicates/DuplicatesEveryKind.test.tsx:generic-api-key:38
+web/src/features/duplicates/DuplicatesEveryKind.test.tsx:generic-api-key:86
+web/src/features/send/Send.safeCodes.test.tsx:generic-api-key:42
+web/src/features/vault/details/SafeCodeDetail.test.tsx:generic-api-key:15
+web/src/features/vault/forms/kindForm.test.tsx:generic-api-key:181
+web/src/features/vault/ItemCopy.test.tsx:generic-api-key:12
+web/src/features/vault/itemDetails.test.ts:generic-api-key:28
+web/src/features/vault/Item.test.tsx:generic-api-key:348
+web/src/features/vault/Main.test.tsx:generic-api-key:152
+web/src/features/vault/MoveDialog.test.tsx:generic-api-key:353
+web/src/features/vault/move.test.ts:generic-api-key:555
+web/src/features/vault/move.test.ts:generic-api-key:563
+web/src/features/vault/NewItem.test.tsx:generic-api-key:229
+web/src/features/vault/safeCode.test.ts:generic-api-key:24
+web/src/import/exporter.test.ts:generic-api-key:20
+web/src/import/toItems.test.ts:generic-api-key:335

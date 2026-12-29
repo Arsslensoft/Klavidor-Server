@@ -92,6 +92,8 @@ export function fillMissing(kept: VaultItem, others: readonly VaultItem[]): Item
 /** The fields the person can tell apart when copies disagree, by kind. */
 export const CONFLICT_FIELDS: Readonly<Record<string, readonly string[]>> = {
   otp: ['label', 'issuer'],
+  // One secret changing at two speeds gives two different codes.
+  'safe-code': ['period'],
   card: ['cardholder', 'code', 'pin'],
   identity: [
     'title',
@@ -118,6 +120,7 @@ export const SECRET_FIELDS: ReadonlySet<string> = new Set(['private', 'code', 'p
 export const FIELD_LABELS: Readonly<Record<string, MessageId>> = {
   label: 'dup.field.label',
   issuer: 'dup.field.issuer',
+  period: 'dup.field.period',
   cardholder: 'dup.field.cardholder',
   code: 'dup.field.code',
   pin: 'dup.field.pin',

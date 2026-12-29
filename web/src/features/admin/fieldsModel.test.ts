@@ -13,11 +13,12 @@ import {
 const FIELD: CustomField = { id: 'f1', name: 'Cost center', type: 'hidden', kinds: ['login', 'card'] };
 
 describe('the item types a field can apply to', () => {
-  it('are the ten that take custom fields, in the order the apps list them', () => {
+  it('are the eleven that take custom fields, in the order the apps list them', () => {
     expect([...FIELD_KINDS]).toEqual([
       'login',
       'note',
       'otp',
+      'safe-code',
       'backup-codes',
       'card',
       'identity',

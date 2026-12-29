@@ -35,6 +35,8 @@ starts with 0 or with a longer time.
 
 ### Added
 
+- **Safe codes in the web vault:** make one, read its words and digits, share its QR code in person and
+  rotate its secret, as in the app. Admins can give safe codes custom fields.
 - **Agent access,** off by default: `KEMLOCK_AGENT_ACCESS_1=true` turns on the `/kem/v1/agents` routes,
   and each account then turns it on for itself. See [docs/agent-access.md](docs/agent-access.md).
 - **A Secret Key for every new account.** It opens the vault together with the master password and is on

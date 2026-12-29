@@ -26,6 +26,7 @@ import { KindDetails } from './details/KindDetails';
 import type { AttachedFile } from './details/files';
 import { downloadFile } from './details/fileDownload';
 import { otpParamsOf } from './details/otp';
+import { useExportRule } from './exportRule';
 import { itemFiles, useAdminFields, useCanWrite, useHidesSecrets, useVault, useVaultActions, useVaultItem } from './hooks';
 import { siteInfoOf } from './itemLinks';
 import { ItemMissing } from './ItemMissing';
@@ -34,6 +35,7 @@ import { ItemMenu, type ItemAction } from './ItemMenu';
 import { LinkedItems } from './LinkedItems';
 import { MoveDialog } from './MoveDialog';
 import { passkeySite } from './move';
+import { newSecret } from './safeCode';
 import { ServerHolds } from './ServerHolds';
 import { canCopy } from './copyDraft';
 import { hasSecrets } from './secrets';
@@ -72,6 +74,7 @@ export default function Item() {
   const { all } = useVault();
   const canWrite = useCanWrite();
   const hidesSecrets = useHidesSecrets();
+  const exportRule = useExportRule(item ? [item] : []);
   const adminFields = useAdminFields();
   const { trash, restore, link, save } = useVaultActions();
   const [dialog, setDialog] = useState<'server' | 'move' | null>(null);
@@ -125,6 +128,20 @@ export default function Item() {
       ? {
           pending: save.isPending,
           run: () => save.mutate({ existing: item, kind: item.kind, owner: item.owner, fields: { counter: otp.counter + 1 } }),
+        }
+      : undefined;
+  // A new secret is for those who may change the code and see its secret.
+  const rotate =
+    item.kind === 'safe-code' && canChange
+      ? {
+          pending: save.isPending,
+          run: () =>
+            save.mutateAsync({
+              existing: item,
+              kind: item.kind,
+              owner: item.owner,
+              fields: { secret: newSecret(), rotatedAt: Date.now() },
+            }),
         }
       : undefined;
 
@@ -208,7 +225,8 @@ export default function Item() {
               websites: item.kind === 'login' && canChange,
               move: canChange,
               // A person who may only read an item can copy it; an item in the Trash is restored first.
-              copy: !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)),
+              copy:
+              !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)) && !exportRule.stays(item),
               ask: login !== undefined && managed && !trashed && request === undefined && !homeOnly,
               trash: canChange,
             }}
@@ -276,7 +294,18 @@ export default function Item() {
       ) : null}
       {readable && !writable && !trashed ? (
         <Notice>
-          <p>{t(hidden && hasSecrets(item) ? 'detail.readOnlyHidden' : 'detail.readOnly')}</p>
+          <p>
+            {t(
+              hidden && hasSecrets(item)
+                ? item.kind === 'safe-code'
+                  ? 'detail.safeCode.readOnlyHidden'
+                  : 'detail.readOnlyHidden'
+                : // A safe code that stays in its space has no copy to offer.
+                  exportRule.stays(item)
+                  ? 'detail.safeCode.readOnlyKept'
+                  : 'detail.readOnly',
+            )}
+          </p>
         </Notice>
       ) : null}
 
@@ -326,7 +355,15 @@ export default function Item() {
       ) : null}
 
       {readable && item.kind !== 'login' && item.kind !== 'note' ? (
-        <KindDetails item={item} extra={customRows} download={download} sites={sites} nextCode={nextCode} />
+        <KindDetails
+          item={item}
+          extra={customRows}
+          download={download}
+          sites={sites}
+          nextCode={nextCode}
+          hidden={hidden}
+          rotate={rotate}
+        />
       ) : null}
 
       {item.kind === 'note' && (notes || custom.length > 0) ? (

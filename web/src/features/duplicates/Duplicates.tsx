@@ -11,6 +11,7 @@ import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import '@/styles/tools.css';
 import '@/styles/lists.css';
+import { useExportRule } from '@/features/vault/exportRule';
 import { useHidesSecrets, useVault, useWritableCollections } from '@/features/vault/hooks';
 import { hasSecrets } from '@/features/vault/secrets';
 import { detailParts } from '@/features/vault/itemDetails';
@@ -36,6 +37,7 @@ import {
   keepInVault,
   planMerge,
   resultName,
+  boundToSpace,
   unwritable,
   vaultsOf,
   websiteKey,
@@ -113,6 +115,7 @@ function Preview({
   const conflicts = useMemo(() => fieldConflicts(group.items), [group.items]);
   // A merge writes every copy: one the person may only read stops it, and the reason is said.
   const blocked = unwritable(group.items, context?.canWrite);
+  const bound = boundToSpace(group.items, context);
   const mayWrite = (item: VaultItem) => context?.canWrite?.(item) ?? true;
   const trashedNames = plan ? plan.trashed.map(itemName).join(', ') : '';
   const keptName = plan ? resultName(plan) || itemName(plan.kept) : '';
@@ -312,8 +315,13 @@ function Preview({
           <p>{t('dup.readOnly', { names: blocked.map(itemName).join(', ') })}</p>
         </Notice>
       ) : null}
+      {bound.length > 0 && !context?.checkingSpaces ? (
+        <Notice tone="warn">
+          <p>{t('dup.safeCodeStays')}</p>
+        </Notice>
+      ) : null}
       <div className="actions">
-        <Button variant="primary" isDisabled={pending || !plan || blocked.length > 0} onPress={() => onMerge(picks)}>
+        <Button variant="primary" isDisabled={pending || !plan || blocked.length > 0 || bound.length > 0} onPress={() => onMerge(picks)}>
           {t('dup.merge')}
         </Button>
         <Link to="/duplicates/$groupId" params={{ groupId: group.id }} className={buttonClass()}>
@@ -521,13 +529,16 @@ export default function Duplicates() {
   const vaults = useVaults(active);
   const writable = useWritableCollections().data;
   const hidesSecrets = useHidesSecrets();
+  const exportRule = useExportRule(active);
   const context = useMemo<MergeContext>(
     // A merge can carry a password to another owner, so one a space hides from this person takes no part in one.
     () => ({
       all: [...active, ...trashed],
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
+      staysInSpace: exportRule.stays,
+      checkingSpaces: exportRule.checking,
     }),
-    [active, trashed, writable, hidesSecrets],
+    [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );
   const [chosen, setVault] = useVaultFilter('duplicates');
   const vault = knownVault(chosen, vaults.options);
@@ -591,7 +602,7 @@ export default function Duplicates() {
       }}
       onMerge={(group, picks) => {
         const plan = planMerge(group.items, picks, new Date(), context);
-        if (!plan || unwritable(group.items, context.canWrite).length > 0) return;
+        if (!plan || unwritable(group.items, context.canWrite).length > 0 || boundToSpace(group.items, context).length > 0) return;
         merge.mutate(plan, {
           onSuccess: (merged: Merged) => {
             setSelectedId(undefined);

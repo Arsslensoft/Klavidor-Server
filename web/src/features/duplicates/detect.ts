@@ -5,6 +5,7 @@
 //
 //   login        same website, username and password (or: same website and username)
 //   MFA code     same secret                 backup codes  same codes
+//   safe code    same secret
 //   note         same text                   passkey       same website and credential id
 //   card         same number and expiry      identity      same document number (or name and email)
 //   contact      same email and phone, or    file          same content hash (`file.sha256`)
@@ -106,6 +107,11 @@ export function tagsOf(item: VaultItem, facts?: DerivedFacts): Tag[] {
           tags.push({ name: 'cred', input: canonicalInput('cred', [site, username, password]) });
         }
       }
+      break;
+    }
+    case 'safe-code': {
+      const secret = text(data, 'secret') === '' ? null : normaliseSecret(text(data, 'secret'));
+      if (secret) tags.push({ name: 'secret', input: canonicalInput('secret', [secret]) });
       break;
     }
     case 'otp': {
@@ -259,6 +265,7 @@ export interface DuplicateGroup {
 const PRIMARY: Record<string, TagName> = {
   login: 'account',
   otp: 'secret',
+  'safe-code': 'secret',
   passkey: 'passkey',
   card: 'card',
   note: 'note',
@@ -318,6 +325,7 @@ function whyOf(kind: string, component: VaultItem[], tags: Map<string, Tag[]>): 
       return sameCredentials ? 'cred' : 'account';
     }
     case 'otp':
+    case 'safe-code':
       return 'secret';
     case 'passkey':
       return 'passkey';

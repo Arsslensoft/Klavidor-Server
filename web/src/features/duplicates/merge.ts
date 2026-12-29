@@ -9,7 +9,7 @@
 // go to the Trash for 30 days.
 import { clearPasswordIgnoreFields } from '@/features/reports/healthIgnore';
 import { vaultIdOf } from '@/features/vault/listFilters';
-import { type ItemData, type SaveInput, type VaultItem, itemName, spaceOf } from '@/features/vault/vault';
+import { type ItemData, type SaveInput, type VaultItem, heldName, spaceOf } from '@/features/vault/vault';
 import { isFavorite } from '@/features/vault/favorite';
 import {
   PREVIOUS_PASSWORDS_KEPT,
@@ -241,8 +241,7 @@ function nameOf(picked: VaultItem | undefined, kept: VaultItem): string {
   if (own !== '') return own;
   // An item of the app with no `name` is known by its issuer and account: picking it names the
   // merged item that, rather than leaving the name it had.
-  const derived = itemName(picked);
-  return picked.id !== kept.id && derived !== picked.kind ? derived : '';
+  return picked.id !== kept.id ? heldName(picked) : '';
 }
 
 /**
@@ -409,6 +408,15 @@ export function resultName(plan: MergePlan): string {
 /** The items of a merge the person may not write: a merge writes every one of them. */
 export function unwritable(items: readonly VaultItem[], canWrite: ((item: VaultItem) => boolean) | undefined): VaultItem[] {
   return canWrite ? items.filter((item) => !canWrite(item)) : [];
+}
+
+/**
+ * The safe codes of a merge that stay in their space while a copy is kept elsewhere: the merge would
+ * take them out of it, so it isn't made.
+ */
+export function boundToSpace(items: readonly VaultItem[], ctx: MergeContext | undefined): VaultItem[] {
+  const stays = ctx?.staysInSpace;
+  return stays ? items.filter((item) => stays(item) && items.some((other) => other.owner !== item.owner)) : [];
 }
 
 /**

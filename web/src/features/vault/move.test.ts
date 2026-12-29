@@ -549,6 +549,27 @@ describe('a passkey in a space', () => {
     expect(targetRefusal(login, { owner: USER_OWNER }, false)).toBeUndefined();
   });
 
+  it('keeps a safe code in its space for a member whose grants hide passwords', async () => {
+    const { store, deps } = setup();
+    const place = { kind: 'safe-code', owner: SPACE_OWNER, collectionId: COLLECTION };
+    const code = await made(deps, store, '00000000-0000-4000-8000-0000000000e4', { name: 'Family', secret: 'GEZDGNBVGY3TQOJQ' }, place);
+    expect(targetRefusal(code, { owner: USER_OWNER }, true)).toBe('password');
+    expect(targetRefusal(code, { owner: SPACE_OWNER, collectionId: OTHER_COLLECTION }, true)).toBeUndefined();
+  });
+
+  it('keeps a safe code in a space that forbids export, whoever moves it', async () => {
+    const { batches, store, deps } = setup();
+    const place = { kind: 'safe-code', owner: SPACE_OWNER, collectionId: COLLECTION };
+    const code = await made(deps, store, '00000000-0000-4000-8000-0000000000e5', { name: 'Family', secret: 'GEZDGNBVGY3TQOJQ' }, place);
+    expect(targetRefusal(code, { owner: USER_OWNER }, false, true)).toBe('export');
+    expect(targetRefusal(code, { owner: `space:${OTHER_SPACE}`, collectionId: COLLECTION }, false, true)).toBe('export');
+    expect(targetRefusal(code, { owner: SPACE_OWNER, collectionId: OTHER_COLLECTION }, false, true)).toBeUndefined();
+    expect(targetRefusal(code, { owner: USER_OWNER })).toBeUndefined();
+    batches.length = 0;
+    await expect(moveItem(deps, store, code, { owner: USER_OWNER }, { staysInSpace: true })).rejects.toMatchObject({ reason: 'export' });
+    expect(batches).toEqual([]);
+  });
+
   it('stays in its space for a member whose grants hide passwords: its key is not theirs to hand over', async () => {
     const { batches, store, deps } = setup();
     const shared = await made(deps, store, '00000000-0000-4000-8000-0000000000f7', PASSKEY, { kind: 'passkey', owner: SPACE_OWNER, collectionId: COLLECTION });

@@ -13,11 +13,12 @@ import type { FloorEntry, SignedFloor } from '@/spaces/anchors';
 import { DELETED_RETENTION_MS, type DeletedRecord, tombstoneExpired } from '@/manifest/compare';
 import { type Manifest, type ManifestEntry, TOMBSTONE_HASH, ciphertextHash, isBlank } from '@/manifest/format';
 import type { WriteChecker, WriteVerdict } from '@/manifest/writes';
+import { messages } from '@/i18n';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 import { ItemCheckingError, ItemHeldError, SpaceWritesHeldError } from '@/lib/errors';
 import { spaceWritesHeld } from '@/spaces/holds';
 import { keepingChange } from './history';
-import { isHiddenKind } from './kinds';
+import { isHiddenKind, kindLabel } from './kinds';
 
 export type ItemData = {
   name?: string;
@@ -1536,8 +1537,8 @@ export async function emptyTrash(
   }
 }
 
-/** What to show for an item that has no readable name. */
-export function itemName(item: VaultItem): string {
+/** The name an item's own members give it; empty when they give none, or it can't be read. */
+export function heldName(item: VaultItem): string {
   const data = item.data;
   const text = (key: string) => (typeof data?.[key] === 'string' ? (data[key] as string) : '');
   // A note's name is `title` in the apps; `name` is what the web vault wrote alone before.
@@ -1546,11 +1547,16 @@ export function itemName(item: VaultItem): string {
   if (typeof name === 'string' && name !== '') return name;
   // A passkey an app made is named by its label, then its site, as core's `displayName` does.
   if (item.kind === 'passkey') {
-    return text('label').trim() || text('rpName').trim() || text('rpId') || item.kind;
+    return text('label').trim() || text('rpName').trim() || text('rpId');
   }
   // The app's one-time codes and backup codes have no `name`: an issuer and account, a service.
   const code = [text('issuer'), text('label')].filter((part) => part !== '').join(': ');
-  return code || text('serviceName') || item.kind;
+  return code || text('serviceName');
+}
+
+/** What to show for an item: its name, else what its kind is called ("Safe code", "Item"). */
+export function itemName(item: VaultItem): string {
+  return heldName(item) || (messages[kindLabel(item.kind)] ?? '');
 }
 
 export function loginOf(item: VaultItem): { username: string; password: string; urls: string[] } {

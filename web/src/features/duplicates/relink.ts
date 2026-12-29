@@ -14,6 +14,10 @@ export interface MergeContext {
   all: readonly VaultItem[];
   /** Whether the person may write the item (an item of a space they can only read, they may not). */
   canWrite?: ((item: VaultItem) => boolean) | undefined;
+  /** Whether the item is a safe code that may not leave its space (exportRule.ts). */
+  staysInSpace?: ((item: VaultItem) => boolean) | undefined;
+  /** That rule is still being read. */
+  checkingSpaces?: boolean | undefined;
 }
 
 /** One item the merge rewrites besides the merged ones, with what it held and what it holds after. */

@@ -126,7 +126,7 @@ describe('adding a field', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
-  it('offers the ten types, and not a file or a passkey, when it is only some of them', async () => {
+  it('offers the eleven types, and not a file or a passkey, when it is only some of them', async () => {
     const props = view();
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Add a field' }));
@@ -140,6 +140,7 @@ describe('adding a field', () => {
       'Logins',
       'Notes',
       'MFA codes',
+      'Safe codes',
       'Recovery codes',
       'Cards',
       'Identities',

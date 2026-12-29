@@ -16,10 +16,11 @@ pub const MAX_FIELDS: usize = 100;
 
 /// The item kinds a custom field may apply to, in the order the apps list their types. A file and
 /// a passkey have no custom fields.
-pub const FIELD_KINDS: [&str; 10] = [
+pub const FIELD_KINDS: [&str; 11] = [
     "login",
     "note",
     "otp",
+    "safe-code",
     "backup-codes",
     "card",
     "identity",
@@ -291,6 +292,18 @@ mod tests {
         ] {
             assert_eq!(FieldKinds::from_stored(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_safe_code_takes_fields_and_follows_the_mfa_code() {
+        let kinds = FieldKinds::from_ids(&["ssh-key", "safe-code", "otp"]).expect("kinds");
+        assert_eq!(kinds.to_stored(), "otp,safe-code,ssh-key");
+        assert_eq!(
+            FieldKinds::from_stored("otp,safe-code,ssh-key"),
+            Some(kinds)
+        );
+        // What was stored before the kind was added still reads.
+        assert!(FieldKinds::from_stored("otp,ssh-key").is_some());
     }
 
     #[test]

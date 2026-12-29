@@ -3,6 +3,7 @@
   "itemForm.title.note": "New note",
   "itemForm.title.file": "New file",
   "itemForm.title.otp": "New MFA code",
+  "itemForm.title.safe-code": "New safe code",
   "itemForm.title.backup-codes": "New recovery codes",
   "itemForm.title.passkey": "New passkey",
   "itemForm.title.card": "New card",

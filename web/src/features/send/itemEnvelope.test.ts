@@ -79,8 +79,8 @@ describe('buildEnvelope', () => {
     expect(buildEnvelope({ kind: 'note', data: null }, 'x')).toBeNull();
   });
 
-  it('knows all ten kinds', () => {
-    expect(SENDABLE_KINDS).toHaveLength(10);
+  it('knows all eleven kinds', () => {
+    expect(SENDABLE_KINDS).toHaveLength(11);
     for (const kind of SENDABLE_KINDS) expect(FIELD_SPECS[kind].length).toBeGreaterThan(0);
   });
 });

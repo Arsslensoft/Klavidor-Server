@@ -111,7 +111,7 @@ describe('the link mailed to a new address', () => {
 
 describe('the new item route', () => {
   it('opens the form of any kind named in its search', async () => {
-    for (const kind of ['login', 'note', 'file', 'otp', 'backup-codes', 'passkey', 'card', 'identity', 'contact', 'certificate', 'ssh-key', 'pgp-key']) {
+    for (const kind of ['login', 'note', 'file', 'otp', 'safe-code', 'backup-codes', 'passkey', 'card', 'identity', 'contact', 'certificate', 'ssh-key', 'pgp-key']) {
       const at = await visit(`/vault/new?kind=${kind}`, 'unlocked');
       expect(at.pathname, kind).toBe('/vault/new');
       expect(at.search['kind'], kind).toBe(kind);

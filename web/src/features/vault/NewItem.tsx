@@ -14,6 +14,7 @@ import { Notice } from '@/ui/Notice';
 import '@/styles/itemForms.css';
 import { type AttachmentEntry, serverFileIds } from './attachments';
 import { canCopy, copyFields, copySeed } from './copyDraft';
+import { useExportRule } from './exportRule';
 import { KindForm } from './forms';
 import { FormEnvContext } from './forms/env';
 import type { Described } from './forms/parts';
@@ -32,6 +33,7 @@ const TITLES: Record<KnownKind, MessageId> = {
   note: 'itemForm.title.note',
   file: 'itemForm.title.file',
   otp: 'itemForm.title.otp',
+  'safe-code': 'itemForm.title.safe-code',
   'backup-codes': 'itemForm.title.backup-codes',
   passkey: 'itemForm.title.passkey',
   card: 'itemForm.title.card',
@@ -57,6 +59,7 @@ export default function NewItem() {
   const [picked, setWhere] = useState<string | undefined>(undefined);
   const collections = useWritableCollections();
   const hidesSecrets = useHidesSecrets();
+  const exportRule = useExportRule(copying.item ? [copying.item] : []);
   const [pending, setPending] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState<Described>();
@@ -88,9 +91,10 @@ export default function NewItem() {
 
   const copyOf = search.copyOf;
   const found = copyOf !== undefined ? copying.item : undefined;
-  // An item that can't be read, or that is not copied (a passkey, a file, one whose password its space hides), has
-  // nothing to fill a form from.
-  const source = found && canCopy(found) && !(hidesSecrets(found) && hasSecrets(found)) ? found : undefined;
+  // An item that can't be read, or that is not copied (a passkey, a file, one whose password its space hides, a safe
+  // code its space doesn't let out), has nothing to fill a form from.
+  const stays = found !== undefined && exportRule.stays(found);
+  const source = found && canCopy(found) && !(hidesSecrets(found) && hasSecrets(found)) && !stays ? found : undefined;
   const chosen = search.kind ?? (source && isKnownKind(source.kind) ? source.kind : undefined);
   // The item left the vault while its form holds unsaved changes: the form stays, and Save keeps
   // what it holds as a new item.
@@ -125,7 +129,7 @@ export default function NewItem() {
     };
   }
 
-  if ((editing && isLoading) || (copyOf !== undefined && copying.isLoading)) {
+  if ((editing && isLoading) || (copyOf !== undefined && (copying.isLoading || exportRule.checking))) {
     return (
       <p className="empty" role="status">
         {t('main.loading')}
@@ -138,7 +142,7 @@ export default function NewItem() {
     return (
       <div className="empty">
         <h1 className="page-title">{t('item.missing.title')}</h1>
-        <p>{unreadable ? t('item.unreadable') : t('newItem.cantEdit')}</p>
+        <p>{t(unreadable ? 'item.unreadable' : stays ? 'detail.safeCode.blocked' : 'newItem.cantEdit')}</p>
         <Link to="/vault" className={buttonClass({ variant: 'primary' })}>
           {t('nav.all')}
         </Link>

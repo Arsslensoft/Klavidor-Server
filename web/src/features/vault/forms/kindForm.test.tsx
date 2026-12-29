@@ -155,3 +155,55 @@ describe('what a form hands over for its files', () => {
     expect((onSubmit.mock.calls[0]?.[0] as FormResult).entry).toBe(true);
   });
 });
+
+describe('the safe code form', () => {
+  const submitted = async (onSubmit: ReturnType<typeof setup>['onSubmit']) => {
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    return onSubmit.mock.calls[0]?.[0] as FormResult;
+  };
+
+  it('gives a new code a secret of its own, which it never shows', async () => {
+    const { onSubmit, user } = setup({ kind: 'safe-code' });
+    await user.type(screen.getByLabelText('Name'), 'Family');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const { fields, entry } = await submitted(onSubmit);
+    expect(entry).toBe(true);
+    expect(fields).toMatchObject({ name: 'Family', period: 300, wordlist: 'eff_en' });
+    expect(fields['secret']).toMatch(/^[A-Z2-7]{32}$/);
+    expect(fields['addedAt']).toEqual(expect.any(Number));
+    expect(fields['note']).toBeUndefined();
+    expect(document.body.innerHTML).not.toContain(fields['secret'] as string);
+  });
+
+  const held = item(CODE, 'safe-code', {
+    id: CODE,
+    name: 'Family',
+    secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+    period: 60,
+    wordlist: 'eff_en',
+    addedAt: 5000,
+    rotatedAt: 6000,
+    vendorKey: 'kept',
+  });
+
+  it('never writes the secret of a code it edits, nor a period an app chose', async () => {
+    const { onSubmit, user } = setup({ kind: 'safe-code', item: held, existing: held });
+    await user.type(screen.getByLabelText('Note (optional)'), 'For calls');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const { fields } = await submitted(onSubmit);
+    expect(fields).toMatchObject({ name: 'Family', note: 'For calls' });
+    // What a save leaves out stays as it is stored: `saveItem` writes over the body.
+    for (const key of ['secret', 'period', 'wordlist', 'addedAt', 'rotatedAt', 'vendorKey']) {
+      expect(fields).not.toHaveProperty(key);
+    }
+  });
+
+  it('switches to the 30 s period with the compatibility mode', async () => {
+    const { onSubmit, user } = setup({ kind: 'safe-code', item: held, existing: held });
+    await user.click(screen.getByRole('checkbox', { name: 'Compatibility mode (30s)' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const { fields } = await submitted(onSubmit);
+    expect(fields['period']).toBe(30);
+    expect(fields).not.toHaveProperty('secret');
+  });
+});

@@ -178,7 +178,8 @@ test('the admin console: the Overview, the switch hints and the custom fields', 
   await form.getByLabel('Type', { exact: true }).selectOption('hidden');
   // The choices are React Aria's: the label is what a person clicks.
   await form.getByText('Only these types', { exact: true }).click();
-  await expect(form.getByRole('checkbox')).toHaveCount(10);
+  await expect(form.getByRole('checkbox')).toHaveCount(11);
+  await expect(form.getByRole('checkbox', { name: 'Safe codes' })).toHaveCount(1);
   await expect(form.getByRole('checkbox', { name: 'Passkeys' })).toHaveCount(0);
   await expect(form.getByRole('checkbox', { name: 'Files' })).toHaveCount(0);
   await form.getByRole('button', { name: 'Save' }).click();

@@ -9,6 +9,7 @@ import { SPACE, login, renderInRouter, vaultItem } from '@/test/tools-fixtures';
 import { FAMILY_ID, VAULTS } from '@/test/vault-fixtures';
 import { type DuplicateGroup, findDuplicates } from './detect';
 import { type DuplicateFilter, DuplicatesView, groupInVault } from './Duplicates';
+import { boundToSpace } from './merge';
 
 const HASH = 'ab'.repeat(32);
 
@@ -32,6 +33,11 @@ function everyKind(): DuplicateGroup[] {
       { name: 'Lease copy.pdf', file: { name: 'Lease copy.pdf', size: 10, sha256: HASH.toUpperCase() } },
     ),
     ...pair('otp', { name: 'AWS', secret: 'JBSWY3DPEHPK3PXP' }, { name: 'Amazon', secret: 'jbsw y3dp ehpk 3pxp' }),
+    ...pair(
+      'safe-code',
+      { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 },
+      { name: 'Home', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 },
+    ),
     ...pair(
       'backup-codes',
       { name: 'GH codes', codes: [{ code: 'a1' }, { code: 'b2', used: true }] },
@@ -74,6 +80,51 @@ function everyKind(): DuplicateGroup[] {
     ),
   ]);
 }
+
+/** A safe code kept in your own vault and in a space. */
+function codeInTwoPlaces(): DuplicateGroup {
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  return findDuplicates([
+    vaultItem('safe-code', { name: 'Family', secret, period: 300, updatedAt: 2 }),
+    vaultItem('safe-code', { name: 'Home', secret, period: 300, updatedAt: 1 }, { owner: SPACE }),
+  ])[0] as DuplicateGroup;
+}
+
+describe('a safe code whose space forbids export', () => {
+  const stays = (item: { owner: string }) => item.owner === SPACE;
+
+  it('takes no part in a merge with a copy kept elsewhere, and says why', async () => {
+    const group = codeInTwoPlaces();
+    await renderInRouter(
+      <DuplicatesView
+        groups={[group]}
+        total={2}
+        filter="all"
+        onFilter={vi.fn()}
+        vault="all"
+        onVault={vi.fn()}
+        vaults={VAULTS}
+        context={{ all: group.items, staysInSpace: stays }}
+        selectedId={group.id}
+        onSelect={vi.fn()}
+        onMerge={vi.fn()}
+        onDismiss={vi.fn()}
+        onRecheck={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Merge' })).toBeDisabled();
+    expect(screen.getByText(/does not allow exporting or sharing its safe code secret/)).toBeInTheDocument();
+  });
+
+  it('merges with copies of its own space', () => {
+    const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    const two = [
+      vaultItem('safe-code', { name: 'Family', secret }, { owner: SPACE }),
+      vaultItem('safe-code', { name: 'Home', secret }, { owner: SPACE }),
+    ];
+    expect(boundToSpace(two, { all: two, staysInSpace: stays })).toEqual([]);
+  });
+});
 
 function View({
   groups,
@@ -141,6 +192,7 @@ describe('the chips and the reason of every kind', () => {
       'Notes',
       'Files',
       'MFA codes',
+      'Safe codes',
       'Recovery codes',
       'Passkeys',
       'Cards',
@@ -161,6 +213,7 @@ describe('the chips and the reason of every kind', () => {
       ['Notes', 'Same note text'],
       ['Files', 'Same file contents'],
       ['MFA codes', 'Same code secret'],
+      ['Safe codes', 'Same code secret'],
       ['Recovery codes', 'Same codes'],
       ['Passkeys', 'Same passkey'],
       ['Cards', 'Same card number and expiry'],

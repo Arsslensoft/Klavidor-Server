@@ -18,6 +18,7 @@ import { OtpForm, otpDefaults, otpFields } from './otp';
 import { ChangeRequired, type Described } from './parts';
 import { PasskeyPage } from './passkey';
 import { PgpKeyForm, pgpKeyDefaults, pgpKeyFields } from './PgpKeyForm';
+import { SafeCodeForm, safeCodeDefaults, safeCodeFields } from './safeCode';
 import { SshKeyForm, sshKeyDefaults, sshKeyFields } from './SshKeyForm';
 import { useUnsavedMark } from './unsaved';
 
@@ -147,6 +148,15 @@ function KindFormBody({
           {...common}
           initial={linked(otpDefaults(source))}
           onSubmit={(v) => onSubmit(plain(otpFields(v, base), v.links, true))}
+        />
+      );
+    case 'safe-code':
+      return (
+        <SafeCodeForm
+          key={key}
+          {...common}
+          initial={linked(safeCodeDefaults(source))}
+          onSubmit={(v) => onSubmit(plain(safeCodeFields(v, base), v.links, true))}
         />
       );
     case 'backup-codes':

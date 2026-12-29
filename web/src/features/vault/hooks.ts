@@ -695,6 +695,7 @@ export function useVaultActions() {
       linked,
       writable,
       keyHidden,
+      staysInSpace,
     }: {
       item: VaultItem;
       target: MoveTarget;
@@ -702,7 +703,17 @@ export function useVaultActions() {
       writable: boolean;
       /** A passkey of a space whose key this person's grants hide: it can't leave the space. */
       keyHidden?: boolean;
-    }) => moveItem(deps, vaultStore, item, target, { linked, writable, keyHidden, files: itemFiles, refresh: readBack }),
+      /** A safe code of a space that forbids export: it can't leave the space. */
+      staysInSpace?: boolean;
+    }) =>
+      moveItem(deps, vaultStore, item, target, {
+        linked,
+        writable,
+        keyHidden,
+        staysInSpace,
+        files: itemFiles,
+        refresh: readBack,
+      }),
     onSuccess: publish,
     onError: afterFailure,
   });

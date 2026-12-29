@@ -28,12 +28,17 @@ const state = vi.hoisted(() => ({
   canWrite: (item: VaultItem) => item.owner.startsWith('user:'),
   move: vi.fn(),
   navigate: vi.fn(),
+  // Whether the space of a safe code forbids export (exportRule.ts, tested by itself).
+  stays: false,
 }));
 
 vi.mock('@/app/services', () => ({
   session: { getState: () => ({ userId: '00000000-0000-4000-8000-0000000000aa' }) },
 }));
 vi.mock('@tanstack/react-router', () => ({ useNavigate: () => state.navigate }));
+vi.mock('./exportRule', () => ({
+  useExportRule: () => ({ stays: (item: VaultItem) => item.kind === 'safe-code' && state.stays, checking: false }),
+}));
 vi.mock('./hooks', () => ({
   useVault: () => ({ all: state.all }),
   useCanWrite: () => (item: VaultItem) => state.canWrite(item),
@@ -71,6 +76,7 @@ beforeEach(() => {
   state.navigate.mockResolvedValue(undefined);
   state.pending = false;
   state.error = null;
+  state.stays = false;
   state.canWrite = (item) => item.owner.startsWith('user:');
   state.collections = [
     { spaceId: SPACE_A, spaceName: 'Example Co', collectionId: ENGINEERING, collectionName: 'Engineering' },
@@ -93,6 +99,12 @@ describe('Move to a space', () => {
     // The account's own vault is where it is, so it is not offered.
     expect(within(dialog).queryByText('My vault')).not.toBeInTheDocument();
     expect(radios[0]).toBeChecked();
+  });
+
+  it('does not put the kind of an item with no name into its sentence', () => {
+    state.all = [];
+    renderWithIntl(<MoveDialog item={make('login', {})} name="Login" onClose={vi.fn()} />);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Choose where this item should be kept.');
   });
 
   it('moves it to the first place, with the items that link to it, then goes to it, then closes', async () => {
@@ -332,5 +344,27 @@ describe('what cannot move', () => {
       expect(screen.queryByText('My vault')).not.toBeInTheDocument();
       expect(screen.getByRole('dialog')).toHaveTextContent('hides passwords from you');
     });
+  });
+});
+
+describe('a safe code of a space that forbids export', () => {
+  it('is offered that space\'s other collections only, and says why', async () => {
+    state.stays = true;
+    state.canWrite = () => true;
+    state.collections = [
+      { spaceId: SPACE_A, spaceName: 'Example Co', collectionId: ENGINEERING, collectionName: 'Engineering', hidesPasswords: false },
+      { spaceId: SPACE_A, spaceName: 'Example Co', collectionId: SHARED, collectionName: 'Wiki', hidesPasswords: false },
+      { spaceId: SPACE_B, spaceName: 'Family', collectionId: MOVED, collectionName: 'Other', hidesPasswords: false },
+    ];
+    open(make('safe-code', { name: 'Home', secret: 'GEZDGNBVGY3TQOJQ' }, { owner: `space:${SPACE_A}`, collectionId: ENGINEERING }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getAllByRole('radio').map((radio) => radio.closest('label')?.textContent)).toEqual([
+      expect.stringContaining('Example Co: Wiki'),
+    ]);
+    expect(dialog).toHaveTextContent('This shared space does not allow exporting or sharing its safe code secret.');
+    expect(dialog).not.toHaveTextContent('from you');
+    await userEvent.setup().click(confirm());
+    await waitFor(() => expect(state.move).toHaveBeenCalled());
+    expect(state.move.mock.calls[0]?.[0]).toMatchObject({ staysInSpace: true, target: { owner: `space:${SPACE_A}`, collectionId: SHARED } });
   });
 });

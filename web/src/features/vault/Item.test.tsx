@@ -31,6 +31,8 @@ const state = vi.hoisted(() => ({
   askFailed: false,
   askError: undefined as unknown,
   homeOnly: false,
+  // Whether the space of a safe code forbids export (exportRule.ts, tested by itself).
+  stays: false,
 }));
 
 vi.mock('@/app/services', () => ({
@@ -43,6 +45,10 @@ vi.mock('@/features/reports/useSpaceRequests', () => ({
   useAskChangePassword: () => ({ mutate: state.ask, isPending: false, isError: state.askFailed, error: state.askError }),
 }));
 vi.mock('./backNav', () => ({ useBackToList: () => state.backToList }));
+vi.mock('./exportRule', () => ({
+  useExportRule: () => ({ stays: (item: VaultItem) => item.kind === 'safe-code' && state.stays, checking: false }),
+  useSpaceShares: () => !state.stays,
+}));
 vi.mock('./hooks', () => ({
   useVaultItem: () => ({ item: state.item, isLoading: false }),
   useVault: () => ({ all: state.all }),
@@ -52,7 +58,7 @@ vi.mock('./hooks', () => ({
   itemFiles: { download: vi.fn() },
   useWritableCollections: () => ({ data: state.collections, isPending: false }),
   useVaultActions: () => ({
-    save: { mutate: state.save, isPending: false, error: null },
+    save: { mutate: state.save, mutateAsync: state.save, isPending: false, error: null },
     trash: { mutate: state.trash, isPending: state.trashing, error: null },
     restore: { mutate: state.restore, isPending: false, error: null },
     link: { mutateAsync: state.link },
@@ -126,7 +132,9 @@ beforeEach(() => {
   state.collections = [];
   state.adminFields = [];
   state.canWrite = () => true;
+  state.hidesSecrets = () => false;
   state.trashing = false;
+  state.stays = false;
 });
 
 describe('the item page header', () => {
@@ -344,6 +352,68 @@ describe('a counter code', () => {
   });
 });
 
+describe('a safe code', () => {
+  const data = { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 };
+
+  it('is named one, and rotates its secret after asking', async () => {
+    const code = make('safe-code', data);
+    show(code);
+    expect(screen.getByRole('link', { name: 'Safe code' })).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate now' }));
+    expect(state.save).toHaveBeenLastCalledWith({
+      existing: code,
+      kind: 'safe-code',
+      owner: code.owner,
+      fields: { secret: expect.stringMatching(/^[A-Z2-7]{32}$/), rotatedAt: expect.any(Number) },
+    });
+    expect(state.save.mock.lastCall?.[0].fields.secret).not.toBe(data.secret);
+  });
+
+  it('is not rotated by a person who may only read it', () => {
+    state.canWrite = () => false;
+    show(make('safe-code', data));
+    expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
+  });
+
+  const shared = { owner: 'space:00000000-0000-4000-8000-0000000000bb', collectionId: '00000000-0000-4000-8000-0000000000cc' };
+
+  it('gives no QR code, new secret or copy to a member whose space hides its secret', async () => {
+    state.hidesSecrets = () => true;
+    show(make('safe-code', data, shared));
+    expect(screen.queryByRole('button', { name: 'Share QR code in person' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Family' }));
+    await screen.findAllByRole('menuitem');
+    expect(screen.queryByRole('menuitem', { name: 'Make a copy' })).toBeNull();
+  });
+
+  it('tells a member who may only read it that its secret is hidden, not a password', () => {
+    state.hidesSecrets = () => true;
+    state.canWrite = () => false;
+    show(make('safe-code', data, shared));
+    expect(screen.getByText(/view access only, with its secret hidden/)).toBeInTheDocument();
+    expect(screen.queryByText(/with its password hidden/)).toBeNull();
+  });
+
+  it('does not tell a reader to copy a safe code its space does not let out', () => {
+    state.stays = true;
+    state.canWrite = () => false;
+    show(make('safe-code', data, shared));
+    expect(screen.getByText(/its space gives you view access only\./)).toBeInTheDocument();
+    expect(screen.queryByText(/You can still copy it/)).toBeNull();
+  });
+
+  it('offers no copy of a safe code its space does not let out', async () => {
+    state.stays = true;
+    show(make('safe-code', data, shared));
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Family' }));
+    expect(await screen.findByRole('menuitem', { name: 'Move to a space' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Make a copy' })).toBeNull();
+  });
+});
+
 describe('the Linked items card on the page', () => {
   it('lists the linked items and links to them', () => {
     const login = make('login', { ...github, links: [{ id: CODE }] });
@@ -384,7 +454,7 @@ describe('an item that cannot be read', () => {
     // No empty cards either: they would say the item holds nothing.
     expect(screen.queryByText('Username')).not.toBeInTheDocument();
     expect(screen.queryByText('Linked items')).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for login' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: 'More actions for Login' }));
     const entries = await screen.findAllByRole('menuitem');
     expect(entries.map((entry) => entry.textContent)).toEqual(['What the server holds']);
   });

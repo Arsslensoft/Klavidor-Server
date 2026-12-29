@@ -10,6 +10,7 @@ import { Button, buttonClass } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import '@/styles/tools.css';
+import { useExportRule } from '@/features/vault/exportRule';
 import { useHidesSecrets, useVault, useWritableCollections } from '@/features/vault/hooks';
 import { hasSecrets } from '@/features/vault/secrets';
 import { useKeyFacts } from '@/features/vault/keyFacts';
@@ -32,6 +33,7 @@ import {
   passkeyId,
   passkeysOf,
   planMerge,
+  boundToSpace,
   unwritable,
   websiteKey,
 } from './merge';
@@ -84,6 +86,7 @@ export function MergeView({
   const conflicts = useMemo(() => fieldConflicts(items), [items]);
   // A merge writes every copy: one the person may only read stops it, and the reason is said.
   const blocked = unwritable(items, context?.canWrite);
+  const bound = boundToSpace(items, context);
   const keptSites = plan ? readWebsites({ uris: plan.fields['uris'] as unknown }) : [];
   const nameField: unknown = plan?.fields['name'];
   const folderField: unknown = plan?.fields['folder'];
@@ -447,10 +450,15 @@ export function MergeView({
                   <p>{t('dup.readOnly', { names: blocked.map(itemName).join(', ') })}</p>
                 </Notice>
               ) : null}
+              {bound.length > 0 && !context?.checkingSpaces ? (
+                <Notice tone="warn">
+                  <p>{t('dup.safeCodeStays')}</p>
+                </Notice>
+              ) : null}
               <div className="actions">
                 <Button
                   variant="primary"
-                  isDisabled={pending || Boolean(done) || blocked.length > 0}
+                  isDisabled={pending || Boolean(done) || blocked.length > 0 || bound.length > 0}
                   onPress={() => onMerge(picks)}
                 >
                   {t('dup.merge')}
@@ -475,13 +483,16 @@ export default function DuplicateMerge() {
   const vaults = useVaults(active);
   const writable = useWritableCollections().data;
   const hidesSecrets = useHidesSecrets();
+  const exportRule = useExportRule(active);
   const context = useMemo<MergeContext>(
     // A merge can carry a password to another owner, so one a space hides from this person takes no part in one.
     () => ({
       all: [...active, ...trashed],
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
+      staysInSpace: exportRule.stays,
+      checkingSpaces: exportRule.checking,
     }),
-    [active, trashed, writable, hidesSecrets],
+    [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );
   const { facts, pending: readingKeys } = useKeyFacts(active);
   const { merge, undo } = useMergeActions();
@@ -543,7 +554,7 @@ export default function DuplicateMerge() {
       }}
       onMerge={(picks) => {
         const plan = planMerge(group.items, picks, new Date(), context);
-        if (!plan || unwritable(group.items, context.canWrite).length > 0) return;
+        if (!plan || unwritable(group.items, context.canWrite).length > 0 || boundToSpace(group.items, context).length > 0) return;
         merge.mutate(plan, {
           onSuccess: (merged) =>
             setDone({

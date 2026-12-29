@@ -89,6 +89,7 @@ export const FIELD_SPECS: Record<SendableKind, FieldSpec[]> = {
     f('counter', 'sendItem.field.counter'),
     NOTE,
   ],
+  'safe-code': [f('secret', 'sendItem.field.secret', { secret: true }), f('period', 'sendItem.field.period'), NOTE],
   'backup-codes': [
     f('serviceName', 'sendItem.field.service'),
     f('codes', 'sendItem.field.codes', { secret: true, multiline: true }),
