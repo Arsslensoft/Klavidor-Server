@@ -17,7 +17,7 @@ services:
       - ./letsencrypt:/letsencrypt
 
   kemlock:
-    image: ghcr.io/arsslensoft/klavidor-server:0.5
+    image: ghcr.io/arsslensoft/klavidor-server:0.6
     restart: unless-stopped
     stop_grace_period: 70s # the server finishes requests, running writes and mail before it stops
     read_only: true
