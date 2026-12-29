@@ -34,6 +34,7 @@ import { ItemMenu, type ItemAction } from './ItemMenu';
 import { LinkedItems } from './LinkedItems';
 import { MoveDialog } from './MoveDialog';
 import { passkeySite } from './move';
+import { newSecret } from './safeCode';
 import { ServerHolds } from './ServerHolds';
 import { canCopy } from './copyDraft';
 import { hasSecrets } from './secrets';
@@ -125,6 +126,21 @@ export default function Item() {
       ? {
           pending: save.isPending,
           run: () => save.mutate({ existing: item, kind: item.kind, owner: item.owner, fields: { counter: otp.counter + 1 } }),
+        }
+      : undefined;
+  // A new secret is for those who may change the code and see its secret.
+  const rotate =
+    item.kind === 'safe-code' && canChange
+      ? {
+          pending: save.isPending,
+          error: save.error,
+          run: () =>
+            save.mutateAsync({
+              existing: item,
+              kind: item.kind,
+              owner: item.owner,
+              fields: { secret: newSecret(), rotatedAt: Date.now() },
+            }),
         }
       : undefined;
 
@@ -326,7 +342,15 @@ export default function Item() {
       ) : null}
 
       {readable && item.kind !== 'login' && item.kind !== 'note' ? (
-        <KindDetails item={item} extra={customRows} download={download} sites={sites} nextCode={nextCode} />
+        <KindDetails
+          item={item}
+          extra={customRows}
+          download={download}
+          sites={sites}
+          nextCode={nextCode}
+          hidden={hidden}
+          rotate={rotate}
+        />
       ) : null}
 
       {item.kind === 'note' && (notes || custom.length > 0) ? (

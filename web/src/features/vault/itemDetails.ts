@@ -5,6 +5,7 @@ import type { MessageId, Values } from '@/i18n';
 import type { KeyFacts } from './keyFacts';
 import { hostOfUrl } from './kinds';
 import { otpParamsOf } from './details/otp';
+import { isCompatibilityMode, safeCodeOf } from './safeCode';
 import type { ItemData, VaultItem } from './vault';
 import { readWebsites } from './websites';
 
@@ -142,6 +143,11 @@ export function detailParts(item: VaultItem, facts?: KeyFacts): DetailPart[] {
       const who = text(data, 'label') || text(data, 'issuer');
       const list = parts(who, params && params.type !== 'hotp' && { id: 'lists.details.every', values: { seconds: params.period } });
       return list.length > 0 ? list : other;
+    }
+    case 'safe-code': {
+      const { period } = safeCodeOf(data);
+      if (isCompatibilityMode(period)) return parts({ id: 'lists.details.compat' });
+      return period === 300 ? parts({ id: 'lists.details.standard' }) : parts({ id: 'lists.details.every', values: { seconds: period } });
     }
     case 'backup-codes': {
       const { total, unused } = codesOf(data);

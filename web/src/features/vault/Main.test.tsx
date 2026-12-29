@@ -75,6 +75,7 @@ describe('All items', () => {
       'Notes',
       'Files',
       'MFA codes',
+      'Safe codes',
       'Recovery codes',
       'Passkeys',
       'Cards',

@@ -9,6 +9,7 @@ const SUBTITLE: Record<KnownKind, MessageId> = {
   note: 'lists.sub.note',
   file: 'lists.sub.file',
   otp: 'lists.sub.otp',
+  'safe-code': 'lists.sub.safeCode',
   'backup-codes': 'lists.sub.backupCodes',
   passkey: 'lists.sub.passkey',
   card: 'lists.sub.card',

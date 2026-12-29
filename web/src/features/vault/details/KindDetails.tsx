@@ -21,6 +21,7 @@ import { FileDetail } from './FileDetails';
 import { type CertInfo, type PgpInfo, type SshInfo, armor, certInfo, pgpInfo, sshInfo } from './keyInfo';
 import { type OtpParams, codeAt, otpParamsOf, secondsLeft } from './otp';
 import { Card, ExtraRows, Row, SecretRow } from './rows';
+import { type Rotate, SafeCodeDetail } from './SafeCodeDetail';
 import { WebsiteRow } from './WebsiteRow';
 
 function text(data: ItemData | null, key: string): string {
@@ -668,15 +669,28 @@ export function KindDetails({
   download,
   sites,
   nextCode,
+  hidden = false,
+  rotate,
 }: {
   item: VaultItem;
   extra?: ReactNode;
   download?: DownloadFile | undefined;
   sites?: SiteInfo | undefined;
   nextCode?: NextCode | undefined;
+  /** Its space hides the item's secrets from this person (`useHidesSecrets`). */
+  hidden?: boolean | undefined;
+  rotate?: Rotate | undefined;
 }) {
   const data = item.data;
-  return <ExtraRows.Provider value={extra ?? null}>{detailOf(item.kind, data, download, sites, nextCode)}</ExtraRows.Provider>;
+  return (
+    <ExtraRows.Provider value={extra ?? null}>
+      {item.kind === 'safe-code' ? (
+        <SafeCodeDetail key={item.id} item={item} hidden={hidden} rotate={rotate} />
+      ) : (
+        detailOf(item.kind, data, download, sites, nextCode)
+      )}
+    </ExtraRows.Provider>
+  );
 }
 
 function detailOf(

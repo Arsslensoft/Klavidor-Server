@@ -32,6 +32,7 @@ const TITLES: Record<KnownKind, MessageId> = {
   note: 'itemForm.title.note',
   file: 'itemForm.title.file',
   otp: 'itemForm.title.otp',
+  'safe-code': 'itemForm.title.safe-code',
   'backup-codes': 'itemForm.title.backup-codes',
   passkey: 'itemForm.title.passkey',
   card: 'itemForm.title.card',

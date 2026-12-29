@@ -111,7 +111,15 @@ export function MoveDialog({ item, name, onClose }: { item: VaultItem; name: str
       <p className="muted">{t('detail.move.lede', { name })}</p>
       {keyHidden && refusal === undefined ? (
         <Notice>
-          <p>{t(item.kind === 'passkey' ? 'detail.move.passkeyKeyHidden' : 'detail.move.passwordHidden')}</p>
+          <p>
+            {t(
+              item.kind === 'passkey'
+                ? 'detail.move.passkeyKeyHidden'
+                : item.kind === 'safe-code'
+                  ? 'detail.move.safeCodeHidden'
+                  : 'detail.move.passwordHidden',
+            )}
+          </p>
         </Notice>
       ) : null}
       {refusal === 'read-only' ? (

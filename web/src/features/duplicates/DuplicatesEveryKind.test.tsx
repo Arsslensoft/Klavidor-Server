@@ -141,6 +141,7 @@ describe('the chips and the reason of every kind', () => {
       'Notes',
       'Files',
       'MFA codes',
+      'Safe codes',
       'Recovery codes',
       'Passkeys',
       'Cards',
