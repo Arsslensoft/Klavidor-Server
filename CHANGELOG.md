@@ -10,6 +10,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Upgrading
 
 **Update the app and the browser extension on every device before the server** when an account has a
@@ -1125,7 +1127,8 @@ The first release.
   - Contributing guide, DCO, code of conduct, governance, maintainers, support page, issue forms,
     a pull request template and code owners.
 
-[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.4.1...v0.5.0
