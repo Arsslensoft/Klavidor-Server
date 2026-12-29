@@ -234,6 +234,7 @@
   "dup.preview.relinked": "{count, plural, one {# linked item now points} other {# linked items now point}} to {name}.",
   "dup.preview.copies": "{count, plural, one {# attachment is} other {# attachments are}} copied to {name}.",
   "dup.readOnly": "You can only read {names}. A merge changes every copy, so it needs write access to all of them.",
+  "dup.safeCodeStays": "This shared space does not allow exporting or sharing its safe code secret, so a copy kept in it can't be merged with copies kept elsewhere.",
   "dup.pick.readOnly": "Read only",
   "dup.same.union": "Linked items and custom fields",
   "dup.same.unionValue": "Kept from every item",

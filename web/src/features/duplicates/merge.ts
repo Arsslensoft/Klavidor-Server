@@ -411,6 +411,15 @@ export function unwritable(items: readonly VaultItem[], canWrite: ((item: VaultI
 }
 
 /**
+ * The safe codes of a merge that stay in their space while a copy is kept elsewhere: the merge would
+ * take them out of it, so it isn't made.
+ */
+export function boundToSpace(items: readonly VaultItem[], ctx: MergeContext | undefined): VaultItem[] {
+  const stays = ctx?.staysInSpace;
+  return stays ? items.filter((item) => stays(item) && items.some((other) => other.owner !== item.owner)) : [];
+}
+
+/**
  * The saves that keep links whole: each item that pointed at an item that goes now points at the
  * kept one (and each item the kept one links to links back), an MFA code's `linkedLoginId` and a
  * login's `accountId` follow it. Items the person may not write are not among them.
