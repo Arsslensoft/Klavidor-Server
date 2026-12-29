@@ -32,7 +32,9 @@ function rule(items: VaultItem[]) {
 }
 
 describe('which safe codes stay in their space', () => {
-  beforeEach(() => forSpace.mockReset());
+  beforeEach(() => {
+    forSpace.mockReset();
+  });
 
   it('asks nothing for your own safe code, or for another kind in a space', () => {
     const own = item('safe-code', 'user:u1');
@@ -61,7 +63,7 @@ describe('which safe codes stay in their space', () => {
   });
 
   it('keeps it where the rule cannot be read', async () => {
-    forSpace.mockRejectedValue(new Error('offline'));
+    forSpace.mockImplementation(() => Promise.reject(new Error('offline')));
     const result = rule([shared]);
     await waitFor(() => expect(result.current.checking).toBe(false));
     expect(result.current.stays(shared)).toBe(true);

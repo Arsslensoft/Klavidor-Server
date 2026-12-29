@@ -346,7 +346,7 @@ describe('what an export holds is stored where every client reads it', () => {
     expect(items).toHaveLength(1);
     expect(items[0]?.kind).toBe('safe-code');
     expect(items[0]?.data).toEqual({ ...data, id: items[0]?.id });
-    expect(left).toEqual([]);
+    expect(left).toBeUndefined();
     expect(warnings).toEqual([]);
   });
 
