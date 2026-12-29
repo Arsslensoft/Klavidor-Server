@@ -14,6 +14,11 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 - **The Helm chart is published** at `oci://ghcr.io/arsslensoft/charts/klavidor-server`, signed.
 
+### Removed
+
+- **The image name `ghcr.io/arsslensoft/kemlock-server`.** Use `ghcr.io/arsslensoft/klavidor-server`,
+  with the same data and settings. A server still on the old name gets no updates.
+
 ### Fixed
 
 - Home Assistant accepts this repository's address in the add-on store. It refused it, because
