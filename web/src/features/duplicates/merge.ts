@@ -9,7 +9,7 @@
 // go to the Trash for 30 days.
 import { clearPasswordIgnoreFields } from '@/features/reports/healthIgnore';
 import { vaultIdOf } from '@/features/vault/listFilters';
-import { type ItemData, type SaveInput, type VaultItem, itemName, spaceOf } from '@/features/vault/vault';
+import { type ItemData, type SaveInput, type VaultItem, heldName, spaceOf } from '@/features/vault/vault';
 import { isFavorite } from '@/features/vault/favorite';
 import {
   PREVIOUS_PASSWORDS_KEPT,
@@ -241,8 +241,7 @@ function nameOf(picked: VaultItem | undefined, kept: VaultItem): string {
   if (own !== '') return own;
   // An item of the app with no `name` is known by its issuer and account: picking it names the
   // merged item that, rather than leaving the name it had.
-  const derived = itemName(picked);
-  return picked.id !== kept.id && derived !== picked.kind ? derived : '';
+  return picked.id !== kept.id ? heldName(picked) : '';
 }
 
 /**

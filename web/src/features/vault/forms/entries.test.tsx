@@ -188,10 +188,17 @@ describe('what a form cannot show', () => {
 });
 
 describe('itemName', () => {
+  it('calls an item with no name what its kind is called, one that cannot be read included', () => {
+    expect(itemName(item('card', {}))).toBe('Card');
+    // An item of a space whose key has not arrived has no body.
+    expect(itemName({ ...item('safe-code', {}), data: null })).toBe('Safe code');
+    expect(itemName({ ...item('passkey', {}), data: null })).toBe('Passkey');
+    expect(itemName({ ...item('hologram', {}), data: null })).toBe('Item');
+  });
+
   it('names codes by issuer and account, and backup codes by service', () => {
     expect(itemName(item('otp', { issuer: 'GitHub', label: 'sam' }))).toBe('GitHub: sam');
     expect(itemName(item('backup-codes', { serviceName: 'Google' }))).toBe('Google');
-    expect(itemName(item('card', {}))).toBe('card');
     expect(itemName(item('passkey', { rpId: 'bank.example' }))).toBe('bank.example');
     expect(itemName(item('passkey', { rpId: 'bank.example', rpName: 'My Bank' }))).toBe('My Bank');
     expect(itemName(item('passkey', { rpId: 'bank.example', rpName: 'My Bank', label: 'Work key' }))).toBe('Work key');
