@@ -1,5 +1,5 @@
 apiVersion: v2
-name: kemlock-server
+name: klavidor-server
 description: Klavidor Server, the self-hosted vault server for Klavidor and Amethystora Vault
 type: application
 # The chart's version moves with its templates; appVersion is the image tag used when

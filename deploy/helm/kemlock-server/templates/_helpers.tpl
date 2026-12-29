@@ -1,13 +1,18 @@
-{{/* The chart's name, and a release-scoped full name, cut to 63 characters. */}}
+{{/*
+The name in the labels and in the resources' names, and a release-scoped full name, cut to 63
+characters. It stays kemlock-server, the chart's name before it was published as klavidor-server: it
+names the volume and the Deployment's selector, so with another one an upgrade would start on a new,
+empty volume.
+*/}}
 {{- define "kemlock.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- default "kemlock-server" .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{- define "kemlock.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
-{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- $name := default "kemlock-server" .Values.nameOverride }}
 {{- if contains $name .Release.Name }}
 {{- .Release.Name | trunc 63 | trimSuffix "-" }}
 {{- else }}

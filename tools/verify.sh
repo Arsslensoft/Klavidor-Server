@@ -47,12 +47,12 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$tag" ] || { usage >&2; exit 2; }
 version="${tag#v}"
-# Releases up to 0.4.1 were published under the image's old name only.
 if [ -z "$IMAGE_NAME" ]; then
-  case "$version" in
-    0.[0-3].* | 0.4.[01]) IMAGE_NAME="ghcr.io/arsslensoft/kemlock-server" ;;
-    *) IMAGE_NAME="ghcr.io/arsslensoft/klavidor-server" ;;
+  # The images up to 0.4.1 had another name, which is no longer published; the archives are.
+  case "$mode:$version" in
+    image:0.[0-3].* | image:0.4.[01]) die "the image of $version is no longer published; leave out --image to check its archive" ;;
   esac
+  IMAGE_NAME="ghcr.io/arsslensoft/klavidor-server"
 fi
 
 # Architecture -> buildx platform, output folder and Rust target (the same table as release.yml).

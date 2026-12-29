@@ -5,10 +5,6 @@ name: release
 # binaries with checksums.
 # On main: the same image under the `edge` and `testing` tags, signed, with no GitHub release.
 #
-# The image is published twice on ghcr.io, under one digest, with the same tags, signatures and
-# provenance: as klavidor-server, and as kemlock-server, its name up to 0.4.1, so that servers
-# installed under that name keep getting updates.
-#
 # The web vault is built once, its manifest signed (docs/web-integrity.md), and every binary embeds
 # that build.
 #
@@ -39,8 +35,6 @@ concurrency:
 
 env:
   GHCR_IMAGE: ghcr.io/arsslensoft/klavidor-server
-  # The name the image had up to 0.4.1, still published (see the top of this file).
-  GHCR_OLD_IMAGE: ghcr.io/arsslensoft/kemlock-server
   # The repository's name and the workflow file's name (release.yml) are the signing identity that
   # docs/self-hosting.md prints and the Proxmox scripts check; renaming either changes what
   # `cosign verify` must be given.
@@ -87,7 +81,7 @@ jobs:
               exit 1
             fi
           fi
-          images="$GHCR_IMAGE"$'\n'"$GHCR_OLD_IMAGE"
+          images="$GHCR_IMAGE"
           [ -z "$DOCKERHUB_IMAGE" ] || images="$images"$'\n'"$DOCKERHUB_IMAGE"
           [ -z "$QUAY_IMAGE" ] || images="$images"$'\n'"$QUAY_IMAGE"
           {
@@ -571,7 +565,7 @@ jobs:
             case "$tag" in "$GHCR_IMAGE":*) ghcr_tags+=(-t "$tag") ;; *) other_tags+=("$tag") ;; esac
           done <<< "$TAGS"
           docker buildx imagetools create "${ghcr_tags[@]}" "$GHCR_IMAGE@$DIGEST"
-          # The old name and the mirrors get the same manifest list under the same digest.
+          # The mirrors get the same manifest list under the same digest.
           for tag in "${other_tags[@]}"; do
             skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE@$DIGEST" "docker://$tag"
           done
@@ -600,8 +594,7 @@ jobs:
       # GitHub attestations, verifiable with `gh attestation verify oci://... --repo ...`: the
       # build provenance (the workflow run and commit that made the image) and an SPDX SBOM of
       # what is inside it, made by syft from the pushed image. They sit beside the cosign
-      # signature, and are stored in the registry. GitHub finds an attestation by digest, so
-      # `gh attestation verify` works for the old image name too.
+      # signature, and are stored in the registry.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.GHCR_IMAGE }}
@@ -659,9 +652,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: |
-            ${{ env.GHCR_IMAGE }}
-            ${{ env.GHCR_OLD_IMAGE }}
+          images: ${{ env.GHCR_IMAGE }}
           flavor: |
             suffix=-fips,onlatest=true
           tags: |
@@ -677,21 +668,14 @@ jobs:
         run: |
           set -euo pipefail
           sources=(); for f in digests/digest-*.txt; do sources+=("$GHCR_IMAGE@$(tr -d '[:space:]' < "$f")"); done
-          tag_args=(); old_tags=(); first=""
+          tag_args=(); first=""
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-            case "$tag" in
-              "$GHCR_IMAGE":*) tag_args+=(-t "$tag"); [ -n "$first" ] || first="$tag" ;;
-              *) old_tags+=("$tag") ;;
-            esac
+            tag_args+=(-t "$tag"); [ -n "$first" ] || first="$tag"
           done <<< "$TAGS"
           docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
           digest="$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' | jq -r .digest)"
-          for tag in "${old_tags[@]}"; do
-            skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE@$digest" "docker://$tag"
-          done
           cosign sign --yes "$GHCR_IMAGE@$digest"
-          cosign sign --yes "$GHCR_OLD_IMAGE@$digest"
 
   # The web vault, built once by the Dockerfile's `web` stage and embedded by every binary: the
   # images, the Linux archives and the native builds (whose runners so need no wasm-pack, binaryen

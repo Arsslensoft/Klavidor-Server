@@ -8,9 +8,10 @@ The image is `ghcr.io/arsslensoft/klavidor-server` (also on docker.io and quay.i
 mirrors are enabled). It runs as user 65532 on port 8080 with a read-only root filesystem, and
 writes only to `/data`.
 
-Images up to 0.4.1 are at `ghcr.io/arsslensoft/kemlock-server`. New releases are still published
-there too, for now, with the same digest: move to `klavidor-server` when convenient. Your data and
-`KEMLOCK_*` settings stay as they are.
+The image's earlier name, `ghcr.io/arsslensoft/kemlock-server`, is no longer published, and a server
+that still uses it gets no updates. Change the name to `klavidor-server` in your compose file or
+command, then pull again. Your data and `KEMLOCK_*` settings stay as they are. Images start at
+0.5.0 under this name; the binaries of older releases are on their GitHub releases.
 
 | Tag | Moves | Use it for |
 |---|---|---|
@@ -513,7 +514,7 @@ journalctl --user -u kemlock                                      # the setup co
 One replica on SQLite with a PersistentVolumeClaim, or several on PostgreSQL and S3.
 
 ```bash
-helm install kemlock oci://ghcr.io/arsslensoft/charts/kemlock-server --version 0.6.0 \
+helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 0.6.0 \
   --set domain=https://vault.example.com \
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
@@ -959,18 +960,12 @@ Use the exact version in the identity as above, or `v[0-9].*` to accept any rele
 `-fips` tag with the same identity.
 
 The identity carries the name the repository had when it signed. Releases up to 0.4.1 were signed
-as `Arsslensoft/Kemlock-Server` and exist under the image's old name only, so for them use
-`kemlock-server` in the image and `Kemlock-Server` in the identity, for the commands below too:
+as `Arsslensoft/Kemlock-Server`. Their images are no longer published; for their binaries, use
+`Kemlock-Server` in the identity of the commands below.
 
-```bash
-cosign verify ghcr.io/arsslensoft/kemlock-server:0.4.1 \
-  --certificate-identity-regexp '^https://github\.com/Arsslensoft/Kemlock-Server/\.github/workflows/release\.yml@refs/tags/v0\.4\.1$' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-```
-
-From 0.5.0 they are signed as `Arsslensoft/Klavidor-Server`, under both image names. If an admission
-policy or a script of yours checks the old identity, change it before you move to 0.5.0. The `edge`
-and `testing` tags have carried the new identity since 24 December 2026.
+From 0.5.0 they are signed as `Arsslensoft/Klavidor-Server`. If an admission policy or a script of
+yours checks the old identity, change it before you move to 0.5.0. The `edge` and `testing` tags have
+carried the new identity since 24 December 2026.
 
 A release is a version tag on a commit of the default branch (`main`). `release.yml` fails a tag on
 any other commit before it builds anything, but that is only a guard against a slip: a tag on an old
