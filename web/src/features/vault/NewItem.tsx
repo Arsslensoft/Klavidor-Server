@@ -14,6 +14,7 @@ import { Notice } from '@/ui/Notice';
 import '@/styles/itemForms.css';
 import { type AttachmentEntry, serverFileIds } from './attachments';
 import { canCopy, copyFields, copySeed } from './copyDraft';
+import { useExportRule } from './exportRule';
 import { KindForm } from './forms';
 import { FormEnvContext } from './forms/env';
 import type { Described } from './forms/parts';
