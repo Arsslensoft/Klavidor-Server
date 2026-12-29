@@ -1,16 +1,14 @@
 // The page of a safe code (the app's safe_code_sheet.dart): the two words and the six digits to read
 // out on a call, the time left, the code before it just after a change, the QR code to share in person
 // and a new secret. The secret itself is never written on the page.
-import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { createPoliciesApi } from '@/api/policies';
-import { api } from '@/app/services';
 import { useT } from '@/i18n';
 import '@/styles/item.css';
 import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { ErrorText } from '@/ui/ErrorText';
 import { QrCode } from '@/ui/QrCode';
+import { useSpaceShares } from '../exportRule';
 import { mediumDate } from '../kinds';
 import {
   type SafeCode,
@@ -128,19 +126,6 @@ function LiveRows({ code }: { code: SafeCode }) {
       </Row>
     </>
   );
-}
-
-/** Whether the space of a code lets its members take secrets out of it; undefined until that is known. */
-function useSpaceShares(space: string): boolean | undefined {
-  const { data, isError } = useQuery({
-    queryKey: ['space-policies', space],
-    queryFn: () => createPoliciesApi(api).forSpace(space),
-    staleTime: 60_000,
-    retry: false,
-  });
-  // Fails closed: a rule that can't be read is taken as forbidding.
-  if (isError) return false;
-  return data === undefined ? undefined : !data.policies.disableExport;
 }
 
 function Blocked() {

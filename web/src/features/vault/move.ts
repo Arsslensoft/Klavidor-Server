@@ -57,6 +57,7 @@ export type MoveRefusal =
   | 'contact'
   | 'passkey-key'
   | 'password'
+  | 'export'
   | 'too-many-links';
 
 export class MoveError extends Error {
@@ -93,18 +94,25 @@ export function isHere(item: VaultItem, target: MoveTarget): boolean {
 /**
  * Why `item` can't go to `target`, or undefined. A contact stays in the account's own vault. A passkey of a
  * space whose key this person's grants hide (`keyHidden`), and an item with a password they hide, can change
- * collection inside its space, and nowhere else: another owner would be given what is hidden. Fails closed: callers pass `true` when they
- * can't tell.
+ * collection inside its space, and nowhere else: another owner would be given what is hidden. So can a safe
+ * code of a space that forbids export (`staysInSpace`, exportRule.ts). Fails closed: callers pass `true` when
+ * they can't tell.
  */
-export function targetRefusal(item: VaultItem, target: MoveTarget, keyHidden = false): MoveRefusal | undefined {
+export function targetRefusal(
+  item: VaultItem,
+  target: MoveTarget,
+  keyHidden = false,
+  staysInSpace = false,
+): MoveRefusal | undefined {
   if (isHere(item, target)) return 'same-place';
   if (spaceOf(target.owner) !== null) {
     if (!target.collectionId) return 'collection';
     if (item.kind === 'contact') return 'contact';
   }
-  if (keyHidden && spaceOf(item.owner) !== null && item.owner !== target.owner) {
-    if (item.kind === 'passkey') return 'passkey-key';
-    if (hasSecrets(item)) return 'password';
+  if (spaceOf(item.owner) !== null && item.owner !== target.owner) {
+    if (keyHidden && item.kind === 'passkey') return 'passkey-key';
+    if (keyHidden && hasSecrets(item)) return 'password';
+    if (staysInSpace && item.kind === 'safe-code') return 'export';
   }
   return undefined;
 }
@@ -138,6 +146,8 @@ export interface MoveOptions {
   writable?: boolean | undefined;
   /** Whether this person's grants hide the item's passwords (a passkey's private key): see `targetRefusal`. */
   keyHidden?: boolean | undefined;
+  /** Whether the item is a safe code its space doesn't let out: see `targetRefusal`. */
+  staysInSpace?: boolean | undefined;
   /**
    * Reads the vault again after a write whose answer was lost: false when that can't be done, and
    * then nothing is taken off the server.
@@ -156,7 +166,9 @@ export async function moveItem(
   target: MoveTarget,
   options: MoveOptions = {},
 ): Promise<VaultItem> {
-  const refusal = moveRefusal(item, options.writable ?? true) ?? targetRefusal(item, target, options.keyHidden ?? false);
+  const refusal =
+    moveRefusal(item, options.writable ?? true) ??
+    targetRefusal(item, target, options.keyHidden ?? false, options.staysInSpace ?? false);
   if (refusal) throw new MoveError(refusal);
   // A move out deletes what is here: nothing is copied first while that can't be done.
   const from = spaceOf(item.owner);

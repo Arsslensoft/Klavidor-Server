@@ -3,7 +3,8 @@
 // new place and keeps its links; see move.ts. An item that holds files has them sent again, which
 // takes a moment, and the dialog says so. A contact stays in the account's own vault. A passkey may go into
 // a space, and the dialog warns first that everyone there who can see it can sign in as the person; a
-// passkey whose key the person's grants hide stays in its space (move.ts).
+// passkey whose key the person's grants hide stays in its space (move.ts). So does a safe code of a space
+// that forbids export (exportRule.ts).
 import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
 import { Radio, RadioGroup } from 'react-aria-components';
@@ -15,6 +16,7 @@ import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import '@/styles/item.css';
+import { useExportRule } from './exportRule';
 import { useCanWrite, useVault, useVaultActions, useWritableCollections } from './hooks';
 import { hasSecrets } from './secrets';
 import { isLinked, linkedItems } from './links';
@@ -44,16 +46,19 @@ export function MoveDialog({ item, name, onClose }: { item: VaultItem; name: str
     item.collectionId !== undefined ? collections.data?.find((c) => c.collectionId === item.collectionId) : undefined;
   const secret = item.kind === 'passkey' || hasSecrets(item);
   const keyHidden = secret && spaceOf(item.owner) !== null && (here?.hidesPasswords ?? true);
+  const rule = useExportRule([item]);
+  const staysInSpace = rule.stays(item);
+  const bound = keyHidden || staysInSpace;
 
   const places: Place[] = [];
-  if (spaceOf(item.owner) !== null && userId && !keyHidden) {
+  if (spaceOf(item.owner) !== null && userId && !bound) {
     places.push({ value: 'vault', label: t('newItem.where.vault'), target: { owner: `user:${userId}` } });
   }
   // A contact is one person's own statement: it never goes into a space.
   for (const c of item.kind === 'contact' ? [] : (collections.data ?? [])) {
     const target: MoveTarget = { owner: `space:${c.spaceId}`, collectionId: c.collectionId };
     if (isHere(item, target)) continue;
-    if (keyHidden && target.owner !== item.owner) continue;
+    if (bound && target.owner !== item.owner) continue;
     places.push({
       value: `${c.spaceId}/${c.collectionId}`,
       label: t('newItem.where.collection', { space: c.spaceName, collection: c.collectionName }),
@@ -79,6 +84,7 @@ export function MoveDialog({ item, name, onClose }: { item: VaultItem; name: str
         linked,
         writable,
         ...(keyHidden ? { keyHidden } : {}),
+        ...(staysInSpace ? { staysInSpace } : {}),
       });
       // Where the item is now, then out of the dialog: closing first would leave a page for an id that is gone.
       await navigate({ to: '/vault/$itemId', params: { itemId: moved.id }, replace: true });
@@ -120,6 +126,10 @@ export function MoveDialog({ item, name, onClose }: { item: VaultItem; name: str
                   : 'detail.move.passwordHidden',
             )}
           </p>
+        </Notice>
+      ) : staysInSpace && !rule.checking && refusal === undefined ? (
+        <Notice>
+          <p>{t('detail.move.safeCodeBlocked')}</p>
         </Notice>
       ) : null}
       {refusal === 'read-only' ? (

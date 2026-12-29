@@ -100,6 +100,15 @@ describe('a safe code', () => {
     expect(screen.queryByRole('button', { name: 'Share QR code in person' })).toBeNull();
   });
 
+  it("gives no QR code where its space's rule can't be read", async () => {
+    forSpace.mockRejectedValue(new Error('offline'));
+    show(item({}, SPACE));
+    expect(
+      await screen.findByText('This shared space does not allow exporting or sharing its safe code secret.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Share QR code in person' })).toBeNull();
+  });
+
   it('offers the QR code in a space that allows export', async () => {
     forSpace.mockResolvedValue({ policies: { disableExport: false } });
     show(item({}, SPACE));
