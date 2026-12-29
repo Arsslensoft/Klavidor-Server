@@ -2,8 +2,8 @@
 // so every signed-in client reads them in the clear; a person's values live in the sealed item
 // bodies. The answer is one object, `{ fields: [{ id, name, type, kinds }], allowOwn }`: `type` is
 // `text`, `hidden` or `checkbox`, and `kinds` is the word `all` or a list of item kinds from login,
-// note, otp, backup-codes, card, identity, contact, certificate, ssh-key and pgp-key. A file and a
-// passkey take no custom fields.
+// note, otp, safe-code, backup-codes, card, identity, contact, certificate, ssh-key and pgp-key. A
+// file and a passkey take no custom fields.
 import type { Api } from './client';
 import { ApiError } from './errors';
 
