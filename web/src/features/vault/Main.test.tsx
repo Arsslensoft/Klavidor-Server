@@ -148,6 +148,13 @@ describe('All items', () => {
     expect(screen.getByRole('button', { name: 'Copy the Okta code' })).toBeInTheDocument();
   });
 
+  it('has a copy button for a safe code, and says how often it changes', async () => {
+    const family = vaultItem('safe-code', { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 });
+    await renderInRouter(<ItemListView {...props({ rows: [family], total: 1 })} />);
+    expect(screen.getByRole('button', { name: 'Copy the Family code' })).toBeInTheDocument();
+    expect(within(rowOf('Family')).getByText('5-minute rotation')).toBeInTheDocument();
+  });
+
   it('has no copy button for a counter code, which has no code of the moment', async () => {
     const counter = vaultItem('otp', { name: 'Bank token', secret: 'JBSWY3DPEHPK3PXP', type: 'hotp', counter: 4 });
     await renderInRouter(<ItemListView {...props({ rows: [counter], total: 1 })} />);

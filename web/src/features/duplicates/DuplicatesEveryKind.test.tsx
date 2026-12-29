@@ -33,6 +33,11 @@ function everyKind(): DuplicateGroup[] {
     ),
     ...pair('otp', { name: 'AWS', secret: 'JBSWY3DPEHPK3PXP' }, { name: 'Amazon', secret: 'jbsw y3dp ehpk 3pxp' }),
     ...pair(
+      'safe-code',
+      { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 },
+      { name: 'Home', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 },
+    ),
+    ...pair(
       'backup-codes',
       { name: 'GH codes', codes: [{ code: 'a1' }, { code: 'b2', used: true }] },
       { name: 'GH backup', codes: [{ code: 'b2' }, { code: 'a1' }] },
@@ -162,6 +167,7 @@ describe('the chips and the reason of every kind', () => {
       ['Notes', 'Same note text'],
       ['Files', 'Same file contents'],
       ['MFA codes', 'Same code secret'],
+      ['Safe codes', 'Same code secret'],
       ['Recovery codes', 'Same codes'],
       ['Passkeys', 'Same passkey'],
       ['Cards', 'Same card number and expiry'],

@@ -24,6 +24,13 @@ function line(kind: string, data: ItemData | null, facts?: Parameters<typeof det
 }
 
 describe('the details of each kind', () => {
+  it('are how often a safe code changes, never its secret', () => {
+    const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    expect(line('safe-code', { secret, period: 300 })).toBe('5-minute rotation');
+    expect(line('safe-code', { secret, period: 30 })).toBe('30s compatibility mode');
+    expect(line('safe-code', { secret, period: 60 })).toBe('every 60 s');
+  });
+
   it('are a login\'s websites, without www or the path', () => {
     expect(line('login', { name: 'x', urls: ['https://www.github.com/login', 'gist.github.com'] })).toBe('github.com, gist.github.com');
   });

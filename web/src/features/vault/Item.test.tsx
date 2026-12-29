@@ -52,7 +52,7 @@ vi.mock('./hooks', () => ({
   itemFiles: { download: vi.fn() },
   useWritableCollections: () => ({ data: state.collections, isPending: false }),
   useVaultActions: () => ({
-    save: { mutate: state.save, isPending: false, error: null },
+    save: { mutate: state.save, mutateAsync: state.save, isPending: false, error: null },
     trash: { mutate: state.trash, isPending: state.trashing, error: null },
     restore: { mutate: state.restore, isPending: false, error: null },
     link: { mutateAsync: state.link },
@@ -341,6 +341,32 @@ describe('a counter code', () => {
     show(code);
     await userEvent.setup().click(screen.getByRole('button', { name: 'Next code' }));
     expect(state.save).toHaveBeenCalledWith({ existing: code, kind: 'otp', owner: code.owner, fields: { counter: 5 } });
+  });
+});
+
+describe('a safe code', () => {
+  const data = { name: 'Family', secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', period: 300 };
+
+  it('is named one, and rotates its secret after asking', async () => {
+    const code = make('safe-code', data);
+    show(code);
+    expect(screen.getByRole('link', { name: 'Safe code' })).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate now' }));
+    expect(state.save).toHaveBeenLastCalledWith({
+      existing: code,
+      kind: 'safe-code',
+      owner: code.owner,
+      fields: { secret: expect.stringMatching(/^[A-Z2-7]{32}$/), rotatedAt: expect.any(Number) },
+    });
+    expect(state.save.mock.lastCall?.[0].fields.secret).not.toBe(data.secret);
+  });
+
+  it('is not rotated by a person who may only read it', () => {
+    state.canWrite = () => false;
+    show(make('safe-code', data));
+    expect(screen.queryByRole('button', { name: 'Rotate secret' })).toBeNull();
   });
 });
 

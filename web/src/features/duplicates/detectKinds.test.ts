@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { ItemData } from '@/features/vault/vault';
 import { SPACE, vaultItem } from '@/test/tools-fixtures';
 import { type DerivedFacts, WHY_LABEL, findDuplicates, tagsOf } from './detect';
+import { fieldConflicts } from './mergeFill';
 
 const HASH = '0123456789abcdef'.repeat(4);
 
@@ -21,6 +22,23 @@ describe('MFA codes', () => {
   it('do not match on different secrets, and a code with no secret is never a duplicate', () => {
     expect(groupOf('otp', { secret: 'JBSWY3DPEHPK3PXP' }, { secret: 'MFRGGZDFMZTWQ2LK' })).toBeUndefined();
     expect(groupOf('otp', { name: 'a' }, { name: 'a' })).toBeUndefined();
+  });
+});
+
+describe('safe codes', () => {
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+
+  it('match on the secret, and ask which period to keep when the two differ', () => {
+    const a = { name: 'Family', secret, period: 300 };
+    const b = { name: 'Home', secret, period: 30 };
+    expect(groupOf('safe-code', a, b)?.why).toBe('secret');
+    const conflicts = fieldConflicts([vaultItem('safe-code', a), vaultItem('safe-code', b)]);
+    expect(conflicts.map((conflict) => conflict.key)).toEqual(['period']);
+  });
+
+  it('do not match on different secrets, and one with no secret is never a duplicate', () => {
+    expect(groupOf('safe-code', { secret }, { secret: 'JBSWY3DPEHPK3PXPJBSWY3DP' })).toBeUndefined();
+    expect(groupOf('safe-code', { name: 'a' }, { name: 'a' })).toBeUndefined();
   });
 });
 
