@@ -6,3 +6,8 @@ rules:
         # Everything is pinned to a full commit SHA, with the version in a comment. The repository's
         # own setting asks for the same, also of what an action or a reusable workflow uses.
         "*": hash-pin
+  self-repository:
+    ignore:
+      # The chart job calls a whole workflow, which GitHub takes from the running commit, not from the
+      # workspace. actionlint doesn't know `$/` yet; use it, and drop this, once it does.
+      - release.yml
