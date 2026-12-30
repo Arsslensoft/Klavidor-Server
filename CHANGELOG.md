@@ -10,6 +10,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
 ### Fixed
 
 - The server starts on Windows. It could not open its database, because the path of the data folder has
@@ -1169,7 +1171,8 @@ The first release.
   - Contributing guide, DCO, code of conduct, governance, maintainers, support page, issue forms,
     a pull request template and code owners.
 
-[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.1...v0.5.2

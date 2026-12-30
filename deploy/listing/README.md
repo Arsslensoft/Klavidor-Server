@@ -21,7 +21,7 @@ the files and texts from here, so that every listing says the same thing.
 | Source | https://github.com/Arsslensoft/Klavidor-Server |
 | Documentation | https://github.com/Arsslensoft/Klavidor-Server/blob/main/docs/self-hosting.md |
 | Problems and questions | https://github.com/Arsslensoft/Klavidor-Server/issues |
-| Image | `ghcr.io/arsslensoft/klavidor-server`, tags `0.7` (the series) and `0.7.0` (one release) |
+| Image | `ghcr.io/arsslensoft/klavidor-server`, tags `0.7` (the series) and `0.7.1` (one release) |
 | Processors | amd64, arm64, arm/v7, arm/v6, 386, ppc64le, riscv64 |
 | Port | 8080 (HTTP: the platform or a reverse proxy adds HTTPS) |
 | Data | `/data`: the database, the files and `server.key` |

@@ -514,7 +514,7 @@ journalctl --user -u kemlock                                      # the setup co
 One replica on SQLite with a PersistentVolumeClaim, or several on PostgreSQL and S3.
 
 ```bash
-helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 0.7.0 \
+helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 0.7.1 \
   --set domain=https://vault.example.com \
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
