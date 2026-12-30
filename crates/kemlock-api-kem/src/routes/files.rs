@@ -816,12 +816,12 @@ mod tests {
             QuotaRefusal::Disabled.attachment_message(),
         );
         assert_eq!(off.status, StatusCode::FORBIDDEN);
-        assert_eq!(off.title, "Attachments are disabled");
+        assert_eq!(off.title, "This server does not store attachments");
         let full = quota_problem(QuotaRefusal::Reached, QuotaRefusal::Reached.send_message());
         assert_eq!(full.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(
             full.title,
-            "Send storage limit reached! Delete some sends to free up space"
+            "No room is left for files in Sends. Remove a Send you no longer need, then try again"
         );
         let over = quota_problem(
             QuotaRefusal::Exceeded,

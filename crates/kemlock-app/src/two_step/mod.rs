@@ -9,7 +9,7 @@
 //!   `email_attempts_limit` wrong entries. A new address is confirmed with a first code before
 //!   the method is on.
 //!
-//! YubiKey OTPs (method 3, checked with Yubico's cloud) and Duo (2) are not supported:
+//! YubiKey OTPs (checked with Yubico's cloud) and Duo are not supported:
 //! a YubiKey works as a security key. A `yubikey` or `duo` row an account kept from before
 //! is never usable, so it is never offered at sign-in;
 //! [`TwoStep::yubikey_remove`] and [`TwoStep::duo_remove`] clear them.
@@ -22,10 +22,7 @@ mod protected;
 mod recovery;
 mod step;
 
-pub use data::{
-    EmailData, PROVIDER_DUO, PROVIDER_EMAIL, PROVIDER_YUBIKEY, PURPOSE_DUO, PURPOSE_EMAIL,
-    PURPOSE_YUBIKEY, method_of_provider, obscure_email, provider_type,
-};
+pub use data::{PURPOSE_DUO, PURPOSE_EMAIL, PURPOSE_YUBIKEY};
 pub use email::{EmailChecked, email_follows};
 pub use ports::{MailReady, TwoStepSettings};
 pub use protected::{PROTECTED_REQUEST_DELAY_SECS, ProtectedError};
@@ -38,7 +35,6 @@ use crate::passkeys::ChallengeRepo;
 use crate::platform::Platform;
 use crate::ports::{SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
 use kemlock_domain::User;
-use serde_json::{Value, json};
 use time::Duration;
 
 /// The emailed-code method over its ports.
@@ -77,28 +73,6 @@ where
     /// security key's own switch is the relying party, which the caller knows.
     pub fn usable(&self, factor: &TwoFactor) -> bool {
         usable_with(&self.settings, &self.seal, factor)
-    }
-
-    /// What the 400 that asks for a second step carries under `TwoFactorProviders2` for this
-    /// method: the address (hidden) of an email; `null` for the rest.
-    pub async fn login_options(
-        &self,
-        user: &User,
-        method: TwoFactorMethod,
-    ) -> Result<Value, AppError> {
-        match method {
-            TwoFactorMethod::Email => {
-                let address = self
-                    .email_address(user.id)
-                    .await?
-                    .ok_or(AppError::Invalid("no email address is set up"))?;
-                Ok(json!({ "Email": obscure_email(&address) }))
-            }
-            TwoFactorMethod::Totp
-            | TwoFactorMethod::WebAuthn
-            | TwoFactorMethod::YubiKey
-            | TwoFactorMethod::Duo => Ok(Value::Null),
-        }
     }
 
     /// Checks the code of an emailed code. Wrong is `Unauthorized`.

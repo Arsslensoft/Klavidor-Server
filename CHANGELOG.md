@@ -10,6 +10,12 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Changed
+
+- The parts taken from Vaultwarden (how an emailed code is kept, and the words of the storage limit
+  messages) are replaced with our own. Emailed codes work as before: the ones set up stay, and one on
+  its way during the update is still good.
+
 ## [0.7.1] - 2026-12-30
 
 ### Fixed

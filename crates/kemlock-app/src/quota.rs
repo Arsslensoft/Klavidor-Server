@@ -22,22 +22,22 @@ impl QuotaRefusal {
     /// What is said when an attachment is refused.
     pub fn attachment_message(self) -> &'static str {
         match self {
-            QuotaRefusal::Disabled => "Attachments are disabled",
+            QuotaRefusal::Disabled => "This server does not store attachments",
             QuotaRefusal::Reached => {
-                "Attachment storage limit reached! Delete some attachments to free up space"
+                "No room is left for attachments. Remove one you no longer need, then try again"
             }
-            QuotaRefusal::Exceeded => "Attachment storage limit exceeded with this file",
+            QuotaRefusal::Exceeded => "This file is larger than the room left for attachments",
         }
     }
 
     /// What is said when a file Send is refused.
     pub fn send_message(self) -> &'static str {
         match self {
-            QuotaRefusal::Disabled => "File uploads are disabled",
+            QuotaRefusal::Disabled => "This server does not take files in Sends",
             QuotaRefusal::Reached => {
-                "Send storage limit reached! Delete some sends to free up space"
+                "No room is left for files in Sends. Remove a Send you no longer need, then try again"
             }
-            QuotaRefusal::Exceeded => "Send storage limit exceeded with this file",
+            QuotaRefusal::Exceeded => "This file is larger than the room left for files in Sends",
         }
     }
 }

@@ -2,8 +2,8 @@
 
 use super::TwoStep;
 use super::data::{
-    EmailData, PURPOSE_EMAIL, PURPOSE_EMAIL_SETUP, numeric_code, open, open_row, same, sealed,
-    sealed_row,
+    CodeByEmail, Entry, PURPOSE_EMAIL, PURPOSE_EMAIL_SETUP, numeric_code, open, open_row, same,
+    sealed, sealed_row,
 };
 use crate::error::AppError;
 use crate::notices::{Notice, TwoStepCodeNotice};
@@ -16,7 +16,7 @@ use time::{Duration, OffsetDateTime};
 /// A setup code that was entered right, until the method is turned on.
 #[derive(Debug)]
 pub struct EmailChecked {
-    data: EmailData,
+    data: CodeByEmail,
     now: OffsetDateTime,
 }
 
@@ -42,7 +42,7 @@ where
     }
 
     /// The account's email setup: its row and what the row holds.
-    async fn email_row(&self, user: UserId) -> Result<Option<(TwoFactor, EmailData)>, AppError> {
+    async fn email_row(&self, user: UserId) -> Result<Option<(TwoFactor, CodeByEmail)>, AppError> {
         let Some(row) = self
             .two_factor
             .list(user)
@@ -62,7 +62,7 @@ where
             .email_row(user)
             .await?
             .filter(|(row, _)| row.enabled)
-            .map(|(_, data)| data.email))
+            .map(|(_, data)| data.mailbox))
     }
 
     /// Sends a first code to `address`, to check it is one the person reads. An account that already has the method loses it here: it is on again once the code is
@@ -80,14 +80,13 @@ where
             .challenges
             .take_challenge(user, ChallengeKind::EmailSetup, now)
             .await?
-            .and_then(|s| open::<EmailData, _>(&self.seal, PURPOSE_EMAIL_SETUP, &s))
+            .and_then(|s| open::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, &s))
             .filter(|earlier| {
-                now.unix_timestamp() - earlier.token_sent <= self.email_lifetime().whole_seconds()
+                now.unix_timestamp() - earlier.mailed_at <= self.email_lifetime().whole_seconds()
             })
-            .map_or(0, |earlier| earlier.attempts);
+            .map_or(0, |earlier| earlier.misses);
         let code = numeric_code(&self.env, self.settings.email_token_size);
-        let mut data = EmailData::new(address.to_owned(), Some(code.clone()), now.unix_timestamp());
-        data.attempts = carried;
+        let data = CodeByEmail::first(address, &code, now.unix_timestamp(), carried);
         self.challenges
             .put_challenge(
                 user,
@@ -132,17 +131,13 @@ where
             .ok_or(AppError::Invalid(
                 "no email code was asked for, or it expired",
             ))?;
-        let mut data = open::<EmailData, _>(&self.seal, PURPOSE_EMAIL_SETUP, &state)
+        let mut data = open::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, &state)
             .ok_or(AppError::Invalid("the email code state isn't valid"))?;
-        let right_address = same(&data.email, address.trim());
-        let right_code = data
-            .last_token
-            .as_deref()
-            .is_some_and(|issued| same(issued, code.trim()));
+        let right_address = same(&data.mailbox, address.trim());
+        let right_code = data.check(code) == Entry::Right;
         if !(right_address && right_code) {
-            data.attempts = data.attempts.saturating_add(1);
-            if data.attempts < u64::from(self.settings.email_attempts_limit) {
-                let sent = OffsetDateTime::from_unix_timestamp(data.token_sent).unwrap_or(now);
+            if data.miss(u64::from(self.settings.email_attempts_limit)) {
+                let sent = OffsetDateTime::from_unix_timestamp(data.mailed_at).unwrap_or(now);
                 self.challenges
                     .put_challenge(
                         user,
@@ -161,7 +156,7 @@ where
     /// proof) was refused: the entry was right, so it isn't counted against the code.
     pub async fn email_retry(&self, user: UserId, checked: &EmailChecked) -> Result<(), AppError> {
         let sent =
-            OffsetDateTime::from_unix_timestamp(checked.data.token_sent).unwrap_or(checked.now);
+            OffsetDateTime::from_unix_timestamp(checked.data.mailed_at).unwrap_or(checked.now);
         self.challenges
             .put_challenge(
                 user,
@@ -176,7 +171,7 @@ where
     /// Turns the method on with what [`TwoStep::email_check`] accepted.
     pub async fn email_store(&self, user: UserId, checked: EmailChecked) -> Result<(), AppError> {
         let EmailChecked { mut data, now } = checked;
-        data.reset_token();
+        data.use_up();
         self.two_factor
             .put(&TwoFactor {
                 user,
@@ -211,8 +206,8 @@ where
                     return Ok::<_, AppError>((TwoFactorWrite::Keep, None));
                 };
                 let mut data = open_email(seal, id, &row)?;
-                data.set_token(issued, at);
-                let to = Email::parse(&data.email).map_err(|_| {
+                data.mail_again(issued, at);
+                let to = Email::parse(&data.mailbox).map_err(|_| {
                     AppError::Invalid("the address set up for email codes isn't valid")
                 })?;
                 let row = TwoFactor {
@@ -234,7 +229,6 @@ where
     /// the attempts limit of them.
     pub async fn email_verify(&self, user: UserId, code: &str) -> Result<(), AppError> {
         let limit = u64::from(self.settings.email_attempts_limit);
-        let entered = code.trim();
         let seal = &self.seal;
         // Checked and spent in one step under the account's lock, so of two sign-ins entering the
         // same code one finds it gone.
@@ -245,19 +239,15 @@ where
                     return Ok::<_, AppError>((TwoFactorWrite::Keep, None));
                 };
                 let mut data = open_email(seal, user, &row)?;
-                let Some(issued) = data.last_token.clone() else {
-                    return Ok((TwoFactorWrite::Keep, None));
+                let right = match data.check(code) {
+                    Entry::NothingMailed => return Ok((TwoFactorWrite::Keep, None)),
+                    Entry::Right => true,
+                    Entry::Wrong => false,
                 };
-                let right = same(&issued, entered);
-                if !right {
-                    data.attempts = data.attempts.saturating_add(1);
-                    if data.attempts >= limit {
-                        data.reset_token();
-                    }
-                } else {
-                    data.reset_token();
+                if right || !data.miss(limit) {
+                    data.use_up();
                 }
-                let sent = data.token_sent;
+                let sent = data.mailed_at;
                 let row = TwoFactor {
                     sealed_secret: sealed_row(seal, PURPOSE_EMAIL, user, &data),
                     ..row
@@ -292,12 +282,12 @@ pub async fn email_follows<F: TwoFactorRepo, S: SecretSeal>(
                 return Ok::<_, AppError>((TwoFactorWrite::Keep, ()));
             };
             let mut data = open_email(seal, user, &row)?;
-            if Email::parse(&data.email).ok().as_ref() != Some(from) {
+            if Email::parse(&data.mailbox).ok().as_ref() != Some(from) {
                 return Ok((TwoFactorWrite::Keep, ()));
             }
             // A code on its way to the old mailbox is no longer good.
-            data.reset_token();
-            to.as_str().clone_into(&mut data.email);
+            data.use_up();
+            to.as_str().clone_into(&mut data.mailbox);
             let row = TwoFactor {
                 sealed_secret: sealed_row(seal, PURPOSE_EMAIL, user, &data),
                 ..row
@@ -312,7 +302,7 @@ fn open_email<S: SecretSeal>(
     seal: &S,
     user: UserId,
     row: &TwoFactor,
-) -> Result<EmailData, AppError> {
-    open_row::<EmailData, _>(seal, PURPOSE_EMAIL, user, &row.sealed_secret)
+) -> Result<CodeByEmail, AppError> {
+    open_row::<CodeByEmail, _>(seal, PURPOSE_EMAIL, user, &row.sealed_secret)
         .ok_or_else(|| AppError::Store("a stored email setup doesn't open".to_owned()))
 }

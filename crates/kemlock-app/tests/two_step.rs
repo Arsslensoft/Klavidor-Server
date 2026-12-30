@@ -7,13 +7,13 @@ mod passkey_fakes;
 
 use fakes::*;
 use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
+use kemlock_app::passkeys::{ChallengeKind, ChallengeRepo};
 use kemlock_app::ports::{
     Clock, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo, TwoFactorWrite,
 };
 use kemlock_app::two_step::{
     PROTECTED_REQUEST_DELAY_SECS, PURPOSE_DUO, PURPOSE_EMAIL, PURPOSE_YUBIKEY, ProtectedError,
     StepFilter, TwoStep, TwoStepInput, TwoStepSettings, TwoStepSignIn, email_follows,
-    obscure_email,
 };
 use kemlock_app::{AppError, SecondStep, SignedIn};
 use kemlock_domain::{Email, User, UserId};
@@ -541,12 +541,6 @@ async fn a_stored_email_setup_signs_in_and_keeps_its_address() {
 
     let step = fx.password_step().await;
     assert_eq!(step.methods, vec![TwoFactorMethod::Email]);
-    assert_eq!(
-        fx.steps()
-            .login_options(&user, TwoFactorMethod::Email)
-            .await,
-        Ok(serde_json::json!({"Email": "ol*********@example.org"}))
-    );
     fx.step()
         .send_email_code(&step.challenge, JKT)
         .await
@@ -591,14 +585,6 @@ async fn the_codes_follow_the_account_to_its_new_address_and_stay_at_another_one
             Some(after)
         );
     }
-}
-
-#[test]
-fn addresses_are_hidden_but_two_characters() {
-    assert_eq!(
-        obscure_email("ada.lovelace@example.org"),
-        format!("ad{}@example.org", "*".repeat(10))
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -892,6 +878,31 @@ async fn a_protected_action_code_is_mailed_to_the_account_and_good_once() {
         fx.steps().protected_validate(user.id, &code, true).await,
         Err(ProtectedError::NotFound),
         "the code was used up"
+    );
+}
+
+#[tokio::test]
+async fn a_protected_code_mailed_before_an_update_is_still_good() {
+    let fx = Fx::new();
+    let user = fx.user().await;
+    let now = fx.world.env.now();
+    let state = serde_json::json!({
+        "token": "123456", "token_sent": now.unix_timestamp(), "attempts": 1
+    });
+    fx.passkeys
+        .put_challenge(
+            user.id,
+            ChallengeKind::ProtectedAction,
+            &fx.world
+                .seal
+                .seal("protected-action", state.to_string().as_bytes()),
+            now + Duration::minutes(10),
+        )
+        .await
+        .expect("kept");
+    assert_eq!(
+        fx.steps().protected_validate(user.id, "123456", true).await,
+        Ok(())
     );
 }
 
