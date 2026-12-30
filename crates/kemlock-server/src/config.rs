@@ -275,7 +275,17 @@ fn database_url(raw: &str) -> String {
     if raw.contains("://") || raw.starts_with("sqlite:") {
         raw.to_owned()
     } else {
-        format!("sqlite://{raw}?mode=rwc")
+        sqlite_url(raw, cfg!(windows))
+    }
+}
+
+/// The URL of the SQLite file at `path`, which is made if it is missing. A Windows path gets
+/// forward slashes: a URL can't have a backslash there, and Windows takes both.
+fn sqlite_url(path: &str, windows: bool) -> String {
+    if windows {
+        format!("sqlite://{}?mode=rwc", path.replace('\\', "/"))
+    } else {
+        format!("sqlite://{path}?mode=rwc")
     }
 }
 
@@ -717,6 +727,30 @@ mod tests {
         assert_eq!(c.database_url, "sqlite://data/db.sqlite3?mode=rwc");
         let memory = config(&[("KEMLOCK_DATABASE_URL", "sqlite::memory:")], None).expect("valid");
         assert_eq!(memory.database_url, "sqlite::memory:");
+    }
+
+    /// After `sqlite://` a path with backslashes is read as a host name, which it can't be, and the
+    /// server did not start on Windows.
+    #[test]
+    fn a_windows_database_path_gets_forward_slashes() {
+        for (path, url) in [
+            (r"data\db.sqlite3", "sqlite://data/db.sqlite3?mode=rwc"),
+            (
+                r"C:\Klavidor data\db.sqlite3",
+                "sqlite://C:/Klavidor data/db.sqlite3?mode=rwc",
+            ),
+            (
+                r"\\nas\vault\db.sqlite3",
+                "sqlite:////nas/vault/db.sqlite3?mode=rwc",
+            ),
+        ] {
+            assert_eq!(sqlite_url(path, true), url);
+        }
+        // Anywhere else a backslash is a letter of the file's name.
+        assert_eq!(
+            sqlite_url(r"/srv/a\b.sqlite3", false),
+            r"sqlite:///srv/a\b.sqlite3?mode=rwc"
+        );
     }
 
     #[test]
