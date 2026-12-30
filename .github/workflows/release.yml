@@ -879,6 +879,24 @@ jobs:
           else
             cargo build --release --locked --target "$TARGET" -p kemlock-server -p kemlock-cli ${features[@]+"${features[@]}"}
           fi
+      # A program that can't start is not published. The FreeBSD one can't run here.
+      - name: The server starts and answers
+        if: ${{ !matrix.zig }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/start" && cd "$RUNNER_TEMP/start"
+          KEMLOCK_ADDRESS=127.0.0.1 KEMLOCK_PORT=18080 \
+            "$GITHUB_WORKSPACE/target/$TARGET/release/klavidor-server$EXE" > server.log 2>&1 &
+          pid=$!
+          if ! curl -sSf --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:18080/alive; then
+            cat server.log
+            exit 1
+          fi
+          kill "$pid"
       - name: Package
         shell: bash
         env:
