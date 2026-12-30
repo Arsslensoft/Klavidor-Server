@@ -355,6 +355,27 @@ async fn challenges(store: &SqlStore) {
         Some(b"login".to_vec())
     );
 
+    // A state that is put back stays unless a newer one came in the meantime.
+    for (newer, left) in [
+        (None, b"taken".to_vec()),
+        (Some(b"newer"), b"newer".to_vec()),
+    ] {
+        if let Some(newer) = newer {
+            ChallengeRepo::put_challenge(store, sam, kind, newer, expires)
+                .await
+                .expect("put");
+        }
+        ChallengeRepo::put_back_challenge(store, sam, kind, b"taken", expires)
+            .await
+            .expect("put back");
+        assert_eq!(
+            ChallengeRepo::take_challenge(store, sam, kind, T0)
+                .await
+                .expect("take"),
+            Some(left)
+        );
+    }
+
     // An expired state is not handed out, and taking it removes it.
     ChallengeRepo::put_challenge(store, sam, kind, b"stale", expires)
         .await

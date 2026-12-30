@@ -360,6 +360,31 @@ impl ChallengeRepo for SqlStore {
         }
     }
 
+    async fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let key = [
+            webauthn_challenges::Column::UserId,
+            webauthn_challenges::Column::Kind,
+        ];
+        let row = webauthn_challenges::ActiveModel {
+            user_id: Set(user.0),
+            kind: Set(kind.as_str().to_owned()),
+            state: Set(state.to_vec()),
+            expires_at: Set(utc(expires_at)),
+        };
+        webauthn_challenges::Entity::insert(row)
+            .on_conflict(OnConflict::columns(key).do_nothing_on(key).to_owned())
+            .exec_without_returning(self.writer())
+            .await
+            .store()?;
+        Ok(())
+    }
+
     /// Reads the row, then deletes it only if it still holds the state that was read: of two calls
     /// racing for one state, one delete finds the row and the other finds none, and a challenge
     /// that was replaced in between is not the one that was asked for.

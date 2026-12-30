@@ -72,12 +72,19 @@ pub fn settings_from(
             "KEMLOCK_EMAIL_EXPIRATION_TIME must be between 1 and {MAX_EMAIL_EXPIRATION_SECS} seconds"
         ));
     }
+    let mut email_attempts_limit = number(get, "KEMLOCK_EMAIL_ATTEMPTS_LIMIT", 3u8)?;
+    if email_attempts_limit == 0 {
+        // With 0 some codes were refused before the first try. A server that has it set must still
+        // start, so it gets the strictest limit that works.
+        tracing::warn!("KEMLOCK_EMAIL_ATTEMPTS_LIMIT is 0: a mailed code gets 1 try");
+        email_attempts_limit = 1;
+    }
     Ok(TwoStepSettings {
         email_enabled,
         email_follows_mailer,
         email_token_size,
         email_expiration_secs,
-        email_attempts_limit: number(get, "KEMLOCK_EMAIL_ATTEMPTS_LIMIT", 3u8)?,
+        email_attempts_limit,
         email_mail: kemlock_app::two_step::MailReady::default(),
     })
 }
@@ -208,6 +215,8 @@ mod tests {
         let off =
             settings_from(&lookup(&[("KEMLOCK_EMAIL_TOKEN_SIZE", "4")]), false).expect("fine");
         assert_eq!(off.email_token_size, 6);
+        let none = settings_from(&lookup(&[("KEMLOCK_EMAIL_ATTEMPTS_LIMIT", "0")]), true);
+        assert_eq!(none.expect("starts").email_attempts_limit, 1);
         let flag =
             settings_from(&lookup(&[("KEMLOCK_EMAIL_2FA", "maybe")]), false).expect_err("flag");
         assert!(flag.contains("KEMLOCK_EMAIL_2FA"), "{flag}");

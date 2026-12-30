@@ -126,23 +126,6 @@ fn random_text<R: Random>(random: &R, size: usize, alphabet: &[u8]) -> String {
     out
 }
 
-/// Opens a row's sealed JSON as `T`.
-pub(crate) fn open<T: for<'de> Deserialize<'de>, S: SecretSeal>(
-    seal: &S,
-    purpose: &str,
-    sealed: &[u8],
-) -> Option<T> {
-    let plain = seal.open(purpose, sealed).ok()?;
-    serde_json::from_slice(&plain).ok()
-}
-
-/// Seals `value` as JSON.
-pub(crate) fn sealed<T: Serialize, S: SecretSeal>(seal: &S, purpose: &str, value: &T) -> Vec<u8> {
-    // These types are plain structs of text and numbers: encoding them can't fail.
-    let json = serde_json::to_vec(value).unwrap_or_default();
-    seal.seal(purpose, &json)
-}
-
 /// Opens a row's sealed JSON as `T`: a secret of `user`'s own row, sealed for that account, or
 /// under the bare purpose as rows were before secrets were bound to accounts. A row that is
 /// written again is sealed bound, so the old ones go as they are used.

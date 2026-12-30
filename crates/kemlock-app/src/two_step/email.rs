@@ -2,8 +2,8 @@
 
 use super::TwoStep;
 use super::data::{
-    CodeByEmail, Entry, PURPOSE_EMAIL, PURPOSE_EMAIL_SETUP, numeric_code, open, open_row, same,
-    sealed, sealed_row,
+    CodeByEmail, Entry, PURPOSE_EMAIL, PURPOSE_EMAIL_SETUP, numeric_code, open_row, same,
+    sealed_row,
 };
 use crate::error::AppError;
 use crate::notices::{Notice, TwoStepCodeNotice};
@@ -80,7 +80,7 @@ where
             .challenges
             .take_challenge(user, ChallengeKind::EmailSetup, now)
             .await?
-            .and_then(|s| open::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, &s))
+            .and_then(|s| open_row::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, user, &s))
             .filter(|earlier| {
                 now.unix_timestamp() - earlier.mailed_at <= self.email_lifetime().whole_seconds()
             })
@@ -91,7 +91,7 @@ where
             .put_challenge(
                 user,
                 ChallengeKind::EmailSetup,
-                &sealed(&self.seal, PURPOSE_EMAIL_SETUP, &data),
+                &sealed_row(&self.seal, PURPOSE_EMAIL_SETUP, user, &data),
                 now + self.email_lifetime(),
             )
             .await?;
@@ -131,7 +131,7 @@ where
             .ok_or(AppError::Invalid(
                 "no email code was asked for, or it expired",
             ))?;
-        let mut data = open::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, &state)
+        let mut data = open_row::<CodeByEmail, _>(&self.seal, PURPOSE_EMAIL_SETUP, user, &state)
             .ok_or(AppError::Invalid("the email code state isn't valid"))?;
         let right_address = same(&data.mailbox, address.trim());
         let right_code = data.check(code) == Entry::Right;
@@ -139,10 +139,10 @@ where
             if data.miss(u64::from(self.settings.email_attempts_limit)) {
                 let sent = OffsetDateTime::from_unix_timestamp(data.mailed_at).unwrap_or(now);
                 self.challenges
-                    .put_challenge(
+                    .put_back_challenge(
                         user,
                         ChallengeKind::EmailSetup,
-                        &sealed(&self.seal, PURPOSE_EMAIL_SETUP, &data),
+                        &sealed_row(&self.seal, PURPOSE_EMAIL_SETUP, user, &data),
                         sent + self.email_lifetime(),
                     )
                     .await?;
@@ -158,10 +158,10 @@ where
         let sent =
             OffsetDateTime::from_unix_timestamp(checked.data.mailed_at).unwrap_or(checked.now);
         self.challenges
-            .put_challenge(
+            .put_back_challenge(
                 user,
                 ChallengeKind::EmailSetup,
-                &sealed(&self.seal, PURPOSE_EMAIL_SETUP, &checked.data),
+                &sealed_row(&self.seal, PURPOSE_EMAIL_SETUP, user, &checked.data),
                 sent + self.email_lifetime(),
             )
             .await?;

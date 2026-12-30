@@ -10,7 +10,7 @@
 //! the settings of the emailed second step. [`MailedCode::judge`] decides about an entry.
 
 use super::TwoStep;
-use super::data::{open, same, sealed};
+use super::data::{open_row, same, sealed_row};
 use crate::error::AppError;
 use crate::notices::{Notice, ProtectedActionNotice, ReportsEmailProofNotice};
 use crate::passkeys::{ChallengeKind, ChallengeRepo};
@@ -60,16 +60,12 @@ pub const PROTECTED_REQUEST_DELAY_SECS: i64 = 30;
 /// mistaken for never having asked.
 const KEEP_AFTER_EXPIRY: Duration = Duration::hours(1);
 
-/// A code that was mailed, as its slot keeps it. The stored names are those of every release, so a
-/// code on its way outlives an update, and a return to the release before.
+/// A code that was mailed, as its slot keeps it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MailedCode {
-    #[serde(rename = "token")]
     code: String,
     /// In Unix seconds.
-    #[serde(rename = "token_sent")]
     mailed_at: i64,
-    #[serde(rename = "attempts")]
     misses: u64,
     /// What the code was mailed for, when it is for something that can change before it is
     /// entered: a keyed hash of the address it went to. A code is good only for the same value
@@ -178,19 +174,31 @@ where
             + KEEP_AFTER_EXPIRY
     }
 
+    /// Keeps a code that was just made, in place of the one before.
     async fn code_store(
         &self,
         slot: CodeSlot,
         user: UserId,
         kept: &MailedCode,
     ) -> Result<(), StoreError> {
+        let state = sealed_row(&self.seal, slot.purpose, user, kept);
+        let until = self.protected_keep_until(kept.mailed_at);
         self.challenges
-            .put_challenge(
-                user,
-                slot.kind,
-                &sealed(&self.seal, slot.purpose, kept),
-                self.protected_keep_until(kept.mailed_at),
-            )
+            .put_challenge(user, slot.kind, &state, until)
+            .await
+    }
+
+    /// Puts back a code that was taken to look at it. One that was mailed meanwhile stays.
+    async fn code_put_back(
+        &self,
+        slot: CodeSlot,
+        user: UserId,
+        kept: &MailedCode,
+    ) -> Result<(), StoreError> {
+        let state = sealed_row(&self.seal, slot.purpose, user, kept);
+        let until = self.protected_keep_until(kept.mailed_at);
+        self.challenges
+            .put_back_challenge(user, slot.kind, &state, until)
             .await
     }
 
@@ -215,7 +223,7 @@ where
             && let Some(seconds) = earlier.wait(now)
         {
             // Put back what was taken: the code before is still the one that works.
-            self.code_store(slot, user, &earlier).await?;
+            self.code_put_back(slot, user, &earlier).await?;
             return Err(ProtectedError::Wait(seconds));
         }
         let fresh = MailedCode {
@@ -238,7 +246,7 @@ where
             .challenges
             .take_challenge(user, slot.kind, self.env.now())
             .await?;
-        Ok(stored.and_then(|bytes| open(&self.seal, slot.purpose, &bytes)))
+        Ok(stored.and_then(|bytes| open_row(&self.seal, slot.purpose, user, &bytes)))
     }
 
     /// Mails a one-time code to the account's address, replacing any earlier code once 30 seconds
@@ -332,7 +340,7 @@ where
             Verdict::TooLate | Verdict::Outdated => false,
         };
         if stays {
-            self.code_store(slot, user, &kept).await?;
+            self.code_put_back(slot, user, &kept).await?;
         }
         match verdict {
             Verdict::Good => Ok(()),
@@ -394,18 +402,6 @@ mod tests {
         assert_eq!(mailed(0).wait(1000), Some(30));
         assert_eq!(mailed(0).wait(1029), Some(1));
         assert_eq!(mailed(0).wait(1030), None);
-    }
-
-    #[test]
-    fn a_code_reads_and_writes_as_in_earlier_releases() {
-        for json in [
-            r#"{"token":"123456","token_sent":1000,"attempts":2}"#,
-            r#"{"token":"123456","token_sent":1000,"attempts":0,"bound_to":[7]}"#,
-        ] {
-            let kept: MailedCode = serde_json::from_str(json).expect("reads");
-            assert_eq!((kept.code.as_str(), kept.mailed_at), ("123456", 1000));
-            assert_eq!(serde_json::to_string(&kept).expect("writes"), json);
-        }
     }
 
     #[test]

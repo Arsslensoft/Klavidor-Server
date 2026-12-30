@@ -882,27 +882,27 @@ async fn a_protected_action_code_is_mailed_to_the_account_and_good_once() {
 }
 
 #[tokio::test]
-async fn a_protected_code_mailed_before_an_update_is_still_good() {
+async fn a_code_copied_onto_another_account_does_not_open_there() {
     let fx = Fx::new();
     let user = fx.user().await;
+    fx.steps().protected_request(&user).await.expect("sent");
+    let code = fx.mailbox.last_protected_code();
     let now = fx.world.env.now();
-    let state = serde_json::json!({
-        "token": "123456", "token_sent": now.unix_timestamp(), "attempts": 1
-    });
+    let kind = ChallengeKind::ProtectedAction;
+    let state = fx
+        .passkeys
+        .take_challenge(user.id, kind, now)
+        .await
+        .expect("read")
+        .expect("a state");
+    let other = UserId::random();
     fx.passkeys
-        .put_challenge(
-            user.id,
-            ChallengeKind::ProtectedAction,
-            &fx.world
-                .seal
-                .seal("protected-action", state.to_string().as_bytes()),
-            now + Duration::minutes(10),
-        )
+        .put_challenge(other, kind, &state, now + Duration::minutes(10))
         .await
         .expect("kept");
     assert_eq!(
-        fx.steps().protected_validate(user.id, "123456", true).await,
-        Ok(())
+        fx.steps().protected_validate(other, &code, true).await,
+        Err(ProtectedError::NotFound)
     );
 }
 

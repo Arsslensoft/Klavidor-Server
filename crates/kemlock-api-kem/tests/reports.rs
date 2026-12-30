@@ -153,6 +153,18 @@ impl ChallengeRepo for Repos {
             .await
     }
 
+    async fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.challenges
+            .put_back_challenge(user, kind, state, expires_at)
+            .await
+    }
+
     async fn take_challenge(
         &self,
         user: UserId,
