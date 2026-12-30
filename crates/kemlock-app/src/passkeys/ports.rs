@@ -142,6 +142,16 @@ pub trait ChallengeRepo: Send + Sync {
         expires_at: OffsetDateTime,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Stores again a state that [`ChallengeRepo::take_challenge`] gave out. One of the same kind
+    /// that was stored meanwhile is newer and stays; that is not an error.
+    fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// Takes the account's state of this kind out of the store, atomically: of two calls racing
     /// for one state, one gets it. `None` when there is none or it expired before `now`.
     fn take_challenge(

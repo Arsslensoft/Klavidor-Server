@@ -8,6 +8,8 @@
 //!   ([`ApproveDue`]);
 //! - the five-minute purge of device-approval requests that expired a day ago
 //!   ([`PurgeApprovals`]);
+//! - the five-minute purge of expired one-time states: mailed codes, with the address they went
+//!   to, and unfinished passkey ceremonies;
 //! - the hourly purge of attachments no item names any more;
 //! - the five-minute watch for accounts with many unfinished password sign-ins
 //!   ([`watch_sign_ins_once`]);
@@ -22,6 +24,7 @@ use kemlock_app::admin::Audit;
 use kemlock_app::devices::PurgeApprovals;
 use kemlock_app::emergency::ApproveDue;
 use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
+use kemlock_app::passkeys::ChallengeRepo;
 use kemlock_app::ports::{Clock, ItemStore, StoreError, UserRepo};
 use kemlock_app::second_step_guard::{START_CEILING, START_WINDOW_SECS, SecondStepGuard};
 use kemlock_app::sso::{DomainProofs, MISSING_RECORD_GRACE, Rechecked, SsoError};
@@ -43,6 +46,8 @@ pub const PURGE_LEASE: &str = "purge-tombstones";
 pub const APPROVE_DUE_LEASE: &str = "emergency-approve-due";
 /// The lease of the device-approval purge.
 pub const PURGE_APPROVALS_LEASE: &str = "purge-device-approvals";
+/// The lease of the purge of expired one-time states.
+pub const PURGE_CHALLENGES_LEASE: &str = "purge-challenges";
 /// The lease of the orphaned-file purge.
 pub const PURGE_FILES_LEASE: &str = "purge-orphan-files";
 /// The lease of the verified-domain re-check.
@@ -73,6 +78,8 @@ const FIRST_PURGE_AFTER: Duration = Duration::from_secs(10 * 60);
 pub const APPROVE_DUE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How often expired device-approval requests are purged.
 pub const PURGE_APPROVALS_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often expired one-time states are purged.
+pub const PURGE_CHALLENGES_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often orphaned files are purged.
 pub const PURGE_FILES_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How often verified SSO domains are looked at again.
@@ -195,6 +202,24 @@ pub async fn purge_approvals_once(
             .execute()
             .await
         },
+    )
+    .await
+}
+
+/// One run of the purge of expired one-time states, under its lease. An expired state answers
+/// nothing any more, but holds a mailed code and the address it went to until it is removed.
+/// `Ok(Some(n))` is how many went.
+pub async fn purge_challenges_once(
+    store: &SqlStore,
+    env: &ServerCrypto,
+    holder: &str,
+) -> Result<Option<u64>, JobError> {
+    under_lease(
+        store,
+        PURGE_CHALLENGES_LEASE,
+        holder,
+        SHORT_LEASE_TTL,
+        || ChallengeRepo::purge_challenges(store, env.now()),
     )
     .await
 }
@@ -477,6 +502,23 @@ pub fn spawn_all(
         },
     ));
 
+    let (s, e, h) = (store.clone(), env.clone(), holder.clone());
+    handles.push(spawn_every(
+        FIRST_RUN_AFTER,
+        PURGE_CHALLENGES_EVERY,
+        move || {
+            let (s, e, h) = (s.clone(), e.clone(), h.clone());
+            async move {
+                let outcome = purge_challenges_once(&s, &e, &h).await;
+                report(
+                    "one-time state purge",
+                    outcome,
+                    "purged expired one-time states",
+                );
+            }
+        },
+    ));
+
     let (s, e, n, h) = (store.clone(), env.clone(), notices.clone(), holder.clone());
     let mail = admin_mail.clone();
     handles.push(spawn_every(
@@ -560,6 +602,26 @@ mod tests {
         SqlStore::connect("sqlite::memory:")
             .await
             .expect("an in-memory store connects")
+    }
+
+    /// An account that has only an address.
+    fn person(email: &str, now: OffsetDateTime) -> kemlock_domain::User {
+        kemlock_domain::User {
+            id: kemlock_domain::UserId::random(),
+            email: kemlock_domain::Email::parse(email).expect("email"),
+            name: None,
+            role: kemlock_domain::Role::User,
+            kdf: kemlock_domain::KdfParams::new_account(uuid::Uuid::new_v4().into_bytes()),
+            opaque_record: None,
+            wrapped_root_key: Vec::new(),
+            public_bundle: Vec::new(),
+            bundle_signature: Vec::new(),
+            sealed_private_keys: Vec::new(),
+            key_version: 0,
+            security_stamp: uuid::Uuid::new_v4(),
+            created_at: now,
+            updated_at: now,
+        }
     }
 
     /// A revision of an item: live, or (with `deleted`) a tombstone.
@@ -705,9 +767,7 @@ mod tests {
     async fn approve_due_delivers_notices_through_the_configured_mailer() {
         use kemlock_app::emergency::EmergencyRepo;
         use kemlock_app::notices::{BoxFuture, Notice, Outbox};
-        use kemlock_app::ports::{Random, UserRepo};
         use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, EmergencyState, GrantId};
-        use kemlock_domain::{Email, KdfParams, Role, User, UserId};
         use std::sync::Mutex;
 
         #[derive(Default)]
@@ -725,24 +785,8 @@ mod tests {
         let outbox = Arc::new(Capture::default());
         let notices = Notices::with_outbox(outbox.clone());
         let now = OffsetDateTime::now_utc();
-        let make_user = |email: &str| User {
-            id: UserId::random(),
-            email: Email::parse(email).expect("email"),
-            name: None,
-            role: Role::User,
-            kdf: KdfParams::new_account(env.bytes::<16>()),
-            opaque_record: None,
-            wrapped_root_key: Vec::new(),
-            public_bundle: Vec::new(),
-            bundle_signature: Vec::new(),
-            sealed_private_keys: Vec::new(),
-            key_version: 0,
-            security_stamp: uuid::Uuid::new_v4(),
-            created_at: now,
-            updated_at: now,
-        };
-        let grantor = make_user("grantor@example.org");
-        let grantee = make_user("grantee@example.org");
+        let grantor = person("grantor@example.org", now);
+        let grantee = person("grantee@example.org", now);
         UserRepo::insert(&store, &grantor).await.expect("grantor");
         UserRepo::insert(&store, &grantee).await.expect("grantee");
 
@@ -778,6 +822,40 @@ mod tests {
             2,
             "both grantor and grantee must receive emergency approval notices"
         );
+    }
+
+    #[tokio::test]
+    async fn expired_one_time_states_are_removed_and_the_others_kept() {
+        use kemlock_app::passkeys::ChallengeKind;
+        let store = store().await;
+        let env = crypto();
+        let now = env.now();
+        let sam = person("sam@example.org", now);
+        UserRepo::insert(&store, &sam).await.expect("sam");
+        for (kind, until) in [
+            (ChallengeKind::EmailSetup, now - time::Duration::minutes(1)),
+            (
+                ChallengeKind::ProtectedAction,
+                now + time::Duration::hours(1),
+            ),
+        ] {
+            ChallengeRepo::put_challenge(&store, sam.id, kind, b"state", until)
+                .await
+                .expect("kept");
+        }
+        let purged = purge_challenges_once(&store, &env, "me").await;
+        assert_eq!(purged.expect("runs"), Some(1));
+        let kept =
+            ChallengeRepo::take_challenge(&store, sam.id, ChallengeKind::ProtectedAction, now)
+                .await;
+        assert_eq!(kept, Ok(Some(b"state".to_vec())));
+
+        let other = store
+            .try_lease(PURGE_CHALLENGES_LEASE, "other", SHORT_LEASE_TTL)
+            .await;
+        assert_eq!(other, Ok(true));
+        let held = purge_challenges_once(&store, &env, "me").await;
+        assert_eq!(held.expect("runs"), None);
     }
 
     #[tokio::test]

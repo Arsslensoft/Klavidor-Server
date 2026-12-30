@@ -1366,6 +1366,18 @@ impl ChallengeRepo for RemoveAfterTakeChallenge {
             .await
     }
 
+    async fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: time::OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .put_back_challenge(user, kind, state, expires_at)
+            .await
+    }
+
     async fn take_challenge(
         &self,
         user: UserId,

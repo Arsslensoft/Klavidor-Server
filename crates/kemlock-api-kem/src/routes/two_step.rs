@@ -921,7 +921,7 @@ fn proof_error(e: ProtectedError) -> Problem {
 }
 
 /// The steps a proof is checked with where the router holds no [`TwoStepRuntime`] (the security
-/// keys'): the code's state is the same, the limits are the defaults.
+/// keys', the Recovery Kit's): the code's state and the limits are the same as where one is held.
 pub(crate) fn proof_steps<S, P, K, R>(api: &Api<S, P, K>, challenges: R) -> TwoStep<S, P, P, R>
 where
     S: Store,
@@ -935,7 +935,7 @@ where
         env: api.crypto.clone(),
         challenges,
         notices: Notices::default(),
-        settings: TwoStepSettings::default(),
+        settings: api.two_step_settings.get().cloned().unwrap_or_default(),
     }
 }
 

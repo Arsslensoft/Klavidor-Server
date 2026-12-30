@@ -159,10 +159,10 @@ text to give them, not a file their CI reads. To submit:
    Everything else is as community-scripts writes it.
 2. Keep the files under `ct/`, `install/` and `json/` as they are, and open the pull request
    against DevScripts with its template.
-3. The engine derives the install script's name from `APP`, lower-cased with spaces removed, which
-   is why `APP` is still `Kemlock-Server`, the name before Klavidor, and the files are
-   `kemlock-server*`: existing containers run `update` under that name. If the reviewers want a
-   Klavidor name, the files are renamed with it and the old ones have to stay for those containers.
+3. The engine derives the install script's name from `APP`, lower-cased with spaces removed. `APP` is
+   `Klavidor Server`, and the script sets `NSAPP` and `var_install` back to `kemlock-server`, the
+   name of the files, because existing containers run `update` under it. Upstream has no such
+   containers: rename the files to `klavidor-server*` there and drop those two lines.
 
 Test with the command at the top until then. The engine takes `dev_mode`, for example
 `dev_mode=trace,keep bash -c "$(curl ...)"` keeps a container whose install failed.

@@ -10,6 +10,27 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Changed
+
+- The parts taken from Vaultwarden (how an emailed code is kept, and the words of the storage limit
+  messages) are replaced with our own. Emailed codes work as before, and the ones set up stay. A code that
+  confirms a change or a new address, and is on its way during the update, has to be asked for again.
+- `NOTICE` names zxcvbn, the 2FA Directory and Have I Been Pwned, with their licences.
+- The Proxmox script shows the name Klavidor Server, and a new container is called `klavidor-server`.
+  Containers already installed keep their name and update as before.
+
+### Fixed
+
+- `KEMLOCK_EMAIL_EXPIRATION_TIME` and `KEMLOCK_EMAIL_ATTEMPTS_LIMIT` also apply to the mailed code that
+  confirms a change to a passkey, a security key or the Recovery Kit. Those took 10 minutes and 3 tries
+  whatever was set.
+- Expired mailed codes, and the address each went to, are removed from the database within minutes. They
+  stayed, encrypted, until the same person asked for another.
+- A code entered at the very moment a new one was asked for no longer makes the new one useless.
+- The code that confirms a change or a new address is sealed for its own account, so a copy put in another
+  account's row does not open there.
+- `KEMLOCK_EMAIL_ATTEMPTS_LIMIT=0` counts as 1. With 0, some right codes were refused.
+
 ## [0.7.1] - 2026-12-30
 
 ### Fixed

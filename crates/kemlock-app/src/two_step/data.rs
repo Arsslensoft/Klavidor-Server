@@ -1,13 +1,8 @@
-// Partly ported from Vaultwarden 1.37.5 (https://github.com/dani-garcia/vaultwarden, tag 1.37.5):
-//   src/api/core/two_factor/email.rs (EmailTokenData, as EmailData; obscure_email).
-// Copyright (C) Daniel García and the Vaultwarden contributors. Licensed AGPL-3.0-only, the licence
-// of this repository. See NOTICE item 6.
-
 //! What each two-step method keeps in its `two_factor` row.
 //!
 //! The row's `sealed_secret` is that JSON sealed under `server.key`, with a purpose per method.
 
-use crate::ports::{Random, SecretSeal, TwoFactorMethod};
+use crate::ports::{Random, SecretSeal};
 use crate::sealed::{open_bound, seal_bound};
 use kemlock_domain::UserId;
 use serde::{Deserialize, Serialize};
@@ -24,85 +19,82 @@ pub const PURPOSE_DUO: &str = "two-step-duo";
 /// `SecretSeal` purpose of an email address waiting for its first code.
 pub(crate) const PURPOSE_EMAIL_SETUP: &str = "two-step-email-setup";
 
-/// The stored number of an email code.
-pub const PROVIDER_EMAIL: i32 = 1;
-/// The stored number of Duo (legacy: never offered).
-pub const PROVIDER_DUO: i32 = 2;
-/// The stored number of a YubiKey (legacy: never offered).
-pub const PROVIDER_YUBIKEY: i32 = 3;
+/// Emailed codes set up for an account: where they go, and the one on its way, if any.
+///
+/// Rows of every release hold it as JSON under the names in the `rename`s, which therefore stay.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CodeByEmail {
+    /// The mailbox, which can be another than the account's own address.
+    #[serde(rename = "email")]
+    pub(crate) mailbox: String,
+    /// The code that was mailed, until it is used up.
+    #[serde(rename = "last_token")]
+    outstanding: Option<String>,
+    /// When the latest code was mailed, in Unix seconds.
+    #[serde(rename = "token_sent")]
+    pub(crate) mailed_at: i64,
+    /// Wrong entries counted so far.
+    #[serde(rename = "attempts")]
+    pub(crate) misses: u64,
+}
 
-/// The stored number of a method: 0 an authenticator app, 1 email, 2 Duo, 3 a YubiKey, 7 a
-/// security key.
-pub fn provider_type(method: TwoFactorMethod) -> i32 {
-    match method {
-        TwoFactorMethod::Totp => 0,
-        TwoFactorMethod::Email => PROVIDER_EMAIL,
-        TwoFactorMethod::Duo => PROVIDER_DUO,
-        TwoFactorMethod::YubiKey => PROVIDER_YUBIKEY,
-        TwoFactorMethod::WebAuthn => 7,
+impl std::fmt::Debug for CodeByEmail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeByEmail")
+            .field("mailed_at", &self.mailed_at)
+            .field("misses", &self.misses)
+            .finish_non_exhaustive()
     }
 }
 
-/// The method a stored number names, for the numbers that are two-step methods.
-pub fn method_of_provider(provider: i32) -> Option<TwoFactorMethod> {
-    match provider {
-        0 => Some(TwoFactorMethod::Totp),
-        PROVIDER_EMAIL => Some(TwoFactorMethod::Email),
-        PROVIDER_DUO => Some(TwoFactorMethod::Duo),
-        PROVIDER_YUBIKEY => Some(TwoFactorMethod::YubiKey),
-        7 => Some(TwoFactorMethod::WebAuthn),
-        _ => None,
-    }
+/// What entering a code came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// No code is waiting to be entered.
+    NothingMailed,
+    Wrong,
+    Right,
 }
 
-/// What an email setup keeps.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmailData {
-    /// Where the codes go. It can be another address than the account's.
-    pub email: String,
-    /// The last code sent and not yet entered; `None` once it was used.
-    pub last_token: Option<String>,
-    /// When it was sent, in Unix seconds.
-    pub token_sent: i64,
-    /// Wrong entries of `last_token`.
-    pub attempts: u64,
-}
-
-impl EmailData {
-    pub(crate) fn new(email: String, token: Option<String>, now: i64) -> Self {
-        EmailData {
-            email,
-            last_token: token,
-            token_sent: now,
-            attempts: 0,
+impl CodeByEmail {
+    /// A first code mailed to `mailbox`, with the wrong entries an earlier one left behind.
+    pub(crate) fn first(mailbox: &str, code: &str, now: i64, misses: u64) -> Self {
+        Self {
+            mailbox: mailbox.to_owned(),
+            outstanding: Some(code.to_owned()),
+            mailed_at: now,
+            misses,
         }
     }
 
-    pub(crate) fn set_token(&mut self, token: String, now: i64) {
-        self.last_token = Some(token);
-        self.token_sent = now;
+    /// Another code was mailed: it takes the place of the one before, and the wrong entries stay
+    /// counted, so asking again gives no guesses back.
+    pub(crate) fn mail_again(&mut self, code: String, now: i64) {
+        self.outstanding = Some(code);
+        self.mailed_at = now;
     }
 
-    pub(crate) fn reset_token(&mut self) {
-        self.last_token = None;
-        self.attempts = 0;
+    /// Compares `typed` with the code on its way. It changes nothing.
+    pub(crate) fn check(&self, typed: &str) -> Entry {
+        match &self.outstanding {
+            None => Entry::NothingMailed,
+            Some(code) if same(code, typed.trim()) => Entry::Right,
+            Some(_) => Entry::Wrong,
+        }
     }
-}
 
-/// An address with all but its first two characters (none, up to three) hidden, as shown before a
-/// code is asked for.
-pub fn obscure_email(email: &str) -> String {
-    let Some((name, domain)) = email.rsplit_once('@') else {
-        return email.to_owned();
-    };
-    let size = name.chars().count();
-    let shown = if (1..=3).contains(&size) {
-        "*".repeat(size)
-    } else {
-        let head: String = name.chars().take(2).collect();
-        format!("{head}{}", "*".repeat(size.saturating_sub(2)))
-    };
-    format!("{shown}@{domain}")
+    /// Counts a wrong entry. Whether the code can still be entered: not once `limit` is reached.
+    pub(crate) fn miss(&mut self, limit: u64) -> bool {
+        self.misses = self.misses.saturating_add(1);
+        self.misses < limit
+    }
+
+    /// No code is good any more, and the count starts over with the next one. After the limit too:
+    /// what bounds guessing over many codes is the account's own count, which the API keeps.
+    pub(crate) fn use_up(&mut self) {
+        self.outstanding = None;
+        self.misses = 0;
+    }
 }
 
 /// Whether two texts are equal, in time that doesn't depend on where they differ.
@@ -132,23 +124,6 @@ fn random_text<R: Random>(random: &R, size: usize, alphabet: &[u8]) -> String {
         }
     }
     out
-}
-
-/// Opens a row's sealed JSON as `T`.
-pub(crate) fn open<T: for<'de> Deserialize<'de>, S: SecretSeal>(
-    seal: &S,
-    purpose: &str,
-    sealed: &[u8],
-) -> Option<T> {
-    let plain = seal.open(purpose, sealed).ok()?;
-    serde_json::from_slice(&plain).ok()
-}
-
-/// Seals `value` as JSON.
-pub(crate) fn sealed<T: Serialize, S: SecretSeal>(seal: &S, purpose: &str, value: &T) -> Vec<u8> {
-    // These types are plain structs of text and numbers: encoding them can't fail.
-    let json = serde_json::to_vec(value).unwrap_or_default();
-    seal.seal(purpose, &json)
 }
 
 /// Opens a row's sealed JSON as `T`: a secret of `user`'s own row, sealed for that account, or
@@ -191,16 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn addresses_are_obscured_but_for_the_first_two_characters() {
-        assert_eq!(obscure_email("bytes@example.ext"), "by***@example.ext");
-        assert_eq!(obscure_email("byt@example.ext"), "***@example.ext");
-        assert_eq!(obscure_email("a@b.c"), "*@b.c");
-        assert_eq!(obscure_email("no-at-sign"), "no-at-sign");
-        // Only the last `@` splits, like `rsplitn`.
-        assert_eq!(obscure_email("a@b@example.ext"), "***@example.ext");
-    }
-
-    #[test]
     fn codes_are_digits_of_the_size_asked() {
         let random = Counter(std::sync::atomic::AtomicU8::new(1));
         let code = numeric_code(&random, 8);
@@ -209,12 +174,49 @@ mod tests {
     }
 
     #[test]
-    fn email_data_keeps_its_json_form() {
-        let json = r#"{"email":"a@b.c","last_token":null,"token_sent":1700000000,"attempts":2}"#;
-        let data: EmailData = serde_json::from_str(json).expect("reads");
-        assert_eq!(data.email, "a@b.c");
-        assert_eq!(data.last_token, None);
-        assert_eq!(data.attempts, 2);
-        assert_eq!(serde_json::to_string(&data).expect("writes"), json);
+    fn rows_of_earlier_releases_read_and_write_the_same() {
+        for json in [
+            r#"{"email":"a@b.c","last_token":null,"token_sent":1700000000,"attempts":2}"#,
+            r#"{"email":"a@b.c","last_token":"123456","token_sent":1700000000,"attempts":0}"#,
+        ] {
+            let kept: CodeByEmail = serde_json::from_str(json).expect("reads");
+            assert_eq!(kept.mailbox, "a@b.c");
+            assert_eq!(kept.mailed_at, 1_700_000_000);
+            assert_eq!(serde_json::to_string(&kept).expect("writes"), json);
+        }
+    }
+
+    #[test]
+    fn the_code_and_the_mailbox_are_not_in_the_debug_output() {
+        let shown = format!("{:?}", CodeByEmail::first("a@b.c", "123456", 10, 0));
+        assert!(
+            !shown.contains("123456") && !shown.contains("a@b.c"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_code_is_right_until_it_is_used_up() {
+        let mut kept = CodeByEmail::first("a@b.c", "123456", 10, 0);
+        assert_eq!(kept.check(" 123456 "), Entry::Right);
+        assert_eq!(kept.check("123457"), Entry::Wrong);
+        assert_eq!(kept.check(""), Entry::Wrong);
+        kept.use_up();
+        assert_eq!(kept.check("123456"), Entry::NothingMailed);
+        assert_eq!(kept.check(""), Entry::NothingMailed);
+    }
+
+    #[test]
+    fn wrong_entries_outlive_a_new_code_and_end_at_the_limit() {
+        let mut kept = CodeByEmail::first("a@b.c", "123456", 10, 1);
+        assert!(kept.miss(4));
+        kept.mail_again("654321".to_owned(), 20);
+        assert_eq!((kept.misses, kept.mailed_at), (2, 20));
+        assert_eq!(kept.check("123456"), Entry::Wrong);
+        assert_eq!(kept.check("654321"), Entry::Right);
+        assert!(kept.miss(4));
+        assert!(!kept.miss(4));
+        kept.use_up();
+        assert_eq!(kept.misses, 0);
     }
 }

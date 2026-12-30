@@ -36,16 +36,97 @@ cargo-deny checks against deny.toml), with each item's licence and attribution.
                 the commit the ports were made from and what was written for Klavidor instead.
    Changes:     rewrites in Rust, adapted to Klavidor's import model.
 
-4. Vaultwarden 1.37.5 source code
-   File:        crates/kemlock-app/src/two_step/data.rs (EmailData, obscure_email), from
-                src/api/core/two_factor/email.rs (EmailTokenData, obscure_email)
-   Source:      https://github.com/dani-garcia/vaultwarden/tree/1.37.5 (the path above is
-                relative to it)
-   Authors:     Daniel Garcia and the Vaultwarden contributors
-   Licence:     GNU Affero General Public License, version 3 (AGPL-3.0; Vaultwarden's Cargo.toml
-                says AGPL-3.0-only), the licence of this repository
-   Changes:     rewritten onto Klavidor's model (its stores, ports and error types, no Rocket or
-                Diesel); the part named keeps Vaultwarden's structure and behaviour.
+4. zxcvbn
+   Files:       web/src/features/reports/strength/ (the estimator, its matching and scoring, and
+                strength_data.json)
+   Source:      https://github.com/dropbox/zxcvbn, version 4.4.2
+   Licence:     MIT, as follows
+   Changes:     rewritten in TypeScript; the word lists are trimmed to their first entries.
+
+   Copyright (c) 2012-2016 Dan Wheeler and Dropbox, Inc.
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+5. 2FA Directory
+   Files:       crates/kemlock-reports/assets/reports/two_factor.json and passkeys.json
+   Source:      https://2fa.directory
+   Author:      2factorauth and contributors
+   Licence:     two_factor.json: MIT, as follows. passkeys.json: Creative Commons Attribution 4.0
+                (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+   Changes:     trimmed to the fields the security reports use.
+
+   # 2021-
+   ### The MIT License (MIT)
+
+   Copyright © 2021 [2factorauth](https://github.com/2factorauth) and Contributors.
+
+   Permission is hereby granted, free of charge, to any person
+   obtaining a copy of this software and associated documentation
+   files (the “Software”), to deal in the Software without
+   restriction, including without limitation the rights to use,
+   copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the
+   Software is furnished to do so, subject to the following
+   conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+   HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+   OTHER DEALINGS IN THE SOFTWARE.
+
+
+   # 2014-2020
+   The MIT License (MIT)
+
+   Copyright (c) 2014-2020 Josh Davis
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy of
+   this software and associated documentation files (the "Software"), to deal in
+   the Software without restriction, including without limitation the rights to
+   use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+   the Software, and to permit persons to whom the Software is furnished to do so,
+   subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+   FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+   COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+   IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+6. Have I Been Pwned's list of data breaches
+   File:        crates/kemlock-reports/assets/reports/breaches.json
+   Source:      https://haveibeenpwned.com
+   Licence:     Creative Commons Attribution 4.0 (CC BY 4.0),
+                https://creativecommons.org/licenses/by/4.0/
+   Changes:     trimmed to the breaches and fields the security reports use.
 
 Everything else in the repository is Klavidor Server's own work under AGPL-3.0-only, except the
 CC0-1.0 test vectors in test-vectors/ (item 2 is the one exception there).
@@ -54,7 +135,6 @@ Trademarks
 ----------
 
 Bitwarden(R) is a registered trademark of Bitwarden Inc. Bitwarden is a trademark or registered
-trademark of Bitwarden, Inc. in the United States and/or other countries. Vaultwarden is a project
-by Daniel Garcia and its contributors. Klavidor is not affiliated with, endorsed by or sponsored by
-Bitwarden Inc. or the Vaultwarden project; the names appear only to credit the sources above and to
-name a file format Klavidor can import.
+trademark of Bitwarden, Inc. in the United States and/or other countries. Klavidor is not affiliated
+with, endorsed by or sponsored by Bitwarden Inc.; the name appears only to credit the sources above
+and to name a file format Klavidor can import.

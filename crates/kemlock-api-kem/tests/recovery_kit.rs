@@ -76,6 +76,18 @@ impl ChallengeRepo for Repos {
             .await
     }
 
+    async fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.challenges
+            .put_back_challenge(user, kind, state, expires_at)
+            .await
+    }
+
     async fn take_challenge(
         &self,
         user: UserId,
@@ -260,6 +272,45 @@ impl Rig {
 fn with(mut body: Value, key: &str, value: Value) -> Value {
     body[key] = value;
     body
+}
+
+#[tokio::test]
+async fn a_mailed_proof_is_held_to_the_limits_the_server_is_set_to() {
+    for (attempts, expected) in [(1, StatusCode::FORBIDDEN), (2, StatusCode::OK)] {
+        let rig = rig();
+        rig.app.api.set_two_step_settings(TwoStepSettings {
+            email_enabled: true,
+            email_attempts_limit: attempts,
+            email_expiration_secs: 3600,
+            ..TwoStepSettings::default()
+        });
+        let (device, session, user) = rig.plain().await;
+        let token = session.access_token.as_str();
+        let first = rig.first_kit(&device, user).await;
+        let made = rig.authed(&device, "POST", KIT, token, Some(first)).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+
+        let proof = rig.proof(&device, token).await;
+        let wrong = if proof == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        let second = rig.kit_body(user).await;
+        let guess = with(second.clone(), "proof", json!(wrong));
+        let refused = rig.authed(&device, "PUT", KIT, token, Some(guess)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        // Later than the default lifetime, within the one that is set.
+        rig.app.clock.advance(time::Duration::minutes(11));
+        // The access token has run out by then.
+        let renew = json!({"grantType": "refresh_token", "refreshToken": session.refresh_token});
+        let renewed = device.post("/kem/v1/auth/token", renew).await;
+        assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+        let token = Session::from_tokens(&renewed.json()).access_token;
+        let right = with(second, "proof", json!(proof));
+        let answer = rig.authed(&device, "PUT", KIT, &token, Some(right)).await;
+        assert_eq!(answer.status, expected, "{attempts}: {:?}", answer.json());
+    }
 }
 
 #[tokio::test]

@@ -206,6 +206,20 @@ impl ChallengeRepo for FakePasskeys {
         Ok(())
     }
 
+    async fn put_back_challenge(
+        &self,
+        user: UserId,
+        kind: ChallengeKind,
+        state: &[u8],
+        expires_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.lock()
+            .challenges
+            .entry((user, kind))
+            .or_insert_with(|| (state.to_vec(), expires_at));
+        Ok(())
+    }
+
     async fn take_challenge(
         &self,
         user: UserId,
