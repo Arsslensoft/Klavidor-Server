@@ -21,6 +21,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 - `KEMLOCK_EMAIL_EXPIRATION_TIME` and `KEMLOCK_EMAIL_ATTEMPTS_LIMIT` also apply to the mailed code that
   confirms a change to a passkey, a security key or the Recovery Kit. Those took 10 minutes and 3 tries
   whatever was set.
+- Expired mailed codes, and the address each went to, are removed from the database within minutes. They
+  stayed, encrypted, until the same person asked for another.
 
 ## [0.7.1] - 2026-12-30
 
