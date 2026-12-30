@@ -10,6 +10,11 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Fixed
+
+- The server starts on Windows. It could not open its database, because the path of the data folder has
+  backslashes there.
+
 ## [0.7.0] - 2026-12-29
 
 ### Upgrading
