@@ -63,6 +63,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`send.delete`]: 'admin.events.action.sendDelete',
   // Spaces
   [`space.create`]: 'admin.events.action.spaceCreate',
+  [`space.delete`]: 'admin.events.action.spaceDelete',
   [`space.member.invite`]: 'admin.events.action.spaceInvite',
   [`space.member.sso-invite`]: 'admin.events.action.spaceSsoInvite',
   [`space.member.accept`]: 'admin.events.action.spaceAccept',
@@ -118,6 +119,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`admin.invite.resend`]: 'admin.events.action.inviteResend',
   [`admin.invite.revoke`]: 'admin.events.action.inviteRevoke',
   [`admin.space.change_owner`]: 'admin.events.action.spaceChangeOwner',
+  [`admin.space.delete`]: 'admin.events.action.adminSpaceDelete',
   [`admin.settings.update`]: 'admin.events.action.settingsUpdate',
   [`admin.sso.update`]: 'admin.events.action.ssoUpdate',
   [`admin.sso.domain_add`]: 'admin.events.action.ssoDomainAdd',

@@ -995,6 +995,8 @@ export function createAdminApi(api: AdminTransport) {
     /** `PUT /admin/v1/spaces/{id}/owner { newOwner, demotePrevious }` */
     changeOwner: (spaceId: string, request: ChangeOwnerRequest, token?: string) =>
       put<AdminSpace>(`/spaces/${spaceId}/owner`, request, token),
+    /** `DELETE /admin/v1/spaces/{id}`: the space and everything in it, for everyone. */
+    deleteSpace: (spaceId: string, token?: string) => act('DELETE', `/spaces/${spaceId}`, undefined, token),
     /** `GET /admin/v1/events?actor&action&target&from&to&limit&cursor` */
     events: (q: EventsQuery = {}) =>
       get<EventsPage>(

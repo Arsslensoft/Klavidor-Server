@@ -31,7 +31,7 @@ export function useWireProof(): (proof: UiProof) => Promise<Proof> {
 }
 
 /** Whether this server can mail a code: true until the server's setup says it can't. */
-export function useCanMail(): boolean {
-  const setup = useQuery({ queryKey: ['security', 'setup'], queryFn: () => stepsApi.setup() });
+export function useCanMail(enabled = true): boolean {
+  const setup = useQuery({ queryKey: ['security', 'setup'], queryFn: () => stepsApi.setup(), enabled });
   return setup.data?.emailOffered !== false;
 }

@@ -17,6 +17,7 @@ import { vaultCrypto } from '@/crypto-port';
 import { type Described, describeAccountError } from '../account/errors';
 import { useRun } from '../account/useRun';
 import { signedInAccount } from './boxes';
+import { DeleteSpace } from './DeleteSpace';
 import { resealKeys } from './reseal';
 import { offersSso, spaceDeps } from './deps';
 import { ComparedKeysChanged, acceptFirstContact } from './chain';
@@ -278,6 +279,15 @@ export default function SpaceDetail() {
   // `refetchType: 'all'`: the vault query has no observer while this page is shown.
   const retakeVault = () => void queryClient.invalidateQueries({ queryKey: ['vault'], refetchType: 'all' });
 
+  // The space is deleted: what this browser kept of it goes as after leaving it.
+  async function deleted(): Promise<void> {
+    manifestKeeper.left(`space:${spaceId}`);
+    retakeVault();
+    if (stillHere()) await navigate({ to: '/spaces' });
+    // Read after this page is left, so it isn't asked for again only to say it is gone.
+    await refreshSpaces(queryClient);
+  }
+
   /** Runs a change and says whether it worked, so a form can keep its input when it didn't. */
   async function worked(action: () => Promise<unknown>): Promise<boolean> {
     return (await change(action)) !== undefined;
@@ -516,6 +526,10 @@ export default function SpaceDetail() {
         onSave={(policies) => worked(() => setPolicies(spaceDeps, detail, policies))}
         offersSso={(email) => offersSso(email)}
       />
+    ) : null}
+    {/* Whatever state its keys or its history are in: those are spaces someone may want rid of. */}
+    {detail && detail.view.me.role === 'owner' && detail.view.me.state === 'confirmed' ? (
+      <DeleteSpace key={spaceId} spaceId={spaceId} name={detail.name} onDeleted={() => void deleted()} />
     ) : null}
     </>
   );

@@ -45,6 +45,7 @@ const REFUSALS: ReadonlyArray<readonly [string, MessageId]> = [
 /** A failed call of the console: the server's own reason for a refusal, else as everywhere else. */
 export function describeAdminError(error: unknown): Described {
   if (isApiError(error, 'push-relay-no-address')) return { id: 'admin.settings.relayNoAddress' };
+  if (isApiError(error, 'home-change-waiting')) return { id: 'admin.users.delete.homeWaiting' };
   if (isApiError(error, 'setting-read-only')) return { id: 'admin.refused.readOnly' };
   if (isApiError(error, 'account-kept-here')) return { id: 'admin.refused.accountKeptHere' };
   if (isApiError(error, 'account-no-way-in')) return { id: 'admin.users.allow.nobody' };
