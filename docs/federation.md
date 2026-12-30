@@ -473,8 +473,8 @@ write that merges siblings must name them in its lineage before it is first sent
 
 ## Home epochs, promotion and the fence
 
-Items are written at any server holding the vault. Members, roles, policies, space keys and key
-rotation are **home-only**: the vault's home orders them. Each change of home raises the vault's
+Items are written at any server holding the vault. Members, roles, policies, space keys, key
+rotation and deleting a space are **home-only**: the vault's home orders them. Each change of home raises the vault's
 **epoch** by one (a vault starts at epoch 1).
 
 **Home record** (a home-only write on its way to the replicas), an envelope signed with
@@ -1024,7 +1024,9 @@ A `space-policies` record carries `noPasskeyUse` ("Members can use shared passke
 `policies`) are refused at a server that is not the home with `409`, a
 `urn:kemlock:problem:home-only` problem that names the home (`home.server`, `home.address`) and the
 `X-Kemlock-Home` header; at the home, a write that succeeded makes the home records at once and
-nudges the replicas.
+nudges the replicas. Deleting the whole space (`DELETE /kem/v1/spaces/{id}` and
+`DELETE /admin/v1/spaces/{id}`) is refused the same way; at the home it makes no record, only queues
+the erasure ("Erasure reaches replicas") and nudges the replicas.
 
 **Event logs.** Each server has two switches per peer, both off by default: Send ("send our logs")
 and Pull ("pull their logs"). Logs flow from one server to another only when the sender's Send and
@@ -1205,20 +1207,34 @@ group) that arrive over an authenticated session from a peer that holds the vaul
 
 ## Erasure reaches replicas
 
-When a home erases a vault (a person deleted their account, or a space went with its last owner),
-each replica holds a copy that has to go too. The home queues the erasure for each replica of the
+When a home erases a vault (a person deleted their account, a space went with its last owner, or
+an Owner or a server admin deleted a space), each replica holds a copy that has to go too. The home queues the erasure for each replica of the
 vault in the same transaction that deletes the vault, because the vault's federation settings are
-deleted with it. The replication job sends a queued erasure as an `Erase` request (type 16) in the
+deleted with it. What the home kept about the vault goes in that transaction too (the events its
+peers sent, how far its files were copied, versions kept from a peer, its ranking, and a space's
+offer); the queued erasures are what stays. The replication job sends a queued erasure as an `Erase` request (type 16) in the
 peer's next session, soon after it is queued, and completes it when the peer answers `Ack`; a peer
 that is down keeps it queued, and one that refuses (the sender is not the vault's home) leaves it
 queued too, to be tried at the regular visits.
 
+A space is not deleted on purpose while a promotion another server signed is held at its home
+(`held_demotion`, "Home epochs, promotion and the fence"): that server is already the home by its
+own settings, would refuse the erasure for good and would keep the space. The deletion is refused
+with `409` `urn:kemlock:problem:home-change-waiting` until a server admin has accepted or refused
+the promotion. The home is also read again in the deleting transaction, so a space whose home moved
+after the request arrived is refused with `home-only`, as the fence refuses it.
+
 A replica accepts `Erase` only from a paired peer that is the vault's home by the settings it holds,
 that is, for a vault its admin accepted; an offer, accepted or not, is no ground for it (a vault with
-no settings is acknowledged, and a pending offer of that home is closed). It then deletes, in one transaction, the
+no settings is acknowledged, and a pending offer of that home is closed). It then deletes, in one
+transaction that reads the home again under the lock (a promotion in between refuses the erasure,
+and nothing goes), the
 vault's items and every version of them, the change log, attachment rows, home records, cursors,
 the offer and the federation settings, and, for a personal vault, the copied account with its
-devices; then it deletes the attachment files. A personal vault whose account lives on the
+devices; for a space, the space itself (members, collections, groups, grants, keys and chain) with
+the account copies of that home that were here only as its members, as when a home stops copying;
+then it deletes the attachment files. It wakes the devices connected to it that follow the vault,
+and a space's members on their own channels. A personal vault whose account lives on the
 replica (is not a copy) is never erased by a peer: the replica refuses, with the detail "this server
 holds that vault's account itself", and deletes nothing, however the sender came to be taken for
 its home. The home takes that answer as final: it drops the queued erasure and logs it, instead of
