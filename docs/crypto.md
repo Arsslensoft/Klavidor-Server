@@ -4161,8 +4161,9 @@ recovery code) are sealed under the purpose
 the database but doesn't hold `server.key` doesn't open there. Values stored before that was done
 are sealed under the bare purpose; they open as before and are sealed again, bound, when they are
 used for a sign-in (the TOTP seed) or written again (the other methods and the recovery code). The
-short-lived states handed to a client (login states, challenges, setup and prompt states) keep a
-bare purpose: each carries its own expiry and the account it is for.
+server also keeps the state of a mailed code that confirms a change, a new address or a report's
+lookup sealed for its account. The short-lived states handed to a client (login states, challenges)
+keep a bare purpose: each carries its own expiry and the account it is for.
 
 The password records, wrapped vault keys and sealed copies of Secret Keys are kept sealed in their
 columns: `opaque_record`, `opaque2_record`, `wrapped_root_key` and `sealed_secret_key` of `users`,
