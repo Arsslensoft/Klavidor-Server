@@ -17,6 +17,12 @@ pub enum SpacesError {
     NotFound,
     #[error("already exists")]
     Duplicate,
+    /// The space is federated and another server is its home: only that one deletes it.
+    #[error("the space's home is another server")]
+    HomeElsewhere,
+    /// A change of the space's home waits for a server admin: it is not deleted until then.
+    #[error("a change of the space's home waits for a server admin")]
+    HomeUnsettled,
     /// A write of an item whose id another owner holds, naming the id the writer sent.
     #[error("the id of item {item} is taken")]
     ItemTaken { item: ItemId },
@@ -60,6 +66,15 @@ impl From<StoreError> for SpacesError {
             | StoreError::PasswordlessNotReady => SpacesError::Store(e.to_string()),
             StoreError::Backend(message) if message == super::ports::OWNER_REQUIRED => {
                 SpacesError::Rule(SpaceError::LastOwner)
+            }
+            StoreError::Backend(message) if message == super::ports::NOT_AN_OWNER => {
+                SpacesError::Rule(SpaceError::Forbidden(super::ports::NOT_AN_OWNER))
+            }
+            StoreError::Backend(message) if message == super::ports::HOME_ELSEWHERE => {
+                SpacesError::HomeElsewhere
+            }
+            StoreError::Backend(message) if message == super::ports::HOME_UNSETTLED => {
+                SpacesError::HomeUnsettled
             }
             StoreError::Backend(message) if message == super::ports::MEMBER_CHANGED => {
                 SpacesError::Rule(SpaceError::State(
@@ -113,6 +128,8 @@ impl From<SpacesError> for AppError {
                 AppError::Invalid("a space needs at least one confirmed owner")
             }
             SpacesError::Duplicate => AppError::Duplicate,
+            SpacesError::HomeElsewhere => AppError::Invalid(super::ports::HOME_ELSEWHERE),
+            SpacesError::HomeUnsettled => AppError::Invalid(super::ports::HOME_UNSETTLED),
             SpacesError::ItemTaken { item } => AppError::ItemTaken { item },
             SpacesError::StaleAccountKeys { current } => AppError::StaleKeyVersion { current },
             SpacesError::StaleItem { item, current } => AppError::Conflict { item, current },
@@ -126,6 +143,17 @@ impl From<SpacesError> for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stores_refusals_to_delete_a_space_of_another_home_keep_their_own_kind() {
+        for (message, expected) in [
+            (crate::spaces::HOME_ELSEWHERE, SpacesError::HomeElsewhere),
+            (crate::spaces::HOME_UNSETTLED, SpacesError::HomeUnsettled),
+        ] {
+            let refused = StoreError::Backend(message.to_owned());
+            assert_eq!(SpacesError::from(refused), expected);
+        }
+    }
 
     #[test]
     fn the_stores_refusal_to_leave_no_owner_is_the_last_owner_rule() {

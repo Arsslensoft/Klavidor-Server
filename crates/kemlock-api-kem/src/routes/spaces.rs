@@ -240,6 +240,26 @@ impl From<SpacesError> for Problem {
                 "A space needs at least one confirmed owner",
             ),
             SpacesError::Duplicate => Problem::from(AppError::Duplicate),
+            // The type and words of the home gate's refusal, which answers before the handler
+            // unless the home changed meanwhile.
+            SpacesError::HomeElsewhere => Problem::new(
+                StatusCode::CONFLICT,
+                "home-only",
+                "This change is made at the vault's home",
+            )
+            .detail(
+                "members, roles, policies and keys of a federated vault are changed at its home \
+                 server",
+            ),
+            SpacesError::HomeUnsettled => Problem::new(
+                StatusCode::CONFLICT,
+                "home-change-waiting",
+                "A change of the space's home waits for a server admin",
+            )
+            .detail(
+                "another server asks to be this space's home: a server admin settles that first, \
+                 then the space can be deleted",
+            ),
             SpacesError::ItemTaken { item } => Problem::from(AppError::ItemTaken { item }),
             SpacesError::StaleAccountKeys { current } => {
                 Problem::from(AppError::StaleKeyVersion { current })
@@ -305,7 +325,7 @@ fn grantee_from(text: &str) -> Result<Grantee, Problem> {
     text.parse::<Grantee>().map_err(Problem::bad_request)
 }
 
-fn space_id(text: &str) -> Result<SpaceId, Problem> {
+pub(crate) fn space_id(text: &str) -> Result<SpaceId, Problem> {
     text.parse().map_err(|_| bad("the space id isn't a UUID"))
 }
 
@@ -2061,6 +2081,26 @@ fn doc_create_space() {}
 fn doc_get_space() {}
 
 #[utoipa::path(
+    delete, path = "/kem/v1/spaces/{id}", tag = "spaces",
+    security(("dpop" = [])),
+    params(
+        ("id" = String, Path, description = "A UUID"),
+    ),
+    request_body = crate::routes::account::EraseRequest,
+    responses(
+        (status = 204, description = "The space is deleted for everyone, for good: its items, files, collections, groups, grants and members"),
+        (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing (a wrong or used one answers `403 proof-refused`); or `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes"),
+        (status = 401, description = "Wrong password, or not signed in"),
+        (status = 403, description = "Only a confirmed Owner of the space deletes it"),
+        (status = 404, description = "No such space, or the caller isn't in it"),
+        (status = 409, description = "This server holds a replica of the space: delete it at its home server (`home-only`); or another server asks to be its home and a server admin has to settle that first (`home-change-waiting`)"),
+        (status = 429, description = "Too many wrong passwords"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_delete_space() {}
+
+#[utoipa::path(
     get, path = "/kem/v1/spaces/{id}/members", tag = "spaces",
     security(("dpop" = [])),
     params(
@@ -2375,6 +2415,7 @@ fn doc_reseal() {}
         doc_list_spaces,
         doc_create_space,
         doc_get_space,
+        doc_delete_space,
         doc_list_members,
         doc_lookup,
         doc_invite,
@@ -2433,7 +2474,8 @@ fn doc_reseal() {}
         KeyReplacementRequest,
         ResealMemberDto,
         ResealRequest,
-        ResealedDto
+        ResealedDto,
+        crate::routes::account::EraseRequest
     ))
 )]
 struct SpacesDoc;

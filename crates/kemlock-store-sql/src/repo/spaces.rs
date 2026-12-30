@@ -702,6 +702,22 @@ pub(super) async fn ensure_collections_empty(
     }
 }
 
+/// Takes the lock a space's deletion holds, then checks that the space is still there: a write of
+/// one of its rows that lands after the deletion would leave a row nothing removes. `NotFound`
+/// when it is gone.
+pub(super) async fn lock_live_space(
+    txn: &DatabaseTransaction,
+    space: SpaceId,
+) -> Result<(), StoreError> {
+    lock_meta(txn).await?;
+    spaces::Entity::find_by_id(space.0)
+        .one(txn)
+        .await
+        .store()?
+        .map(|_| ())
+        .ok_or(StoreError::NotFound)
+}
+
 /// Commits when `outcome` is good, rolls back when it isn't, and hands `outcome` on.
 pub(super) async fn finish<T>(
     txn: DatabaseTransaction,

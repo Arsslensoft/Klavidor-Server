@@ -8,7 +8,7 @@ use kemlock_app::admin::{
     PushRelayControl, Settings, SsoAdmin, StepUp,
 };
 use kemlock_app::ports::TokenSigner;
-use kemlock_app::spaces::SpaceRepo;
+use kemlock_app::spaces::{SpaceErasure, SpaceRepo};
 use kemlock_app::sso::{SsoRepos, TxtLookup};
 use std::sync::Arc;
 
@@ -35,6 +35,8 @@ pub struct AdminRuntime<R, Sp, So, D, M> {
     /// What deletes an account for an admin: privacy's whole erasure (see
     /// [`AdminRuntime::with_account_erasure`]).
     pub erasure: Option<Arc<dyn AccountErasure>>,
+    /// What deletes a space for an admin (see [`AdminRuntime::with_space_erasure`]).
+    pub space_erasure: Option<Arc<dyn SpaceErasure>>,
     /// The data folder the server runs in, shown by `/admin/v1/server-address` (see
     /// [`AdminRuntime::with_data_folder`]).
     pub data_folder: Option<String>,
@@ -62,6 +64,7 @@ impl<R, Sp, So, D, M> AdminRuntime<R, Sp, So, D, M> {
             passkeys: None,
             push_relay: None,
             erasure: None,
+            space_erasure: None,
             data_folder: None,
             sso_allow_private: false,
         }
@@ -87,6 +90,15 @@ impl<R, Sp, So, D, M> AdminRuntime<R, Sp, So, D, M> {
     #[must_use]
     pub fn with_account_erasure(mut self, erasure: Arc<dyn AccountErasure>) -> Self {
         self.erasure = Some(erasure);
+        self
+    }
+
+    /// Sets what deletes a space for an admin: `kemlock_app::spaces::DeleteSpace`, which takes the
+    /// space's items, files and federated copies with it. Without one the delete route answers
+    /// that deleting spaces isn't set up.
+    #[must_use]
+    pub fn with_space_erasure(mut self, erasure: Arc<dyn SpaceErasure>) -> Self {
+        self.space_erasure = Some(erasure);
         self
     }
 

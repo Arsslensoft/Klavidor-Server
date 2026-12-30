@@ -67,6 +67,7 @@ pub use routes::space_chain::{
     openapi as space_chain_openapi, router as space_chain_router,
     router_with as space_chain_router_with,
 };
+pub use routes::space_delete::router as space_delete_router;
 pub use routes::space_recovery::{
     openapi as space_recovery_openapi, router as space_recovery_router,
 };

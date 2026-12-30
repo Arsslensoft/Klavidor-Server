@@ -18,6 +18,7 @@ use kemlock_domain::UserId;
 /// two admins erasing each other cannot both pass it; [`EraseAccount`] turns it into a refusal.
 pub const LAST_ADMIN: &str = "the last admin cannot be erased";
 
+pub(crate) use erase::DELETED_AT_ONCE;
 pub use erase::{EraseAccount, Erasure, ErasureReport, Reauthenticate, delete_queued_files};
 pub use export::{
     AccountExport, EXPORT_CLOSING, EXPORT_FORMAT, ExportAccount, ExportHead, export_item,

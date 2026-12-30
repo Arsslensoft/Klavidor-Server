@@ -24,7 +24,7 @@ use time::{Duration, OffsetDateTime};
 
 /// How many files an erasure deletes before it answers. The rest stay queued for the file job,
 /// so a large vault doesn't run into the request timeout.
-const DELETED_AT_ONCE: usize = 200;
+pub(crate) const DELETED_AT_ONCE: usize = 200;
 
 /// What an erasure that would leave the server with no admin is refused with.
 const LAST_ADMIN_REFUSAL: &str = "the last admin can't be deleted";

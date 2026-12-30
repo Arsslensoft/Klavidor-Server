@@ -1,13 +1,16 @@
 //! `ChangePasswordRepo` on `change_password_requests`.
 
-use crate::error::{StoreResult, is_unique_violation, map_db};
+use super::spaces::{finish, lock_live_space};
+use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::change_password_requests as rows;
 use kemlock_app::ports::StoreError;
 use kemlock_app::spaces::{ChangePasswordRepo, ChangePasswordRequest};
 use kemlock_domain::{ItemId, SpaceId};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+};
 
 impl SqlStore {
     /// The row of an item, read from the writer: a replica's lagging copy could miss a request
@@ -25,35 +28,37 @@ impl SqlStore {
 }
 
 impl ChangePasswordRepo for SqlStore {
-    /// Keeps the first request of an item: a second one, or one that lost a race for the same
-    /// item, reads the one that stands.
+    /// Keeps the first request of an item: a second one reads the one that stands. `NotFound`
+    /// when the space is gone. One transaction under the lock every writer of this table takes,
+    /// so two first requests can't both find nothing.
     async fn put_request(
         &self,
         request: ChangePasswordRequest,
     ) -> Result<(ChangePasswordRequest, bool), StoreError> {
-        if let Some(row) = self.request_row(request.space, request.item).await? {
-            return Ok((row.into_domain(), false));
-        }
-        let inserted = rows::Entity::insert(rows::ActiveModel {
-            id: Set(request.id),
-            space_id: Set(request.space.0),
-            item_id: Set(request.item.0),
-            requested_by: Set(request.requested_by.0),
-            requested_at: Set(request.requested_at.unix_timestamp()),
-        })
-        .exec(self.writer())
-        .await;
-        match inserted {
-            Ok(_) => Ok((request, true)),
-            Err(err) if is_unique_violation(&err) => {
-                let row = self
-                    .request_row(request.space, request.item)
-                    .await?
-                    .ok_or(StoreError::NotFound)?;
-                Ok((row.into_domain(), false))
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            lock_live_space(&txn, request.space).await?;
+            let held = rows::Entity::find_by_id((request.space.0, request.item.0))
+                .one(&txn)
+                .await
+                .store()?;
+            if let Some(row) = held {
+                return Ok((row.into_domain(), false));
             }
-            Err(err) => Err(map_db(err)),
+            rows::Entity::insert(rows::ActiveModel {
+                id: Set(request.id),
+                space_id: Set(request.space.0),
+                item_id: Set(request.item.0),
+                requested_by: Set(request.requested_by.0),
+                requested_at: Set(request.requested_at.unix_timestamp()),
+            })
+            .exec(&txn)
+            .await
+            .store()?;
+            Ok::<_, StoreError>((request, true))
         }
+        .await;
+        finish(txn, outcome, "a failed change-password request").await
     }
 
     async fn requests_of(&self, space: SpaceId) -> Result<Vec<ChangePasswordRequest>, StoreError> {
@@ -103,7 +108,9 @@ impl ChangePasswordRepo for SqlStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
     use kemlock_domain::UserId;
+    use kemlock_domain::spaces::Space;
     use time::OffsetDateTime;
     use time::macros::datetime;
     use uuid::Uuid;
@@ -114,6 +121,22 @@ mod tests {
         SqlStore::connect("sqlite::memory:")
             .await
             .expect("an in-memory store")
+    }
+
+    /// A space row: what a request hangs on.
+    async fn a_space(store: &SqlStore) -> SpaceId {
+        let id = SpaceId::random();
+        let mut changes = SpaceChanges::new(id);
+        changes.space = Some(Space {
+            id,
+            name: vec![1; 40],
+            key_version: 1,
+            keys_pending_since: None,
+            created_at: AT,
+            updated_at: AT,
+        });
+        SpaceRepo::create(store, changes).await.expect("a space");
+        id
     }
 
     fn request(
@@ -134,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_request_of_an_item_stands() {
         let store = store().await;
-        let (space, item) = (SpaceId::random(), ItemId::random());
+        let (space, item) = (a_space(&store).await, ItemId::random());
         let first = request(space, item, UserId::random(), AT);
         let (stored, created) = store.put_request(first.clone()).await.expect("a request");
         assert!(created);
@@ -150,7 +173,7 @@ mod tests {
     #[tokio::test]
     async fn requests_are_listed_by_space_oldest_first_and_deleted_one_at_a_time() {
         let store = store().await;
-        let space = SpaceId::random();
+        let space = a_space(&store).await;
         let (old, new, elsewhere) = (ItemId::random(), ItemId::random(), ItemId::random());
         let by = UserId::random();
         for (item, at) in [(new, AT + time::Duration::hours(1)), (old, AT)] {
@@ -159,8 +182,9 @@ mod tests {
                 .await
                 .expect("a request");
         }
+        let other = a_space(&store).await;
         store
-            .put_request(request(SpaceId::random(), elsewhere, by, AT))
+            .put_request(request(other, elsewhere, by, AT))
             .await
             .expect("a request in another space");
         let items: Vec<ItemId> = store
@@ -188,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn one_request_is_read_and_a_space_counts_its_own() {
         let store = store().await;
-        let (space, item) = (SpaceId::random(), ItemId::random());
+        let (space, item) = (a_space(&store).await, ItemId::random());
         let by = UserId::random();
         assert_eq!(store.request_of(space, item).await.expect("a read"), None);
         let made = request(space, item, by, AT);
@@ -197,8 +221,9 @@ mod tests {
             .put_request(request(space, ItemId::random(), by, AT))
             .await
             .expect("a request");
+        let other = a_space(&store).await;
         store
-            .put_request(request(SpaceId::random(), item, by, AT))
+            .put_request(request(other, item, by, AT))
             .await
             .expect("a request in another space");
         assert_eq!(
@@ -209,9 +234,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_for_a_space_that_is_gone_leaves_nothing() {
+        let store = store().await;
+        let space = SpaceId::random();
+        let refused = store
+            .put_request(request(space, ItemId::random(), UserId::random(), AT))
+            .await;
+        assert_eq!(refused, Err(StoreError::NotFound));
+        assert_eq!(store.count_requests(space).await, Ok(0));
+    }
+
+    #[tokio::test]
     async fn a_request_keeps_its_time_to_the_second() {
         let store = store().await;
-        let (space, item) = (SpaceId::random(), ItemId::random());
+        let (space, item) = (a_space(&store).await, ItemId::random());
         store
             .put_request(request(space, item, UserId::random(), AT))
             .await

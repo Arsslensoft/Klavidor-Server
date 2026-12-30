@@ -673,6 +673,9 @@ pub trait ErasureOutbox: Send + Sync {
 pub struct VaultErased {
     /// Item rows, tombstones included.
     pub items: u64,
+    /// The accounts that were in an erased space, whose devices connected here are told. Empty
+    /// for a personal vault.
+    pub members: Vec<UserId>,
     /// The attachment files whose rows went: the replica deletes them from its file storage.
     pub blobs: Vec<BlobId>,
     /// Copied accounts removed (the account of a personal vault, which lived here only as a copy).
@@ -683,10 +686,16 @@ pub struct VaultErased {
 pub trait VaultErasure: Send + Sync {
     /// Deletes everything this server holds of `vault`: its items and every version of them, the
     /// change log, attachment rows, home records, cursors, the offer and the federation settings,
-    /// and, for a personal vault, the copied account with its devices. Never an account that lives
-    /// here (a copy is marked as one). One transaction.
-    fn erase_vault(&self, _vault: Owner) -> impl Future<Output = R<VaultErased>> + Send {
-        ready(Ok(VaultErased::default()))
+    /// and, for a personal vault, the copied account with its devices. A space goes whole. Never
+    /// an account that lives here (a copy is marked as one): `Duplicate`. One transaction, under
+    /// the lock that item writes take, and only while `home` still is the vault's home: `None`,
+    /// with nothing deleted, when it isn't.
+    fn erase_vault(
+        &self,
+        _vault: Owner,
+        _home: ServerId,
+    ) -> impl Future<Output = R<Option<VaultErased>>> + Send {
+        ready(Ok(Some(VaultErased::default())))
     }
 
     /// `home` says it erased `vault`, which this server holds nothing of. An account erased here

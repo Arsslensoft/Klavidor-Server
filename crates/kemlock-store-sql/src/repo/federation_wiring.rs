@@ -2011,9 +2011,13 @@ impl VaultErasure for SqlStore {
         }
     }
 
-    async fn erase_vault(&self, vault: Owner) -> Result<VaultErased, StoreError> {
+    async fn erase_vault(
+        &self,
+        vault: Owner,
+        home: ServerId,
+    ) -> Result<Option<VaultErased>, StoreError> {
         let txn = self.writer().begin().await.store()?;
-        match erase_replica_vault(&txn, self.columns(), self.origin(), vault).await {
+        match erase_replica_vault(&txn, self.columns(), self.origin(), vault, home).await {
             Ok(erased) => {
                 txn.commit().await.store()?;
                 Ok(erased)

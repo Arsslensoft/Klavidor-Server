@@ -62,6 +62,9 @@ pub(crate) enum Taken {
 /// stops asking, as it would after an acknowledgement, and logs it.
 pub const ERASE_LOCAL_ACCOUNT: &str = "this server holds that vault's account itself";
 
+/// What a replica answers an erasure from a server that isn't the vault's home.
+const NOT_THE_HOME: &str = "only a vault's home may erase it";
+
 /// What a server that calls itself a vault's home answers a former home that asks it to remove
 /// its copy. The asker reads it back, so both say the same words.
 pub const HOME_IS_HERE: &str = "this server is the vault's home now";
@@ -117,15 +120,23 @@ impl<S: FedStore> Replica<S> {
             return Ok(());
         };
         if settings.home != peer {
-            return Err(FedError::Refused("only a vault's home may erase it"));
+            return Err(FedError::Refused(NOT_THE_HOME));
         }
 
-        let erased = match self.store.erase_vault(vault).await {
-            Ok(erased) => erased,
+        let erased = match self.store.erase_vault(vault, peer).await {
+            Ok(Some(erased)) => erased,
+            // A promotion got in between: nothing was deleted.
+            Ok(None) => return Err(FedError::Refused(NOT_THE_HOME)),
             // The account lives here: refused, and nothing was deleted.
             Err(StoreError::Duplicate) => return Err(FedError::Refused(ERASE_LOCAL_ACCOUNT)),
             Err(e) => return Err(e.into()),
         };
+        // The devices connected here learn that it is gone, a space's members on their own
+        // channels too.
+        self.arrived(vault);
+        for member in &erased.members {
+            self.arrived(Owner::User(*member));
+        }
         let files_failed = self.delete_erased_files(&erased).await?;
         tracing::info!(
             %peer,

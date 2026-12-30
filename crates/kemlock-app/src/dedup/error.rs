@@ -89,6 +89,10 @@ impl From<SpacesError> for DedupError {
             SpacesError::StaleItem { item, current } => DedupError::StaleItem { item, current },
             SpacesError::Item(_) => DedupError::Invalid("the item write was refused"),
             SpacesError::Join(_) => DedupError::Invalid("the space's policies refuse this"),
+            // Deleting a space is the only thing that answers these.
+            SpacesError::HomeElsewhere | SpacesError::HomeUnsettled => {
+                DedupError::Invalid("this is done at the space's home")
+            }
             SpacesError::Store(message) => DedupError::Store(message),
         }
     }

@@ -90,6 +90,21 @@ impl SpaceChanges {
 /// writes. [`SpacesError`](super::SpacesError) turns it into `SpaceError::LastOwner`.
 pub const OWNER_REQUIRED: &str = "a space needs at least one confirmed owner";
 
+/// What a store says when it refuses to delete a space for an account that is no confirmed Owner
+/// of it: one demoted or revoked after the use case read the space. [`SpacesError`](super::SpacesError)
+/// turns it into `SpaceError::Forbidden`.
+pub const NOT_AN_OWNER: &str = "only a confirmed owner deletes a space";
+
+/// What a store says when it refuses to delete a federated space another server is the home of:
+/// its home changed after the home check of the request.
+/// [`SpacesError`](super::SpacesError) turns it into `SpacesError::HomeElsewhere`.
+pub const HOME_ELSEWHERE: &str = "the space's home is another server";
+
+/// What a store says when it refuses to delete a space while a change of its home waits for a
+/// server admin: the other server keeps the space and would refuse the erasure.
+/// [`SpacesError`](super::SpacesError) turns it into `SpacesError::HomeUnsettled`.
+pub const HOME_UNSETTLED: &str = "a change of the space's home waits for a server admin";
+
 /// Why a store refuses to delete a collection that still holds a live item, checked in the
 /// transaction that deletes it, so no write can land between the check and the delete.
 pub const COLLECTION_HOLDS_ITEMS: &str = "the collection still holds items";

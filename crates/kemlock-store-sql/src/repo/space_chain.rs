@@ -8,7 +8,9 @@
 //! finds the head moved, or loses the unique key of `(space, seq)`, and is `Stale`.
 
 use super::items::{lock_meta, mark_signed_only, release_written, write_in};
-use super::spaces::{apply_in, ensure_collections_empty, ensure_items_of, finish, link_item};
+use super::spaces::{
+    apply_in, ensure_collections_empty, ensure_items_of, finish, link_item, lock_live_space,
+};
 use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::settings;
@@ -17,7 +19,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_app::spaces::{
     AppendOutcome, ChainAppend, ChainHead, ChainUsage, EarlierPromotion, ExternalChangeMode,
     ExternalSource, HomeGate, PendingChange, PendingExternal, SpaceChainRepo, StoredRecord,
-    StoredSeal, pending_from_changes, replay_records,
+    StoredSeal, confirmed_of, pending_from_changes, replay_records,
 };
 use kemlock_crypto::space_chain::State;
 use kemlock_crypto::space_chain::{self as sc, KeyRef};
@@ -29,10 +31,10 @@ use kemlock_federation::ports::{ReplicaStore, VaultRepo};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Alias, Expr, Query, SelectStatement};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -751,9 +753,10 @@ impl SqlStore {
     pub(crate) async fn write_pending(&self, change: PendingExternal) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
+            // A space deleted meanwhile takes no entry. The lock also keeps two sign-ins at once
+            // from both finding nothing below.
+            lock_live_space(&txn, change.space).await?;
             if change.source == ExternalSource::Sso {
-                // Two sign-ins at once must not both find nothing.
-                lock_meta(&txn).await?;
                 let asked = pending::Entity::find()
                     .filter(pending::Column::SpaceId.eq(change.space.0))
                     .filter(pending::Column::Account.eq(change.account.0))
@@ -829,6 +832,31 @@ impl SqlStore {
             .await?;
         }
         Ok(())
+    }
+
+    /// Who the chain of `space` holds as confirmed, as `txn` reads it (`None` without a chain):
+    /// for a check made inside a write's transaction.
+    pub(super) async fn chain_confirmed_in(
+        &self,
+        txn: &DatabaseTransaction,
+        space: SpaceId,
+    ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
+        let Some(head) = head_in(txn, space).await? else {
+            return Ok(None);
+        };
+        if let Some(state) = self.chain_states().get(space, &head) {
+            return Ok(Some(confirmed_of(&state)));
+        }
+        let records = records::Entity::find()
+            .filter(records::Column::SpaceId.eq(space.0))
+            .order_by_asc(records::Column::Seq)
+            .all(txn)
+            .await
+            .store()?
+            .into_iter()
+            .map(record_of)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(replay_records(space, &records)?.map(|(_, state)| confirmed_of(&state)))
     }
 
     pub(crate) async fn write_held(

@@ -65,7 +65,8 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> ApplyGroupRules<R, V, C> {
             // outside Klavidor clients"); sign-in never fails over it.
             if self.spaces.is_chained(space).await? {
                 if self.spaces.external_change_mode().await? == ExternalChangeMode::Queue {
-                    self.spaces
+                    let queued = self
+                        .spaces
                         .queue_external(PendingExternal {
                             id: uuid::Uuid::new_v4(),
                             space,
@@ -85,7 +86,12 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> ApplyGroupRules<R, V, C> {
                                     .collect(),
                             },
                         })
-                        .await?;
+                        .await;
+                    match queued {
+                        // The space was deleted since it was read: skipped like any other.
+                        Ok(()) | Err(StoreError::NotFound) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 } else {
                     tracing::debug!(%space, "a group rule names a space with a chain: skipped");
                 }

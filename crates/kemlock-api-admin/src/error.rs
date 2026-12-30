@@ -6,6 +6,7 @@ use kemlock_api_kem::Problem;
 use kemlock_app::AppError;
 use kemlock_app::admin::AdminError;
 use kemlock_app::ports::StoreError;
+use kemlock_app::spaces::SpacesError;
 use serde_json::json;
 
 /// What a handler fails with: a problem, ready to become a response.
@@ -98,6 +99,8 @@ impl From<AdminError> for ApiError {
                 "it has no device that can still sign in: give it back once the other server is \
                  paired again, or delete the account",
             ),
+            AdminError::HomeElsewhere => Problem::from(SpacesError::HomeElsewhere),
+            AdminError::HomeUnsettled => Problem::from(SpacesError::HomeUnsettled),
             AdminError::App(e) => Problem::from(e),
         })
     }

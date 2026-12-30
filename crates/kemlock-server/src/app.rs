@@ -690,6 +690,14 @@ where
         env: api.crypto.clone(),
         notices: api.background_notices(),
     };
+    let admin_space_erasure = kemlock_app::spaces::DeleteSpace {
+        spaces: store.clone(),
+        files: erasure_files.clone(),
+        events: store.clone(),
+        clock: api.crypto.clone(),
+    };
+    let space_delete_routes =
+        kemlock_api_kem::space_delete_router(api.clone(), store.clone(), erasure_files.clone());
     let account_routes = kemlock_api_kem::account_router(api.clone(), store.clone(), erasure_files);
     let api_gate = Arc::new(ApiGate::new(api.clone()));
     let gate: Arc<dyn AdminGate> = api_gate.clone();
@@ -757,6 +765,7 @@ where
             store.clone(),
         ))
         .merge(spaces_router)
+        .merge(space_delete_routes)
         .merge(kemlock_api_kem::space_recovery_router(
             api.clone(),
             store.clone(),
@@ -810,6 +819,8 @@ where
             ))
             // "Delete user" takes the whole erasure: Sends, files, the sign-in log, federated peers.
             .with_account_erasure(api.erasing_to_its_end(Arc::new(admin_erasure)))
+            // "Delete space", of any space: the same deletion an Owner's own takes.
+            .with_space_erasure(Arc::new(admin_space_erasure))
             .on_settings_saved({
                 let settings = settings.clone();
                 move || settings.nudge()
