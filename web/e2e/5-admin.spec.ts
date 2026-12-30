@@ -159,6 +159,7 @@ const NEEDS_TOKEN = new Set([
   'PUT /settings',
   'POST /push-relay/enable',
   'POST /push-relay/disable',
+  'DELETE /spaces/s2bbbbbbbb',
 ]);
 
 /** Where the push relay stands; the mock keeps it between calls. */
@@ -189,6 +190,7 @@ function answer(request: Request): Answer {
     case 'GET /spaces':
       return { body: { spaces: SPACES, total: SPACES.length } };
     case 'POST /users/u2/disable':
+    case 'DELETE /spaces/s2bbbbbbbb':
       return { status: 204 };
     case 'POST /step-up/totp':
       return { body: { token: 'T', expiresAt: now + 300 } };
@@ -403,5 +405,24 @@ test('the admin console: users, events, SSO, settings and federation', async ({ 
   await page.getByRole('dialog').getByRole('button', { name: 'Turn off' }).click();
   await expect(page.getByRole('button', { name: 'Turn on' })).toBeVisible();
 
+  expect(problems).toEqual([]);
+});
+
+test('an admin deletes a space from the console', async ({ page }) => {
+  test.setTimeout(300_000);
+  const problems = watchForCspProblems(page);
+  const seen = await mockAdminApi(page);
+  await signInAsAdmin(page);
+  await chooseFromAccountMenu(page, 'Admin console');
+  await page.getByRole('link', { name: 'Users & spaces' }).click();
+  await page.getByRole('button', { name: 'Delete s2bbbbbb' }).click();
+  await page.getByLabel('Type s2bbbbbb to confirm').fill('s2bbbbbb');
+  await expectAccessible(page);
+  await page.getByRole('button', { name: 'Delete the space for good' }).click();
+  const check = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: "Confirm it's you" }) });
+  await check.getByLabel('Code from your authenticator app').fill('123456');
+  await check.getByRole('button', { name: 'Confirm' }).click();
+  await expect(page.getByText('Space s2bbbbbb was deleted.')).toBeVisible();
+  expect(seen.filter((call) => call === 'DELETE /admin/v1/spaces/s2bbbbbbbb')).toHaveLength(2);
   expect(problems).toEqual([]);
 });

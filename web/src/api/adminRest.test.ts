@@ -47,6 +47,18 @@ describe('cancelling an erasure', () => {
   });
 });
 
+describe('deleting a space', () => {
+  it('sends DELETE with the step-up token', async () => {
+    const { admin, calls } = transport({});
+    await admin.deleteSpace('s1', 'tok');
+    expect(calls[0]).toMatchObject({
+      method: 'DELETE',
+      path: `${BASE}/spaces/s1`,
+      headers: { 'Step-Up-Token': 'tok' },
+    });
+  });
+});
+
 describe('the push relay', () => {
   it('reads where it stands, and turns it on and off with the token', async () => {
     const off = {

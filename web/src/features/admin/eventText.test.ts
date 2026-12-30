@@ -25,7 +25,7 @@ const SERVER_ACTIONS = [
   'device.untrust',
   'admin.compliance.log', 'admin.compliance.update', 'admin.events.export', 'admin.invite.create',
   'admin.invite.resend', 'admin.invite.revoke', 'admin.push-relay.disable',
-  'admin.push-relay.enable', 'admin.reset', 'admin.settings.update', 'admin.space.change_owner',
+  'admin.push-relay.enable', 'admin.reset', 'admin.settings.update', 'admin.space.change_owner', 'admin.space.delete',
   'admin.sso.domain_add', 'admin.sso.domain_lapsed', 'admin.sso.domain_missing',
   'admin.sso.domain_remove', 'admin.sso.domain_verify', 'admin.sso.update',
   'admin.user.cancel_erasure', 'admin.user.delete', 'admin.user.disable', 'admin.user.enable',
@@ -48,7 +48,7 @@ const SERVER_ACTIONS = [
   'passkey.delete', 'passkey.register', 'passkey.wrap',
   'send.create', 'send.delete', 'send.update', 'send.upload',
   'space.chain.append', 'space.chain.pending.drop', 'space.collection.create',
-  'space.collection.delete', 'space.collection.edit', 'space.create', 'space.grant',
+  'space.collection.delete', 'space.collection.edit', 'space.create', 'space.delete', 'space.grant',
   'space.grant.revoke', 'space.group.create', 'space.group.delete', 'space.group.edit',
   'space.keys.replace', 'space.member.accept', 'space.member.confirm', 'space.member.invite',
   'space.member.remove', 'space.member.restore', 'space.member.revoke', 'space.member.role',
@@ -60,6 +60,11 @@ const SERVER_ACTIONS = [
 describe('eventText', () => {
   it('has a message for every action the server writes', () => {
     expect(SERVER_ACTIONS.filter((action) => actionMessage(action) === undefined)).toEqual([]);
+  });
+
+  it('words a space being deleted, by an owner or from the console', () => {
+    expect(words('space.delete')).toBe('Deleted a space');
+    expect(words('admin.space.delete')).toBe('Deleted a space from the admin console');
   });
 
   it('words the codes the console showed raw', () => {

@@ -43,6 +43,7 @@ describe('what an administrator copies', () => {
         onInviteAction={vi.fn()}
         onAction={vi.fn()}
         onChangeOwner={vi.fn()}
+        onDeleteSpace={vi.fn()}
         issued={{ invite: invite(), link: 'https://vault.example.org/invite/abc', mailed: true }}
       />,
     );
