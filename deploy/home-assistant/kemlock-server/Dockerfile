@@ -19,7 +19,7 @@
 #   docker buildx imagetools inspect ghcr.io/arsslensoft/klavidor-server:<version> --format '{{.Manifest.Digest}}'
 ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base:3.22@sha256:1967b25b597a43fa46ce3eef5267b525e946d559d0b397c60af717dde15a2696
 
-FROM ghcr.io/arsslensoft/klavidor-server:0.6.0@sha256:5c0b263e1df6d63f10e1a3bd0f3be83831f3edd3a57ba1bda6cb1a5b316a89be AS kemlock
+FROM ghcr.io/arsslensoft/klavidor-server:0.7.0@sha256:8dc8f7bf7cc07d6860add5e6cb9d08115657225141f8ea9006a09ed7a167bdd0 AS kemlock
 
 FROM ${BUILD_FROM}
 # The add-on's init (s6) and run.sh start as root, to read the options and fix the ownership of
