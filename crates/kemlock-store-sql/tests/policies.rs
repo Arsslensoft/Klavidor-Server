@@ -137,7 +137,7 @@ async fn a_space_without_policies_has_everything_off(store: &SqlStore) {
 
 async fn typed_settings_round_trip_and_a_second_put_replaces_them(store: &SqlStore) {
     let (admin, _) = account(store, "policy-admin").await;
-    let space = SpaceId::random();
+    let space = make_space(store, admin).await;
 
     PolicyRepo::put_space_policies(store, space, &busy(), admin, SET_AT)
         .await
@@ -172,7 +172,7 @@ async fn typed_settings_round_trip_and_a_second_put_replaces_them(store: &SqlSto
 
 async fn empty_master_password_rules_stay_on(store: &SqlStore) {
     let (admin, _) = account(store, "policy-admin").await;
-    let space = SpaceId::random();
+    let space = make_space(store, admin).await;
     let on = SpacePolicies {
         master_password: Some(MasterPasswordPolicy::default()),
         ..SpacePolicies::default()
@@ -191,7 +191,7 @@ async fn empty_master_password_rules_stay_on(store: &SqlStore) {
 
 async fn closing_a_spaces_passkeys_is_stored_and_reopened(store: &SqlStore) {
     let (admin, _) = account(store, "policy-admin").await;
-    let space = SpaceId::random();
+    let space = make_space(store, admin).await;
     let closed = SpacePolicies {
         no_passkey_use: true,
         ..SpacePolicies::default()
@@ -217,7 +217,9 @@ async fn closing_a_spaces_passkeys_is_stored_and_reopened(store: &SqlStore) {
 
 async fn several_spaces_at_once(store: &SqlStore) {
     let (admin, _) = account(store, "policy-admin").await;
-    let (a, b, none) = (SpaceId::random(), SpaceId::random(), SpaceId::random());
+    let a = make_space(store, admin).await;
+    let b = make_space(store, admin).await;
+    let none = SpaceId::random();
     PolicyRepo::put_space_policies(store, a, &busy(), admin, SET_AT)
         .await
         .expect("stored");
@@ -355,7 +357,7 @@ async fn membership_facts_come_from_members_and_policies(store: &SqlStore) {
 /// `SpaceRepo`'s Require SSO calls and `PolicyRepo` are two ways at the one table.
 async fn the_narrow_require_sso_calls_use_the_general_policies(store: &SqlStore) {
     let (admin, _) = account(store, "narrow-admin").await;
-    let space = SpaceId::random();
+    let space = make_space(store, admin).await;
     let two_step = SpacePolicies {
         two_step: true,
         ..SpacePolicies::default()
@@ -449,8 +451,8 @@ async fn the_merge_migration_copies_the_old_policies_and_drops_their_table() {
     let url = common::file_url(&dir.path().join("db.sqlite3"));
     let store = SqlStore::connect(&url).await.expect("a new database");
     let (admin, _) = account(&store, "merge-admin").await;
-    let (both, only_old_on, only_old_off) =
-        (SpaceId::random(), SpaceId::random(), SpaceId::random());
+    let both = make_space(&store, admin).await;
+    let (only_old_on, only_old_off) = (SpaceId::random(), SpaceId::random());
     // A space with a general row that has Require SSO off while the old table has it on.
     let two_step = SpacePolicies {
         two_step: true,

@@ -658,7 +658,11 @@ async fn a_copy_an_admin_erased_comes_back_with_its_own_vault(store: &SqlStore) 
         .await
         .expect("noted");
     accept(store, vault, home).await;
-    store.erase_vault(vault).await.expect("its home erased it");
+    store
+        .erase_vault(vault, home)
+        .await
+        .expect("its home erased it")
+        .expect("still its home");
     accept(store, vault, home).await;
     assert_eq!(
         store.apply_member_account(vault, home, &account).await,
