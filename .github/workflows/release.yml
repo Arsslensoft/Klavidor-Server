@@ -10,9 +10,11 @@ name: release
 #
 # Repository settings this reads:
 #   variables  DOCKERHUB_IMAGE (e.g. docker.io/arsslensoft/klavidor-server), QUAY_IMAGE
-#              (e.g. quay.io/arsslensoft/klavidor-server): mirrors, skipped when empty;
+#              (e.g. quay.io/arsslensoft/klavidor-server): mirrors that get each version, skipped when empty;
 #              KEMLOCK_FIPS_IMAGE=true: build the FIPS image (see docker/Dockerfile.fips)
-#   secrets    DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, QUAY_USERNAME, QUAY_TOKEN: for the mirrors
+#   environment registry-mirrors: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, QUAY_USERNAME, QUAY_TOKEN, for the
+#              mirrors. Never repository secrets: a workflow on any branch can read those, while only a
+#              version tag can use this environment (tools/repo-settings.sh makes it)
 #   environment web-signing: WEB_MANIFEST_ED25519_KEY, WEB_MANIFEST_MLDSA65_KEY, the keys that sign the
 #              web vault's manifest; without them the release goes out unsigned and says so
 
@@ -45,7 +47,7 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
-      images: ${{ steps.plan.outputs.images }}
+      mirrors: ${{ steps.plan.outputs.mirrors }}
       epoch: ${{ steps.plan.outputs.epoch }}
       is_tag: ${{ steps.plan.outputs.is_tag }}
       version: ${{ steps.plan.outputs.version }}
@@ -81,11 +83,10 @@ jobs:
               exit 1
             fi
           fi
-          images="$GHCR_IMAGE"
-          [ -z "$DOCKERHUB_IMAGE" ] || images="$images"$'\n'"$DOCKERHUB_IMAGE"
-          [ -z "$QUAY_IMAGE" ] || images="$images"$'\n'"$QUAY_IMAGE"
+          mirrors="$DOCKERHUB_IMAGE"
+          [ -z "$QUAY_IMAGE" ] || mirrors="${mirrors:+$mirrors$'\n'}$QUAY_IMAGE"
           {
-            echo "images<<EOF"; echo "$images"; echo "EOF"
+            echo "mirrors<<EOF"; echo "$mirrors"; echo "EOF"
             # The commit time is the SOURCE_DATE_EPOCH of every build, so a rebuild matches.
             echo "epoch=$(git log -1 --format=%ct)"
             if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -542,25 +543,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: ${{ vars.DOCKERHUB_IMAGE != '' }}
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: ${{ vars.QUAY_IMAGE != '' }}
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_TOKEN }}
 
       # 1.4.2 never moves, 1.4 takes patches, 1 takes minor releases, latest is the newest
       # stable release, edge and testing follow main (design, Operations).
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ needs.plan.outputs.images }}
+          images: ${{ env.GHCR_IMAGE }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -575,16 +564,11 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          ghcr_tags=(); other_tags=()
+          tag_args=()
           while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            case "$tag" in "$GHCR_IMAGE":*) ghcr_tags+=(-t "$tag") ;; *) other_tags+=("$tag") ;; esac
+            [ -z "$tag" ] || tag_args+=(-t "$tag")
           done <<< "$TAGS"
-          docker buildx imagetools create "${ghcr_tags[@]}" "$GHCR_IMAGE@$DIGEST"
-          # The mirrors get the same manifest list under the same digest.
-          for tag in "${other_tags[@]}"; do
-            skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE@$DIGEST" "docker://$tag"
-          done
+          docker buildx imagetools create "${tag_args[@]}" "$GHCR_IMAGE@$DIGEST"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -594,18 +578,14 @@ jobs:
       - name: Sign and attest by digest
         env:
           DIGEST: ${{ needs.image.outputs.digest }}
-          IMAGES: ${{ needs.plan.outputs.images }}
         run: |
           set -euo pipefail
-          while IFS= read -r image; do
-            [ -n "$image" ] || continue
-            ref="$image@$DIGEST"
-            # Keyless: a short-lived Fulcio certificate for this workflow, logged in Rekor.
-            cosign sign --yes "$ref"
-            for sbom in sbom/*.cdx.json; do
-              cosign attest --yes --type cyclonedx --predicate "$sbom" "$ref"
-            done
-          done <<< "$IMAGES"
+          ref="$GHCR_IMAGE@$DIGEST"
+          # Keyless: a short-lived Fulcio certificate for this workflow, logged in Rekor.
+          cosign sign --yes "$ref"
+          for sbom in sbom/*.cdx.json; do
+            cosign attest --yes --type cyclonedx --predicate "$sbom" "$ref"
+          done
 
       # GitHub attestations, verifiable with `gh attestation verify oci://... --repo ...`: the
       # build provenance (the workflow run and commit that made the image) and an SPDX SBOM of
@@ -630,6 +610,77 @@ jobs:
           subject-digest: ${{ needs.image.outputs.digest }}
           sbom-path: image.spdx.json
           push-to-registry: true
+
+  # The same version on the other registries, under the same digest, signed there too. The only job
+  # that reads their tokens: it runs on version tags alone, in an environment only those can use, and
+  # checks out nothing. `edge` and `testing` stay on ghcr.io.
+  publish-mirrors:
+    needs: [plan, image, publish]
+    if: ${{ !cancelled() && needs.plan.outputs.is_tag == 'true' && needs.plan.outputs.mirrors != '' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: registry-mirrors
+    permissions:
+      contents: read
+      packages: read
+      id-token: write # keyless signing, as in `publish`
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: ${{ vars.DOCKERHUB_IMAGE != '' }}
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: ${{ vars.QUAY_IMAGE != '' }}
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+      # The version tags of `publish`
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.plan.outputs.mirrors }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Copy the image
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE@$DIGEST" "docker://$tag"
+          done <<< "$TAGS"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: sbom
+      - name: Sign and attest by digest
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          MIRRORS: ${{ needs.plan.outputs.mirrors }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            [ -n "$image" ] || continue
+            ref="$image@$DIGEST"
+            cosign sign --yes "$ref"
+            for sbom in sbom/*.cdx.json; do
+              cosign attest --yes --type cyclonedx --predicate "$sbom" "$ref"
+            done
+          done <<< "$MIRRORS"
 
   # The Helm chart of the release (chart.yml), once the image it installs is published.
   chart:
