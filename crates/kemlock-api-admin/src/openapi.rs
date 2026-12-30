@@ -599,6 +599,46 @@ doc!(
 );
 
 doc!(
+    doc_space_delete,
+    delete,
+    path = "/admin/v1/spaces/{id}",
+    tag = "spaces",
+    security(("dpop" = [])),
+    params(
+        ("id" = String, Path, description = "The space's UUID"),
+        (
+            "Step-Up-Token" = String,
+            Header,
+            description = "A fresh step-up token"
+        ),
+    ),
+    responses(
+        (
+            status = 204,
+            description = "The space is deleted for everyone, for good"
+        ),
+        (
+            status = 403,
+            description = "No fresh step-up token",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+        (
+            status = 404,
+            description = "No such space",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+        (
+            status = 409,
+            description = "This server holds a replica of the space: delete it at its home server (`home-only`); or another server asks to be its home and a server admin has to settle that first (`home-change-waiting`)",
+            body = ProblemDoc,
+            content_type = "application/problem+json"
+        ),
+    )
+);
+
+doc!(
     doc_space_change_owner,
     put,
     path = "/admin/v1/spaces/{id}/owner",
@@ -1116,7 +1156,7 @@ doc!(
         doc_user_allow, doc_user_give_back,
         doc_user_cancel_erasure, doc_user_reset_two_step, doc_invites_list,
         doc_invite_create, doc_invite_resend, doc_invite_revoke, doc_spaces_list, doc_space_get,
-        doc_space_change_owner, doc_custom_fields_list, doc_custom_field_create,
+        doc_space_delete, doc_space_change_owner, doc_custom_fields_list, doc_custom_field_create,
         doc_custom_field_update, doc_custom_field_delete, doc_custom_fields_allow_own,
         doc_events_list, doc_events_csv, doc_accounts_report, doc_accounts_csv, doc_settings_get,
         doc_settings_put, doc_sso_get, doc_sso_put, doc_sso_domains, doc_sso_domain_add,

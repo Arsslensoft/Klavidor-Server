@@ -1,4 +1,4 @@
-//! The Spaces screen: every space with its owners and size, and a change of owner.
+//! The Spaces screen: every space with its owners and size, a change of owner, and deleting one.
 //!
 //! A server admin is not a member of the spaces on the server and holds none of their keys, so
 //! what they can do is limited to what the server can do without a key: the new owner must be a
@@ -12,9 +12,10 @@ use super::ports::{
 };
 use crate::authenticate::Actor;
 use crate::ports::Clock;
-use crate::spaces::{SpaceChanges, SpaceRepo, SpacesError};
+use crate::spaces::{SpaceChanges, SpaceErasure, SpaceRepo, SpacesError};
 use kemlock_domain::spaces::{Member, SpaceRole};
 use kemlock_domain::{SpaceId, UserId};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 /// The most spaces a page lists.
@@ -53,6 +54,34 @@ where
 
     pub async fn get(&self, id: SpaceId) -> Result<AdminSpaceRow, AdminError> {
         self.repos.space_row(id).await?.ok_or(AdminError::NotFound)
+    }
+
+    /// Deletes a space for everyone, whoever owns it, and records `admin.space.delete`.
+    /// `NotFound` when there is none. Answers who must be told.
+    pub async fn delete(
+        &self,
+        actor: &Actor,
+        ip: Option<IpAddr>,
+        space: SpaceId,
+        erasure: &dyn SpaceErasure,
+    ) -> Result<BTreeSet<UserId>, AdminError> {
+        let members = erasure.erase(space).await?;
+        let audit = Audit {
+            events: self.repos.clone(),
+            users: self.repos.clone(),
+            mail: self.mail.clone(),
+            clock: self.clock.clone(),
+        };
+        audit
+            .record(
+                actor,
+                ip,
+                "admin.space.delete",
+                Some(space.to_string()),
+                "deleted a space",
+            )
+            .await;
+        Ok(members)
     }
 
     /// Makes `new_owner` an owner of the space. With `demote_previous` the other owners become

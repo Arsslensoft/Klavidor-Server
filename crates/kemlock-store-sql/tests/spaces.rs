@@ -6,23 +6,28 @@ mod common;
 
 use common::{draft, memory, user};
 use kemlock_app::federation_view::{MergedVersion, Resolution};
+use kemlock_app::files::AttachmentRepo;
+use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{Clock, ItemStore, Notifier, StoreError, UserRepo};
+use kemlock_app::privacy::AccountEraser;
 use kemlock_app::spaces::{
     AcceptInvitation, BundleFingerprints, COLLECTION_HOLDS_ITEMS, ChangePasswordRepo,
     ChangePasswordRequest, CollectionRekey, ConfirmInput, ConfirmMember, ConfirmationFacts,
-    CreateSpace, CreateSpaceInput, GetSpace, InviteInput, InviteMember, KeyReplacement,
-    MEMBER_CHANGED, NewCollection, OWNER_REQUIRED, Offboard, PutSpaceItem, ReplaceKeys,
-    ReplacementInput, SPACE_CHANGED, SealedCollectionKey, SealedSpaceKey, SpaceChanges, SpaceRepo,
-    SyncOwners,
+    CreateSpace, CreateSpaceInput, ExternalSource, GetSpace, InviteInput, InviteMember,
+    KeyReplacement, MEMBER_CHANGED, NOT_AN_OWNER, NewCollection, OWNER_REQUIRED, Offboard,
+    PendingChange, PendingExternal, PutSpaceItem, ReplaceKeys, ReplacementInput, ReportMeta,
+    ReportMetaRepo, SPACE_CHANGED, SealedCollectionKey, SealedSpaceKey, SpaceChanges, SpaceRemoval,
+    SpaceRepo, SyncOwners,
 };
 use kemlock_app::{Actor, AuthConfig};
+use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::spaces::{
     CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee, Group,
     GroupId, MemberState, SEALED_KEY_LEN, SpaceError, SpaceRole,
 };
 use kemlock_domain::{
-    ChangeId, DeviceId, ItemFormat, ItemId, ItemKind, ItemWrite, Owner, Revision, Sealed, SpaceId,
-    UserId, VersionVector,
+    Attachment, AttachmentId, AttachmentStatus, BlobId, ChangeId, DeviceId, ItemFormat, ItemId,
+    ItemKind, ItemWrite, Owner, Revision, Sealed, SpaceId, UserId, VersionVector,
 };
 use kemlock_federation::change::ChangeRecord;
 use kemlock_federation::ports::ReplicaStore;
@@ -899,7 +904,7 @@ async fn deleting_a_collection_takes_the_requests_of_its_items_with_it() {
     // A request left over for the deleted item: the collection's delete takes it too.
     ask(&store, space, id, sam.id).await;
     // Another space's request for the same item id is not this space's to lose.
-    let elsewhere = SpaceId::random();
+    let (elsewhere, _) = make_space(&store, sam.id).await;
     ask(&store, elsewhere, id, sam.id).await;
 
     SpaceRepo::apply(
@@ -1892,4 +1897,194 @@ async fn storage_is_counted_to_the_account_that_answers_for_it() {
         .expect("counted")
         .expect("this store counts");
     assert_eq!((member.vault_bytes, member.spaces, member.sends), (0, 0, 0));
+}
+
+/// Makes `user`, a member of `space` already, hold `role`.
+async fn set_role(store: &SqlStore, space: SpaceId, user: UserId, role: SpaceRole) {
+    let state = SpaceRepo::load(store, space)
+        .await
+        .expect("loads")
+        .expect("the space exists");
+    let mut member = state.member(user).expect("a member").clone();
+    member.role = role;
+    let mut changes = SpaceChanges::new(space);
+    changes.members.push(member);
+    SpaceRepo::apply(store, changes).await.expect("applied");
+}
+
+#[tokio::test]
+async fn deleting_a_space_takes_everything_of_it_and_nothing_else() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    let (other, _) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+
+    let shared = ItemId::random();
+    put_space_item(&store)
+        .execute(&actor(ana.id), everyone, write(space, shared, None, 1, 1))
+        .await
+        .expect("Ana writes");
+    let (own, elsewhere) = (ItemId::random(), ItemId::random());
+    for (item, owner) in [(own, Owner::User(ana.id)), (elsewhere, Owner::Space(other))] {
+        store
+            .put(draft(item, owner, None, 1))
+            .await
+            .expect("the item is stored");
+    }
+    let file = Attachment {
+        id: AttachmentId::random(),
+        item: shared,
+        owner: Owner::Space(space),
+        blob: BlobId::random(),
+        size: 100,
+        status: AttachmentStatus::Ready,
+        created_at: FixedClock.now(),
+    };
+    AttachmentRepo::add(&store, &file).await.expect("added");
+
+    let removed = SpaceRemoval::remove_space(&store, space, Some(sam.id))
+        .await
+        .expect("an owner deletes");
+
+    assert_eq!(removed.members, BTreeSet::from([sam.id, ana.id]));
+    assert_eq!(removed.blobs, vec![file.blob]);
+    assert_eq!(
+        AccountEraser::queued_blobs(&store).await,
+        Ok(vec![file.blob])
+    );
+    assert_eq!(SpaceRepo::load(&store, space).await, Ok(None));
+    assert_eq!(ItemStore::get(&store, shared).await, Ok(None));
+    for member in [sam.id, ana.id] {
+        let rows = SpaceRepo::memberships(&store, member).await.expect("rows");
+        assert!(rows.iter().all(|row| row.space != space));
+    }
+    // Another space and a member's own items stay.
+    assert!(
+        SpaceRepo::load(&store, other)
+            .await
+            .expect("loads")
+            .is_some()
+    );
+    for item in [own, elsewhere] {
+        assert!(ItemStore::get(&store, item).await.expect("read").is_some());
+    }
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, None).await,
+        Err(StoreError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn the_deleting_transaction_refuses_who_is_no_longer_an_owner() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+    let refused = Err(StoreError::Backend(NOT_AN_OWNER.to_owned()));
+
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, Some(ana.id)).await,
+        refused,
+        "a member"
+    );
+    set_role(&store, space, ana.id, SpaceRole::Owner).await;
+    set_role(&store, space, sam.id, SpaceRole::Admin).await;
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, Some(sam.id)).await,
+        refused,
+        "an owner demoted meanwhile"
+    );
+    assert!(
+        SpaceRepo::load(&store, space)
+            .await
+            .expect("loads")
+            .is_some()
+    );
+    SpaceRemoval::remove_space(&store, space, Some(ana.id))
+        .await
+        .expect("the owner now");
+    assert_eq!(SpaceRepo::load(&store, space).await, Ok(None));
+}
+
+/// Each of these writes is checked against the space in its own transaction, so one that was on
+/// its way when the space was deleted leaves no row behind.
+#[tokio::test]
+async fn a_write_that_lands_after_a_deletion_leaves_nothing() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let (space, _) = make_space(&store, sam.id).await;
+    SpaceRemoval::remove_space(&store, space, None)
+        .await
+        .expect("deleted");
+
+    assert_eq!(
+        PolicyRepo::put_space_policies(
+            &store,
+            space,
+            &SpacePolicies::default(),
+            sam.id,
+            FixedClock.now(),
+        )
+        .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .put_report_meta(
+                ReportMeta {
+                    space,
+                    sealed: vec![1; 40],
+                    key_version: 1,
+                    revision: 1,
+                    updated_at: FixedClock.now(),
+                },
+                0,
+            )
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .put_request(ChangePasswordRequest {
+                id: uuid::Uuid::new_v4(),
+                space,
+                item: ItemId::random(),
+                requested_by: sam.id,
+                requested_at: FixedClock.now(),
+            })
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        SpaceRepo::queue_external(
+            &store,
+            PendingExternal {
+                id: uuid::Uuid::new_v4(),
+                space,
+                source: ExternalSource::Sso,
+                queued_at: FixedClock.now(),
+                requested_by: None,
+                via: "SSO group rule".to_owned(),
+                account: sam.id,
+                email: None,
+                change: PendingChange::AddMember {
+                    role: SpaceRole::Member,
+                    custom: CustomPermissions::NONE,
+                    grants: Vec::new(),
+                },
+            },
+        )
+        .await,
+        Err(StoreError::NotFound)
+    );
+
+    let policies = PolicyRepo::space_policies(&store, space)
+        .await
+        .expect("read");
+    assert_eq!(policies.updated_at, None);
+    assert_eq!(store.report_meta(space).await, Ok(None));
+    assert_eq!(store.count_requests(space).await, Ok(0));
 }

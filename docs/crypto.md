@@ -3473,6 +3473,28 @@ for the same account, with the same role and custom permissions, grants or permi
 A record that is not that change is `422` `pending-change-mismatch`. When it is appended the
 change is applied with the record and the entry is marked done in the same transaction.
 
+### Deleting a space
+
+A space is deleted for everyone, for good, with a chain or without one, and also while its keys
+wait to be replaced:
+
+```
+DELETE /kem/v1/spaces/{id}     a confirmed Owner (any of them): 204
+DELETE /admin/v1/spaces/{id}   a server admin, with a step-up token: 204
+```
+
+The Owner's request carries the body of the account deletion (`{"loginState", "finalization",
+"proof"}`), which proves who is asking again. Someone outside the space gets `404` and a member who
+is not a confirmed Owner `403`, before any proof is spent; on a space with a chain "confirmed" is
+what the chain says. The server checks it again in the transaction that deletes. No record is
+appended: the chain, its boxes and names and the pending changes are deleted with the space, with
+its members, collections, groups, grants, keys, policies, items and files. Members' own vaults are
+not touched. The event log records `space.delete`, or `admin.space.delete` for an admin's. The
+server that is the home of a federated space takes the request and queues the erasure for its
+replicas (`federation.md`, "Erasure reaches replicas"); a replica answers `409` `home-only`. The
+home answers `409` `home-change-waiting`, and deletes nothing, while a promotion another server
+signed waits for a server admin: the admin accepts or refuses it first.
+
 ### Limits
 
 Sizes of records, lists and chains are checked in step 0 of "Verification": beyond them is **too

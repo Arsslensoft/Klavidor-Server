@@ -10,12 +10,14 @@ use kemlock_app::dedup::TagStore;
 use kemlock_app::devices::ApprovalRepo;
 use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::passkeys::PasskeyRepo;
-use kemlock_app::ports::{DeviceRepo, ItemStore, RefreshToken, ServerInfo, TokenRepo, UserRepo};
+use kemlock_app::ports::{
+    DeviceRepo, ItemStore, RefreshToken, ServerInfo, StoreError, TokenRepo, UserRepo,
+};
 use kemlock_app::privacy::{AccountEraser, PrivacyLog};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::sends::SendRepo;
-use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
+use kemlock_app::spaces::{HOME_ELSEWHERE, HOME_UNSETTLED, SpaceChanges, SpaceRemoval, SpaceRepo};
 use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo, SsoSettings, SsoSettingsRepo};
 use kemlock_domain::sends::{SendId, SendKind, SendRecord};
 use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, Space, SpaceRole};
@@ -28,17 +30,19 @@ use kemlock_domain::{
 };
 use kemlock_federation::eventsync::{EventSync, LogEntry};
 use kemlock_federation::extra::{
-    AccountStanding, ErasureOutbox, FedAdminRepo, MemberApply, MemberStore, OfferWrite,
+    AccountStanding, BlobSync, ErasureOutbox, FedAdminRepo, MemberApply, MemberStore, OfferWrite,
     StoredOffer, VaultErased, VaultErasure, Withdrawal,
 };
 use kemlock_federation::forget::Forgetting as _;
 use kemlock_federation::home::VaultFederation;
 use kemlock_federation::members::{MemberAccount, MemberDevice, SignedOutDevice};
 use kemlock_federation::message::OfferState;
+use kemlock_federation::outbox::Withholding;
 use kemlock_federation::ports::{Peer, PeerRepo, PeerState, ReplicaStore, VaultRepo};
 use kemlock_federation::relay::{LearnedKey, OriginKeys};
 use kemlock_federation::sendsync::{SendApply, SendSync};
 use kemlock_store_sql::SqlStore;
+use std::collections::BTreeSet;
 use time::macros::datetime;
 
 async fn account_with_items(store: &SqlStore, name: &str, items: usize) -> (User, Vec<ItemId>) {
@@ -291,8 +295,9 @@ async fn a_replica_deletes_its_copy_of_an_erased_vault_and_the_copied_account() 
         .await
         .expect("a key");
 
-    let erased = VaultErasure::erase_vault(&store, vault)
+    let erased = VaultErasure::erase_vault(&store, vault, home)
         .await
+        .expect("an erasure")
         .expect("the copy is erased");
 
     assert_eq!(erased.items, 2);
@@ -331,7 +336,17 @@ async fn a_replica_never_erases_an_account_that_lives_on_it() {
     // refuses and deletes nothing: a peer that became the vault's home (an admin here accepted a
     // promotion) can't wipe a local user's items with an Erase.
     // The refusal is the one the replica turns into an answer the home takes as final.
-    let refused = VaultErasure::erase_vault(&store, Owner::User(ada.id)).await;
+    let peer = ServerId::random();
+    let me = ServerInfo::server_id(&store);
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::User(ada.id),
+            peer,
+            vec![me],
+        ))
+        .await
+        .expect("settings");
+    let refused = VaultErasure::erase_vault(&store, Owner::User(ada.id), peer).await;
     assert_eq!(refused, Err(kemlock_app::ports::StoreError::Duplicate));
 
     for item in &items {
@@ -428,8 +443,14 @@ async fn erasing_a_replica_vault_clears_its_event_log_tags_and_matching_switch()
         assert_eq!(rows_in(&url, table).await, 2, "{table} before");
     }
 
-    VaultErasure::erase_vault(&store, vault)
+    let me = ServerInfo::server_id(&store);
+    store
+        .put_vault(&VaultFederation::federated(vault, peer, vec![me]))
         .await
+        .expect("settings");
+    VaultErasure::erase_vault(&store, vault, peer)
+        .await
+        .expect("an erasure")
         .expect("the vault is erased");
 
     // Only the other vault's row is left in each table.
@@ -2638,4 +2659,287 @@ async fn allowing_a_kept_account_takes_away_the_ways_back_into_it() {
     );
     assert_eq!(held().await, (0, 0, false, 0));
     assert_eq!(asked().await, 0);
+}
+
+#[tokio::test]
+async fn deleting_a_federated_space_queues_the_erasure_for_its_replicas() {
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (ada, _) = account_with_items(&store, "ada", 0).await;
+    let space = space_homed_at(&store, me, ada.id).await;
+    let (first, second) = (ServerId::random(), ServerId::random());
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            me,
+            vec![first, second],
+        ))
+        .await
+        .expect("settings");
+
+    let removed = SpaceRemoval::remove_space(&store, space, None)
+        .await
+        .expect("deleted");
+
+    assert_eq!(removed.members, BTreeSet::from([ada.id]));
+    for peer in [first, second] {
+        let pending = store.pending_erasures(peer).await.expect("pending");
+        assert_eq!(pending.len(), 1, "{peer}");
+        assert_eq!(pending[0].vault, Owner::Space(space));
+    }
+    assert_eq!(store.get_vault(Owner::Space(space)).await, Ok(None));
+}
+
+#[tokio::test]
+async fn a_replica_told_that_a_space_was_erased_removes_the_space_itself() {
+    let store = memory().await;
+    let home = ServerId::random();
+    let (copy, space) = member_copy(&store, home).await;
+
+    let erased = VaultErasure::erase_vault(&store, Owner::Space(space), home)
+        .await
+        .expect("an erasure")
+        .expect("the copy is erased");
+
+    assert_eq!(erased.accounts, 1, "the copy was only here for the space");
+    assert_eq!(erased.members, vec![copy], "whose devices are told");
+    assert_eq!(SpaceRepo::load(&store, space).await, Ok(None));
+    assert_eq!(UserRepo::by_id(&store, copy).await, Ok(None));
+}
+
+/// A confirmed member of `space` beside those there.
+async fn add_to_space(store: &SqlStore, space: SpaceId, user: UserId) {
+    let now = datetime!(2026-06-01 12:00 UTC);
+    let mut member = Member::invited(
+        space,
+        user,
+        SpaceRole::Member,
+        CustomPermissions::NONE,
+        user,
+        now,
+    );
+    member.state = MemberState::Confirmed;
+    let mut changes = SpaceChanges::new(space);
+    changes.members.push(member);
+    SpaceRepo::apply(store, changes).await.expect("a member");
+}
+
+/// An account that is here as a copy of one of `home`'s, in no space yet.
+async fn copy_from(store: &SqlStore, home: ServerId) -> UserId {
+    let id = UserId::random();
+    assert_eq!(
+        store
+            .apply_member_account(
+                Owner::Space(SpaceId::random()),
+                home,
+                &copy_of(id, &unique_email("kim")),
+            )
+            .await,
+        Ok(MemberApply::Applied)
+    );
+    id
+}
+
+#[tokio::test]
+async fn erasing_a_space_at_a_replica_keeps_every_account_something_else_needs() {
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let home = ServerId::random();
+    // Only here for this space.
+    let (bare, space) = member_copy(&store, home).await;
+    // Lives on this server.
+    let (local, _) = account_with_items(&store, "lea", 0).await;
+    // Copies with something of their own here, or another reason to be here.
+    let saved = copy_from(&store, home).await;
+    put(&store, draft(ItemId::random(), Owner::User(saved), None, 1)).await;
+    let sent = copy_from(&store, home).await;
+    SendRepo::add_send(&store, &note(sent))
+        .await
+        .expect("a Send");
+    let elsewhere = copy_from(&store, home).await;
+    space_homed_at(&store, home, elsewhere).await;
+    let federated = copy_from(&store, home).await;
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::User(federated),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("settings");
+    let stay = [local.id, saved, sent, elsewhere, federated];
+    for user in stay {
+        add_to_space(&store, space, user).await;
+    }
+
+    let erased = VaultErasure::erase_vault(&store, Owner::Space(space), home)
+        .await
+        .expect("an erasure")
+        .expect("the copy is erased");
+
+    assert_eq!(erased.accounts, 1);
+    assert_eq!(erased.members.len(), 6);
+    assert_eq!(SpaceRepo::load(&store, space).await, Ok(None));
+    assert_eq!(UserRepo::by_id(&store, bare).await, Ok(None));
+    for user in stay {
+        let found = UserRepo::by_id(&store, user).await.expect("a read");
+        assert!(found.is_some(), "{user:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_erasure_from_a_server_that_is_no_longer_the_home_deletes_nothing() {
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let former = ServerId::random();
+    let (copy, space) = member_copy(&store, former).await;
+    let item = ItemId::random();
+    put(&store, draft(item, Owner::User(copy), None, 1)).await;
+
+    // A promotion here since the caller read the settings.
+    for vault in [Owner::Space(space), Owner::User(copy)] {
+        store
+            .put_vault(&VaultFederation::federated(vault, me, vec![former]))
+            .await
+            .expect("settings");
+        assert_eq!(
+            VaultErasure::erase_vault(&store, vault, former).await,
+            Ok(None)
+        );
+    }
+
+    assert!(
+        SpaceRepo::load(&store, space)
+            .await
+            .expect("loads")
+            .is_some()
+    );
+    assert!(
+        ItemStore::get(&store, item)
+            .await
+            .expect("a read")
+            .is_some()
+    );
+    assert!(
+        UserRepo::by_id(&store, copy)
+            .await
+            .expect("a read")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_space_is_not_deleted_while_its_home_is_elsewhere_or_in_question() {
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let other = ServerId::random();
+    let (ada, _) = account_with_items(&store, "ada", 0).await;
+    let space = space_homed_at(&store, me, ada.id).await;
+    let vault = Owner::Space(space);
+    let here = VaultFederation::federated(vault, me, vec![other]);
+
+    // A promotion the other server signed waits for an admin here.
+    let mut waiting = here.clone();
+    waiting.held_demotion = vec![vec![1, 2, 3]];
+    store.put_vault(&waiting).await.expect("settings");
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, None).await,
+        Err(StoreError::Backend(HOME_UNSETTLED.to_owned()))
+    );
+
+    // Accepted: the home is the other server.
+    store
+        .put_vault(&VaultFederation::federated(vault, other, vec![me]))
+        .await
+        .expect("settings");
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, None).await,
+        Err(StoreError::Backend(HOME_ELSEWHERE.to_owned()))
+    );
+    assert!(
+        SpaceRepo::load(&store, space)
+            .await
+            .expect("loads")
+            .is_some()
+    );
+    assert!(
+        store
+            .pending_erasures(other)
+            .await
+            .expect("pending")
+            .is_empty()
+    );
+
+    // Settled here: the deletion goes through.
+    store.put_vault(&here).await.expect("settings");
+    SpaceRemoval::remove_space(&store, space, None)
+        .await
+        .expect("deleted");
+    assert_eq!(
+        store.pending_erasures(other).await.expect("pending").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_space_takes_what_federation_kept_about_it_and_leaves_the_erasure_queued() {
+    let (store, dir) = common::file().await;
+    let url = common::file_url(&dir.path().join("kemlock.db"));
+    let me = ServerInfo::server_id(&store);
+    let peer = ServerId::random();
+    let (ada, _) = account_with_items(&store, "ada", 0).await;
+    let space = space_homed_at(&store, me, ada.id).await;
+    let other = space_homed_at(&store, me, ada.id).await;
+    for vault in [Owner::Space(space), Owner::Space(other)] {
+        store
+            .put_vault(&VaultFederation::federated(vault, me, vec![peer]))
+            .await
+            .expect("settings");
+        EventSync::store_peer_events(&store, peer, vault, &[log_entry(1)])
+            .await
+            .expect("an event is kept");
+        store
+            .put_offer(&StoredOffer {
+                vault,
+                home: peer,
+                epoch: 1,
+                replicas: vec![me],
+                state: OfferState::Declined,
+                received_at: 1_800_000_000,
+            })
+            .await
+            .expect("offer");
+        ReplicaStore::pin_revision_ranking(&store, vault)
+            .await
+            .expect("a pin");
+        BlobSync::set_blob_cursor(&store, peer, vault, [1; 16])
+            .await
+            .expect("a cursor");
+        Withholding::withhold(&store, peer, vault, &VersionVector::new(), 1)
+            .await
+            .expect("withheld");
+    }
+    const KEPT: [&str; 5] = [
+        "peer_events",
+        "vault_offers",
+        "vault_rank_pins",
+        "peer_blob_cursors",
+        "federation_withheld",
+    ];
+    for table in KEPT {
+        assert_eq!(rows_in(&url, table).await, 2, "{table} before");
+    }
+    assert_eq!(rows_in(&url, "federation_erasures").await, 0);
+
+    SpaceRemoval::remove_space(&store, space, None)
+        .await
+        .expect("deleted");
+
+    // Only the other space's row is left in each table.
+    for table in KEPT {
+        assert_eq!(rows_in(&url, table).await, 1, "{table} after");
+    }
+    let pending = store.pending_erasures(peer).await.expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].vault, Owner::Space(space));
 }

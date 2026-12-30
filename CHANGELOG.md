@@ -10,6 +10,12 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Added
+
+- An owner can delete a space from its page in the web vault, after typing its name and proving who they
+  are. A server admin can delete one in the admin console, under Users & spaces. It goes for everyone in
+  it, and the servers it is replicated to are told to delete their copy.
+
 ### Changed
 
 - The parts taken from Vaultwarden (how an emailed code is kept, and the words of the storage limit
@@ -30,6 +36,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 - The code that confirms a change or a new address is sealed for its own account, so a copy put in another
   account's row does not open there.
 - `KEMLOCK_EMAIL_ATTEMPTS_LIMIT=0` counts as 1. With 0, some right codes were refused.
+- A server that held a copy of a space deleted at its home kept the space's name, members and collections,
+  and removed only its items. It now removes all of it.
 
 ## [0.7.1] - 2026-12-30
 

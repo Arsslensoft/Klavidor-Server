@@ -26635,6 +26635,71 @@
       }
     },
     "/kem/v1/spaces/{id}": {
+      "delete": {
+        "operationId": "doc_delete_space",
+        "parameters": [
+          {
+            "description": "A UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EraseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The space is deleted for everyone, for good: its items, files, collections, groups, grants and members"
+          },
+          "400": {
+            "description": "The login state was used before, or isn't well formed; the password or the fresh proof is missing (a wrong or used one answers `403 proof-refused`); or `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes"
+          },
+          "401": {
+            "description": "Wrong password, or not signed in"
+          },
+          "403": {
+            "description": "Only a confirmed Owner of the space deletes it"
+          },
+          "404": {
+            "description": "No such space, or the caller isn't in it"
+          },
+          "409": {
+            "description": "This server holds a replica of the space: delete it at its home server (`home-only`); or another server asks to be its home and a server admin has to settle that first (`home-change-waiting`)"
+          },
+          "429": {
+            "description": "Too many wrong passwords"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Something went wrong on the server"
+          }
+        },
+        "security": [
+          {
+            "dpop": []
+          }
+        ],
+        "tags": [
+          "spaces"
+        ]
+      },
       "get": {
         "operationId": "doc_get_space",
         "parameters": [

@@ -11,20 +11,21 @@ use kemlock_app::spaces::{
     AcceptInvitation, AppendOutcome, ApplyGroupRules, BundleFingerprints, ChainAppend, ChainHead,
     ChangeRole, ConfirmInput, ConfirmMember, ConfirmationFacts, CreateCollection,
     CreateCollectionInput, CreateGroup, CreateGroupInput, CreateSpace, CreateSpaceInput,
-    DeleteCollection, DeleteGroup, EditCollection, EditGroup, GetSpace, GrantAccess, InviteInput,
-    InviteMember, KeyBoxFacts, KeyBoxVerifier, KeyReplacement, ListMembers, ListSpaces,
-    NewCollection, Offboard, PendingExternal, PutSpaceBatch, PutSpaceItem, RecoveryBox,
-    ReplaceKeys, ResealKeys, RevokeGrant, SPACE_CHANGED, SealedCollectionKey, SealedSpaceKey,
-    SpaceChainRepo, SpaceChanges, SpaceFacts, SpaceItemInfo, SpaceRecoveryRepo, SpaceRepo,
-    SpacesError, StoredRecord, StoredSeal, SyncOwners,
+    DeleteCollection, DeleteGroup, DeletedSpace, EditCollection, EditGroup, GetSpace, GrantAccess,
+    InviteInput, InviteMember, KeyBoxFacts, KeyBoxVerifier, KeyReplacement, ListMembers,
+    ListSpaces, NOT_AN_OWNER, NewCollection, Offboard, PendingExternal, PutSpaceBatch,
+    PutSpaceItem, RecoveryBox, ReplaceKeys, ResealKeys, RevokeGrant, SPACE_CHANGED,
+    SealedCollectionKey, SealedSpaceKey, SpaceChainRepo, SpaceChanges, SpaceFacts, SpaceItemInfo,
+    SpaceRecoveryRepo, SpaceRemoval, SpaceRepo, SpacesError, StoredRecord, StoredSeal, SyncOwners,
 };
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee,
-    Group, GroupId, KeyCopy, Member, SEALED_KEY_LEN, Space, SpaceError, SpaceRole, SpaceState,
+    Group, GroupId, KeyCopy, Member, MemberState, SEALED_KEY_LEN, Space, SpaceError, SpaceRole,
+    SpaceState,
 };
 use kemlock_domain::{
-    Item, ItemDraft, ItemFormat, ItemId, ItemKind, ItemWrite, Owner, Revision, Sealed, SpaceId,
-    UserId, VersionVector,
+    BlobId, Item, ItemDraft, ItemFormat, ItemId, ItemKind, ItemWrite, Owner, Revision, Sealed,
+    SpaceId, UserId, VersionVector,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -49,6 +50,8 @@ struct Inner {
     manifest_counters: BTreeMap<SpaceId, u64>,
     /// What `chain_usage` answers, when a test sets it, in place of counting the chain.
     usage: Option<kemlock_app::spaces::ChainUsage>,
+    /// The files of a space's items, as a test says: what deleting the space leaves to delete.
+    blobs: BTreeMap<SpaceId, Vec<BlobId>>,
 }
 
 /// `SpaceRepo` over maps. Items live in `I`, the item store of the test's world, so a space item
@@ -196,6 +199,11 @@ impl<I> FakeSpaces<I> {
         self.lock().usage = Some(usage);
     }
 
+    /// Says which files `space`'s items hold.
+    pub(crate) fn set_blobs(&self, space: SpaceId, blobs: Vec<BlobId>) {
+        self.lock().blobs.insert(space, blobs);
+    }
+
     /// Sets the policies the join check of the use cases reads for `space`.
     pub(crate) fn set_policies(
         &self,
@@ -276,6 +284,58 @@ impl<I> FakeSpaces<I> {
 
     pub(crate) fn member(&self, space: SpaceId, user: UserId) -> Option<Member> {
         self.lock().members.get(&(space, user)).cloned()
+    }
+}
+
+impl<I: ItemStore> SpaceRemoval for FakeSpaces<I> {
+    async fn remove_space(
+        &self,
+        space: SpaceId,
+        as_owner: Option<UserId>,
+    ) -> Result<DeletedSpace, StoreError> {
+        let chained = self.chain_confirmed_members(space).await?;
+        let mut g = self.lock();
+        if !g.spaces.contains_key(&space) {
+            return Err(StoreError::NotFound);
+        }
+        if let Some(user) = as_owner {
+            let row_says = g
+                .members
+                .get(&(space, user))
+                .is_some_and(|m| m.is_confirmed() && m.role == SpaceRole::Owner);
+            if !row_says || chained.is_some_and(|confirmed| !confirmed.contains(&user)) {
+                return Err(StoreError::Backend(NOT_AN_OWNER.to_owned()));
+            }
+        }
+        let members = g
+            .members
+            .values()
+            .filter(|m| m.space == space && m.state != MemberState::Revoked)
+            .map(|m| m.user)
+            .collect();
+        let collections: BTreeSet<CollectionId> = g
+            .collections
+            .values()
+            .filter(|c| c.space == space)
+            .map(|c| c.id)
+            .collect();
+        g.grants.retain(|x| !collections.contains(&x.collection));
+        g.copies.retain(|(c, _), _| !collections.contains(c));
+        g.item_collections.retain(|_, c| !collections.contains(c));
+        g.collections.retain(|_, c| c.space != space);
+        g.groups.retain(|_, x| x.space != space);
+        g.members.retain(|(s, _), _| *s != space);
+        g.spaces.remove(&space);
+        g.require_sso.remove(&space);
+        g.chains.remove(&space);
+        g.chain_seals.retain(|(s, _)| *s != space);
+        g.recovery.retain(|(s, _), _| *s != space);
+        g.policies.remove(&space);
+        g.manifest_counters.remove(&space);
+        Ok(DeletedSpace {
+            members,
+            blobs: g.blobs.remove(&space).unwrap_or_default(),
+        })
     }
 }
 

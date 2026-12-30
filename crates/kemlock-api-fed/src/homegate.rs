@@ -4,15 +4,17 @@
 //! (`docs/federation.md`, "Home epochs, promotion and the fence"). [`home_gate`] is a middleware for
 //! the merged router. For a write to `/kem/v1/spaces/{id}/{members, collections, groups, grants,
 //! key-replacement, reseal, policies, chain, report-meta}`, to `/kem/v1/spaces/{id}/items/{item}/
-//! change-password-request`, or to the admin console's `/admin/v1/spaces/{id}/owner`, of a space
-//! this server federates:
+//! change-password-request`, or to the admin console's `/admin/v1/spaces/{id}/owner`, or a `DELETE`
+//! of a whole space (`/kem/v1/spaces/{id}`, `/admin/v1/spaces/{id}`), of a space this server
+//! federates:
 //!
 //! - at a server that is **not** the home (a replica, or an old home that was promoted over) the
 //!   write is refused with `409` and the home's address, in the problem body and in the
 //!   `X-Kemlock-Home` header, so the device can send it there;
 //! - at the home the write goes through, and when it succeeded the home makes the home records for
 //!   what changed (members, roles, groups, collections, key copies, policies) and tells its
-//!   replicas, so they follow at once instead of at their next visit.
+//!   replicas, so they follow at once instead of at their next visit. A deleted space has no
+//!   records left to make: its replicas are only told, so the queued erasure goes out soon.
 //!
 //! Two reads are home-only too: `GET /kem/v1/spaces/{id}/report-meta` and `.../change-password-requests`.
 //! Nothing replicates the sealed report data or the change-password requests, so a replica has none
@@ -144,6 +146,8 @@ fn changes_records(method: &Method, path: &str) -> bool {
 pub enum HomeTarget {
     /// The space it writes.
     Space(SpaceId),
+    /// The space it deletes whole.
+    SpaceDeletion(SpaceId),
     /// An owner whose `signed-writes` requirement it changes (`PUT`/`DELETE /kem/v1/owners/{owner}/signed-writes`).
     SignedWrites(Owner),
     /// A request for the home-only part of a vault whose id this middleware can't read: it is
@@ -189,7 +193,8 @@ fn decode_segment(segment: &str) -> Option<String> {
 }
 
 /// What a request writes home-only state of, if it is such a write: `/kem/v1/spaces/{id}/…`,
-/// `/kem/v1/owners/{owner}/signed-writes`, and the admin console's `/admin/v1/spaces/{id}/owner`.
+/// `/kem/v1/owners/{owner}/signed-writes`, the admin console's `/admin/v1/spaces/{id}/owner`, and a
+/// `DELETE` of `/kem/v1/spaces/{id}` or `/admin/v1/spaces/{id}`.
 /// The router matches the literal parts of a path as they came and decodes its parameters, so
 /// ids are decoded here too: `%30` is `0` to the handler.
 pub fn home_only_target(method: &Method, path: &str) -> Option<HomeTarget> {
@@ -207,6 +212,11 @@ pub fn home_only_target(method: &Method, path: &str) -> Option<HomeTarget> {
                 .map_or(HomeTarget::Malformed, HomeTarget::SignedWrites),
         );
     }
+    if *method == Method::DELETE
+        && let ["", "kem" | "admin", "v1", "spaces", id] = segments.as_slice()
+    {
+        return Some(space_target(id, HomeTarget::SpaceDeletion));
+    }
     let id = match segments.as_slice() {
         ["", "kem", "v1", "spaces", id, section, ..] if HOME_ONLY.contains(section) => id,
         // A manager's ask that an item's password be changed is kept at the home too.
@@ -223,11 +233,14 @@ pub fn home_only_target(method: &Method, path: &str) -> Option<HomeTarget> {
         ["", "admin", "v1", "spaces", id, "owner", ..] => id,
         _ => return None,
     };
-    Some(
-        decode_segment(id)
-            .and_then(|id| uuid::Uuid::parse_str(&id).ok())
-            .map_or(HomeTarget::Malformed, |id| HomeTarget::Space(SpaceId(id))),
-    )
+    Some(space_target(id, HomeTarget::Space))
+}
+
+/// `target` of the space the path segment `id` names, or `Malformed` when it can't be read.
+fn space_target(id: &str, target: fn(SpaceId) -> HomeTarget) -> HomeTarget {
+    decode_segment(id)
+        .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+        .map_or(HomeTarget::Malformed, |id| target(SpaceId(id)))
 }
 
 /// The space a read of home-only data is about: `GET` or `HEAD` of `/kem/v1/spaces/{id}/report-meta`
@@ -332,16 +345,27 @@ pub async fn home_gate<S: FedStore + 'static>(
     response
 }
 
+/// What the home publishes after a write of its own went through.
+enum Publish {
+    /// The members and records of a space.
+    Space,
+    /// An owner's signed-writes flag.
+    SignedWrites,
+    /// Nothing: the space is gone, and its erasure is already queued for the replicas.
+    Nothing,
+}
+
 /// Refuses a home-only request at a server that isn't the home.
 async fn fence<S: FedStore + 'static>(gate: HomeGate<S>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let admin_route = path.starts_with("/admin/");
-    let (vault, read, signed_writes) = match home_only_target(request.method(), path) {
+    let (vault, read, publish) = match home_only_target(request.method(), path) {
         Some(HomeTarget::Malformed) => return malformed(),
-        Some(HomeTarget::Space(space)) => (Owner::Space(space), false, false),
-        Some(HomeTarget::SignedWrites(owner)) => (owner, false, true),
+        Some(HomeTarget::Space(space)) => (Owner::Space(space), false, Publish::Space),
+        Some(HomeTarget::SpaceDeletion(space)) => (Owner::Space(space), false, Publish::Nothing),
+        Some(HomeTarget::SignedWrites(owner)) => (owner, false, Publish::SignedWrites),
         None => match home_only_read_target(request.method(), path) {
-            Some(space) => (Owner::Space(space), true, false),
+            Some(space) => (Owner::Space(space), true, Publish::Nothing),
             None => return next.run(request).await,
         },
     };
@@ -373,17 +397,21 @@ async fn fence<S: FedStore + 'static>(gate: HomeGate<S>, request: Request, next:
     }
     let response = next.run(request).await;
     if response.status().is_success() {
-        if signed_writes {
-            if let Err(e) = gate.replica.publish_signed_writes(vault).await {
-                tracing::warn!(error = %e, "an owner's signed-writes flag could not be published");
+        match publish {
+            Publish::SignedWrites => {
+                if let Err(e) = gate.replica.publish_signed_writes(vault).await {
+                    tracing::warn!(error = %e, "an owner's signed-writes flag could not be published");
+                }
             }
-        } else {
-            if let Err(e) = gate.replica.publish_members(vault).await {
-                tracing::warn!(error = %e, "the member accounts of a space could not be published");
+            Publish::Space => {
+                if let Err(e) = gate.replica.publish_members(vault).await {
+                    tracing::warn!(error = %e, "the member accounts of a space could not be published");
+                }
+                if let Err(e) = gate.replica.publish_space_state(vault).await {
+                    tracing::warn!(error = %e, "a space's home records could not be published");
+                }
             }
-            if let Err(e) = gate.replica.publish_space_state(vault).await {
-                tracing::warn!(error = %e, "a space's home records could not be published");
-            }
+            Publish::Nothing => {}
         }
         for peer in &settings.replicas {
             (gate.changed)(*peer);
@@ -398,7 +426,7 @@ mod tests {
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::middleware::from_fn_with_state;
-    use axum::routing::{get, post};
+    use axum::routing::{delete, get, post};
     use kemlock_federation::memory::MemoryStore;
     use kemlock_federation::ports::VaultRepo;
     use kemlock_federation::testing::{identity, space_snapshot};
@@ -546,6 +574,76 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_whole_space_is_a_home_only_write() {
+        let id = uuid::Uuid::new_v4();
+        let deletion = Some(HomeTarget::SpaceDeletion(SpaceId(id)));
+        for path in [
+            format!("/kem/v1/spaces/{id}"),
+            format!("/admin/v1/spaces/{id}"),
+        ] {
+            assert_eq!(home_only_target(&Method::DELETE, &path), deletion, "{path}");
+            for method in [Method::GET, Method::POST, Method::PUT] {
+                assert_eq!(home_only_target(&method, &path), None, "{method} {path}");
+            }
+        }
+        // An id that can't be read is refused, not passed.
+        assert_eq!(
+            home_only_target(&Method::DELETE, "/kem/v1/spaces/nope"),
+            Some(HomeTarget::Malformed)
+        );
+        // Deleting something in a space is not deleting the space.
+        assert_eq!(
+            home_only_target(&Method::DELETE, &format!("/kem/v1/spaces/{id}/items/{id}")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_space_is_refused_at_a_replica_and_the_home_only_tells_its_replicas() {
+        let home = server(7);
+        let replica = server(8);
+        let now = unix_now();
+        home.pin_peer(&replica.identity().descriptor, now)
+            .await
+            .expect("pin");
+        replica
+            .pin_peer(&home.identity().descriptor, now)
+            .await
+            .expect("pin");
+        let space = SpaceId::random();
+        let vault = Owner::Space(space);
+        home.federate(vault, vec![replica.server_id()])
+            .await
+            .expect("federate");
+        replica
+            .accept_vault(vault, home.server_id(), vec![replica.server_id()])
+            .await
+            .expect("accept");
+        home.store().set_space_snapshot(space_snapshot(space));
+        let path = format!("/kem/v1/spaces/{}", space.0);
+
+        let told_replica = Arc::new(Mutex::new(Vec::new()));
+        let at_replica = app(&replica, &told_replica);
+        let (status, _, body) = send(&at_replica, "DELETE", &path).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(told_replica.lock().expect("lock").is_empty());
+
+        let told_home = Arc::new(Mutex::new(Vec::new()));
+        let at_home = app(&home, &told_home);
+        let (status, _, _) = send(&at_home, "DELETE", &path).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            home.store()
+                .home_records(vault, 0, 100)
+                .await
+                .expect("records")
+                .is_empty(),
+            "nothing is published of a space that is gone"
+        );
+        assert_eq!(*told_home.lock().expect("lock"), vec![replica.server_id()]);
+    }
+
+    #[test]
     fn the_space_id_is_read_as_the_router_hands_it_to_the_handler() {
         let id = uuid::Uuid::new_v4();
         let space = Some(HomeTarget::Space(SpaceId(id)));
@@ -582,6 +680,10 @@ mod tests {
             Arc::new(move |peer| told.lock().expect("lock").push(peer)),
         );
         Router::new()
+            .route(
+                "/kem/v1/spaces/{id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
             .route(
                 "/kem/v1/spaces/{id}/members",
                 post(|| async { "ok" }).get(|| async { "list" }),

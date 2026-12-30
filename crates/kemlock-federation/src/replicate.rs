@@ -455,7 +455,7 @@ impl<S: FedStore> Replica<S> {
     }
 
     /// Says that something of `vault` arrived from a peer.
-    fn arrived(&self, vault: Owner) {
+    pub(crate) fn arrived(&self, vault: Owner) {
         if let Some(told) = &self.on_arrival {
             told(vault);
         }

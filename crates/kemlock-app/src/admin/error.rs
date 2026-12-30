@@ -38,6 +38,12 @@ pub enum AdminError {
     /// Allowing the kept account would leave it with no way to sign in.
     #[error("nobody could sign in to this account")]
     NoWayIn,
+    /// Another server is the home of the space: it is deleted there.
+    #[error("the space's home is another server")]
+    HomeElsewhere,
+    /// A change of the space's home waits for a server admin's decision.
+    #[error("a change of the space's home waits for a server admin")]
+    HomeUnsettled,
     #[error(transparent)]
     App(AppError),
 }
@@ -72,6 +78,8 @@ impl From<SpacesError> for AdminError {
             SpacesError::Rule(SpaceError::LastOwner) => {
                 AdminError::State("a space needs at least one confirmed owner")
             }
+            SpacesError::HomeElsewhere => AdminError::HomeElsewhere,
+            SpacesError::HomeUnsettled => AdminError::HomeUnsettled,
             other => AdminError::from(AppError::from(other)),
         }
     }

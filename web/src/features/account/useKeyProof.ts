@@ -16,16 +16,16 @@ const passkeysApi = createPasskeysApi(api);
  * can not or the account has none: the screens then offer the code only. A failure (a cancelled
  * touch, a refused answer) lands in `run`'s error, and the person may try again or type a code.
  */
-export function useKeyProof(run: ReturnType<typeof useRun>['run']): KeyProof | undefined {
+export function useKeyProof(run: ReturnType<typeof useRun>['run'], enabled = true): KeyProof | undefined {
   const keys = useQuery({
     queryKey: ['security', 'security-keys'],
     queryFn: () => stepsApi.securityKeys().then((r) => r.keys),
-    enabled: passkeysAvailable(),
+    enabled: enabled && passkeysAvailable(),
   });
   const passkeys = useQuery({
     queryKey: ['security', 'passkeys'],
     queryFn: () => passkeysApi.list(),
-    enabled: passkeysAvailable(),
+    enabled: enabled && passkeysAvailable(),
   });
   const has = (keys.data?.length ?? 0) > 0 || (passkeys.data?.length ?? 0) > 0;
   if (!passkeysAvailable() || !has) return undefined;

@@ -1,6 +1,7 @@
-import { cleanup, screen, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api/errors';
 import { renderWithIntl } from '@/test/render';
 import { ADMIN_OVERVIEW, NOW, SPACES, USERS, invite } from './fixtures';
 import { AttentionCard, attentionFrom, federationAttention } from './Overview';
@@ -13,6 +14,7 @@ function view(props: Partial<UsersViewProps> = {}) {
     onInviteAction: vi.fn(),
     onAction: vi.fn(),
     onChangeOwner: vi.fn(),
+    onDeleteSpace: vi.fn(),
   };
   renderWithIntl(
     <UsersView
@@ -352,6 +354,43 @@ describe('UsersView, a change of owner on a chained space', () => {
   it('shows no such notice by default', () => {
     view();
     expect(screen.queryByText(/is queued/)).not.toBeInTheDocument();
+  });
+});
+
+describe('UsersView, deleting a space', () => {
+  const ask = () => userEvent.setup().click(screen.getByRole('button', { name: 'Delete s1aaaaaa' }));
+
+  it('says who and how much it holds, and waits for the start of its id', async () => {
+    const { onDeleteSpace } = view();
+    const user = userEvent.setup();
+    await ask();
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Owners: sam@example.co')).toBeInTheDocument();
+    expect(within(dialog).getByText('6 members, 100 items')).toBeInTheDocument();
+    const confirm = within(dialog).getByRole('button', { name: 'Delete the space for good' });
+    await user.type(within(dialog).getByLabelText('Type s1aaaaaa to confirm'), 's1aaaaa');
+    expect(confirm).toBeDisabled();
+    await user.type(within(dialog).getByLabelText('Type s1aaaaaa to confirm'), 'a');
+    await user.click(confirm);
+    expect(onDeleteSpace).toHaveBeenCalledWith(SPACES[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('keeps what was typed when it fails, and says why', async () => {
+    const error = new ApiError(409, { type: 'urn:kemlock:problem:home-only', title: 'home only', status: 409 });
+    view({ onDeleteSpace: vi.fn().mockResolvedValue(false), error });
+    const user = userEvent.setup();
+    await ask();
+    const dialog = screen.getByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Type s1aaaaaa to confirm'), 's1aaaaaa');
+    await user.click(within(dialog).getByRole('button', { name: 'Delete the space for good' }));
+    expect(within(dialog).getByLabelText('Type s1aaaaaa to confirm')).toHaveValue('s1aaaaaa');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Only the home server can make this change.');
+  });
+
+  it('says which space was deleted', () => {
+    view({ deletedSpace: 's1aaaaaaaa' });
+    expect(screen.getByText('Space s1aaaaaa was deleted.')).toBeInTheDocument();
   });
 });
 

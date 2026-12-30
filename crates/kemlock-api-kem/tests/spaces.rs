@@ -13,18 +13,26 @@ mod space_fakes;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{App, Client, Reply, Req, Session, b64, register_and_sign_in_with};
-use kemlock_api_kem::spaces_router;
+use common::{
+    App, Client, PASSWORD, Reply, Req, Session, b64, register_and_sign_in_with, totp_now, unb64,
+};
 use kemlock_api_kem::testing::DpopSigner;
+use kemlock_api_kem::{space_delete_router, spaces_router};
 use kemlock_app::Actor;
 use kemlock_app::federation_view::{
     BoxFut, FederationView, MergedVersion, Resolution, SharedView, SiblingSet, VaultServers,
 };
 use kemlock_app::notices::{BoxFuture, InvitationNotice, Notice, Outbox, SignInHint};
-use kemlock_app::ports::StoreError;
+use kemlock_app::ports::{
+    Clock, DeviceRepo, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo,
+};
+use kemlock_app::privacy::ErasureFiles;
+use kemlock_app::sealed::PURPOSE_TOTP;
 use kemlock_app::spaces::{
     CreateSpace, CreateSpaceInput, KeyBoxFacts, KeyBoxVerifier, NewCollection, SpacesError,
 };
+use kemlock_app::sso::SsoSession;
+use kemlock_domain::BlobId;
 use kemlock_domain::DeviceId;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
@@ -51,6 +59,16 @@ impl KeyBoxVerifier for FirstKeys {
         _signature: &[u8],
     ) -> Result<u32, SpacesError> {
         Ok(1)
+    }
+}
+
+/// A file storage with nothing in it, for the deletion of a space.
+#[derive(Clone)]
+struct NoFiles;
+
+impl ErasureFiles for NoFiles {
+    async fn delete_blob(&self, _blob: BlobId) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 
@@ -128,7 +146,12 @@ impl Rig {
         let spaces = FakeSpaces::new(app.store.clone());
         let router = app
             .router_with(spaces.clone())
-            .merge(spaces_router(app.api.clone(), spaces.clone()));
+            .merge(spaces_router(app.api.clone(), spaces.clone()))
+            .merge(space_delete_router(
+                app.api.clone(),
+                spaces.clone(),
+                NoFiles,
+            ));
         Rig {
             app,
             router,
@@ -1121,6 +1144,7 @@ async fn the_spaces_openapi_names_every_route() {
         ("/kem/v1/spaces", "get"),
         ("/kem/v1/spaces", "post"),
         ("/kem/v1/spaces/{id}", "get"),
+        ("/kem/v1/spaces/{id}", "delete"),
         ("/kem/v1/spaces/{id}/members", "get"),
         ("/kem/v1/spaces/{id}/members", "post"),
         ("/kem/v1/spaces/{id}/members/{user}/accept", "post"),
@@ -2749,4 +2773,205 @@ async fn an_answers_siblings_keep_within_what_the_apps_read() {
     let (listed, length) = listed_beside(&sam).await;
     assert_eq!(listed, Vec::<u128>::new());
     assert!(length < APPS_READ, "{length}");
+}
+
+// ---- deleting a space ----
+
+/// The account deletion's body for `person`: the two OPAQUE messages of a fresh login with
+/// their password.
+async fn reauth_body(person: &Person) -> Value {
+    let (state, request) =
+        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("client login start");
+    let started = person
+        .client
+        .post(
+            "/kem/v1/auth/opaque/start",
+            json!({"email": person.email, "request": b64(&request)}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (finalization, _session_key, _export_key) =
+        kemlock_crypto::opaque::client_login_finish(state, &PASSWORD, &response)
+            .expect("client login finish");
+    json!({
+        "loginState": started["loginState"],
+        "finalization": b64(&finalization),
+    })
+}
+
+#[tokio::test]
+async fn an_owner_deletes_a_space_after_re_authenticating() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let (space, collection) = make_space(&sam).await;
+    join(&sam, &ana, space, collection).await;
+    let uri = format!("/kem/v1/spaces/{space}");
+    let body = reauth_body(&sam).await;
+
+    let done = sam.call("DELETE", &uri, Some(body.clone())).await;
+
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+    assert!(done.header("dpop-nonce").is_some(), "the nonce rides along");
+    for person in [&sam, &ana] {
+        assert_eq!(person.get(&uri).await.status, StatusCode::NOT_FOUND);
+    }
+    let again = sam.call("DELETE", &uri, Some(body)).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{:?}", again.json());
+}
+
+#[tokio::test]
+async fn a_space_is_deleted_by_its_owner_alone() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let lee = rig.person("lee@example.org").await;
+    let zed = rig.person("zed@example.org").await;
+    let (space, collection) = make_space(&sam).await;
+    join(&sam, &ana, space, collection).await;
+    join(&sam, &lee, space, collection).await;
+    assert_eq!(ana_as_admin(&sam, space, ana.id).await, StatusCode::OK);
+    let uri = format!("/kem/v1/spaces/{space}");
+
+    // An admin and a member, refused before anything is asked of them.
+    for person in [&ana, &lee] {
+        let refused = person.call("DELETE", &uri, Some(json!({}))).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{:?}",
+            refused.json()
+        );
+    }
+    // Someone outside learns nothing of it.
+    let outside = zed.call("DELETE", &uri, Some(json!({}))).await;
+    assert_eq!(
+        outside.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        outside.json()
+    );
+    assert_eq!(sam.get(&uri).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_access_token_alone_deletes_no_space() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    let uri = format!("/kem/v1/spaces/{space}");
+
+    let missing = sam.call("DELETE", &uri, Some(json!({}))).await;
+    assert_eq!(
+        missing.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        missing.json()
+    );
+
+    let body = reauth_body(&sam).await;
+    let wrong = sam
+        .call(
+            "DELETE",
+            &uri,
+            Some(json!({
+                "loginState": body["loginState"],
+                "finalization": b64(&[9u8; 64]),
+            })),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.json());
+
+    assert_eq!(sam.get(&uri).await.status, StatusCode::OK, "still there");
+}
+
+#[tokio::test]
+async fn with_a_second_step_on_the_password_alone_deletes_no_space() {
+    const SECRET: &[u8] = b"12345678901234567890";
+    const SECRET_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    let uri = format!("/kem/v1/spaces/{space}");
+    TwoFactorRepo::put(
+        &rig.app.store,
+        &TwoFactor {
+            user: sam.id,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: rig.app.crypto.seal(PURPOSE_TOTP, SECRET),
+            enabled: true,
+            created_at: rig.app.clock.now(),
+        },
+    )
+    .await
+    .expect("the second step is stored");
+
+    let missing = sam
+        .call("DELETE", &uri, Some(reauth_body(&sam).await))
+        .await;
+    assert_eq!(
+        missing.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        missing.json()
+    );
+    let mut body = reauth_body(&sam).await;
+    body["proof"] = json!("000000");
+    let wrong = sam.call("DELETE", &uri, Some(body)).await;
+    // `403 proof-refused`, or `400` for a client that doesn't name that answer.
+    assert!(
+        matches!(
+            wrong.status,
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ),
+        "{:?}",
+        wrong.json()
+    );
+    assert_eq!(sam.get(&uri).await.status, StatusCode::OK, "still there");
+
+    let mut body = reauth_body(&sam).await;
+    body["proof"] = json!(totp_now(&rig.app, SECRET_BASE32));
+    let done = sam.call("DELETE", &uri, Some(body)).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+}
+
+#[tokio::test]
+async fn an_owner_with_no_password_deletes_a_space_after_a_fresh_single_sign_on() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let (space, _) = make_space(&sam).await;
+    let uri = format!("/kem/v1/spaces/{space}");
+    // An account single sign-on made: no master password, and no passkey.
+    let mut account = rig.app.store.user(sam.id).expect("the account");
+    account.opaque_record = None;
+    account.wrapped_root_key = Vec::new();
+    rig.app.store.put_user(account);
+
+    let refused = sam.call("DELETE", &uri, Some(json!({}))).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.problem(), "sign-in-again");
+    assert_eq!(sam.get(&uri).await.status, StatusCode::OK, "still there");
+
+    DeviceRepo::record_sso_session(
+        &rig.app.store,
+        &SsoSession {
+            device: rig.app.store.devices_of(sam.id)[0].id,
+            user: sam.id,
+            issuer: "https://idp.example".to_owned(),
+            subject: "sam".to_owned(),
+            session_id: None,
+            started_at: rig.app.clock.now(),
+        },
+    )
+    .await
+    .expect("recorded");
+    let done = sam.call("DELETE", &uri, Some(json!({}))).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
 }

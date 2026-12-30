@@ -14,8 +14,12 @@ use kemlock_api_admin::{AdminRuntime, admin_router};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::admin::{AdminError, FnEnv, PasskeyStepUp, PushRelayControl};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
-use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
-use kemlock_domain::{Role, SpaceId, UserId};
+use kemlock_app::ports::{
+    Clock, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo,
+};
+use kemlock_app::privacy::ErasureFiles;
+use kemlock_app::spaces::DeleteSpace;
+use kemlock_domain::{BlobId, Role, SpaceId, UserId};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -24,6 +28,15 @@ use std::sync::{Arc, Mutex};
 use time::Duration;
 
 pub(crate) const TOTP_SECRET: [u8; 20] = *b"12345678901234567890";
+
+/// A file storage with nothing in it, for the deletion of a space.
+struct NoFiles;
+
+impl ErasureFiles for NoFiles {
+    async fn delete_blob(&self, _blob: BlobId) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
 
 pub(crate) struct Rig {
     pub(crate) app: App,
@@ -110,6 +123,12 @@ impl Rig {
         )
         .with_passkeys(Arc::new(stepper))
         .with_account_erasure(Arc::new(admin.clone()))
+        .with_space_erasure(Arc::new(DeleteSpace {
+            spaces: spaces.clone(),
+            files: NoFiles,
+            events: app.store.clone(),
+            clock: app.clock.clone(),
+        }))
         .on_settings_saved(move || {
             saved.fetch_add(1, Ordering::SeqCst);
         })

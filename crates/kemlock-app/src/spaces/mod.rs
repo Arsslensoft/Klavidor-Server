@@ -13,6 +13,7 @@
 //!   allows.
 //! - [`CreateCollection`], [`EditCollection`], [`DeleteCollection`], [`CreateGroup`],
 //!   [`EditGroup`], [`DeleteGroup`], [`GrantAccess`], [`RevokeGrant`] shape who sees what.
+//! - [`DeleteSpace`] removes a space for good, for one of its Owners or for a server admin.
 //! - [`ReplaceKeys`] lands the key replacement that offboarding requires, as one transaction.
 //! - [`ResealKeys`] seals the keys of a space with no chain again, signed, so it has no boxes from
 //!   before keys were signed.
@@ -38,6 +39,7 @@ pub mod change_password;
 pub mod collections;
 pub mod confirm;
 pub mod create;
+pub mod delete;
 pub mod error;
 pub mod facts;
 pub mod grants;
@@ -79,6 +81,7 @@ pub use collections::{
 };
 pub use confirm::{ConfirmInput, ConfirmMember};
 pub use create::{CreateSpace, CreateSpaceInput, NewCollection};
+pub use delete::{DeleteSpace, DeletedSpace, SpaceErasure, SpaceRemoval};
 pub use error::SpacesError;
 pub use facts::SpaceFacts;
 pub use grants::{GrantAccess, RevokeGrant};
@@ -88,8 +91,9 @@ pub use key_boxes::{KeyBoxFacts, KeyBoxKey, KeyBoxVerifier};
 pub use lookup::{AccountLookup, LookupAccount};
 pub use members::{ChangeRole, Exposure, Offboard, Offboarded};
 pub use ports::{
-    BundleFingerprints, COLLECTION_HOLDS_ITEMS, ConfirmationFacts, KeyReplacement, MEMBER_CHANGED,
-    OWNER_REQUIRED, SPACE_CHANGED, SpaceChanges, SpaceItemInfo, SpaceRepo,
+    BundleFingerprints, COLLECTION_HOLDS_ITEMS, ConfirmationFacts, HOME_ELSEWHERE, HOME_UNSETTLED,
+    KeyReplacement, MEMBER_CHANGED, NOT_AN_OWNER, OWNER_REQUIRED, SPACE_CHANGED, SpaceChanges,
+    SpaceItemInfo, SpaceRepo,
 };
 pub use put_batch::PutSpaceBatch;
 pub use put_item::PutSpaceItem;

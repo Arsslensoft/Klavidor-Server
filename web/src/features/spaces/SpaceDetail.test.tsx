@@ -19,12 +19,22 @@ const state = vi.hoisted(() => ({
   role: 'owner' as 'owner' | 'member',
   loads: 0,
 }));
+const navigate = vi.hoisted(() => vi.fn());
+const left = vi.hoisted(() => vi.fn());
 const confirmMove = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => {}));
 const setPolicies = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => ({ appended: true })));
 
-vi.mock('@tanstack/react-router', () => ({ useNavigate: () => vi.fn(), useParams: () => ({ spaceId: '10000000-0000-4000-8000-000000000001' }) }));
+vi.mock('@tanstack/react-router', () => ({ useNavigate: () => navigate, useParams: () => ({ spaceId: '10000000-0000-4000-8000-000000000001' }) }));
 vi.mock('@/manifest/instance', () => ({
-  manifestKeeper: { acceptedManifest: async () => null, recheck: async () => undefined },
+  manifestKeeper: { acceptedManifest: async () => null, recheck: async () => undefined, left },
+}));
+// The card itself is tested in DeleteSpace.test.tsx: here, when the page offers it and what follows.
+vi.mock('./DeleteSpace', () => ({
+  DeleteSpace: ({ onDeleted }: { onDeleted: () => void }) => (
+    <button type="button" onClick={onDeleted}>
+      The space was deleted
+    </button>
+  ),
 }));
 vi.mock('@/features/vault/hooks', () => ({ acceptRestored: vi.fn(), putHeldBy: vi.fn() }));
 vi.mock('./SpaceFiles', () => ({ SpaceFiles: () => null }));
@@ -158,6 +168,38 @@ describe('someone taken out of the space while its page is open', () => {
     await client.invalidateQueries();
     expect(await screen.findByRole('alert')).toHaveTextContent("This space isn't there any more, or you no longer have access to it.");
     expect(screen.queryByRole('heading', { name: 'Who opens what' })).not.toBeInTheDocument();
+  });
+});
+
+describe('deleting the space', () => {
+  const open = (role: 'owner' | 'member') => {
+    Object.assign(state, { trusted: true, marked: false, gone: false, refusal: undefined, moved: undefined, role });
+    const client = new QueryClient();
+    renderWithIntl(
+      <QueryClientProvider client={client}>
+        <SpaceDetail />
+      </QueryClientProvider>,
+    );
+    return client;
+  };
+
+  it('is offered to an owner only', async () => {
+    open('member');
+    expect(await screen.findByRole('heading', { name: 'Who opens what' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'The space was deleted' })).not.toBeInTheDocument();
+    state.role = 'owner';
+  });
+
+  it('leaves for the list, reads the vault again and checks the space no more', async () => {
+    navigate.mockClear();
+    left.mockClear();
+    const sync = vi.fn(async () => []);
+    const client = open('owner');
+    await client.prefetchQuery({ queryKey: ['vault'], queryFn: sync });
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'The space was deleted' }));
+    expect(left).toHaveBeenCalledWith('space:10000000-0000-4000-8000-000000000001');
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: '/spaces' }));
+    await waitFor(() => expect(sync).toHaveBeenCalledTimes(2));
   });
 });
 

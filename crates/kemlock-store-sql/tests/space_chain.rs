@@ -12,11 +12,12 @@ mod chain_kit;
 use chain_kit::{Chain, Person, Step};
 use common::{memory, put};
 use kemlock_app::ports::{Clock, ItemStore, StoreError};
+use kemlock_app::privacy::ErasureFiles;
 use kemlock_app::spaces::chain_project::{Batch, project};
 use kemlock_app::spaces::{
-    AppendOutcome, COLLECTION_HOLDS_ITEMS, ChainAppend, ChainHead, ExternalChangeMode,
-    ExternalSource, Offboard, PendingChange, PendingExternal, SpaceChainRepo, SpaceChanges,
-    SpaceRepo, StoredName, StoredRecord, StoredSeal,
+    AppendOutcome, COLLECTION_HOLDS_ITEMS, ChainAppend, ChainHead, DeleteSpace, ExternalChangeMode,
+    ExternalSource, NOT_AN_OWNER, Offboard, PendingChange, PendingExternal, SpaceChainRepo,
+    SpaceChanges, SpaceRemoval, SpaceRepo, SpacesError, StoredName, StoredRecord, StoredSeal,
 };
 use kemlock_app::sso::{GroupRule, SpaceRole as ProviderRole, SsoSettings, SsoSettingsRepo};
 use kemlock_app::{Actor, SyncDelta, SyncOutcome};
@@ -26,7 +27,7 @@ use kemlock_domain::spaces::{
     SpaceError, SpaceRole,
 };
 use kemlock_domain::{
-    DeviceId, ItemDraft, ItemId, Owner, SpaceId, SyncCursor, UserId, VersionVector,
+    BlobId, DeviceId, ItemDraft, ItemId, Owner, SpaceId, SyncCursor, UserId, VersionVector,
 };
 use kemlock_store_sql::SqlStore;
 use std::collections::BTreeSet;
@@ -1429,4 +1430,119 @@ async fn an_unsigned_write_to_a_signed_only_space_is_refused_as_it_is_written() 
         Err(StoreError::SignatureRequired { item: id })
     );
     assert_eq!(ItemStore::get(&store, id).await, Ok(None));
+}
+
+struct NoFiles;
+
+impl ErasureFiles for NoFiles {
+    async fn delete_blob(&self, _blob: BlobId) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// Runs one statement, or counts, through a connection of its own.
+async fn raw(url: &str, sql: String) {
+    let db = sea_orm::Database::connect(url)
+        .await
+        .expect("a raw connection");
+    sea_orm::ConnectionTrait::execute_unprepared(&db, &sql)
+        .await
+        .expect("the statement runs");
+    db.close().await.expect("closed");
+}
+
+async fn count(url: &str, table: &str) -> i64 {
+    let db = sea_orm::Database::connect(url)
+        .await
+        .expect("a raw connection");
+    let row = sea_orm::ConnectionTrait::query_one_raw(
+        &db,
+        sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Sqlite,
+            format!("SELECT COUNT(*) AS n FROM {table}"),
+        ),
+    )
+    .await
+    .expect("a query")
+    .expect("a count row");
+    let count: i64 = row.try_get("", "n").expect("a count");
+    db.close().await.expect("closed");
+    count
+}
+
+#[tokio::test]
+async fn a_row_saying_owner_where_the_chain_does_not_deletes_nothing() {
+    let (store, dir) = common::file().await;
+    let url = common::file_url(&dir.path().join("kemlock.db"));
+    let space = SpaceId(Uuid::new_v4());
+    let (sam, ana) = (UserId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let sam_keys = Person::new(*sam.0.as_bytes(), 1);
+    let ana_keys = Person::new(*ana.0.as_bytes(), 2);
+    let mut real = Real::new(space);
+    let steps = [
+        real.chain.create(&sam_keys, *Uuid::new_v4().as_bytes()),
+        real.chain.invite(&sam_keys, ana_keys.id, sc::Role::Member),
+    ];
+    real.store(&store, &steps).await;
+    // The row alone is changed: no record says so.
+    raw(
+        &url,
+        format!(
+            "UPDATE members SET role = 'owner', state = 'confirmed' WHERE user_id = X'{}'",
+            ana.0.simple()
+        ),
+    )
+    .await;
+
+    let deleting = DeleteSpace {
+        spaces: store.clone(),
+        files: NoFiles,
+        events: store.clone(),
+        clock: FixedClock,
+    };
+    let actor = Actor {
+        user: ana,
+        device: DeviceId::random(),
+        admin: false,
+    };
+    assert_eq!(
+        deleting.may_delete(&actor, space).await,
+        Err(SpacesError::Rule(SpaceError::Forbidden(NOT_AN_OWNER)))
+    );
+    assert_eq!(
+        SpaceRemoval::remove_space(&store, space, Some(ana)).await,
+        Err(StoreError::Backend(NOT_AN_OWNER.to_owned()))
+    );
+    assert!(
+        SpaceRepo::load(&store, space)
+            .await
+            .expect("loads")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_chained_space_leaves_nothing_of_its_chain() {
+    let (store, dir) = common::file().await;
+    let url = common::file_url(&dir.path().join("kemlock.db"));
+    let (space, sam, _collection, _held, _after) = held_after_a_replacement(&store).await;
+    queue_add(&store, space, UserId(Uuid::new_v4())).await;
+    const OF_A_CHAIN: [&str; 5] = [
+        "space_chain_records",
+        "space_chain_seals",
+        "space_chain_names",
+        "space_pending_changes",
+        "space_held_items",
+    ];
+    for table in OF_A_CHAIN {
+        assert!(count(&url, table).await > 0, "{table} before");
+    }
+
+    SpaceRemoval::remove_space(&store, space, Some(sam))
+        .await
+        .expect("its owner deletes");
+
+    for table in OF_A_CHAIN {
+        assert_eq!(count(&url, table).await, 0, "{table} after");
+    }
 }

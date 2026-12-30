@@ -1563,7 +1563,19 @@ impl ErasureOutbox for MemoryStore {
 }
 
 impl VaultErasure for MemoryStore {
-    async fn erase_vault(&self, vault: Owner) -> Result<VaultErased, StoreError> {
+    async fn erase_vault(
+        &self,
+        vault: Owner,
+        home: ServerId,
+    ) -> Result<Option<VaultErased>, StoreError> {
+        if !self
+            .lock()
+            .vaults
+            .get(&vault)
+            .is_some_and(|held| held.home == home)
+        {
+            return Ok(None);
+        }
         if self.extras().local_accounts.contains(&vault) {
             return Err(StoreError::Duplicate);
         }
@@ -1599,10 +1611,10 @@ impl VaultErasure for MemoryStore {
         st.cursors.retain(|(_, owner), _| *owner != vault);
         st.vaults.remove(&vault);
         st.home_records.retain(|r| r.record.vault != vault);
-        Ok(VaultErased {
+        Ok(Some(VaultErased {
             items: ids.len() as u64,
             ..VaultErased::default()
-        })
+        }))
     }
 
     async fn withdraw_vault(
@@ -1636,7 +1648,9 @@ impl VaultErasure for MemoryStore {
         if sends_made_here {
             return Ok(Withdrawal::Sends);
         }
-        let erased = self.erase_vault(vault).await?;
+        let Some(erased) = self.erase_vault(vault, home).await? else {
+            return Ok(Withdrawal::Moved);
+        };
         self.erasures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

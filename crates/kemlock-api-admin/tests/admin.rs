@@ -70,6 +70,11 @@ fn writes(target: &str) -> Vec<(&'static str, String, Option<Value>)> {
         ),
         ("DELETE", format!("/admin/v1/users/{target}"), None),
         (
+            "DELETE",
+            format!("/admin/v1/spaces/{}", Uuid::new_v4()),
+            None,
+        ),
+        (
             "PUT",
             format!("/admin/v1/spaces/{}/owner", Uuid::new_v4()),
             Some(json!({"newOwner": Uuid::new_v4()})),
@@ -1219,6 +1224,43 @@ async fn spaces_are_listed_with_their_owners() {
         root.get("/admin/v1/spaces/not-a-uuid").await.status,
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn an_admin_deletes_a_space_with_a_step_up_and_it_is_recorded() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let ada = rig.user("ada@kemlock.test").await;
+    let space = SpaceId::random();
+    SpaceRepo::create(
+        &rig.spaces,
+        space_with(space, &[(ada.id, SpaceRole::Owner, MemberState::Confirmed)]),
+    )
+    .await
+    .expect("space");
+    rig.admin.track_space(space);
+    let uri = format!("/admin/v1/spaces/{space}");
+
+    let unstepped = root.send("DELETE", &uri, None, None).await;
+    assert_eq!(unstepped.status, StatusCode::FORBIDDEN);
+    assert_eq!(slug(&unstepped), "step-up-required");
+    assert!(
+        SpaceRepo::load(&rig.spaces, space)
+            .await
+            .expect("load")
+            .is_some()
+    );
+
+    let token = root.step_up(&rig).await;
+    let done = root.write("DELETE", &uri, None, &token).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+    assert_eq!(SpaceRepo::load(&rig.spaces, space).await, Ok(None));
+    assert_eq!(rig.admin.actions(), ["admin.space.delete"]);
+    assert_eq!(rig.admin.events()[0].target, Some(space.to_string()));
+
+    let again = root.write("DELETE", &uri, None, &token).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(rig.admin.actions().len(), 1, "nothing more is recorded");
 }
 
 #[tokio::test]
@@ -2882,7 +2924,7 @@ async fn the_openapi_document_names_routes_the_router_answers() {
             }
         }
     }
-    assert_eq!(operations, 51, "every operation is documented once");
+    assert_eq!(operations, 52, "every operation is documented once");
     assert_eq!(
         doc["components"]["securitySchemes"]["dpop"]["type"],
         "apiKey"

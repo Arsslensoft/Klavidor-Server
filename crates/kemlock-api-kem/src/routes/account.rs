@@ -137,17 +137,17 @@ where
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EraseRequest {
+pub(crate) struct EraseRequest {
     /// What `POST /auth/opaque/start` answered, unread. Needed when the account has a password.
-    login_state: Option<String>,
+    pub(crate) login_state: Option<String>,
     /// The client's OPAQUE `CredentialFinalization`. Needed when the account has a password.
-    finalization: Option<String>,
+    pub(crate) finalization: Option<String>,
     /// A fresh proof. With a password, needed beside it when a second step is on: the code mailed
     /// by `POST /kem/v1/account/two-factor/proof`, a current code of the authenticator app, the
     /// recovery code, or a security key's or passkey's answer; a code works once. With no
     /// password, the answer of a passkey or security key; an account with neither needs none, but
     /// a single sign-on of the last 10 minutes (else `sign-in-again`).
-    proof: Option<crate::dto::FreshProof>,
+    pub(crate) proof: Option<crate::dto::FreshProof>,
 }
 
 /// `GET /kem/v1/account/export`.

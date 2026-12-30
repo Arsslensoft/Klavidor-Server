@@ -35,6 +35,7 @@ pub(crate) mod sends;
 mod server;
 mod signup_verify;
 pub(crate) mod space_chain;
+pub(crate) mod space_delete;
 pub(crate) mod space_recovery;
 pub(crate) mod spaces;
 pub(crate) mod sso;

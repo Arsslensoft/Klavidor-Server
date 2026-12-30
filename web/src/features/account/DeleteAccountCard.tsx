@@ -1,16 +1,15 @@
 import { useState } from 'react';
-import { SharedComputerCheck } from '@/features/secretKey/SharedComputerCheck';
 import { useT } from '@/i18n';
 import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import { reveal } from '@/ui/reveal';
 import { TextInput } from './controls';
-import { type KeyProof, ProofInput, type StepProof, keepAfterFailure, proofBlank, proofValue } from './ProofInput';
-import { ProofAgain, ProofHint } from './proofMail';
+import { FreshProofFields, useFreshProof } from './FreshProof';
+import type { KeyProof, StepProof } from './ProofInput';
+import { ProofAgain } from './proofMail';
 import { confirmsEmail } from './deleteAccountModel';
-import { type Passwordless, passwordlessReady } from './passwordless';
-import { PasswordlessProof } from './PasswordlessProof';
+import type { Passwordless } from './passwordless';
 
 export interface DeleteAccountProps {
   email: string;
@@ -44,17 +43,9 @@ export function DeleteAccountCard({
   const t = useT();
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState('');
-  const [password, setPassword] = useState('');
-  const [secretKey, setSecretKey] = useState('');
-  const [proof, setProof] = useState<StepProof>('');
-  const mails = secondStep && !passwordless;
-  const ready =
-    confirmsEmail(typed, email) &&
-    (passwordless
-      ? passwordlessReady(passwordless, proof)
-      : password !== '' &&
-        (!usesSecretKey || secretKey.trim() !== '') &&
-        (!secondStep || !proofBlank(proof)));
+  const entry = useFreshProof({ secondStep, usesSecretKey, passwordless });
+  const { password, secretKey, mails, given } = entry;
+  const ready = confirmsEmail(typed, email) && entry.ready;
 
   return (
     <section className="card" aria-labelledby="h-delete">
@@ -70,9 +61,7 @@ export function DeleteAccountCard({
             isDisabled={busy}
             onPress={() => {
               setTyped('');
-              setPassword('');
-              setSecretKey('');
-              setProof('');
+              entry.clear();
               setOpen(true);
               if (mails) void actions.askProof();
             }}
@@ -88,51 +77,27 @@ export function DeleteAccountCard({
           onSubmit={(event) => {
             event.preventDefault();
             if (!ready) return;
-            const given = passwordless === 'key' || mails ? proofValue(proof) : undefined;
             const submitted =
               usesSecretKey && !passwordless
                 ? actions.erase(typed, password, given, secretKey)
                 : actions.erase(typed, passwordless ? '' : password, given);
             void submitted.then((done) => {
-              if (done) {
-                setPassword('');
-                setSecretKey('');
-                setProof('');
-              } else {
-                // A security key's answer works once, so it is not kept for another try.
-                setProof(keepAfterFailure);
-              }
+              if (done) entry.clear();
+              else entry.failed();
             });
           }}
         >
           <Notice tone="warn">{t('security.delete.warn')}</Notice>
           <p className="hint">{t('security.delete.spaces')}</p>
           <TextInput label={t('security.delete.type', { email })} value={typed} onChange={setTyped} required placeholder={email} />
-          {passwordless ? (
-            <PasswordlessProof kind={passwordless} value={proof} onChange={setProof} keyProof={keyProof} busy={busy} />
-          ) : (
-            <TextInput label={t('security.delete.password')} type="password" value={password} onChange={setPassword} required placeholder={t('ph.masterPassword')} />
-          )}
-          {usesSecretKey && !passwordless ? (
-            <>
-              <TextInput
-                label={t('password.secretKeyLabel')}
-                hint={t('password.secretKeyHint')}
-                value={secretKey}
-                onChange={setSecretKey}
-                mono
-                required
-                placeholder={t('ph.secretKey')}
-              />
-              <SharedComputerCheck email={email} />
-            </>
-          ) : null}
-          {mails ? (
-            <>
-              <ProofHint sent="security.kit.proofSent" />
-              <ProofInput value={proof} onChange={setProof} keyProof={keyProof} busy={busy} />
-            </>
-          ) : null}
+          <FreshProofFields
+            entry={entry}
+            email={email}
+            usesSecretKey={usesSecretKey}
+            passwordless={passwordless}
+            keyProof={keyProof}
+            busy={busy}
+          />
           <div className="actions">
             <Button type="submit" variant="danger" isDisabled={busy || !ready}>
               {t('security.delete.confirm')}
@@ -144,9 +109,7 @@ export function DeleteAccountCard({
               isDisabled={busy}
               onPress={() => {
                 setOpen(false);
-                setPassword('');
-                setSecretKey('');
-                setProof('');
+                entry.clear();
               }}
             >
               {t('action.cancel')}

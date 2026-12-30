@@ -391,7 +391,11 @@ async fn an_erasure_at_the_home_reaches_the_replicas_copy_and_only_the_home_may_
 
     // A erases the vault: its store deletes it, queues the erasure for B and forgets the vault's
     // settings. The replication job sends it in the next session.
-    a.store().erase_vault(vault).await.expect("A erases");
+    a.store()
+        .erase_vault(vault, a.server_id())
+        .await
+        .expect("A erases")
+        .expect("A is the vault's home");
     a.store().queue_erasure(b.server_id(), vault, unix_now());
     assert_eq!(a.store().len(), 0);
     assert_eq!(

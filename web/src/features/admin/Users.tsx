@@ -4,6 +4,7 @@ import type { AdminInvite, AdminSpace, AdminUser, InviteIssued } from '@/api/adm
 import { readEvery } from '@/app/readEvery';
 import { configQuery, session } from '@/app/services';
 import { useSessionState } from '@/app/session';
+import { refreshSpaces } from '@/features/spaces/refresh';
 import { type MessageId, useT } from '@/i18n';
 import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
@@ -233,6 +234,10 @@ export interface UsersViewProps {
   /** Opens an account's single sign-on links; absent where the server has none to list. */
   onSignInLinks?: ((user: AdminUser) => void) | undefined;
   onChangeOwner: (space: AdminSpace, userId: string) => Promise<boolean> | void;
+  /** Answers false when the request failed: the dialog then stays, with what was typed. */
+  onDeleteSpace: (space: AdminSpace) => Promise<boolean> | void;
+  /** The space just deleted, to say so. */
+  deletedSpace?: string | undefined;
   /** The space whose last change of owner was only queued: its owners must sign it (a chained space). */
   ownerQueuedFor?: string | undefined;
   hasMore?: boolean;
@@ -261,6 +266,11 @@ export function UsersView(props: UsersViewProps) {
   const [asked, setAsked] = useState<Asked | null>(null);
   const [ownerOf, setOwnerOf] = useState<AdminSpace | null>(null);
   const candidates = useMemo(() => users.filter((user) => user.disabledAt === null), [users]);
+  const [removing, setRemoving] = useState<AdminSpace | null>(null);
+  const [confirmation, setConfirmation] = useState('');
+  // The server can't read a space's name: the start of its id is what is typed.
+  const removingName = removing?.id.slice(0, 8) ?? '';
+  const confirmed = removing !== null && confirmation.trim().toLowerCase() === removingName.toLowerCase();
 
   // Checked as it is typed: an address that is not one shows its error and blocks Invite.
   const address = email.trim();
@@ -468,6 +478,18 @@ export function UsersView(props: UsersViewProps) {
                           >
                             {t('admin.users.owner.changeShort')}
                           </Button>
+                          <Button
+                            size="small"
+                            variant="danger"
+                            aria-label={t('admin.users.delete.for', { space: name })}
+                            isDisabled={props.busy}
+                            onPress={() => {
+                              setConfirmation('');
+                              setRemoving(space);
+                            }}
+                          >
+                            {t('admin.users.delete.short')}
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -481,6 +503,13 @@ export function UsersView(props: UsersViewProps) {
           <div className="adm-pad">
             <Notice tone="info" live>
               <p>{t('admin.users.owner.queued', { space: props.ownerQueuedFor.slice(0, 8) })}</p>
+            </Notice>
+          </div>
+        ) : null}
+        {props.deletedSpace ? (
+          <div className="adm-pad">
+            <Notice tone="info" live>
+              <p>{t('admin.users.delete.done', { space: props.deletedSpace.slice(0, 8) })}</p>
             </Notice>
           </div>
         ) : null}
@@ -516,6 +545,39 @@ export function UsersView(props: UsersViewProps) {
         {asked
           ? bodyOf(asked).map((id) => <p key={id}>{t(id, valuesFor(asked.user))}</p>)
           : null}
+        {props.error ? <ErrorNotice error={props.error} /> : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        isOpen={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null);
+        }}
+        title={t('admin.users.delete.title', { space: removingName })}
+        confirmLabel={t('admin.users.delete.confirm')}
+        pending={props.busy}
+        blocked={!confirmed}
+        onConfirm={async () => {
+          if (!removing || !confirmed) return;
+          if ((await props.onDeleteSpace(removing)) === false) return;
+          if (ownerOf?.id === removing.id) setOwnerOf(null);
+          setRemoving(null);
+        }}
+      >
+        {removing ? (
+          <>
+            <p>{t('admin.users.delete.body')}</p>
+            <p>{t('admin.users.delete.owners', { owners: removing.owners.map((owner) => owner.email).join(', ') })}</p>
+            <p>{t('admin.users.delete.counts', { members: removing.members, items: removing.liveItems })}</p>
+            <TextBox
+              label={t('admin.users.delete.type', { space: removingName })}
+              value={confirmation}
+              onChange={setConfirmation}
+              mono
+              autoComplete="off"
+            />
+          </>
+        ) : null}
         {props.error ? <ErrorNotice error={props.error} /> : null}
       </ConfirmDialog>
     </>
@@ -614,6 +676,20 @@ export default function Users() {
     },
   });
 
+  const [deletedSpace, setDeletedSpace] = useState<string | undefined>(undefined);
+  const removeSpace = useMutation({
+    mutationFn: (space: AdminSpace) => guard((token) => admin.deleteSpace(space.id, token)),
+    onSuccess: (_, space) => {
+      setDeletedSpace(space.id);
+      setOwnerQueuedFor((queued) => (queued === space.id ? undefined : queued));
+      // The admin may have been in it: nothing of it stays on screen in this browser.
+      void queryClient.invalidateQueries({ queryKey: ['vault'], refetchType: 'all' });
+      void refreshSpaces(queryClient);
+    },
+    // A refusal may mean the list is out of date too: it was deleted already, say.
+    onSettled: refresh,
+  });
+
   const pages = users.data?.pages ?? [];
   const list = pages.flatMap((page) => page.users);
   if (users.isPending) return <Loading />;
@@ -635,10 +711,21 @@ export default function Users() {
         onChangeOwner={(space, userId) => owner.mutateAsync({ space, userId }).then(ok, failed)}
         onSignInLinks={config.data?.features?.includes('approval-proof') ? setLinksOf : undefined}
         ownerQueuedFor={ownerQueuedFor}
+        onDeleteSpace={(space) => removeSpace.mutateAsync(space).then(ok, failed)}
+        deletedSpace={deletedSpace}
         hasMore={users.hasNextPage}
         onMore={() => void users.fetchNextPage()}
-        busy={act.isPending || invite.isPending || inviteAct.isPending || owner.isPending}
-        error={users.error ?? spaces.error ?? invites.error ?? act.error ?? invite.error ?? inviteAct.error ?? owner.error}
+        busy={act.isPending || invite.isPending || inviteAct.isPending || owner.isPending || removeSpace.isPending}
+        error={
+          users.error ??
+          spaces.error ??
+          invites.error ??
+          act.error ??
+          invite.error ??
+          inviteAct.error ??
+          owner.error ??
+          removeSpace.error
+        }
       />
       {linksOf ? <SignInLinks user={linksOf} guard={guard} onClose={() => setLinksOf(null)} /> : null}
       {dialog}

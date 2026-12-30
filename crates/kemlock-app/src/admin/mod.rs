@@ -10,7 +10,7 @@
 //! - [`accounts::AccountReport`]: which accounts have no two-step method, no Recovery Kit or a
 //!   device that went quiet, as a page or as CSV.
 //! - [`users::AdminUsers`]: list, invite, resend, revoke, sign out, disable, reset two-step, delete.
-//! - [`spaces::AdminSpaces`]: list, change a space's owner to a confirmed member.
+//! - [`spaces::AdminSpaces`]: list, change a space's owner to a confirmed member, delete a space.
 //! - [`events::EventLogView`]: filter, page, CSV; [`events::EventRetention`] trims old events.
 //! - [`settings::Settings`]: the typed settings store, with secrets sealed and environment-set
 //!   values read-only.

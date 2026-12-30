@@ -1,5 +1,6 @@
 //! `PolicyRepo` on `space_policy_settings`, and the membership facts the Require SSO check reads.
 
+use super::spaces::{finish, lock_live_space};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
 use crate::tables::policies;
@@ -11,7 +12,7 @@ use kemlock_domain::policies::{PoliciesBySpace, SpacePolicies};
 use kemlock_domain::spaces::{MemberState, SpaceRole};
 use kemlock_domain::{SpaceId, UserId};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -34,7 +35,13 @@ impl PolicyRepo for SqlStore {
         by: UserId,
         at: OffsetDateTime,
     ) -> Result<(), StoreError> {
-        upsert_policies(self.writer(), space, value, by, at).await
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            lock_live_space(&txn, space).await?;
+            upsert_policies(&txn, space, value, by, at).await
+        }
+        .await;
+        finish(txn, outcome, "a failed policy write").await
     }
 
     async fn policies_of_spaces(&self, spaces: &[SpaceId]) -> Result<PoliciesBySpace, StoreError> {

@@ -740,6 +740,47 @@ where
         json_ok(AdminSpaceDto::from(&row))
     }
 
+    /// `DELETE /admin/v1/spaces/{id}`: deletes any space, for everyone and for good. No key is
+    /// needed: the server only removes what it keeps.
+    async fn space_delete(
+        State(env): State<Self>,
+        writer: Writer,
+        Path(id): Path<String>,
+    ) -> Result<StatusCode, ApiError> {
+        let space = SpaceId(uuid(&id)?);
+        let erasure = env
+            .rt
+            .space_erasure
+            .clone()
+            .ok_or(AdminError::NotConfigured(
+                "deleting spaces isn't set up on this server",
+            ))?;
+        let spaces = env.spaces();
+        let hub = env.api.hub.clone();
+        let Writer { actor, ip } = writer;
+        // To its end even if the page is closed: the event, the mail and the wake-ups follow the
+        // deletion.
+        env.api
+            .background
+            .finish_for_request("space deletion", async move {
+                let members = spaces
+                    .delete(&actor, Some(ip), space, erasure.as_ref())
+                    .await?;
+                hub.wake(Owner::Space(space));
+                for member in members {
+                    hub.wake(Owner::User(member));
+                }
+                Ok::<(), AdminError>(())
+            })
+            .await
+            .ok_or_else(|| {
+                ApiError::from(kemlock_app::AppError::Store(
+                    "the deletion stopped".to_owned(),
+                ))
+            })??;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
     /// `PUT /admin/v1/spaces/{id}/owner`: the new owner must be a confirmed member. On a space with
     /// a chain the change is only queued for the space's admins to sign, and the answer says so
     /// (`ownerChangeQueued`).
@@ -1510,7 +1551,10 @@ where
         .route("/admin/v1/invitations/{id}", delete(h!(invite_revoke)))
         .route("/admin/v1/invitations/{id}/resend", post(h!(invite_resend)))
         .route("/admin/v1/spaces", get(h!(spaces_list)))
-        .route("/admin/v1/spaces/{id}", get(h!(space_get)))
+        .route(
+            "/admin/v1/spaces/{id}",
+            get(h!(space_get)).delete(h!(space_delete)),
+        )
         .route("/admin/v1/spaces/{id}/owner", put(h!(space_change_owner)))
         .route(
             "/admin/v1/custom-fields",
