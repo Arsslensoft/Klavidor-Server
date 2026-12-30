@@ -611,7 +611,7 @@ mod tests {
             email: kemlock_domain::Email::parse(email).expect("email"),
             name: None,
             role: kemlock_domain::Role::User,
-            kdf: kemlock_domain::KdfParams::new_account([7; 16]),
+            kdf: kemlock_domain::KdfParams::new_account(uuid::Uuid::new_v4().into_bytes()),
             opaque_record: None,
             wrapped_root_key: Vec::new(),
             public_bundle: Vec::new(),
