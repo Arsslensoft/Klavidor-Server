@@ -70,10 +70,11 @@ fi
 # License: MIT | https://github.com/community-scripts/ProxmoxVE/raw/main/LICENSE
 # Source: https://github.com/Arsslensoft/Klavidor-Server
 
-# The hyphen is deliberate: the engine derives the install script (install/kemlock-server-install.sh),
-# the website slug and the `update` command's script name from APP, lower-cased with spaces removed.
-# So APP keeps the old name: the files, and containers already installed, are kemlock-server.
-APP="Kemlock-Server"
+# APP is the name people see. The engine derives the install script, the slug and the `update`
+# command's script name from it; those stay kemlock-server (set below, after `variables`), the name of
+# the files here and of the containers already installed.
+APP="Klavidor Server"
+var_hostname="${var_hostname:-klavidor-server}"
 var_tags="${var_tags:-password-manager}"
 var_arm64="${var_arm64:-yes}"
 var_unprivileged="${var_unprivileged:-1}"
@@ -99,6 +100,8 @@ header_info "$APP"
 # header_info clears the screen: say again, below it, that build.func is not pinned.
 [[ "${_cs_unpinned:-}" != 1 ]] || _cs_warn_unpinned
 variables
+NSAPP="kemlock-server"
+var_install="kemlock-server-install"
 color
 catch_errors
 
