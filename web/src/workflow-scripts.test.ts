@@ -103,6 +103,27 @@ describe('the web vault between the jobs of release.yml', () => {
   });
 });
 
+describe('the registry mirrors in release.yml', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  const mirrors = job('publish-mirrors');
+
+  it('run for a version tag only, in the environment that holds their tokens', () => {
+    expect(mirrors).toContain("needs.plan.outputs.is_tag == 'true'");
+    expect(mirrors).toMatch(/\n {4}environment: registry-mirrors\n/);
+  });
+
+  it('are the only job that reads those tokens', () => {
+    const uses = (text: string) => text.match(/secrets\.(?:DOCKERHUB|QUAY)_\w+/g) ?? [];
+    expect(uses(mirrors).sort()).toEqual([
+      'secrets.DOCKERHUB_TOKEN',
+      'secrets.DOCKERHUB_USERNAME',
+      'secrets.QUAY_TOKEN',
+      'secrets.QUAY_USERNAME',
+    ]);
+    expect(uses(workflow)).toHaveLength(4);
+  });
+});
+
 describe('the scripts the workflows run by their path', () => {
   it('are executable in the repository', () => {
     const modes = new Map(
@@ -125,7 +146,7 @@ describe('the scripts the workflows run by their path', () => {
 });
 
 describe('tools/repo-settings.sh', () => {
-  it.skipIf(process.platform === 'win32')('names the other refs the web-signing environment already lets in', () => {
+  it.skipIf(process.platform === 'win32')('names the other refs an environment for version tags already lets in', () => {
     const work = mkdtempSync(join(tmpdir(), 'kemlock-repo-settings-'));
     try {
       // gh, answering what the environment's part asks and nothing else
@@ -136,6 +157,7 @@ case "$*" in
   *--input*) cat >/dev/null ;;
   *environments/web-signing/deployment-branch-policies*--jq*) printf 'branch main\\ntag v*\\ntag [0-9]*\\ntag *\\n' ;;
   *environments/web-signing*--jq*) echo '[{"type":"User","id":1}]' ;;
+  *environments/registry-mirrors/deployment-branch-policies*--jq*) printf 'branch dev\\ntag v*\\n' ;;
 esac
 `,
       );
@@ -147,6 +169,7 @@ esac
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stderr).toContain('can also be used by branch main');
       expect(result.stderr).toContain('can also be used by tag *');
+      expect(result.stderr).toContain('the registry-mirrors environment can also be used by branch dev');
       expect(result.stderr).not.toContain('by tag v*');
       expect(result.stderr).not.toContain('by tag [0-9]*');
     } finally {
