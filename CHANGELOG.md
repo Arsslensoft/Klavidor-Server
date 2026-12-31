@@ -48,6 +48,11 @@ merged changes by their commit titles. This file keeps the summary that people r
 - Deleting an account is refused while another server's claim to be the home of its vault, or of a space
   only that account is in, waits for a server admin. The account was deleted here, and the other server
   kept its copy without anyone being told.
+- A password change, a password removal, a change of address or a key replacement that another change to
+  the account overtakes is refused, and no longer writes over it.
+- A device approval from a session that a password change or a key replacement had ended is refused.
+- A client that does not name its key version can no longer save a copy of the old keys, or content sealed
+  with them, over a key replacement that lands during the request.
 
 ## [0.7.1] - 2026-12-30
 
