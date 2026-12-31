@@ -51,13 +51,14 @@ test.skip(!CORE, 'Set KEMLOCK_CORE_DIR to a kemlock-core checkout to run the web
 
 /** Sets who gets the stronger sign-in. `admin` has its vault open, and has it again afterwards. */
 async function setStrongSignIn(admin: Page, value: Setting): Promise<void> {
-  await chooseFromAccountMenu(admin, 'Admin console');
+  // The console's own menu has no entry for itself: a journey that failed there leaves it open.
+  if (!new URL(admin.url()).pathname.startsWith('/admin')) await chooseFromAccountMenu(admin, 'Admin console');
   await admin.getByRole('link', { name: 'Server settings' }).first().click();
   const box = admin.getByLabel('Stronger password sign-in');
   await expect(box).toBeEnabled();
   if ((await box.inputValue()) !== value) {
     await box.selectOption(value);
-    await admin.getByRole('button', { name: 'Save Security' }).click();
+    await admin.getByRole('button', { name: 'Save Security', exact: true }).click();
     const saved = admin.getByText('Saved.');
     const check = admin.getByRole('dialog');
     await expect(saved.or(check).first()).toBeVisible();
