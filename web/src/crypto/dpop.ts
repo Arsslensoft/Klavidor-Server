@@ -189,8 +189,9 @@ export function createDpop(deps: DpopDeps): Dpop {
         seed.fill(0);
       }
     } catch {
-      // IndexedDB or WebAssembly failing now says nothing about the key.
-      return { status: owed ? 'busy' : 'none' };
+      // IndexedDB or WebAssembly failing now says nothing about the key. A renewal never goes
+      // without a proof because signing with the key that is there failed; one with no key does.
+      return { status: owed || (ask.purpose === 2 && held.second) ? 'busy' : 'none' };
     }
   }
 
