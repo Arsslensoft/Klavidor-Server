@@ -22,7 +22,7 @@ const item = (kind: string, owner = 'space:s1'): VaultItem => ({
   revision: 1,
   keyVersion: 1,
   collectionId: 'c1',
-  data: {},
+  data: kind === 'login' ? { password: 'made-up' } : {},
   sizes: { ciphertext: 1, itemKey: 1 },
 });
 
@@ -67,8 +67,15 @@ describe('where a space keeps an item its type', () => {
     await expect(mayChangeType(item('safe-code'))).rejects.toThrow('offline');
   });
 
-  it('asks nothing about other types, or the account’s own vault', async () => {
+  it('keeps any item with a hidden custom field whose collection hides passwords from someone', async () => {
+    state.view.mockResolvedValue(view('view-hide-passwords'));
+    const note = { ...item('note'), data: { fields: [{ name: 'Code', value: 'made-up', kind: 'hidden' }] } };
+    expect(await mayChangeType(note)).toBe(false);
+  });
+
+  it('asks nothing about an item without a secret, or in the account’s own vault', async () => {
     expect(await mayChangeType(item('note'))).toBe(true);
+    expect(await mayChangeType({ ...item('login'), data: { password: '' } })).toBe(true);
     expect(await mayChangeType(item('login', 'user:u1'))).toBe(true);
     expect(state.view).not.toHaveBeenCalled();
   });

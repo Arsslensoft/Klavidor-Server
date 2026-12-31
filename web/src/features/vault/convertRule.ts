@@ -1,17 +1,19 @@
-// Where an item has to keep its type. A login and a safe code are what a space keeps from people: it
-// can hide passwords from some members of a collection, and forbid a safe code's secret to leave it.
-// As another type neither would be hidden or kept. Both rules fail closed.
+// Where an item has to keep its type. A space can hide secrets from some members of a collection (a
+// login's password, a safe code's secret, the hidden custom fields of any item: secrets.ts), and
+// forbid a safe code's secret to leave it. As another type the secret would be an ordinary member,
+// neither hidden nor kept. Both rules fail closed.
 import { useQuery } from '@tanstack/react-query';
 import { createPoliciesApi } from '@/api/policies';
 import { type CollectionPermission, type SpaceViewDto, createSpacesApi } from '@/api/spaces';
 import { api } from '@/app/services';
+import { hasSecrets } from './secrets';
 import { type VaultItem, spaceOf } from './vault';
 
 const HIDING: readonly CollectionPermission[] = ['view-hide-passwords', 'edit-hide-passwords'];
 
 /** The space whose grants decide for this item, or null where none do. */
 const guardedSpace = (item: VaultItem): string | null =>
-  item.kind === 'login' || item.kind === 'safe-code' ? spaceOf(item.owner) : null;
+  item.kind === 'safe-code' || hasSecrets(item) ? spaceOf(item.owner) : null;
 
 /**
  * Whether anyone's grant of the collection hides passwords: their own or a group's. Also true for a
