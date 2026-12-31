@@ -5,7 +5,7 @@
 //
 // The private keys come from the environment, never from arguments, and are never printed:
 //   WEB_MANIFEST_ED25519_KEY   an Ed25519 private key, PKCS#8 PEM
-//   WEB_MANIFEST_MLDSA65_KEY   an ML-DSA-65 private key, PKCS#8 PEM
+//   WEB_MANIFEST_MLDSA87_KEY   an ML-DSA-87 private key, PKCS#8 PEM
 // Make them with .github/scripts/make-web-manifest-keys.mjs. With neither set, nothing is written and
 // the release goes on unsigned; with one of them, or a key that is not the one docs/web-integrity.md
 // lists, it fails.
@@ -122,7 +122,7 @@ if (!dist || !release || !commit) {
 // Checked first, keys or none: an unsigned release embeds this folder too
 const manifest = checkedManifest(dist, release, commit);
 
-const set = ['WEB_MANIFEST_ED25519_KEY', 'WEB_MANIFEST_MLDSA65_KEY'].filter((name) => process.env[name]);
+const set = ['WEB_MANIFEST_ED25519_KEY', 'WEB_MANIFEST_MLDSA87_KEY'].filter((name) => process.env[name]);
 if (set.length === 0) {
   console.log('::warning title=Web vault signature::No signing keys: this release goes out with its web vault unsigned');
   output('signed=false');
@@ -133,15 +133,15 @@ if (set.length !== 2) fail(`Only ${set[0]} is set: both keys sign, or neither`);
 const message = Buffer.concat([Buffer.from(PREFIX, 'ascii'), manifest]);
 
 const ed25519 = privateKey('WEB_MANIFEST_ED25519_KEY', 'ed25519');
-const mldsa65 = privateKey('WEB_MANIFEST_MLDSA65_KEY', 'ml-dsa-65');
+const mldsa87 = privateKey('WEB_MANIFEST_MLDSA87_KEY', 'ml-dsa-87');
 const ed25519Public = rawPublicKey(ed25519, 32);
-const mldsa65Public = rawPublicKey(mldsa65, 1952);
-const keyId = hash('sha256', Buffer.concat([ed25519Public, mldsa65Public]), 'hex').slice(0, 32);
+const mldsa87Public = rawPublicKey(mldsa87, 2592);
+const keyId = hash('sha256', Buffer.concat([ed25519Public, mldsa87Public]), 'hex').slice(0, 32);
 
 // The extension knows only the keys the docs list: a signature from another would check nowhere
 const listedIn = process.env.WEB_MANIFEST_KEY_LIST ?? join(here, '..', '..', 'docs', 'web-integrity.md');
 const listed = readFileSync(listedIn, 'utf8');
-for (const part of [keyId, ed25519Public.toString('base64'), mldsa65Public.toString('base64')]) {
+for (const part of [keyId, ed25519Public.toString('base64'), mldsa87Public.toString('base64')]) {
   if (!listed.includes(part)) {
     fail(`The key ${keyId} is not the one docs/web-integrity.md lists: add its line there first`);
   }
@@ -150,11 +150,11 @@ for (const part of [keyId, ed25519Public.toString('base64'), mldsa65Public.toStr
 const signatures = {
   keyId,
   ed25519: sign(null, message, ed25519).toString('base64'),
-  mldsa65: sign(null, message, mldsa65).toString('base64'),
+  mldsa87: sign(null, message, mldsa87).toString('base64'),
 };
 if (
   !verify(null, message, createPublicKey(ed25519), Buffer.from(signatures.ed25519, 'base64')) ||
-  !verify(null, message, createPublicKey(mldsa65), Buffer.from(signatures.mldsa65, 'base64'))
+  !verify(null, message, createPublicKey(mldsa87), Buffer.from(signatures.mldsa87, 'base64'))
 ) {
   fail('A signature just made does not verify');
 }
