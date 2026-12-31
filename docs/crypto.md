@@ -537,6 +537,15 @@ web vault never opens the extension's copy and the extension never opens the web
 wrapping key is a non-extractable key kept in the extension's IndexedDB, which pages and content
 scripts can't read.
 
+An iPhone's `trust3.` copy is the root key sealed under a random `K_td`, followed by
+`u8(3) ‖ u8(slot) ‖ ECIES(inner) (113) ‖ nonce (12) ‖ AES-256-GCM(k, K_td) (48)`, with associated
+data `u8(3) ‖ u8(slot) ‖ tag`. `k = HKDF-SHA-256(inner ‖ local, empty salt,
+"kemlock/v1/trust3" ‖ tag)`. `inner` is random per copy; `local` is a 32-byte secret in a Keychain
+item on that phone only (`WhenPasscodeSetThisDeviceOnly`, not synchronised). `tag` names the
+phone's key, and `slot` is which of its two. Android makes no `trust3.` copy yet.
+
+Copies in old server backups keep the old wrap; replacing the account keys makes them useless.
+
 ### Keys of an account that has no password
 
 A first single sign-on sign-in makes the account with `key_version` 0 and no key material. Its
