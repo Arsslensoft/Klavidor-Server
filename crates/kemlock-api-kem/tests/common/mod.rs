@@ -74,6 +74,9 @@ impl PasswordAuth for TestCrypto {
     fn active_epoch(&self) -> u32 {
         self.password.active_epoch()
     }
+    fn live_epochs(&self) -> Vec<u32> {
+        self.password.live_epochs()
+    }
     fn registration_response(&self, id: &[u8], request: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.password.registration_response(id, request)
     }

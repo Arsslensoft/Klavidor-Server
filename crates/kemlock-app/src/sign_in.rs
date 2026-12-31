@@ -19,8 +19,9 @@ use crate::sealed::{
 use crate::session::{DeviceInfo, Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
 use crate::two_step::StepFilter;
-use kemlock_domain::{Device, DeviceKind, Email, User, UserId};
+use kemlock_domain::{Device, DeviceKind, Email, User, UserId, UserResilience};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 #[derive(Debug)]
 /// `sso` is the Require SSO check: an account that a space requires to use single sign-on gets no
@@ -89,6 +90,12 @@ pub struct SecondStepInput {
     pub jkt: String,
 }
 
+/// The account a sign-in's start is for, if the address has one.
+struct Found {
+    user: Option<User>,
+    resilience: UserResilience,
+}
+
 /// The credential identifier OPAQUE binds: the email, trimmed and lower-cased.
 pub fn credential_id(email: &str) -> String {
     email.trim().to_lowercase()
@@ -112,31 +119,60 @@ where
     V: EventLog,
     M: MembershipFacts,
 {
+    /// What a sign-in's start reads of the account of `email`: the same reads for every address,
+    /// one with no account included.
+    async fn find(&self, email: &str) -> Result<Found, AppError> {
+        let user = match Email::parse(email) {
+            Ok(email) => self.users.by_email(&email).await?,
+            Err(_) => None,
+        };
+        let id = user.as_ref().map_or(UserId(Uuid::nil()), |user| user.id);
+        let resilience = self.users.resilience(id).await?;
+        Ok(Found { user, resilience })
+    }
+
+    /// The account's password record, as `(protocol, epoch, record)`, when a sign-in can use it:
+    /// its epoch is one of `epochs` and the record reads. Anything else is answered with the
+    /// stand-in, as an unknown address is, and said in the log.
+    fn usable<'a>(&self, found: &'a Found, epochs: &[u32]) -> Option<(u8, u32, &'a [u8])> {
+        let user = found.user.as_ref()?;
+        let record = user.opaque_record.as_deref()?;
+        let protocol = if found.resilience.auth_protocol_version == 2 {
+            2
+        } else {
+            1
+        };
+        let epoch = found.resilience.opaque_epoch;
+        if !epochs.contains(&epoch) {
+            tracing::warn!(user = %user.id, epoch, "an account's sign-in keys are not offered");
+            return None;
+        }
+        let read = if protocol == 2 {
+            self.auth.opaque2_registration_record(record)
+        } else {
+            self.auth.registration_record(record)
+        };
+        if read.is_err() {
+            tracing::warn!(user = %user.id, "an account's password record can't be read");
+            return None;
+        }
+        Some((protocol, epoch, record))
+    }
+
     /// OPAQUE login, first message. An unknown email gets a response that looks real.
     pub async fn start(&self, input: OpaqueStartInput) -> Result<OpaqueStarted, AppError> {
         if input.email.len() > Email::MAX_LEN * 2 {
             return Err(AppError::Invalid("the email is too long"));
         }
         let credential = credential_id(&input.email);
-        let user = match Email::parse(&input.email) {
-            Ok(email) => self.users.by_email(&email).await?,
-            Err(_) => None,
+        let found = self.find(&input.email).await?;
+        // An `opaque2` account can't sign in here: like every account with no record to use, it
+        // gets the stand-in under the active epoch, so nothing about it shows before the finish.
+        let (epoch, record) = match self.usable(&found, &self.auth.live_epochs()) {
+            Some((1, epoch, record)) => (epoch, Some(record)),
+            _ => (self.auth.active_epoch(), None),
         };
-        let (record, epoch) = match &user {
-            Some(u) => {
-                let res = self.users.resilience(u.id).await?;
-                // Anti-downgrade: an `opaque2` account cannot sign in over `opaque1`; evaluate the
-                // dummy path (`record = None`) so no account or protocol state leaks before finish.
-                let rec = if res.auth_protocol_version == 1 {
-                    u.opaque_record.as_deref()
-                } else {
-                    None
-                };
-                (rec, res.opaque_epoch)
-            }
-            None => (None, self.auth.active_epoch()),
-        };
-        let account = user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
+        let account = found.user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
         let (state, response) =
             self.auth
                 .login_start_at(epoch, credential.as_bytes(), record, &input.request)?;
@@ -166,32 +202,25 @@ where
             return Err(AppError::Invalid("the email is too long"));
         }
         let credential = credential_id(&input.email);
-        let req_epoch = input
+        let asked = input
             .request
             .get(..4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
             .unwrap_or(0);
-        let fallback_epoch = if req_epoch > 0 && self.auth.opaque2_has_epoch(req_epoch) {
-            req_epoch
+        let live = self.auth.live_epochs();
+        let epoch = if live.contains(&asked) {
+            asked
         } else {
             self.auth.active_epoch()
         };
-        let user = match Email::parse(&input.email) {
-            Ok(email) => self.users.by_email(&email).await?,
-            Err(_) => None,
+        let found = self.find(&input.email).await?;
+        // The record is used only under its own epoch: asked under another, the account is
+        // answered as an unknown address is.
+        let record = match self.usable(&found, &live) {
+            Some((2, held, record)) if held == epoch => Some(record),
+            _ => None,
         };
-        let (record, epoch) = match &user {
-            Some(u) => {
-                let res = self.users.resilience(u.id).await?;
-                if res.auth_protocol_version == 2 {
-                    (u.opaque_record.as_deref(), res.opaque_epoch)
-                } else {
-                    (None, fallback_epoch)
-                }
-            }
-            None => (None, fallback_epoch),
-        };
-        let account = user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
+        let account = found.user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
         let (state, response) = self.auth.opaque2_login_start_at(
             epoch,
             credential.as_bytes(),

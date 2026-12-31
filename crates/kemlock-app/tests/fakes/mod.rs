@@ -1432,6 +1432,13 @@ impl FakePassword {
         next
     }
 
+    /// Unloads an epoch's keys, as a restart after `opaque-epoch purge` does.
+    pub(crate) fn evict_epoch(&self, epoch: u32) {
+        let mut g = self.0.lock().expect("the password lock");
+        g.epochs.remove(&epoch);
+        g.epochs2.remove(&epoch);
+    }
+
     fn server_at(&self, epoch: u32) -> Result<Arc<OpaqueServer>, CryptoError> {
         let g = self.0.lock().expect("the password lock");
         g.epochs.get(&epoch).cloned().ok_or(CryptoError::Invalid)
@@ -1452,6 +1459,16 @@ impl FakePassword {
 impl PasswordAuth for FakePassword {
     fn active_epoch(&self) -> u32 {
         self.0.lock().expect("the password lock").active
+    }
+
+    fn live_epochs(&self) -> Vec<u32> {
+        let g = self.0.lock().expect("the password lock");
+        g.epochs2
+            .keys()
+            .rev()
+            .copied()
+            .filter(|epoch| *epoch <= g.active)
+            .collect()
     }
 
     fn registration_response(

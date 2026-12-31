@@ -27,11 +27,12 @@ use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::passkeys::PasskeyRepo;
-use kemlock_app::ports::{Clock, PasswordAuth, StoreError};
+use kemlock_app::ports::{Clock, PasswordAuth, StoreError, UserRepo};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::register::WRAPPED_ROOT_KEY_LEN;
 use kemlock_crypto::keys::RootKey;
+use kemlock_crypto::{kx1, opaque2};
 use kemlock_crypto::password_wrap::{auth_secret_v2, open_v2, seal_v2};
 use kemlock_crypto::sk1::ClientSecretKey;
 use kemlock_domain::{
@@ -1372,8 +1373,7 @@ async fn no_account_is_made_with_opaque2_or_moved_to_it() {
 async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotation() {
     use kemlock_crypto::{
         bundle::Bundle,
-        kx1,
-        opaque2::{self, LoginStartMsg, RegistrationStartMsg, verify_server_kx1_public},
+        opaque2::{LoginStartMsg, RegistrationStartMsg, verify_server_kx1_public},
         password_wrap::{auth_secret_v3, open_v3, seal_v3},
         sig2,
         sk2::ClientSecretKeyV2,
@@ -1804,4 +1804,110 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         .await;
     assert_eq!(rk_fin.status, StatusCode::OK);
     assert_eq!(rk_fin.json()["epoch"], 2);
+}
+
+/// Puts the account of `email` on `opaque2` under `epoch`, as one made on it, with `secret` as its
+/// password input. Answers the record's export key.
+async fn on_opaque2(rig: &Rig, email: &str, secret: &[u8; 32], epoch: u32) -> Vec<u8> {
+    let (public, _, _) = rig
+        .app
+        .crypto
+        .opaque2_server_key(epoch)
+        .expect("the epoch's key");
+    let public = kx1::PublicKey::from_bytes(&public).expect("a kx1 key");
+    let (state, request) =
+        opaque2::client_registration_start(secret, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let response = rig
+        .app
+        .crypto
+        .opaque2_registration_response_at(epoch, email.as_bytes(), &request)
+        .expect("registration response");
+    let (record, export_key) = opaque2::client_registration_finish(state, secret, &response)
+        .expect("registration finish");
+    let mut user = rig.app.store.user_by_email(email).expect("the account");
+    let id = user.id;
+    user.opaque_record = Some(record);
+    rig.app.store.put_user(user);
+    let mut resilience = UserRepo::resilience(&rig.app.store, id)
+        .await
+        .expect("resilience");
+    resilience.auth_protocol_version = 2;
+    resilience.opaque_epoch = epoch;
+    rig.app
+        .store
+        .set_resilience(id, resilience)
+        .await
+        .expect("stored");
+    export_key.to_vec()
+}
+
+/// A request with no session, from an address of its own.
+async fn anonymous(client: &Client, path: &str, body: Value) -> Reply {
+    client
+        .send(
+            "POST",
+            path,
+            Req {
+                body: Some(body),
+                peer: Some(next_peer()),
+                ..Req::default()
+            },
+        )
+        .await
+}
+
+/// Both of these used to answer an error where an unknown address got a normal answer.
+#[tokio::test]
+async fn the_older_start_endpoint_answers_another_epoch_with_the_stand_in() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    register_and_sign_in(&client, "v2@example.org").await;
+    on_opaque2(&rig, "v2@example.org", &PASSWORD, 1).await;
+    let active = rig.app.crypto.password.rotate_epoch();
+
+    // `opaque2`, asked under the active epoch for an account that is on the older one.
+    let (public, _, _) = rig
+        .app
+        .crypto
+        .opaque2_server_key(active)
+        .expect("the active key");
+    let public = kx1::PublicKey::from_bytes(&public).expect("a kx1 key");
+    for email in ["v2@example.org", "nobody@example.org"] {
+        let (_state, request) =
+            opaque2::client_login_start(&PASSWORD, email.as_bytes(), active, &public)
+                .expect("login start");
+        let started = anonymous(
+            &client,
+            "/kem/v2/auth/login/start",
+            json!({"email": email, "request": b64(&request)}),
+        )
+        .await;
+        assert_eq!(started.status, StatusCode::OK, "{email}");
+        assert_eq!(
+            unb64(started.json()["response"].as_str().expect("response")).len(),
+            opaque2::LOGIN_RESPONSE_LEN,
+            "{email}"
+        );
+    }
+
+    // `opaque1`, for an account whose epoch is no longer loaded.
+    rig.app.crypto.password.evict_epoch(1);
+    let (_state, request) =
+        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("login start");
+    for email in ["v1@example.org", "nobody@example.org"] {
+        let started = anonymous(
+            &client,
+            "/kem/v1/auth/opaque/start",
+            json!({"email": email, "request": b64(&request)}),
+        )
+        .await;
+        assert_eq!(started.status, StatusCode::OK, "{email}");
+        assert_eq!(
+            unb64(started.json()["response"].as_str().expect("response")).len(),
+            320,
+            "{email}"
+        );
+    }
 }

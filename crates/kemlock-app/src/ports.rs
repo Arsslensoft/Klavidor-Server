@@ -1204,6 +1204,11 @@ pub trait PasswordAuth: Send + Sync {
         1
     }
 
+    /// The OPRF epochs whose keys are loaded, newest first: the active one, then the older ones.
+    fn live_epochs(&self) -> Vec<u32> {
+        vec![self.active_epoch()]
+    }
+
     /// Evaluates an OPAQUE registration request under a specific server OPRF `epoch`.
     fn registration_response_at(
         &self,

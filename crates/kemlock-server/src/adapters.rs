@@ -285,6 +285,20 @@ impl PasswordAuth for ServerCrypto {
             .active
     }
 
+    fn live_epochs(&self) -> Vec<u32> {
+        let guard = self
+            .keyring
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .opaque2_epochs
+            .keys()
+            .rev()
+            .copied()
+            .filter(|epoch| *epoch <= guard.active && guard.epochs.contains_key(epoch))
+            .collect()
+    }
+
     fn registration_response(
         &self,
         credential_id: &[u8],
