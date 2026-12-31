@@ -3,7 +3,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { encodeB64 } from '@/lib/b64url';
-import { idBytes, keyWords, pairFingerprint, proquint, shortFingerprint } from './fingerprint';
+import {
+  identityAlgorithms,
+  idBytes,
+  keyWords,
+  pairFingerprint,
+  proquint,
+  shortFingerprint,
+} from './fingerprint';
 
 interface PairingVectors {
   fingerprint: {
@@ -90,5 +97,12 @@ describe('the display-only forms of one key', () => {
     expect([...idBytes('01020304-0506-0708-090a-0b0c0d0e0f10')]).toEqual([...idBytes('0102030405060708090a0b0c0d0e0f10')]);
     expect([...idBytes('0102030405060708090a0b0c0d0e0f10')]).toHaveLength(16);
     expect([...idBytes('AQIDBAUGBwgJCgsMDQ4PEA')]).toEqual([...idBytes('0102030405060708090a0b0c0d0e0f10')]);
+  });
+});
+
+describe('identityAlgorithms', () => {
+  it('names what a server signs with by the length of its identity key', () => {
+    expect(identityAlgorithms(encodeB64(new Uint8Array(1984)))).toBe('ML-DSA-65 + Ed25519');
+    expect(identityAlgorithms(encodeB64(new Uint8Array(2624)))).toBe('ML-DSA-87 + Ed25519');
   });
 });

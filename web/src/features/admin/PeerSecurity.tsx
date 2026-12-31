@@ -8,6 +8,7 @@ import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { Notice } from '@/ui/Notice';
 import { readEvery } from '../../app/readEvery';
 import { admin } from './client';
+import { identityAlgorithms } from './fingerprint';
 import { day, dateTime, relative } from './format';
 import { type LabelsOf, KeyBadge } from './keys';
 import { type AdminNav, useAdminNav } from './nav';
@@ -76,7 +77,7 @@ function PeerCards({
             <KeyBadge identityKey={peer.identityKey} labelsOf={labelsOf} />
           </div>
           <dl className="kv">
-            <Fact label={t('admin.peer.algorithms')}>ML-DSA-65 + Ed25519</Fact>
+            <Fact label={t('admin.peer.algorithms')}>{identityAlgorithms(peer.identityKey)}</Fact>
             <Fact label={t('admin.peer.pinned')}>{t('admin.peer.pinnedBody', { date: dateTime(peer.pinnedAt) })}</Fact>
             <Fact label={t('admin.peer.lastPresented')}>
               {data.lastHandshakeAt === null ? '—' : dateTime(data.lastHandshakeAt)}
@@ -247,7 +248,7 @@ export function SelfSection({
             <span className="hint">{t('admin.peer.identityKey')}</span>
             <KeyBadge identityKey={self.server.identityKey} labelsOf={labelsOf} />
             <span className="hint">
-              ML-DSA-65 + Ed25519 · {self.identityFingerprint}
+              {identityAlgorithms(self.server.identityKey)} · {self.identityFingerprint}
             </span>
           </div>
           <dl className="kv">

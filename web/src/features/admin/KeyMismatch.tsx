@@ -10,7 +10,7 @@ import { Notice } from '@/ui/Notice';
 import { admin } from './client';
 import { bytes, dateTime, day } from './format';
 import { vaultName } from './vaultName';
-import type { KeyLabels } from './fingerprint';
+import { type KeyLabels, identityAlgorithms } from './fingerprint';
 import { type LabelsOf, useKeyLabels } from './keys';
 import { type AdminNav, useAdminNav } from './nav';
 import { useReauth } from './reauth';
@@ -71,6 +71,8 @@ export function KeyMismatchView({
   const [copied, setCopied] = useState(false);
   const [pairing, setPairing] = useState(false);
   const name = data.peer.name;
+  // The offered key may be of another suite than the pinned one: both are named then.
+  const algorithms = [...new Set([data.pinnedKey, data.offeredKey].map(identityAlgorithms))].join(' · ');
 
   function copyDetails(): void {
     if (!pinned || !offered) return;
@@ -99,7 +101,7 @@ export function KeyMismatchView({
       <section className="card" aria-labelledby="h-keys">
         <div className="adm-head">
           <h2 id="h-keys">{t('admin.mismatch.keys')}</h2>
-          <span className="hint">ML-DSA-65 + Ed25519</span>
+          <span className="hint">{algorithms}</span>
         </div>
         <div className="adm-pad">
           <div className="adm-cols">
