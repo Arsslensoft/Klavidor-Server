@@ -1,4 +1,4 @@
-// The combined sign-in and the identity check, against a stand-in server
+// The combined sign-in, the identity check and the move of an account, against a stand-in server
 // and the fake worker (docs/opaque2-pq-spec.md, section 4). The fake opens an answer whose first
 // byte is not 0 and accepts an identity MAC whose first byte is the protocol that signed in.
 
@@ -54,10 +54,12 @@ interface Server {
   records: number[];
   finish: Partial<SignInResponse>;
   identity: { publicKey?: string; mac?: (protocol: number) => string };
+  /** The second byte of the trial's answer: 0 makes the trial fail. */
+  trial: number;
 }
 
 function setup(over: Partial<Server> = {}, deviceId: string | null = null) {
-  const server: Server = { records: [3], finish: {}, identity: {}, ...over };
+  const server: Server = { records: [3], finish: {}, identity: {}, trial: 1, ...over };
   const session = createSession();
   const api = {
     prelogin: vi.fn(async (): Promise<Prelogin> => ({ ...stronger.kdf, stronger })),
@@ -89,7 +91,7 @@ function setup(over: Partial<Server> = {}, deviceId: string | null = null) {
       }),
     ),
     dropSession: vi.fn(async () => undefined),
-    twoFactor: vi.fn(async (): Promise<TokenResponse> => tokens),
+    twoFactor: vi.fn(async (): Promise<TokenResponse> => ({ ...tokens, moveGrant: 'grant-after-step' })),
     accountKeys: vi.fn(
       async (): Promise<AccountKeysResponse> => ({
         keyVersion: 1,
@@ -101,6 +103,9 @@ function setup(over: Partial<Server> = {}, deviceId: string | null = null) {
       }),
     ),
     loginStart2: vi.fn(async () => ({ loginState: 'recheck', response: bytes(3608, 1) })),
+    accountMoveStart: vi.fn(async () => ({ epoch: 3, response: bytes(60), ticket: 'ticket' })),
+    accountMoveProve: vi.fn(async () => ({ pending: 'pending', loginResponse: bytes(3608, server.trial) })),
+    accountMoveCommit: vi.fn(async () => undefined),
   };
   const secretKeys = createSecretKeyStore(memoryBackend());
   const deps: SignInDeps = {
@@ -120,6 +125,7 @@ function setup(over: Partial<Server> = {}, deviceId: string | null = null) {
 
 const signIn = (made: ReturnType<typeof setup>) => made.signIn.password('sam@example.co', 'correct horse battery');
 const finishBody = (made: ReturnType<typeof setup>) => made.api.signInFinish.mock.calls[0]![0];
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 beforeEach(() => resetFakeCrypto());
 
@@ -135,6 +141,7 @@ describe('the combined sign-in', () => {
     expect(fromUtf8(decodeB64(finishBody(made).deviceMac))).toBe('device-mac:session:2');
     expect(fakeCalls.filter((call) => call === 'verifyOpaque2ServerKey')).toHaveLength(2);
     expect(made.api.opaqueStart).not.toHaveBeenCalled();
+    expect(made.api.accountMoveStart).not.toHaveBeenCalled();
   });
 
   it('tries an older epoch, then opaque1, which names no epoch', async () => {
@@ -247,5 +254,62 @@ describe('an account another device moved in between', () => {
     movedKeys(made);
     made.api.loginStart2.mockResolvedValueOnce({ loginState: 'r', response: bytes(3608) });
     await expect(signIn(made)).rejects.toBeInstanceOf(SignInAgainError);
+  });
+});
+
+describe('moving the account', () => {
+  const granted = { finish: { moveGrant: 'grant' }, records: [1] };
+
+  it('runs after the sign-in: start, prove, trial, commit', async () => {
+    const made = setup(granted);
+    await signIn(made);
+    await vi.waitFor(() => expect(made.api.accountMoveCommit).toHaveBeenCalledTimes(1));
+    expect(made.api.accountMoveStart).toHaveBeenCalledWith({
+      grant: 'grant',
+      request: encodeB64(utf8('move-reg:3')),
+    });
+    expect(made.api.accountMoveProve).toHaveBeenCalledWith(
+      expect.objectContaining({ ticket: 'ticket', keyVersion: 1 }),
+    );
+    expect(made.api.accountMoveCommit).toHaveBeenCalledWith({
+      pending: 'pending',
+      finalization: encodeB64(utf8('move-fin')),
+    });
+  });
+
+  it('takes the grant of the second step', async () => {
+    const made = setup({ finish: { status: 'two_factor_required', tokens: null, challenge: 'c' }, records: [1] });
+    await expect(signIn(made)).resolves.toMatchObject({ status: 'second-step' });
+    expect(fakeCalls).not.toContain('accountMoveBegin');
+    await made.signIn.secondStep('123456');
+    await vi.waitFor(() => expect(made.api.accountMoveCommit).toHaveBeenCalledTimes(1));
+    expect(made.api.accountMoveStart).toHaveBeenCalledWith(expect.objectContaining({ grant: 'grant-after-step' }));
+  });
+
+  it('sends a commit that got no answer once more', async () => {
+    const made = setup(granted);
+    made.api.accountMoveCommit.mockRejectedValue(new NetworkError(new Error('cut')));
+    await signIn(made);
+    await vi.waitFor(() => expect(made.api.accountMoveCommit).toHaveBeenCalledTimes(2));
+    await settled();
+    expect(made.api.accountMoveCommit).toHaveBeenCalledTimes(2);
+  });
+
+  it('never commits when the trial fails, and the sign-in stands', async () => {
+    const made = setup({ ...granted, trial: 0 });
+    await expect(signIn(made)).resolves.toMatchObject({ status: 'signed-in' });
+    await vi.waitFor(() => expect(fakeCalls).toContain('accountMoveTrial'));
+    await settled();
+    expect(made.api.accountMoveCommit).not.toHaveBeenCalled();
+    expect(made.session.getState().status).toBe('unlocked');
+  });
+
+  it('stops when the server answers for another epoch', async () => {
+    const made = setup(granted);
+    made.api.accountMoveStart.mockResolvedValueOnce({ epoch: 4, response: bytes(60), ticket: 't' });
+    await signIn(made);
+    await vi.waitFor(() => expect(made.api.accountMoveStart).toHaveBeenCalled());
+    await settled();
+    expect(made.api.accountMoveProve).not.toHaveBeenCalled();
   });
 });
