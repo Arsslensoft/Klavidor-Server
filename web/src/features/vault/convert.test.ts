@@ -128,7 +128,7 @@ describe('what is read out of a note', () => {
     const card = await convertEntry(note('abcd-1234\n4111 1111 1111 1111'), 'backupCodes', MAKING);
     expect(card.data['codes']).toEqual([{ code: 'abcd-1234', used: false }]);
     expect(card.data['note']).toBe('4111 1111 1111 1111');
-    const codes = await convertEntry(note('3456 7890\n4111 1111 1111 1111'), 'backupCodes', MAKING);
+    const codes = await convertEntry(note('3456\n7890\n4111 1111 1111 1111'), 'backupCodes', MAKING);
     expect(codes.data['codes']).toContainEqual({ code: '4111', used: false });
     expect(codes.data['note']).toBeUndefined();
   });
@@ -142,6 +142,13 @@ describe('what is read out of a note', () => {
       }
     },
   );
+
+  it('reads a setup key under the labels services use', async () => {
+    for (const label of ['MFA', 'Manual entry key', "Clé d'authentification", 'Two-factor key']) {
+      const made = await convertEntry(note(`${label}: JBSW Y3DP EHPK 3PXP`), 'code', MAKING);
+      expect(made.data['secret']).toBe('JBSWY3DPEHPK3PXP');
+    }
+  });
 
   it('takes no unlabelled words for a secret', async () => {
     const offered = (await convertTargets(note('that with from them'))).map((found) => found.kind);
@@ -172,9 +179,10 @@ describe('what is read out of a note', () => {
     expect(made.data['note']).toBeUndefined();
   });
 
-  it('carries the wish to be asked for the password again to every type', async () => {
+  it('carries the wish to be asked for the password again, and offers only types that can ask', async () => {
     const source = note('abcd-1234', { reprompt: 1 });
-    for (const to of allowedTypes(source).filter((kind) => kind !== 'code' && kind !== 'key')) {
+    expect(allowedTypes(source)).toEqual(['login', 'code', 'backupCodes', 'card', 'identity']);
+    for (const to of ['login', 'backupCodes', 'card', 'identity'] as const) {
       expect((await convertEntry(source, to, MAKING)).data['reprompt']).toBe(1);
     }
   });

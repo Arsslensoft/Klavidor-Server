@@ -101,13 +101,61 @@
     "notices": []
   },
   {
+    "name": "codes set apart by wide spaces, the first line passing the Luhn check",
+    "from": {
+      "kind": "note",
+      "body": {
+        "id": "n11",
+        "title": "Codes de secours Google",
+        "text": "1234 5678   2345 6789\n3456 7890   4567 8901\n5678 9012   6789 0123",
+        "addedAt": 1
+      }
+    },
+    "to": "backup-codes",
+    "expect": {
+      "kind": "backup-codes",
+      "body": {
+        "id": "new",
+        "serviceName": "Google",
+        "codes": [
+          {
+            "code": "1234 5678",
+            "used": false
+          },
+          {
+            "code": "2345 6789",
+            "used": false
+          },
+          {
+            "code": "3456 7890",
+            "used": false
+          },
+          {
+            "code": "4567 8901",
+            "used": false
+          },
+          {
+            "code": "5678 9012",
+            "used": false
+          },
+          {
+            "code": "6789 0123",
+            "used": false
+          }
+        ],
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
+  },
+  {
     "name": "words that are no codes for certain",
     "from": {
       "kind": "note",
       "body": {
         "id": "n3",
         "title": "GitHub backup codes",
-        "text": "apple banana\ncherry",
+        "text": "apple banana\n\ncherry\nThese are the words the bank read to me over the telephone when I opened it.",
         "addedAt": 1
       }
     },
@@ -119,11 +167,7 @@
         "serviceName": "GitHub",
         "codes": [
           {
-            "code": "apple",
-            "used": false
-          },
-          {
-            "code": "banana",
+            "code": "apple banana",
             "used": false
           },
           {
@@ -131,12 +175,96 @@
             "used": false
           }
         ],
+        "note": "These are the words the bank read to me over the telephone when I opened it.",
         "addedAt": 1800000000000
       }
     },
     "notices": [
       "codesUnsure"
     ]
+  },
+  {
+    "name": "a card whose expiry has its word before it",
+    "from": {
+      "kind": "note",
+      "body": {
+        "id": "n14",
+        "title": "Travel card",
+        "text": "4111 1111 1111 1111\nExp 09/28",
+        "addedAt": 1
+      }
+    },
+    "to": "card",
+    "expect": {
+      "kind": "card",
+      "body": {
+        "id": "new",
+        "name": "Travel card",
+        "number": "4111111111111111",
+        "expMonth": 9,
+        "expYear": 2028,
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
+  },
+  {
+    "name": "a note that asks for the password again keeps asking",
+    "from": {
+      "kind": "note",
+      "body": {
+        "id": "n15",
+        "title": "Example",
+        "text": "abcd-1234\nefgh-5678",
+        "reprompt": 1,
+        "addedAt": 1
+      }
+    },
+    "to": "backup-codes",
+    "expect": {
+      "kind": "backup-codes",
+      "body": {
+        "id": "new",
+        "serviceName": "Example",
+        "codes": [
+          {
+            "code": "abcd-1234",
+            "used": false
+          },
+          {
+            "code": "efgh-5678",
+            "used": false
+          }
+        ],
+        "reprompt": 1,
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
+  },
+  {
+    "name": "a login whose note holds no code",
+    "from": {
+      "kind": "login",
+      "body": {
+        "id": "l9",
+        "name": "Shop",
+        "note": "cherry",
+        "addedAt": 1
+      }
+    },
+    "to": "backup-codes",
+    "expect": {
+      "kind": "backup-codes",
+      "body": {
+        "id": "new",
+        "serviceName": "Shop",
+        "codes": [],
+        "note": "cherry",
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
   },
   {
     "name": "a code to a note",
@@ -216,6 +344,62 @@
         "id": "n5",
         "title": "Example",
         "text": "TOTP: JBSW Y3DP EHPK 3PXP",
+        "addedAt": 1
+      }
+    },
+    "to": "otp",
+    "expect": {
+      "kind": "otp",
+      "body": {
+        "id": "new",
+        "type": "totp",
+        "issuer": "Example",
+        "label": "",
+        "secret": "JBSWY3DPEHPK3PXP",
+        "algorithm": "SHA1",
+        "digits": 6,
+        "period": 30,
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
+  },
+  {
+    "name": "a setup key in groups to a code",
+    "from": {
+      "kind": "note",
+      "body": {
+        "id": "n12",
+        "title": "Mail 2FA",
+        "text": "setup key: JBSW Y3DP EHPK 3PXP JBSW Y3DP",
+        "addedAt": 1
+      }
+    },
+    "to": "otp",
+    "expect": {
+      "kind": "otp",
+      "body": {
+        "id": "new",
+        "type": "totp",
+        "issuer": "Mail 2FA",
+        "label": "",
+        "secret": "JBSWY3DPEHPK3PXPJBSWY3DP",
+        "algorithm": "SHA1",
+        "digits": 6,
+        "period": 30,
+        "addedAt": 1800000000000
+      }
+    },
+    "notices": []
+  },
+  {
+    "name": "a secret in lower case groups of four, alone in a note",
+    "from": {
+      "kind": "note",
+      "body": {
+        "id": "n13",
+        "title": "Example",
+        "text": "jbsw y3dp ehpk 3pxp",
         "addedAt": 1
       }
     },
