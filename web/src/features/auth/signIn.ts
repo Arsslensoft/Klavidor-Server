@@ -26,6 +26,7 @@ import {
   SecretKeyInvalidError,
   SecretKeyRequiredError,
   SignInAgainError,
+  SignInEndedError,
   SignInKeysChangedError,
   WrongCodeError,
 } from '@/lib/errors';
@@ -548,7 +549,7 @@ export function createSignIn(deps: SignInDeps) {
     } catch (error) {
       if (error instanceof NetworkError) throw error;
     }
-    throw new SignInAgainError();
+    throw new SignInEndedError();
   }
 
   async function unlock(tokens: TokenResponse, grant = tokens.moveGrant ?? undefined): Promise<SignInStatus> {
@@ -607,7 +608,7 @@ export function createSignIn(deps: SignInDeps) {
         }
       } catch (error) {
         // The record moved under this sign-in: not a damaged vault.
-        throw movedSince ? new SignInAgainError() : error;
+        throw movedSince ? new SignInEndedError() : error;
       }
       // `unlock` / `unlockV3` consumed masterKey and exportKey in the worker on success; wipe their
       // JS handles and clear them before `forget()` so they are not released twice.

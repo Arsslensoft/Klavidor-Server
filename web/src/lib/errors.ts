@@ -38,6 +38,9 @@ export class SignInAgainError extends Error {
   }
 }
 
+/** The same, where the sign-in being made has been dropped: there is nothing left to sign out of. */
+export class SignInEndedError extends SignInAgainError {}
+
 /** A wrap, the account keys and the public bundle that are not of one key version. */
 export class KeysMismatchError extends Error {
   constructor() {
@@ -243,6 +246,7 @@ export function describeError(error: unknown): Described {
   }
   if (error instanceof ServerChangedError) return { id: 'error.serverChanged' };
   if (error instanceof SignInKeysChangedError) return { id: 'error.signInKeysChanged' };
+  if (error instanceof SignInEndedError) return { id: 'error.signInEnded' };
   if (error instanceof SignInAgainError) return { id: 'error.signOutAndIn' };
   if (error instanceof KeysMismatchError) return { id: 'error.keysMismatch' };
   if (error instanceof WrongCodeError) return { id: 'error.codeWrong' };

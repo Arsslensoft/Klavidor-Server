@@ -18,7 +18,13 @@ import { createSession } from '@/app/session';
 import { UnreadableSignInError } from '@/crypto/opaque2';
 import { createSecretKeyStore, memoryBackend } from '@/features/secretKey/store';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
-import { CredentialsError, ServerChangedError, SignInAgainError, SignInKeysChangedError } from '@/lib/errors';
+import {
+  CredentialsError,
+  ServerChangedError,
+  SignInEndedError,
+  SignInKeysChangedError,
+  describeError,
+} from '@/lib/errors';
 import { crypto, fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
 import { type SignInDeps, createSignIn } from './signIn';
 
@@ -253,7 +259,10 @@ describe('an account another device moved in between', () => {
     const made = setup({ records: [1] });
     movedKeys(made);
     made.api.loginStart2.mockResolvedValueOnce({ loginState: 'r', response: bytes(3608) });
-    await expect(signIn(made)).rejects.toBeInstanceOf(SignInAgainError);
+    // The sign-in is dropped by then, so the words don't ask to sign out of it first.
+    const failed = await signIn(made).catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(SignInEndedError);
+    expect(describeError(failed)).toEqual({ id: 'error.signInEnded' });
   });
 });
 
