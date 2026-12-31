@@ -53,7 +53,7 @@ describe.skipIf(!built)('the WebAssembly module', () => {
     const factory: WasmFactory = () => new module.Vault();
     dispatch = createDispatcher({
       loadWasm: async () => factory,
-      dpop: { proof: async () => '', reset: async () => undefined },
+      dpop: { proof: async () => '', thumbprint: async () => '', reset: async () => undefined },
     });
   });
 
@@ -143,7 +143,7 @@ describe.skipIf(!built)('the sharing and space operations of the real module', (
     const factory: WasmFactory = () => new module.Vault();
     dispatch = createDispatcher({
       loadWasm: async () => factory,
-      dpop: { proof: async () => '', reset: async () => undefined },
+      dpop: { proof: async () => '', thumbprint: async () => '', reset: async () => undefined },
     });
   });
 

@@ -49,6 +49,29 @@ export interface WasmVault {
   opaqueRegisterFinish(state: number, master: number, response: string): string;
   opaqueLoginStart(master: number): string;
   opaqueLoginFinish(state: number, master: number, response: string): string;
+  verifyOpaque2ServerKey(
+    epoch: number,
+    serverKx1Public: string,
+    serverKx1Sig: string,
+    serverIdentityPublic: string,
+  ): void;
+  opaque2RegisterStart(authSecret: number, email: string, epoch: number, serverKx1Public: string): string;
+  opaque2RegisterFinish(state: number, authSecret: number, response: string): string;
+  opaque2LoginStart(authSecret: number, email: string, epoch: number, serverKx1Public: string): string;
+  opaque2LoginFinish(state: number, authSecret: number, response: string): string;
+  signInFinish(protocol: number, state: number, secret: number, response: string): string;
+  signInDeviceMac(session: number, jkt: string): string;
+  signInIdentityOk(session: number, identityPublic: string, mac: string): boolean;
+  accountMoveBegin(session: number, passwordKey: number, authSecret: number): number;
+  accountMoveRegisterStart(
+    handle: number,
+    email: string,
+    epoch: number,
+    serverKx1Public: string,
+    serverKx1Sig: string,
+  ): string;
+  accountMoveRecord(handle: number, response: string, accountId: string): string;
+  accountMoveTrial(handle: number, loginResponse: string): string;
   /** The open account's root key under a new master key and export key: base64url, 92 bytes. */
   rewrapRoot(master: number, exportKey: number): string;
   /** Like `newAccount` with no password wrap, leaving the account unlocked. */

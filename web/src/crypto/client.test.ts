@@ -31,7 +31,7 @@ function channel(vault: Partial<WasmVault>) {
     },
     createDispatcher({
       loadWasm: async () => () => vault as WasmVault,
-      dpop: { proof: async () => 'proof', reset: async () => undefined },
+      dpop: { proof: async () => 'proof', thumbprint: async () => 'thumbprint', reset: async () => undefined },
     }),
   );
 
