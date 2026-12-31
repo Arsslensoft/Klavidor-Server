@@ -20,6 +20,8 @@ export interface SecretKeyCardProps {
    * account has a key.
    */
   state: 'add' | 'make' | 'show';
+  /** The account's `secretKeyVersion`: 0 is none, 1 the older 128-bit key, 2 the current one. */
+  version?: number | undefined;
   /** A second step is on, so a fresh proof is asked beside the password. */
   secondStep: boolean;
   /** Set for an account with no master password: how it proves itself instead. */
@@ -58,6 +60,7 @@ type Step =
 export function SecretKeyCard({
   email,
   state,
+  version,
   secondStep,
   passwordless,
   keyProof,
@@ -71,6 +74,9 @@ export function SecretKeyCard({
   const [proof, setProof] = useState<StepProof>('');
   const [done, setDone] = useState<'added' | 'made'>();
   const mails = secondStep && !passwordless;
+  // Only beside a master password: an account without one has no password to guess.
+  const older = state === 'show' && version === 1 && !passwordless;
+  const weaker = older || (state === 'add' && version === 0);
 
   function close() {
     setStep({ at: 'idle' });
@@ -145,6 +151,19 @@ export function SecretKeyCard({
       {done ? (
         <Notice icon="check" live>
           <p>{t(done === 'added' ? 'secretKey.card.added' : 'secretKey.card.made')}</p>
+        </Notice>
+      ) : null}
+      {weaker && !done && step.at === 'idle' ? (
+        <Notice>
+          <p>{t('secretKey.card.stronger')}</p>
+          {/* A key can't be swapped by itself: replacing the vault key makes a new one. */}
+          {older && replaceKey ? (
+            <div>
+              <Button size="small" onPress={replaceKey}>
+                {t('passkey.note.replace')}
+              </Button>
+            </div>
+          ) : null}
         </Notice>
       ) : null}
       {done === 'added' && replaceKey ? (

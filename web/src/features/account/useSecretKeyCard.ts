@@ -122,6 +122,7 @@ export function useSecretKeyCard({
       : {
           email,
           state: face,
+          version,
           secondStep,
           passwordless,
           keyProof,
