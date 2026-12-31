@@ -252,6 +252,12 @@ describe('tokens', () => {
     ).rejects.toBeInstanceOf(NetworkError);
   });
 
+  it('puts a time limit on reading the config', async () => {
+    const t = setup([jsonResponse({})]);
+    await t.api.config();
+    expect(t.fetch.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it('puts a time limit on every call of an account move', async () => {
     const t = setup([jsonResponse({}), jsonResponse({}), new Response(null, { status: 204 })], fresh);
     await t.api.accountMoveStart({ grant: 'g', request: 'r' });

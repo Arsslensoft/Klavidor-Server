@@ -580,7 +580,13 @@ export function createApi(deps: ApiDeps) {
   }
 
   async function readConfig(query = ''): Promise<ConfigResponse> {
-    const config = await json<ConfigResponse>({ method: 'GET', path: `${BASE}/config${query}`, mode: 'public' });
+    const config = await json<ConfigResponse>({
+      method: 'GET',
+      path: `${BASE}/config${query}`,
+      mode: 'public',
+      // A renewal waits for it, and what waits for the renewal with it.
+      timeoutMs: KEYED_CALL_MS,
+    });
     noteServerFeatures(config.features);
     proofListed = config.features?.includes(DEVICE_PROOF_FEATURE) ?? false;
     return config;
