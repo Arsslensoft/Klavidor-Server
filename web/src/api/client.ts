@@ -143,8 +143,8 @@ export interface Call {
   timeoutMs?: number;
   /** A 304 is an answer, not an error (sync). */
   allowNotModified?: boolean;
-  /** With a renewal: the second key the server knows of the session whose token is sent. */
-  enrolled?: string;
+  /** With a renewal: the session whose refresh token is sent. */
+  renews?: Tokens;
 }
 
 export type Precondition = { ifMatch: number } | { ifNoneMatch: true };
@@ -215,6 +215,8 @@ interface Proving {
   /** The server asked for the proof that had not been sent. */
   required?: boolean;
   signedAgain?: boolean;
+  /** The session the request was begun for: no other is ended over its second key. */
+  of?: Tokens;
 }
 
 const ONE_SHOT_BODY_KEYS = new Set(['loginState', 'proof', 'code', 'credential']);
@@ -308,7 +310,7 @@ export function createApi(deps: ApiDeps) {
       return { proof: await deps.dpop(call.method, htu, nonce, ...token), body: call.body };
     }
     const enrolled =
-      ask.purpose === 2 ? call.enrolled : ask.purpose === 4 ? deps.tokens.get()?.secondKey : undefined;
+      ask.purpose === 2 ? call.renews?.secondKey : ask.purpose === 4 ? deps.tokens.get()?.secondKey : undefined;
     const { proof, device } = await deps.device.sign(call.method, htu, nonce, access, {
       ...ask,
       ...(enrolled === undefined ? {} : { enrolled }),
@@ -327,19 +329,15 @@ export function createApi(deps: ApiDeps) {
       throw new DeviceKeyBusyError();
     }
     if (ask.purpose !== 1 && device.status === 'lost') {
-      await keyLost(enrolled);
+      // Another sign-in's tokens may be here by now: they are not ended over the key of these.
+      if (deps.tokens.get() === proving.of) await keyLost(enrolled);
       throw new ApiError(401, undefined, 'The session has ended');
     }
     return { proof, body: call.body };
   }
 
   /** Whether a request refused over the second key is to be made again. */
-  async function againAfterRefusal(
-    call: Call,
-    slug: string,
-    proving: Proving,
-    held: Tokens | undefined,
-  ): Promise<boolean> {
+  async function againAfterRefusal(call: Call, slug: string, proving: Proving): Promise<boolean> {
     if (!deps.device) return false;
     const purpose = deviceAsk(call.method, call.path, call.body)?.purpose;
     if (slug === 'device-proof-required') {
@@ -361,7 +359,7 @@ export function createApi(deps: ApiDeps) {
       else deps.onDeviceProof?.('refused');
     } else if (slug === 'device-proof-mismatch' && proving.sent !== undefined && purpose !== 1) {
       // Another sign-in's tokens are here by now: they are not ended over this one's key.
-      if (deps.tokens.get() === held) await keyLost(proving.sent);
+      if (deps.tokens.get() === proving.of) await keyLost(proving.sent);
     }
     return false;
   }
@@ -438,7 +436,7 @@ export function createApi(deps: ApiDeps) {
           body: { grantType: 'refresh_token', refreshToken: current.refresh, ...clientFeatures(names) },
           // Such a call may be the one that renews, and waits for this.
           timeoutMs: KEYED_CALL_MS,
-          ...(current.secondKey === undefined ? {} : { enrolled: current.secondKey }),
+          renews: current,
         });
       } catch (error) {
         const pause = RENEW_AGAIN_MS[attempt];
@@ -502,6 +500,8 @@ export function createApi(deps: ApiDeps) {
     if (deps.device && startsSignIn(call.path, deps.tokens.get() !== undefined)) {
       await deps.device.forSignIn().catch(() => undefined);
     }
+    // Read before the config is: a sign-in may replace the session meanwhile.
+    const proving: Proving = { of: call.renews ?? deps.tokens.get() };
     const asked =
       deps.device && proofListed === undefined ? deviceAsk(call.method, call.path, call.body) : undefined;
     if (asked) {
@@ -509,8 +509,6 @@ export function createApi(deps: ApiDeps) {
       // A sign-in compares with nothing, so it can go without one; the rest wait until it is read.
       await (asked.purpose === 1 ? read.catch(() => undefined) : read);
     }
-    const proving: Proving = {};
-    let held = deps.tokens.get();
     let refreshed = false;
     let nonceRetried = false;
     let limited = 0;
@@ -532,7 +530,7 @@ export function createApi(deps: ApiDeps) {
         if (plain) call = { ...call, body: plain };
         continue;
       }
-      if (error.status === 401 && (await againAfterRefusal(call, error.slug, proving, held))) continue;
+      if (error.status === 401 && (await againAfterRefusal(call, error.slug, proving))) continue;
       // A server rolled back to a release that does not know `clientFeatures` refuses the member:
       // its config is read again, and the call goes once more without it.
       if (error.status === 400) {
@@ -564,7 +562,7 @@ export function createApi(deps: ApiDeps) {
         deps.tokens.get()
       ) {
         refreshed = true;
-        held = await refresh();
+        proving.of = await refresh();
         // The proof is not sent twice: the person is asked to try again with a new one.
         if (hasOneShotBody(call.body)) throw new SessionRenewedError();
         continue;

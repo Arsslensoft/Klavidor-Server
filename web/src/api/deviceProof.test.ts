@@ -144,7 +144,10 @@ function setup(responses: Response[], keys: DeviceSigned[] = [], tokens: Tokens 
   });
   const bodyOf = (call: number) => JSON.parse(String(fetch.mock.calls[call]?.[1]?.body)) as Record<string, unknown>;
   const paths = () => fetch.mock.calls.map(([url]) => String(url));
-  return { api, fetch, device, onDeviceProof, onSessionEnded, bodyOf, paths, tokens: () => stored };
+  const signIn = (next: Tokens) => {
+    stored = next;
+  };
+  return { api, fetch, device, onDeviceProof, onSessionEnded, bodyOf, paths, signIn, tokens: () => stored };
 }
 
 beforeEach(() => forgetServerFeatures());
@@ -247,6 +250,19 @@ describe('a renewal and the second key', () => {
     expect(t.device.retire).toHaveBeenCalledWith('known');
     expect(t.tokens()).toBeUndefined();
     expect(t.onDeviceProof).toHaveBeenCalledWith('lost');
+  });
+
+  it('ends no newer session when the key of an older one is found gone', async () => {
+    const t = setup([listed()]);
+    const newer = { ...session, access: 'newer', refresh: 'CCCC' };
+    t.device.sign.mockImplementationOnce(async () => {
+      t.signIn(newer);
+      return { proof: 'signed-proof', device: { status: 'lost' } };
+    });
+    await expect(t.api.refresh()).rejects.toMatchObject({ status: 401 });
+    expect(t.tokens()).toEqual(newer);
+    expect(t.device.retire).not.toHaveBeenCalled();
+    expect(t.onSessionEnded).not.toHaveBeenCalled();
   });
 
   it('is not sent while the key is busy, and says after a while that it keeps failing', async () => {
