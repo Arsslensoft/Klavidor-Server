@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
-import { tokensFromResponse } from '@/api/client';
+import { renewedTokens } from '@/api/client';
 import { createProfileApi } from '@/api/profile';
 import { createSecondStepsApi } from '@/api/twoStep';
 import { api, session } from '@/app/services';
@@ -36,7 +36,9 @@ const deps: ProfileDeps = {
       const release = api.holdSession();
       try {
         const changed = await profileApi.changePassword(change);
-        if (changed.tokens) session.tokenStore.set(tokensFromResponse(changed.tokens, Date.now()));
+        if (changed.tokens) {
+          session.tokenStore.set(renewedTokens(changed.tokens, Date.now(), session.tokenStore.get()));
+        }
         return changed;
       } finally {
         release();

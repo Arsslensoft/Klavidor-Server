@@ -26,7 +26,7 @@
 // server without `rotation-2` takes neither an account that is in a space nor one with replicas, and
 // both are refused here or there.
 import { ApiError, isApiError, keysMayHaveChanged } from '@/api/errors';
-import { type Api, tokensFromResponse } from '@/api/client';
+import { type Api, renewedTokens } from '@/api/client';
 import type { Session } from '@/app/session';
 import type { Proof } from '@/api/twoStep';
 import type {
@@ -214,9 +214,10 @@ export function rotationSession(
     keep: (tokens: TokenResponse) => {
       // Sealed for the old key version: a reload asks for the master password.
       session.sealedRoot.clear();
-      session.keepForReload(tokensFromResponse(tokens, now()));
+      session.keepForReload(renewedTokens(tokens, now(), session.tokenStore.get()));
     },
-    use: (tokens: TokenResponse) => session.tokenStore.set(tokensFromResponse(tokens, now())),
+    use: (tokens: TokenResponse) =>
+      session.tokenStore.set(renewedTokens(tokens, now(), session.tokenStore.get())),
   };
 }
 

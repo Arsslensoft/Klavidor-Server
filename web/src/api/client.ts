@@ -179,6 +179,15 @@ export function tokensFromResponse(response: TokenResponse, now: number): Tokens
 }
 
 /**
+ * Tokens handed out for the same device with no proof asked (a new password, replaced keys): the
+ * server still knows the second key it knew.
+ */
+export function renewedTokens(response: TokenResponse, now: number, held: Tokens | undefined): Tokens {
+  const secondKey = held?.secondKey;
+  return { ...tokensFromResponse(response, now), ...(secondKey === undefined ? {} : { secondKey }) };
+}
+
+/**
  * How long a call may take that is made while the account's keys are held (local/gate.ts): another
  * tab's unlock waits for it, so it must end.
  */

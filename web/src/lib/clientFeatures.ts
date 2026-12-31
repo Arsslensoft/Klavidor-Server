@@ -2,7 +2,7 @@
 // renewal. Only a server that lists `client-features` takes it: an older one refuses the member.
 
 /** Names such as `opaque2`, `passkey-mldsa` and `device-proof-2`. */
-export const CLIENT_FEATURES: readonly string[] = ['opaque2'];
+export const CLIENT_FEATURES: readonly string[] = ['opaque2', 'device-proof-2'];
 
 const SERVER_FEATURE = 'client-features';
 
