@@ -434,11 +434,23 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
     /// Writes an event; a failure is logged, never raised, because what the event describes has
     /// already happened.
     pub async fn record(&self, action: &'static str, user: UserId, device: Option<DeviceId>) {
+        self.record_about(action, user, device, None).await;
+    }
+
+    /// [`record`](Self::record), naming what the event is about where that is no device: an agent
+    /// runner.
+    pub async fn record_about(
+        &self,
+        action: &'static str,
+        user: UserId,
+        device: Option<DeviceId>,
+        target: Option<String>,
+    ) {
         let event = Event {
             actor: Some(user),
             device,
             action,
-            target: None,
+            target,
             at: self.env.now(),
         };
         if let Err(e) = self.events.record(event).await {

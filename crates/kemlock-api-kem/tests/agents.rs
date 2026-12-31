@@ -1386,6 +1386,22 @@ async fn a_runner_with_a_second_key_must_prove_it() {
         refresh_runner(&runner, &third, Some(1)).await.status,
         StatusCode::UNAUTHORIZED
     );
+
+    // Each event names the runner.
+    let runner_id = Uuid::from_bytes(rc.runner_id).to_string();
+    let events = h.app.store.events();
+    for action in [
+        "auth.second_key_enrolled",
+        "auth.second_key_missing",
+        "auth.second_key_mismatch",
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.action == action && e.target.as_deref() == Some(runner_id.as_str())),
+            "{action}"
+        );
+    }
 }
 
 #[tokio::test]

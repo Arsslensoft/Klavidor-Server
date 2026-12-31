@@ -3105,7 +3105,7 @@ where
         );
     }
     if let Some(action) = action {
-        env.api.sessions().record(action, runner.user, None).await;
+        record_runner_event(env, runner, action).await;
     }
     Problem::from(error)
 }
@@ -3149,11 +3149,26 @@ where
         // Held already, this one: some databases count an unchanged row as not written.
         return Ok(());
     }
+    record_runner_event(env, runner, pq_proof::EVENT_ENROLLED).await;
+    Ok(())
+}
+
+/// Writes an event of a runner's second key. A runner is no device, so it is the target.
+async fn record_runner_event<S, P, K, A>(
+    env: &Env<S, P, K, A>,
+    runner: &PairedRunner,
+    action: &'static str,
+) where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    A: AgentRepo + Clone + 'static,
+{
+    let target = Some(runner.runner_id.0.to_string());
     env.api
         .sessions()
-        .record(pq_proof::EVENT_ENROLLED, runner.user, None)
+        .record_about(action, runner.user, None, target)
         .await;
-    Ok(())
 }
 
 async fn runner_create_request<S, P, K, A>(
