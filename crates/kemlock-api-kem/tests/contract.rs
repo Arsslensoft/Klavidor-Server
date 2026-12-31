@@ -687,9 +687,24 @@ async fn the_new_routes_are_documented() {
 
 mod device_features {
     use super::*;
+    use common::fakes::profile::FakeProfile;
+    use kemlock_api_kem::profile_router;
     use kemlock_app::ports::{DeviceRepo, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
     use kemlock_app::sealed::PURPOSE_TOTP;
     use kemlock_domain::{Device, DeviceId};
+
+    /// As the outer one, with the profile's routes, which give `devicesSupport`.
+    async fn signed_in() -> (App, Client, Session) {
+        let mut app = App::new(true);
+        let repo = FakeProfile::over(&app.store);
+        app.router = app
+            .router
+            .clone()
+            .merge(profile_router(app.api.clone(), repo));
+        let client = app.client();
+        let session = register_and_sign_in(&client, EMAIL).await;
+        (app, client, session)
+    }
 
     fn reporting(kind: &str, features: &[&str]) -> Value {
         json!({"name": "New phone", "kind": kind, "clientFeatures": features})
