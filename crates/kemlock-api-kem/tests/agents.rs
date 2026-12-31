@@ -17,7 +17,6 @@ use kemlock_app::federation_view::{
 };
 use kemlock_app::ports::StoreError;
 use kemlock_crypto::agent1::KxSuite;
-use kemlock_crypto::device_proof as wire;
 use kemlock_crypto::agent1::approver::{
     ApproverEntry, ApproverSetBody, open_approver_set_box, seal_approver_set_box,
     verify_next_approver_set,
@@ -27,6 +26,7 @@ use kemlock_crypto::agent1::pairing::{
     pairing_check_code, runner_pk_hash, sas_phone_commit, sas_word_indexes, sign_enroll_candidate,
     verify_enroll_candidate,
 };
+use kemlock_crypto::device_proof as wire;
 use kemlock_crypto::hash::sha256;
 use kemlock_crypto::kx1;
 use kemlock_crypto::sig::{SigSigningKey, SigSuite, context as sig_ctx};
@@ -1293,7 +1293,11 @@ async fn a_spent_runner_refresh_token_after_its_grace_or_with_another_key_revoke
 /// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
 async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
     const PATH: &str = "/kem/v1/agents/runner/token/refresh";
-    let subject = unb64(refresh_token.strip_prefix("klv_rr_").expect("a runner token"));
+    let subject = unb64(
+        refresh_token
+            .strip_prefix("klv_rr_")
+            .expect("a runner token"),
+    );
     let mut attempt = 0;
     loop {
         let dpop = runner.proof_for("POST", PATH, None);

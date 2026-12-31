@@ -1695,10 +1695,7 @@ impl AgentRepo for SqlStore {
         }))
     }
 
-    async fn runner_second_key(
-        &self,
-        runner_id: RunnerId,
-    ) -> Result<Option<[u8; 32]>, StoreError> {
+    async fn runner_second_key(&self, runner_id: RunnerId) -> Result<Option<[u8; 32]>, StoreError> {
         runners::Entity::find_by_id(runner_id.0)
             .one(self.writer())
             .await

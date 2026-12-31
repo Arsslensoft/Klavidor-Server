@@ -80,9 +80,7 @@ async fn refresh_with(
 /// A session whose device enrolled the key of seed 1.
 async fn enrolled() -> (World, UserId, TokenPair) {
     let (world, user, first) = signed_in().await;
-    let next = refresh_with(&world, &first, Some(1))
-        .await
-        .expect("enrols");
+    let next = refresh_with(&world, &first, Some(1)).await.expect("enrols");
     (world, user, next)
 }
 

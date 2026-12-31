@@ -111,7 +111,11 @@ pub(crate) fn verify_in<B: Backend>(
     if public_key.len() != PUBLIC_KEY_LEN || signature.len() != SIGNATURE_LEN {
         return Err(Error::invalid());
     }
-    B::mldsa87_verify(public_key, &message(purpose, dpop_proof, subject), signature)
+    B::mldsa87_verify(
+        public_key,
+        &message(purpose, dpop_proof, subject),
+        signature,
+    )
 }
 
 #[cfg(test)]

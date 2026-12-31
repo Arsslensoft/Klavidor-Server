@@ -485,8 +485,7 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         }
         let mut sign_in = api.device_sign_in();
         // A refused device proof leaves the approval to be used.
-        sign_in.sessions.second_key =
-            device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
+        sign_in.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
         let verified = sign_in.verify(&challenge, &proof.jkt).await;
         api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, signed_in_ids))
             .await;

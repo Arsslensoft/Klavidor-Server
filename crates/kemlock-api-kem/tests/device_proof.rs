@@ -169,10 +169,7 @@ async fn a_sign_in_stores_the_key_and_every_refresh_then_takes_it() {
     let hash = wire::key_hash(&wire::public_key(&[1; wire::SEED_LEN]).expect("a public key"));
     assert_eq!(held(&app, &session), Some(hash));
 
-    assert_refused(
-        &refresh(&client, &session).await,
-        "device-proof-required",
-    );
+    assert_refused(&refresh(&client, &session).await, "device-proof-required");
     let wrong = post_proving(
         &client,
         TOKEN,
@@ -209,28 +206,10 @@ async fn a_sign_in_proof_is_checked_before_anything_is_used_up() {
     let (body, login_state) = finish_body(&client).await;
     let subject = unb64(&login_state);
 
-    let wrong = post_proving(
-        &client,
-        FINISH,
-        None,
-        &body,
-        1,
-        Purpose::Refresh,
-        &subject,
-    )
-    .await;
+    let wrong = post_proving(&client, FINISH, None, &body, 1, Purpose::Refresh, &subject).await;
     assert_refused(&wrong, "device-proof-invalid");
     // The same login state still finishes.
-    let signed = post_proving(
-        &client,
-        FINISH,
-        None,
-        &body,
-        1,
-        Purpose::SignIn,
-        &subject,
-    )
-    .await;
+    let signed = post_proving(&client, FINISH, None, &body, 1, Purpose::SignIn, &subject).await;
     assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
 }
 
@@ -266,12 +245,7 @@ async fn a_replayed_proof_is_refused() {
 
     let dpop = client.proof_for("POST", TOKEN, None);
     let mut body = refresh_body(&session);
-    body["deviceProof"] = proof_json(
-        1,
-        Purpose::Refresh,
-        &dpop,
-        &unb64(&session.refresh_token),
-    );
+    body["deviceProof"] = proof_json(1, Purpose::Refresh, &dpop, &unb64(&session.refresh_token));
     let request = Req {
         proof: Some(dpop),
         body: Some(body),
@@ -324,7 +298,12 @@ async fn an_approval_takes_the_second_keys_proof() {
         &subject,
     )
     .await;
-    assert_eq!(denied.status, StatusCode::BAD_REQUEST, "{:?}", denied.json());
+    assert_eq!(
+        denied.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        denied.json()
+    );
 
     let proof = password_proof(&open, EMAIL).await;
     let body = json!({"decision": "approve", "sealedKey": b64(&sealed), "proof": proof});
@@ -334,16 +313,7 @@ async fn an_approval_takes_the_second_keys_proof() {
     assert_refused(&bare, "device-proof-required");
 
     // The refusal did not use the password up.
-    let approved = post_proving(
-        &open,
-        &path,
-        token,
-        &body,
-        1,
-        Purpose::Approval,
-        &subject,
-    )
-    .await;
+    let approved = post_proving(&open, &path, token, &body, 1, Purpose::Approval, &subject).await;
     assert_eq!(approved.status, StatusCode::NO_CONTENT);
 }
 

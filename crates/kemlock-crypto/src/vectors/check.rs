@@ -3079,9 +3079,7 @@ fn device_proof_file<B: Backend>(doc: &Value) {
             device_proof::verify_in::<B>(&public, purpose, proof, &longer, &signature).is_err()
         );
         let changed = flip(signature.clone(), 0);
-        assert!(
-            device_proof::verify_in::<B>(&public, purpose, proof, &subject, &changed).is_err()
-        );
+        assert!(device_proof::verify_in::<B>(&public, purpose, proof, &subject, &changed).is_err());
         let own = device_proof::sign_in::<B>(&seed, purpose, proof, &subject).expect("sign");
         device_proof::verify_in::<B>(&public, purpose, proof, &subject, &own).expect("own");
     }

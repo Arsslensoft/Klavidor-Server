@@ -680,10 +680,7 @@ impl AgentRepo for MemoryAgentRepo {
             }))
     }
 
-    async fn runner_second_key(
-        &self,
-        runner_id: RunnerId,
-    ) -> Result<Option<[u8; 32]>, StoreError> {
+    async fn runner_second_key(&self, runner_id: RunnerId) -> Result<Option<[u8; 32]>, StoreError> {
         Ok(self.lock().second_keys.get(&runner_id).copied())
     }
 

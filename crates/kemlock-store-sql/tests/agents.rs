@@ -1736,15 +1736,11 @@ async fn a_runner_keeps_the_first_second_key(store: &SqlStore) {
         Ok(false)
     );
     assert_eq!(
-        store
-            .enrol_runner_second_key(runner_id, jkt, first)
-            .await,
+        store.enrol_runner_second_key(runner_id, jkt, first).await,
         Ok(true)
     );
     assert_eq!(
-        store
-            .enrol_runner_second_key(runner_id, jkt, other)
-            .await,
+        store.enrol_runner_second_key(runner_id, jkt, other).await,
         Ok(false)
     );
     assert_eq!(store.runner_second_key(runner_id).await, Ok(Some(first)));
@@ -1781,9 +1777,7 @@ async fn a_runner_keeps_the_first_second_key(store: &SqlStore) {
         .await
         .expect("revoke");
     assert_eq!(
-        store
-            .enrol_runner_second_key(runner_id, jkt, first)
-            .await,
+        store.enrol_runner_second_key(runner_id, jkt, first).await,
         Ok(false)
     );
 }
