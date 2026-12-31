@@ -42,6 +42,12 @@ mod mldsa {
         Error::invalid()
     }
 
+    pub(super) fn verify44(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        UnparsedPublicKey::new(&signature::ML_DSA_44, public)
+            .verify(msg, sig)
+            .map_err(invalid)
+    }
+
     pub(super) fn public(seed: &[u8; MLDSA_SEED_LEN]) -> Result<Vec<u8>, Error> {
         let pair = signature::PqdsaKeyPair::from_seed(&signature::ML_DSA_65_SIGNING, seed)
             .map_err(invalid)?;
@@ -268,6 +274,10 @@ impl Backend for AwsLc {
         UnparsedPublicKey::new(&signature::ED25519, public)
             .verify(msg, sig)
             .map_err(invalid)
+    }
+
+    fn mldsa44_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        mldsa::verify44(public, msg, sig)
     }
 
     fn mldsa65_public(seed: &[u8; MLDSA_SEED_LEN]) -> Result<Vec<u8>, Error> {

@@ -131,18 +131,24 @@ impl SqlStore {
         // A key another server listed for the device takes the registration mark with it, and
         // what was reported under the old key. First, so that a failure between the writes leaves
         // neither rather than a wrong one.
+        let another_key = match &device.dpop_jkt {
+            Some(jkt) => Condition::any()
+                .add(devices::Column::DpopJkt.ne(jkt.as_str()))
+                .add(devices::Column::DpopJkt.is_null()),
+            None => Condition::all().add(devices::Column::DpopJkt.is_not_null()),
+        };
+        devices::Entity::update_many()
+            .col_expr(
+                devices::Column::ClientFeatures,
+                Expr::value(Option::<String>::None),
+            )
+            .filter(devices::Column::Id.eq(device.id.0))
+            .filter(devices::Column::UserId.eq(device.user.0))
+            .filter(another_key)
+            .exec(self.writer())
+            .await
+            .store()?;
         if let Some(jkt) = &device.dpop_jkt {
-            devices::Entity::update_many()
-                .col_expr(
-                    devices::Column::ClientFeatures,
-                    Expr::value(Option::<String>::None),
-                )
-                .filter(devices::Column::Id.eq(device.id.0))
-                .filter(devices::Column::UserId.eq(device.user.0))
-                .filter(devices::Column::DpopJkt.ne(jkt.as_str()))
-                .exec(self.writer())
-                .await
-                .store()?;
             devices::Entity::update_many()
                 .col_expr(
                     devices::Column::RegisteredJkt,
@@ -342,6 +348,11 @@ impl DeviceRepo for SqlStore {
         let cleared = devices::Entity::update_many()
             .col_expr(
                 devices::Column::DpopJkt,
+                Expr::value(Option::<String>::None),
+            )
+            // What was reported under the key goes with it.
+            .col_expr(
+                devices::Column::ClientFeatures,
                 Expr::value(Option::<String>::None),
             )
             .filter(devices::Column::Id.eq(id.0))

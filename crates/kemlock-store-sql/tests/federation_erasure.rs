@@ -564,6 +564,7 @@ async fn a_copied_account_cannot_take_a_device_of_another_account() {
         created_at: MADE_AT,
         last_seen_at: MADE_AT,
         client_features: None,
+        registered_here: true,
     };
     DeviceRepo::upsert(&store, &device).await.expect("a device");
 
@@ -861,6 +862,7 @@ async fn an_account_copy_carries_the_devices_used_last() {
             created_at: MADE_AT,
             last_seen_at: MADE_AT + time::Duration::minutes(n as i64),
             client_features: None,
+            registered_here: true,
         };
         DeviceRepo::upsert(&store, &device).await.expect("a device");
         ids.push(device.id);
@@ -942,6 +944,7 @@ async fn the_old_home_follows_the_new_home_for_an_account_that_began_on_it() {
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
             client_features: None,
+            registered_here: true,
         };
         let stolen = kemlock_domain::Device {
             id: DeviceId::random(),
@@ -1208,6 +1211,7 @@ async fn signed_in(store: &SqlStore, account: &User, id: DeviceId, jkt: &str) {
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
             client_features: None,
+            registered_here: true,
         },
     )
     .await
@@ -2343,6 +2347,7 @@ async fn a_device_on(store: &SqlStore, user: UserId) -> DeviceId {
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
             client_features: None,
+            registered_here: true,
         },
     )
     .await

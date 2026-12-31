@@ -780,7 +780,12 @@ mod tests {
         settings.apply(&changes).await.is_ok()
     }
 
-    const AGE_KEY: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    fn backup_key() -> String {
+        format!(
+            "klavidor1-backup-{}",
+            kemlock_app::b64url::encode(&[7u8; 1600])
+        )
+    }
 
     /// Saves settings the way the console does.
     async fn save(store: &SqlStore, pairs: &[(&str, &str)]) {
@@ -800,13 +805,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("a folder");
         let root = dir.path().canonicalize().expect("resolves");
         let store = new_store().await;
+        let key = backup_key();
         save(
             &store,
             &[
                 ("backup_schedule", "6h"),
                 ("backup_keep", "14"),
                 ("backup_destination", "nas/b"),
-                ("backup_recipient", AGE_KEY),
+                ("backup_recipient", key.as_str()),
             ],
         )
         .await;
@@ -815,7 +821,7 @@ mod tests {
             .expect("valid");
         assert_eq!(s.schedule, Schedule::EverySixHours);
         assert_eq!(s.keep, 14);
-        assert_eq!(s.recipient, AGE_KEY);
+        assert_eq!(s.recipient, key);
         assert_eq!(
             s.destination,
             DestinationConfig::Local {

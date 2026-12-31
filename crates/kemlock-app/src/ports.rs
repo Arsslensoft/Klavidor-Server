@@ -776,6 +776,7 @@ pub trait DeviceRepo: Send + Sync {
                 && device.dpop_jkt.as_deref() == Some(jkt)
             {
                 device.dpop_jkt = None;
+                device.client_features = None;
                 self.upsert(&device).await?;
             }
             Ok(())

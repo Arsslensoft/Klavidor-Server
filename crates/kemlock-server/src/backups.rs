@@ -2,8 +2,9 @@
 //! written before a migration on PostgreSQL and MySQL, and `klavidor-cli backup`.
 //!
 //! Read: `KEMLOCK_BACKUP_SCHEDULE` (`off`, the default, `nightly` for 03:00 UTC or `6h` for 03:00,
-//! 09:00, 15:00 and 21:00 UTC), `KEMLOCK_BACKUP_RECIPIENT` (the age public key the archives are
-//! encrypted to; `age-keygen` makes the pair, and the secret half stays with the operator),
+//! 09:00, 15:00 and 21:00 UTC), `KEMLOCK_BACKUP_RECIPIENT` (the Klavidor backup key the archives
+//! are encrypted to, made by `klavidor-cli backup keygen`, its secret half staying with the
+//! operator; an age public key set before still works),
 //! `KEMLOCK_BACKUP_KEEP` (7, 14 or 30, default 30), `KEMLOCK_BACKUP_DEST` (a folder, or
 //! `s3://bucket/prefix`; default `<KEMLOCK_DATA_FOLDER>/backups`), and for a bucket
 //! `KEMLOCK_BACKUP_S3_ACCESS_KEY_ID`, `KEMLOCK_BACKUP_S3_SECRET_ACCESS_KEY`,

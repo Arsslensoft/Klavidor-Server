@@ -92,6 +92,7 @@ pub mod kma1;
 pub mod kx1;
 pub mod legacy_id;
 pub mod manifest;
+pub mod mldsa;
 pub mod opaque;
 pub mod opaque2;
 pub mod owner;

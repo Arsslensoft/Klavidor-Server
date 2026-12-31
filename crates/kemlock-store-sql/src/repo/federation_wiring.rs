@@ -212,6 +212,7 @@ impl SqlStore {
                     created_at,
                     last_seen_at: created_at,
                     client_features: None,
+                    registered_here: false,
                 },
                 KeyWrite::Set(registration.second_key),
             )
@@ -1712,6 +1713,7 @@ impl SqlStore {
                 last_seen_at: previous.map_or(created_at, |d| d.last_seen_at),
                 // What this server heard from the device itself; no record carries it.
                 client_features: previous.and_then(|d| d.client_features.clone()),
+                registered_here: previous.is_some_and(|d| d.registered_here),
             };
             // For one registration (device id and thumbprint) a record never takes the second
             // key away; a new thumbprint starts with what the record says.
