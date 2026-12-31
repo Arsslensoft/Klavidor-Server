@@ -85,6 +85,13 @@ impl ProfileRepo for ResilienceRepos {
     async fn put_email_change(&self, change: &EmailChange) -> Result<(), StoreError> {
         self.profile.put_email_change(change).await
     }
+    async fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> Result<bool, StoreError> {
+        self.profile.put_email_change_for(before, change).await
+    }
     async fn email_change_of(&self, user: UserId) -> Result<Option<EmailChange>, StoreError> {
         self.profile.email_change_of(user).await
     }
@@ -3645,4 +3652,62 @@ async fn a_pending_move_is_only_its_own_devices_and_runs_out() {
     let late = commit_move(&rig, &device, &prepared).await;
     assert_eq!(late.status, StatusCode::BAD_REQUEST);
     assert_eq!(rig.app.store.user_by_email(email), Some(before));
+}
+
+#[tokio::test]
+async fn a_password_removal_is_refused_when_the_password_is_changed_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "removal-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let user_id = UserId(session.user_id.parse().expect("a user id"));
+    for (name, cred) in [("Key A", b"cred-a"), ("Key B", b"cred-b")] {
+        rig.repos.passkeys.insert_for_test(user_id, name, cred);
+    }
+    for passkey in rig.repos.passkeys.of(user_id) {
+        let wrap = PrfWrap {
+            wrapped_key: vec![0x55; WRAPPED_ROOT_KEY_LEN],
+            key_version: 1,
+            version: 2,
+        };
+        rig.repos
+            .passkeys
+            .set_passkey_wrap(user_id, passkey.id, Some(&wrap))
+            .await
+            .expect("the wrap");
+    }
+    let kit = RecoveryKit {
+        kit_id: "ABCD2345".to_owned(),
+        wrapped_key: vec![0x66; 92],
+        key_version: 1,
+        created_at: rig.app.clock.now(),
+    };
+    rig.repos
+        .insert_recovery_kit(user_id, &kit)
+        .await
+        .expect("the kit");
+
+    set_totp(&rig, email, true).await;
+    let written = Arc::new(Mutex::new(None));
+    let (store, seen) = (rig.app.store.clone(), written.clone());
+    rig.app.store.after_totp_step(move || {
+        let mut user = store.user(user_id).expect("the account");
+        user.opaque_record = Some(vec![0x63; 192]);
+        user.security_stamp = Uuid::new_v4();
+        user.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("the lock") = Some(user.clone());
+        store.put_user(user);
+    });
+    let code = totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "DELETE",
+            "/kem/v1/account/password",
+            Some(json!({"loginState": login_state, "finalization": finalization, "proof": code})),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
 }

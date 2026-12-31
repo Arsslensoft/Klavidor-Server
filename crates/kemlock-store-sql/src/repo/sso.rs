@@ -3,6 +3,7 @@
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
+use crate::repo::passkeys::has_password;
 use crate::repo::users::{insert_account, release_address};
 use crate::store::SqlStore;
 use crate::tables::space_chain::pending;
@@ -156,7 +157,7 @@ impl SsoIdentityRepo for SqlStore {
             .await
             .store()?
             .ok_or(StoreError::NotFound)?;
-        let has_password = account.opaque_record.is_some() && !account.wrapped_root_key.is_empty();
+        let has_password = has_password(&account);
         let links = identities::Entity::find()
             .filter(identities::Column::UserId.eq(user.0))
             .all(&txn)

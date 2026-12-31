@@ -74,6 +74,11 @@ impl FakeStore {
         self.unlock.lock().requests.get(&id).cloned()
     }
 
+    /// The security stamp the account has now, as a session started now would hold it.
+    pub(crate) fn stamp_of(&self, user: UserId) -> uuid::Uuid {
+        self.lock().users.get(&user).expect("the account").security_stamp
+    }
+
     pub(crate) fn auth_request_count(&self) -> usize {
         self.unlock.lock().requests.len()
     }
@@ -150,6 +155,17 @@ impl ApprovalRepo for FakeStore {
         request: &AuthRequest,
         from: ApprovalState,
     ) -> Result<bool, StoreError> {
+        if request.state == ApprovalState::Approved
+            && let Some(stamp) = request.approver_stamp
+            && self
+                .lock()
+                .users
+                .get(&request.user)
+                .map(|row| row.security_stamp)
+                != Some(stamp)
+        {
+            return Ok(false);
+        }
         let ended = {
             let mut g = self.unlock.lock();
             match g.requests.get_mut(&request.id) {
@@ -200,6 +216,10 @@ impl FakeStore {
     /// What the real stores do under the account's lock: refuse a wrap made for a key version the
     /// account no longer has (an account at version 0 accepts any).
     fn check_key_version(&self, user: UserId, key_version: Option<u32>) -> Result<(), StoreError> {
+        let then = self.before_wrap_check.lock().expect("the hook lock").take();
+        if let Some(then) = then {
+            then();
+        }
         let Some(key_version) = key_version else {
             return Ok(());
         };

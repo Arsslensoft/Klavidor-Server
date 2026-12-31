@@ -51,13 +51,21 @@ pub(crate) async fn lock_account<C: ConnectionTrait>(
     db: &C,
     user: UserId,
 ) -> Result<Option<i64>, StoreError> {
+    Ok(lock_account_row(db, user).await?.map(|row| row.key_version))
+}
+
+/// [`lock_account`], returning the whole row as the locking read saw it.
+pub(crate) async fn lock_account_row<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<Option<users::Model>, StoreError> {
     let query = users::Entity::find_by_id(user.0);
     let query = if db.get_database_backend() == DbBackend::Sqlite {
         query
     } else {
         query.lock_exclusive()
     };
-    Ok(query.one(db).await.store()?.map(|row| row.key_version))
+    query.one(db).await.store()
 }
 
 /// Refuses a wrap whose key version is not the account's. `current` is the account's version as
@@ -106,6 +114,7 @@ pub(crate) async fn begin_locked_at(
 
 /// A held account lock, for tests of the races it orders: the account's row is locked and its key
 /// version set, as a rotation's install does, until [`AccountHold::commit`]. Not for production.
+/// [`AccountHold::restamp`] also ends the account's sessions, as a password change does.
 #[doc(hidden)]
 pub struct AccountHold(DatabaseTransaction);
 
@@ -133,6 +142,20 @@ impl AccountHold {
             .await
             .store()?;
         Ok(AccountHold(txn))
+    }
+
+    /// Gives the account a new security stamp, uncommitted.
+    pub async fn restamp(&self, user: UserId, stamp: uuid::Uuid) -> Result<(), StoreError> {
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::SecurityStamp,
+                sea_orm::sea_query::Expr::value(stamp),
+            )
+            .filter(users::Column::Id.eq(user.0))
+            .exec(&self.0)
+            .await
+            .store()?;
+        Ok(())
     }
 
     /// Commits the key version and releases the lock.

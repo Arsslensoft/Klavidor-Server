@@ -401,11 +401,14 @@ impl<U: UserRepo, A: ApprovalRepo, E: Platform, V: EventLog> AnswerApproval<U, A
     /// Only a device of the account the request names can answer, and only once, before the
     /// request expires. A request of another account is `NotFound`. `approver_auth_time` is when
     /// the answering session originally signed in; on approval it is stored on the request so the
-    /// new device is no fresher than its approver.
+    /// new device is no fresher than its approver. `approver_stamp` is the security stamp that
+    /// session holds, not the account's as it is now: an approval of a session that a password
+    /// change or a rotation ended meanwhile is `Unauthorized`.
     pub async fn execute(
         &self,
         actor: &Actor,
         approver_auth_time: OffsetDateTime,
+        approver_stamp: Uuid,
         id: ApprovalId,
         answer: Answer,
     ) -> Result<(), AppError> {
@@ -425,13 +428,8 @@ impl<U: UserRepo, A: ApprovalRepo, E: Platform, V: EventLog> AnswerApproval<U, A
                 request
                     .approve(sealed_key, approver_auth_time, now)
                     .map_err(answer_error)?;
-                let account = self
-                    .users
-                    .by_id(actor.user)
-                    .await?
-                    .ok_or(AppError::Unauthorized)?;
                 request.approver_device = Some(actor.device);
-                request.approver_stamp = Some(account.security_stamp);
+                request.approver_stamp = Some(approver_stamp);
                 "device.approval_approved"
             }
             Answer::Deny => {
@@ -440,6 +438,16 @@ impl<U: UserRepo, A: ApprovalRepo, E: Platform, V: EventLog> AnswerApproval<U, A
             }
         };
         if !self.approvals.save_request(&request, from).await? {
+            // Only an approval carries a stamp.
+            if let Some(stamp) = request.approver_stamp
+                && self
+                    .users
+                    .by_id(actor.user)
+                    .await?
+                    .is_none_or(|account| account.security_stamp != stamp)
+            {
+                return Err(AppError::Unauthorized);
+            }
             return Err(AppError::Invalid("the request was already answered"));
         }
         let event = Event {
