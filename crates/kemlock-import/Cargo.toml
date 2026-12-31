@@ -23,6 +23,9 @@ hmac.workspace = true
 # file's KDF settings first and refuses a cost over the limits.
 keepass = "0.18.5"
 miniz_oxide = "0.9.1"
+# ML-DSA, to check that a passkey's seed and expanded key agree before the seed alone is kept. Pure
+# Rust, and the crate kemlock-crypto already runs in the browser.
+ml-dsa = { workspace = true, features = ["zeroize"] }
 # OpenPGP, for Proton Pass's encrypted export. No bzip2: it needs a C compiler.
 pgp = { version = "0.22.1", default-features = false }
 serde.workspace = true

@@ -1636,6 +1636,13 @@ A passkey item is the body `kemlock-core` writes (`Passkey`): `id`, `credentialI
 `userHandle`, `userName`, `userDisplayName`?, `privateKey` (PKCS#8 DER, base64), `algorithm`, `label`?,
 `note`?, `tags`?, `addedAt`, `updatedAt`?, `links`?, and the keys a later version adds.
 
+`algorithm` is the key's COSE number: -7 (ES256, also what an absent `algorithm` means), or -48, -49
+or -50 (ML-DSA-44, -65 and -87). An ML-DSA `privateKey` holds the seed alone: the 54-byte PKCS#8 of
+RFC 9881. The import parsers (`kemlock-import`) keep ES256 and ML-DSA keys. A file's ML-DSA key that
+holds both the seed and the expanded key is kept, as its seed, only when the seed gives that very
+expanded key; one that holds the expanded key alone is listed as left out, as the seed can't be
+worked out from it.
+
 #### Passkeys in a space
 
 Since 2026-12-07 a `passkey` item may be in a space (owner `space:<id>`, in a collection), like every
@@ -3980,8 +3987,11 @@ One JSON object, two-space indented, members in this order:
   becomes a custom field. A one-time-password item of a login that has no code of its own becomes
   that login's `totp` (one only: the login's `accountId`, else a `linkedLoginId`, else a two-way
   link), and passkey items linked to a login become its `fido2Credentials`, as Bitwarden has no
-  item that is only a code or a passkey. A code whose settings are not the usual ones is written
-  as an `otpauth://` or `steam://` link. A folder is one entry per path, named by the path, with the id
+  item that is only a code or a passkey. A passkey that is not ES256 is left out of `folders` and
+  `items` whole, as Bitwarden has no place for its key, and the web vault says how many before it
+  writes the file; `kemlock` holds it like any other item. A code whose settings are not the usual
+  ones is written as an `otpauth://` or `steam://` link. A folder is one entry per path, named by
+  the path, with the id
   `uuid4form(SHA-256("kemlock/v1/export-folder" ‖ path)[0..16])`, where `uuid4form` sets the version
   nibble to 4 and the variant bits as RFC 9562 does, so the same vault always names its folders the
   same.
