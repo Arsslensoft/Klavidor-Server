@@ -171,6 +171,12 @@ describe('a renewal and the second key', () => {
     expect(t.tokens()?.secondKey).toBe('known');
   });
 
+  it('says all is well after a renewal that needed no proof', async () => {
+    const t = setup([unlisted(), jsonResponse(granted)]);
+    await t.api.refresh();
+    expect(t.onDeviceProof).toHaveBeenLastCalledWith('ok');
+  });
+
   it('goes again without the member a rolled-back server refuses, and stops if it then asks', async () => {
     const t = setup([
       listed(),

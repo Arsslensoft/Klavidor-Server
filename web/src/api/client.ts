@@ -472,6 +472,9 @@ export function createApi(deps: ApiDeps) {
         // Renewed tokens are the same session's.
         sessions.set(tokens, sessions.get(current) ?? current);
         deps.tokens.set(tokens);
+        // With a proof or without one, nothing is wrong with the second key any more.
+        busyInARow = 0;
+        deps.onDeviceProof?.('ok');
         return tokens;
       } catch (error) {
         if (
