@@ -320,6 +320,7 @@ fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 
@@ -1073,7 +1074,9 @@ where
         Err(crate::replay::Full) => return Err(Problem::overloaded()),
     }
     announce(&api, &tokens, proof.ip).await;
-    Ok(Json(token_response(&tokens, now)))
+    let mut answer = token_response(&tokens, now);
+    answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
+    Ok(Json(answer))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -5,6 +5,8 @@
 //! message. The same trick carries the account between the password and a second step (purpose
 //! `"two-factor-challenge"`), bound to the DPoP key that passed the password.
 
+use crate::account_move::AccountMoveRepo;
+use crate::admin::StrongSignIn;
 use crate::error::AppError;
 use crate::platform::Platform;
 use crate::ports::{
@@ -13,8 +15,9 @@ use crate::ports::{
 };
 use crate::privacy::ensure_not_pending;
 use crate::sealed::{
-    BothPart, BothState, Challenge, LoginState, NO_ACCOUNT_MARK, PURPOSE_CHALLENGE, PURPOSE_LOGIN,
-    PURPOSE_LOGIN_V2, PURPOSE_SIGN_IN_BOTH, PURPOSE_TOTP, account_mark, open_bound, seal_bound,
+    BothPart, BothState, Challenge, LoginState, Mover, NO_ACCOUNT_MARK, PURPOSE_CHALLENGE,
+    PURPOSE_LOGIN, PURPOSE_LOGIN_V2, PURPOSE_SIGN_IN_BOTH, PURPOSE_TOTP, account_mark, open_bound,
+    seal_bound,
 };
 use crate::session::{DeviceInfo, Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
@@ -131,6 +134,9 @@ pub struct FinishBothInput {
     pub device_mac: Vec<u8>,
     pub device: DeviceInfo,
     pub jkt: String,
+    /// The setting `strong_sign_in`: with `everyone`, this sign-in may earn an `opaque1` account a
+    /// move.
+    pub strong_sign_in: StrongSignIn,
 }
 
 /// The server's identity key and its MAC under the session key: only a server that holds the
@@ -146,6 +152,9 @@ pub struct IdentityProof {
 pub struct Finished {
     pub signed_in: SignedIn,
     pub identity: IdentityProof,
+    /// The sealed grant of a move ([`SignIn::move_start`]), only with tokens and only from a
+    /// sign-in with either protocol.
+    pub move_grant: Option<Vec<u8>>,
 }
 
 /// The account a sign-in's start is for, if the address has one.
@@ -165,7 +174,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 impl<U, D, T, F, P, S, O, K, E, V, M> SignIn<U, D, T, F, P, S, O, K, E, V, M>
 where
-    U: UserRepo,
+    U: UserRepo + AccountMoveRepo,
     D: DeviceRepo,
     T: TokenRepo,
     F: TwoFactorRepo,
@@ -337,11 +346,12 @@ where
             .await?;
         let identity = self.identity_proof(2, &session_key)?;
         let signed_in = self
-            .after_password(user, resilience, input.device, input.jkt)
+            .after_password(user, resilience, input.device, input.jkt, None)
             .await?;
         Ok(Finished {
             signed_in,
             identity,
+            move_grant: None,
         })
     }
 
@@ -367,7 +377,7 @@ where
         let (user, resilience) = self
             .proven(&input.email, protocol, None, &state.account)
             .await?;
-        self.after_password(user, resilience, input.device, input.jkt)
+        self.after_password(user, resilience, input.device, input.jkt, None)
             .await
     }
 
@@ -501,12 +511,32 @@ where
             .proven(&input.email, input.protocol, input.epoch, &state.account)
             .await?;
         let identity = self.identity_proof(input.protocol, &session_key)?;
+        // What a move of the account would need, kept in the challenge over a second step.
+        let id = user.id;
+        let mover = Mover {
+            move_key: session::move_key(&session_key),
+            account: account_mark(&user),
+        };
         let signed_in = self
-            .after_password(user, resilience, input.device, input.jkt)
+            .after_password(
+                user,
+                resilience,
+                input.device,
+                input.jkt.clone(),
+                Some(mover.clone()),
+            )
             .await?;
+        let move_grant = match &signed_in {
+            SignedIn::Tokens(_) => {
+                self.move_grant(id, &input.jkt, &mover, input.strong_sign_in)
+                    .await
+            }
+            SignedIn::SecondStep(_) => None,
+        };
         Ok(Finished {
             signed_in,
             identity,
+            move_grant,
         })
     }
 
@@ -559,6 +589,7 @@ where
         resilience: UserResilience,
         info: DeviceInfo,
         jkt: String,
+        mover: Option<Mover>,
     ) -> Result<SignedIn, AppError> {
         // Also only now: an account that is disabled says so to whoever holds its password, and
         // to nobody else.
@@ -615,6 +646,7 @@ where
             via_sso: false,
             sso: None,
             approval: None,
+            mover,
         };
         Ok(SignedIn::SecondStep(SecondStep {
             challenge: self.seal.seal(PURPOSE_CHALLENGE, &challenge.encode()),
@@ -665,7 +697,8 @@ where
 
     /// Returns `Some(active_epoch)` when `user` has an `opaque1` record registered under an older
     /// OPRF epoch than the server's active epoch, prompting lazy client re-registration. An
-    /// `opaque2` account moves epochs another way.
+    /// `opaque2` account moves epochs another way, and an account whose change of address waits is
+    /// not asked: the write would cancel that change.
     pub async fn needed_opaque_rekey(&self, user: UserId) -> Result<Option<u32>, AppError> {
         let Some(account) = self.users.by_id(user).await? else {
             return Ok(None);
@@ -675,12 +708,16 @@ where
         }
         let resilience = self.users.resilience(user).await?;
         let active = self.auth.active_epoch();
-        let stale =
-            resilience.auth_protocol_version.max(1) == 1 && resilience.opaque_epoch != active;
+        let stale = resilience.auth_protocol_version.max(1) == 1
+            && resilience.opaque_epoch != active
+            && !self
+                .users
+                .email_change_waits(user, self.sessions.env.now())
+                .await?;
         Ok(stale.then_some(active))
     }
 
-    fn open_challenge(&self, challenge: &[u8]) -> Result<Challenge, AppError> {
+    pub(crate) fn open_challenge(&self, challenge: &[u8]) -> Result<Challenge, AppError> {
         let plain = self
             .seal
             .open(PURPOSE_CHALLENGE, challenge)

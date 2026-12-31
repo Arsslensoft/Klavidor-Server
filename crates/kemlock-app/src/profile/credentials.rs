@@ -464,9 +464,12 @@ impl<U: UserRepo, R, P: PasswordAuth, S: SecretSeal, E: Platform> Credentials<U,
         if ticket.protocol != checked.auth_protocol_version {
             return Err(ProfileError::SignInAgain);
         }
-        if checked.secret_key_version != Some(2) || checked.auth_protocol_version != 1 {
+        // The protocol stays the account's: only a move after a sign-in changes it.
+        if checked.secret_key_version != Some(2)
+            || checked.auth_protocol_version != resilience.auth_protocol_version.max(1)
+        {
             return Err(AppError::Invalid(
-                "a new Secret Key has secretKeyVersion 2 and authProtocolVersion 1",
+                "a new Secret Key has secretKeyVersion 2 and keeps the account's protocol",
             )
             .into());
         }
@@ -474,6 +477,7 @@ impl<U: UserRepo, R, P: PasswordAuth, S: SecretSeal, E: Platform> Credentials<U,
             opaque_record: checked.opaque_record,
             kdf: checked.kdf,
             opaque_epoch: ticket.epoch,
+            auth_protocol_version: checked.auth_protocol_version,
         })
     }
 

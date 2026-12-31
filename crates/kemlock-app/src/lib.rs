@@ -10,6 +10,7 @@
 //! a struct literal.
 
 pub mod account_keys;
+pub mod account_move;
 pub mod admin;
 pub mod agents;
 pub mod authenticate;
@@ -80,6 +81,9 @@ pub use session::{Continued, DeviceInfo, Sessions, TokenPair};
 pub use setup_basics::{
     BackupBasics, JoinPolicy, RECORDED_DOMAIN_KEY, ServerBasics, record_domain, save_basics,
     without_env_set,
+};
+pub use account_move::{
+    AccountMoveRepo, MoveCommit, MoveOutcome, MoveProof, MoveProved, MoveStarted, MoveValue,
 };
 pub use sign_in::{
     FinishBothInput, Finished, IdentityProof, MAX_OFFERED_EPOCHS, OpaqueFinishInput,

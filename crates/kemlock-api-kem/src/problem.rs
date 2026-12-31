@@ -193,6 +193,11 @@ impl From<AppError> for Problem {
                 "A change to this account is still running. Try again in a minute",
             )
             .header(header::RETRY_AFTER, "60"),
+            AppError::AccountChanged => Problem::new(
+                StatusCode::CONFLICT,
+                "account-changed",
+                "The account changed. Sign in again",
+            ),
             AppError::AwaitsAdmin => Problem::new(
                 StatusCode::FORBIDDEN,
                 "account-not-allowed",

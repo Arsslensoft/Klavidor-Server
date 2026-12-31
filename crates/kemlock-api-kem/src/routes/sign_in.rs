@@ -1,14 +1,17 @@
 //! A sign-in with either protocol in one request (docs/opaque2-pq-spec.md 4.4 and 4.6): the app
-//! never has to know, or ask, which protocol an account is on.
+//! never has to know, or ask, which protocol an account is on. And the move such a sign-in may
+//! earn (4.10).
 
 use super::attempts;
 use super::auth::{check_email_len, identity_dto};
 use super::guard;
+use super::profile::record;
 use crate::dto::{
+    MoveCommitRequest, MoveProveRequest, MoveProveResponse, MoveStartRequest, MoveStartResponse,
     SignInAnswerDto, SignInFinishRequest, SignInResponse, SignInStartRequest, SignInStartResponse,
     decode, decode_exact,
 };
-use crate::extract::{Body, Proof};
+use crate::extract::{Authed, Body, Proof};
 use crate::problem::Problem;
 use crate::ratelimit::ip_key;
 use crate::replay::Full;
@@ -20,15 +23,22 @@ use axum::http::StatusCode;
 use kemlock_app::ports::{Clock, TokenSigner};
 use kemlock_app::sign_in::credential_id;
 use kemlock_app::{
-    AppError, FinishBothInput, Finished, MAX_OFFERED_EPOCHS, StartBothInput, b64url,
+    AppError, FinishBothInput, Finished, MAX_OFFERED_EPOCHS, MoveOutcome, MoveProof,
+    StartBothInput, b64url,
 };
-use kemlock_domain::Email;
+use kemlock_domain::{Email, Owner};
 use std::collections::BTreeSet;
 
 /// The length of `opaque1`'s `CredentialRequest`.
 const OPAQUE1_REQUEST_LEN: usize = 96;
 /// The length of a finalization of either protocol, and of the device's MAC.
 const PROOF_LEN: usize = 64;
+/// The lengths a move takes (docs/opaque2-pq-spec.md 4.2 and 4.10): `opaque2`'s registration
+/// request, record and login request, and the wrap of the root key.
+const REGISTRATION_REQUEST_LEN: usize = 1664;
+const RECORD_LEN: usize = 1854;
+const WRAPPED_ROOT_KEY_LEN: usize = 92;
+const LOGIN_REQUEST_LEN: usize = 3296;
 
 /// The epochs asked about aren't the ones the server offers now.
 fn keys_changed() -> Problem {
@@ -40,6 +50,15 @@ fn keys_changed() -> Problem {
 }
 
 impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
+    /// The grant of a move to answer beside the tokens of the second step that finished
+    /// `challenge`, for the key `jkt`.
+    pub(super) async fn move_grant(&self, challenge: &[u8], jkt: &str) -> Option<String> {
+        self.sign_in()
+            .move_grant_after(challenge, jkt, self.live.strong_sign_in())
+            .await
+            .map(|grant| b64url::encode(&grant))
+    }
+
     /// `POST /kem/v2/auth/sign-in/start`: a sign-in's first message for both protocols. One
     /// request is one password guess, however many exchanges it holds, and the answer has the
     /// same members and sizes, and takes the same work, for every address.
@@ -160,6 +179,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 device_mac,
                 device,
                 jkt: proof.jkt,
+                strong_sign_in: api.live.strong_sign_in(),
             })
             .await;
         attempts::end_password_attempt(&api, &attempt, &finished).await;
@@ -170,8 +190,119 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let Finished {
             signed_in,
             identity,
+            move_grant,
         } = finished?;
-        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), proof.ip)
+        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), move_grant, proof.ip)
+            .await
+    }
+
+    /// Spends a grant or a ticket of a move: its first use, whatever becomes of it.
+    fn spend_move(&self, value: &[u8]) -> Result<(), Problem> {
+        match self.spend_state(value, self.now()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Problem::bad_request("the move can't go on")),
+            Err(Full) => Err(Problem::overloaded()),
+        }
+    }
+
+    /// `POST /kem/v2/account/sign-in/start`: registers a new password record for the account,
+    /// for a device a password sign-in gave a `moveGrant`. Nothing is stored.
+    pub(crate) async fn handle_move_start(
+        State(api): State<Self>,
+        authed: Authed,
+        body: Body,
+    ) -> Result<Json<MoveStartResponse>, Problem> {
+        let request: MoveStartRequest = body.json()?;
+        guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+        let grant = decode("grant", &request.grant)?;
+        let registration =
+            decode_exact("request", &request.request, REGISTRATION_REQUEST_LEN)?;
+        let user = authed.actor.user;
+        api.settled(user).await?;
+        let opened = api.sign_in().open_move_grant(&grant, user, &authed.jkt)?;
+        api.spend_move(&grant)?;
+        let started = api
+            .sign_in()
+            .move_start(opened, &registration, api.live.strong_sign_in())
+            .await?;
+        Ok(Json(MoveStartResponse {
+            epoch: started.epoch,
+            response: b64url::encode(&started.response),
+            ticket: b64url::encode(&started.ticket),
+        }))
+    }
+
+    /// `POST /kem/v2/account/sign-in/prove`: answers a sign-in against the record the device
+    /// uploads, so that it sees the new record open the wrap. Nothing is stored.
+    pub(crate) async fn handle_move_prove(
+        State(api): State<Self>,
+        authed: Authed,
+        body: Body,
+    ) -> Result<Json<MoveProveResponse>, Problem> {
+        let request: MoveProveRequest = body.json()?;
+        guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+        let ticket = decode("ticket", &request.ticket)?;
+        let proof = MoveProof {
+            upload: decode_exact("upload", &request.upload, RECORD_LEN)?,
+            wrapped_root_key: decode_exact(
+                "wrappedRootKey",
+                &request.wrapped_root_key,
+                WRAPPED_ROOT_KEY_LEN,
+            )?,
+            key_version: request.key_version,
+            login_request: decode_exact(
+                "loginRequest",
+                &request.login_request,
+                LOGIN_REQUEST_LEN,
+            )?,
+            record_mac: decode_exact("recordMac", &request.record_mac, PROOF_LEN)?,
+        };
+        let user = authed.actor.user;
+        api.settled(user).await?;
+        let opened = api
+            .sign_in()
+            .open_move_ticket(&ticket, user, &authed.jkt)?;
+        api.spend_move(&ticket)?;
+        let proved = api
+            .sign_in()
+            .move_prove(opened, proof, api.live.strong_sign_in())
+            .await?;
+        Ok(Json(MoveProveResponse {
+            pending: b64url::encode(&proved.pending),
+            login_response: b64url::encode(&proved.login_response),
+        }))
+    }
+
+    /// `POST /kem/v2/account/sign-in/commit`: writes the new record and wrap, together. It may be
+    /// sent again when its answer was lost.
+    pub(crate) async fn handle_move_commit(
+        State(api): State<Self>,
+        authed: Authed,
+        body: Body,
+    ) -> Result<StatusCode, Problem> {
+        let request: MoveCommitRequest = body.json()?;
+        guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
+        let pending = decode("pending", &request.pending)?;
+        let finalization = decode_exact("finalization", &request.finalization, PROOF_LEN)?;
+        let (user, device) = (authed.actor.user, authed.actor.device);
+        // From the write on this runs to its end, whatever becomes of the request.
+        api.clone()
+            .writing_keys(user, "sign-in move", async move {
+                let outcome = api
+                    .sign_in()
+                    .move_commit(user, &authed.jkt, &pending, &finalization)
+                    .await?;
+                match outcome {
+                    MoveOutcome::Written => {
+                        record(&api, user, Some(device), "account.sign_in_moved", None).await;
+                        // Devices and replicas look again.
+                        api.hub.wake(Owner::User(user));
+                    }
+                    MoveOutcome::AlreadyDone => {}
+                    MoveOutcome::Refused => return Err(AppError::AccountChanged.into()),
+                }
+                Ok::<_, Problem>(StatusCode::NO_CONTENT)
+            })
             .await
     }
 }

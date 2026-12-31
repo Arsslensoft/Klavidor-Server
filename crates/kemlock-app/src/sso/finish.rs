@@ -241,6 +241,7 @@ where
                     groups: pending_groups,
                 }),
                 approval: None,
+                mover: None,
             };
             return Ok(SsoSignedIn {
                 outcome: SignedIn::SecondStep(SecondStep {

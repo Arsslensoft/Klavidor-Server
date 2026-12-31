@@ -223,6 +223,7 @@ fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 

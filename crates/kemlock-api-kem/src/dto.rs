@@ -788,6 +788,61 @@ impl SignInAnswerDto {
     }
 }
 
+/// `POST /kem/v2/account/sign-in/start` (docs/opaque2-pq-spec.md 4.10): a move's first step.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveStartRequest {
+    /// The `moveGrant` the sign-in gave, good once.
+    pub grant: String,
+    /// An `opaque2` registration request for the active epoch (1,664 bytes), base64url.
+    pub request: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveStartResponse {
+    pub epoch: u32,
+    /// The registration response (60 bytes), base64url.
+    pub response: String,
+    /// Send it to `/kem/v2/account/sign-in/prove`, once.
+    pub ticket: String,
+}
+
+/// `POST /kem/v2/account/sign-in/prove`: the new record, tried before it is stored.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveProveRequest {
+    pub ticket: String,
+    /// The `opaque2` record (1,854 bytes), base64url.
+    pub upload: String,
+    /// The root key wrapped under the new export key (92 bytes), base64url.
+    pub wrapped_root_key: String,
+    /// The account's key version, which the wrap is for.
+    pub key_version: u32,
+    /// An `opaque2` login request for the same epoch (3,296 bytes), base64url.
+    pub login_request: String,
+    /// HMAC-SHA512 of the epoch, key version, record and wrap under the move key, base64url.
+    pub record_mac: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveProveResponse {
+    /// Send it to `/kem/v2/account/sign-in/commit` with the finalization.
+    pub pending: String,
+    /// The login response of the trial sign-in (3,608 bytes), base64url.
+    pub login_response: String,
+}
+
+/// `POST /kem/v2/account/sign-in/commit`: writes the record once the trial sign-in finished.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveCommitRequest {
+    pub pending: String,
+    /// The trial sign-in's finalization (64 bytes), base64url.
+    pub finalization: String,
+}
+
 /// `POST /kem/v2/auth/sign-in/finish` (docs/opaque2-pq-spec.md 4.6).
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -847,6 +902,10 @@ pub struct TokenResponse {
     pub user_id: Uuid,
     pub device_id: Uuid,
     pub admin: bool,
+    /// From the second step of a password sign-in: the sealed grant of a move of the account's
+    /// sign-in (`/kem/v2/account/sign-in/start`), when one is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_grant: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -867,6 +926,10 @@ pub struct SignInResponse {
     /// `/kem/v2/auth/login/finish`), on every success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<IdentityDto>,
+    /// With tokens from `/kem/v2/auth/sign-in/finish`: the sealed grant of a move of the
+    /// account's sign-in, when one is offered. `rekeyOpaqueEpoch` is never given beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_grant: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

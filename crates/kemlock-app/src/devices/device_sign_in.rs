@@ -207,6 +207,7 @@ where
                 via_sso: false,
                 sso: None,
                 approval: Some(approval),
+                mover: None,
             };
             return Ok(SignedIn::SecondStep(SecondStep {
                 challenge: self.seal.seal(PURPOSE_CHALLENGE, &challenge.encode()),

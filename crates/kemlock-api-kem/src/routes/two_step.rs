@@ -224,7 +224,7 @@ where
             challenge: challenge.clone(),
             method,
             code: request.code,
-            jkt: proof.jkt,
+            jkt: proof.jkt.clone(),
         })
         .await;
     attempts::settle_second_step(api, user, &finished).await;
@@ -237,7 +237,9 @@ where
         Err(crate::replay::Full) => return Err(Problem::overloaded()),
     }
     announce(api, &tokens, proof.ip).await;
-    Ok(Json(token_response(&tokens, now)))
+    let mut answer = token_response(&tokens, now);
+    answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
+    Ok(Json(answer))
 }
 
 /// `POST /kem/v1/auth/two-factor/email`.
@@ -296,7 +298,9 @@ where
         Err(crate::replay::Full) => return Err(Problem::overloaded()),
     }
     announce(&api, &tokens, proof.ip).await;
-    Ok(Json(token_response(&tokens, now)))
+    let mut answer = token_response(&tokens, now);
+    answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
+    Ok(Json(answer))
 }
 
 /// `GET /kem/v1/account/two-step`: the caller's own second steps. Never shows a secret, only

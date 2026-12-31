@@ -72,6 +72,7 @@ pub(super) fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 
@@ -378,7 +379,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         attempts::end_password_attempt(&api, &attempt, &finished).await;
         api.record_password_attempt(&finished, address, proof.ip, signed_in_ids)
             .await;
-        api.answer_sign_in(finished?, None, proof.ip).await
+        api.answer_sign_in(finished?, None, None, proof.ip).await
     }
 
     /// After a password was looked at: the log row, and a new confirmation link for a new account
@@ -407,6 +408,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         &self,
         signed_in: SignedIn,
         identity: Option<IdentityDto>,
+        move_grant: Option<Vec<u8>>,
         ip: IpAddr,
     ) -> Result<Json<SignInResponse>, Problem> {
         if let SignedIn::SecondStep(step) = &signed_in {
@@ -422,13 +424,16 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         if let SignedIn::Tokens(tokens) = &signed_in {
             announce(self, tokens, ip).await;
         }
-        let rekey_opaque_epoch = match &signed_in {
-            SignedIn::Tokens(tokens) => self.sign_in().needed_opaque_rekey(tokens.user).await?,
-            SignedIn::SecondStep(step) => {
-                let u = self.sign_in().challenge_user(&step.challenge)?;
-                self.sign_in().needed_opaque_rekey(u).await?
-            }
+        let user = match &signed_in {
+            SignedIn::Tokens(tokens) => tokens.user,
+            SignedIn::SecondStep(step) => self.sign_in().challenge_user(&step.challenge)?,
         };
+        // A move takes the account to the active epoch itself.
+        let rekey_opaque_epoch = match &move_grant {
+            Some(_) => None,
+            None => self.sign_in().needed_opaque_rekey(user).await?,
+        };
+        let move_grant = move_grant.map(|grant| b64url::encode(&grant));
         Ok(Json(match signed_in {
             SignedIn::Tokens(tokens) => SignInResponse {
                 status: "signed_in".to_owned(),
@@ -437,6 +442,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 methods: None,
                 rekey_opaque_epoch,
                 identity,
+                move_grant,
             },
             SignedIn::SecondStep(step) => SignInResponse {
                 status: "two_factor_required".to_owned(),
@@ -450,6 +456,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 ),
                 rekey_opaque_epoch,
                 identity,
+                move_grant: None,
             },
         }))
     }
@@ -662,11 +669,13 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             signed_in_ids(&finished.signed_in)
         })
         .await;
+        // No move is offered here: only the sign-in with either protocol gives one.
         let Finished {
             signed_in,
             identity,
+            ..
         } = finished?;
-        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), proof.ip)
+        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), None, proof.ip)
             .await
     }
 
@@ -706,7 +715,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 challenge: challenge.clone(),
                 method,
                 code: request.code,
-                jkt: proof.jkt,
+                jkt: proof.jkt.clone(),
             })
             .await;
         attempts::settle_second_step(&api, user, &finished).await;
@@ -719,7 +728,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             Err(Full) => return Err(Problem::overloaded()),
         }
         announce(&api, &tokens, proof.ip).await;
-        Ok(Json(token_response(&tokens, now)))
+        let mut answer = token_response(&tokens, now);
+        answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
+        Ok(Json(answer))
     }
 
     /// `POST /kem/v1/auth/token`: refresh. The refresh token rotates at every use. The proof is

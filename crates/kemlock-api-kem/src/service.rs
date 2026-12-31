@@ -131,6 +131,18 @@ where
             post(A::<S, P, K>::handle_sign_in_finish),
         )
         .route(
+            "/kem/v2/account/sign-in/start",
+            post(A::<S, P, K>::handle_move_start),
+        )
+        .route(
+            "/kem/v2/account/sign-in/prove",
+            post(A::<S, P, K>::handle_move_prove),
+        )
+        .route(
+            "/kem/v2/account/sign-in/commit",
+            post(A::<S, P, K>::handle_move_commit),
+        )
+        .route(
             "/kem/v1/auth/two-factor",
             post(A::<S, P, K>::handle_two_factor),
         )

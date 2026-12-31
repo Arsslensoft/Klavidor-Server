@@ -14,6 +14,7 @@ use crate::dto::{
     OpaqueStartRequest, OpaqueStartResponse, PreloginResponse, RecoveryCodeRequest,
     RecoveryCodeResponse, RefreshRequest, RegisterFinishRequest, RegisterFinishResponse,
     RegisterStartRequest, RegisterStartResponse, ServerBasicsDto, ServerKeyDto, SetupFinishRequest,
+    MoveCommitRequest, MoveProveRequest, MoveProveResponse, MoveStartRequest, MoveStartResponse,
     SetupVerifyRequest, SetupVerifyResponse, SignInAnswerDto, SignInAttemptDto, SignInFinishRequest,
     SignInResponse, SignInStartRequest, SignInStartResponse, SignedWritesDto, SsoOffer, SyncBody,
     SyncResponse, TagOutcomeDto, TaggedBatchRequest, TaggedBatchResponse, TaggedBatchWriteDto,
@@ -423,6 +424,48 @@ fn doc_sign_in_start() {}
 fn doc_sign_in_finish() {}
 
 #[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/start", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveStartRequest,
+    responses(
+        (status = 200, description = "The registration response and the ticket of the next step", body = MoveStartResponse),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_start() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/prove", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveProveRequest,
+    responses(
+        (status = 200, description = "The trial sign-in against the uploaded record; nothing is stored", body = MoveProveResponse),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_prove() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/commit", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveCommitRequest,
+    responses(
+        (status = 204, description = "The record and the wrap are written; also when they already were"),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_commit() {}
+
+#[utoipa::path(
     post, path = "/kem/v1/auth/two-factor", tag = "auth",
     params(("DPoP" = String, Header, description = "A DPoP proof signed by the key that passed the password")),
     request_body = TwoFactorRequest,
@@ -639,7 +682,7 @@ fn doc_live() {}
         doc_config, doc_openapi, doc_webauthn_page, doc_webauthn_script, doc_webauthn_style, doc_setup_verify, doc_setup_finish, doc_prelogin, doc_methods,
         doc_register_start, doc_register_finish, doc_confirm_email_page, doc_confirm_email, doc_resend_confirm_email, doc_opaque_start, doc_opaque_finish,
         doc_opaque2_register_start, doc_opaque2_register_finish, doc_opaque2_login_start, doc_opaque2_login_finish,
-        doc_sign_in_start, doc_sign_in_finish,
+        doc_sign_in_start, doc_sign_in_finish, doc_move_start, doc_move_prove, doc_move_commit,
         doc_two_factor, doc_token, doc_totp_enrol, doc_totp_confirm, doc_recovery_code,
         doc_put_item, doc_batch, doc_read_signed_writes, doc_signed_writes, doc_clear_signed_writes, doc_bundle_at, doc_sync, doc_sync_post, doc_live
     ),
@@ -652,6 +695,7 @@ fn doc_live() {}
         Opaque2RegisterFinishRequest, Opaque2LoginStartRequest, Opaque2LoginStartResponse,
         Opaque2LoginFinishRequest, SignInStartRequest, SignInAttemptDto, SignInStartResponse,
         SignInAnswerDto, SignInFinishRequest, IdentityDto, ServerKeyDto, SignInResponse,
+        MoveStartRequest, MoveStartResponse, MoveProveRequest, MoveProveResponse, MoveCommitRequest,
         TokenResponse, TwoFactorRequest, RefreshRequest,
         TotpEnrolResponse, TotpConfirmRequest, RecoveryCodeRequest, RecoveryCodeResponse, ItemDto,
         ItemWriteDto, ItemWriteAnswerDto, TaggedBatchWriteDto, TaggedBatchRequest, TagOutcomeDto,

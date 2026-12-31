@@ -1184,6 +1184,7 @@ async fn a_new_secret_key_installs_its_records_and_copy(store: &SqlStore) {
         opaque_record: vec![0x44; 192],
         kdf: KdfParams::new_account([6; 16]),
         opaque_epoch: 1,
+        auth_protocol_version: 1,
     };
     let mut install = install_of(
         &sam,

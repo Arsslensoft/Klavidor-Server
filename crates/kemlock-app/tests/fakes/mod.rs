@@ -5,6 +5,7 @@
 //! are plain maps. Each integration test file includes this module with `mod fakes;`.
 #![allow(dead_code, unused_imports)]
 
+use kemlock_app::sealed::account_mark;
 use kemlock_app::ports::{
     AccessClaims, ChangePage, Clock, CryptoError, DeviceRepo, EmailConfirmation, Event, EventLog,
     ItemStore, KeyWriteMarks, Notifier, PasswordAuth, Random, RefreshToken, SecretSeal, ServerInfo,
@@ -22,7 +23,7 @@ use kemlock_app::sso::{
 };
 use kemlock_app::two_step::{RecoveryCodeRepo, StepFilter};
 use kemlock_app::{
-    Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp, FinishSetup, FirstRun,
+    AccountMoveRepo, MoveCommit, MoveOutcome, Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp, FinishSetup, FirstRun,
     Hasher, OpaqueFinishInput, OpaqueStartInput, Prelogin, PutBatch, PutItem, Refresh, Register,
     RegisterInput, RegisterStartInput, Registered, Sessions, SetupState, SignIn, SignedIn,
     SyncDelta,
@@ -61,6 +62,10 @@ struct StoreInner {
     device_approvers: HashMap<DeviceId, DeviceId>,
     sign_in_starts: HashMap<String, Starts>,
     sign_in_requests_off: HashSet<UserId>,
+    /// When each account's pending change of address runs out, kept by the fake profile port.
+    changes_of_address: HashMap<UserId, OffsetDateTime>,
+    /// The accounts another server is home to.
+    homed_elsewhere: HashSet<UserId>,
     users: HashMap<UserId, User>,
     devices: HashMap<DeviceId, Device>,
     tokens: HashMap<[u8; 32], RefreshToken>,
@@ -299,6 +304,20 @@ impl FakeStore {
         }
     }
 
+    /// Notes the account's pending change of address, or that it has none.
+    pub(crate) fn note_change_of_address(&self, user: UserId, expires_at: Option<OffsetDateTime>) {
+        let mut g = self.lock();
+        match expires_at {
+            Some(expires_at) => g.changes_of_address.insert(user, expires_at),
+            None => g.changes_of_address.remove(&user),
+        };
+    }
+
+    /// Makes another server the account's home.
+    pub(crate) fn home_elsewhere(&self, user: UserId) {
+        self.lock().homed_elsewhere.insert(user);
+    }
+
     /// Another request writes the account: its `updated_at` moves on, as any write of the row does.
     pub(crate) fn touch_user(&self, id: UserId) {
         if let Some(row) = self.lock().users.get_mut(&id) {
@@ -454,6 +473,61 @@ impl KeyWriteMarks for FakeStore {
 
     fn forget_key_write(&self, user: UserId, write: &str) {
         self.lock().key_writes.remove(&(user, write.to_owned()));
+    }
+}
+
+impl AccountMoveRepo for FakeStore {
+    async fn email_change_waits(
+        &self,
+        user: UserId,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .changes_of_address
+            .get(&user)
+            .is_some_and(|expires_at| *expires_at > now))
+    }
+
+    async fn account_homed_here(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(!self.lock().homed_elsewhere.contains(&user))
+    }
+
+    async fn commit_move(&self, commit: &MoveCommit) -> Result<MoveOutcome, StoreError> {
+        let mut g = self.lock();
+        let held = g.resilience.get(&commit.user).copied().unwrap_or_default();
+        let Some(user) = g.users.get(&commit.user).cloned() else {
+            return Ok(MoveOutcome::Refused);
+        };
+        if user.opaque_record.as_ref() == Some(&commit.record)
+            && user.wrapped_root_key == commit.wrapped_root_key
+            && held.auth_protocol_version == 2
+            && held.opaque_epoch == commit.epoch
+        {
+            return Ok(MoveOutcome::AlreadyDone);
+        }
+        if account_mark(&user) != commit.account_mark
+            || user.key_version != commit.key_version
+            || g.changes_of_address
+                .get(&commit.user)
+                .is_some_and(|expires_at| *expires_at > commit.now)
+            || g.homed_elsewhere.contains(&commit.user)
+            || g.disabled.contains(&commit.user)
+            || g.erasing.contains_key(&commit.user)
+            || commit.epoch != commit.active_epoch
+            || (held.auth_protocol_version == 2 && held.opaque_epoch >= commit.epoch)
+        {
+            return Ok(MoveOutcome::Refused);
+        }
+        if let Some(row) = g.users.get_mut(&commit.user) {
+            row.opaque_record = Some(commit.record.clone());
+            row.wrapped_root_key = commit.wrapped_root_key.clone();
+            row.updated_at = commit.now;
+        }
+        let row = g.resilience.entry(commit.user).or_default();
+        row.auth_protocol_version = 2;
+        row.opaque_epoch = commit.epoch;
+        Ok(MoveOutcome::Written)
     }
 }
 

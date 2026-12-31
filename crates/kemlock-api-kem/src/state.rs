@@ -26,7 +26,7 @@ use kemlock_app::two_step::{
     RecoveryCodeRepo, RecoveryCodes, RecoverySignIn, StepFilter, TwoStepSettings,
 };
 use kemlock_app::{
-    AppError, AuthConfig, Authenticate, ConfirmTotp, EnrolTotp, FinishSetup, FirstAdminRepo,
+    AccountMoveRepo, AppError, AuthConfig, Authenticate, ConfirmTotp, EnrolTotp, FinishSetup, FirstAdminRepo,
     FirstRun, Platform, Prelogin, PutBatch, PutItem, Refresh, Register, Sessions, SetupCode,
     SetupState, SignIn, SyncDelta,
 };
@@ -69,6 +69,7 @@ pub trait AgentPushHook: Send + Sync + std::fmt::Debug {
 /// sign-in log: every sign-in attempt on every route writes a row through it.
 pub trait Store:
     UserRepo
+    + AccountMoveRepo
     + KeyWriteMarks
     + FirstAdminRepo
     + DeviceRepo
@@ -92,6 +93,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: UserRepo
+        + AccountMoveRepo
         + KeyWriteMarks
         + FirstAdminRepo
         + DeviceRepo
