@@ -435,9 +435,12 @@ Level 3 to the line that does it).
 
 The stored credential is JSON that says `"kind": "mldsa"`, with `version` 1, `cred_id` and
 `public_key` in base64url, `alg`, `counter`, `backup_eligible`, `backup_state`, `user_verified` and
-`uv_required`. A credential without `kind` is the library's, as before. The state of a ceremony that
-an ML-DSA key may answer has the same tag, and holds the library's state beside what this check
-needs.
+`uv_required`. A credential without `kind` is the library's, as before.
+
+A registration that offers ML-DSA, and a sign-in that lists an ML-DSA credential, keep a state with
+the same tag, which holds the library's state beside what this check needs. Every other state is the
+library's own, a discoverable sign-in's too, so a server without this code can finish it. An ML-DSA
+passkey's answer to a discoverable sign-in is checked against the challenge in that state.
 
 **This release reads ML-DSA credentials and offers none.** Registration offers them once
 `OFFER_ML_DSA` in `crates/kemlock-identity/src/webauthn.rs` is on, in a later release, so that the
