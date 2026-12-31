@@ -404,3 +404,12 @@ async fn an_app_rolled_back_to_an_older_version_signs_in_and_refreshes() {
         .await
         .expect("refreshes without a proof");
 }
+
+#[tokio::test]
+async fn a_sign_in_with_the_key_already_held_enrols_nothing() {
+    let (mut world, _user, tokens) = enrolled().await;
+    let before = happened(&world, "auth.second_key_enrolled");
+    world.second_key = Some(hash_of(1));
+    sign_in(&world, Some(tokens.device)).await;
+    assert_eq!(happened(&world, "auth.second_key_enrolled"), before);
+}

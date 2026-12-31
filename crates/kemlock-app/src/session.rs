@@ -169,11 +169,16 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 }
             }
         };
+        // A sign-in that proves the key the device already holds enrols nothing.
+        let enrols = match self.second_key {
+            Some(proved) => self.devices.second_key(id).await? != Some(proved),
+            None => false,
+        };
         // The same write keeps the second key this sign-in proved, or none.
         self.devices
             .register_with_second_key(&device, self.second_key)
             .await?;
-        if self.second_key.is_some() {
+        if enrols {
             self.record(crate::devices::pq_proof::EVENT_ENROLLED, user, Some(id))
                 .await;
         }
