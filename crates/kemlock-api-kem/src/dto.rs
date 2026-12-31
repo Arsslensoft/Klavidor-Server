@@ -9,7 +9,7 @@ use kemlock_app::sso::{RemovedLink, SignInLink};
 use kemlock_app::{AppError, DeviceInfo, JoinPolicy, ServerBasics, b64url};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
-    DeviceId, DeviceKind, Item, ItemFormat, ItemId, ItemKind, ItemWrite, KdfParams, Owner,
+    Device, DeviceId, DeviceKind, Item, ItemFormat, ItemId, ItemKind, ItemWrite, KdfParams, Owner,
     Revision, Sealed, UserId, WriteSignature,
 };
 use serde::{Deserialize, Serialize};
@@ -417,6 +417,25 @@ pub struct DeviceDto {
     /// 4 Opera, 5 Edge, 20 Safari. The server adds the browser's name to the device's name
     /// when it isn't there. Refused with any other kind.
     pub device_type: Option<i32>,
+    /// The newer ways this app supports, such as `"opaque2"`: at most 16 names of 1 to 32 of
+    /// `a-z`, `0-9` and `-`. Send it only to a server that lists `client-features`. Left out,
+    /// the device counts as supporting none.
+    pub client_features: Option<Vec<String>>,
+}
+
+/// `clientFeatures` as it is kept, or a refusal of one that isn't well formed.
+pub(crate) fn client_features(
+    names: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, Problem> {
+    names
+        .map(|names| {
+            Device::clean_features(names).ok_or_else(|| {
+                Problem::bad_request(
+                    "clientFeatures is at most 16 names of 1 to 32 of a-z, 0-9 and -",
+                )
+            })
+        })
+        .transpose()
 }
 
 impl DeviceDto {
@@ -444,6 +463,7 @@ impl DeviceDto {
             id: self.id.map(DeviceId),
             name,
             kind,
+            client_features: client_features(self.client_features)?,
         })
     }
 }
@@ -709,6 +729,9 @@ pub struct RefreshRequest {
     /// Must be `"refresh_token"`.
     pub grant_type: String,
     pub refresh_token: String,
+    /// As `DeviceDto.clientFeatures`. It replaces what the device reported before; left out,
+    /// the device counts as supporting none.
+    pub client_features: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

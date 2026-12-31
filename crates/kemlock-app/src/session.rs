@@ -23,6 +23,9 @@ pub struct DeviceInfo {
     pub id: Option<DeviceId>,
     pub name: String,
     pub kind: DeviceKind,
+    /// What the device says it supports, as [`Device::clean_features`] keeps it; `None` when the
+    /// client didn't say.
+    pub client_features: Option<Vec<String>>,
 }
 
 impl DeviceInfo {
@@ -139,6 +142,8 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                     kind: info.kind,
                     dpop_jkt: Some(jkt.to_owned()),
                     last_seen_at: now,
+                    // This sign-in's alone: an older app on the same device supports less.
+                    client_features: info.client_features.clone(),
                     ..d
                 }
             }
@@ -155,6 +160,7 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                     dpop_jkt: Some(jkt.to_owned()),
                     created_at: now,
                     last_seen_at: now,
+                    client_features: info.client_features.clone(),
                 }
             }
         };

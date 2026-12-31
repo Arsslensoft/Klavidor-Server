@@ -7,7 +7,7 @@ use crate::ports::{CryptoError, SecretSeal, Zeroizing};
 use crate::sso::SignInMethod;
 use crate::sso::model::{GroupAssignment, SpaceRole};
 use kemlock_crypto::hash;
-use kemlock_domain::{DeviceId, DeviceKind, SpaceId, User, UserId};
+use kemlock_domain::{Device, DeviceId, DeviceKind, SpaceId, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -268,6 +268,9 @@ pub(crate) struct Challenge {
     pub(crate) device: DeviceId,
     pub(crate) device_name: String,
     pub(crate) device_kind: DeviceKind,
+    /// What the device said it supports, for the registration that follows this step; `None`
+    /// when it didn't say, and for a challenge sealed before it was kept.
+    pub(crate) client_features: Option<Vec<String>>,
     pub(crate) jkt: String,
     /// The account's security stamp when the first step passed; nil for a challenge sealed
     /// before it was kept, which is refused.
@@ -314,8 +317,38 @@ fn kind_from_code(code: u8) -> Option<DeviceKind> {
     })
 }
 
+/// Version 6 of a sealed challenge: the device's features, then a challenge of an older version.
+const CHALLENGE_WITH_FEATURES: u8 = 6;
+
 impl Challenge {
     pub(crate) fn encode(&self) -> Vec<u8> {
+        let bare = self.encode_bare();
+        let Some(features) = &self.client_features else {
+            return bare;
+        };
+        let mut w = Writer::new();
+        w.u8(CHALLENGE_WITH_FEATURES);
+        w.lp(Device::features_text(features).as_bytes());
+        w.raw(&bare);
+        w.0
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        match bytes.split_first() {
+            Some((&CHALLENGE_WITH_FEATURES, rest)) => {
+                let mut r = Reader(rest);
+                let text = std::str::from_utf8(r.lp()?).ok()?;
+                let features = Device::features_of_text(text);
+                Some(Challenge {
+                    client_features: Some(features),
+                    ..Self::decode_bare(r.0)?
+                })
+            }
+            _ => Self::decode_bare(bytes),
+        }
+    }
+
+    fn encode_bare(&self) -> Vec<u8> {
         let mut w = Writer::new();
         // Version 3 keeps the account's stamp after the key. Version 2 ends with whether the first step was SSO, and for an SSO sign-in the issuer,
         // subject and `sid` it came from; version 1 (a challenge sealed before that, good for five
@@ -385,7 +418,7 @@ impl Challenge {
         w.0
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode_bare(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
         if !matches!(version, 1..=5) {
@@ -481,6 +514,7 @@ impl Challenge {
             device,
             device_name,
             device_kind,
+            client_features: None,
             jkt,
             stamp,
             via_sso,
@@ -575,6 +609,7 @@ mod tests {
                 device: DeviceId::random(),
                 device_name: "Klavidor for browsers, Chrome".into(),
                 device_kind: kind,
+                client_features: None,
                 jkt: "abc".into(),
                 stamp: Uuid::from_u128(5),
                 via_sso: kind == DeviceKind::KemlockBrowser,
@@ -593,6 +628,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: false,
@@ -612,6 +648,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -626,6 +663,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -655,6 +693,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -678,6 +717,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -699,6 +739,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -714,6 +755,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,

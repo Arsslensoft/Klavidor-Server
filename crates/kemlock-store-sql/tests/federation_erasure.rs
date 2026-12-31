@@ -561,6 +561,7 @@ async fn a_copied_account_cannot_take_a_device_of_another_account() {
         dpop_jkt: Some("bob-jkt".to_owned()),
         created_at: MADE_AT,
         last_seen_at: MADE_AT,
+        client_features: None,
     };
     DeviceRepo::upsert(&store, &device).await.expect("a device");
 
@@ -856,6 +857,7 @@ async fn an_account_copy_carries_the_devices_used_last() {
             dpop_jkt: None,
             created_at: MADE_AT,
             last_seen_at: MADE_AT + time::Duration::minutes(n as i64),
+            client_features: None,
         };
         DeviceRepo::upsert(&store, &device).await.expect("a device");
         ids.push(device.id);
@@ -935,6 +937,7 @@ async fn the_old_home_follows_the_new_home_for_an_account_that_began_on_it() {
             dpop_jkt: Some("kept-jkt".to_owned()),
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
+            client_features: None,
         };
         let stolen = kemlock_domain::Device {
             id: DeviceId::random(),
@@ -1200,6 +1203,7 @@ async fn signed_in(store: &SqlStore, account: &User, id: DeviceId, jkt: &str) {
             dpop_jkt: Some(jkt.to_owned()),
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
+            client_features: None,
         },
     )
     .await
@@ -1302,6 +1306,7 @@ async fn only_what_registered_here_keeps_its_session_when_an_account_comes_back(
         approver_stamp: None,
         created_at: MADE_AT,
         expires_at: datetime!(2100-01-01 0:00 UTC),
+        client_features: None,
     };
     ApprovalRepo::insert_request(&store, &request)
         .await
@@ -2333,6 +2338,7 @@ async fn a_device_on(store: &SqlStore, user: UserId) -> DeviceId {
             dpop_jkt: Some(format!("jkt-{}", id.0)),
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
+            client_features: None,
         },
     )
     .await
@@ -2580,6 +2586,7 @@ async fn allowing_a_kept_account_takes_away_the_ways_back_into_it() {
             approver_stamp: None,
             created_at: MADE_AT,
             expires_at: datetime!(2100-01-01 0:00 UTC),
+            client_features: None,
         };
         ApprovalRepo::insert_request(&store, &request)
             .await

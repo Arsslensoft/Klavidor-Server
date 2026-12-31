@@ -347,6 +347,7 @@ fn known_device(id: kemlock_domain::DeviceId) -> DeviceInfo {
         id: Some(id),
         name: "Pixel".to_owned(),
         kind: DeviceKind::KemlockAndroid,
+        client_features: None,
     }
 }
 

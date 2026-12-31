@@ -318,6 +318,7 @@ async fn the_list_shows_name_kind_times_and_trust() {
             id: None,
             name: "Firefox".to_owned(),
             kind: DeviceKind::KemlockBrowser,
+            client_features: None,
         },
         "jkt-2",
     )

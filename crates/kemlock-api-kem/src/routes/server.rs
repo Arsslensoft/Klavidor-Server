@@ -131,6 +131,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     "approval-proof",
                     "reload-share",
                     "rotation-2",
+                    "client-features",
                 ]
                 .map(str::to_owned)
                 .to_vec();

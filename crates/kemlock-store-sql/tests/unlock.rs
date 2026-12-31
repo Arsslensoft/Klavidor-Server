@@ -47,6 +47,7 @@ fn request(user: UserId, created_at: OffsetDateTime) -> AuthRequest {
         approver_stamp: None,
         created_at,
         expires_at: created_at + Duration::minutes(15),
+        client_features: None,
     }
 }
 
