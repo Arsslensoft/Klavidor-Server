@@ -267,6 +267,30 @@ describe('what an export holds is stored where every client reads it', () => {
     });
   });
 
+  it('keeps an ML-DSA passkey as the reader gave it, and names one it could not keep', () => {
+    const passkey = {
+      credential_id: 'Y3JlZA',
+      rp_id: 'example.org',
+      rp_name: null,
+      user_handle: 'dXNlcg',
+      user_name: 'ada',
+      user_display_name: null,
+      private_key: 'MDQCAQAw',
+      algorithm: -50,
+      created_ms: null,
+    };
+    const { items, left } = batchToItems(
+      batch({
+        logins: [login({ passkeys: [passkey] })],
+        skipped: [{ name: 'Old', reason: 'passkey-without-seed', detail: null, count: 1 }],
+      }),
+      ids(),
+      NOW,
+    );
+    expect(items[1]?.data).toMatchObject({ privateKey: 'MDQCAQAw', algorithm: -50 });
+    expect(left).toEqual([{ name: 'Old', reason: 'passkey-without-seed' }]);
+  });
+
   it('keeps an SSH key it cannot read as a note with its text, and names it', () => {
     const key = { name: 'locked', private_key: 'PEM', public_key: null, fingerprint: 'SHA256:x', notes: 'n', fields: [], meta: { ...META } };
     const { items, left } = batchToItems(batch({ ssh_keys: [key] }), ids(), NOW);

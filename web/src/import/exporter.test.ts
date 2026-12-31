@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ME, SPACE, login, vaultItem } from '@/test/tools-fixtures';
-import { CSV_COLUMNS, exportFilename, exportItemsOf, neutralise, toCsv } from './exporter';
+import { CSV_COLUMNS, exportFilename, exportItemsOf, neutralise, passkeysBitwardenLeaves, toCsv } from './exporter';
 
 describe('toCsv', () => {
   it('writes the header, then logins and notes with CRLF row ends', () => {
@@ -131,6 +131,25 @@ describe('exportItemsOf', () => {
     const unreadable = vaultItem('login', null);
     const out = exportItemsOf([mine, space, unreadable], new Set([ME]));
     expect(out).toEqual([{ id: mine.id, kind: 'login', data: mine.data }]);
+  });
+});
+
+describe('passkeysBitwardenLeaves', () => {
+  it('counts each passkey that is not ES256 once, in an item or inside a login', () => {
+    const items = [
+      vaultItem('passkey', { credentialId: 'a', algorithm: -50 }),
+      vaultItem('passkey', { credentialId: 'b', algorithm: -7 }),
+      vaultItem('passkey', { credentialId: 'c' }),
+      login('Mail', 'u', 'p', ['a.example'], {
+        passkeys: [
+          { credentialId: 'a', algorithm: -50 },
+          { credentialId: 'd', algorithm: -48 },
+          { credentialId: 'e', algorithm: -7 },
+        ],
+      }),
+      vaultItem('login', null),
+    ];
+    expect(passkeysBitwardenLeaves(items)).toBe(2);
   });
 });
 
