@@ -1,5 +1,6 @@
-//! A provider whose certificate comes from a private authority, as many at home do: the server
-//! trusts it when the machine does.
+//! The TLS connection to the sign-in provider. A provider whose certificate comes from a private
+//! authority, as many at home do, is trusted when the machine trusts it; the key exchange is the
+//! post-quantum hybrid where the provider has it.
 
 use kemlock_app::sso::model::AuthorizationRequest;
 use kemlock_app::sso::{ClientConfig, OidcProvider};
@@ -9,16 +10,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::{NamedGroup, ServerConfig};
 
 const ISSUER: &str = "KEMLOCK_TEST_ISSUER";
 
-/// Asks the provider for its discovery document. The test below runs it in a process of its own,
-/// because the machine's authorities are read from that process's environment.
+/// Asks the provider for its discovery document. The tests below run it in a process of its own,
+/// because the machine's authorities are read from that process's environment, and so that the
+/// client installs the TLS provider itself: these tests never do.
 #[tokio::test]
-#[ignore = "run by a_private_authority_is_trusted_when_the_machine_trusts_it"]
+#[ignore = "run by the handshake tests of this file"]
 async fn ask_the_provider() {
     let config = ClientConfig {
         issuer: std::env::var(ISSUER).expect("the test above names the provider"),
@@ -39,12 +41,20 @@ async fn ask_the_provider() {
         .await;
 }
 
-/// Whether a server that trusts the authority in the file `trusted` finishes a TLS handshake with a
-/// provider whose certificate `home.pem` signed.
-async fn shakes_hands(trusted: &str) -> bool {
+/// The key exchange a server that trusts the authority in the file `trusted` agrees on with a
+/// provider that accepts `kx_groups` and whose certificate `home.pem` signed; `None` when the
+/// handshake fails.
+async fn shakes_hands(
+    trusted: &str,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+) -> Option<NamedGroup> {
     let certificate: &[u8] = include_bytes!("private_ca/localhost.der");
     let key: &[u8] = include_bytes!("private_ca/localhost.key.der");
-    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+    let provider = CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("TLS versions")
         .with_no_client_auth()
@@ -76,14 +86,40 @@ async fn shakes_hands(trusted: &str) -> bool {
     .expect("the child connects");
     child.kill().ok();
     child.wait().expect("the child ends");
-    handshake.is_ok()
+    let stream = handshake.ok()?;
+    let group = stream.get_ref().1.negotiated_key_exchange_group()?;
+    Some(group.name())
+}
+
+/// What a provider of today accepts: the post-quantum hybrid and the older groups.
+fn every_group() -> Vec<&'static dyn SupportedKxGroup> {
+    aws_lc_rs::default_provider().kx_groups
 }
 
 #[tokio::test]
 async fn a_private_authority_is_trusted_when_the_machine_trusts_it() {
-    assert!(shakes_hands("home.pem").await, "the machine trusts it");
     assert!(
-        !shakes_hands("other.pem").await,
+        shakes_hands("home.pem", every_group()).await.is_some(),
+        "the machine trusts it"
+    );
+    assert!(
+        shakes_hands("other.pem", every_group()).await.is_none(),
         "the machine does not trust it"
+    );
+}
+
+#[tokio::test]
+async fn the_sign_in_provider_connection_prefers_post_quantum() {
+    assert_eq!(
+        shakes_hands("home.pem", every_group()).await,
+        Some(NamedGroup::X25519MLKEM768)
+    );
+}
+
+#[tokio::test]
+async fn it_still_connects_to_a_provider_without_it() {
+    assert_eq!(
+        shakes_hands("home.pem", vec![aws_lc_rs::kx_group::X25519]).await,
+        Some(NamedGroup::X25519)
     );
 }

@@ -10,7 +10,7 @@ use crate::dto::{
     PreloginResponse, RecoveryCodeRequest, RecoveryCodeResponse, RefreshRequest,
     RegisterFinishRequest, RegisterFinishResponse, RegisterStartRequest, RegisterStartResponse,
     SignInResponse, SsoOffer, TokenResponse, TotpConfirmRequest, TotpEnrolResponse,
-    TwoFactorRequest, decode,
+    TwoFactorRequest, client_features, decode,
 };
 use crate::extract::{Authed, Body, ClientIp, Proof, RefreshProof, SecureConnection};
 use crate::problem::{Problem, rate_limited};
@@ -713,9 +713,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         if request.grant_type != "refresh_token" {
             return Err(Problem::bad_request("grantType must be \"refresh_token\""));
         }
+        // Checked before the refresh token is used up.
+        let features = client_features(request.client_features)?;
         let refreshed = api
             .refresh()
-            .execute(&request.refresh_token, &proof.jkt)
+            .execute_reporting(&request.refresh_token, &proof.jkt, features)
             .await;
         if let Ok(tokens) = &refreshed {
             // A proof raced to the same end is refused here, and the refresh token's rotation

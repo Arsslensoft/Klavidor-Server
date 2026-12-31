@@ -402,6 +402,7 @@ async fn an_approval_that_holds_the_old_root_key_does_not_survive_the_install(st
         approver_stamp: None,
         created_at: T0,
         expires_at: T0 + time::Duration::minutes(15),
+        client_features: None,
     };
     let waiting = AuthRequest {
         id: ApprovalId::random(),

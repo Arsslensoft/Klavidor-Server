@@ -227,7 +227,7 @@ fn space_id(text: &str) -> Result<SpaceId, Problem> {
 pub(crate) struct WireRecordDto {
     /// The record's canonical bytes.
     entry: String,
-    /// The signer's `sig1` signature, 3373 bytes.
+    /// The signer's signature: `sig1`, 3373 bytes, or `sig2`, 4691.
     signature: String,
     /// A `rekey`'s second signature, by the key of the bundle the record installs; on no other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]

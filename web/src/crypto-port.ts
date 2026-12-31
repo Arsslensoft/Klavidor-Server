@@ -358,7 +358,7 @@ export interface CryptoPort {
   sealSpaceItem(input: SealSpaceItemInput): Promise<SealedItem>;
   openSpaceItem(input: OpenSpaceItemInput): Promise<string>;
   /**
-   * A sig1 signature (3,373 bytes) of the unlocked account over a manifest's exact bytes
+   * The unlocked account's signature (`sig1` or `sig2`) over a manifest's exact bytes
    * (docs/crypto.md, "Signed manifest"). Only a manifest of the account's own vault or of a space.
    */
   manifestSign(manifest: Uint8Array): Promise<Uint8Array>;

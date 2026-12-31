@@ -11,7 +11,7 @@ use kemlock_app::ports::Clock;
 use kemlock_crypto::bundle::Bundle;
 use kemlock_crypto::manifest::{Entry, Manifest};
 use kemlock_crypto::owner::Owner as CryptoOwner;
-use kemlock_crypto::{kx1, sig1};
+use kemlock_crypto::{ed25519, kx1, sig1};
 use kemlock_domain::UserId;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -48,6 +48,50 @@ async fn authed(
             },
         )
         .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Access tokens.
+
+/// The access token an earlier release would have given for the same claims: signed with the
+/// server's Ed25519 key, under `alg: EdDSA`.
+fn old_token(token: &str) -> String {
+    let payload = token.split('.').nth(1).expect("a payload");
+    let header = b64(br#"{"alg":"EdDSA","typ":"at+jwt"}"#);
+    let signing_input = format!("{header}.{payload}");
+    let signature = ed25519::SigningKey::from_seed(&[1; 32]).sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", b64(&signature))
+}
+
+#[tokio::test]
+async fn a_session_from_before_the_change_refreshes() {
+    let (_app, client, session) = signed_in().await;
+
+    let old = old_token(&session.access_token);
+    let refused = client.get_authed("/kem/v1/sync", &old).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.json()
+    );
+    // What makes a client refresh and try again.
+    assert!(
+        refused
+            .header("www-authenticate")
+            .is_some_and(|header| header.contains("invalid_token")),
+        "{:?}",
+        refused.header("www-authenticate")
+    );
+
+    let body = json!({"grantType": "refresh_token", "refreshToken": session.refresh_token});
+    let renewed = client.post("/kem/v1/auth/token", body).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+    let renewed = Session::from_tokens(&renewed.json());
+    let reply = client
+        .get_authed("/kem/v1/sync", &renewed.access_token)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -636,4 +680,289 @@ async fn the_new_routes_are_documented() {
         );
     }
     assert!(json["components"]["schemas"]["ItemDto"]["properties"]["deletedAt"].is_object());
+}
+
+// ---------------------------------------------------------------------------------------------
+// What devices report they support.
+
+mod device_features {
+    use super::*;
+    use kemlock_app::ports::{DeviceRepo, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
+    use kemlock_app::sealed::PURPOSE_TOTP;
+    use kemlock_domain::{Device, DeviceId};
+
+    fn reporting(kind: &str, features: &[&str]) -> Value {
+        json!({"name": "New phone", "kind": kind, "clientFeatures": features})
+    }
+
+    fn names(features: &[&str]) -> Option<Vec<String>> {
+        Some(features.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    /// Whether every device seen in the last 90 days supports `opaque2`.
+    async fn all_on_opaque2(app: &App, session: &Session) -> bool {
+        DeviceRepo::all_support(
+            &app.store,
+            user_id(session),
+            "opaque2",
+            app.clock.now() - Device::FEATURE_WINDOW,
+        )
+        .await
+        .expect("the devices are read")
+    }
+
+    async fn devices_support(client: &Client, session: &Session) -> Value {
+        let reply = client
+            .get_authed("/kem/v1/account/profile", &session.access_token)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+        reply.json()["devicesSupport"].clone()
+    }
+
+    /// What the server keeps of the session's device.
+    async fn kept(app: &App, session: &Session) -> Option<Vec<String>> {
+        let id: DeviceId = session.device_id.parse().expect("a device id");
+        DeviceRepo::get(&app.store, id)
+            .await
+            .expect("the device is read")
+            .expect("the device")
+            .client_features
+    }
+
+    async fn refresh(client: &Client, session: &Session, features: Option<Value>) -> Reply {
+        let mut body = json!({"grantType": "refresh_token", "refreshToken": session.refresh_token});
+        if let Some(features) = features {
+            body["clientFeatures"] = features;
+        }
+        client.post("/kem/v1/auth/token", body).await
+    }
+
+    async fn refreshed(client: &Client, session: &Session, features: Option<Value>) -> Session {
+        let reply = refresh(client, session, features).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+        Session::from_tokens(&reply.json())
+    }
+
+    /// An account with a desktop vault that reported nothing, not seen for 91 days, and a phone
+    /// signed in now that reports `opaque2`.
+    async fn old_desktop_vault() -> (App, Client, Session, Session) {
+        let (app, _, _) = signed_in().await;
+        let desktop = sign_in_session(
+            &app.client(),
+            json!({"name": "Desktop", "kind": "amethystora"}),
+        )
+        .await;
+        app.clock.advance(Duration::days(91));
+        let phone = app.client();
+        let session = sign_in_session(&phone, reporting("kemlock-android", &["opaque2"])).await;
+        (app, phone, session, desktop)
+    }
+
+    #[tokio::test]
+    async fn a_device_that_reports_nothing_supports_nothing() {
+        let (app, client, session) = signed_in().await;
+        assert_eq!(kept(&app, &session).await, None);
+        assert!(!all_on_opaque2(&app, &session).await);
+        assert_eq!(devices_support(&client, &session).await, json!([]));
+        let config = client.get("/kem/v1/config").await.json();
+        let features = config["features"].as_array().expect("features");
+        assert!(features.contains(&json!("client-features")), "{config}");
+    }
+
+    #[tokio::test]
+    async fn one_old_device_holds_the_account_back() {
+        let (app, old, old_session) = signed_in().await;
+        let new = app.client();
+        let new_session = sign_in_session(&new, reporting("kemlock-android", &["opaque2"])).await;
+        assert_eq!(kept(&app, &new_session).await, names(&["opaque2"]));
+        assert!(!all_on_opaque2(&app, &new_session).await);
+        assert_eq!(devices_support(&new, &new_session).await, json!([]));
+
+        refreshed(
+            &old,
+            &old_session,
+            Some(json!(["opaque2", "passkey-mldsa"])),
+        )
+        .await;
+        assert!(all_on_opaque2(&app, &new_session).await);
+        // Only what both report.
+        assert_eq!(
+            devices_support(&new, &new_session).await,
+            json!(["opaque2"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_unseen_for_90_days_does_not_count() {
+        let (app, _, _) = signed_in().await;
+        app.clock.advance(Duration::days(91));
+        let new = app.client();
+        let session = sign_in_session(&new, reporting("kemlock-android", &["opaque2"])).await;
+        assert!(all_on_opaque2(&app, &session).await);
+        assert_eq!(devices_support(&new, &session).await, json!(["opaque2"]));
+    }
+
+    #[tokio::test]
+    async fn an_old_desktop_vault_always_counts() {
+        let (app, phone, session, _) = old_desktop_vault().await;
+        assert!(!all_on_opaque2(&app, &session).await);
+        assert_eq!(devices_support(&phone, &session).await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn removing_that_device_lets_the_account_move() {
+        let (app, phone, session, desktop) = old_desktop_vault().await;
+        let out = phone
+            .post_authed(
+                "/kem/v1/devices/sign-out",
+                &session.access_token,
+                json!({"deviceId": desktop.device_id}),
+            )
+            .await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT, "{:?}", out.json());
+        assert!(all_on_opaque2(&app, &session).await);
+        assert_eq!(devices_support(&phone, &session).await, json!(["opaque2"]));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_updates_the_features() {
+        let (app, client, session) = signed_in().await;
+        let session = refreshed(&client, &session, Some(json!(["opaque2"]))).await;
+        assert_eq!(kept(&app, &session).await, names(&["opaque2"]));
+        assert!(all_on_opaque2(&app, &session).await);
+
+        // Sorted, each once.
+        let session = refreshed(
+            &client,
+            &session,
+            Some(json!(["passkey-mldsa", "opaque2", "opaque2"])),
+        )
+        .await;
+        assert_eq!(
+            kept(&app, &session).await,
+            names(&["opaque2", "passkey-mldsa"])
+        );
+
+        // An app rolled back to one that says nothing supports nothing again.
+        let session = refreshed(&client, &session, None).await;
+        assert_eq!(kept(&app, &session).await, None);
+        assert!(!all_on_opaque2(&app, &session).await);
+
+        let session = refreshed(&client, &session, Some(json!([]))).await;
+        assert_eq!(kept(&app, &session).await, names(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_feature_name_is_refused() {
+        let (app, client, session) = signed_in().await;
+        let many: Vec<String> = (0..17).map(|n| format!("f{n}")).collect();
+        let long = "x".repeat(33);
+        for bad in [
+            json!(["Opaque2"]),
+            json!([""]),
+            json!(["a b"]),
+            json!([long]),
+            json!(many),
+        ] {
+            let device = json!({"name": "Phone", "clientFeatures": bad});
+            let reply = sign_in_reply(&app.client(), EMAIL, device).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(reply.problem(), "invalid-request", "{bad}");
+
+            let reply = refresh(&client, &session, Some(bad.clone())).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(reply.problem(), "invalid-request", "{bad}");
+        }
+        // The refused refreshes used nothing up.
+        refreshed(&client, &session, None).await;
+    }
+
+    #[tokio::test]
+    async fn features_survive_a_second_step() {
+        const SECRET: &[u8] = b"12345678901234567890";
+        const SECRET_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let (app, _, _) = signed_in().await;
+        let account = app.store.user_by_email(EMAIL).expect("the account");
+        app.store
+            .put(&TwoFactor {
+                user: account.id,
+                method: TwoFactorMethod::Totp,
+                sealed_secret: app.crypto.seal(PURPOSE_TOTP, SECRET),
+                enabled: true,
+                created_at: app.clock.now(),
+            })
+            .await
+            .expect("the second step is stored");
+
+        let new = app.client();
+        let owed = sign_in_reply(&new, EMAIL, reporting("kemlock-android", &["opaque2"])).await;
+        assert_eq!(owed.status, StatusCode::OK, "{:?}", owed.json());
+        assert_eq!(owed.json()["status"], "two_factor_required");
+        let passed = new
+            .post(
+                "/kem/v1/auth/two-factor",
+                json!({
+                    "challenge": owed.json()["challenge"],
+                    "method": "totp",
+                    "code": totp_now(&app, SECRET_BASE32),
+                }),
+            )
+            .await;
+        assert_eq!(passed.status, StatusCode::OK, "{:?}", passed.json());
+        let session = Session::from_tokens(&passed.json());
+        assert_eq!(kept(&app, &session).await, names(&["opaque2"]));
+    }
+
+    #[tokio::test]
+    async fn an_approved_device_keeps_the_features_it_sent() {
+        let (app, open, session) = signed_in().await;
+        let new = app.client();
+        let asked = new
+            .post(
+                "/kem/v1/auth/device/request",
+                json!({
+                    "email": EMAIL,
+                    "publicKey": b64(&[9u8; 1600]),
+                    "device": reporting("kemlock-web", &["opaque2"]),
+                }),
+            )
+            .await;
+        assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.json());
+        let id = asked.json()["requestId"]
+            .as_str()
+            .expect("requestId")
+            .to_owned();
+        let proof = password_proof(&open, EMAIL).await;
+        let approved = open
+            .post_authed(
+                &format!("/kem/v1/devices/approvals/{id}"),
+                &session.access_token,
+                json!({
+                    "decision": "approve",
+                    "sealedKey": b64(&[0x5b_u8; 1 + 1600 + 12 + 64 + 16]),
+                    "proof": proof,
+                }),
+            )
+            .await;
+        assert_eq!(
+            approved.status,
+            StatusCode::NO_CONTENT,
+            "{:?}",
+            approved.json()
+        );
+
+        let challenge = new
+            .post("/kem/v1/auth/device/challenge", json!({"requestId": id}))
+            .await;
+        assert_eq!(challenge.status, StatusCode::OK, "{:?}", challenge.json());
+        let signed = new
+            .post(
+                "/kem/v1/auth/device/verify",
+                json!({"challenge": challenge.json()["challenge"]}),
+            )
+            .await;
+        assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+        let new_session = Session::from_tokens(&signed.json());
+        assert_eq!(kept(&app, &new_session).await, names(&["opaque2"]));
+    }
 }

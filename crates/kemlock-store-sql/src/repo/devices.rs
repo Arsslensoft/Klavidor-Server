@@ -50,6 +50,11 @@ impl DeviceUseRepo for SqlStore {
     }
 }
 
+/// What `devices.client_features` and `auth_requests.client_features` hold.
+pub(crate) fn features_column(features: Option<&[String]>) -> Option<String> {
+    features.map(Device::features_text)
+}
+
 impl SqlStore {
     /// [`DeviceRepo::upsert`] of the columns `row` sets for `device`.
     async fn write_device(
@@ -134,9 +139,21 @@ impl DeviceRepo for SqlStore {
     /// a device is never moved between accounts (the use case checks the owner first, but reads and
     /// writes are separate statements).
     async fn upsert(&self, device: &Device) -> Result<(), StoreError> {
-        // A key another server listed for the device takes the registration mark with it. First,
-        // so that a failure between the two leaves no mark rather than a wrong one.
+        // A key another server listed for the device takes the registration mark with it, and
+        // what was reported under the old key. First, so that a failure between the writes leaves
+        // neither rather than a wrong one.
         if let Some(jkt) = &device.dpop_jkt {
+            devices::Entity::update_many()
+                .col_expr(
+                    devices::Column::ClientFeatures,
+                    Expr::value(Option::<String>::None),
+                )
+                .filter(devices::Column::Id.eq(device.id.0))
+                .filter(devices::Column::UserId.eq(device.user.0))
+                .filter(devices::Column::DpopJkt.ne(jkt.as_str()))
+                .exec(self.writer())
+                .await
+                .store()?;
             devices::Entity::update_many()
                 .col_expr(
                     devices::Column::RegisteredJkt,
@@ -173,6 +190,7 @@ impl DeviceRepo for SqlStore {
                 return Err(StoreError::Duplicate);
             }
             let mut row = devices::active(device);
+            row.client_features = Set(features_column(device.client_features.as_deref()));
             row.registered_jkt = Set(if speaks {
                 device.dpop_jkt.clone()
             } else {
@@ -210,6 +228,26 @@ impl DeviceRepo for SqlStore {
             return txn.commit().await.store();
         }
         Err(StoreError::Duplicate)
+    }
+
+    /// One statement that names the key, and writes this column alone.
+    async fn set_client_features(
+        &self,
+        id: DeviceId,
+        jkt: &str,
+        features: Option<&[String]>,
+    ) -> Result<(), StoreError> {
+        devices::Entity::update_many()
+            .col_expr(
+                devices::Column::ClientFeatures,
+                Expr::value(features_column(features)),
+            )
+            .filter(devices::Column::Id.eq(id.0))
+            .filter(devices::Column::DpopJkt.eq(jkt))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(())
     }
 
     async fn clear_key(&self, id: DeviceId, jkt: &str) -> Result<(), StoreError> {

@@ -908,6 +908,7 @@ async fn a_passkey_does_not_sign_a_web_vault_in_where_the_web_vault_is_off() {
         id: None,
         name: "Browser".to_owned(),
         kind: DeviceKind::KemlockWeb,
+        client_features: None,
     };
     let fx = Fx::new();
     let user = fx.user(EMAIL).await;

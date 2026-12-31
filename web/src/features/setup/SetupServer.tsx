@@ -249,7 +249,7 @@ export function SetupServerForm({
               control={control}
               name="backupRecipient"
               label={t('setup.server.backupRecipient')}
-              placeholder="age1..."
+              placeholder="klavidor1-backup-..."
               autoComplete="off"
               mono
               hint={t('setup.server.backupRecipientHint')}

@@ -180,5 +180,6 @@ pub(crate) fn device(user: UserId, name: &str, created_at: OffsetDateTime) -> De
         dpop_jkt: Some("thumbprint".to_owned()),
         created_at,
         last_seen_at: created_at,
+        client_features: None,
     }
 }

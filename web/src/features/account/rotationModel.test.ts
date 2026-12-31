@@ -647,6 +647,27 @@ describe('rotateKeys', () => {
     }
   });
 
+  it('gives a fingerprint for an emergency contact whose account signs with sig2', async () => {
+    const GRANTEE = '00000000-0000-4000-8000-0000000000c1';
+    const bundle = makeBundleB64(GRANTEE, 1, 0x11, 'sig2');
+    const contacts = await verifiedRotationContacts(
+      [
+        {
+          id: 'good',
+          state: 'confirmed',
+          granteeId: GRANTEE,
+          granteeEmail: 'good@example.org',
+          granteeBundle: bundle,
+          granteeBundleSignature: encodeB64(utf8('sig')),
+        },
+      ],
+      USER,
+      fakeCrypto,
+    );
+    expect(contacts[0]?.bundle).toBe(bundle);
+    expect(contacts[0]?.fingerprint).toBeTruthy();
+  });
+
   it('seals a recovery enrolment to the key a verified chain gives, and removes the others', async () => {
     const held = plan({
       recovery: [

@@ -89,6 +89,8 @@ pub struct AuthRequest {
     pub device: DeviceId,
     pub device_name: String,
     pub device_kind: DeviceKind,
+    /// What the new device said it supports, for the registration that follows the approval.
+    pub client_features: Option<Vec<String>>,
     /// The new device's one-time `kx1` public key.
     pub public_key: Vec<u8>,
     /// The RFC 7638 thumbprint of the DPoP key the new device registered with the request.
@@ -196,6 +198,7 @@ mod tests {
             approver_stamp: None,
             created_at: NOW,
             expires_at: NOW + REQUEST_TTL,
+            client_features: None,
         }
     }
 

@@ -1194,7 +1194,7 @@ impl Vault {
         Ok(b64::encode(&statement))
     }
 
-    /// A `sig1` signature (base64url, 3,373 bytes) over a confirmation statement of the unlocked
+    /// A signature (base64url, `sig1` or `sig2`) over a confirmation statement of the unlocked
     /// account. Only contexts `confirm` and `unchained-confirm`, with a statement of that shape,
     /// are signed.
     #[wasm_bindgen(js_name = signStatement)]
@@ -1836,7 +1836,7 @@ impl Vault {
         )
     }
 
-    /// A `sig1` signature (base64url, 3,373 bytes) of the unlocked account over a manifest
+    /// A signature (base64url, `sig1` or `sig2`) of the unlocked account over a manifest
     /// (base64url of its exact bytes, docs/crypto.md "Signed manifest"), under context
     /// `"manifest"`. Only bytes that parse as a manifest of this account's own vault, or of a
     /// space, are signed.

@@ -202,6 +202,7 @@ impl SqlStore {
                     dpop_jkt: registration.dpop_jkt.clone(),
                     created_at,
                     last_seen_at: created_at,
+                    client_features: None,
                 },
             )
             .await?;
@@ -1699,6 +1700,8 @@ impl SqlStore {
                 dpop_jkt: registration.dpop_jkt.clone(),
                 created_at,
                 last_seen_at: previous.map_or(created_at, |d| d.last_seen_at),
+                // What this server heard from the device itself; no record carries it.
+                client_features: previous.and_then(|d| d.client_features.clone()),
             };
             if previous != Some(&device) {
                 DeviceRepo::upsert(self, &device).await?;

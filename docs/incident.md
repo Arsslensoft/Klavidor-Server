@@ -35,8 +35,8 @@ klavidor-cli server-key rotate --dry-run
 klavidor-cli server-key rotate --yes
 ```
 
-This seals everything under a new `server.key` and makes a new token signing key, so every access
-token ends. `docs/backups.md`, "Replace `server.key`", says the rest, including what to do with the
+This seals everything under a new `server.key`. The key of access tokens is derived from it, so
+every access token ends. `docs/backups.md`, "Replace `server.key`", says the rest, including what to do with the
 old key. How to run these commands in a container, or on Home Assistant, is in the same file,
 "The command-line tool".
 

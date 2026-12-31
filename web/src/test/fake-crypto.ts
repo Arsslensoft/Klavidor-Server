@@ -5,7 +5,7 @@
 import type { CryptoPort } from '@/crypto-port';
 import type { ItemWriteFields } from '@/crypto/types';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
-import { parseBundle, uuidBytes } from '@/sharing/bundle';
+import { type SigSuite, parseBundle, uuidBytes } from '@/sharing/bundle';
 
 const calls: string[] = [];
 
@@ -690,9 +690,9 @@ export const crypto: CryptoPort = {
  * A bundle with the layout of docs/crypto.md for `account` at `version`, and nothing else in it, for
  * tests that parse one. The fake worker reads its signer from the account id.
  */
-export function fakeBundleOf(account: string, version: number): Uint8Array {
-  const label = utf8('kemlock/v1/bundle');
-  const out = new Uint8Array(label.length + 16 + 4 + 1600 + 1984);
+export function fakeBundleOf(account: string, version: number, suite: SigSuite = 'sig1'): Uint8Array {
+  const label = utf8(suite === 'sig2' ? 'kemlock/v2/bundle' : 'kemlock/v1/bundle');
+  const out = new Uint8Array(label.length + 16 + 4 + 1600 + (suite === 'sig2' ? 2624 : 1984));
   out.set(label, 0);
   out.set(uuidBytes(account), label.length);
   new DataView(out.buffer).setUint32(label.length + 16, version);

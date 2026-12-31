@@ -1,5 +1,6 @@
 // What this browser calls itself to the server, and the device id it keeps between sign-ins.
 import type { DeviceDto } from '@/api/types';
+import { clientFeatures } from './clientFeatures';
 
 // Each account has its own device id here: two accounts sharing one would take the id from each
 // other, and the one that lost it would have to be approved again. `localStorage` is per origin,
@@ -114,5 +115,5 @@ export function browserName(userAgent: string = navigator.userAgent): string {
 }
 
 export function thisDevice(account?: DeviceAccount): DeviceDto {
-  return { id: getDeviceId(account), name: `Web vault, ${browserName()}`, kind: 'kemlock-web' };
+  return { id: getDeviceId(account), name: `Web vault, ${browserName()}`, kind: 'kemlock-web', ...clientFeatures() };
 }

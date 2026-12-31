@@ -261,6 +261,21 @@ describe('Export', () => {
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
   });
 
+  it('says which passkeys a Bitwarden file leaves out, before it writes one', async () => {
+    const items = [
+      vaultItem('passkey', { name: 'Site', credentialId: 'a', rpId: 'site.example', privateKey: 'AAAA', algorithm: -50 }),
+    ];
+    const { save } = setup({ items: () => items });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('radio', { name: /Bitwarden JSON, encrypted/ }));
+    await user.type(screen.getByLabelText('New export password'), STRONG_PASSWORD);
+    await user.click(screen.getByRole('button', { name: 'Export' }));
+    expect(await screen.findByText(/1 passkey is of a kind a Bitwarden file can't hold/)).toBeInTheDocument();
+    expect(save).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Export without them' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  });
+
   it('warns before saving a backup bigger than a restore reads', async () => {
     const client = createImportClient(() => createFakeImportWorker());
     const big = {

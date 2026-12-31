@@ -164,6 +164,7 @@ export type SkipReasonName =
   | 'trashed'
   | 'unsupported-kind'
   | 'unsupported-passkey'
+  | 'passkey-without-seed'
   | 'bad-key'
   | 'malformed'
   | 'over-limit'

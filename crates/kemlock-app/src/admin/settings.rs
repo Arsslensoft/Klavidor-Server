@@ -707,6 +707,11 @@ fn is_backup_key(value: &str) -> bool {
         .is_some_and(|key| key.len() == 1600)
 }
 
+/// Why a new backup recipient of the older kind is refused. An age public key protects against
+/// today's computers only; one saved before stays until it is replaced.
+const NEW_BACKUP_KEYS_ONLY: &str =
+    "Use a Klavidor backup key (klavidor1-backup-...). Run klavidor-cli backup keygen to make one.";
+
 /// What a few text settings need beyond their length. `value` is trimmed.
 fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
     match key {
@@ -717,13 +722,15 @@ fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
             Err("must be a folder inside the data folder, such as backups")
         }
         "backup_recipient" if value.starts_with("age1pq1") => Err(
-            "is a post-quantum age key, which backups can't use yet: make one with age-keygen -pq=false",
+            "is a post-quantum age key, which backups can't use: make a Klavidor backup key with klavidor-cli backup keygen",
         ),
+        // An age key passes here, since a saved one stays: `Settings::apply` and first set-up
+        // refuse a new one.
         "backup_recipient"
             if !value.is_empty() && !is_age_recipient(value) && !is_backup_key(value) =>
         {
             Err(
-                "must be a Klavidor backup key (klavidor1-backup-...) or an age public key: age1 and 58 more characters",
+                "must be a Klavidor backup key (klavidor1-backup-...), which klavidor-cli backup keygen makes",
             )
         }
         _ => Ok(()),
@@ -987,6 +994,15 @@ impl<R: SettingsRepo, S: SecretSeal, E: EnvSettings> Settings<R, S, E> {
                 Change::Reset => writes.push((d.key, None)),
                 Change::Set(value) => {
                     let value = validate(d, value)?;
+                    if d.key == "backup_recipient"
+                        && value.starts_with("age1")
+                        && self.saved().await?.get(d.key) != Some(&value)
+                    {
+                        return Err(AdminError::Invalid(format!(
+                            "{}: {NEW_BACKUP_KEYS_ONLY}",
+                            d.key
+                        )));
+                    }
                     if d.key == "signups_verify" && value == "true" {
                         verifies = true;
                     }
@@ -1288,7 +1304,138 @@ mod tests {
         // What age-keygen makes since 1.3 unless told otherwise.
         let post_quantum = format!("age1pq1{}", "q".repeat(1952));
         let refused = validate(def("backup_recipient"), &post_quantum).expect_err("refused");
-        assert!(refused.to_string().contains("-pq=false"), "{refused}");
+        assert!(
+            refused.to_string().contains("klavidor-cli backup keygen"),
+            "{refused}"
+        );
+    }
+
+    const AGE: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+
+    #[derive(Default)]
+    struct Mem(std::sync::Mutex<BTreeMap<String, String>>);
+
+    impl SettingsRepo for Mem {
+        async fn settings_with_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<(String, String)>, crate::ports::StoreError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect())
+        }
+
+        async fn put_setting(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> Result<(), crate::ports::StoreError> {
+            self.0
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        async fn delete_setting(&self, key: &str) -> Result<(), crate::ports::StoreError> {
+            self.0.lock().expect("lock").remove(key);
+            Ok(())
+        }
+    }
+
+    /// No setting of these tests is a secret.
+    struct NoSeal;
+
+    impl SecretSeal for NoSeal {
+        fn seal(&self, _purpose: &str, value: &[u8]) -> Vec<u8> {
+            value.to_vec()
+        }
+
+        fn open(
+            &self,
+            _purpose: &str,
+            sealed: &[u8],
+        ) -> Result<crate::ports::Zeroizing<Vec<u8>>, crate::ports::CryptoError> {
+            Ok(crate::ports::Zeroizing::new(sealed.to_vec()))
+        }
+    }
+
+    async fn store(saved_recipient: Option<&str>) -> Settings<Mem, NoSeal, NoEnv> {
+        let repo = Mem::default();
+        if let Some(recipient) = saved_recipient {
+            repo.put_setting("setting.backup_recipient", recipient)
+                .await
+                .expect("saved");
+        }
+        Settings {
+            repo,
+            seal: NoSeal,
+            env: NoEnv,
+        }
+    }
+
+    fn set(changes: &[(&str, &str)]) -> BTreeMap<String, Change> {
+        changes
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Change::Set((*value).to_owned())))
+            .collect()
+    }
+
+    async fn recipient(settings: &Settings<Mem, NoSeal, NoEnv>) -> Option<String> {
+        settings.get("backup_recipient").await.expect("read")
+    }
+
+    #[tokio::test]
+    async fn a_new_age1_recipient_is_refused() {
+        let other = format!("age1{}", "q".repeat(58));
+        for saved in [None, Some(other.as_str())] {
+            let settings = store(saved).await;
+            let refused = settings
+                .apply(&set(&[("backup_keep", "7"), ("backup_recipient", AGE)]))
+                .await
+                .expect_err("refused");
+            assert!(
+                refused.to_string().contains("klavidor1-backup-"),
+                "{refused}"
+            );
+            assert_eq!(recipient(&settings).await.as_deref(), saved);
+            // All or none: the other change isn't saved either.
+            assert_eq!(
+                settings.get("backup_keep").await.expect("read").as_deref(),
+                Some("30")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_age1_recipient_stays_when_other_settings_change() {
+        let settings = store(Some(AGE)).await;
+        settings
+            .apply(&set(&[("backup_keep", "7")]))
+            .await
+            .expect("saved");
+        // A save that sends the saved key again changes nothing about it.
+        settings
+            .apply(&set(&[("backup_keep", "14"), ("backup_recipient", AGE)]))
+            .await
+            .expect("saved");
+        assert_eq!(recipient(&settings).await.as_deref(), Some(AGE));
+    }
+
+    #[tokio::test]
+    async fn a_klavidor_key_is_accepted() {
+        let settings = store(Some(AGE)).await;
+        let key = format!("klavidor1-backup-{}", crate::b64url::encode(&[7u8; 1600]));
+        settings
+            .apply(&set(&[("backup_recipient", &key)]))
+            .await
+            .expect("saved");
+        assert_eq!(recipient(&settings).await, Some(key));
     }
 
     #[test]

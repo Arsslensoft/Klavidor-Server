@@ -324,6 +324,7 @@ where
             device: id,
             device_name: input.device.name,
             device_kind: input.device.kind,
+            client_features: input.device.client_features,
             jkt: input.jkt,
             stamp: user.security_stamp,
             via_sso: false,
@@ -498,6 +499,7 @@ where
                     id: Some(challenge.device),
                     name: challenge.device_name,
                     kind: challenge.device_kind,
+                    client_features: challenge.client_features,
                 },
                 &input.jkt,
             )

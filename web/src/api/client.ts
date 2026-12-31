@@ -5,6 +5,13 @@
 // Every authenticated call carries `Authorization: DPoP <token>` and a proof from the crypto
 // worker, whose key the token is bound to. The server's DPoP nonce is remembered from every
 // response and retried once on `use-dpop-nonce`; an expired access token is refreshed once.
+import {
+  CLIENT_FEATURES,
+  clientFeatures,
+  noteServerFeatures,
+  serverTakesFeatures,
+  withoutClientFeatures,
+} from '@/lib/clientFeatures';
 import { ApiError, NetworkError, SessionRenewedError } from './errors';
 import type { Proof } from './twoStep';
 import type {
@@ -77,6 +84,8 @@ export interface ApiDeps {
   now?: () => number;
   /** Waits between the tries of a renewal, and for the server's request limit to end. */
   wait?: (ms: number) => Promise<void>;
+  /** What a renewal says this client supports; `CLIENT_FEATURES` when left out. */
+  clientFeatures?: readonly string[];
   /** Called when the refresh token no longer works: the person has to sign in again. */
   onSessionEnded?: () => void;
 }
@@ -252,13 +261,16 @@ export function createApi(deps: ApiDeps) {
    * until the new one is saved.
    */
   async function renewal(current: Tokens): Promise<Response> {
+    const names = deps.clientFeatures ?? CLIENT_FEATURES;
+    // An empty list says what no member says, so it isn't worth a config read of its own.
+    if (names.length > 0 && serverTakesFeatures() === undefined) await readConfig().catch(() => undefined);
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await run({
           method: 'POST',
           path: `${BASE}/auth/token`,
           mode: 'proof',
-          body: { grantType: 'refresh_token', refreshToken: current.refresh },
+          body: { grantType: 'refresh_token', refreshToken: current.refresh, ...clientFeatures(names) },
           // Such a call may be the one that renews, and waits for this.
           timeoutMs: KEYED_CALL_MS,
         });
@@ -319,6 +331,15 @@ export function createApi(deps: ApiDeps) {
         nonceRetried = true;
         continue;
       }
+      // A server rolled back to a release that does not know `clientFeatures` refuses the member:
+      // its config is read again, and the call goes once more without it.
+      if (error.status === 400) {
+        const plain = withoutClientFeatures(call.body);
+        if (plain && (await stoppedTakingFeatures())) {
+          call = { ...call, body: plain };
+          continue;
+        }
+      }
       const pause = limitWait(call, error);
       if (pause !== undefined && limited < LIMIT_TRIES) {
         limited += 1;
@@ -353,6 +374,22 @@ export function createApi(deps: ApiDeps) {
   async function json<T>(call: Call): Promise<T> {
     const res = await run(call);
     return (await res.json()) as T;
+  }
+
+  async function readConfig(query = ''): Promise<ConfigResponse> {
+    const config = await json<ConfigResponse>({ method: 'GET', path: `${BASE}/config${query}`, mode: 'public' });
+    noteServerFeatures(config.features);
+    return config;
+  }
+
+  /** Reads the config again: true when it no longer lists `client-features`. */
+  async function stoppedTakingFeatures(): Promise<boolean> {
+    try {
+      await readConfig();
+    } catch {
+      return false;
+    }
+    return serverTakesFeatures() === false;
   }
 
   async function none(call: Call): Promise<void> {
@@ -411,10 +448,9 @@ export function createApi(deps: ApiDeps) {
     raw: (call: FeatureCall) => run({ mode: 'auth', ...call }),
 
     /** What a client reads before signing in. */
-    config: () => json<ConfigResponse>({ method: 'GET', path: `${BASE}/config`, mode: 'public' }),
+    config: () => readConfig(),
     /** The same, with the servers of one vault (`space:<uuid>`), when it is federated. */
-    vaultConfig: (vault: string) =>
-      json<ConfigResponse>({ method: 'GET', path: `${BASE}/config?vault=${encodeURIComponent(vault)}`, mode: 'public' }),
+    vaultConfig: (vault: string) => readConfig(`?vault=${encodeURIComponent(vault)}`),
 
     /** Trades the setup code from the server's log for a grant to register the first admin. */
     setupVerify: (code: string) =>

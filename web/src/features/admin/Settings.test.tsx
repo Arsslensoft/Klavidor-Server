@@ -71,14 +71,14 @@ describe('the settings form', () => {
 
   it('checks what a few texts need, in words that say what to type', () => {
     const text = (key: string, value: string) => errorOf({ ...SETTINGS[0]!, key, kind: 'text', maxLength: 200 }, value);
+    // A new age key of either kind is refused: only a saved one stays.
     const age = 'age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p';
-    expect(text('backup_recipient', age)).toBeUndefined();
-    // What age-keygen makes since 1.3 unless told otherwise
-    expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.ageRecipient');
+    expect(text('backup_recipient', age)).toBe('error.backupKey');
+    expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.backupKey');
     // What `klavidor-cli backup keygen` prints; cut short it is nothing.
     const long = (value: string) => errorOf({ ...SETTINGS[0]!, key: 'backup_recipient', kind: 'text', maxLength: 4000 }, value);
     expect(long(`klavidor1-backup-${'A'.repeat(2134)}`)).toBeUndefined();
-    expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.ageRecipient');
+    expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.backupKey');
     for (const good of ['backups', 'nas/b', '.hidden']) expect(text('backup_destination', good), good).toBeUndefined();
     for (const bad of ['/mnt/nas', '../up', 'a/../b', 'C:\\b', 's3://bucket']) expect(text('backup_destination', bad), bad).toBe('admin.settings.error.folder');
     expect(text('kemlock_push_relay_url', 'https://push.example.co')).toBeUndefined();
@@ -134,6 +134,16 @@ describe('SettingsView', () => {
     const fixed = setting({ key: 'smtp_security', group: 'smtp', kind: 'choice', choices: ['starttls', 'off'], value: 'off', readOnly: true });
     view({ settings: [fixed] });
     expect(screen.getByLabelText('SMTP security')).toBeDisabled();
+  });
+
+  it('says that an age key for backups is worth replacing, and nothing of a Klavidor key', () => {
+    const key = (value: string) => setting({ key: 'backup_recipient', group: 'backups', kind: 'text', maxLength: 2200, value });
+    const words = 'Your backups use an older kind of key. Make a new one so copies stay private for longer.';
+    const current = renderWithIntl(<SettingsView settings={[key(`klavidor1-backup-${'A'.repeat(2134)}`)]} onSave={vi.fn()} />);
+    expect(screen.queryByText(words)).not.toBeInTheDocument();
+    current.unmount();
+    view({ settings: [key('age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p')] });
+    expect(screen.getByText(words)).toBeInTheDocument();
   });
 
   it('words the web vault switch', () => {

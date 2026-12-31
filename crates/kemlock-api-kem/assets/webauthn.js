@@ -18,6 +18,9 @@
 //        which the app makes for this request and keeps the private half of. REQUIRED for the app's
 //        callback, and used for nothing else: without it the page does nothing. See "The app's
 //        answer is sealed" below>
+//   &v=2&rs=<base64url of 32 random bytes the app makes for this request: the second seal, below.
+//        Both or neither, for the app's callback only. Any other `v`, `rs` without `v=2`, or `v=2`
+//        without a 32-byte `rs` does nothing at all>
 //   &prf=0  (leave it out to also ask for the PRF output that opens the vault)
 //   &mode=create  (leave it out, or `get`, to ask for an assertion as above; `create` makes a
 //                  credential instead: `options` is then the server's
@@ -49,10 +52,22 @@
 // coordinate); HKDF-SHA-256 with salt = epk || rk (the two 65-byte points) and info =
 // "kemlock-webauthn-result-v1" gives the 256-bit AES-GCM key; the additional data is the state's
 // UTF-8 bytes. Only the app, which holds the private half of `rk`, can open it.
+//
+// The second seal (`v=2`). P-256 alone would let someone who kept the callback open it once a quantum
+// computer can work out the private half of `rk`, so the app also names `rs`, which only the request
+// holds. The HKDF input is then the ECDH secret followed by the 32 bytes of `rs`, the info is
+// "kemlock-webauthn-result-v2", the rest is as above, and the answer says `v=2` beside `epk` and
+// `result`. A request for it is never answered under the first seal. The server lists
+// `webauthn-seal-2` among its features.
 // No inline script: this file is the only script, and the page's CSP allows nothing else.
 'use strict';
 
 (function () {
+  // The request, which may hold the app's one-time secret, is only for this page: before anything
+  // else it is read and taken out of the address and the history.
+  var params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  window.history.replaceState(null, '', window.location.pathname);
+
   var CHROMIUM_HOST = '.chromiumapp.org';
   var FIREFOX_HOST = '.extensions.allizom.org';
   var REDIRECT_PATHS = ['/', '/sso'];
@@ -60,6 +75,7 @@
   var APP_REDIRECT = 'kemlock://sso';
   var PRF_SALT = 'kemlock/v1/prf-salt';
   var SEAL_INFO = 'kemlock-webauthn-result-v1';
+  var SEAL_INFO_2 = 'kemlock-webauthn-result-v2';
   var OPTIONS_CONTEXT = 'kemlock/v1/webauthn-create-options\n';
   // How far fast this device's clock may run before options that just came look run out.
   var CLOCK_ALLOWANCE_SECONDS = 600;
@@ -144,16 +160,39 @@
     return out;
   }
 
-  // `text` sealed to the app's one-time key (see the top of this file): `{ epk, sealed }`, sealed being nonce then ciphertext.
-  async function seal(key, state, text) {
+  // Which seal the request asks for: `{ secret: null }` for the first, `{ secret }` for the second
+  // (`v=2` with the 32 bytes of `rs`). `null` for anything else, which gets no answer: a request
+  // that names the second seal is never answered under the first.
+  function sealOf(params) {
+    var version = params.get('v');
+    var text = params.get('rs');
+    if (version === null) return text === null ? { secret: null } : null;
+    if (version !== '2' || text === null) return null;
+    try {
+      var secret = decode(text);
+      return secret.length === 32 ? { secret: secret } : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // `text` sealed to the app's one-time key, and to its one-time secret when it named one (see the top
+  // of this file): `{ epk, sealed }`, sealed being nonce then ciphertext.
+  async function seal(key, secret, state, text) {
     var curve = { name: 'ECDH', namedCurve: 'P-256' };
     var peer = await crypto.subtle.importKey('raw', key, curve, false, []);
     var pair = await crypto.subtle.generateKey(curve, false, ['deriveBits']);
     var bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, pair.privateKey, 256);
     var epk = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-    var base = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    var material = new Uint8Array(bits);
+    var info = SEAL_INFO;
+    if (secret !== null) {
+      material = join(material, secret);
+      info = SEAL_INFO_2;
+    }
+    var base = await crypto.subtle.importKey('raw', material, 'HKDF', false, ['deriveKey']);
     var aes = await crypto.subtle.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt: join(epk, key), info: new TextEncoder().encode(SEAL_INFO) },
+      { name: 'HKDF', hash: 'SHA-256', salt: join(epk, key), info: new TextEncoder().encode(info) },
       base,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -173,17 +212,20 @@
   // Where the answer goes: a redirect on the allowlist, else the opener when it is an allowlisted
   // Chromium extension. `null` when the caller named neither, or one that isn't allowed.
   function deliveryOf(params) {
+    var asked = sealOf(params);
+    if (asked === null) return null;
     var redirect = params.get('redirect');
     if (redirect !== null) {
       var target = redirectTarget(redirect);
       if (target === null) return null;
-      if (target !== APP_REDIRECT) return { redirect: target };
+      // Only the app's answer is sealed: a request for the second seal gets nothing in the clear
+      if (target !== APP_REDIRECT) return asked.secret === null ? { redirect: target } : null;
       // The app's callback is open to any Android app: nothing goes there that is not sealed to the key the app named
       var key = recipientKey(params.get('rk'));
-      return key === null ? null : { redirect: target, key: key };
+      return key === null ? null : { redirect: target, key: key, secret: asked.secret };
     }
     var id = params.get('extension');
-    if (id && allowed.indexOf(id) >= 0 && window.opener) return { origin: 'chrome-extension://' + id };
+    if (asked.secret === null && id && allowed.indexOf(id) >= 0 && window.opener) return { origin: 'chrome-extension://' + id };
     return null;
   }
 
@@ -400,8 +442,9 @@
       if (delivery.redirect === APP_REDIRECT) {
         // Sealed to the app's one-time key; if that can't be done, nothing at all leaves the page
         try {
-          var box = await seal(delivery.key, state, text);
-          tail = 'epk=' + encode(box.epk) + '&result=' + encode(box.sealed) + (state ? '&state=' + encodeURIComponent(state) : '');
+          var box = await seal(delivery.key, delivery.secret, state, text);
+          var version = delivery.secret === null ? '' : '&v=2';
+          tail = 'epk=' + encode(box.epk) + '&result=' + encode(box.sealed) + version + (state ? '&state=' + encodeURIComponent(state) : '');
         } catch (e) {
           say('The result could not be sealed for Klavidor, so it was not sent. Close this window and try again.');
           return;
@@ -473,9 +516,6 @@
     await deliver(delivery, state, payload);
   }
 
-  var params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-  // The request is only for this page: keep it out of the history.
-  window.history.replaceState(null, '', window.location.pathname);
   var state = params.get('state') || '';
   var delivery = deliveryOf(params);
   if (!delivery || !STATE_PATTERN.test(state)) {
