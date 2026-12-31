@@ -11,7 +11,7 @@ import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { type ConvertTarget, type TargetKind, convertTargets } from './convert';
 import { kindIcon, kindLabel } from './kinds';
-import { type VaultItem, spaceOf } from './vault';
+import type { VaultItem } from './vault';
 
 /** The kind whose name and icon stand for a type: "Key" is one choice, and what it holds decides which key. */
 const SHOWN_AS: Record<TargetKind, string> = {
@@ -38,8 +38,6 @@ export function ChangeTypeDialog({ item, onClose }: { item: VaultItem; onClose: 
       live = false;
     };
   }, [item]);
-  // A contact stays in the account's own vault.
-  const offered = targets?.filter((target) => target.kind !== 'contact' || spaceOf(item.owner) === null);
 
   return (
     <AppDialog
@@ -51,15 +49,15 @@ export function ChangeTypeDialog({ item, onClose }: { item: VaultItem; onClose: 
       icon="transfer"
       footer={<Button onPress={onClose}>{t('action.cancel')}</Button>}
     >
-      {offered === undefined ? (
+      {targets === undefined ? (
         <p className="muted" role="status">
           {t('main.loading')}
         </p>
-      ) : offered.length === 0 ? (
+      ) : targets.length === 0 ? (
         <p className="muted">{t('convert.unavailable')}</p>
       ) : (
         <ul className="opts type-list">
-          {offered.map((target, index) => (
+          {targets.map((target, index) => (
             <li key={target.kind}>
               <AriaButton
                 className="opt type-opt"

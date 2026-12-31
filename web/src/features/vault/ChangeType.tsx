@@ -11,7 +11,7 @@ import { describeError } from '@/lib/errors';
 import { Button, buttonClass } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import '@/styles/itemForms.css';
-import { CONVERT_TYPES, type Converted, canConvert, convertEntry, convertKindOf, withForm } from './convert';
+import { CONVERT_TYPES, type Converted, type LabelKey, allowedTypes, convertEntry, withForm } from './convert';
 import { ConvertSaveError, offerUndo } from './convertSave';
 import { useExportRule } from './exportRule';
 import { KindForm } from './forms';
@@ -24,7 +24,7 @@ import { type FormResult, saveWithExtras } from './saveFlow';
 import { hasSecrets } from './secrets';
 import { TWIN_MESSAGES, twinOf } from './twins';
 import { useItemFormEnv } from './useItemFormEnv';
-import { type VaultItem, isTrashed, itemName, spaceOf, vaultStore } from './vault';
+import { type VaultItem, itemName, vaultStore } from './vault';
 
 interface Draft {
   /** The item as the form was filled from it. */
@@ -61,18 +61,15 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
   const allowed =
     item !== undefined &&
     target !== undefined &&
-    !isTrashed(item) &&
+    allowedTypes(item).includes(target) &&
     canWrite(item) &&
-    canConvert(item) &&
-    convertKindOf(item.kind) !== target &&
     !(hidesSecrets(item) && hasSecrets(item)) &&
-    !exportRule.stays(item) &&
-    !(target === 'contact' && spaceOf(item.owner) !== null);
+    !exportRule.stays(item);
 
   useEffect(() => {
     if (draft || !allowed || !item || !target || exportRule.checking) return undefined;
     let live = true;
-    const label = (key: string) => t(`convert.field.${key}` as MessageId);
+    const label = (key: LabelKey) => t(`convert.field.${key}`);
     convertEntry(item, target, { id: newId, now: Date.now(), label }).then(
       (converted) => {
         if (live) setDraft({ source: item, converted });
