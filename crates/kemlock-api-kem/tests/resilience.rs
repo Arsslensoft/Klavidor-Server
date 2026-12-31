@@ -29,13 +29,16 @@ use kemlock_api_kem::{profile_router, resilience_router};
 use kemlock_app::admin::StrongSignIn;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::passkeys::PasskeyRepo;
-use kemlock_app::ports::{Clock, PasswordAuth, StoreError, UserRepo};
+use kemlock_app::ports::{
+    Clock, DeviceRepo, PasswordAuth, SecretSeal, StoreError, TwoFactor, TwoFactorMethod,
+    TwoFactorRepo, UserRepo,
+};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::register::WRAPPED_ROOT_KEY_LEN;
 use kemlock_crypto::keys::RootKey;
 use kemlock_crypto::password_wrap::{auth_secret_v2, open_v2, seal_v2};
-use kemlock_crypto::sign_in::{device_mac, identity_mac};
+use kemlock_crypto::sign_in::{device_mac, identity_mac, move_key, record_mac};
 use kemlock_crypto::sk1::ClientSecretKey;
 use kemlock_crypto::{kx1, opaque2};
 use kemlock_domain::{
@@ -1013,7 +1016,6 @@ async fn rekeying_the_opaque_record_needs_the_password_proved_again() {
 
 #[tokio::test]
 async fn rekeying_the_opaque_record_with_a_second_step_on_asks_its_proof_too() {
-    use kemlock_app::ports::{SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
     const TOTP_SECRET: &[u8] = b"12345678901234567890";
     const TOTP_SECRET_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
@@ -1840,6 +1842,7 @@ struct Opened {
     epoch: Option<u32>,
     finalization: Vec<u8>,
     session_key: [u8; 64],
+    export_key: [u8; 64],
 }
 
 /// The answer of `sign-in/start` and what the client could make of it.
@@ -1902,7 +1905,7 @@ async fn combined_start(client: &Client, email: &str, secret: &[u8]) -> Combined
     let body = started.json();
     let mut opened = Vec::new();
     let response = unb64(body["opaque1Response"].as_str().expect("opaque1Response"));
-    if let Ok((finalization, session_key, _)) =
+    if let Ok((finalization, session_key, export_key)) =
         kemlock_crypto::opaque::client_login_finish(state1, secret, &response)
     {
         opened.push(Opened {
@@ -1910,6 +1913,7 @@ async fn combined_start(client: &Client, email: &str, secret: &[u8]) -> Combined
             epoch: None,
             finalization,
             session_key: session_key.as_slice().try_into().expect("64 bytes"),
+            export_key: export_key.as_slice().try_into().expect("64 bytes"),
         });
     }
     let answers = body["answers"].as_array().expect("answers");
@@ -1926,12 +1930,15 @@ async fn combined_start(client: &Client, email: &str, secret: &[u8]) -> Combined
         ] {
             response.extend(unb64(answer[part].as_str().expect(part)));
         }
-        if let Ok((mac, session_key, _)) = opaque2::client_login_finish(state, secret, &response) {
+        if let Ok((mac, session_key, export_key)) =
+            opaque2::client_login_finish(state, secret, &response)
+        {
             opened.push(Opened {
                 protocol: 2,
                 epoch: Some(epoch),
                 finalization: mac.to_vec(),
                 session_key: *session_key,
+                export_key: *export_key,
             });
         }
     }
@@ -2437,4 +2444,662 @@ async fn the_setting_says_who_gets_the_stronger_sign_in() {
         signs_in_combined(&client, "v2@example.org", (2, Some(1))).await;
         signs_in_combined(&client, "v1@example.org", (1, None)).await;
     }
+}
+
+// Moving an account (docs/opaque2-pq-spec.md 4.10).
+
+/// A device that signed in with either protocol and got tokens.
+struct Fresh {
+    client: Client,
+    session: Session,
+    body: Value,
+    opened: Opened,
+}
+
+fn device_that_can() -> Value {
+    json!({"name": "New phone", "kind": "kemlock-cli", "clientFeatures": ["opaque2"]})
+}
+
+/// A new device that can follow a move signs in; the account has no second step.
+async fn sign_in_fresh(rig: &Rig, email: &str) -> Fresh {
+    let client = rig.client();
+    let mut started = combined_start(&client, email, &PASSWORD).await;
+    assert_eq!(started.opened.len(), 1, "{email}");
+    let opened = started.opened.remove(0);
+    let mut body = finish_body(&client, email, &started.body["loginState"], &opened);
+    body["device"] = device_that_can();
+    let reply = combined_finish(&client, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["status"], "signed_in");
+    let session = Session::from_tokens(&body["tokens"]);
+    Fresh {
+        client,
+        session,
+        body,
+        opened,
+    }
+}
+
+/// Makes every device the account has report `opaque2`, as updated apps do.
+async fn all_devices_can(rig: &Rig, email: &str) {
+    let user = rig.app.store.user_by_email(email).expect("the account").id;
+    for mut device in rig.app.store.devices_of(user) {
+        device.client_features = Some(vec!["opaque2".to_owned()]);
+        DeviceRepo::upsert(&rig.app.store, &device)
+            .await
+            .expect("stored");
+    }
+}
+
+/// An `opaque1` account whose devices can all follow, with the setting `everyone`, and a fresh
+/// sign-in of it that got a grant.
+async fn ready_to_move(rig: &Rig, email: &str) -> Fresh {
+    register_and_sign_in(&rig.client(), email).await;
+    all_devices_can(rig, email).await;
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+    let device = sign_in_fresh(rig, email).await;
+    assert!(device.body["moveGrant"].is_string(), "{}", device.body);
+    device
+}
+
+async fn move_step(rig: &Rig, device: &Fresh, step: &str, body: Value) -> Reply {
+    rig.authed(
+        &device.client,
+        &device.session,
+        "POST",
+        &format!("/kem/v2/account/sign-in/{step}"),
+        Some(body),
+    )
+    .await
+}
+
+fn user_id_of(device: &Fresh) -> UserId {
+    UserId(device.session.user_id.parse().expect("a user id"))
+}
+
+/// What a device holds through a move: the root key and the Secret Key it wraps it with.
+struct Vault {
+    root: RootKey,
+    secret_key: ClientSecretKey,
+}
+
+impl Vault {
+    fn new() -> Self {
+        Vault {
+            root: RootKey::generate(),
+            secret_key: ClientSecretKey::generate(),
+        }
+    }
+
+    fn wrap(&self, export_key: &[u8; 64], user: UserId) -> Vec<u8> {
+        seal_v2(
+            &PASSWORD,
+            self.secret_key.as_bytes(),
+            export_key,
+            &self.root,
+            user.0.as_bytes(),
+            1,
+        )
+        .expect("wraps")
+    }
+
+    fn opens(&self, export_key: &[u8; 64], wrapped: &[u8], user: UserId) -> bool {
+        open_v2(
+            &PASSWORD,
+            self.secret_key.as_bytes(),
+            export_key,
+            wrapped,
+            user.0.as_bytes(),
+            1,
+        )
+        .is_ok_and(|opened| opened.as_bytes() == self.root.as_bytes())
+    }
+}
+
+/// A move as far as the commit.
+struct Prepared {
+    pending: String,
+    finalization: Vec<u8>,
+}
+
+/// Start and prove, as the device takes them: it registers a new record, wraps the root key it
+/// holds with the new export key, and signs in against the record before anything is stored.
+async fn prepare_move(rig: &Rig, device: &Fresh, email: &str, vault: &Vault) -> Prepared {
+    let epoch = rig.app.crypto.password.active_epoch();
+    let public = opaque2_public(&rig.app, epoch);
+    let (state, request) =
+        opaque2::client_registration_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let started = move_step(
+        rig,
+        device,
+        "start",
+        json!({"grant": device.body["moveGrant"], "request": b64(&request)}),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    assert_eq!(started["epoch"], epoch);
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (record, export_key) = opaque2::client_registration_finish(state, &PASSWORD, &response)
+        .expect("registration finish");
+    let user = user_id_of(device);
+    let wrapped = vault.wrap(&export_key, user);
+    let (login, login_request) =
+        opaque2::client_login_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("login start");
+    let mac = record_mac(
+        &move_key(&device.opened.session_key),
+        epoch,
+        1,
+        &record,
+        &wrapped,
+    )
+    .expect("a record MAC");
+    let proved = move_step(
+        rig,
+        device,
+        "prove",
+        json!({
+            "ticket": started["ticket"],
+            "upload": b64(&record),
+            "wrappedRootKey": b64(&wrapped),
+            "keyVersion": 1,
+            "loginRequest": b64(&login_request),
+            "recordMac": b64(&mac),
+        }),
+    )
+    .await;
+    assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
+    let proved = proved.json();
+    let response = unb64(proved["loginResponse"].as_str().expect("loginResponse"));
+    let (finalization, _session_key, trial_export_key) =
+        opaque2::client_login_finish(login, &PASSWORD, &response).expect("the trial sign-in");
+    assert!(vault.opens(&trial_export_key, &wrapped, user));
+    Prepared {
+        pending: proved["pending"].as_str().expect("pending").to_owned(),
+        finalization: finalization.to_vec(),
+    }
+}
+
+async fn commit_move(rig: &Rig, device: &Fresh, prepared: &Prepared) -> Reply {
+    move_step(
+        rig,
+        device,
+        "commit",
+        json!({"pending": prepared.pending, "finalization": b64(&prepared.finalization)}),
+    )
+    .await
+}
+
+/// A fresh device signs in with `opaque2` under `epoch` and opens the vault.
+async fn opens_the_vault(rig: &Rig, email: &str, epoch: u32, vault: &Vault) -> Fresh {
+    let device = sign_in_fresh(rig, email).await;
+    assert_eq!(
+        (device.opened.protocol, device.opened.epoch),
+        (2, Some(epoch))
+    );
+    let keys = account_keys(rig, &device.client, &device.session).await;
+    assert_eq!(keys["authProtocolVersion"], 2);
+    assert_eq!(keys["opaqueEpoch"], epoch);
+    let wrapped = unb64(keys["wrappedRootKey"].as_str().expect("wrappedRootKey"));
+    assert!(vault.opens(&device.opened.export_key, &wrapped, user_id_of(&device)));
+    device
+}
+
+/// Refuses `reply` as a move that the account changed under.
+fn assert_account_changed(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.json());
+    assert_eq!(reply.problem(), "account-changed");
+}
+
+#[tokio::test]
+async fn it_moves_right_after_a_sign_in() {
+    let rig = rig();
+    let email = "move@example.org";
+    let device = ready_to_move(&rig, email).await;
+    assert!(device.body.get("rekeyOpaqueEpoch").is_none());
+    assert_eq!((device.opened.protocol, device.opened.epoch), (1, None));
+    let vault = Vault::new();
+    let prepared = prepare_move(&rig, &device, email, &vault).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    // The same commit again, as after an answer that was lost.
+    let repeated = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(repeated.status, StatusCode::NO_CONTENT);
+    let fresh = opens_the_vault(&rig, email, 1, &vault).await;
+    assert!(
+        fresh.body.get("moveGrant").is_none(),
+        "nothing left to move"
+    );
+}
+
+#[tokio::test]
+async fn only_everyone_moves_an_opaque1_account() {
+    let rig = rig();
+    let email = "setting@example.org";
+    register_and_sign_in(&rig.client(), email).await;
+    all_devices_can(&rig, email).await;
+    for value in [StrongSignIn::Off, StrongSignIn::NewAccounts] {
+        rig.app.api.live.set_strong_sign_in(value);
+        let device = sign_in_fresh(&rig, email).await;
+        assert!(device.body.get("moveGrant").is_none(), "{value:?}");
+    }
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+    assert!(sign_in_fresh(&rig, email).await.body["moveGrant"].is_string());
+}
+
+#[tokio::test]
+async fn one_old_device_stops_it() {
+    let rig = rig();
+    let email = "old-device@example.org";
+    // It reports no features.
+    register_and_sign_in(&rig.client(), email).await;
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+    let device = sign_in_fresh(&rig, email).await;
+    assert!(device.body.get("moveGrant").is_none(), "{}", device.body);
+    all_devices_can(&rig, email).await;
+    assert!(sign_in_fresh(&rig, email).await.body["moveGrant"].is_string());
+}
+
+/// Turns the authenticator app on or off for the account of `email`.
+async fn set_totp(rig: &Rig, email: &str, enabled: bool) {
+    const TOTP_SECRET: &[u8] = b"12345678901234567890";
+    let user = rig.app.store.user_by_email(email).expect("the account").id;
+    rig.app
+        .store
+        .put(&TwoFactor {
+            user,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: rig
+                .app
+                .crypto
+                .seal(kemlock_app::sealed::PURPOSE_TOTP, TOTP_SECRET),
+            enabled,
+            created_at: rig.app.clock.now(),
+        })
+        .await
+        .expect("the second step is stored");
+}
+
+/// The password step of a sign-in of an account with a second step: the client, the answer and
+/// the exchange that finished.
+async fn password_step(rig: &Rig, email: &str) -> (Client, Value, Opened) {
+    let client = rig.client();
+    let mut started = combined_start(&client, email, &PASSWORD).await;
+    let opened = started.opened.remove(0);
+    let mut body = finish_body(&client, email, &started.body["loginState"], &opened);
+    body["device"] = device_that_can();
+    let reply = combined_finish(&client, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["status"], "two_factor_required");
+    assert!(body.get("moveGrant").is_none(), "a grant comes with tokens only");
+    (client, body, opened)
+}
+
+async fn totp_step(rig: &Rig, client: &Client, challenge: &Value) -> Value {
+    let code = totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    let reply = anonymous(
+        client,
+        "/kem/v1/auth/two-factor",
+        json!({"challenge": challenge, "method": "totp", "code": code}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    reply.json()
+}
+
+/// An account with the authenticator app on that is otherwise ready to move.
+async fn ready_with_a_second_step(rig: &Rig, email: &str) {
+    register_and_sign_in(&rig.client(), email).await;
+    all_devices_can(rig, email).await;
+    set_totp(rig, email, true).await;
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+}
+
+#[tokio::test]
+async fn it_moves_with_a_second_step() {
+    let rig = rig();
+    let email = "move-totp@example.org";
+    ready_with_a_second_step(&rig, email).await;
+    let (client, first, opened) = password_step(&rig, email).await;
+    let tokens = totp_step(&rig, &client, &first["challenge"]).await;
+    assert!(tokens["moveGrant"].is_string(), "{tokens}");
+    let device = Fresh {
+        session: Session::from_tokens(&tokens),
+        body: tokens,
+        client,
+        opened,
+    };
+    let vault = Vault::new();
+    let prepared = prepare_move(&rig, &device, email, &vault).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    set_totp(&rig, email, false).await;
+    opens_the_vault(&rig, email, 1, &vault).await;
+}
+
+#[tokio::test]
+async fn a_password_changed_during_the_second_step_brings_no_grant() {
+    let rig = rig();
+    let email = "changed-meanwhile@example.org";
+    ready_with_a_second_step(&rig, email).await;
+    let (client, first, _) = password_step(&rig, email).await;
+    let mut user = rig.app.store.user_by_email(email).expect("the account");
+    user.opaque_record = Some(vec![1, 2, 3]);
+    rig.app.store.put_user(user);
+    let tokens = totp_step(&rig, &client, &first["challenge"]).await;
+    assert!(tokens.get("moveGrant").is_none(), "{tokens}");
+}
+
+#[tokio::test]
+async fn a_key_renewal_moves_an_account_to_the_new_epoch() {
+    let rig = rig();
+    let email = "renewal@example.org";
+    moved_account(&rig, &rig.client(), email).await;
+    let active = rig.app.crypto.password.rotate_epoch();
+    // Under any setting.
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Off);
+    let device = sign_in_fresh(&rig, email).await;
+    assert_eq!((device.opened.protocol, device.opened.epoch), (2, Some(1)));
+    assert!(device.body["moveGrant"].is_string(), "{}", device.body);
+    let vault = Vault::new();
+    let prepared = prepare_move(&rig, &device, email, &vault).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    opens_the_vault(&rig, email, active, &vault).await;
+}
+
+#[tokio::test]
+async fn a_session_without_a_grant_cannot_move_it() {
+    let rig = rig();
+    let email = "no-grant@example.org";
+    let client = rig.client();
+    register_and_sign_in(&client, email).await;
+    all_devices_can(&rig, email).await;
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+    // The older sign-in gives none.
+    let (reply, _export_key) = rig
+        .sign_in_with_secret(&client, email, &PASSWORD, device_that_can())
+        .await
+        .expect("signs in");
+    assert!(reply.json().get("moveGrant").is_none());
+    let session = Session::from_tokens(&reply.json()["tokens"]);
+    let refused = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v2/account/sign-in/start",
+            Some(json!({"grant": b64(&[7u8; 120]), "request": b64(&[0u8; 1664])})),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.problem(), "invalid-request");
+}
+
+#[tokio::test]
+async fn a_grant_works_once_and_only_for_its_device() {
+    let rig = rig();
+    let email = "once@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let other = sign_in_fresh(&rig, email).await;
+    let epoch = rig.app.crypto.password.active_epoch();
+    let public = opaque2_public(&rig.app, epoch);
+    let (_, request) =
+        opaque2::client_registration_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let body = json!({"grant": device.body["moveGrant"], "request": b64(&request)});
+    // Another device of the same account can't use it, and doesn't use it up.
+    let stolen = move_step(&rig, &other, "start", body.clone()).await;
+    assert_eq!(stolen.status, StatusCode::BAD_REQUEST);
+    let started = move_step(&rig, &device, "start", body.clone()).await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let again = move_step(&rig, &device, "start", body).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    // And the move ends five minutes after the grant.
+    rig.app.clock.advance(time::Duration::minutes(5));
+    let late = move_step(
+        &rig,
+        &other,
+        "start",
+        json!({"grant": other.body["moveGrant"], "request": b64(&request)}),
+    )
+    .await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_wrong_trial_sign_in_writes_nothing() {
+    let rig = rig();
+    let email = "wrong-trial@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let vault = Vault::new();
+    let mut prepared = prepare_move(&rig, &device, email, &vault).await;
+    let before = rig.app.store.user_by_email(email).expect("the account");
+    let right = prepared.finalization.clone();
+    prepared.finalization[0] ^= 1;
+    let refused = commit_move(&rig, &device, &prepared).await;
+    // Not a 401, which would start a renewal of the tokens.
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.problem(), "invalid-request");
+    assert_eq!(rig.app.store.user_by_email(email), Some(before));
+    prepared.finalization = right;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_record_put_in_between_is_refused() {
+    let rig = rig();
+    let email = "between@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let epoch = rig.app.crypto.password.active_epoch();
+    let public = opaque2_public(&rig.app, epoch);
+    let (state, request) =
+        opaque2::client_registration_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let started = move_step(
+        &rig,
+        &device,
+        "start",
+        json!({"grant": device.body["moveGrant"], "request": b64(&request)}),
+    )
+    .await
+    .json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (record, export_key) = opaque2::client_registration_finish(state, &PASSWORD, &response)
+        .expect("registration finish");
+    let (_, login_request) =
+        opaque2::client_login_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("login start");
+    let wrapped = Vault::new().wrap(&export_key, user_id_of(&device));
+    // Someone without the session key can't make the MAC of another record or wrap.
+    let mac = record_mac(&[9; 64], epoch, 1, &record, &wrapped).expect("a MAC");
+    let refused = move_step(
+        &rig,
+        &device,
+        "prove",
+        json!({
+            "ticket": started["ticket"],
+            "upload": b64(&record),
+            "wrappedRootKey": b64(&wrapped),
+            "keyVersion": 1,
+            "loginRequest": b64(&login_request),
+            "recordMac": b64(&mac),
+        }),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.problem(), "invalid-request");
+}
+
+#[tokio::test]
+async fn keys_replaced_during_the_move_make_commit_fail() {
+    let rig = rig();
+    let email = "replaced@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let mut user = rig.app.store.user_by_email(email).expect("the account");
+    user.key_version = 2;
+    user.wrapped_root_key = vec![0x44; WRAPPED_ROOT_KEY_LEN];
+    rig.app.store.put_user(user.clone());
+    let refused = commit_move(&rig, &device, &prepared).await;
+    assert_account_changed(&refused);
+    assert_eq!(rig.app.store.user_by_email(email), Some(user));
+}
+
+#[tokio::test]
+async fn after_a_refused_or_lost_commit_the_same_device_signs_in_and_opens_the_vault() {
+    let rig = rig();
+    let email = "refused@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let vault = Vault::new();
+    let prepared = prepare_move(&rig, &device, email, &vault).await;
+    // The server's keys are renewed before the commit arrives: it is refused.
+    let before = rig.app.store.user_by_email(email).expect("the account");
+    let active = rig.app.crypto.password.rotate_epoch();
+    assert_account_changed(&commit_move(&rig, &device, &prepared).await);
+    assert_eq!(rig.app.store.user_by_email(email), Some(before));
+    // The account works as before, and the next sign-in brings a new grant.
+    let again = sign_in_fresh(&rig, email).await;
+    assert_eq!((again.opened.protocol, again.opened.epoch), (1, None));
+    assert!(again.body.get("rekeyOpaqueEpoch").is_none());
+    let prepared = prepare_move(&rig, &again, email, &vault).await;
+    // The answer to this commit is taken as lost: the next sign-in finds the account moved.
+    let committed = commit_move(&rig, &again, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    opens_the_vault(&rig, email, active, &vault).await;
+}
+
+#[tokio::test]
+async fn a_waiting_email_change_survives() {
+    let rig = rig();
+    let email = "waiting@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let before = rig.app.store.user_by_email(email).expect("the account");
+    let pending = EmailChange {
+        user: before.id,
+        email: Email::parse("waiting-new@example.org").expect("an address"),
+        token_hash: [7; 32],
+        opaque_record: vec![1],
+        kdf: before.kdf.clone(),
+        wrapped_root_key: vec![2],
+        key_version: 1,
+        opaque_epoch: Some(1),
+        auth_protocol_version: Some(1),
+        secret_key_version: Some(0),
+        sealed_secret_key: None,
+        requested_at: rig.app.clock.now(),
+        expires_at: rig.app.clock.now() + time::Duration::hours(1),
+    };
+    rig.repos
+        .profile
+        .put_email_change(&pending)
+        .await
+        .expect("the change waits");
+    assert_account_changed(&commit_move(&rig, &device, &prepared).await);
+    assert_eq!(rig.app.store.user_by_email(email), Some(before.clone()));
+    assert_eq!(
+        rig.repos.profile.email_change_of(before.id).await,
+        Ok(Some(pending))
+    );
+    // Nor is a grant given while it waits.
+    let again = sign_in_fresh(&rig, email).await;
+    assert!(again.body.get("moveGrant").is_none(), "{}", again.body);
+}
+
+#[tokio::test]
+async fn other_sessions_stay_signed_in() {
+    let rig = rig();
+    let email = "sessions@example.org";
+    let other_client = rig.client();
+    let other = register_and_sign_in(&other_client, email).await;
+    all_devices_can(&rig, email).await;
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::Everyone);
+    let device = sign_in_fresh(&rig, email).await;
+    let stamp = rig
+        .app
+        .store
+        .user_by_email(email)
+        .expect("the account")
+        .security_stamp;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    let after = rig.app.store.user_by_email(email).expect("the account");
+    assert_eq!(after.security_stamp, stamp);
+    let keys = account_keys(&rig, &other_client, &other).await;
+    assert_eq!(keys["authProtocolVersion"], 2);
+}
+
+#[tokio::test]
+async fn it_never_moves_back() {
+    let rig = rig();
+    let email = "forward@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let vault = Vault::new();
+    let prepared = prepare_move(&rig, &device, email, &vault).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Off);
+    let (_, request) =
+        kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("reg start");
+    let refused = rig
+        .authed(
+            &device.client,
+            &device.session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&request), "authProtocolVersion": 1})),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.problem(), "invalid-request");
+    opens_the_vault(&rig, email, 1, &vault).await;
+}
+
+#[tokio::test]
+async fn an_account_with_no_password_is_left_alone() {
+    let rig = rig();
+    let email = "password-removed@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let mut user = rig.app.store.user_by_email(email).expect("the account");
+    user.opaque_record = None;
+    rig.app.store.put_user(user.clone());
+    let epoch = rig.app.crypto.password.active_epoch();
+    let public = opaque2_public(&rig.app, epoch);
+    let (_, request) =
+        opaque2::client_registration_start(&PASSWORD, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let refused = move_step(
+        &rig,
+        &device,
+        "start",
+        json!({"grant": device.body["moveGrant"], "request": b64(&request)}),
+    )
+    .await;
+    assert_account_changed(&refused);
+    assert_eq!(rig.app.store.user_by_email(email), Some(user));
 }
