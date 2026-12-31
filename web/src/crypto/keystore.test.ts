@@ -28,8 +28,10 @@ interface Tx {
 }
 
 /** Just enough of IndexedDB for the key stores: one object store, requests that answer later. */
-function fakeIndexedDb(): { factory: IDBFactory; data: Map<string, unknown> } {
+function fakeIndexedDb(): { factory: IDBFactory; data: Map<string, unknown>; refuseCommits(error: Error): void } {
   const data = new Map<string, unknown>();
+  /** Once set, a transaction's requests succeed and it then aborts, as on a full disk. */
+  let refusal: Error | undefined;
   const factory = {
     open(): Req {
       const req: Req = {};
@@ -40,12 +42,18 @@ function fakeIndexedDb(): { factory: IDBFactory; data: Map<string, unknown> } {
           transaction(): Tx {
             let outstanding = 0;
             let failed = false;
+            const before = new Map(data);
             const tx: Tx = {
               objectStore: () => store,
             };
             const settle = () =>
               setTimeout(() => {
-                if (outstanding === 0 && !failed) tx.oncomplete?.();
+                if (outstanding !== 0 || failed) return;
+                if (!refusal) return tx.oncomplete?.();
+                data.clear();
+                before.forEach((value, key) => data.set(key, value));
+                tx.error = refusal;
+                tx.onabort?.();
               }, 0);
             const run = (work: () => unknown): Req => {
               const request: Req = {};
@@ -97,7 +105,13 @@ function fakeIndexedDb(): { factory: IDBFactory; data: Map<string, unknown> } {
       return req;
     },
   };
-  return { factory: factory as unknown as IDBFactory, data };
+  return {
+    factory: factory as unknown as IDBFactory,
+    data,
+    refuseCommits: (error: Error) => {
+      refusal = error;
+    },
+  };
 }
 
 const NOW = 1_700_000_000_000;
@@ -182,6 +196,22 @@ describe('the DPoP record', () => {
     expect(await store.add(pair('first'))).toBe(true);
     expect(await store.add(pair('later'))).toBe(false);
     expect(data.get('dpop')).toEqual(pair('first'));
+  });
+
+  it('saves and deletes nothing that did not commit, although its request succeeded', async () => {
+    const { factory, data, refuseCommits } = fakeIndexedDb();
+    const store = indexedDbKeyStore(factory);
+    await store.add(pair('p'));
+    refuseCommits(Object.assign(new Error('full'), { name: 'QuotaExceededError' }));
+    const full = { name: 'QuotaExceededError' };
+    await expect(store.addSecond(second(1))).rejects.toMatchObject(full);
+    await expect(store.retire()).rejects.toMatchObject(full);
+    await expect(store.clear()).rejects.toMatchObject(full);
+    expect(data.get('dpop')).toEqual(pair('p'));
+
+    data.clear();
+    await expect(store.add(pair('p'))).rejects.toMatchObject(full);
+    expect(data.has('dpop')).toBe(false);
   });
 
   it('gives a pair a second key only while it has none, under its old names', async () => {
