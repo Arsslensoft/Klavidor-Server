@@ -1,12 +1,12 @@
 name: labeler
 
-# Labels a pull request by the paths it changes (.github/labeler.yml). pull_request_target gives
-# the token write access to the labels even on a fork's pull request; it is safe because the
-# workflow never checks out or runs the pull request's code: the action reads the list of changed
-# files through the API and the configuration from the base branch.
+# Labels a pull request by the paths it changes (.github/labeler.yml), on this repository's own
+# branches and Dependabot's. A fork's pull request gets no labels from here: its token is read-only,
+# and the trigger that would give it more, pull_request_target, is one GitHub blocks on public
+# repositories.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions: {}
@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   label:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
