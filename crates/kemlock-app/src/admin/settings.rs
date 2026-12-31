@@ -317,7 +317,7 @@ pub const DEFINITIONS: &[Definition] = &[
         env: "KEMLOCK_PUSH_RELAY_URL",
     },
     // Backups: the schedule (`off` turns them off), how many to keep, where they go inside the
-    // data folder and the age recipient they are encrypted to. The scheduler reads them again
+    // data folder and the key they are encrypted to. The scheduler reads them again
     // as it wakes, so a change counts without a restart.
     Definition {
         key: "backup_schedule",

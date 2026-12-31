@@ -68,7 +68,7 @@ fn recipients(inputs: &ProcessingInputs) -> Vec<Recipient> {
         out.push(Recipient {
             name: format!("Backup destination ({destination})"),
             role: "processor, if a third party",
-            data: "backup archives, encrypted to the operator's age key, which the server cannot read",
+            data: "backup archives, encrypted to the operator's backup key, which the server cannot read",
         });
     }
     if inputs.federation_peers > 0 {
@@ -167,7 +167,7 @@ const SECURITY: [&str; 9] = [
     "Access tokens bound to the device's key (DPoP); refresh tokens stored only as hashes.",
     "Rate limits on sign-in, two-step codes and registration.",
     "Truncated IP addresses and the shortest retention by default; telemetry off.",
-    "Backups encrypted to an age recipient the server holds only the public half of.",
+    "Backups encrypted to a backup key the server holds only the public half of.",
     "An event log with admin email alerts, and an incident export for breach notices.",
     "Transport security is the operator's: serve the server over HTTPS behind a proxy the operator runs.",
 ];
