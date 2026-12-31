@@ -61,6 +61,56 @@ fn change(user: UserId, new_email: &str, token_hash: [u8; 32]) -> EmailChange {
     }
 }
 
+/// A change of address asked for before a password change or a rotation is never left waiting,
+/// whichever of the two is written first.
+async fn a_change_racing_new_credentials(store: &SqlStore) {
+    for _ in 0..4 {
+        let id = account(store, "change-race").await;
+        let before = UserRepo::by_id(store, id)
+            .await
+            .expect("read")
+            .expect("the account");
+        let after = User {
+            opaque_record: Some(vec![5; 192]),
+            wrapped_root_key: vec![6; 92],
+            security_stamp: Uuid::new_v4(),
+            updated_at: before.updated_at + Duration::seconds(1),
+            ..before.clone()
+        };
+        let asked = change(id, &unique_email("change-race-new"), hash());
+        let (kept, replaced) = tokio::join!(
+            store.put_email_change_for(&before, &asked),
+            store.replace_credentials_and_resilience(
+                &before,
+                &after,
+                UserResilience::default(),
+                &CopyChange::Keep,
+            ),
+        );
+        kept.expect("the pending change");
+        assert!(replaced.expect("the password change"));
+        assert_eq!(store.email_change_of(id).await, Ok(None));
+    }
+
+    // The pending change arrives while the other write holds the account and hasn't committed.
+    let id = account(store, "change-held").await;
+    let before = UserRepo::by_id(store, id)
+        .await
+        .expect("read")
+        .expect("the account");
+    let hold = kemlock_store_sql::AccountHold::take(store, id, before.key_version)
+        .await
+        .expect("the lock");
+    hold.restamp(id, Uuid::new_v4()).await.expect("a new stamp");
+    let asked = change(id, &unique_email("change-held-new"), hash());
+    let (kept, ()) = tokio::join!(store.put_email_change_for(&before, &asked), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        hold.commit().await.expect("commits");
+    });
+    assert_eq!(kept, Ok(false));
+    assert_eq!(store.email_change_of(id).await, Ok(None));
+}
+
 async fn changes(store: &SqlStore) {
     let sam = account(store, "change-sam").await;
     let ada = account(store, "change-ada").await;
@@ -980,6 +1030,7 @@ async fn sso(store: &SqlStore) {
 #[tokio::test]
 async fn sqlite_in_memory() {
     let store = memory().await;
+    a_change_racing_new_credentials(&store).await;
     changes(&store).await;
     cascade(&store).await;
     replacing_credentials(&store).await;
@@ -994,6 +1045,7 @@ async fn sqlite_in_memory() {
 #[tokio::test]
 async fn sqlite_in_a_file() {
     let (store, _dir) = file().await;
+    a_change_racing_new_credentials(&store).await;
     changes(&store).await;
     cascade(&store).await;
     replacing_credentials(&store).await;
@@ -1008,6 +1060,7 @@ async fn sqlite_in_a_file() {
 #[tokio::test]
 async fn postgres_when_configured() {
     if let Some(store) = external("KEMLOCK_TEST_POSTGRES_URL").await {
+        a_change_racing_new_credentials(&store).await;
         changes(&store).await;
         cascade(&store).await;
         replacing_credentials(&store).await;
@@ -1022,6 +1075,7 @@ async fn postgres_when_configured() {
 #[tokio::test]
 async fn mysql_when_configured() {
     if let Some(store) = external("KEMLOCK_TEST_MYSQL_URL").await {
+        a_change_racing_new_credentials(&store).await;
         changes(&store).await;
         cascade(&store).await;
         replacing_credentials(&store).await;

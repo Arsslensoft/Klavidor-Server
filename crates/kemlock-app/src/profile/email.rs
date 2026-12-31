@@ -125,7 +125,7 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
     }
 
     /// [`EmailChanges::request`] for the account as it was read before the password was proven.
-    /// The pending change keeps a record and a wrap made then, so it is dropped again when the
+    /// The pending change keeps a record and a wrap made then, so it is not stored when the
     /// password or the keys changed in between.
     pub async fn request_of(
         &self,
@@ -190,20 +190,7 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
             requested_at: now,
             expires_at: now + EmailChange::LIFETIME,
         };
-        self.repo.put_email_change(&change).await?;
-        // Looked at after the write: whatever replaces the password drops the pending changes, so
-        // one that did so before this write shows here, and one that does so later drops it.
-        let proven = |user: &User| {
-            (
-                user.opaque_record.clone(),
-                user.wrapped_root_key.clone(),
-                user.key_version,
-                user.security_stamp,
-            )
-        };
-        let held = self.users.by_id(user).await?;
-        if held.as_ref().map(proven) != Some(proven(&account)) {
-            self.repo.remove_email_change(user).await?;
+        if !self.repo.put_email_change_for(&account, &change).await? {
             return Err(ProfileError::AccountChanged);
         }
 

@@ -85,6 +85,13 @@ impl ProfileRepo for ResilienceRepos {
     async fn put_email_change(&self, change: &EmailChange) -> Result<(), StoreError> {
         self.profile.put_email_change(change).await
     }
+    async fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> Result<bool, StoreError> {
+        self.profile.put_email_change_for(before, change).await
+    }
     async fn email_change_of(&self, user: UserId) -> Result<Option<EmailChange>, StoreError> {
         self.profile.email_change_of(user).await
     }
