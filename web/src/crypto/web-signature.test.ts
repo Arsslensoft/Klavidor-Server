@@ -16,11 +16,11 @@ const commit = 'a'.repeat(40);
 
 const generate = generateKeyPairSync as unknown as (type: string) => { privateKey: KeyObject; publicKey: KeyObject };
 const ed25519 = generate('ed25519');
-const mldsa65 = generate('ml-dsa-65');
+const mldsa87 = generate('ml-dsa-87');
 const pem = (key: KeyObject) => key.export({ type: 'pkcs8', format: 'pem' }) as string;
 const raw = (key: KeyObject, length: number) => (key.export({ type: 'spki', format: 'der' }) as Buffer).subarray(-length);
 const keyId = createHash('sha256')
-  .update(Buffer.concat([raw(ed25519.publicKey, 32), raw(mldsa65.publicKey, 1952)]))
+  .update(Buffer.concat([raw(ed25519.publicKey, 32), raw(mldsa87.publicKey, 2592)]))
   .digest('hex')
   .slice(0, 32);
 
@@ -53,7 +53,7 @@ beforeEach(() => {
   keyList = join(root, 'web-integrity.md');
   writeFileSync(
     keyList,
-    `{ keyId: '${keyId}', ed25519: '${raw(ed25519.publicKey, 32).toString('base64')}', mldsa65: '${raw(mldsa65.publicKey, 1952).toString('base64')}' },\n`,
+    `{ keyId: '${keyId}', ed25519: '${raw(ed25519.publicKey, 32).toString('base64')}', mldsa87: '${raw(mldsa87.publicKey, 2592).toString('base64')}' },\n`,
   );
 });
 
@@ -66,22 +66,22 @@ function run(keys: Record<string, string>, at = commit, tag = release) {
   });
 }
 
-const both = () => ({ WEB_MANIFEST_ED25519_KEY: pem(ed25519.privateKey), WEB_MANIFEST_MLDSA65_KEY: pem(mldsa65.privateKey) });
+const both = () => ({ WEB_MANIFEST_ED25519_KEY: pem(ed25519.privateKey), WEB_MANIFEST_MLDSA87_KEY: pem(mldsa87.privateKey) });
 const signature = () => join(dist, 'web-manifest.sig.json');
 
 describe('sign-web-manifest.mjs', () => {
   it('signs the served manifest with both keys, and prints neither', () => {
     const result = run(both());
     expect(result.status, result.stdout + result.stderr).toBe(0);
-    const signed = JSON.parse(readFileSync(signature(), 'utf8')) as { keyId: string; ed25519: string; mldsa65: string };
+    const signed = JSON.parse(readFileSync(signature(), 'utf8')) as { keyId: string; ed25519: string; mldsa87: string };
     expect(signed.keyId).toBe(keyId);
     const message = Buffer.concat([
       Buffer.from('klavidor-web-manifest-v1\n'),
       readFileSync(join(dist, 'web-manifest.json')),
     ]);
     expect(verify(null, message, createPublicKey(ed25519.privateKey), Buffer.from(signed.ed25519, 'base64'))).toBe(true);
-    expect(verify(null, message, createPublicKey(mldsa65.privateKey), Buffer.from(signed.mldsa65, 'base64'))).toBe(true);
-    for (const key of [pem(ed25519.privateKey), pem(mldsa65.privateKey)]) {
+    expect(verify(null, message, createPublicKey(mldsa87.privateKey), Buffer.from(signed.mldsa87, 'base64'))).toBe(true);
+    for (const key of [pem(ed25519.privateKey), pem(mldsa87.privateKey)]) {
       const secondLine = key.split('\n')[1] ?? '';
       expect(result.stdout + result.stderr).not.toContain(secondLine);
     }
