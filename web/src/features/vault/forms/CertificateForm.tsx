@@ -97,13 +97,14 @@ export function certificateFields(
   values: CertificateValues,
   existing: VaultItem | undefined,
   key?: SshMaterial,
+  base: VaultItem | undefined = existing,
 ): ItemData | undefined {
   const fields: ItemData = {
     name: values.name,
     ...noteMembers('certificate', values.note),
     ...pinMembers('certificate', values.pinned),
     ...expiresOnFields(certificateExpiresOn(values, existing), existing),
-    ...extrasFields(values, existing),
+    ...extrasFields(values, base),
   };
   if (existing) return fields;
   const pem = certificatePem(values.certificate);

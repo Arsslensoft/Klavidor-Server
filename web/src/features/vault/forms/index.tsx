@@ -93,6 +93,8 @@ function KindFormBody({
   // it is not written against a prefill.
   const base = existing ?? source;
   const halves = existing ?? item ?? seed;
+  // Its custom fields are still the draft's, with what no form can edit in them.
+  const extrasBase = halves ?? prefill;
   // A changed item's password is new to its login: it is dated, and no earlier one is kept.
   const loginBase = base !== undefined && base === prefill ? { ...base, data: { ...base.data, password: '' } } : base;
   const common = { submitLabel, pending, error, onCancel, editing };
@@ -222,7 +224,7 @@ function KindFormBody({
             ...(paste ? { certificate: paste.certificate ?? '', privateKey: paste.key } : {}),
           })}
           onSubmit={(v, material) => {
-            const fields = certificateFields(v, halves, material);
+            const fields = certificateFields(v, halves, material, extrasBase);
             if (fields) onSubmit(plain(fields, v.links, true));
           }}
         />
@@ -233,7 +235,7 @@ function KindFormBody({
           key={key}
           {...common}
           initial={linked({ ...sshKeyDefaults(source), ...(paste ? { pasted: paste.key } : {}) })}
-          onSubmit={(v, material) => onSubmit(plain(sshKeyFields(v, halves, material), v.links, true))}
+          onSubmit={(v, material) => onSubmit(plain(sshKeyFields(v, halves, material, extrasBase), v.links, true))}
         />
       );
     case 'pgp-key':
@@ -243,7 +245,7 @@ function KindFormBody({
           {...common}
           initial={linked({ ...pgpKeyDefaults(source), ...(paste ? { armor: paste.key } : {}) })}
           onSubmit={(v) => {
-            const fields = pgpKeyFields(v, halves);
+            const fields = pgpKeyFields(v, halves, extrasBase);
             if (fields) onSubmit(plain(fields, v.links, true));
           }}
         />

@@ -60,14 +60,22 @@ export function sshKeyDefaults(item?: VaultItem): SshKeyValues {
   };
 }
 
-/** The fields an SSH key form owns. A key that exists changes only its name, notes and extras. */
-export function sshKeyFields(values: SshKeyValues, existing: VaultItem | undefined, material?: SshMaterial): ItemData {
+/**
+ * The fields an SSH key form owns. A key that exists changes only its name, notes and extras. `base`
+ * is what the custom fields the form opened with are read from, when no item exists yet.
+ */
+export function sshKeyFields(
+  values: SshKeyValues,
+  existing: VaultItem | undefined,
+  material?: SshMaterial,
+  base: VaultItem | undefined = existing,
+): ItemData {
   const fields: ItemData = {
     name: values.name,
     ...noteMembers('ssh-key', values.note),
     ...pinMembers('ssh-key', values.pinned),
     ...expiresOnFields(values.expiresOn, existing),
-    ...extrasFields(values, existing),
+    ...extrasFields(values, base),
   };
   if (!material) return fields;
   return {

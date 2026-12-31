@@ -67,14 +67,19 @@ export function pgpKeyDefaults(item?: VaultItem): PgpKeyValues {
 
 /**
  * The fields a PGP key form owns; undefined when the pasted armor is not an OpenPGP key. `existing`
- * is the item being edited, whose key stays as it was.
+ * is the item being edited, whose key stays as it was; `base` is what the custom fields the form
+ * opened with are read from, when no item exists yet.
  */
-export function pgpKeyFields(values: PgpKeyValues, existing?: VaultItem): ItemData | undefined {
+export function pgpKeyFields(
+  values: PgpKeyValues,
+  existing?: VaultItem,
+  base: VaultItem | undefined = existing,
+): ItemData | undefined {
   const fields: ItemData = {
     name: values.name,
     ...noteMembers('pgp-key', values.note),
     ...pinMembers('pgp-key', values.pinned),
-    ...extrasFields(values, existing),
+    ...extrasFields(values, base),
   };
   if (existing) return fields;
   if (values.generatedPrivate !== '') {
