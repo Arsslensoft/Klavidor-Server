@@ -692,7 +692,7 @@ impl Record {
 pub struct SignedRecord {
     /// The record's canonical bytes.
     pub entry: Vec<u8>,
-    /// The signer's `sig1` signature over them, 3373 bytes.
+    /// The signer's signature over them: `sig1`, 3373 bytes, or `sig2`, 4691.
     pub signature: Vec<u8>,
     /// A `rekey`'s second signature, by the key of the bundle the record installs.
     pub cosignature: Option<Vec<u8>>,

@@ -79,7 +79,7 @@ pub struct WriteSignature {
     pub writer: UserId,
     /// The key version of the bundle that signed.
     pub key_version: u32,
-    /// The `sig1` signature, 3373 bytes.
+    /// The signature: `sig1`, 3373 bytes, or `sig2`, 4691.
     pub signature: Vec<u8>,
 }
 

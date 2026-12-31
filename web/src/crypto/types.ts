@@ -584,7 +584,7 @@ export interface ItemWriteFields {
 export interface ItemWriteSignature {
   writer: string;
   writerKeyVersion: number;
-  /** base64url, 3,373 bytes */
+  /** base64url; 3,373 bytes (`sig1`) or 4,691 (`sig2`) */
   writeSignature: string;
 }
 

@@ -800,7 +800,7 @@ pub struct ItemDto {
     /// The key version of the writer's bundle that signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_key_version: Option<u32>,
-    /// The writer's `sig1` signature of the write, 3373 bytes, base64url.
+    /// The writer's signature of the write (`sig1`, 3373 bytes, or `sig2`, 4691), base64url.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_signature: Option<String>,
 }
