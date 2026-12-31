@@ -27,7 +27,7 @@ use crate::{
     password_wrap, prf_wrap, private_keys, rotation, seal, sealed_box, secret_key_copy, send,
     sig::{SigPublicKey, SigSigningKey, SigSuite},
     sig1::{self, context::BUNDLE, context::MANIFEST},
-    sig2,
+    sig2, sign_in,
     sk1::{ClientSecretKey, Sk1Problem},
     sk2::{ClientSecretKeyV2, Sk2Problem},
     wire::lp,
@@ -3029,6 +3029,42 @@ fn send_v2_file<B: Backend>(doc: &Value) {
     }
 }
 
+fn sign_in_file<B: Backend>(doc: &Value) {
+    for case in cases(doc) {
+        let session_key: [u8; 64] = arr(case, "session_key");
+        let jkt = s(case, "jkt");
+        assert_eq!(jkt.len(), 43);
+        assert_eq!(
+            sign_in::device_mac_in::<B>(&session_key, jkt).to_vec(),
+            bytes(case, "device_mac")
+        );
+        let identity = bytes(case, "identity_public_key");
+        assert_eq!(identity.len(), sig2::PUBLIC_KEY_LEN);
+        for (protocol, member) in [(1, "identity_mac_opaque1"), (2, "identity_mac_opaque2")] {
+            assert_eq!(
+                sign_in::identity_mac_in::<B>(protocol, &session_key, &identity)
+                    .expect("protocol")
+                    .to_vec(),
+                bytes(case, member)
+            );
+        }
+        let move_key = sign_in::move_key_in::<B>(&session_key);
+        assert_eq!(move_key.to_vec(), bytes(case, "move_key"));
+        let epoch = u32::try_from(int(case, "epoch")).expect("epoch");
+        let key_version = u32::try_from(int(case, "key_version")).expect("key version");
+        let upload = bytes(case, "upload");
+        let wrap = bytes(case, "wrapped_root_key");
+        assert_eq!(upload.len(), opaque2::RECORD_LEN);
+        assert_eq!(wrap.len(), 92);
+        assert_eq!(
+            sign_in::record_mac_in::<B>(&move_key, epoch, key_version, &upload, &wrap)
+                .expect("record mac")
+                .to_vec(),
+            bytes(case, "record_mac")
+        );
+    }
+}
+
 // ---- running them -----------------------------------------------------------------------------
 
 /// Checks one file on one backend; the backend-independent files are left to [`check_slow`].
@@ -3069,6 +3105,7 @@ pub(crate) fn check_on<B: Backend>(name: &str, doc: &Value) {
         "prf-wrap-v2" => prf_wrap_v2_file::<B>(doc),
         "secret-key-copy" => secret_key_copy_file::<B>(doc),
         "send-v2" => send_v2_file::<B>(doc),
+        "sign-in" => sign_in_file::<B>(doc),
         "argon2id" | "opaque" => {}
         other => panic!("no check for {other}"),
     }
