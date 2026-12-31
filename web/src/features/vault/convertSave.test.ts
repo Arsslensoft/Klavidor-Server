@@ -139,6 +139,20 @@ describe('applyConversion', () => {
   });
 });
 
+describe('the links the form can’t show', () => {
+  it('carries a link to an item that is not in the vault, and an entry that can’t be read', async () => {
+    const { deps, add, data, store } = setup();
+    const away = '00000000-0000-4000-8000-0000000000f1';
+    const account = '00000000-0000-4000-8000-0000000000f2';
+    const unread = { later: 'entry' };
+    const source = await add('login', { name: 'Old', links: [{ id: away, note: 'kept' }, unread], accountId: account });
+    await applyConversion(deps, request(store.items.get(source.id)!, 'card'));
+    expect(data(NEW_ID)?.['links']).toEqual([{ id: away, note: 'kept' }, { id: account }, unread]);
+    expect(data(source.id)?.['links']).toEqual([unread]);
+    expect(data(source.id)?.['accountId']).toBeUndefined();
+  });
+});
+
 describe('a try after one whose answer was lost', () => {
   const login = async () => {
     const harness = setup();
