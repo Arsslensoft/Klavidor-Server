@@ -1010,6 +1010,24 @@ fn wrong_mldsa_registrations_are_refused() {
 }
 
 #[test]
+fn an_algorithm_the_state_did_not_offer_is_refused() {
+    let rp = offering();
+    let started = start(&rp, CredentialKind::Passkey, &[]);
+    let mut state: Value = serde_json::from_slice(&started.state).expect("a state");
+    state["offered"]
+        .as_array_mut()
+        .expect("a list")
+        .retain(|alg| alg.as_i64() != Some(-49));
+    let answer = MlDsaAuthenticator::new(-49)
+        .registration(&started.options)
+        .bytes();
+    assert!(matches!(
+        rp.finish_registration(CredentialKind::Passkey, &bytes(&state), &answer),
+        Err(WebAuthnError::Refused(why)) if why == "an algorithm that wasn't offered"
+    ));
+}
+
+#[test]
 fn an_excluded_id_is_refused_for_mldsa_too() {
     let rp = offering();
     let mut authenticator = MlDsaAuthenticator::new(-49);
