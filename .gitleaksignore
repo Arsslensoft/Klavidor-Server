@@ -285,3 +285,19 @@ web/src/features/vault/NewItem.test.tsx:generic-api-key:229
 web/src/features/vault/safeCode.test.ts:generic-api-key:24
 web/src/import/exporter.test.ts:generic-api-key:20
 web/src/import/toItems.test.ts:generic-api-key:335
+
+# Fixed test values: the published vectors of the sign-in, the device proofs and the sealed passkey
+# answer, and the made-up authenticator secret of a two-step test.
+crates/kemlock-api-kem/tests/two_step.rs:generic-api-key:1979
+test-vectors/sign-in.json:generic-api-key:11
+test-vectors/sign-in.json:generic-api-key:14
+test-vectors/sign-in.json:generic-api-key:16
+test-vectors/device-proof.json:generic-api-key:15
+test-vectors/device-proof.json:generic-api-key:26
+test-vectors/device-proof.json:generic-api-key:37
+test-vectors/device-proof.json:jwt:8
+test-vectors/device-proof.json:jwt:19
+test-vectors/device-proof.json:jwt:30
+test-vectors/device-proof.json:jwt:41
+web/src/lib/webauthnSeal2.vector.json:generic-api-key:9
+web/src/lib/webauthnSeal2.vector.json:generic-api-key:13
