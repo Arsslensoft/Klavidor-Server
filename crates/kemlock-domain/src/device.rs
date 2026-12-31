@@ -174,6 +174,34 @@ mod tests {
         );
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn feature_names_are_sorted_and_checked() {
+        assert_eq!(
+            Device::clean_features(names(&["passkey-mldsa", "opaque2", "opaque2"])),
+            Some(names(&["opaque2", "passkey-mldsa"]))
+        );
+        assert_eq!(Device::clean_features(Vec::new()), Some(Vec::new()));
+        for bad in ["", "Opaque2", "a b", "a,b", "a_b", &"x".repeat(33)] {
+            assert_eq!(Device::clean_features(names(&[bad])), None, "{bad:?}");
+        }
+        let many: Vec<String> = (0..17).map(|n| format!("f{n}")).collect();
+        assert_eq!(Device::clean_features(many), None);
+    }
+
+    #[test]
+    fn the_longest_report_fits_where_it_is_stored() {
+        let long: Vec<String> = (0..16).map(|n| format!("{n:0>32}")).collect();
+        let kept = Device::clean_features(long).expect("sixteen names of the full length");
+        let text = Device::features_text(&kept);
+        assert_eq!(text.len(), Device::MAX_FEATURES_TEXT_LEN);
+        assert_eq!(Device::features_of_text(&text), kept);
+        assert!(Device::features_of_text("").is_empty());
+    }
+
     #[test]
     fn names_are_cleaned() {
         assert_eq!(Device::clean_name("  Pixel\u{7}  "), "Pixel");
