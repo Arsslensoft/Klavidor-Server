@@ -235,6 +235,19 @@ describe('the combined sign-in', () => {
     expect(made.api.signInStart).toHaveBeenCalledTimes(2);
   });
 
+  it('starts over once when the account changed before the finish, then says the password is wrong', async () => {
+    const refused = () => new ApiError(401, { type: 'urn:kemlock:problem:unauthorized' } as never);
+    const once = setup();
+    once.api.signInFinish.mockRejectedValueOnce(refused());
+    await expect(signIn(once)).resolves.toMatchObject({ status: 'signed-in' });
+    expect(once.api.prelogin).toHaveBeenCalledTimes(2);
+
+    const twice = setup();
+    twice.api.signInFinish.mockRejectedValue(refused());
+    await expect(signIn(twice)).rejects.toMatchObject({ status: 401 });
+    expect(twice.api.signInFinish).toHaveBeenCalledTimes(2);
+  });
+
   it('signs in a new account the same way, with the key it has', async () => {
     const made = setup();
     await made.signIn.start('sam@example.co', utf8('master'), utf8('wrapped:user-1'), utf8('sealed'));

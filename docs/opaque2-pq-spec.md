@@ -490,7 +490,7 @@ and `recordMac`. Every client tests against it.
 | Answer | When | Client |
 | --- | --- | --- |
 | `400 invalid-request` | Malformed, expired or spent | Starts over once from prelogin if the login state may have run out; then shows a general failure |
-| `401 unauthorized` | Finish, step 6 | `wrongPassword`. Never repeats by itself |
+| `401 unauthorized` | Finish, step 6 | Starts over **once** from prelogin: the client had already checked the password against the server's answer, so the account changed since, as when another device moved it. A second time: `wrongPassword` |
 | `401` with a DPoP nonce | As today | Repeats once with the nonce. The proof is refused before the state is spent |
 | `409 sign-in-keys-changed` | Start, step 2 | Repeats prelogin, its checks and the start **once**. A second time: "try again later" |
 | `429 rate-limited` | As today | Waits `retryAfter` |

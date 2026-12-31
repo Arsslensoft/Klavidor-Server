@@ -712,7 +712,9 @@ export function createSignIn(deps: SignInDeps) {
         } else if (
           stage.at === 'finish' &&
           !again &&
-          (error instanceof NetworkError || isApiError(error, 'invalid-request'))
+          // The password had proved right before the finish was sent, so a refusal means the account
+          // changed since: another device moved it, or replaced its password.
+          (error instanceof NetworkError || isApiError(error, 'invalid-request') || isApiError(error, 'unauthorized'))
         ) {
           again = true;
         } else {
