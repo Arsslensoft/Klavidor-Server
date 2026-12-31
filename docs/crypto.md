@@ -934,6 +934,31 @@ old ones do not open under `R′`); the password, kit and passkey wraps of `R′
 same wraps of `R` at `N` do not open at `N′`; the new bundle and sealed private keys at `N′`, and
 the previous private keys sealed under `R′` at `N`.
 
+## What a device supports
+
+Before an account moves to a newer way (a newer password sign-in, a newer kind of passkey), the
+server has to know that every app on the account can use it. Each app says what it supports:
+
+- `clientFeatures` is a list of at most 16 names, each 1 to 32 of `a-z`, `0-9` and `-`, in the
+  `device` object of a sign-in and in the body of a refresh (`POST /kem/v1/auth/token`). The names
+  are `opaque2`, `passkey-mldsa` and `device-proof-2`. No app reports any yet: each sends an empty
+  list.
+- A client sends it only to a server whose `/kem/v1/config` lists the feature `client-features`,
+  because an older server refuses a refresh that carries it. When a request that carried it is
+  answered 400 and the config, read again, no longer lists the feature (the server was rolled
+  back), the client sends the request once more without it.
+- A sign-in or a refresh without the member means none, and clears what was kept: an app that was
+  rolled back must not keep what the newer one said.
+- A sign-in that owes a second step or waits for an approval registers the device later. The
+  features travel in the sealed sign-in challenge and in the stored approval request.
+- `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device
+  reports. A device counts when it was seen in the last 90 days, and a desktop vault
+  (`amethystora`) that never reported anything counts however long ago it was seen. With no device
+  counted the list is empty.
+- A device that signs in to a replica with its device key sends none; the refresh that follows
+  does. Copies of an account between servers carry none either, so a server that takes a vault over
+  counts a copied device as supporting nothing until it has refreshed there.
+
 ## `kx1`: the hybrid exchange key
 
 - Public key: `ML-KEM-1024 encapsulation key (1568) ‖ X25519 public key (32)`, 1600 bytes.
