@@ -183,6 +183,12 @@ describe('what is read out of a note', () => {
     expect(lines.data['note']).toBe(urls.slice(50).join('\n'));
   });
 
+  it('drops the draft’s address list once a form wrote the websites anew', () => {
+    const converted = { kind: 'otp', data: { urls: ['https://a.example'], websites: ['a.example'] }, notices: [] };
+    expect(withForm(converted, { websites: undefined, uris: undefined })).not.toHaveProperty('urls');
+    expect(withForm(converted, {})['urls']).toEqual(['https://a.example']);
+  });
+
   it('leaves no stray "Exp" behind the expiry', async () => {
     const made = await convertEntry(note('4111 1111 1111 1111\nExp 09/28'), 'card', MAKING);
     expect(made.data).toMatchObject({ expMonth: 9, expYear: 2028 });

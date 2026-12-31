@@ -1087,5 +1087,7 @@ export function withForm(converted: Converted, written: ItemData): ItemData {
   delete out['fields'];
   delete out['links'];
   if (KEY_KINDS.has(converted.kind)) for (const member of KEY_MEMBERS) delete out[member];
+  // A form that wrote the websites anew has no use for the old list of them, which would bring them back.
+  if (('websites' in written || 'uris' in written) && !('urls' in written)) delete out['urls'];
   return { ...out, ...written };
 }
