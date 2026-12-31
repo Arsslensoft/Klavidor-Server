@@ -4206,6 +4206,21 @@ those bytes with ECDSA P-256 and SHA-256 (`r ‖ s`, 64 bytes), handing out both
 from options whose signature verifies and that have not run out, allowing ten minutes for a fast
 device clock.
 
+What the page answers the **app** with is sealed, because any Android app can claim the app's
+callback scheme. The app names a one-time P-256 public key `rk`; the page makes its own, `epk`, and
+encrypts with AES-256-GCM (random 12-byte nonce, additional data the UTF-8 `state`, `result` being
+nonce, ciphertext and tag) under HKDF-SHA-256 with salt `epk ‖ rk` (both 65-byte points):
+
+| Seal | Asked with | HKDF input | HKDF info | Answer |
+| --- | --- | --- | --- | --- |
+| first | `rk` | ECDH x coordinate (32) | `kemlock-webauthn-result-v1` | `epk`, `result`, `state` |
+| second | `rk`, `v=2`, `rs` (32 random bytes) | ECDH x coordinate ‖ `rs` | `kemlock-webauthn-result-v2` | `v=2`, `epk`, `result`, `state` |
+
+`rs` travels in the fragment only, so a recorded callback can't be opened by working out an ECDH
+private key. Neither side falls back from the second seal to the first. The server lists
+`webauthn-seal-2`; a known answer is `web/src/lib/webauthnSeal2.vector.json`. The rules for both
+sides are in [self-hosting.md](./self-hosting.md).
+
 Secrets that belong to one account (its TOTP seed, the sealed lists and settings of its email
 and security-key methods, any stored YubiKey or Duo row that is kept but never used, and its
 recovery code) are sealed under the purpose

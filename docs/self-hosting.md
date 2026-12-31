@@ -129,6 +129,22 @@ is the UTF-8 `state`. Only the app, which holds the private half of `rk`, can op
 fails the page sends nothing. The extension's addresses are not sealed: they are https addresses of
 an extension on the allowlist that no other app can claim.
 
+P-256 alone would not protect a callback that another app kept: someone with a quantum computer could
+work out the private half of `rk` from the public key and open it later. So a server that lists
+`webauthn-seal-2` in `GET /kem/v1/config` takes a second secret. The app adds `v=2` and `rs`
+(base64url of 32 random bytes, new for each request) to the fragment beside `rk`; the fragment never
+reaches a server. The HKDF input is then the ECDH shared secret followed by `rs`, the info is
+`kemlock-webauthn-result-v2`, the salt, cipher and additional data are as above, and the callback
+also carries `v=2`. **A request for the second seal is never answered under the first**: the page
+does nothing for a `v` it doesn't know, for `rs` without `v=2`, for `v=2` without exactly 32 bytes
+of `rs`, or for either of them with any address but the app's. The app reads nothing but a `v=2`
+answer to a `v=2` request. An app that sends neither is answered as before, and a server without the
+feature is asked as before. So until both the app and the server are updated, the answer has P-256
+alone to protect it. The browser may keep the address it first opened, `rs` included, in its history:
+whoever can read that history and also holds the callback is back to having only P-256 to break.
+The known answer is `web/src/lib/webauthnSeal2.vector.json`
+(`node scripts/webauthn-seal-vector.mjs`, from `web/`).
+
 That address only ever carries the result of creating a credential. On iOS the callback reaches only
 the session that opened the page, but on Android any app can claim the `kemlock` scheme, and an
 assertion (a sign-in answer) plus the PRF output that opens the vault would let it sign in and

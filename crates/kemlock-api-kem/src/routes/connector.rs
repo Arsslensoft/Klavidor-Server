@@ -254,7 +254,9 @@ mod tests {
     fn the_apps_callback_gets_only_a_sealed_answer_and_needs_the_apps_key() {
         // Without a well-formed `rk` the app's callback is no delivery at all: the page does nothing.
         assert!(SCRIPT.contains("var key = recipientKey(params.get('rk'));"));
-        assert!(SCRIPT.contains("return key === null ? null : { redirect: target, key: key };"));
+        assert!(SCRIPT.contains(
+            "return key === null ? null : { redirect: target, key: key, secret: asked.secret };"
+        ));
         assert!(SCRIPT.contains("return key.length === 65 && key[0] === 4 ? key : null;"));
         // The whole body is sealed: ECDH P-256, HKDF-SHA-256 (salt epk || rk) and AES-256-GCM bound to the state.
         assert!(SCRIPT.contains("var SEAL_INFO = 'kemlock-webauthn-result-v1';"));
@@ -277,6 +279,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_request_for_the_second_seal_is_never_answered_under_the_first() {
+        assert!(SCRIPT.contains("var SEAL_INFO_2 = 'kemlock-webauthn-result-v2';"));
+        // A version the page doesn't know, `rs` without `v=2` and `v=2` without 32 bytes of `rs`
+        // are no delivery at all.
+        assert!(
+            SCRIPT.contains("if (version === null) return text === null ? { secret: null } : null;")
+        );
+        assert!(SCRIPT.contains("if (version !== '2' || text === null) return null;"));
+        assert!(SCRIPT.contains("return secret.length === 32 ? { secret: secret } : null;"));
+        assert!(SCRIPT.contains("if (asked === null) return null;"));
+        // Neither is an answer in the clear.
+        assert!(
+            SCRIPT.contains(
+                "if (target !== APP_REDIRECT) return asked.secret === null ? { redirect: target } : null;"
+            )
+        );
+        assert!(SCRIPT.contains("if (asked.secret === null && id && "));
+    }
+
+    #[test]
+    fn the_request_leaves_the_address_before_anything_else() {
+        let body = SCRIPT.find("(function () {").expect("the script's body");
+        let forget = SCRIPT
+            .find("window.history.replaceState(null, '', window.location.pathname);")
+            .expect("the request is taken out of the address");
+        for later in ["document.", "navigator.credentials", "say("] {
+            assert!(
+                SCRIPT[body..].find(later).is_none_or(|at| forget < body + at),
+                "{later}"
+            );
+        }
     }
 
     #[test]
