@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 use kemlock_crypto::space_chain::KeyRef;
 
 use crate::{
-    b64, chain, chain_build,
+    b64, chain, chain_build, device_key,
     error::Error,
     ids, item_writes, kit, manifests, sends,
     session::{self, SealedItemRef, Session},
@@ -295,6 +295,30 @@ fn facts_of(
     fingerprint: &str,
 ) -> Result<Facts, JsError> {
     facts_in(space_id, member_id, member_key_version, fingerprint).map_err(fail)
+}
+
+/// The public half of the second device key whose 32-byte seed is `seed`. These three stand
+/// apart from the [`Vault`]: a device key belongs to the browser, not to an account.
+#[wasm_bindgen(js_name = deviceKeyPublic)]
+pub fn device_key_public(seed: Vec<u8>) -> Result<Vec<u8>, JsError> {
+    device_key::public_key(seed).map_err(fail)
+}
+
+/// `SHA3-256` of a second key's public half.
+#[wasm_bindgen(js_name = deviceKeyHash)]
+pub fn device_key_hash(public_key: &[u8]) -> Vec<u8> {
+    device_key::key_hash(public_key)
+}
+
+/// The second key's signature beside `dpop_proof`, the `DPoP` header of the request it goes with.
+#[wasm_bindgen(js_name = deviceProofSign)]
+pub fn device_proof_sign(
+    seed: Vec<u8>,
+    purpose: u8,
+    dpop_proof: &str,
+    subject: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    device_key::sign(seed, purpose, dpop_proof, subject).map_err(fail)
 }
 
 /// The vault's keys and the operations on them. One per worker; `lock` wipes it.
