@@ -199,6 +199,10 @@ impl Backend for RustCrypto {
         key.verify_strict(msg, &sig).map_err(invalid)
     }
 
+    fn mldsa44_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        mldsa_soft::verify44(public, msg, sig)
+    }
+
     fn mldsa65_public(seed: &[u8; MLDSA_SEED_LEN]) -> Result<Vec<u8>, Error> {
         mldsa_soft::public(seed)
     }
