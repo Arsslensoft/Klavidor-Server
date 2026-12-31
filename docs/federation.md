@@ -881,16 +881,12 @@ part of the registration that a home copies to its replicas, in field 5 of each 
 
 | Field 5 | Means |
 | --- | --- |
-| absent | the sender says nothing about a second key: an older home, a vault with an older server in its set, or a home that doesn't know |
-| empty (0 bytes) | "none": the server that speaks for the account says this device has no second key |
+| absent | nothing is said, and the replica keeps what it holds |
 | 32 bytes | the hash |
 
-Any other length is malformed. The three are kept apart when a payload is read, since it must encode
-to the same bytes again.
+Any other length is malformed, an empty one too. A home that has no hash for a device leaves the
+field out, so that a record can never say that a device has no second key (Decided here, 16).
 
-- **Who says what (Decided here, 16).** Only the server that speaks for the account writes "none". A
-  space's home that passes on a copy (`member-heir`) writes the hash it holds, or leaves the field
-  out.
 - **Mixed versions.** A server that doesn't know field 5 refuses the whole account record. So the
   home writes the field only while every server of the vault's set lists `x-kemlock-device-proof2`
   in its descriptor (`vault_advertises`), and leaves it out of every device otherwise, as it does
@@ -903,21 +899,20 @@ What a replica does with a device of a record that it applies:
 | Held here for this device | The record says | Held afterwards |
 | --- | --- | --- |
 | nothing, or another thumbprint | a hash | that hash, for the record's thumbprint |
-| nothing, or another thumbprint | "none", or absent | none |
-| the same thumbprint and a hash | another hash | the record's hash: the device signed in again at its home |
-| the same thumbprint and a hash | "none", or absent | the hash it holds |
+| nothing, or another thumbprint | absent | none |
+| the same thumbprint and a hash | another hash | the record's hash: the home speaks for the account. Not at the server the account began on (below) |
+| the same thumbprint and a hash | absent | the hash it holds |
 | the same thumbprint and no hash | a hash | that hash |
-| the same thumbprint and no hash | "none", or absent | none |
+| the same thumbprint and no hash | absent | none |
 
 - **For one registration (device id and thumbprint) a hash never goes back to none by a record.** A
   new thumbprint starts afresh. An app put back to an older version therefore signs in at its home
   as usual, but not with its device key at a replica that holds its hash, until it is updated.
 - The hash and `pq_key_jkt` are written together with the thumbprint, in one write.
-- The same table holds for an account that began at this server and has another home now, an admin's
-  too, but only for a device that is held here under the thumbprint the record names: that server
-  never takes a thumbprint for a device it has (Decided here, 17). **A hash can only add a check.**
-  It never lets anyone in, so a home that sends a wrong one can make a device sign in again and no
-  more; it can already do that by leaving the device out.
+- **An account that began at this server and has another home now is different (Decided here, 17).**
+  A record may fill in a hash where none counts, for a device held here under the thumbprint the
+  record names, or for one the record adds. It **never replaces a hash held here**; only a full
+  sign-in here does. So a hash from a home can only add a check.
 
 What a sign-in with the device key takes (`POST /kem/v1/auth/device-key/verify`, purpose 3):
 
@@ -927,28 +922,28 @@ What a sign-in with the device key takes (`POST /kem/v1/auth/device-key/verify`,
 | none, and another server speaks for the account | the DPoP key | is checked for its signature, then ignored: the sign-in succeeds and nothing is stored |
 | none, and this server speaks for the account (it was promoted) | the DPoP key | the first valid one is enrolled |
 
-An absent field leaves no hash, so it is one of the last two rows. A refresh at a replica, for a
-session that began there, follows the same table with purpose 2. A replica never enrols: it has no
+A device no record ever gave a hash for is in one of the last two rows. A refresh at a replica, for
+a session that began there, follows the same table with purpose 2. A replica never enrols: it has no
 way to tell the home, and two servers could end up with two keys for one device. Whether this server
 speaks for the account is decided in the transaction that stores the hash, under the lock a
 promotion takes, so a hash is never stored on the word of a home that has just changed. From the
 promotion on, the new home publishes what it enrols, and a former home that comes back as a replica
-takes it.
+takes it as above.
 
 A replica that finds another key than its hash refuses the sign-in with `401 device-proof-mismatch`
 and changes nothing. A client takes that as "not at this server now": its session at the home goes
-on (Decided here, 18). This happens when a device signed in again at its home with a new second key
-under the same DPoP key and the new hash has not been copied yet.
+on (Decided here, 18). This happens only with a client that broke the rule that both keys are made
+new together (docs/crypto.md, "What a client does"), or after a thief enrolled first.
 
 **What is left open.** Until the copy arrives, that replica relies on the DPoP key alone. A device
-enrolled just before its home died is "none" at the server that takes over: it signs in with its
+enrolled just before its home died has no hash at the server that takes over: it signs in with its
 DPoP key there and is enrolled again. After such a promotion, a thief who had already broken a
 device's DPoP key could enrol a key of their own first. The real device is then refused with
 `device-proof-mismatch`, and a copied account has no password at the new home to sign in with.
 Another signed-in device of the account can approve it, which is a full sign-in and replaces the
-thief's key; a person with one device has no way in at that server. The same is true of a device
-whose newer hash was not copied in time. The alternative, to refuse every device whose hash is not
-known, would lock out all the devices that weren't copied before the home died.
+thief's key; a person with one device has no way in at that server. The alternative, to refuse every
+device whose hash is not known, would lock out all the devices that weren't copied before the home
+died.
 
 **Members of a space that changed homes.** A space's new home holds the members of a former home as
 copies that it does not speak for. It publishes such a copy as a `member-heir` record, `{0: 1, 1:

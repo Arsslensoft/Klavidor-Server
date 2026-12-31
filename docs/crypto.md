@@ -4197,8 +4197,9 @@ makes the proof again.
   stored private key is the 32-byte seed ξ, unless the platform's hardware holds it.
 - The server stores `SHA3-256(public key)`, 32 bytes, called **the hash** here, and never the key.
 - **One second key for each DPoP key (Decided here, 1).** It is made for that DPoP key, is kept for
-  as long as it, and is deleted with it. A client that makes a new DPoP key makes a new second key.
-  All tabs, isolates and processes that share the DPoP key share the second one.
+  as long as it, and is deleted with it. A client that makes a new DPoP key makes a new second key,
+  and never replaces the second key alone. All tabs, isolates and processes that share the DPoP key
+  share the second one.
 
 ### What is signed
 
@@ -4214,17 +4215,19 @@ message = "kemlock/v1/device-proof" ‖ u8(purpose) ‖ SHA3-256(proof) ‖ SHA3
 | 56 | 32 | SHA3-256 of the subject |
 
 The message is always 88 bytes, and it is given to ML-DSA as it is. SHA3-256 is the FIPS 202 one,
-not Keccak-256. `device-proof.json` in test-vectors will pin a message and a signature for each
-purpose; it is generated with the code. The proof is hashed as sent: a client signs the string it
-puts in the header, and a server hashes the header it received. Neither decodes it and writes it
-again.
+not Keccak-256. The proof is hashed as sent: a client signs the string it puts in the header, and a
+server hashes the header it received. Neither decodes it and writes it again.
+
+`device-proof.json` in test-vectors will pin this, generated with the code. For each purpose it
+holds the seed, the public key, the proof string, the subject bytes, the 88-byte message and a
+deterministic signature.
 
 | Purpose | Used by | Subject, as raw bytes |
 | --- | --- | --- |
 | `1` sign-in | every request that ends a step of a sign-in | the sealed value the server made for this step and the request sends back (the table of routes names it) |
 | `2` refresh | the refresh of a session, and of an agent runner's | the refresh token's 32 bytes |
 | `3` device-key sign-in | `POST /kem/v1/auth/device-key/verify` | the sealed challenge the request sends back |
-| `4` approval | `POST /kem/v1/devices/approvals/{id}` with `approve` | the request id (16) ‖ the sealed answer (the bytes of `sealedKey`) |
+| `4` approval | `POST /kem/v1/devices/approvals/{id}` with `approve` | the request id as the UUID's 16 bytes in network order ‖ the sealed answer (the bytes of `sealedKey`) |
 
 No other purpose exists. The purpose is not sent: each side knows it from the route.
 
@@ -4400,6 +4403,7 @@ If no row matched (or MySQL says so for a row that already had these values), th
 | gone, or another thumbprint | the session has ended, as today (`session-ended`, `signed-out`) |
 | this hash, for this thumbprint | goes on: another request enrolled the same key first |
 | another hash, for this thumbprint | `device-proof-mismatch`, session ended |
+| no hash, this thumbprint | goes on: nothing was to be stored, or a full sign-in cleared the hash just now |
 
 A request **without** a proof that found no hash at step 5 writes only `last_seen_at`, under the
 condition that there still is none (`pq_key_hash IS NULL OR pq_key_jkt IS NULL OR pq_key_jkt <>
@@ -4410,7 +4414,8 @@ by then, and it is answered again for the same device within its minute (Decided
 federated vault, or the server the account lives on where that vault isn't federated: `speaks_for`
 in `repo/devices.rs`. It is decided in the transaction that writes the hash, under the lock that
 every change of a vault's home takes, as the registration mark is. A server that doesn't speak for
-the account and has no hash leaves the row's columns as they are and goes on.
+the account and has no hash writes only `last_seen_at`, under the same `WHERE`. If no row matched,
+the row is read again and the table above applies.
 
 Two tabs or tasks at once: both send the same key, because the key was saved before it was first
 sent ("What a client does"). One writes the hash, the other finds its own there. Both go on.
@@ -4441,7 +4446,9 @@ A runner has its own table, tokens and refresh route, and the same rules with th
 - Enrolment is `UPDATE agent_runners SET pq_key_hash = :hash WHERE runner_id = :runner AND dpop_jkt
   = :jkt AND revoked = false AND (pq_key_hash IS NULL OR pq_key_hash = :hash)`. The loser reads the
   row again, as above. The rotation's own conditional write also names the hash that was checked, or
-  that there is none.
+  that there is none. If the rotation matched no row, read the runner again. If it now has a hash
+  and the request had no proof, answer `device-proof-required`; otherwise join the other renewal as
+  today.
 - A mismatch revokes the runner, since a runner is one session. It has to be paired again.
 
 ### Answers, and what the client does
@@ -4455,9 +4462,9 @@ refused, and renewing it would not help.
 | `401 use-dpop-nonce` | the DPoP proof has no current nonce | nothing | makes a new DPoP proof with the nonce **and signs the second one again over it**, once |
 | `400 invalid-request` | a server that doesn't know the member, or a malformed one | nothing | if it had sent `deviceProof`: reads `/config` again and sends the request once more without it |
 | `401 device-proof-required` | the device has a hash and no proof came | nothing: the session goes on and the token stays good | if it had sent none: reads `/config` again and sends the request once more with one. If its key is gone: asks the person to sign in |
-| `401 device-proof-invalid` (Decided here, 11) | the signature doesn't verify: another purpose, subject, DPoP proof or key made it | nothing | makes both again, once. Then keeps the session, says that the server refused the request, and offers to sign in again |
-| `401 device-proof-mismatch` | a valid proof by another key than the stored one | purposes 2 and 4: the session's refresh tokens are deleted. Purpose 3: nothing | reads its store once more: if another tab has other tokens there, it goes on with those. Else it asks the person to sign in |
-| no answer, or a 5xx | | not known | sends the same refresh token again, with a new DPoP proof and a new signature |
+| `401 device-proof-invalid` (Decided here, 11) | the signature doesn't verify: another purpose, subject, DPoP proof or key made it | nothing | makes both again, once. Then keeps the session, says that the server refused the request, and offers to sign in again. During a sign-in: reports the error |
+| `401 device-proof-mismatch` | a valid proof by another key than the stored one | purposes 2 and 4: the session's refresh tokens are deleted. Purpose 3: nothing | reads its store once more: if another tab has other tokens there, it goes on with those. Else, for purposes 2 and 4, it asks the person to sign in, with both keys new. For purpose 3 it keeps both keys and doesn't use that replica now |
+| no answer, or a 5xx | | not known | purpose 2: sends the same refresh token again, with a new DPoP proof and signature. Others: as that route does today |
 
 - Each of these repeats happens **at most once in a request, in any order**, and never starts
   another round. A client that was told `400` with the proof and `device-proof-required` without it
@@ -4481,18 +4488,53 @@ refused, and renewing it would not help.
    the client started. Older servers refuse a body with a member they don't know. Say
    `device-proof-2` in `clientFeatures` too; the server decides nothing by it here.
 2. **Save the key before it is first sent.** Look for the key; if there is none, make one, save it
-   so that the first one saved wins (in IndexedDB `add`, never `put`; elsewhere under the lock the
-   session is saved under), then read back what is stored and use that. Only then send. A key that
-   can't be saved is not used: the request goes without a proof.
+   so that the first one saved wins (in IndexedDB `add`, or one transaction that reads before it
+   writes, never a `put` alone; elsewhere under the lock the session is saved under), then read back
+   what is stored and use that. Only then send. A key that can't be saved is not used: the request
+   goes without a proof.
 3. For each request, and each repeat of one: make the DPoP proof, take the bytes of that very
    string, sign, send both. Keep the newest `DPoP-Nonce`, so that the slow signature is seldom made
    twice.
 4. **Remember being enrolled (Decided here, 15).** With each session, save the hash of the second
    key the server last answered tokens to. If that key is then gone or can't be read for good, don't
-   make a new one and refresh: that would be a mismatch. Ask the person to sign in, and make the new
-   key there. If the key can't be used just now (the hardware is busy or locked), try later. Never
-   send a refresh without a proof because the signing failed.
-5. Sign-out deletes the second key with the DPoP key.
+   make a new one and refresh: that would be a mismatch. Ask the person to sign in, and make **both
+   keys new** for that sign-in, saved together as one record. Do the same after
+   `device-proof-mismatch` for purposes 2 and 4. After a mismatch for purpose 3, keep both keys.
+   Other sessions that used the old pair have to sign in again. If the key can't be used just now
+   (the hardware is busy or locked), try later. Never send a refresh without a proof because the
+   signing failed.
+5. The second key goes when the DPoP key goes. That is at sign-out in the extension, and at the next
+   sign-in or when the vault is removed in the phone app. The web vault keeps its DPoP key at
+   sign-out today, since every account and tab of the browser shares it, and so it keeps both.
+6. A stored second key names the thumbprint of its DPoP key wherever the two are not one record. One
+   that names another is deleted and never used: an older version may have replaced the DPoP key and
+   left it.
+
+**How both keys are made new, by client (Decided here, 19).**
+
+| Client | The DPoP key today | What changes |
+| --- | --- | --- |
+| Phone app | Every sign-in makes a new one under the vault's one tag (`dpop.<vault>`) and replaces the old | Nothing in when: the sign-in makes the second key too. The hardware keeps them as two entries, so the one record is the session's key reference, which names both and is saved with the session. A sign-in cut short between the two starts over. As today, a sign-in that is begun and abandoned ends the session before it, whose key is gone |
+| Extension | Every sign-in makes a new one under the spare one of two tags. The other goes once the sign-in is done, so an abandoned sign-in leaves the session as it was | Nothing in when: both keys are in the one record under the tag |
+| Web vault | One for the browser, shared by every account and tab, and kept from sign-in to sign-in. Each tab's worker also holds it in memory | A sign-in uses the pair it finds. Only a lost second key or a mismatch replaces the pair, as below |
+| Agent runner | Made at pairing | A new pairing makes both, and writes the second key's file before the state file |
+
+In the web vault the pair and the second key are one IndexedDB record, which keeps its name (`dpop`)
+and its members `privateKey` and `publicKey`, so that a tab with older code still reads it. With
+several tabs:
+
+- A pair that has no second key yet gets one in **one** `readwrite` transaction, which reads the
+  record, and writes only if it still has none, with the pair it has just read. The tab then reads
+  the record and uses what is there.
+- After a mismatch or a loss, one `readwrite` transaction reads the record and deletes it **only if**
+  it still has the second key this tab used, or none that can be read. If another tab has made a new
+  pair already, that one stays. The next use makes a pair with both keys and saves it with `add`.
+- Every sign-in first drops the pair its worker holds in memory and reads the record again, then uses
+  that pair for all its steps. Else it could bind its tokens to a pair that is no longer stored.
+- A tab of another account, or another tab of this one, goes on with the old pair in its memory until
+  it is loaded again. Its refresh is then `session-ended` with `dpop-key-mismatch`, as today, and it
+  signs in with the pair that is there. That answer never makes the keys new, so two tabs can't take
+  turns ending each other.
 
 Where the key is kept, by what the device has when the key is made. A later version of the system
 doesn't move a key: it stays where it is until its DPoP key is replaced.
@@ -4503,7 +4545,7 @@ doesn't move a key: it stays where it is until its DPoP key is replaced.
 | Android 17 or later, where the Keystore makes ML-DSA-87 keys in secure hardware | made there, never leaves it |
 | Any other phone or desktop app | the seed, sealed in the device's secure store, signed with in the app |
 | Web vault and extension | the seed, sealed with a non-extractable AES-256-GCM WebCrypto key in IndexedDB, signed with in WebAssembly |
-| Agent runner | the seed, in its state file (mode 0600) |
+| Agent runner | the seed, in a file of its own beside the state file (mode 0600), which an older agent leaves alone |
 
 ### Older and rolled-back versions
 
@@ -4512,8 +4554,8 @@ doesn't move a key: it stays where it is until its DPoP key is replaced.
 | Older app, any server | It never sends a proof and has no hash. Nothing changes for it |
 | New app, older server | The feature isn't listed, so nothing is sent |
 | The server is put back to an older version | The next request with a proof is `400`; the client reads the config and goes on without. The columns stay. After the update the same key matches again |
-| The same, and the device lost its key meanwhile | If it signed in at the older version under the same DPoP key, the old hash is still there. After the update it is told `device-proof-mismatch` once, and signs in once more |
 | The app is put back to an older version | Its refresh is answered `401 device-proof-required`, which it takes for a session that is over. It signs in, which clears the hash. If the app is updated again before that, its session goes on: the token was never used |
+| The agent is put back to an older version | Its refresh is refused until it is updated again. It is not revoked |
 | A tab of the web vault from before the update, beside a new one | They share the device. Once the new tab has enrolled it, the old tab has to be loaded again and signed in |
 | A phone restored from a backup, a reinstalled app | Neither key is there: it signs in |
 
@@ -4537,8 +4579,8 @@ client once the device has a hash. Only a full sign-in lowers a device to one ke
 - **A replica that has no hash yet**, and a home that took over without one
   ([federation.md](./federation.md), "A device's second key").
 - **Someone in the device itself.** Both keys are used by the same app. A script in the web page can
-  ask for signatures as long as it runs, and someone who copies an agent's state file has its keys
-  and its tokens.
+  ask for signatures as long as it runs, and someone who copies an agent's files has its keys and
+  its tokens.
 - **Someone who can write the database** can clear a hash. They can also clear a DPoP key today.
 
 ## Server-side secrets
