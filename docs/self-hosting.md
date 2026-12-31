@@ -910,6 +910,13 @@ deletion. Only an admin can: `POST /admin/v1/users/{id}/cancel-erasure` takes th
 schedule (its sessions stay ended, so its owner signs in again). When the period ends the daily
 retention job erases the account. An erasure also deletes the account's Sends and their files.
 
+No account is erased while a paired server asks to become the home of its vault, or of a space only that
+account is in, because that server would keep its copy (`docs/federation.md`, "Erasure reaches
+replicas"). Deleting it is refused, and one whose grace period has ended waits and is tried again every
+day, with a warning in the server's log. The console's overview counts such requests. On the Federation
+page accept the new home, or refuse it and then stop copying to that server, or unpair that server.
+Refusing alone doesn't last: the server asks again within minutes.
+
 ## Backups and restore
 
 ### Keep server.key apart
