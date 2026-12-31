@@ -25,7 +25,7 @@ import {
   SignInKeysChangedError,
   describeError,
 } from '@/lib/errors';
-import { crypto, fakeCalls, resetFakeCrypto } from '@/test/fake-crypto';
+import { crypto, fakeCalls, fakeSecretKey, resetFakeCrypto } from '@/test/fake-crypto';
 import { type SignInDeps, createSignIn } from './signIn';
 
 const tokens: TokenResponse = {
@@ -172,11 +172,20 @@ describe('the combined sign-in', () => {
     ['a MAC that is not this sign-in’s', { mac: () => bytes(64, 9) }],
   ])('refuses %s: no token is kept and the session is signed out', async (_name, identity) => {
     const made = setup({ identity });
-    await expect(signIn(made)).rejects.toBeInstanceOf(ServerChangedError);
+    // With a key typed, which a sign-in that went through would keep in this browser.
+    await expect(
+      made.signIn.password('sam@example.co', 'correct horse battery', fakeSecretKey()),
+    ).rejects.toBeInstanceOf(ServerChangedError);
     expect(made.session.tokenStore.get()).toBeUndefined();
     expect(made.api.dropSession).toHaveBeenCalledWith(tokens);
     expect(made.api.accountKeys).not.toHaveBeenCalled();
     expect((await made.secretKeys.find('sam@example.co')).used).toBeFalsy();
+  });
+
+  it('keeps a typed Secret Key once the server has proved itself', async () => {
+    const made = setup();
+    await made.signIn.password('sam@example.co', 'correct horse battery', fakeSecretKey());
+    expect((await made.secretKeys.find('sam@example.co')).used).toBe(true);
   });
 
   it('refuses a finish with no identity at all', async () => {
