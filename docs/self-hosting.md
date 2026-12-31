@@ -4,8 +4,8 @@ Klavidor Server is one static binary and one multi-arch image. Only the containe
 volume are required. This page installs it on each platform, covers reverse proxies and checks
 what you downloaded.
 
-The image is `ghcr.io/arsslensoft/klavidor-server` (also on docker.io and quay.io when those
-mirrors are enabled). It runs as user 65532 on port 8080 with a read-only root filesystem, and
+The image is `ghcr.io/arsslensoft/klavidor-server` (each version also on docker.io and quay.io when
+those mirrors are enabled). It runs as user 65532 on port 8080 with a read-only root filesystem, and
 writes only to `/data`.
 
 The image's earlier name, `ghcr.io/arsslensoft/kemlock-server`, is no longer published, and a server

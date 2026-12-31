@@ -26,6 +26,8 @@
 #      so a write token cannot cut a signed release from any commit;
 #   4c. the web-signing environment, which holds the keys that sign the web vault's manifest
 #      (docs/web-integrity.md): only version tags can use it, and a reviewer approves each use;
+#   4d. the registry-mirrors environment, which holds the tokens of Docker Hub and Quay: only version
+#      tags can use it;
 #   5. the labels .github/labeler.yml and dependabot.yml use.
 #
 # The ruleset lets repository admins bypass it through a pull request only (never by pushing to
@@ -223,24 +225,29 @@ else
   printf '%s' "$tag_ruleset" | api POST "repos/$repo/rulesets" && ok created || warn "tag ruleset creation"
 fi
 
-# --- 4c. The environment that holds the web vault's signing keys -------------------------------
-# release.yml's `web-sign` job runs in it, on version tags only. The reviewers it has already are
-# kept. prevent_self_review stays off: with one maintainer, who pushes the tag approves it.
-step "Environment \"web-signing\": version tags only, with a reviewer"
-reviewers=""
-if [ "$dry" = 0 ]; then
-  reviewers="$(gh api "repos/$repo/environments/web-signing" \
-    --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[] | {type: .type, id: .reviewer.id}] | if length > 0 then tojson else empty end' 2>/dev/null)" || reviewers=""
-  if [ -z "$reviewers" ]; then
-    reviewer_id="$(gh api "users/$reviewer" --jq .id)" && reviewers="[{\"type\": \"User\", \"id\": $reviewer_id}]"
+# --- 4c and 4d. The environments that hold the release's secrets -------------------------------
+# tag_environment NAME [REVIEWER]: only version tags can use the environment. The reviewers it has
+# already are kept; REVIEWER is set when it has none. prevent_self_review stays off: with one
+# maintainer, who pushes the tag approves it.
+tag_environment() {
+  local name="$1" reviewer="${2:-}" reviewers="" reviewer_id policies="" pattern policy
+  if [ "$dry" = 0 ]; then
+    reviewers="$(gh api "repos/$repo/environments/$name" \
+      --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[] | {type: .type, id: .reviewer.id}] | if length > 0 then tojson else empty end' 2>/dev/null)" || reviewers=""
+    if [ -z "$reviewers" ] && [ -n "$reviewer" ]; then
+      reviewer_id="$(gh api "users/$reviewer" --jq .id)" && reviewers="[{\"type\": \"User\", \"id\": $reviewer_id}]"
+    fi
+  elif [ -n "$reviewer" ]; then
+    reviewers="[{\"type\": \"User\", \"id\": \"<id of $reviewer>\"}]"
   fi
-else
-  reviewers="[{\"type\": \"User\", \"id\": \"<id of $reviewer>\"}]"
-fi
-if [ -z "$reviewers" ]; then
-  warn "web-signing environment: no user $reviewer to review it"
-else
-  api PUT "repos/$repo/environments/web-signing" <<JSON && ok set || warn "web-signing environment"
+  if [ -z "$reviewers" ]; then
+    if [ -n "$reviewer" ]; then
+      warn "$name environment: no user $reviewer to review it"
+      return 0
+    fi
+    reviewers=null
+  fi
+  api PUT "repos/$repo/environments/$name" <<JSON && ok set || warn "$name environment"
 {
   "wait_timer": 0,
   "prevent_self_review": false,
@@ -248,10 +255,9 @@ else
   "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
 }
 JSON
-  # The same tags release.yml starts on. No branch: a run on main cannot read the keys.
-  policies=""
+  # The same tags release.yml starts on. No branch: a run on main cannot read the secrets.
   if [ "$dry" = 0 ]; then
-    policies="$(gh api "repos/$repo/environments/web-signing/deployment-branch-policies" \
+    policies="$(gh api "repos/$repo/environments/$name/deployment-branch-policies" \
       --jq '.branch_policies[] | "\(.type // "branch") \(.name)"' 2>/dev/null)" || policies=""
   fi
   for pattern in 'v*' '[0-9]*'; do
@@ -259,17 +265,24 @@ JSON
       ok "tag policy $pattern is there"
     else
       printf '{ "name": "%s", "type": "tag" }' "$pattern" |
-        api POST "repos/$repo/environments/web-signing/deployment-branch-policies" && ok "tag policy $pattern" || warn "tag policy $pattern"
+        api POST "repos/$repo/environments/$name/deployment-branch-policies" && ok "tag policy $pattern" || warn "tag policy $pattern"
     fi
   done
-  # Any other policy lets one more ref use the keys: said, not removed
+  # Any other policy lets one more ref use the secrets: said, not removed
   while IFS= read -r policy; do
     case "$policy" in
       '' | 'tag v*' | 'tag [0-9]*') ;;
-      *) echo "    WARNING: the web-signing environment can also be used by ${policy%% *} ${policy#* }: remove that policy in the repository's settings" >&2 ;;
+      *) echo "    WARNING: the $name environment can also be used by ${policy%% *} ${policy#* }: remove that policy in the repository's settings" >&2 ;;
     esac
   done <<<"$policies"
-fi
+}
+
+# release.yml's `web-sign` job runs in it.
+step "Environment \"web-signing\": version tags only, with a reviewer"
+tag_environment web-signing "$reviewer"
+# release.yml's `publish-mirrors` job runs in it.
+step "Environment \"registry-mirrors\": version tags only"
+tag_environment registry-mirrors
 
 # --- 5. Labels ---------------------------------------------------------------------------------
 step "Labels used by .github/labeler.yml and .github/dependabot.yml"
