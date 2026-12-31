@@ -5,7 +5,6 @@
 //! are plain maps. Each integration test file includes this module with `mod fakes;`.
 #![allow(dead_code, unused_imports)]
 
-use kemlock_app::sealed::account_mark;
 use kemlock_app::ports::{
     AccessClaims, ChangePage, Clock, CryptoError, DeviceRepo, EmailConfirmation, Event, EventLog,
     ItemStore, KeyWriteMarks, Notifier, PasswordAuth, Random, RefreshToken, SecretSeal, ServerInfo,
@@ -16,6 +15,7 @@ use kemlock_app::privacy::{NewSignIn, PrivacyLog};
 use kemlock_app::register::{
     BUNDLE_LEN, BUNDLE_PREFIX, BUNDLE_SIGNATURE_LEN, FIRST_KEY_VERSION, WRAPPED_ROOT_KEY_LEN,
 };
+use kemlock_app::sealed::account_mark;
 use kemlock_app::spaces::{KeyReplacement, SpaceChanges, SpaceItemInfo, SpaceRepo};
 use kemlock_app::sso::{
     MembershipFacts, RequireSso, SpaceMembership, SsoSettings, SsoSettingsRepo, VerifiedDomain,
@@ -23,10 +23,10 @@ use kemlock_app::sso::{
 };
 use kemlock_app::two_step::{RecoveryCodeRepo, StepFilter};
 use kemlock_app::{
-    AccountMoveRepo, MoveCommit, MoveOutcome, Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp, FinishSetup, FirstRun,
-    Hasher, OpaqueFinishInput, OpaqueStartInput, Prelogin, PutBatch, PutItem, Refresh, Register,
-    RegisterInput, RegisterStartInput, Registered, Sessions, SetupState, SignIn, SignedIn,
-    SyncDelta,
+    AccountMoveRepo, Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp,
+    FinishSetup, FirstRun, Hasher, MoveCommit, MoveOutcome, OpaqueFinishInput, OpaqueStartInput,
+    Prelogin, PutBatch, PutItem, Refresh, Register, RegisterInput, RegisterStartInput, Registered,
+    Sessions, SetupState, SignIn, SignedIn, SyncDelta,
 };
 use kemlock_crypto::opaque::OpaqueServer;
 use kemlock_crypto::seal::ServerSeal;
@@ -1617,8 +1617,8 @@ impl PasswordAuth for FakePassword {
         state: &[u8],
         finalization: &[u8],
     ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
-        let key = OpaqueServer::login_finish(state, finalization)
-            .map_err(|_| CryptoError::Invalid)?;
+        let key =
+            OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)?;
         <[u8; 64]>::try_from(key.as_slice())
             .map(Zeroizing::new)
             .map_err(|_| CryptoError::Invalid)

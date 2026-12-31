@@ -10,8 +10,8 @@ use crate::dto::{
     OpaqueStartRequest, OpaqueStartResponse, PreloginResponse, RecoveryCodeRequest,
     RecoveryCodeResponse, RefreshRequest, RegisterFinishRequest, RegisterFinishResponse,
     RegisterStartRequest, RegisterStartResponse, ServerKeyDto, SignInResponse, SsoOffer,
-    TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest, client_features, decode,
-    decode_exact,
+    TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest, client_features,
+    decode, decode_exact,
 };
 use crate::extract::{Authed, Body, ClientIp, Proof, RefreshProof, SecureConnection};
 use crate::problem::{Problem, rate_limited};

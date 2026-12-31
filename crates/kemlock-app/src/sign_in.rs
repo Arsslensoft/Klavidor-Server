@@ -341,9 +341,7 @@ where
         if !session::verify_device_mac(&session_key, &input.jkt, device_mac) {
             return Err(AppError::Unauthorized);
         }
-        let (user, resilience) = self
-            .proven(&input.email, 2, None, &state.account)
-            .await?;
+        let (user, resilience) = self.proven(&input.email, 2, None, &state.account).await?;
         let identity = self.identity_proof(2, &session_key)?;
         let signed_in = self
             .after_password(user, resilience, input.device, input.jkt, None)
@@ -429,12 +427,9 @@ where
                 Some((2, held, record)) if held == *epoch => Some(record),
                 _ => None,
             };
-            let (state, response) = self.auth.opaque2_login_start_at(
-                *epoch,
-                credential.as_bytes(),
-                record,
-                request,
-            )?;
+            let (state, response) =
+                self.auth
+                    .opaque2_login_start_at(*epoch, credential.as_bytes(), record, request)?;
             parts.push(BothPart {
                 protocol: 2,
                 epoch: *epoch,

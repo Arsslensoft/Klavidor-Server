@@ -1615,13 +1615,9 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     // 7. Writing a password never moves an `opaque1` account to `opaque2`, whatever the setting:
     //    only a move right after a sign-in does.
     let legacy = register_and_sign_in(&client, "legacy@example.org").await;
-    let (_, up_reg_req) = opaque2::client_registration_start(
-        &auth_sec,
-        b"legacy@example.org",
-        epoch,
-        &srv_kx1_pk,
-    )
-    .unwrap();
+    let (_, up_reg_req) =
+        opaque2::client_registration_start(&auth_sec, b"legacy@example.org", epoch, &srv_kx1_pk)
+            .unwrap();
     let refused = rig
         .authed(
             &client,
@@ -1884,10 +1880,9 @@ async fn combined_request(
     let mut attempts = Vec::new();
     for key in pre["serverKeys"].as_array().expect("serverKeys") {
         let epoch = u32::try_from(key["epoch"].as_u64().expect("epoch")).expect("a u32");
-        let public = kx1::PublicKey::from_bytes(&unb64(
-            key["kx1Public"].as_str().expect("kx1Public"),
-        ))
-        .expect("a kx1 key");
+        let public =
+            kx1::PublicKey::from_bytes(&unb64(key["kx1Public"].as_str().expect("kx1Public")))
+                .expect("a kx1 key");
         let (state, request) =
             opaque2::client_login_start(secret, email.as_bytes(), epoch, &public)
                 .expect("login start");
@@ -2192,25 +2187,34 @@ async fn each_check_of_a_combined_finish_fails_alone() {
     let devices = rig
         .app
         .store
-        .devices_of(rig.app.store.user_by_email("v1@example.org").expect("it").id)
+        .devices_of(
+            rig.app
+                .store
+                .user_by_email("v1@example.org")
+                .expect("it")
+                .id,
+        )
         .len();
 
-    let refused = |name: &'static str,
-                   status: StatusCode,
-                   change: Box<dyn Fn(&mut Value, &Opened)>| {
-        let client = &client;
-        async move {
-            let started = combined_start(client, "v1@example.org", &PASSWORD).await;
-            let opened = &started.opened[0];
-            let mut body =
-                finish_body(client, "v1@example.org", &started.body["loginState"], opened);
-            change(&mut body, opened);
-            let reply = combined_finish(client, body).await;
-            assert_eq!(reply.status, status, "{name}: {:?}", reply.json());
-            assert!(reply.json().get("tokens").is_none(), "{name}");
-            assert!(reply.json().get("challenge").is_none(), "{name}");
-        }
-    };
+    let refused =
+        |name: &'static str, status: StatusCode, change: Box<dyn Fn(&mut Value, &Opened)>| {
+            let client = &client;
+            async move {
+                let started = combined_start(client, "v1@example.org", &PASSWORD).await;
+                let opened = &started.opened[0];
+                let mut body = finish_body(
+                    client,
+                    "v1@example.org",
+                    &started.body["loginState"],
+                    opened,
+                );
+                change(&mut body, opened);
+                let reply = combined_finish(client, body).await;
+                assert_eq!(reply.status, status, "{name}: {:?}", reply.json());
+                assert!(reply.json().get("tokens").is_none(), "{name}");
+                assert!(reply.json().get("challenge").is_none(), "{name}");
+            }
+        };
     let other_jkt = other.key.thumbprint();
     refused(
         "the device MAC",
@@ -2275,7 +2279,12 @@ async fn each_check_of_a_combined_finish_fails_alone() {
         combined_finish(&client, body).await.status,
         StatusCode::BAD_REQUEST
     );
-    let id = rig.app.store.user_by_email("v1@example.org").expect("it").id;
+    let id = rig
+        .app
+        .store
+        .user_by_email("v1@example.org")
+        .expect("it")
+        .id;
     assert_eq!(rig.app.store.devices_of(id).len(), devices + 1);
 }
 
@@ -2289,7 +2298,12 @@ async fn a_v2_account_never_finishes_with_protocol_1() {
     assert_eq!(opened.protocol, 1);
     // The account is on `opaque2` by the time the finish arrives, its record untouched, so only
     // the protocol check stands in the way.
-    let id = rig.app.store.user_by_email("v2@example.org").expect("it").id;
+    let id = rig
+        .app
+        .store
+        .user_by_email("v2@example.org")
+        .expect("it")
+        .id;
     let mut resilience = UserRepo::resilience(&rig.app.store, id)
         .await
         .expect("resilience");
@@ -2299,7 +2313,12 @@ async fn a_v2_account_never_finishes_with_protocol_1() {
         .set_resilience(id, resilience)
         .await
         .expect("stored");
-    let body = finish_body(&client, "v2@example.org", &started.body["loginState"], opened);
+    let body = finish_body(
+        &client,
+        "v2@example.org",
+        &started.body["loginState"],
+        opened,
+    );
     let reply = combined_finish(&client, body).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 
@@ -2339,7 +2358,12 @@ async fn the_identity_mac_verifies_under_the_clients_session_key() {
     // A sign-in that owes a second step proves the server too.
     let started = combined_start(&client, "v1@example.org", &PASSWORD).await;
     let opened = &started.opened[0];
-    let body = finish_body(&client, "v1@example.org", &started.body["loginState"], opened);
+    let body = finish_body(
+        &client,
+        "v1@example.org",
+        &started.body["loginState"],
+        opened,
+    );
     let reply = combined_finish(&client, body).await.json();
     assert_eq!(reply["status"], "two_factor_required");
     assert_identity(&reply["identity"], 1, &opened.session_key);
@@ -2360,9 +2384,8 @@ async fn a_moved_accounts_password_change_accepts_a_password_re_check() {
     let session = moved_account(&rig, &client, email).await;
     let public = opaque2_public(&rig.app, 1);
     let next = [0x99u8; 32];
-    let (state, request) =
-        opaque2::client_registration_start(&next, email.as_bytes(), 1, &public)
-            .expect("registration start");
+    let (state, request) = opaque2::client_registration_start(&next, email.as_bytes(), 1, &public)
+        .expect("registration start");
     let started = rig
         .authed(
             &client,
@@ -2380,8 +2403,7 @@ async fn a_moved_accounts_password_change_accepts_a_password_re_check() {
         &unb64(started["response"].as_str().expect("response")),
     )
     .expect("registration finish");
-    let (login_state, finalization) =
-        opaque2_reauth(&rig.app, &client, email, &PASSWORD, 1).await;
+    let (login_state, finalization) = opaque2_reauth(&rig.app, &client, email, &PASSWORD, 1).await;
     let changed = rig
         .authed(
             &client,
@@ -2497,10 +2519,7 @@ async fn all_devices_can(rig: &Rig, email: &str) {
 async fn ready_to_move(rig: &Rig, email: &str) -> Fresh {
     register_and_sign_in(&rig.client(), email).await;
     all_devices_can(rig, email).await;
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
     let device = sign_in_fresh(rig, email).await;
     assert!(device.body["moveGrant"].is_string(), "{}", device.body);
     device
@@ -2689,10 +2708,7 @@ async fn only_everyone_moves_an_opaque1_account() {
         let device = sign_in_fresh(&rig, email).await;
         assert!(device.body.get("moveGrant").is_none(), "{value:?}");
     }
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
     assert!(sign_in_fresh(&rig, email).await.body["moveGrant"].is_string());
 }
 
@@ -2702,10 +2718,7 @@ async fn one_old_device_stops_it() {
     let email = "old-device@example.org";
     // It reports no features.
     register_and_sign_in(&rig.client(), email).await;
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
     let device = sign_in_fresh(&rig, email).await;
     assert!(device.body.get("moveGrant").is_none(), "{}", device.body);
     all_devices_can(&rig, email).await;
@@ -2744,7 +2757,10 @@ async fn password_step(rig: &Rig, email: &str) -> (Client, Value, Opened) {
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let body = reply.json();
     assert_eq!(body["status"], "two_factor_required");
-    assert!(body.get("moveGrant").is_none(), "a grant comes with tokens only");
+    assert!(
+        body.get("moveGrant").is_none(),
+        "a grant comes with tokens only"
+    );
     (client, body, opened)
 }
 
@@ -2765,10 +2781,7 @@ async fn ready_with_a_second_step(rig: &Rig, email: &str) {
     register_and_sign_in(&rig.client(), email).await;
     all_devices_can(rig, email).await;
     set_totp(rig, email, true).await;
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
 }
 
 #[tokio::test]
@@ -2831,10 +2844,7 @@ async fn a_session_without_a_grant_cannot_move_it() {
     let client = rig.client();
     register_and_sign_in(&client, email).await;
     all_devices_can(&rig, email).await;
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
     // The older sign-in gives none.
     let (reply, _export_key) = rig
         .sign_in_with_secret(&client, email, &PASSWORD, device_that_can())
@@ -3034,10 +3044,7 @@ async fn other_sessions_stay_signed_in() {
     let other_client = rig.client();
     let other = register_and_sign_in(&other_client, email).await;
     all_devices_can(&rig, email).await;
-    rig.app
-        .api
-        .live
-        .set_strong_sign_in(StrongSignIn::Everyone);
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
     let device = sign_in_fresh(&rig, email).await;
     let stamp = rig
         .app

@@ -623,7 +623,10 @@ async fn a_new_secret_key_with_new_account_keys_works_after_the_move() {
     let router = app
         .router
         .clone()
-        .merge(profile_router(app.api.clone(), FakeProfile::over(&app.store)))
+        .merge(profile_router(
+            app.api.clone(),
+            FakeProfile::over(&app.store),
+        ))
         .merge(rotation_router(app.api.clone(), repo.clone()));
     let rig = Rig {
         app,

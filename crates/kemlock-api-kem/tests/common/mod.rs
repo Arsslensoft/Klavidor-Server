@@ -846,8 +846,8 @@ pub(crate) async fn on_opaque2(app: &App, email: &str, secret: &[u8], epoch: u32
         .crypto
         .opaque2_registration_response_at(epoch, email.as_bytes(), &request)
         .expect("registration response");
-    let (record, export_key) = opaque2::client_registration_finish(state, secret, &response)
-        .expect("registration finish");
+    let (record, export_key) =
+        opaque2::client_registration_finish(state, secret, &response).expect("registration finish");
     let mut user = app.store.user_by_email(email).expect("the account");
     let id = user.id;
     user.opaque_record = Some(record);
@@ -882,8 +882,8 @@ pub(crate) async fn opaque2_reauth(
     epoch: u32,
 ) -> (String, String) {
     let public = opaque2_public(app, epoch);
-    let (state, request) = opaque2::client_login_start(secret, email.as_bytes(), epoch, &public)
-        .expect("login start");
+    let (state, request) =
+        opaque2::client_login_start(secret, email.as_bytes(), epoch, &public).expect("login start");
     let started = client
         .post(
             "/kem/v2/auth/login/start",

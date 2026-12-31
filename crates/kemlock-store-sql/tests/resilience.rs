@@ -195,7 +195,10 @@ async fn opaque_epochs_lifecycle_and_user_counts() {
         1
     );
     assert_eq!(
-        store.emails_in_opaque_epoch(2).await.expect("accounts on 2"),
+        store
+            .emails_in_opaque_epoch(2)
+            .await
+            .expect("accounts on 2"),
         vec![u1.email.as_str().to_owned()]
     );
     assert!(

@@ -1182,8 +1182,14 @@ mod tests {
             epoch: Some(4),
             ..grant.clone()
         };
-        assert_eq!(MoveKeyed::decode(&grant.encode(), false), Some(grant.clone()));
-        assert_eq!(MoveKeyed::decode(&ticket.encode(), true), Some(ticket.clone()));
+        assert_eq!(
+            MoveKeyed::decode(&grant.encode(), false),
+            Some(grant.clone())
+        );
+        assert_eq!(
+            MoveKeyed::decode(&ticket.encode(), true),
+            Some(ticket.clone())
+        );
         // One is never read as the other.
         assert_eq!(MoveKeyed::decode(&grant.encode(), true), None);
         assert_eq!(MoveKeyed::decode(&ticket.encode(), false), None);

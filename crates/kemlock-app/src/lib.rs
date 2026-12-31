@@ -62,6 +62,9 @@ pub mod sso;
 pub mod sync_delta;
 pub mod two_step;
 
+pub use account_move::{
+    AccountMoveRepo, MoveCommit, MoveOutcome, MoveProof, MoveProved, MoveStarted, MoveValue,
+};
 pub use authenticate::{Actor, Authenticate};
 pub use config::AuthConfig;
 pub use confirm_totp::{CheckedTotp, ConfirmTotp};
@@ -81,9 +84,6 @@ pub use session::{Continued, DeviceInfo, Sessions, TokenPair};
 pub use setup_basics::{
     BackupBasics, JoinPolicy, RECORDED_DOMAIN_KEY, ServerBasics, record_domain, save_basics,
     without_env_set,
-};
-pub use account_move::{
-    AccountMoveRepo, MoveCommit, MoveOutcome, MoveProof, MoveProved, MoveStarted, MoveValue,
 };
 pub use sign_in::{
     FinishBothInput, Finished, IdentityProof, MAX_OFFERED_EPOCHS, OpaqueFinishInput,

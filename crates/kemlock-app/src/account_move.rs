@@ -15,7 +15,7 @@ use crate::ports::{
     TwoFactorRepo, UserRepo, Zeroizing,
 };
 use crate::sealed::{
-    Mover, MoveBound, MoveKeyed, MovePending, PURPOSE_MOVE, PURPOSE_MOVE_GRANT,
+    MoveBound, MoveKeyed, MovePending, Mover, PURPOSE_MOVE, PURPOSE_MOVE_GRANT,
     PURPOSE_MOVE_TICKET, account_mark,
 };
 use crate::sign_in::{SignIn, credential_id};

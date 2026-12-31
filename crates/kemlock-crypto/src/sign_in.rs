@@ -127,10 +127,8 @@ mod tests {
 
     #[test]
     fn device_mac_is_hmac_over_the_label_and_the_thumbprint() {
-        let expected = hash::hmac_sha512(
-            &KEY,
-            format!("kemlock/v2/sign-in/device{JKT}").as_bytes(),
-        );
+        let expected =
+            hash::hmac_sha512(&KEY, format!("kemlock/v2/sign-in/device{JKT}").as_bytes());
         assert_eq!(device_mac(&KEY, JKT), expected);
         assert!(verify_device_mac(&KEY, JKT, &expected));
         assert!(!verify_device_mac(&[8; 64], JKT, &expected));

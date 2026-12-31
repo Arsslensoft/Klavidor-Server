@@ -2,9 +2,7 @@ mod fakes;
 
 use fakes::*;
 use kemlock_app::admin::StepUp;
-use kemlock_app::ports::{
-    Clock, PasswordAuth, SecretSeal, TokenSigner, TwoFactorMethod, UserRepo,
-};
+use kemlock_app::ports::{Clock, PasswordAuth, SecretSeal, TokenSigner, TwoFactorMethod, UserRepo};
 use kemlock_app::{
     AppError, DeviceInfo, OpaqueFinishInput, OpaqueStartInput, SecondStepInput, SignedIn, b64url,
 };
@@ -1043,8 +1041,8 @@ async fn a_moved_accounts_step_up_accepts_its_password() {
         .password_start(&admin, &request)
         .await
         .expect("step-up starts");
-    let (mac, _, _) = opaque2::client_login_finish(login, &PASSWORD, &started.response)
-        .expect("login finish");
+    let (mac, _, _) =
+        opaque2::client_login_finish(login, &PASSWORD, &started.response).expect("login finish");
     let issued = step_up
         .password_finish(&admin, &started.login_state, &mac)
         .await

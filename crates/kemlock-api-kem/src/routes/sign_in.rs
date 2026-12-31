@@ -192,8 +192,13 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             identity,
             move_grant,
         } = finished?;
-        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), move_grant, proof.ip)
-            .await
+        api.answer_sign_in(
+            signed_in,
+            Some(identity_dto(&identity)),
+            move_grant,
+            proof.ip,
+        )
+        .await
     }
 
     /// Spends a grant or a ticket of a move: its first use, whatever becomes of it.
@@ -215,8 +220,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let request: MoveStartRequest = body.json()?;
         guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
         let grant = decode("grant", &request.grant)?;
-        let registration =
-            decode_exact("request", &request.request, REGISTRATION_REQUEST_LEN)?;
+        let registration = decode_exact("request", &request.request, REGISTRATION_REQUEST_LEN)?;
         let user = authed.actor.user;
         api.settled(user).await?;
         let opened = api.sign_in().open_move_grant(&grant, user, &authed.jkt)?;
@@ -250,18 +254,12 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 WRAPPED_ROOT_KEY_LEN,
             )?,
             key_version: request.key_version,
-            login_request: decode_exact(
-                "loginRequest",
-                &request.login_request,
-                LOGIN_REQUEST_LEN,
-            )?,
+            login_request: decode_exact("loginRequest", &request.login_request, LOGIN_REQUEST_LEN)?,
             record_mac: decode_exact("recordMac", &request.record_mac, PROOF_LEN)?,
         };
         let user = authed.actor.user;
         api.settled(user).await?;
-        let opened = api
-            .sign_in()
-            .open_move_ticket(&ticket, user, &authed.jkt)?;
+        let opened = api.sign_in().open_move_ticket(&ticket, user, &authed.jkt)?;
         api.spend_move(&ticket)?;
         let proved = api
             .sign_in()

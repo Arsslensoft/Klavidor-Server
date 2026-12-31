@@ -576,16 +576,14 @@ impl SqlStore {
             } else {
                 (record, None)
             };
-            row.opaque_record = Set(self.columns().seal_optional(
-                Sealed::OpaqueRecord,
-                user.0,
-                v1,
-            )?);
-            row.opaque2_record = Set(self.columns().seal_optional(
-                Sealed::Opaque2Record,
-                user.0,
-                v2,
-            )?);
+            row.opaque_record =
+                Set(self
+                    .columns()
+                    .seal_optional(Sealed::OpaqueRecord, user.0, v1)?);
+            row.opaque2_record =
+                Set(self
+                    .columns()
+                    .seal_optional(Sealed::Opaque2Record, user.0, v2)?);
             row.kdf_memory_kib = Set(i64::from(records.kdf.memory_kib));
             row.kdf_iterations = Set(i64::from(records.kdf.iterations));
             row.kdf_parallelism = Set(i64::from(records.kdf.parallelism));
