@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::{
-    b64, chain,
+    b64, chain, device_key,
     error::Error,
     ids,
     session::{self, FIRST_KEY_VERSION, SealedItemRef, Session},
@@ -33,6 +33,7 @@ use crate::{
 const ACCOUNT_KEYS: &str = include_str!("../../../test-vectors/account-keys.json");
 const ARGON2ID: &str = include_str!("../../../test-vectors/argon2id.json");
 const BUNDLE: &str = include_str!("../../../test-vectors/bundle.json");
+const DEVICE_PROOF: &str = include_str!("../../../test-vectors/device-proof.json");
 const KEM1: &str = include_str!("../../../test-vectors/kem1.json");
 const KX1: &str = include_str!("../../../test-vectors/kx1.json");
 const PASSWORD_WRAP: &str = include_str!("../../../test-vectors/password-wrap.json");
@@ -5857,5 +5858,47 @@ fn a_move_whose_trial_fails_gives_nothing_to_commit() {
         run.session
             .account_move_trial(run.handle, &response)
             .is_err()
+    );
+}
+
+#[wasm_bindgen_test]
+fn the_second_device_key_signs_what_the_vectors_name() {
+    use kemlock_crypto::device_proof::{self, Purpose};
+
+    for case in cases(DEVICE_PROOF) {
+        let seed = bytes(&case, "mldsa_seed");
+        let public = device_key::public_key(seed.clone()).expect("public key");
+        assert_eq!(public, bytes(&case, "public_key"));
+        assert_eq!(device_key::key_hash(&public), bytes(&case, "key_hash"));
+
+        let purpose = u8::try_from(number(&case, "purpose")).expect("a purpose");
+        let signature =
+            device_key::sign(seed, purpose, text(&case, "proof"), &bytes(&case, "subject"))
+                .expect("sign");
+        let expected = match purpose {
+            1 => Purpose::SignIn,
+            2 => Purpose::Refresh,
+            3 => Purpose::DeviceKeySignIn,
+            _ => Purpose::Approval,
+        };
+        for signed in [signature, bytes(&case, "signature")] {
+            device_proof::verify(
+                &public,
+                expected,
+                text(&case, "proof"),
+                &bytes(&case, "subject"),
+                &signed,
+            )
+            .expect("verifies");
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn a_second_key_takes_only_a_seed_and_a_known_purpose() {
+    assert_eq!(device_key::public_key(vec![1; 31]), Err(Error::Invalid));
+    assert_eq!(
+        device_key::sign(vec![1; 32], 5, "a.b.c", b"s"),
+        Err(Error::Invalid)
     );
 }
