@@ -7,14 +7,15 @@
 //! `tests/openapi.rs` checks that every routed path is in the merged document.
 
 use crate::dto::{
-    BundleAtDto, ClearSignedWritesRequest, ConfigResponse, EmailRequest, ItemDto,
+    BundleAtDto, ClearSignedWritesRequest, ConfigResponse, EmailRequest, IdentityDto, ItemDto,
     ItemWriteAnswerDto, ItemWriteDto, KdfDto, MethodsResponse, Opaque2LoginFinishRequest,
     Opaque2LoginStartRequest, Opaque2LoginStartResponse, Opaque2RegisterFinishRequest,
     Opaque2RegisterStartRequest, Opaque2RegisterStartResponse, OpaqueFinishRequest,
     OpaqueStartRequest, OpaqueStartResponse, PreloginResponse, RecoveryCodeRequest,
     RecoveryCodeResponse, RefreshRequest, RegisterFinishRequest, RegisterFinishResponse,
-    RegisterStartRequest, RegisterStartResponse, ServerBasicsDto, SetupFinishRequest,
-    SetupVerifyRequest, SetupVerifyResponse, SignInResponse, SignedWritesDto, SsoOffer, SyncBody,
+    RegisterStartRequest, RegisterStartResponse, ServerBasicsDto, ServerKeyDto, SetupFinishRequest,
+    SetupVerifyRequest, SetupVerifyResponse, SignInAnswerDto, SignInAttemptDto, SignInFinishRequest,
+    SignInResponse, SignInStartRequest, SignInStartResponse, SignedWritesDto, SsoOffer, SyncBody,
     SyncResponse, TagOutcomeDto, TaggedBatchRequest, TaggedBatchResponse, TaggedBatchWriteDto,
     TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest,
 };
@@ -394,6 +395,34 @@ fn doc_opaque2_login_start() {}
 fn doc_opaque2_login_finish() {}
 
 #[utoipa::path(
+    post, path = "/kem/v2/auth/sign-in/start", tag = "auth",
+    params(("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key")),
+    request_body = SignInStartRequest,
+    responses(
+        (status = 200, description = "An answer to every exchange asked for, and one sealed login state", body = SignInStartResponse),
+        (status = 409, description = "`sign-in-keys-changed`: the epochs asked about aren't the ones offered; ask prelogin again", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_sign_in_start() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/auth/sign-in/finish", tag = "auth",
+    params(("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key")),
+    request_body = SignInFinishRequest,
+    responses(
+        (status = 200, description = "Signed in, or a second step is needed; `identity` proves the server", body = SignInResponse),
+        (status = 401, description = "Wrong password, device MAC or protocol, or a DPoP error", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries for the account: wait Retry-After seconds, then begin again at `sign-in/start`. The login state sent is used up", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_sign_in_finish() {}
+
+#[utoipa::path(
     post, path = "/kem/v1/auth/two-factor", tag = "auth",
     params(("DPoP" = String, Header, description = "A DPoP proof signed by the key that passed the password")),
     request_body = TwoFactorRequest,
@@ -610,6 +639,7 @@ fn doc_live() {}
         doc_config, doc_openapi, doc_webauthn_page, doc_webauthn_script, doc_webauthn_style, doc_setup_verify, doc_setup_finish, doc_prelogin, doc_methods,
         doc_register_start, doc_register_finish, doc_confirm_email_page, doc_confirm_email, doc_resend_confirm_email, doc_opaque_start, doc_opaque_finish,
         doc_opaque2_register_start, doc_opaque2_register_finish, doc_opaque2_login_start, doc_opaque2_login_finish,
+        doc_sign_in_start, doc_sign_in_finish,
         doc_two_factor, doc_token, doc_totp_enrol, doc_totp_confirm, doc_recovery_code,
         doc_put_item, doc_batch, doc_read_signed_writes, doc_signed_writes, doc_clear_signed_writes, doc_bundle_at, doc_sync, doc_sync_post, doc_live
     ),
@@ -620,7 +650,9 @@ fn doc_live() {}
         RegisterFinishRequest, RegisterFinishResponse, OpaqueStartRequest, OpaqueStartResponse,
         OpaqueFinishRequest, Opaque2RegisterStartRequest, Opaque2RegisterStartResponse,
         Opaque2RegisterFinishRequest, Opaque2LoginStartRequest, Opaque2LoginStartResponse,
-        Opaque2LoginFinishRequest, SignInResponse, TokenResponse, TwoFactorRequest, RefreshRequest,
+        Opaque2LoginFinishRequest, SignInStartRequest, SignInAttemptDto, SignInStartResponse,
+        SignInAnswerDto, SignInFinishRequest, IdentityDto, ServerKeyDto, SignInResponse,
+        TokenResponse, TwoFactorRequest, RefreshRequest,
         TotpEnrolResponse, TotpConfirmRequest, RecoveryCodeRequest, RecoveryCodeResponse, ItemDto,
         ItemWriteDto, ItemWriteAnswerDto, TaggedBatchWriteDto, TaggedBatchRequest, TagOutcomeDto,
         TaggedBatchResponse, SyncBody, SyncResponse, BundleAtDto, ClearSignedWritesRequest, SignedWritesDto

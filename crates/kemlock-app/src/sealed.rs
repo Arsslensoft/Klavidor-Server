@@ -15,6 +15,9 @@ use uuid::Uuid;
 pub const PURPOSE_LOGIN: &str = "opaque-login";
 /// `SecretSeal` purpose of the `opaque2` PQ-KEM AKE login state.
 pub const PURPOSE_LOGIN_V2: &str = "opaque2-login";
+/// `SecretSeal` purpose of the login state of a sign-in with either protocol: no other finish and
+/// no re-check opens it.
+pub const PURPOSE_SIGN_IN_BOTH: &str = "sign-in-both";
 /// `SecretSeal` purpose of the two-step challenge.
 pub const PURPOSE_CHALLENGE: &str = "two-factor-challenge";
 /// `SecretSeal` purpose of a stored TOTP secret.
@@ -224,6 +227,98 @@ impl LoginState {
             account,
             opaque,
         })
+    }
+}
+
+/// The most parts a [`BothState`] holds: one `opaque1` and one for each of 8 offered epochs.
+const MAX_PARTS: usize = 9;
+
+/// One exchange of a [`BothState`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BothPart {
+    pub(crate) protocol: u8,
+    /// The `opaque2` epoch; 0 for `opaque1`, whose changes show in the account mark.
+    pub(crate) epoch: u32,
+    pub(crate) state: Zeroizing<Vec<u8>>,
+}
+
+/// The server's half of a sign-in with either protocol between `start` and `finish`
+/// (docs/opaque2-pq-spec.md 4.5).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BothState {
+    pub(crate) expires_at: i64,
+    pub(crate) credential_id: String,
+    pub(crate) jkt: String,
+    /// [`account_mark`] of the account, [`NO_ACCOUNT_MARK`] with no account or no record.
+    pub(crate) account: [u8; 32],
+    pub(crate) parts: Vec<BothPart>,
+}
+
+impl BothState {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        // The capacity is for every part, so the buffer doesn't move and leave copies behind.
+        let size = 128
+            + self.credential_id.len()
+            + self.jkt.len()
+            + self
+                .parts
+                .iter()
+                .map(|part| 9 + part.state.len())
+                .sum::<usize>();
+        let mut w = Writer(Vec::with_capacity(size));
+        w.u8(1);
+        w.u64(self.expires_at.max(0) as u64);
+        w.lp(self.credential_id.as_bytes());
+        w.lp(self.jkt.as_bytes());
+        w.raw(&self.account);
+        // At most [`MAX_PARTS`].
+        w.u8(self.parts.len() as u8);
+        for part in &self.parts {
+            w.u8(part.protocol);
+            w.u32(part.epoch);
+            w.lp(&part.state);
+        }
+        Zeroizing::new(w.0)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        if r.u8()? != 1 {
+            return None;
+        }
+        let expires_at = i64::try_from(r.u64()?).ok()?;
+        let credential_id = String::from_utf8(r.lp()?.to_vec()).ok()?;
+        let jkt = String::from_utf8(r.lp()?.to_vec()).ok()?;
+        let account = r.take(32)?.try_into().ok()?;
+        let count = usize::from(r.u8()?);
+        if count == 0 || count > MAX_PARTS {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let protocol = r.u8()?;
+            let epoch = r.u32()?;
+            let state = Zeroizing::new(r.lp()?.to_vec());
+            parts.push(BothPart {
+                protocol,
+                epoch,
+                state,
+            });
+        }
+        r.done().then_some(BothState {
+            expires_at,
+            credential_id,
+            jkt,
+            account,
+            parts,
+        })
+    }
+
+    /// The exchange of `protocol`, under `epoch` for `opaque2`.
+    pub(crate) fn part(&self, protocol: u8, epoch: Option<u32>) -> Option<&BothPart> {
+        self.parts
+            .iter()
+            .find(|part| part.protocol == protocol && part.epoch == epoch.unwrap_or(0))
     }
 }
 
@@ -598,6 +693,37 @@ mod tests {
         assert_eq!(LoginState::decode(&bytes), Some(s));
         bytes.push(0);
         assert_eq!(LoginState::decode(&bytes), None);
+    }
+
+    #[test]
+    fn the_state_of_a_sign_in_with_either_protocol_round_trips() {
+        let state = BothState {
+            expires_at: 1_700_000_000,
+            credential_id: "a@b.co".into(),
+            jkt: "thumbprint".into(),
+            account: [7; 32],
+            parts: vec![
+                BothPart {
+                    protocol: 1,
+                    epoch: 0,
+                    state: Zeroizing::new(vec![1, 2, 3]),
+                },
+                BothPart {
+                    protocol: 2,
+                    epoch: 4,
+                    state: Zeroizing::new(vec![5; 129]),
+                },
+            ],
+        };
+        let mut bytes = state.encode();
+        let read = BothState::decode(&bytes).expect("reads");
+        assert!(read.part(1, None).is_some());
+        assert!(read.part(2, Some(4)).is_some());
+        assert!(read.part(2, Some(5)).is_none());
+        assert!(read.part(2, None).is_none());
+        assert_eq!(read, state);
+        bytes.push(0);
+        assert_eq!(BothState::decode(&bytes), None);
     }
 
     #[test]

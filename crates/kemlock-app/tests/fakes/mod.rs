@@ -52,6 +52,8 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The account lookups made since they were last taken, to compare the work of two requests.
+    account_reads: Vec<&'static str>,
     /// The running writes to accounts' keys that are marked.
     key_writes: HashSet<(UserId, String)>,
     restore_mark: Option<ServerId>,
@@ -138,6 +140,11 @@ impl FakeStore {
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().expect("the store lock isn't poisoned")
+    }
+
+    /// The account lookups since this was last asked.
+    pub(crate) fn take_reads(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.lock().account_reads)
     }
 
     /// The devices an SSO sign-in started that a second step finished.
@@ -460,6 +467,7 @@ impl UserRepo for FakeStore {
     }
 
     async fn by_email(&self, email: &kemlock_domain::Email) -> Result<Option<User>, StoreError> {
+        self.lock().account_reads.push("by_email");
         Ok(self
             .lock()
             .users
@@ -622,6 +630,7 @@ impl UserRepo for FakeStore {
     }
 
     async fn resilience(&self, id: UserId) -> Result<kemlock_domain::UserResilience, StoreError> {
+        self.lock().account_reads.push("resilience");
         Ok(self.lock().resilience.get(&id).copied().unwrap_or_default())
     }
 
@@ -1380,6 +1389,9 @@ struct FakePasswordInner {
     epochs2: Epoch2Map,
     sig2_signing: Arc<kemlock_crypto::sig2::SigningKey>,
     sig2_public: Vec<u8>,
+    /// The login exchanges answered since they were last taken, as `(protocol, epoch)`: each is
+    /// one OPRF evaluation and, for `opaque2`, its KEM operations.
+    logins: Vec<(u8, u32)>,
 }
 
 #[derive(Clone)]
@@ -1411,7 +1423,13 @@ impl FakePassword {
             epochs2: map2,
             sig2_signing: Arc::new(sig2_signing),
             sig2_public,
+            logins: Vec::new(),
         })))
+    }
+
+    /// The login exchanges since this was last asked.
+    pub(crate) fn take_logins(&self) -> Vec<(u8, u32)> {
+        std::mem::take(&mut self.0.lock().expect("the password lock").logins)
     }
 
     pub(crate) fn rotate_epoch(&self) -> u32 {
@@ -1510,13 +1528,26 @@ impl PasswordAuth for FakePassword {
         record: Option<&[u8]>,
         request: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.0
+            .lock()
+            .expect("the password lock")
+            .logins
+            .push((1, epoch));
         self.server_at(epoch)?
             .login_start(credential_id, record, request)
             .map_err(|_| CryptoError::Invalid)
     }
 
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
+        let key = OpaqueServer::login_finish(state, finalization)
+            .map_err(|_| CryptoError::Invalid)?;
+        <[u8; 64]>::try_from(key.as_slice())
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::Invalid)
     }
 
     fn server_sig2_public(&self) -> Option<Vec<u8>> {
@@ -1582,6 +1613,11 @@ impl PasswordAuth for FakePassword {
         record: Option<&[u8]>,
         request: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.0
+            .lock()
+            .expect("the password lock")
+            .logins
+            .push((2, epoch));
         self.server2_at(epoch)?
             .login_start(credential_id, record, request)
             .map_err(|_| CryptoError::Invalid)
@@ -1591,9 +1627,9 @@ impl PasswordAuth for FakePassword {
         &self,
         state: &[u8],
         client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         kemlock_crypto::opaque2::Opaque2ServerSetup::login_finish(state, client_mac)
-            .map(|k| k.to_vec())
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::Invalid)
     }
 }

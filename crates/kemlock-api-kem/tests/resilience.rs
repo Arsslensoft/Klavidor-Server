@@ -21,7 +21,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use common::fakes::profile::FakeProfile;
 use common::{
-    App, Client, PASSWORD, Reply, Req, Session, b64, register_and_sign_in, test_device, unb64,
+    App, Client, PASSWORD, Reply, Req, Session, b64, on_opaque2, register_and_sign_in, test_device,
+    unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
@@ -32,9 +33,10 @@ use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::register::WRAPPED_ROOT_KEY_LEN;
 use kemlock_crypto::keys::RootKey;
-use kemlock_crypto::{kx1, opaque2};
 use kemlock_crypto::password_wrap::{auth_secret_v2, open_v2, seal_v2};
+use kemlock_crypto::sign_in::{device_mac, identity_mac};
 use kemlock_crypto::sk1::ClientSecretKey;
+use kemlock_crypto::{kx1, opaque2};
 use kemlock_domain::{
     Email, EmailChange, KdfParams, Passkey, PasskeyId, PrfWrap, RecoveryKit, User, UserId,
     UserResilience,
@@ -1526,7 +1528,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         .await;
     assert_eq!(l_start.status, StatusCode::OK, "{:?}", l_start.json());
     let lsj = l_start.json();
-    let (client_mac, _session_key, export_key_login) = opaque2::client_login_finish(
+    let (client_mac, session_key, export_key_login) = opaque2::client_login_finish(
         login_state,
         &auth_sec,
         &unb64(lsj["response"].as_str().unwrap()),
@@ -1541,6 +1543,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
                     "email": email,
                     "loginStateToken": lsj["loginStateToken"],
                     "clientMac": b64(&client_mac),
+                    "deviceMac": b64(&device_mac(&session_key, &client.key.thumbprint())),
                     "device": test_device(),
                 })),
                 peer: Some(next_peer()),
@@ -1549,6 +1552,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         )
         .await;
     assert_eq!(l_fin.status, StatusCode::OK, "{:?}", l_fin.json());
+    assert_identity(&l_fin.json()["identity"], 2, &session_key);
     let pq_session = Session::from_tokens(&l_fin.json()["tokens"]);
     let recovered = open_v3(
         &PASSWORD,
@@ -1691,7 +1695,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         "root key / vault items did not need re-encryption"
     );
 
-    // 8. Rotate epoch (1 -> 2): existing `opaque2` user logs in on epoch 1, sees `rekeyOpaqueEpoch = 2`,
+    // 8. Rotate epoch (1 -> 2): existing `opaque2` user logs in on epoch 1, is not told to re-key,
     //    and migrates online via `/kem/v1/account/opaque-epoch/{start,finish}`!
     let epoch2 = rig.app.crypto.password.rotate_epoch();
     assert_eq!(epoch2, 2);
@@ -1709,7 +1713,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         )
         .await
         .json();
-    let (mac_old, _, _) = opaque2::client_login_finish(
+    let (mac_old, key_old, _) = opaque2::client_login_finish(
         ls_old,
         &auth_sec,
         &unb64(s_old["response"].as_str().unwrap()),
@@ -1724,6 +1728,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
                     "email": email,
                     "loginStateToken": s_old["loginStateToken"],
                     "clientMac": b64(&mac_old),
+                    "deviceMac": b64(&device_mac(&key_old, &client.key.thumbprint())),
                     "device": test_device(),
                 })),
                 peer: Some(next_peer()),
@@ -1732,7 +1737,10 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         )
         .await
         .json();
-    assert_eq!(f_old["rekeyOpaqueEpoch"], 2);
+    assert!(
+        f_old.get("rekeyOpaqueEpoch").is_none(),
+        "only an opaque1 account is re-keyed this way"
+    );
     let sess_ep1 = Session::from_tokens(&f_old["tokens"]);
 
     let (pk2_bytes, sig2_bytes, _) = rig.app.crypto.opaque2_server_key(2).unwrap();
@@ -1806,40 +1814,12 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     assert_eq!(rk_fin.json()["epoch"], 2);
 }
 
-/// Puts the account of `email` on `opaque2` under `epoch`, as one made on it, with `secret` as its
-/// password input. Answers the record's export key.
-async fn on_opaque2(rig: &Rig, email: &str, secret: &[u8; 32], epoch: u32) -> Vec<u8> {
-    let (public, _, _) = rig
-        .app
-        .crypto
-        .opaque2_server_key(epoch)
-        .expect("the epoch's key");
-    let public = kx1::PublicKey::from_bytes(&public).expect("a kx1 key");
-    let (state, request) =
-        opaque2::client_registration_start(secret, email.as_bytes(), epoch, &public)
-            .expect("registration start");
-    let response = rig
-        .app
-        .crypto
-        .opaque2_registration_response_at(epoch, email.as_bytes(), &request)
-        .expect("registration response");
-    let (record, export_key) = opaque2::client_registration_finish(state, secret, &response)
-        .expect("registration finish");
-    let mut user = rig.app.store.user_by_email(email).expect("the account");
-    let id = user.id;
-    user.opaque_record = Some(record);
-    rig.app.store.put_user(user);
-    let mut resilience = UserRepo::resilience(&rig.app.store, id)
-        .await
-        .expect("resilience");
-    resilience.auth_protocol_version = 2;
-    resilience.opaque_epoch = epoch;
-    rig.app
-        .store
-        .set_resilience(id, resilience)
-        .await
-        .expect("stored");
-    export_key.to_vec()
+/// The `identity` of a sign-in's answer proves the server to a client holding `session_key`.
+fn assert_identity(identity: &Value, protocol: u8, session_key: &[u8; 64]) {
+    let public = unb64(identity["publicKey"].as_str().expect("publicKey"));
+    assert_eq!(public.len(), 2624);
+    let expected = identity_mac(protocol, session_key, &public).expect("identity mac");
+    assert_eq!(unb64(identity["mac"].as_str().expect("mac")), expected);
 }
 
 /// A request with no session, from an address of its own.
@@ -1864,7 +1844,7 @@ async fn the_older_start_endpoint_answers_another_epoch_with_the_stand_in() {
     let client = rig.client();
     register_and_sign_in(&client, "v1@example.org").await;
     register_and_sign_in(&client, "v2@example.org").await;
-    on_opaque2(&rig, "v2@example.org", &PASSWORD, 1).await;
+    on_opaque2(&rig.app, "v2@example.org", &PASSWORD, 1).await;
     let active = rig.app.crypto.password.rotate_epoch();
 
     // `opaque2`, asked under the active epoch for an account that is on the older one.

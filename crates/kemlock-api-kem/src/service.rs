@@ -123,6 +123,14 @@ where
             post(A::<S, P, K>::handle_opaque2_login_finish),
         )
         .route(
+            "/kem/v2/auth/sign-in/start",
+            post(A::<S, P, K>::handle_sign_in_start),
+        )
+        .route(
+            "/kem/v2/auth/sign-in/finish",
+            post(A::<S, P, K>::handle_sign_in_finish),
+        )
+        .route(
             "/kem/v1/auth/two-factor",
             post(A::<S, P, K>::handle_two_factor),
         )

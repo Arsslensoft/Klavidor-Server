@@ -1197,7 +1197,11 @@ pub trait PasswordAuth: Send + Sync {
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError>;
     /// Sign-in, last message: the client's `CredentialFinalization` in; the 64-byte session key
     /// out when the password was right.
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError>;
 
     /// Currently active OPRF epoch for new OPAQUE registrations (`1` on single-epoch setups).
     fn active_epoch(&self) -> u32 {
@@ -1290,7 +1294,7 @@ pub trait PasswordAuth: Send + Sync {
         &self,
         _state: &[u8],
         _client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         Err(CryptoError::Invalid)
     }
 }

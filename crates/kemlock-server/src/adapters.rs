@@ -343,8 +343,17 @@ impl PasswordAuth for ServerCrypto {
             .map_err(|_| CryptoError::Invalid)
     }
 
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
+        let key = Zeroizing::new(
+            OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)?,
+        );
+        <[u8; 64]>::try_from(key.as_slice())
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::Invalid)
     }
 
     fn server_sig2_public(&self) -> Option<Vec<u8>> {
@@ -422,9 +431,9 @@ impl PasswordAuth for ServerCrypto {
         &self,
         state: &[u8],
         client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         Opaque2ServerSetup::login_finish(state, client_mac)
-            .map(|k| k.to_vec())
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::Invalid)
     }
 }
@@ -532,6 +541,6 @@ mod tests {
         let server_key = c
             .login_finish(&server_state, &finalization)
             .expect("finished");
-        assert_eq!(server_key, *client_key);
+        assert_eq!(server_key.as_slice(), client_key.as_slice());
     }
 }
