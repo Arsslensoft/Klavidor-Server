@@ -2,6 +2,7 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NO_DEFINITIONS } from '@/api/customFields';
+import { ApiError } from '@/api/errors';
 import { renderWithIntl } from '@/test/render';
 import type { VaultItem } from './vault';
 
@@ -16,6 +17,7 @@ const state = vi.hoisted(() => ({
   save: vi.fn(),
   navigate: vi.fn(),
   held: false,
+  all: [] as VaultItem[],
   may: vi.fn(),
 }));
 
@@ -30,7 +32,7 @@ vi.mock('./convertRule', () => ({
 vi.mock('./hooks', () => ({
   useHidesSecrets: () => () => false,
   itemFiles: {},
-  useVault: () => ({ active: [], all: [] }),
+  useVault: () => ({ active: [], all: state.all }),
   useCanWrite: () => () => true,
   useCustomFieldDefinitions: () => NO_DEFINITIONS,
   useVaultItem: () => ({ item: state.item, isLoading: false }),
@@ -76,6 +78,7 @@ const NOTICE = 'Check what was filled in. Saving moves the original to the Trash
 beforeEach(() => {
   for (const fn of [state.convert, state.save, state.navigate, state.may]) fn.mockReset();
   state.held = false;
+  state.all = [];
   state.may.mockResolvedValue(true);
   state.convert.mockImplementation(async ({ request }: { request: { id: string; kind: string; source: VaultItem } }) => ({
     created: { ...request.source, id: NEW_ID, kind: request.kind, revision: 1 },
@@ -169,6 +172,38 @@ describe('Change type', () => {
     await waitFor(() => expect(state.convert).toHaveBeenCalledTimes(2));
     const [{ request }] = state.convert.mock.calls[1] as [{ request: Record<string, unknown> }];
     expect(request).toMatchObject({ source: { revision: 5 }, fields: { codes: [{ code: 'z9y8x-w7v6u', used: false }] } });
+  });
+
+  it('keeps what was typed when another item of the change was written meanwhile', async () => {
+    state.convert.mockRejectedValueOnce(
+      new ApiError(409, { type: 'urn:kemlock:problem:stale-revision', title: 'stale', status: 409 }),
+    );
+    renderWithIntl(<NewItem />);
+    await screen.findByText(NOTICE);
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('textbox', { name: /service/i }), ' work');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('Another app changed this item first. It has been reloaded: look it over and save again.'),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(state.convert).toHaveBeenCalledTimes(2));
+    const [{ request }] = state.convert.mock.calls[1] as [{ request: Record<string, unknown> }];
+    expect(request).toMatchObject({ fields: { serviceName: 'GitHub work' } });
+  });
+
+  it('says nothing of a change once the new item of an earlier try is there', async () => {
+    state.convert.mockImplementationOnce(async ({ request }: { request: { id: string } }) => {
+      state.item = source({ ...CODES, trashedAt: '2026-12-31T00:00:00Z' }, { revision: 5 });
+      state.all = [source(CODES, { id: request.id, kind: 'backup-codes', revision: 1 })];
+      throw new Error('offline');
+    });
+    renderWithIntl(<NewItem />);
+    await screen.findByText(NOTICE);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+    expect(screen.queryByRole('button', { name: 'Reload latest' })).not.toBeInTheDocument();
   });
 
   it('offers no form for an item in the Trash, though the address can be typed', () => {

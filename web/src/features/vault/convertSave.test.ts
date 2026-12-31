@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { ApiError } from '@/api/errors';
 import type { BatchRequest, ItemDto } from '@/api/types';
 import { crypto, resetFakeCrypto } from '@/test/fake-crypto';
 import { type ConvertDeps, type ConvertRequest, ConvertSaveError, applyConversion, undoConversion } from './convertSave';
@@ -135,6 +136,82 @@ describe('applyConversion', () => {
     await expect(failed).rejects.toMatchObject({ reason: 'both-exist' });
     expect(data(NEW_ID)).toBeDefined();
     expect(data(source.id)?.['trashedAt']).toBeUndefined();
+  });
+});
+
+describe('a try after one whose answer was lost', () => {
+  const login = async () => {
+    const harness = setup();
+    const { deps, add, store } = harness;
+    const source = await add('login', { name: 'Old', username: 'made-up' });
+    const code = await add('otp', { name: 'Code', linkedLoginId: source.id });
+    const other = await add('login', { name: 'Other', accountId: source.id });
+    const earlier = new Map<string, ItemData>();
+    const before = new Map(store.items);
+    const first = request(store.items.get(source.id)!, 'card', {
+      links: [code.id, other.id],
+      earlier,
+      fields: { id: NEW_ID, name: 'New', brand: 'first' },
+    });
+    await applyConversion(deps, first);
+    return { ...harness, first, before, source, code, other };
+  };
+
+  it('writes over the new item what the form holds now, and gives all of it back on undo', async () => {
+    const { deps, data, batches, first, source, code, other } = await login();
+    const written = batches.length;
+    const { created, undo } = await applyConversion(deps, { ...first, fields: { id: NEW_ID, name: 'Edited' } });
+    expect(created.data).toMatchObject({ name: 'Edited' });
+    expect(data(NEW_ID)?.['name']).toBe('Edited');
+    expect(data(NEW_ID)?.['brand']).toBeUndefined();
+    expect(batches).toHaveLength(written);
+
+    await undoConversion(deps, undo);
+    expect(data(NEW_ID)).toBeUndefined();
+    expect(data(source.id)?.['trashedAt']).toBeUndefined();
+    expect(data(code.id)?.['linkedLoginId']).toBe(source.id);
+    expect(data(other.id)?.['accountId']).toBe(source.id);
+    expect(data(other.id)?.['links'] ?? []).toEqual([]);
+  });
+
+  it('does the same when the server says the id is taken before the vault has the item', async () => {
+    const { deps, data, store, vault, first, before, source } = await login();
+    const written = new Map(store.items);
+    const read = (items: typeof written) => {
+      store.items.clear();
+      for (const [id, item] of items) store.items.set(id, item);
+    };
+    read(before);
+    const putBatch = vault.api.putBatch;
+    vault.api.putBatch = async () => {
+      vault.api.putBatch = putBatch;
+      throw new ApiError(409, { type: 'urn:kemlock:problem:stale-revision', title: 'taken', status: 409 });
+    };
+    deps.refresh = async () => {
+      read(written);
+      return true;
+    };
+    await applyConversion(deps, { ...first, fields: { id: NEW_ID, name: 'Edited' } });
+    expect(data(NEW_ID)?.['name']).toBe('Edited');
+    expect(data(source.id)?.['trashedAt']).toBe(NOW.toISOString());
+  });
+
+  it('finishes a change that stopped after the new item was saved', async () => {
+    const { deps, add, fail, data, store } = setup();
+    const big = 'x'.repeat(3_000_000);
+    const source = await add('note', { name: 'Old', text: big });
+    const other = await add('login', { name: 'Other', links: [{ id: source.id }] });
+    const asked = request(store.items.get(source.id)!, 'note', {
+      fields: { id: NEW_ID, text: big },
+      links: [other.id],
+      earlier: new Map(),
+    });
+    fail.batch = true;
+    await expect(applyConversion(deps, asked)).rejects.toMatchObject({ reason: 'both-exist' });
+    fail.batch = false;
+    await applyConversion(deps, asked);
+    expect(data(source.id)?.['trashedAt']).toBe(NOW.toISOString());
+    expect(data(other.id)?.['links']).toEqual([{ id: NEW_ID }]);
   });
 });
 

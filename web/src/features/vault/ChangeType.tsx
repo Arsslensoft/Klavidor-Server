@@ -25,12 +25,18 @@ import { type FormResult, saveWithExtras } from './saveFlow';
 import { hasSecrets } from './secrets';
 import { TWIN_MESSAGES, twinOf } from './twins';
 import { useItemFormEnv } from './useItemFormEnv';
-import { type VaultItem, itemName, vaultStore } from './vault';
+import { type ItemData, type VaultItem, itemName, vaultStore } from './vault';
 
 interface Draft {
   /** The item as the form was filled from it. */
   source: VaultItem;
   converted: Converted;
+}
+
+/** Whether the item the form was filled from has another revision now. */
+function changedMeanwhile(source: VaultItem): boolean {
+  const now = vaultStore.items.get(source.id);
+  return now !== undefined && now.revision !== source.revision;
 }
 
 export function ChangeType({ sourceId, to }: { sourceId: string; to: string | undefined }) {
@@ -49,6 +55,8 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
   const stillHere = useStillHere();
   /** The id the new item is made under, the same for every try. */
   const [newId] = useState(() => globalThis.crypto.randomUUID());
+  /** What each item held before a try set out to write it (convertSave.ts). */
+  const [earlier] = useState(() => new Map<string, ItemData>());
   const [draft, setDraft] = useState<Draft>();
   const [unreadable, setUnreadable] = useState(false);
   const [pending, setPending] = useState(false);
@@ -139,8 +147,10 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
   const kind = converted.kind;
   if (!isEditable(kind)) return null;
   const has = (notice: Converted['notices'][number]) => converted.notices.includes(notice);
-  // Changed or deleted elsewhere since the form was filled: what it holds may be out of date.
-  const stale = !pending && !saved && (item === undefined || item.revision !== source.revision);
+  // Changed or deleted elsewhere since the form was filled: what it holds may be out of date. Not so
+  // once the new item is there: the change was this form's own, from a try whose answer was lost.
+  const landed = all.some((other) => other.id === newId);
+  const stale = !pending && !saved && !landed && (item === undefined || item.revision !== source.revision);
 
   async function submit(result: FormResult) {
     if (busy.current) return;
@@ -165,7 +175,7 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
       }
       const { created, undo } = await convert.mutateAsync({
         writable: canWrite,
-        request: { source, id: newId, kind, fields, links: result.links, filesStay: has('filesStay') },
+        request: { source, id: newId, kind, fields, links: result.links, filesStay: has('filesStay'), earlier },
       });
       let revision = created.revision;
       if (result.uploads.length > 0) {
@@ -200,10 +210,14 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
     } catch (caught) {
       if (caught instanceof ConvertSaveError && caught.reason === 'both-exist' && caught.created) {
         setStopped({ message: 'convert.bothExist', id: caught.created.id });
-      } else if (caught instanceof ConvertSaveError || isApiError(caught, 'stale-revision')) {
+      } else if (caught instanceof ConvertSaveError || changedMeanwhile(source)) {
         // Someone changed it: the form is filled from it again, so that a second press saves nothing old.
+        earlier.clear();
         setError({ id: 'convert.refilled' });
         setDraft(undefined);
+      } else if (isApiError(caught, 'stale-revision')) {
+        // Another item of the change was written meanwhile: what was typed stays, for a second press.
+        setError({ id: 'error.stale' });
       } else {
         setError(describeError(caught));
       }
