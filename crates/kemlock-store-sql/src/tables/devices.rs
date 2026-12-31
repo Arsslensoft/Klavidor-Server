@@ -21,6 +21,9 @@ pub struct Model {
     pub registered_jkt: Option<String>,
     /// The device that approved this one's sign-in; only `DeviceRepo::set_approved_by` writes it.
     pub approved_by: Option<Uuid>,
+    /// The feature names the device reported, joined by commas; NULL when it didn't say. Only
+    /// `DeviceRepo::register` and `set_client_features` write it.
+    pub client_features: Option<String>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub last_seen_at: TimeDateTimeWithTimeZone,
 }
@@ -65,13 +68,14 @@ impl Model {
             dpop_jkt: self.dpop_jkt,
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,
+            client_features: self.client_features.as_deref().map(Device::features_of_text),
         })
     }
 }
 
-/// Every column set, the id included, but `registered_jkt`, which only a registration writes
-/// (`DeviceRepo::register`). An update drops the id with
-/// `ActiveModel { id: NotSet, ..active(device) }`.
+/// Every column set, the id included, but `registered_jkt`, `approved_by` and `client_features`,
+/// which have writes of their own: a list another server sends must not clear them. An update
+/// drops the id with `ActiveModel { id: NotSet, ..active(device) }`.
 pub(crate) fn active(device: &Device) -> ActiveModel {
     ActiveModel {
         id: Set(device.id.0),
@@ -81,6 +85,7 @@ pub(crate) fn active(device: &Device) -> ActiveModel {
         dpop_jkt: Set(device.dpop_jkt.clone()),
         registered_jkt: NotSet,
         approved_by: NotSet,
+        client_features: NotSet,
         created_at: Set(utc(device.created_at)),
         last_seen_at: Set(utc(device.last_seen_at)),
     }
@@ -125,6 +130,7 @@ mod tests {
             dpop_jkt: Some("abc".to_owned()),
             registered_jkt: None,
             approved_by: None,
+            client_features: Some("opaque2,passkey-mldsa".to_owned()),
             created_at: datetime!(2026-01-02 03:04:05 UTC),
             last_seen_at: datetime!(2026-01-03 03:04:05 UTC),
         };
@@ -132,6 +138,7 @@ mod tests {
         assert_eq!(device.id, id);
         assert_eq!(device.user, user);
         assert_eq!(device.kind, DeviceKind::KemlockAndroid);
+        assert!(device.supports("opaque2") && device.supports("passkey-mldsa"));
         assert_eq!(active(&device).kind, Set("kemlock-android".to_owned()));
     }
 }

@@ -179,6 +179,7 @@ where
             id: Some(request.device),
             name: request.device_name,
             kind: request.device_kind,
+            client_features: request.client_features,
         };
         let rows: Vec<TwoFactor> = self
             .sessions
@@ -199,6 +200,7 @@ where
                 device: request.device,
                 device_name: info.name,
                 device_kind: info.kind,
+                client_features: info.client_features,
                 jkt: jkt.to_owned(),
                 // The one the approval was checked against: the account's may have changed since.
                 stamp: request.approver_stamp.ok_or(AppError::Unauthorized)?,

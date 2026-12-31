@@ -2027,6 +2027,7 @@ pub(crate) fn device(name: &str) -> DeviceInfo {
         id: None,
         name: name.to_owned(),
         kind: DeviceKind::KemlockAndroid,
+        client_features: None,
     }
 }
 

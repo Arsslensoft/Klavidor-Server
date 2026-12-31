@@ -227,6 +227,7 @@ where
                 device,
                 device_name: input.device.name,
                 device_kind: input.device.kind,
+                client_features: input.device.client_features,
                 jkt: input.jkt,
                 stamp: user.security_stamp,
                 via_sso: true,

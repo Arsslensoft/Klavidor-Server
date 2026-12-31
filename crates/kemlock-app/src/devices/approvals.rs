@@ -229,6 +229,7 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             device: input.device.resolve(&self.env),
             device_name: device_name.clone(),
             device_kind: input.device.kind,
+            client_features: input.device.client_features.clone(),
             public_key: input.public_key,
             jkt: input.jkt,
             ip: source,
