@@ -40,27 +40,51 @@ export function armor(label: string, body: string): string {
 
 interface Block {
   label: string;
+  /** The block as it is read: line breaks written as `\n` are real ones here. */
   text: string;
+  /** Where it is in the text, the quotes and the last written line break around it included. */
+  start: number;
+  end: number;
 }
+
+/** A line break written as the two characters backslash and n, as a PEM in JSON or an env file has it. */
+const WRITTEN_BREAK = /(?:\\r)?\\n/g;
 
 /** The whole armoured blocks of a text. */
 function blocksOf(text: string): Block[] {
   const out: Block[] = [];
   let at = 0;
   for (let seen = 0; seen < MAX_BLOCKS; seen += 1) {
-    const start = text.indexOf('-----BEGIN ', at);
+    let start = text.indexOf('-----BEGIN ', at);
     if (start === -1) break;
     at = start + 11;
     const label = /^[A-Z0-9 ]{1,64}(?=-----)/.exec(text.slice(at, at + 72))?.[0];
     if (label === undefined) continue;
     const close = `-----END ${label}-----`;
-    const end = text.indexOf(close, at);
+    let end = text.indexOf(close, at);
     if (end === -1) continue;
-    at = end + close.length;
-    out.push({ label, text: text.slice(start, at) });
+    end += close.length;
+    at = end;
+    const written = text.slice(start, end);
+    const block = written.includes('\\n') ? written.replace(WRITTEN_BREAK, '\n') : written;
+    if (block !== written) {
+      while (text.startsWith('\\n', end) || text.startsWith('\\r', end)) end += 2;
+    }
+    const quote = text.charAt(start - 1);
+    if ((quote === '"' || quote === "'") && text.charAt(end) === quote) {
+      start -= 1;
+      end += 1;
+    }
+    out.push({ label, text: block, start, end });
   }
   return out;
 }
+
+/** The text without a block. */
+const without = (text: string, block: Block): string => tidyText(`${text.slice(0, block.start)}${text.slice(block.end)}`);
+
+/** Whether a text is the block and nothing else. */
+const isOnly = (text: string, block: Block): boolean => block.start === 0 && block.end === text.length;
 
 const isBase64 = (text: string): boolean => /^[A-Za-z0-9+/]+={0,2}$/.test(text);
 
@@ -86,8 +110,8 @@ interface Run {
   size: number;
   from: number;
   to: number;
-  /** What stays of a line the run was one word of. */
-  instead: string;
+  /** The run is one word of its line, which keeps the rest. */
+  word?: boolean | undefined;
 }
 
 /** The runs of base64 in a text, whole lines joined or a long word of a line, the longest first, each with the text without it. */
@@ -101,7 +125,7 @@ function runsOf(text: string): Array<{ base64: string; without: string }> {
     if (!full(line)) {
       for (const word of line.split(/[\s:"]+/)) {
         if (word.length >= MIN_BASE64 && isBase64(word)) {
-          runs.push({ base64: word, size: word.length, from: i, to: i + 1, instead: (lines[i] as string).replace(word, '').trim() });
+          runs.push({ base64: word, size: word.length, from: i, to: i + 1, word: true });
         }
       }
       i += 1;
@@ -116,20 +140,25 @@ function runsOf(text: string): Array<{ base64: string; without: string }> {
       j += 1;
     }
     const run = joined.join('');
-    runs.push({ base64: run, size: run.length, from: i, to: j, instead: '' });
+    runs.push({ base64: run, size: run.length, from: i, to: j });
     // The last line of wrapped base64 is short, and a word under it looks the same: the run is tried
     // alone first, so that a word of the text is never taken with a whole key.
     if (!padded && j < lines.length) {
       const tail = (lines[j] as string).trim();
-      if (tail !== '' && isBase64(tail)) runs.push({ base64: `${run}${tail}`, size: run.length, from: i, to: j + 1, instead: '' });
+      if (tail !== '' && isBase64(tail)) runs.push({ base64: `${run}${tail}`, size: run.length, from: i, to: j + 1 });
     }
     i = j;
   }
+  // Worked out only for the runs that are tried.
+  const rest = (run: Run) => {
+    const instead = run.word ? (lines[run.from] as string).replace(run.base64, '').trim() : '';
+    return tidyText([...lines.slice(0, run.from), instead, ...lines.slice(run.to)].join('\n'));
+  };
   return runs
     .filter((run) => run.base64.length >= MIN_BASE64 && run.base64.length <= MAX_KEY_TEXT)
     .sort((a, b) => b.size - a.size)
     .slice(0, MAX_RUNS)
-    .map((run) => ({ base64: run.base64, without: tidyText([...lines.slice(0, run.from), run.instead, ...lines.slice(run.to)].join('\n')) }));
+    .map((run) => ({ base64: run.base64, without: rest(run) }));
 }
 
 interface Candidate {
@@ -146,7 +175,7 @@ export interface KeyField {
 function* candidates(text: string, fields: readonly KeyField[]): Generator<Candidate> {
   if (text.length <= MAX_KEY_TEXT) {
     for (const block of blocksOf(text)) {
-      if (block.label.includes('PRIVATE KEY')) yield { input: { block }, text: tidyText(text.replace(block.text, () => '')) };
+      if (block.label.includes('PRIVATE KEY')) yield { input: { block }, text: without(text, block) };
     }
     // A key without markers: each run of base64, then the whole text when it is base64 and nothing else.
     for (const run of runsOf(text)) {
@@ -164,7 +193,7 @@ function* candidates(text: string, fields: readonly KeyField[]): Generator<Candi
     tried += 1;
     const blocks = blocksOf(value);
     for (const block of blocks) {
-      if (block.label.includes('PRIVATE KEY')) yield { input: { block }, text, field: block.text === value ? index : undefined };
+      if (block.label.includes('PRIVATE KEY')) yield { input: { block }, text, field: isOnly(value, block) ? index : undefined };
     }
     if (blocks.length === 0) {
       const bytes = keyBytes(value.replace(/\s/g, ''));
@@ -217,19 +246,19 @@ async function read(input: Candidate['input']): Promise<KeyRead | undefined> {
   }
 }
 
-const certificateIn = (text: string): string | undefined => blocksOf(text).find((block) => block.label.endsWith('CERTIFICATE'))?.text;
+const certificateIn = (text: string): Block | undefined => blocksOf(text).find((block) => block.label.endsWith('CERTIFICATE'));
 
 /** The key found, with the certificate beside it for the kinds that can have one. */
 function withCertificate(key: KeyRead, candidate: Candidate, fields: readonly KeyField[]): FoundKey {
   const found: FoundKey = { key, text: candidate.text, field: candidate.field };
   if (key.type === 'pgp' || (key.type === 'ssh' && key.openssh) || (key.type === 'unread' && key.form === 'pgp-key')) return found;
   const beside = certificateIn(candidate.text);
-  if (beside !== undefined) return { ...found, text: tidyText(candidate.text.replace(beside, () => '')), certificate: beside };
+  if (beside) return { ...found, text: without(candidate.text, beside), certificate: beside.text };
   for (const { index, value } of fields) {
     if (index === candidate.field || value.length > MAX_KEY_TEXT) continue;
     // Only a field that is a certificate and nothing else is taken.
-    const certificate = certificateIn(value);
-    if (certificate !== undefined && certificate === value.trim()) return { ...found, certificate, certificateField: index };
+    const certificate = certificateIn(value.trim());
+    if (certificate && isOnly(value.trim(), certificate)) return { ...found, certificate: certificate.text, certificateField: index };
   }
   return found;
 }
