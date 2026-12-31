@@ -4410,6 +4410,11 @@ has none.
   the second key. A route added later that calls `renew` without a fresh proof must take a proof of
   purpose 2 over the refresh token instead.
 - An admin's `Step-Up-Token` is not a session: it works only beside the access token.
+- **A move of the account's sign-in** (`/kem/v2/account/sign-in/…`) gives out no tokens and takes no
+  device proof, and is no way around one. Its grant comes only beside the tokens of a password
+  sign-in, so a refused proof gives none. The record it writes needs a MAC under a key from that
+  sign-in's password exchange, which neither a session nor a broken DPoP key gives. It writes
+  nothing on any device, so every device keeps its hash.
 
 `POST /kem/v1/devices/approvals/{id}` gives out no tokens but takes purpose 4 with `approve`. A
 `deny` takes no proof, and one sent with it is `400 invalid-request`, as a `sealedKey` is (Decided
@@ -4753,7 +4758,7 @@ used for a sign-in (the TOTP seed) or written again (the other methods and the r
 server also keeps the state of a mailed code that confirms a change, a new address or a report's
 lookup sealed for its account. The short-lived states handed to a client (login states, challenges)
 keep a bare purpose: each carries its own expiry and the account it is for. The login state of the
-combined sign-in will have the purpose `"sign-in-both"`, and the three steps of a move
+combined sign-in has the purpose `"sign-in-both"`, and the three steps of a move
 `"account-move-grant"`, `"account-move-ticket"` and `"account-move"`
 ([opaque2-pq-spec.md](./opaque2-pq-spec.md), 4.5 and 4.10), so none opens in another's place.
 
