@@ -8,7 +8,9 @@ use kemlock_app::ports::{OpaqueEpochRepo, StoreError};
 use kemlock_domain::{OpaqueEpoch, OpaqueEpochStatus};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+};
 use time::OffsetDateTime;
 
 impl OpaqueEpochRepo for SqlStore {
@@ -107,16 +109,28 @@ impl OpaqueEpochRepo for SqlStore {
     }
 
     async fn count_users_in_opaque_epoch(&self, epoch: u32) -> Result<u64, StoreError> {
-        use sea_orm::Condition;
-        users::Entity::find()
-            .filter(users::Column::OpaqueEpoch.eq(i64::from(epoch)))
-            .filter(
-                Condition::any()
-                    .add(users::Column::OpaqueRecord.is_not_null())
-                    .add(users::Column::Opaque2Record.is_not_null()),
-            )
-            .count(self.reader())
+        records_under(epoch).count(self.reader()).await.store()
+    }
+
+    async fn emails_in_opaque_epoch(&self, epoch: u32) -> Result<Vec<String>, StoreError> {
+        records_under(epoch)
+            .select_only()
+            .column(users::Column::Email)
+            .order_by_asc(users::Column::Email)
+            .into_tuple::<String>()
+            .all(self.reader())
             .await
             .store()
     }
+}
+
+/// The accounts with a password record under `epoch`.
+fn records_under(epoch: u32) -> Select<users::Entity> {
+    users::Entity::find()
+        .filter(users::Column::OpaqueEpoch.eq(i64::from(epoch)))
+        .filter(
+            Condition::any()
+                .add(users::Column::OpaqueRecord.is_not_null())
+                .add(users::Column::Opaque2Record.is_not_null()),
+        )
 }

@@ -1356,6 +1356,11 @@ pub trait OpaqueEpochRepo: Send + Sync {
         &self,
         epoch: u32,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// The addresses of the accounts whose password record is under `epoch`, in order.
+    fn emails_in_opaque_epoch(
+        &self,
+        epoch: u32,
+    ) -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
 }
 
 /// What a Klavidor API access token says. Lives 10 minutes and is bound to a DPoP key.
