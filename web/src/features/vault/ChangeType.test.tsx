@@ -15,12 +15,18 @@ const state = vi.hoisted(() => ({
   convert: vi.fn(),
   save: vi.fn(),
   navigate: vi.fn(),
+  held: false,
+  may: vi.fn(),
 }));
 
 vi.mock('@/app/services', () => ({
   session: { getState: () => ({ userId: '00000000-0000-4000-8000-0000000000aa' }) },
 }));
 vi.mock('./exportRule', () => ({ useExportRule: () => ({ stays: () => false, checking: false }) }));
+vi.mock('./convertRule', () => ({
+  useTypeHeld: () => ({ held: state.held, checking: false }),
+  mayChangeType: state.may,
+}));
 vi.mock('./hooks', () => ({
   useHidesSecrets: () => () => false,
   itemFiles: {},
@@ -48,6 +54,7 @@ vi.mock('@tanstack/react-router', async () => {
   };
 });
 
+import { ConvertSaveError } from './convertSave';
 import NewItem from './NewItem';
 
 function source(data: Record<string, unknown>, extra: Partial<VaultItem> = {}): VaultItem {
@@ -67,7 +74,9 @@ const CODES = { title: 'GitHub recovery codes', name: 'GitHub recovery codes', t
 const NOTICE = 'Check what was filled in. Saving moves the original to the Trash.';
 
 beforeEach(() => {
-  for (const fn of [state.convert, state.save, state.navigate]) fn.mockReset();
+  for (const fn of [state.convert, state.save, state.navigate, state.may]) fn.mockReset();
+  state.held = false;
+  state.may.mockResolvedValue(true);
   state.convert.mockImplementation(async ({ request }: { request: { id: string; kind: string; source: VaultItem } }) => ({
     created: { ...request.source, id: NEW_ID, kind: request.kind, revision: 1 },
     undo: { sourceId: SOURCE, createdId: NEW_ID, createdRevision: 1, changed: [] },
@@ -116,6 +125,50 @@ describe('Change type', () => {
       await screen.findByText('This note has attached files, which only a note can hold, so the note is kept too.'),
     ).toBeInTheDocument();
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+
+  it('offers no form where the item’s space keeps it the type it is', () => {
+    state.held = true;
+    renderWithIntl(<NewItem />);
+    expect(screen.getByText("This item can't be changed to that type.")).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+
+  it('saves nothing when a rule read at saving forbids it', async () => {
+    state.may.mockResolvedValue(false);
+    renderWithIntl(<NewItem />);
+    await screen.findByText(NOTICE);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText("This item can't be changed to that type.")).toBeInTheDocument();
+    expect(state.convert).not.toHaveBeenCalled();
+  });
+
+  it('saves nothing when the rules can’t be read', async () => {
+    state.may.mockRejectedValue(new Error('offline'));
+    renderWithIntl(<NewItem />);
+    await screen.findByText(NOTICE);
+    const save = screen.getByRole('button', { name: 'Save' });
+    await userEvent.setup().click(save);
+    await waitFor(() => expect(state.may).toHaveBeenCalled());
+    expect(state.convert).not.toHaveBeenCalled();
+  });
+
+  it('fills the form again when the item changed, and saves nothing old on the next press', async () => {
+    state.convert.mockImplementationOnce(async () => {
+      state.item = source({ ...CODES, text: 'z9y8x-w7v6u' }, { revision: 5 });
+      throw new ConvertSaveError('changed');
+    });
+    renderWithIntl(<NewItem />);
+    await screen.findByText(NOTICE);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('The item changed meanwhile, so nothing was saved. The form is filled from it again: check it and save.'),
+    ).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(state.convert).toHaveBeenCalledTimes(2));
+    const [{ request }] = state.convert.mock.calls[1] as [{ request: Record<string, unknown> }];
+    expect(request).toMatchObject({ source: { revision: 5 }, fields: { codes: [{ code: 'z9y8x-w7v6u', used: false }] } });
   });
 
   it('offers no form for an item in the Trash, though the address can be typed', () => {

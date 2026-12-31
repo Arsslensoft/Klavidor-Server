@@ -113,6 +113,18 @@ describe('applyConversion', () => {
     expect(store.items.has(NEW_ID)).toBe(false);
   });
 
+  it('trashes the old item last when one request can’t take it all', async () => {
+    const { deps, add, batches, data, store } = setup();
+    const big = 'x'.repeat(3_000_000);
+    const source = await add('note', { name: 'Old', text: big });
+    const other = await add('login', { name: 'Other', links: [{ id: source.id }] });
+    await applyConversion(deps, request(store.items.get(source.id)!, 'note', { fields: { id: NEW_ID, text: big }, links: [other.id] }));
+    const written = batches.flatMap((batch) => batch.writes.map((write) => write.item.id));
+    expect(written).toEqual([other.id, source.id]);
+    expect(data(NEW_ID)).toBeDefined();
+    expect(data(source.id)?.['trashedAt']).toBe(NOW.toISOString());
+  });
+
   it('says that both exist when the old item can’t be trashed after the new one is saved', async () => {
     const { deps, add, fail, data } = setup();
     const big = 'x'.repeat(3_000_000);
