@@ -12,6 +12,7 @@ import { Button, buttonClass } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import '@/styles/itemForms.css';
 import { CONVERT_TYPES, type Converted, type LabelKey, allowedTypes, convertEntry, withForm } from './convert';
+import { mayChangeType, useTypeHeld } from './convertRule';
 import { ConvertSaveError, offerUndo } from './convertSave';
 import { useExportRule } from './exportRule';
 import { KindForm } from './forms';
@@ -42,6 +43,7 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
   const canWrite = useCanWrite();
   const hidesSecrets = useHidesSecrets();
   const exportRule = useExportRule(item ? [item] : []);
+  const typeRule = useTypeHeld(item);
   const { convert, save, readBack } = useVaultActions();
   const env = useItemFormEnv(sourceId);
   const stillHere = useStillHere();
@@ -64,7 +66,8 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
     allowedTypes(item).includes(target) &&
     canWrite(item) &&
     !(hidesSecrets(item) && hasSecrets(item)) &&
-    !exportRule.stays(item);
+    !exportRule.stays(item) &&
+    !typeRule.held;
 
   useEffect(() => {
     if (draft || !allowed || !item || !target || exportRule.checking) return undefined;
@@ -114,7 +117,7 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
     );
   }
   if (!draft || !prefill) {
-    if (isLoading || exportRule.checking || (allowed && !unreadable)) {
+    if (isLoading || exportRule.checking || typeRule.checking || (allowed && !unreadable)) {
       return (
         <p className="empty" role="status">
           {t('main.loading')}
@@ -145,6 +148,11 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
     setPending(true);
     setError(undefined);
     try {
+      // Read again: a grant or a policy may have changed since the form was opened.
+      if (!(await mayChangeType(source))) {
+        setError({ id: 'convert.unavailable' });
+        return;
+      }
       const fields = withForm(converted, result.fields);
       const twin = await twinOf(
         { kind, fields, owner: source.owner, selfId: newId },
@@ -193,7 +201,9 @@ export function ChangeType({ sourceId, to }: { sourceId: string; to: string | un
       if (caught instanceof ConvertSaveError && caught.reason === 'both-exist' && caught.created) {
         setStopped({ message: 'convert.bothExist', id: caught.created.id });
       } else if (caught instanceof ConvertSaveError || isApiError(caught, 'stale-revision')) {
-        setError({ id: 'convert.changed' });
+        // Someone changed it: the form is filled from it again, so that a second press saves nothing old.
+        setError({ id: 'convert.refilled' });
+        setDraft(undefined);
       } else {
         setError(describeError(caught));
       }

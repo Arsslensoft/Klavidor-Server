@@ -21,6 +21,7 @@ import '@/styles/item.css';
 import { useBackToList } from './backNav';
 import { ChangeTypeDialog } from './ChangeTypeDialog';
 import { canConvert } from './convert';
+import { useTypeHeld } from './convertRule';
 import { readCustomFields, resolveAdminFields } from './customFields';
 import { CustomFieldRows } from './details/CustomFieldRows';
 import { AttachmentsCard } from './details/FileDetails';
@@ -78,6 +79,7 @@ export default function Item() {
   const canWrite = useCanWrite();
   const hidesSecrets = useHidesSecrets();
   const exportRule = useExportRule(item ? [item] : []);
+  const typeRule = useTypeHeld(item);
   const adminFields = useAdminFields();
   const { trash, restore, link, save } = useVaultActions();
   const [dialog, setDialog] = useState<'server' | 'move' | 'change' | null>(null);
@@ -235,7 +237,7 @@ export default function Item() {
               !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)) && !exportRule.stays(item),
               ask: login !== undefined && managed && !trashed && request === undefined && !homeOnly,
               // Another type would show what a space hides from this person, or let a kept safe code out.
-              change: canChange && canConvert(item) && !(hidden && hasSecrets(item)) && !exportRule.stays(item),
+              change: canChange && canConvert(item) && !(hidden && hasSecrets(item)) && !exportRule.stays(item) && !typeRule.held,
               trash: canChange,
             }}
             onAction={onAction}

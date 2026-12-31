@@ -185,6 +185,7 @@
   "convert.done": "Type changed",
   "convert.unavailable": "This item can't be changed to that type.",
   "convert.changed": "The item changed meanwhile, so nothing was saved. Open it and try again.",
+  "convert.refilled": "The item changed meanwhile, so nothing was saved. The form is filled from it again: check it and save.",
   "convert.bothExist": "The new item is saved, but the original could not be moved to the Trash. Both exist.",
   "convert.fileFailed": "The type was changed, but a file could not be sent. Add it again from the new item.",
   "convert.undoFailed": "The change could not be undone.",
