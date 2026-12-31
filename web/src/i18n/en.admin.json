@@ -435,6 +435,9 @@
   "admin.events.action.ssoJoined": "Joined through SSO",
   "admin.events.action.signInPasskey": "Signed in with a passkey",
   "admin.events.action.signIn": "Signed in",
+  "admin.events.action.secondKeyEnrolled": "Added a second device key",
+  "admin.events.action.secondKeyMissing": "Refused a request that came without the device's second key",
+  "admin.events.action.secondKeyMismatch": "Refused a device whose second key doesn't match",
   "admin.events.action.userDisabled": "Disabled an account",
   "admin.events.action.userErased": "Erased an account",
 

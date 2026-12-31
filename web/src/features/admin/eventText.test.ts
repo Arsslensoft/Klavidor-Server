@@ -35,6 +35,7 @@ const SERVER_ACTIONS = [
   'auth.refresh_disabled', 'auth.refresh_key_mismatch', 'auth.refresh_reuse',
   'auth.refresh_stamp_changed', 'auth.sign_in', 'auth.sso_logout', 'auth.sso_sign_in',
   'auth.two_step_recovered',
+  'auth.second_key_enrolled', 'auth.second_key_missing', 'auth.second_key_mismatch',
   'dedup.matching-off', 'dedup.matching-on',
   'device.approval_approved', 'device.approval_denied', 'device.sign_out',
   'emergency.accept', 'emergency.approve', 'emergency.approve_due', 'emergency.confirm',
