@@ -2,14 +2,19 @@
 // with (forms/keyMaterial.ts, import/sshKey.ts). The work is bounded: a few candidates of a bounded
 // size, however long the text. A key this vault can't read, such as one locked with a passphrase, is
 // handed to its form as if it had been pasted there, and the form judges it.
-import { opensshToPkcs8, readImportedSshKey } from '@/import/sshKey';
-import { type SshMaterial, fromB64, pgpHalves, readPastedSshKey, toB64 } from './forms/keyMaterial';
+import { opensshComment, opensshToPkcs8, readImportedSshKey } from '@/import/sshKey';
+import { certifies, pgpFirstKey } from './details/keyInfo';
+import { type SshMaterial, fromB64, pemBlocks, pgpHalves, readPastedSshKey, toB64 } from './forms/keyMaterial';
 import { tidyText } from './convertText';
 
-export type KeyRead =
-  | { type: 'ssh'; material: SshMaterial; openssh: boolean }
-  | { type: 'pgp'; private: string; public?: string | undefined }
-  | { type: 'unread'; form: 'ssh-key' | 'pgp-key' | 'certificate'; paste: string };
+export type KeyRead = (
+  | { type: 'ssh'; material: SshMaterial; openssh: boolean; comment?: string | undefined }
+  | { type: 'pgp'; private: string }
+  | { type: 'unread'; form: 'ssh-key' | 'pgp-key'; paste: string }
+) & {
+  /** Only a part of what held it: that stays where it was. */
+  partial?: boolean | undefined;
+};
 
 /**
  * A key found: `text` is the note's text without it, `field` the place of a custom field that held it
@@ -204,15 +209,28 @@ function* candidates(text: string, fields: readonly KeyField[]): Generator<Candi
   }
 }
 
+/** The first key of a PGP export: the others are not read. */
+function pgpKey(half: string): KeyRead {
+  const bytes = fromB64(half);
+  const first = pgpFirstKey(bytes);
+  return first.length === bytes.length ? { type: 'pgp', private: half } : { type: 'pgp', private: toB64(first), partial: true };
+}
+
+/** The comment an OpenSSH key was made with. */
+function commentOf(block: string): string | undefined {
+  const body = pemBlocks(block)[0]?.body;
+  return body === undefined ? undefined : opensshComment(fromB64(body)) || undefined;
+}
+
 async function readBlock(block: Block): Promise<KeyRead | undefined> {
   if (block.label === 'PGP PRIVATE KEY BLOCK') {
     const half = pgpHalves(block.text)?.private;
-    return half === undefined ? { type: 'unread', form: 'pgp-key', paste: block.text } : { type: 'pgp', private: half };
+    return half === undefined ? { type: 'unread', form: 'pgp-key', paste: block.text } : pgpKey(half);
   }
   const material = await readImportedSshKey(block.text);
-  return material
-    ? { type: 'ssh', material, openssh: block.label === 'OPENSSH PRIVATE KEY' }
-    : { type: 'unread', form: 'ssh-key', paste: block.text };
+  if (!material) return { type: 'unread', form: 'ssh-key', paste: block.text };
+  const openssh = block.label === 'OPENSSH PRIVATE KEY';
+  return { type: 'ssh', material, openssh, comment: openssh ? commentOf(block.text) : undefined };
 }
 
 async function readBytesAsKey(bytes: Uint8Array): Promise<KeyRead | undefined> {
@@ -221,7 +239,7 @@ async function readBytesAsKey(bytes: Uint8Array): Promise<KeyRead | undefined> {
     const pkcs8 = await opensshToPkcs8(bytes).catch(() => undefined);
     const material = pkcs8 === undefined ? undefined : await readPastedSshKey(pkcs8);
     return material
-      ? { type: 'ssh', material, openssh: true }
+      ? { type: 'ssh', material, openssh: true, comment: opensshComment(bytes) || undefined }
       : { type: 'unread', form: 'ssh-key', paste: armor('OPENSSH PRIVATE KEY', toB64(bytes)) };
   }
   if (bytes[0] === 0x30) {
@@ -230,10 +248,13 @@ async function readBytesAsKey(bytes: Uint8Array): Promise<KeyRead | undefined> {
   }
   if (bytes[0] === 0x94 || bytes[0] === 0x95 || bytes[0] === 0xc5) {
     const half = pgpHalves(armor('PGP PRIVATE KEY BLOCK', toB64(bytes)))?.private;
-    return half === undefined ? undefined : { type: 'pgp', private: half };
+    return half === undefined ? undefined : pgpKey(half);
   }
-  const block = blocksOf(new TextDecoder().decode(bytes)).find((found) => found.label.includes('PRIVATE KEY'));
-  return block ? readBlock(block) : undefined;
+  const text = new TextDecoder().decode(bytes);
+  const block = blocksOf(text).find((found) => found.label.includes('PRIVATE KEY'));
+  const key = block ? await readBlock(block) : undefined;
+  // A text that says more than the one block stays.
+  return key && block && block.text.trim() !== text.trim() ? { ...key, partial: true } : key;
 }
 
 async function read(input: Candidate['input']): Promise<KeyRead | undefined> {
@@ -248,40 +269,49 @@ async function read(input: Candidate['input']): Promise<KeyRead | undefined> {
   }
 }
 
-const certificateIn = (text: string): Block | undefined => blocksOf(text).find((block) => block.label.endsWith('CERTIFICATE'));
+/** The first certificate of the key that is `spki` in `text`. Another key's certificate is none of its. */
+const certificateIn = (text: string, spki: string): Block | undefined =>
+  blocksOf(text).find((block) => block.label.endsWith('CERTIFICATE') && certifies(block.text, spki));
 
-/** The key found, with the certificate beside it for the kinds that can have one. */
+/**
+ * The key found, with its certificate for the kinds that can have one. A key this can't read has no
+ * public half to tell its certificate by, so that stays where it is.
+ */
 function withCertificate(key: KeyRead, candidate: Candidate, fields: readonly KeyField[]): FoundKey {
   const found: FoundKey = { key, text: candidate.text, field: candidate.field };
-  if (key.type === 'pgp' || (key.type === 'ssh' && key.openssh) || (key.type === 'unread' && key.form === 'pgp-key')) return found;
-  const beside = certificateIn(candidate.text);
+  if (key.type !== 'ssh' || key.openssh) return found;
+  const spki = key.material.public;
+  const beside = certificateIn(candidate.text, spki);
   if (beside) return { ...found, text: without(candidate.text, beside), certificate: beside.text };
   for (const { index, value } of fields) {
     if (index === candidate.field || value.length > MAX_KEY_TEXT) continue;
     // Only a field that is a certificate and nothing else is taken.
-    const certificate = certificateIn(value.trim());
+    const certificate = certificateIn(value.trim(), spki);
     if (certificate && isOnly(value.trim(), certificate)) return { ...found, certificate: certificate.text, certificateField: index };
   }
   return found;
 }
 
-/** The first private key in `text` or else in `fields`; a public key alone is none. */
-export async function findKey(text: string, fields: readonly KeyField[]): Promise<FoundKey | undefined> {
+/**
+ * The first private key in `text` or else in `fields`; a public key alone is none. Without
+ * `certificate` none is looked for.
+ */
+export async function findKey(
+  text: string,
+  fields: readonly KeyField[],
+  { certificate = true }: { certificate?: boolean } = {},
+): Promise<FoundKey | undefined> {
   let unread: FoundKey | undefined;
   for (const candidate of candidates(text, fields)) {
     const key = await read(candidate.input);
     if (!key) continue;
-    if (key.type !== 'unread') return withCertificate(key, candidate, fields);
-    // Kept as it is, in the note too: the form judges it. A key that reads is preferred.
-    if (!unread) {
-      const paired = withCertificate(key, { ...candidate, text, field: undefined }, fields);
-      const certificate = paired.certificate;
-      unread = {
-        key: certificate === undefined || key.form !== 'ssh-key' ? key : { ...key, form: 'certificate' },
-        text,
-        certificate,
-      };
+    if (key.type !== 'unread') {
+      // A key that is only a part of what held it takes nothing away from it.
+      const from = key.partial ? { ...candidate, text, field: undefined } : candidate;
+      return certificate ? withCertificate(key, from, fields) : { key, text: from.text, field: from.field };
     }
+    // Kept as it is, in the note too: the form judges it. A key that reads is preferred.
+    unread ??= { key, text };
   }
   return unread;
 }

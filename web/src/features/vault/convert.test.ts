@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { allowedTypes, canConvert, convertEntry, convertTargets, type TargetKind, withForm } from './convert';
 import fixtures from './convert.fixture.json';
-import { generateEd25519 } from './forms/keyMaterial';
+import { certificateOf } from './forms/certFixture';
+import { generateEd25519, toB64 } from './forms/keyMaterial';
 import type { ItemData } from './vault';
 import { readWebsites } from './websites';
 
@@ -264,6 +265,54 @@ describe('a key in a note', () => {
     expect(made.data['note']).toBe(locked);
   });
 
+  it('takes the certificate of its own public key only', async () => {
+    const key = await generateEd25519();
+    const other = await generateEd25519();
+    const own = certificateOf(key.public).trim();
+    const not = certificateOf(other.public).trim();
+    const made = await convertEntry(note(`${pem('PRIVATE KEY', key.private)}\n\n${not}\n\n${own}`), 'key', MAKING);
+    expect(made.kind).toBe('certificate');
+    expect(made.data['certificate']).toBe(own);
+    expect(made.data['note']).toBe(not);
+    const alone = await convertEntry(note(`${pem('PRIVATE KEY', key.private)}\n\n${not}`), 'key', MAKING);
+    expect(alone.kind).toBe('ssh-key');
+    expect(alone.data['note']).toBe(not);
+  });
+
+  it('leaves the certificate in the note of a key said to be an SSH one', async () => {
+    const key = await generateEd25519();
+    const own = certificateOf(key.public).trim();
+    const made = await convertEntry(note(`Key type: ssh\n${pem('PRIVATE KEY', key.private)}\n${own}`), 'key', MAKING);
+    expect(made.kind).toBe('ssh-key');
+    expect(made.data['certificate']).toBeUndefined();
+    expect(made.paste?.certificate).toBeUndefined();
+    expect(made.data['note']).toBe(own);
+  });
+
+  it('leaves the certificate beside a key it can’t read', async () => {
+    const both = `${pem('ENCRYPTED PRIVATE KEY', 'A'.repeat(120))}\n${certificateOf((await generateEd25519()).public).trim()}`;
+    const made = await convertEntry(note(both), 'key', MAKING);
+    expect(made.kind).toBe('ssh-key');
+    expect(made.paste?.certificate).toBeUndefined();
+    expect(made.data['note']).toBe(both);
+  });
+
+  it('leaves a PGP export of two secret keys in the note, and takes the first', async () => {
+    const first = Uint8Array.of(0xc5, 2, 4, 1);
+    const block = pem('PGP PRIVATE KEY BLOCK', toB64(Uint8Array.of(...first, 0xc5, 2, 4, 2)));
+    const made = await convertEntry(note(block), 'key', MAKING);
+    expect(made.kind).toBe('pgp-key');
+    expect(made.data['private']).toBe(toB64(first));
+    expect(made.data['note']).toBe(block);
+  });
+
+  it('keeps a date beside a PGP key in the note, which holds no expiry date', async () => {
+    const block = pem('PGP PRIVATE KEY BLOCK', toB64(Uint8Array.of(0xc5, 2, 4, 1)));
+    const made = await convertEntry(note(`Expires: 2030-01-02\n${block}`), 'key', MAKING);
+    expect(made.data['expiresOn']).toBeUndefined();
+    expect(made.data['note']).toBe('Expires: 2030-01-02');
+  });
+
   it('is not a public key', async () => {
     const key = await generateEd25519();
     const offered = (await convertTargets(note(key.public))).map((found) => found.kind);
@@ -272,6 +321,11 @@ describe('a key in a note', () => {
 });
 
 describe('the body to save', () => {
+  it('does not bring back an expiry date the form was emptied of', () => {
+    const draft = { kind: 'ssh-key', notices: [], data: { id: 'new', expiresOn: '2030-01-02' } };
+    expect(withForm(draft, { name: 'Deploy' })).toEqual({ id: 'new', name: 'Deploy' });
+  });
+
   it('does not bring back a field the form was emptied of', () => {
     const draft = { kind: 'login', notices: [], data: { id: 'new', fields: [{ name: 'a', value: 'b' }], addedAt: 1 } };
     expect(withForm(draft, { name: 'Bank' })).toEqual({ id: 'new', name: 'Bank', addedAt: 1 });

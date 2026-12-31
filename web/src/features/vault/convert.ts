@@ -380,6 +380,8 @@ class Reading {
   values: Value[];
   rules: WebsiteRule[];
   codes: Code[];
+  /** Words that have no label of their own, kept in the new item's note. */
+  readonly kept: string[] = [];
 
   constructor(
     readonly source: Source,
@@ -636,7 +638,7 @@ function carried(reading: Reading, label: ConvertLabel): { fields: unknown[]; no
     if (!value.secret && value.value.includes('\n')) long.push(`${name}:\n${value.value}`);
     else added.push(field(name, value.value, value.secret));
   }
-  const note = [reading.text.rest(), ...long].filter((part) => part.trim() !== '').join('\n\n');
+  const note = [reading.text.rest(), reading.kept.join('\n'), ...long].filter((part) => part.trim() !== '').join('\n\n');
   return { fields: [...reading.fields, ...added], note: note === '' ? undefined : note };
 }
 
@@ -994,16 +996,25 @@ function contact(reading: Reading, making: Making): Built {
   };
 }
 
+const saysSsh = (value: string) => value.toLowerCase() === 'ssh';
+
 async function key(reading: Reading, making: Making): Promise<Built> {
-  const found: FoundKey | undefined = await findKey(reading.text.original, reading.keyFields());
+  // A key said to be an SSH one has no certificate, which then stays where it is.
+  const forcedSsh = reading.says('keyKind', saysSsh);
+  const found: FoundKey | undefined = await findKey(reading.text.original, reading.keyFields(), { certificate: !forcedSsh });
   if (!found) throw new ConvertError('nothingFound');
   reading.text = new NoteText(found.text);
   const used = [found.field, found.certificateField].filter((index) => index !== undefined).sort((a, b) => b - a);
   for (const index of used) reading.fields.splice(index, 1);
   const read = found.key;
-  const forcedSsh = reading.take('keyKind', (value) => value.toLowerCase() === 'ssh') !== undefined;
-  const expiresOn = reading.take('expires', isIsoDate);
+  reading.take('keyKind', saysSsh);
+  // A PGP key holds its own expiry: a date beside it stays in the note.
+  const pgp = read.type === 'pgp' || (read.type === 'unread' && read.form === 'pgp-key');
+  const expiresOn = pgp ? undefined : reading.take('expires', isIsoDate);
   const certificate = found.certificate;
+  const title = reading.source.title;
+  const comment = read.type === 'ssh' ? (read.comment ?? '') : '';
+  if (comment !== '' && title !== '' && comment !== title) reading.kept.push(comment);
   const rest = carried(reading, making.label);
 
   let kind: string;
@@ -1011,30 +1022,29 @@ async function key(reading: Reading, making: Making): Promise<Built> {
   let paste: KeyPaste;
   if (read.type === 'unread') {
     kind = read.form;
-    paste = { key: read.paste, certificate };
+    paste = { key: read.paste };
   } else if (read.type === 'pgp') {
     kind = 'pgp-key';
     members = {
       kind: 'pgp',
       algorithm: 'pgp',
       private: read.private,
-      public: read.public,
       protected: pgpSecretProtected(read.private) ? true : undefined,
       origin: 'imported',
     };
     paste = { key: armor('PGP PRIVATE KEY BLOCK', read.private) };
   } else {
-    const signing = certificate !== undefined && !forcedSsh;
+    const signing = certificate !== undefined;
     kind = signing ? 'certificate' : 'ssh-key';
     members = { kind: signing ? 'signing' : 'ssh', ...read.material, origin: 'imported', certificate };
-    paste = { key: armor('PRIVATE KEY', read.material.private), certificate: signing ? certificate : undefined };
+    paste = { key: armor('PRIVATE KEY', read.material.private), certificate };
   }
   return {
     kind,
     paste,
     data: body({
       ...marks(reading, making),
-      name: reading.source.title,
+      name: title !== '' ? title : comment,
       ...members,
       note: rest.note,
       expiresOn,
@@ -1076,7 +1086,8 @@ export async function convertEntry(item: ConvertSource, to: TargetKind, making: 
 }
 
 const KEY_KINDS = new Set(['ssh-key', 'pgp-key', 'certificate']);
-const KEY_MEMBERS = ['kind', 'algorithm', 'bits', 'private', 'public', 'certificate', 'origin', 'protected', 'fingerprint'];
+// With the expiry date, so that an emptied box stays empty.
+const KEY_MEMBERS = ['kind', 'algorithm', 'bits', 'private', 'public', 'certificate', 'origin', 'protected', 'fingerprint', 'expiresOn'];
 
 /**
  * The body to save: the draft with what the form wrote over it. What a form owns and left out (the
