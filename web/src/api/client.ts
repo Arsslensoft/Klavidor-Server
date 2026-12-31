@@ -345,7 +345,8 @@ export function createApi(deps: ApiDeps) {
     if (slug === 'device-proof-required') {
       if (proving.sent === undefined && !proving.required && !proving.refused) {
         proving.required = true;
-        await readConfig().catch(() => undefined);
+        // A config that can't be read is what failed here, not the key.
+        await readConfig();
         if (proofListed) return true;
       }
       deps.onDeviceProof?.('refused');
@@ -498,8 +499,12 @@ export function createApi(deps: ApiDeps) {
     if (deps.device && startsSignIn(call.path, deps.tokens.get() !== undefined)) {
       await deps.device.forSignIn().catch(() => undefined);
     }
-    if (deps.device && proofListed === undefined && deviceAsk(call.method, call.path, call.body)) {
-      await readConfig().catch(() => undefined);
+    const asked =
+      deps.device && proofListed === undefined ? deviceAsk(call.method, call.path, call.body) : undefined;
+    if (asked) {
+      const read = readConfig();
+      // A sign-in compares with nothing, so it can go without one; the rest wait until it is read.
+      await (asked.purpose === 1 ? read.catch(() => undefined) : read);
     }
     const proving: Proving = {};
     let held = deps.tokens.get();

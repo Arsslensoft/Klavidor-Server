@@ -197,6 +197,23 @@ describe('a renewal and the second key', () => {
     expect(t.tokens()?.secondKey).toBe('new');
   });
 
+  it('is not sent while the config cannot be read, and the key is not blamed', async () => {
+    const down = () => problem(503, 'internal');
+    const t = setup([down(), down(), down()]);
+    await expect(t.api.refresh()).rejects.toMatchObject({ status: 503 });
+    expect(t.paths().every((path) => path.endsWith('/config'))).toBe(true);
+    expect(t.device.sign).not.toHaveBeenCalled();
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
+    expect(t.tokens()).toEqual(session);
+  });
+
+  it('reports a config it cannot read after the server asks for the proof', async () => {
+    const t = setup([unlisted(), problem(401, 'device-proof-required'), problem(429, 'rate-limited')]);
+    await expect(t.api.refresh()).rejects.toMatchObject({ slug: 'rate-limited' });
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
+    expect(t.tokens()).toEqual(session);
+  });
+
   it('signs a refused proof once more, then keeps the session and says so', async () => {
     const t = setup([listed(), problem(401, 'device-proof-invalid'), problem(401, 'device-proof-invalid')]);
     await expect(t.api.refresh()).rejects.toMatchObject({ slug: 'device-proof-invalid' });
