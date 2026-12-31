@@ -75,8 +75,16 @@ async fn within(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    within_with(limit, next.run(request)).await
+}
+
+/// [`within`] for what `answer` does.
+async fn within_with(
+    limit: Duration,
+    answer: impl Future<Output = axum::response::Response>,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match tokio::time::timeout(limit, next.run(request)).await {
+    match tokio::time::timeout(limit, answer).await {
         Ok(response) => response,
         Err(_) => Problem::new(
             StatusCode::GATEWAY_TIMEOUT,
@@ -88,12 +96,50 @@ async fn within(
     }
 }
 
-/// Holds a request to its [`time_limit`].
+/// Holds a request to its [`time_limit`], and lets a [`small_body`] arrive before it is handled.
 async fn request_timeout(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    within(time_limit(request.uri().path()), request, next).await
+    use axum::response::IntoResponse;
+    let limit = time_limit(request.uri().path());
+    if small_body(request.headers()) {
+        within_with(limit, async {
+            match arrived(request).await {
+                Some(request) => next.run(request).await,
+                None => Problem::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-request",
+                    "The request's body broke off",
+                )
+                .into_response(),
+            }
+        })
+        .await
+    } else {
+        within(limit, request, next).await
+    }
+}
+
+/// The longest body that is waited for before its request is handled.
+const SMALL_BODY: usize = 64 * 1024;
+
+/// Whether the request names a body of up to [`SMALL_BODY`] bytes.
+fn small_body(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|length| (1..=SMALL_BODY).contains(&length))
+}
+
+/// `request` with its whole body read. A request refused by its headers alone, such as one whose
+/// DPoP proof needs a new nonce, is otherwise answered while its body is on the way, and the
+/// connection is then closed: the client's next try on it fails as if the server were gone. `None`
+/// for a body that broke off.
+async fn arrived(request: axum::extract::Request) -> Option<axum::extract::Request> {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, SMALL_BODY).await.ok()?;
+    Some(axum::extract::Request::from_parts(parts, bytes.into()))
 }
 
 /// How long a POST to the space chain may take. A key replacement is one request of up to 32 MiB,
@@ -1136,6 +1182,38 @@ mod tests {
         assert_eq!(time_limit(&format!("{peer}/unpair")), UNPAIR_TIMEOUT);
         assert_eq!(time_limit(peer), REQUEST_TIMEOUT);
         assert_eq!(time_limit("/kem/v1/items/unpair"), REQUEST_TIMEOUT);
+    }
+
+    /// A request refused before its body was read keeps its connection, for the next try.
+    #[tokio::test]
+    async fn a_refusal_ahead_of_the_body_keeps_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let router = Router::new()
+            .route(
+                "/",
+                axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+            )
+            .layer(axum::middleware::from_fn(request_timeout));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        for _ in 0..3 {
+            stream
+                .write_all(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\n")
+                .await
+                .expect("the head is sent");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream.write_all(b"hello").await.expect("the body is sent");
+            let mut answer = [0u8; 1024];
+            let read = stream.read(&mut answer).await.expect("an answer");
+            assert!(answer[..read].starts_with(b"HTTP/1.1 401"));
+        }
+        server.abort();
     }
 
     #[derive(Clone, Default)]
