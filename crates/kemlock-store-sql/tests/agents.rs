@@ -1708,7 +1708,88 @@ async fn old_controls_spent_tokens_and_delivered_requests(store: &SqlStore) {
     );
 }
 
+/// A runner's second key: one conditional enrolment, and a rotation that names the hash that
+/// was checked.
+async fn a_runner_keeps_the_first_second_key(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    store
+        .enable_account(
+            &make_account_state(u.id, 1, 1),
+            &[make_approver(u.id, approver, DeviceId::random())],
+        )
+        .await
+        .expect("enable");
+    let slot = committed_slot(store, u.id, approver, 0x70).await;
+    activate(store, u.id, slot, &[1; 64], 0x70)
+        .await
+        .expect("activate");
+    let runner_id = slot.1;
+    let jkt = "jkt-runner-112";
+    let (first, other) = ([0xA1; 32], [0xB2; 32]);
+    assert_eq!(store.runner_second_key(runner_id).await, Ok(None));
+
+    assert_eq!(
+        store
+            .enrol_runner_second_key(runner_id, "another key", first)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        store
+            .enrol_runner_second_key(runner_id, jkt, first)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        store
+            .enrol_runner_second_key(runner_id, jkt, other)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(store.runner_second_key(runner_id).await, Ok(Some(first)));
+
+    // The token `make_runner` gives the runner of this seed.
+    let current = [0x71; 32];
+    for checked in [None, Some(other)] {
+        assert_eq!(
+            store
+                .rotate_runner_tokens(
+                    runner_id, current, [0x81; 32], [0x82; 32], T0, [0x83; 32], T0, checked,
+                )
+                .await,
+            Ok(None)
+        );
+    }
+    store
+        .rotate_runner_tokens(
+            runner_id,
+            current,
+            [0x81; 32],
+            [0x82; 32],
+            T0,
+            [0x83; 32],
+            T0,
+            Some(first),
+        )
+        .await
+        .expect("rotate")
+        .expect("current");
+
+    store
+        .revoke_runner(u.id, runner_id, T0)
+        .await
+        .expect("revoke");
+    assert_eq!(
+        store
+            .enrol_runner_second_key(runner_id, jkt, first)
+            .await,
+        Ok(false)
+    );
+}
+
 async fn run_all(store: &SqlStore) {
+    a_runner_keeps_the_first_second_key(store).await;
     sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store).await;
     account_rotation_atomically_revokes_runners_and_purges_agent_state(store).await;
     cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation(store).await;
