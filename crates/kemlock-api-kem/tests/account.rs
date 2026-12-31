@@ -182,6 +182,31 @@ async fn erasing_after_re_authenticating_removes_the_account() {
 }
 
 #[tokio::test]
+async fn an_account_whose_vault_another_server_claims_is_kept_and_its_proof_is_not_spent() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let body = sam.reauth_body().await;
+    rig.privacy.lock().home_unsettled = true;
+
+    let refused = sam
+        .call("DELETE", "/kem/v1/account", Some(body.clone()))
+        .await;
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
+    assert_eq!(
+        refused.json()["type"],
+        "urn:kemlock:problem:home-change-waiting"
+    );
+    assert!(rig.privacy.lock().erased.is_empty());
+
+    // Settled: the same proof still does it.
+    rig.privacy.lock().home_unsettled = false;
+    let reply = sam.call("DELETE", "/kem/v1/account", Some(body)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{:?}", reply.body);
+    assert_eq!(rig.privacy.lock().erased, vec![sam.id]);
+}
+
+#[tokio::test]
 async fn a_token_alone_cannot_erase_an_account() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org").await;

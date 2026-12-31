@@ -230,4 +230,13 @@ describe('deleting the account', () => {
     } as never);
     expect(describeAccountError(refusal)).toEqual({ id: 'security.delete.lastOwner' });
   });
+
+  it('says that a server admin has to settle where the vault lives first', () => {
+    const refusal = new ApiError(409, {
+      type: 'urn:kemlock:problem:home-change-waiting',
+      title: 'Waiting',
+      status: 409,
+    } as never);
+    expect(describeAccountError(refusal)).toEqual({ id: 'security.delete.homeWaiting' });
+  });
 });

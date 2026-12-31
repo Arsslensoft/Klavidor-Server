@@ -1099,6 +1099,24 @@ async fn deleting_an_account_has_guards() {
     assert_eq!(sole.status, StatusCode::CONFLICT);
     assert!(rig.admin.erasures().is_empty());
 
+    // Nor while another server claims its vault: the reason reaches the console.
+    rig.admin.claim_vaults(true);
+    let claimed = root
+        .write(
+            "DELETE",
+            &format!("/admin/v1/users/{}", sam.id),
+            None,
+            &token,
+        )
+        .await;
+    assert_eq!(claimed.status, StatusCode::CONFLICT);
+    assert_eq!(
+        claimed.json()["type"],
+        "urn:kemlock:problem:home-change-waiting"
+    );
+    assert!(rig.admin.erasures().is_empty());
+    rig.admin.claim_vaults(false);
+
     // An ordinary account goes; so does an admin while another remains.
     let gone = root
         .write(

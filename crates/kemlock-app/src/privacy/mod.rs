@@ -18,6 +18,12 @@ use kemlock_domain::UserId;
 /// two admins erasing each other cannot both pass it; [`EraseAccount`] turns it into a refusal.
 pub const LAST_ADMIN: &str = "the last admin cannot be erased";
 
+/// The message of the `StoreError::Backend` an [`AccountEraser`] answers when another server's
+/// claim to be the home of a vault that would go with the account waits for a server admin: that
+/// server is the home by its own settings, and would refuse the erasure and keep its copy.
+/// [`EraseAccount`] turns it into `AppError::HomeUnsettled`.
+pub const HOME_UNSETTLED: &str = "a change of a vault's home waits for a server admin";
+
 pub(crate) use erase::DELETED_AT_ONCE;
 pub use erase::{EraseAccount, Erasure, ErasureReport, Reauthenticate, delete_queued_files};
 pub use export::{

@@ -1218,11 +1218,24 @@ that is down keeps it queued, and one that refuses (the sender is not the vault'
 queued too, to be tried at the regular visits.
 
 A space is not deleted on purpose while a promotion another server signed is held at its home
-(`held_demotion`, "Home epochs, promotion and the fence"): that server is already the home by its
-own settings, would refuse the erasure for good and would keep the space. The deletion is refused
-with `409` `urn:kemlock:problem:home-change-waiting` until a server admin has accepted or refused
-the promotion. The home is also read again in the deleting transaction, so a space whose home moved
-after the request arrived is refused with `home-only`, as the fence refuses it.
+(`held_demotion`, "Home epochs, promotion and the fence"): that server is already the home by its own
+settings, would refuse the erasure for good and would keep the space. The deletion is refused with `409`
+`urn:kemlock:problem:home-change-waiting` until a server admin settles it (below). The home is also read
+again in the deleting transaction, so a space whose home moved after the request arrived is refused with
+`home-only`, as the fence refuses it.
+
+Deleting an account is refused in the same way, with the same `409`, while such a promotion is held at
+the home for the account's own vault or for a space only that account is in. It is asked before the
+proof is spent and before a deletion is scheduled, and again in the erasing transaction; a scheduled
+deletion that is due meanwhile stays on the schedule and is tried again at the next daily run. The
+erasure of an account copy its own home asked for, or that goes with an unpaired peer, isn't held up.
+
+What settles it is accepting the promotion (a space is then deleted at its new home), refusing it and
+then taking the other server out of the vault's servers, or unpairing that server. Refusing alone doesn't
+last: the server announces the promotion again at its next visit, within minutes, and it is held again.
+Taking the server out alone is refused while its promotion could still be accepted: it is answered first.
+None of these makes the other server delete a vault it is the home of by its own settings: its own admin
+or the vault's owner does that there.
 
 A replica accepts `Erase` only from a paired peer that is the vault's home by the settings it holds,
 that is, for a vault its admin accepted; an offer, accepted or not, is no ground for it (a vault with

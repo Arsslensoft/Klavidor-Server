@@ -250,6 +250,14 @@ where
     {
         return Err(AppError::Invalid("the last admin can't be deleted").into());
     }
+    if env
+        .privacy
+        .home_unsettled(user.id)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Err(AppError::HomeUnsettled.into());
+    }
     // Something is always asked beside the session, so a stolen one alone erases nothing.
     super::reauth::owner_proof(
         api,
@@ -380,6 +388,7 @@ fn doc_export() {}
         (status = 202, description = "Scheduled: the admin gave deleted accounts a grace period; carries `status` and `dueAt`"),
         (status = 400, description = "The login state was used before, or isn't well formed; the password or the fresh proof is missing (a wrong or used one answers `403 proof-refused`); `sign-in-again` for an account with no password and no passkey whose single sign-on isn't of the last 10 minutes; or the account is the last admin or the only owner of a space with other members", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "Wrong password, or not signed in", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`home-change-waiting`: another server asks to be the home of the account's vault, or of a space that goes with it, and a server admin has to settle that first", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many wrong passwords", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

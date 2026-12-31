@@ -47,6 +47,10 @@ pub enum AppError {
     /// cancels the deletion or the account is erased. Said only to whoever proved the credentials.
     #[error("the account is being deleted")]
     AccountBeingDeleted,
+    /// The account can't be deleted yet: another server asks to be the home of its vault, or of a
+    /// space that would go with it, and would keep its copy. A server admin settles that first.
+    #[error("a change of a vault's home waits for a server admin")]
+    HomeUnsettled,
     /// The account was made while "verify the email of a new account" was on and its address isn't
     /// confirmed yet: no session and no use until the link mailed to it is opened. Said only to
     /// whoever proved the credentials.

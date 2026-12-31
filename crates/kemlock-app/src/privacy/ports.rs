@@ -153,6 +153,15 @@ pub trait AccountEraser: Send + Sync {
     /// disabled or waiting to be erased. Asked before an erasure is made or scheduled.
     fn is_last_admin(&self, user: UserId) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Whether another server's claim to be the home waits for a server admin, for the account's own
+    /// vault or a space that goes with it, while this server is the home. That server would refuse
+    /// the erasure and keep its copy, so the claim is settled first. Asked before an erasure is
+    /// made or scheduled; [`erase_user`](AccountEraser::erase_user) and
+    /// [`erase_due_user`](AccountEraser::erase_due_user) look again in their transaction and
+    /// refuse with [`HOME_UNSETTLED`](super::HOME_UNSETTLED).
+    fn home_unsettled(&self, user: UserId)
+    -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// In one transaction: removes the account's items, attachment rows, Sends, devices, refresh
     /// tokens, two-step methods, key copies, approvals, space memberships and sign-in log, the emergency
     /// grants it gave or received, and the account row; and strips its name and email from the

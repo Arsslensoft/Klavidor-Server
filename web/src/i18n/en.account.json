@@ -591,6 +591,7 @@
   "security.delete.password": "Your master password",
   "security.delete.type": "Type {email} to confirm",
   "security.delete.confirm": "Delete the account for good",
+  "security.delete.homeWaiting": "Another server asks to become the home of your vault, or of a space only you are in. Ask a server admin to settle that first, then delete your account. The other server may keep its copy until its own admin deletes it.",
   "security.delete.lastOwner": "You are the only owner of a space with other members. Make one of them an owner, remove them, or delete the space, then try again.",
 
   "twoStep.scanTitle": "Add this account to your authenticator app",

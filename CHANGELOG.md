@@ -38,6 +38,9 @@ merged changes by their commit titles. This file keeps the summary that people r
 - `KEMLOCK_EMAIL_ATTEMPTS_LIMIT=0` counts as 1. With 0, some right codes were refused.
 - A server that held a copy of a space deleted at its home kept the space's name, members and collections,
   and removed only its items. It now removes all of it.
+- Deleting an account is refused while another server's claim to be the home of its vault, or of a space
+  only that account is in, waits for a server admin. The account was deleted here, and the other server
+  kept its copy without anyone being told.
 
 ## [0.7.1] - 2026-12-30
 

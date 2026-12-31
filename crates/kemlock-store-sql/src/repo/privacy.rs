@@ -811,6 +811,53 @@ async fn blocking<C: sea_orm::ConnectionTrait>(
     Ok(out)
 }
 
+/// Whether another server's claim to be the home of `vault` waits for an admin here, while this
+/// server is its home. The claimant would refuse an erasure from here for good.
+async fn claimed_elsewhere<C: ConnectionTrait>(
+    db: &C,
+    me: ServerId,
+    vault: Owner,
+) -> Result<bool, StoreError> {
+    let settings = vault_federation::Entity::find_by_id(owner_parts(vault))
+        .one(db)
+        .await
+        .store()?
+        .map(vault_federation::Model::into_domain)
+        .transpose()?;
+    Ok(settings.is_some_and(|held| held.home == me && !held.held_demotion.is_empty()))
+}
+
+/// [`claimed_elsewhere`] for what goes with the account `user`: its own vault, and each space
+/// nobody else is in, as [`erase_in`] deletes them.
+async fn home_unsettled<C: ConnectionTrait>(
+    db: &C,
+    me: ServerId,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    if claimed_elsewhere(db, me, Owner::User(UserId(user))).await? {
+        return Ok(true);
+    }
+    let places = members::Entity::find()
+        .filter(members::Column::UserId.eq(user))
+        .all(db)
+        .await
+        .store()?;
+    for place in places {
+        let alone = members::Entity::find()
+            .filter(members::Column::SpaceId.eq(place.space_id))
+            .filter(members::Column::UserId.ne(user))
+            .filter(members::Column::State.ne("revoked"))
+            .one(db)
+            .await
+            .store()?
+            .is_none();
+        if alone && claimed_elsewhere(db, me, Owner::Space(SpaceId(place.space_id))).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Everything of one account, in the caller's transaction.
 async fn erase_in(
     txn: &DatabaseTransaction,
@@ -1535,7 +1582,8 @@ enum When {
 
 impl SqlStore {
     /// Erases an account in one transaction. It refuses (`OWNER_REQUIRED`) while the account is
-    /// the only owner of a space that has other members.
+    /// the only owner of a space that has other members, and (`HOME_UNSETTLED`) while another
+    /// server claims to be the home of a vault that would go.
     pub(super) async fn erase_account(&self, user: &User) -> Result<ErasedRows, StoreError> {
         self.erase_account_when(user, true, When::Now)
             .await?
@@ -1616,7 +1664,15 @@ impl SqlStore {
         }
         let checked = if check_owners {
             match blocking(&txn, user.id.0).await {
-                Ok(blocked) if blocked.is_empty() => erase_in(&txn, user, self.origin()).await,
+                Ok(blocked) if blocked.is_empty() => {
+                    match home_unsettled(&txn, self.origin(), user.id.0).await {
+                        Ok(false) => erase_in(&txn, user, self.origin()).await,
+                        Ok(true) => Err(StoreError::Backend(
+                            kemlock_app::privacy::HOME_UNSETTLED.to_owned(),
+                        )),
+                        Err(err) => Err(err),
+                    }
+                }
                 Ok(_) => Err(StoreError::Backend(OWNER_REQUIRED.to_owned())),
                 Err(err) => Err(err),
             }
@@ -1784,6 +1840,10 @@ impl AccountEraser for SqlStore {
 
     async fn is_last_admin(&self, user: UserId) -> Result<bool, StoreError> {
         no_other_admin(self.reader(), user.0).await
+    }
+
+    async fn home_unsettled(&self, user: UserId) -> Result<bool, StoreError> {
+        home_unsettled(self.reader(), self.origin(), user.0).await
     }
 
     async fn queued_blobs(&self) -> Result<Vec<BlobId>, StoreError> {

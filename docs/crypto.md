@@ -3493,7 +3493,7 @@ not touched. The event log records `space.delete`, or `admin.space.delete` for a
 server that is the home of a federated space takes the request and queues the erasure for its
 replicas (`federation.md`, "Erasure reaches replicas"); a replica answers `409` `home-only`. The
 home answers `409` `home-change-waiting`, and deletes nothing, while a promotion another server
-signed waits for a server admin: the admin accepts or refuses it first.
+signed waits for a server admin (`federation.md`, "Erasure reaches replicas", says what settles it).
 
 ### Limits
 

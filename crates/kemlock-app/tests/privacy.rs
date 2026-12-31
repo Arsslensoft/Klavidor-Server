@@ -408,6 +408,49 @@ async fn a_refused_or_cancelled_erasure_mails_nobody() {
 }
 
 #[tokio::test]
+async fn an_account_is_not_erased_or_scheduled_while_another_server_claims_its_vault() {
+    let world = World::new();
+    let user = account("ada@example.org");
+    world.store.put_user(user.clone());
+    let privacy = FakePrivacy::new(&world.store);
+    let eraser = erase(&world, &privacy);
+
+    privacy.lock().home_unsettled = true;
+    for by in [Requester::Account, Requester::Admin(UserId::random())] {
+        assert_eq!(
+            eraser.execute(user.id, by).await,
+            Err(AppError::HomeUnsettled)
+        );
+    }
+    // Nor scheduled: a scheduled account can't sign in to take it back.
+    privacy.lock().retention.deleted_account_grace_days = 14;
+    assert_eq!(
+        eraser.execute(user.id, Requester::Account).await,
+        Err(AppError::HomeUnsettled)
+    );
+    assert!(privacy.lock().scheduled.is_empty());
+
+    // Claimed during the grace period: held, and done once it is settled.
+    privacy.lock().home_unsettled = false;
+    eraser
+        .execute(user.id, Requester::Account)
+        .await
+        .expect("scheduled");
+    world.env.clock.advance(Duration::days(15));
+    privacy.lock().home_unsettled = true;
+    assert_eq!(
+        eraser.erase_due(user.id).await,
+        Err(AppError::HomeUnsettled)
+    );
+    assert!(privacy.lock().erased.is_empty());
+    privacy.lock().home_unsettled = false;
+    assert!(matches!(
+        eraser.erase_due(user.id).await,
+        Ok(Some(Erasure::Erased(_)))
+    ));
+}
+
+#[tokio::test]
 async fn an_address_nobody_confirmed_is_not_told() {
     let world = World::new();
     let user = account("ada@example.org");
