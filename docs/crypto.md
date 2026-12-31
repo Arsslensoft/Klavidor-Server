@@ -943,6 +943,31 @@ old ones do not open under `R′`); the password, kit and passkey wraps of `R′
 same wraps of `R` at `N` do not open at `N′`; the new bundle and sealed private keys at `N′`, and
 the previous private keys sealed under `R′` at `N`.
 
+## What a device supports
+
+Before an account moves to a newer way (a newer password sign-in, a newer kind of passkey), the
+server has to know that every app on the account can use it. Each app says what it supports:
+
+- `clientFeatures` is a list of at most 16 names, each 1 to 32 of `a-z`, `0-9` and `-`, in the
+  `device` object of a sign-in and in the body of a refresh (`POST /kem/v1/auth/token`). The names
+  are `opaque2`, `passkey-mldsa` and `device-proof-2`. No app reports any yet: each sends an empty
+  list.
+- A client sends it only to a server whose `/kem/v1/config` lists the feature `client-features`,
+  because an older server refuses a refresh that carries it. When a request that carried it is
+  answered 400 and the config, read again, no longer lists the feature (the server was rolled
+  back), the client sends the request once more without it.
+- A sign-in or a refresh without the member means none, and clears what was kept: an app that was
+  rolled back must not keep what the newer one said.
+- A sign-in that owes a second step or waits for an approval registers the device later. The
+  features travel in the sealed sign-in challenge and in the stored approval request.
+- `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device
+  reports. A device counts when it was seen in the last 90 days, and a desktop vault
+  (`amethystora`) that never reported anything counts however long ago it was seen. With no device
+  counted the list is empty.
+- A device that signs in to a replica with its device key sends none; the refresh that follows
+  does. Copies of an account between servers carry none either, so a server that takes a vault over
+  counts a copied device as supporting nothing until it has refreshed there.
+
 ## `kx1`: the hybrid exchange key
 
 - Public key: `ML-KEM-1024 encapsulation key (1568) ‖ X25519 public key (32)`, 1600 bytes.
@@ -1124,13 +1149,19 @@ comes from outside, such as a DPoP proof's key.
 ## Public-key bundle and fingerprint
 
 ```
-bundle      = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
-              ‖ kx1 public key (1600) ‖ sig1 public key (1984)
+bundle_v1   = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig1 public key (1984)        (3621 bytes)
+bundle_v2   = "kemlock/v2/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig2 public key (2624)        (4261 bytes)
 fingerprint = SHA-512("kemlock/v1/fingerprint" ‖ bundle)
 ```
 
-The bundle is signed with the account's own `sig1` key under context `"bundle"`. The server checks
-that signature, under the key the bundle itself carries, when an account registers its keys and
+The label and the length together say which signing suite the account is on: `sig1`, or `sig2`
+([sig2-pq-spec.md](./sig2-pq-spec.md)). Any other label or length is refused. Readers take both,
+so someone on `sig2` is shared with like anyone else.
+
+The bundle is signed with the account's own signing key, the one it carries, under context
+`"bundle"`. The server checks that signature, under the key the bundle itself carries, when an account registers its keys and
 when a device enrols them, and refuses a bundle whose signature does not verify (invalid), so no
 client is ever given a bundle that does not prove its own key. People compare
 the fingerprint as 12 groups of 5 digits: group `i` (0 to 11) is
@@ -1613,6 +1644,13 @@ a contact.
 A passkey item is the body `kemlock-core` writes (`Passkey`): `id`, `credentialId`, `rpId`, `rpName`?,
 `userHandle`, `userName`, `userDisplayName`?, `privateKey` (PKCS#8 DER, base64), `algorithm`, `label`?,
 `note`?, `tags`?, `addedAt`, `updatedAt`?, `links`?, and the keys a later version adds.
+
+`algorithm` is the key's COSE number: -7 (ES256, also what an absent `algorithm` means), or -48, -49
+or -50 (ML-DSA-44, -65 and -87). An ML-DSA `privateKey` holds the seed alone: the 54-byte PKCS#8 of
+RFC 9881. The import parsers (`kemlock-import`) keep ES256 and ML-DSA keys. A file's ML-DSA key that
+holds both the seed and the expanded key is kept, as its seed, only when the seed gives that very
+expanded key; one that holds the expanded key alone is listed as left out, as the seed can't be
+worked out from it.
 
 #### Passkeys in a space
 
@@ -3987,8 +4025,11 @@ One JSON object, two-space indented, members in this order:
   becomes a custom field. A one-time-password item of a login that has no code of its own becomes
   that login's `totp` (one only: the login's `accountId`, else a `linkedLoginId`, else a two-way
   link), and passkey items linked to a login become its `fido2Credentials`, as Bitwarden has no
-  item that is only a code or a passkey. A code whose settings are not the usual ones is written
-  as an `otpauth://` or `steam://` link. A folder is one entry per path, named by the path, with the id
+  item that is only a code or a passkey. A passkey that is not ES256 is left out of `folders` and
+  `items` whole, as Bitwarden has no place for its key, and the web vault says how many before it
+  writes the file; `kemlock` holds it like any other item. A code whose settings are not the usual
+  ones is written as an `otpauth://` or `steam://` link. A folder is one entry per path, named by
+  the path, with the id
   `uuid4form(SHA-256("kemlock/v1/export-folder" ‖ path)[0..16])`, where `uuid4form` sets the version
   nibble to 4 and the variant bits as RFC 9562 does, so the same vault always names its folders the
   same.
@@ -4199,10 +4240,20 @@ beside the anchors; the apps sync it with their anchors.
 `server.key` is 32 random bytes in `data/server.key` (mode 0600), an environment variable or a
 mounted secret. Secrets the server must read are sealed as
 `u8(1) ‖ AES-256-GCM(HKDF(server.key, info = "kemlock/v1/server-seal" ‖ lp(purpose)), nonce, value,
-aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"token-signing-key"`,
-`"smtp-password"`.
+aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"smtp-password"`.
 
-One key is derived from `server.key` and stored nowhere, so every replica has the same: the one that
+**Access tokens** are compact JWS that only this server checks, so they carry a MAC and no
+signature. The protected header is exactly `{"alg":"HS512","typ":"at+jwt"}`, and the tag is
+HMAC-SHA-512 over `base64url(header) ‖ "." ‖ base64url(claims)` under
+`HKDF-SHA-512(ikm = server.key, no salt, info = "kemlock/v1/access-token-mac")`, 64 bytes. The key
+is stored nowhere, so every replica has the same, and a new `server.key` ends every access token.
+A release before this one signed them with Ed25519 (`alg: EdDSA`), under a key kept sealed in
+`token-signing-key.sealed` (purpose `"token-signing-key"`): the file stays for one release, unread,
+so that the server can be rolled back, and a key rotation still moves it. A token from before the
+change gets `401` with `error="invalid_token"`, and the client renews its session with its refresh
+token.
+
+Another key derived from `server.key` and stored nowhere is the one that
 signs what the **connector page** (`/kem/v1/webauthn`, where the extension and the app run a passkey
 ceremony) may make a credential from. It is a P-256 key whose private scalar is
 `HMAC-SHA-256(server.key, "kemlock/v1/connector-signing-key")`, hashed with SHA-256 again while it
@@ -4212,6 +4263,21 @@ those bytes with ECDSA P-256 and SHA-256 (`r ‖ s`, 64 bytes), handing out both
 `connector`. The page carries the public key (the uncompressed point) and makes a credential only
 from options whose signature verifies and that have not run out, allowing ten minutes for a fast
 device clock.
+
+What the page answers the **app** with is sealed, because any Android app can claim the app's
+callback scheme. The app names a one-time P-256 public key `rk`; the page makes its own, `epk`, and
+encrypts with AES-256-GCM (random 12-byte nonce, additional data the UTF-8 `state`, `result` being
+nonce, ciphertext and tag) under HKDF-SHA-256 with salt `epk ‖ rk` (both 65-byte points):
+
+| Seal | Asked with | HKDF input | HKDF info | Answer |
+| --- | --- | --- | --- | --- |
+| first | `rk` | ECDH x coordinate (32) | `kemlock-webauthn-result-v1` | `epk`, `result`, `state` |
+| second | `rk`, `v=2`, `rs` (32 random bytes) | ECDH x coordinate ‖ `rs` | `kemlock-webauthn-result-v2` | `v=2`, `epk`, `result`, `state` |
+
+`rs` travels in the fragment only, so a recorded callback can't be opened by working out an ECDH
+private key. Neither side falls back from the second seal to the first. The server lists
+`webauthn-seal-2`; a known answer is `web/src/lib/webauthnSeal2.vector.json`. The rules for both
+sides are in [self-hosting.md](./self-hosting.md).
 
 Secrets that belong to one account (its TOTP seed, the sealed lists and settings of its email
 and security-key methods, any stored YubiKey or Duo row that is kept but never used, and its

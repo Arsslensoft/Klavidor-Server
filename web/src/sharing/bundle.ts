@@ -1,17 +1,27 @@
 // A public-key bundle and its fingerprint, read here so the browser checks what it is told
 // (docs/crypto.md, "Public-key bundle and fingerprint"):
 //
-//   bundle      = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
+//   bundle_v1   = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
 //                 ‖ kx1 public key (1600) ‖ sig1 public key (1984)
+//   bundle_v2   = "kemlock/v2/bundle" ‖ account id (16) ‖ u32be(key version)
+//                 ‖ kx1 public key (1600) ‖ sig2 public key (2624)
 //   fingerprint = SHA-512("kemlock/v1/fingerprint" ‖ bundle)
+//
+// The label and the length together say which signing suite the account is on. Signatures are
+// checked in the worker, which reads the suite from the same bundle and requires both halves.
 //
 // People compare the fingerprint as 12 groups of 5 digits: group i is
 // u40be(fingerprint[5i .. 5i+5]) mod 100000. The worker computes the same text; this module
 // also gives the raw 64 bytes a confirmation carries, which the worker's text API doesn't.
-const BUNDLE_LABEL = new TextEncoder().encode('kemlock/v1/bundle');
 const FINGERPRINT_LABEL = new TextEncoder().encode('kemlock/v1/fingerprint');
 const KX1_LEN = 1600;
-const SIG1_LEN = 1984;
+
+export type SigSuite = 'sig1' | 'sig2';
+
+const LAYOUTS: ReadonlyArray<{ suite: SigSuite; label: Uint8Array; sigLen: number }> = [
+  { suite: 'sig1', label: new TextEncoder().encode('kemlock/v1/bundle'), sigLen: 1984 },
+  { suite: 'sig2', label: new TextEncoder().encode('kemlock/v2/bundle'), sigLen: 2624 },
+];
 
 export interface ParsedBundle {
   /** The account's id as 16 bytes. */
@@ -19,21 +29,27 @@ export interface ParsedBundle {
   keyVersion: number;
   /** The kx1 exchange public key: what a key is sealed to. */
   kx1: Uint8Array;
-  sig1: Uint8Array;
+  suite: SigSuite;
+  /** The signing public key, of the suite's length. */
+  sig: Uint8Array;
 }
 
 /** Splits a bundle into its parts; null when it isn't one. */
 export function parseBundle(bundle: Uint8Array): ParsedBundle | null {
-  const head = BUNDLE_LABEL.length;
-  if (bundle.length !== head + 16 + 4 + KX1_LEN + SIG1_LEN) return null;
-  for (let i = 0; i < head; i += 1) if (bundle[i] !== BUNDLE_LABEL[i]) return null;
+  const layout = LAYOUTS.find(
+    ({ label, sigLen }) =>
+      bundle.length === label.length + 16 + 4 + KX1_LEN + sigLen && label.every((byte, i) => bundle[i] === byte),
+  );
+  if (!layout) return null;
+  const head = layout.label.length;
   const view = new DataView(bundle.buffer, bundle.byteOffset, bundle.byteLength);
   const kxStart = head + 20;
   return {
     accountId: bundle.slice(head, head + 16),
     keyVersion: view.getUint32(head + 16),
     kx1: bundle.slice(kxStart, kxStart + KX1_LEN),
-    sig1: bundle.slice(kxStart + KX1_LEN),
+    suite: layout.suite,
+    sig: bundle.slice(kxStart + KX1_LEN),
   };
 }
 

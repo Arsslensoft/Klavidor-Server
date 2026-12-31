@@ -58,6 +58,7 @@ fn device_of(user: UserId, name: &str) -> Device {
         dpop_jkt: Some("jkt".to_owned()),
         created_at: datetime!(2026-01-03 00:00 UTC),
         last_seen_at: datetime!(2026-02-03 00:00 UTC),
+        client_features: None,
     }
 }
 

@@ -34,6 +34,7 @@ import {
   download,
   exportFilename,
   exportItemsOf,
+  passkeysBitwardenLeaves,
   toCsv,
 } from '@/import/exporter';
 import { type ImportOutcome, importItems, sourceMark } from '@/import/importItems';
@@ -146,6 +147,8 @@ export interface LeftOutOfExport {
   unreadable: number;
   /** Items the server served, or lists, that this browser did not take in. */
   refused: number;
+  /** Passkeys the chosen format can't hold: a Bitwarden file only. */
+  passkeys: number;
 }
 
 export interface ExportOptions {
@@ -455,6 +458,9 @@ export function ImportExportView({
                 {exportState.leftOut.refused > 0 ? (
                   <p>{t('ie.export.refused', { count: exportState.leftOut.refused })}</p>
                 ) : null}
+                {exportState.leftOut.passkeys > 0 ? (
+                  <p>{t('ie.export.passkeys', { count: exportState.leftOut.passkeys })}</p>
+                ) : null}
                 <div className="actions">
                   <Button
                     isDisabled={!exportReady}
@@ -598,8 +604,9 @@ export function ImportExportScreen({ deps }: { deps: ImportFlowDeps }) {
       const leftOut: LeftOutOfExport = {
         unreadable: items.filter((item) => item.data === null).length,
         refused: deps.refused?.(owners) ?? 0,
+        passkeys: options.format === 'bitwarden-json' ? passkeysBitwardenLeaves(items) : 0,
       };
-      if (!options.anyway && leftOut.unreadable + leftOut.refused > 0) {
+      if (!options.anyway && leftOut.unreadable + leftOut.refused + leftOut.passkeys > 0) {
         setExportState({ leftOut });
         return;
       }

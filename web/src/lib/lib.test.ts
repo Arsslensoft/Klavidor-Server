@@ -152,17 +152,18 @@ describe('server basics', () => {
     ]);
   });
 
-  it('wants an age recipient and the server.key confirmation for backups', () => {
+  it('wants a Klavidor backup key and the server.key confirmation for backups', () => {
     expect(issues({ backups: true })).toEqual([
-      'backupRecipient:error.ageRecipient',
+      'backupRecipient:error.backupKey',
       'serverKeyStored:error.serverKeyStored',
     ]);
-    // What age-keygen makes since 1.3 unless told otherwise: no backup could be written to it
-    expect(issues({ backups: true, backupRecipient: `age1pq1${'q'.repeat(1952)}`, serverKeyStored: true })).toEqual([
-      'backupRecipient:error.ageRecipient',
-    ]);
+    // First set-up takes no age key.
     const age = 'age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p';
-    expect(issues({ backups: true, backupRecipient: age, serverKeyStored: true })).toEqual([]);
+    expect(issues({ backups: true, backupRecipient: age, serverKeyStored: true })).toEqual([
+      'backupRecipient:error.backupKey',
+    ]);
+    const key = `klavidor1-backup-${'A'.repeat(2134)}`;
+    expect(issues({ backups: true, backupRecipient: key, serverKeyStored: true })).toEqual([]);
   });
 
   it('needs domains when joining by domain', () => {

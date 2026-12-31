@@ -16,8 +16,9 @@
 //! gives the encryption and MAC keys, `encKeyValidation_DO_NOT_EDIT` is opened first (a MAC failure
 //! is a wrong password), and `data` holds the plain export as an `EncString`.
 //!
-//! Passkeys come with their private keys (`login.fido2Credentials`); only ES256 keys are kept, and
-//! the others are listed as skipped.
+//! Passkeys come with their private keys (`login.fido2Credentials`); ES256 and ML-DSA keys are
+//! kept, an ML-DSA key as its seed, and the others are listed as skipped. Bitwarden's own exports
+//! name ECDSA on P-256; an ML-DSA key is known by its PKCS#8, whatever those members say.
 
 use std::collections::HashMap;
 
@@ -32,7 +33,10 @@ use crate::model::{
     ImportBatch, KemlockItem, Login, Meta, Note, Passkey, PreviousPassword, SharedKind, SkipReason,
     SshKey, UriMatch, UriRule,
 };
-use crate::passkey::{cose_algorithm_of_pkcs8, decode_base64_any, encode_base64, encode_base64url};
+use crate::passkey::{
+    PasskeyKeyRead, cose_algorithm_of_pkcs8, decode_base64_any, encode_base64, encode_base64url,
+    is_supported_passkey, read_passkey_key,
+};
 use crate::util::{
     card_brand, card_number, clean_notes, decode_text, is_blank, jarr, jbool, jint, jstr, nonblank,
     or_default, parse_iso_ms, parse_month, parse_year, scalar_text,
@@ -326,7 +330,12 @@ fn read_login(
             PasskeyRead::Unsupported => b.skip(
                 title,
                 SkipReason::UnsupportedPasskey,
-                Some("Klavidor keeps ES256 passkeys only"),
+                Some("a passkey of a type Klavidor doesn't keep"),
+            ),
+            PasskeyRead::NoSeed => b.skip(
+                title,
+                SkipReason::PasskeyWithoutSeed,
+                Some("a passkey's key was saved without its seed"),
             ),
             PasskeyRead::Damaged => b.skip(
                 title,
@@ -413,8 +422,10 @@ fn read_identity(identity: &Value, name: String, notes: Option<String>) -> Ident
 #[derive(Debug, PartialEq, Eq)]
 enum PasskeyRead {
     Kept(Passkey),
-    /// Not an ES256 key.
+    /// Neither an ES256 nor an ML-DSA key.
     Unsupported,
+    /// An ML-DSA key with no seed.
+    NoSeed,
     /// Missing or damaged parts.
     Damaged,
 }
@@ -447,7 +458,16 @@ fn guid_bytes(text: &str) -> Option<Vec<u8>> {
 /// as a GUID and any other as `b64.` and base64url; the key is PKCS#8 in base64url.
 fn passkey_from(credential: &Value) -> PasskeyRead {
     let is = |key: &str, want: &str| jstr(credential, key) == Some(want);
-    if !is("keyType", "public-key") || !is("keyAlgorithm", "ECDSA") || !is("keyCurve", "P-256") {
+    if !is("keyType", "public-key") {
+        return PasskeyRead::Unsupported;
+    }
+    let key = jstr(credential, "keyValue").and_then(decode_base64_any);
+    let es256_named = is("keyAlgorithm", "ECDSA") && is("keyCurve", "P-256");
+    let ml_dsa = key
+        .as_deref()
+        .and_then(cose_algorithm_of_pkcs8)
+        .is_some_and(|cose| cose != COSE_ES256 && is_supported_passkey(cose));
+    if !es256_named && !ml_dsa {
         return PasskeyRead::Unsupported;
     }
     let raw_id = jstr(credential, "credentialId").unwrap_or("").trim();
@@ -456,7 +476,6 @@ fn passkey_from(credential: &Value) -> PasskeyRead {
     } else {
         guid_bytes(raw_id)
     };
-    let key = jstr(credential, "keyValue").and_then(decode_base64_any);
     let user_handle = jstr(credential, "userHandle").and_then(decode_base64_any);
     let rp_id = jstr(credential, "rpId").unwrap_or("").trim().to_lowercase();
     let (Some(id), Some(key), Some(user_handle)) = (id, key, user_handle) else {
@@ -465,11 +484,12 @@ fn passkey_from(credential: &Value) -> PasskeyRead {
     if id.is_empty() || key.is_empty() || user_handle.is_empty() || rp_id.is_empty() {
         return PasskeyRead::Damaged;
     }
-    match cose_algorithm_of_pkcs8(&key) {
-        Some(COSE_ES256) => {}
-        Some(_) => return PasskeyRead::Unsupported,
-        None => return PasskeyRead::Damaged,
-    }
+    let (key, algorithm) = match read_passkey_key(&key) {
+        PasskeyKeyRead::Kept { der, algorithm } => (der, algorithm),
+        PasskeyKeyRead::Unsupported => return PasskeyRead::Unsupported,
+        PasskeyKeyRead::NoSeed => return PasskeyRead::NoSeed,
+        PasskeyKeyRead::Damaged => return PasskeyRead::Damaged,
+    };
     PasskeyRead::Kept(Passkey {
         credential_id: encode_base64url(&id),
         rp_id,
@@ -478,7 +498,7 @@ fn passkey_from(credential: &Value) -> PasskeyRead {
         user_name: jstr(credential, "userName").unwrap_or("").to_string(),
         user_display_name: nonblank(jstr(credential, "userDisplayName")),
         private_key: encode_base64(&key),
-        algorithm: COSE_ES256,
+        algorithm,
         created_ms: jstr(credential, "creationDate").and_then(parse_iso_ms),
     })
 }
@@ -734,6 +754,53 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// A login with one passkey whose key is `der`, its other members as `names` writes them.
+    fn with_key(der: &[u8], names: &str) -> ImportBatch {
+        let text = format!(
+            r#"{{"items":[{{"type":1,"name":"X","login":{{"fido2Credentials":[
+                {{"keyType":"public-key",{names}"credentialId":"b64.AQIDBA","keyValue":"{}","rpId":"a.b","userHandle":"AQID"}}]}}}}]}}"#,
+            encode_base64url(der)
+        );
+        read(&text, None).expect("batch")
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_is_kept_as_its_seed_whatever_the_members_name() {
+        use crate::model::{COSE_ML_DSA_44, COSE_ML_DSA_65, COSE_ML_DSA_87};
+
+        const SEED_44: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa44-seed.der");
+        const SEED_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-seed.der");
+        const BOTH_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-both.der");
+        const SEED_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-seed.der");
+        const BOTH_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-both.der");
+
+        let es256 = r#""keyAlgorithm":"ECDSA","keyCurve":"P-256","#;
+        let other = r#""keyAlgorithm":"ML-DSA","#;
+        for (cose, seed, der) in [
+            (COSE_ML_DSA_44, SEED_44, SEED_44),
+            (COSE_ML_DSA_65, SEED_65, BOTH_65),
+            (COSE_ML_DSA_87, SEED_87, BOTH_87),
+        ] {
+            for names in [es256, other, ""] {
+                let batch = with_key(der, names);
+                assert!(batch.skipped.is_empty(), "{:?}", batch.skipped);
+                let passkey = &batch.logins[0].passkeys[0];
+                assert_eq!(passkey.algorithm, cose);
+                assert_eq!(passkey.private_key, encode_base64(seed));
+            }
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_with_no_seed_is_listed_with_its_reason() {
+        let expanded = include_bytes!("../tests/fixtures/passkeys/mldsa65-expanded.der");
+        let batch = with_key(expanded, "");
+        assert!(batch.logins[0].passkeys.is_empty());
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].reason, SkipReason::PasskeyWithoutSeed);
+        assert_eq!(batch.skipped[0].name.as_deref(), Some("X"));
     }
 
     #[test]

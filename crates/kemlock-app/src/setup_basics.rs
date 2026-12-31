@@ -45,7 +45,7 @@ pub struct BackupBasics {
     pub every: String,
     /// `7`, `14` or `30`.
     pub keep: String,
-    /// The age recipient the archives are encrypted to.
+    /// The Klavidor backup key the archives are encrypted to.
     pub recipient: String,
 }
 
@@ -83,7 +83,7 @@ fn invalid(key: &str) -> AppError {
         "smtp_username" => "server basics: the mail user is too long or has odd characters",
         "backup_keep" => "server basics: backups keep 7, 14 or 30",
         "backup_recipient" => {
-            "server basics: the backup recipient must be a Klavidor backup key (klavidor1-backup-..., from klavidor-cli backup keygen) or an age public key (age1 and 58 more characters)"
+            "server basics: use a Klavidor backup key (klavidor1-backup-...). Run klavidor-cli backup keygen to make one."
         }
         _ => "server basics: a value isn't valid",
     })
@@ -159,8 +159,12 @@ impl ServerBasics {
                 };
                 if backups.recipient.trim().is_empty() {
                     return Err(AppError::Invalid(
-                        "server basics: backups need a backup key or an age recipient to encrypt to",
+                        "server basics: backups need a backup key to encrypt to",
                     ));
+                }
+                // Set-up takes only the newer kind of key: see `Settings::apply`.
+                if backups.recipient.trim().starts_with("age1") {
+                    return Err(invalid("backup_recipient"));
                 }
                 set(&mut changes, "backup_schedule", schedule)?;
                 set(&mut changes, "backup_keep", &backups.keep)?;
@@ -328,7 +332,7 @@ mod tests {
         b.backups = Some(BackupBasics {
             every: "six-hours".into(),
             keep: "14".into(),
-            recipient: "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+            recipient: format!("klavidor1-backup-{}", crate::b64url::encode(&[7u8; 1600])),
         });
         let changes = b.changes().expect("valid");
         assert_eq!(
@@ -360,7 +364,14 @@ mod tests {
             });
             assert!(b.changes().is_err(), "{every} {keep} {recipient}");
         }
-        for (recipient, named) in [("", "a backup key"), ("ssh-rsa x", "klavidor1-backup-")] {
+        for (recipient, named) in [
+            ("", "a backup key"),
+            ("ssh-rsa x", "klavidor1-backup-"),
+            (
+                "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+                "klavidor1-backup-",
+            ),
+        ] {
             b.backups = Some(BackupBasics {
                 every: "night".into(),
                 keep: "7".into(),

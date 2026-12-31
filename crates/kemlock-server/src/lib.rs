@@ -41,3 +41,5 @@ pub mod web;
 
 pub use app::{Built, RunError, build, run};
 pub use config::{Config, ConfigError};
+/// Each program of this package calls it first in `main`.
+pub use kemlock_identity::install_crypto_provider;

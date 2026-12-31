@@ -68,13 +68,13 @@ async fn a_fresh_data_folder_gets_its_keys_and_a_working_server() {
     let dir = TempDir::new("fresh");
     let built = build(&config(&dir.0)).await.expect("the server builds");
 
-    for file in [
-        keys::SERVER_KEY_FILE,
-        keys::OPAQUE_SETUP_FILE,
-        keys::SIGNING_KEY_FILE,
-    ] {
+    for file in [keys::SERVER_KEY_FILE, keys::OPAQUE_SETUP_FILE] {
         assert!(dir.0.join(file).is_file(), "{file} was made");
     }
+    assert!(
+        !dir.0.join(keys::SIGNING_KEY_FILE).exists(),
+        "access tokens need no key file"
+    );
     assert_eq!(
         std::fs::read(dir.0.join(keys::SERVER_KEY_FILE))
             .expect("readable")
@@ -113,7 +113,9 @@ async fn a_restart_keeps_the_keys_and_the_servers_identity() {
     let dir = TempDir::new("restart");
     let first = build(&config(&dir.0)).await.expect("the server builds");
     let key = std::fs::read(dir.0.join(keys::SERVER_KEY_FILE)).expect("readable");
-    let signing = std::fs::read(dir.0.join(keys::SIGNING_KEY_FILE)).expect("readable");
+    // What an earlier release left stays as it is, unread, for a rollback: bytes that nothing
+    // could open don't stop the server.
+    std::fs::write(dir.0.join(keys::SIGNING_KEY_FILE), b"an old key").expect("written");
     let (_, before) = get(&first.router, "/kem/v1/config").await;
     first.store.close().await.expect("closes");
 
@@ -126,7 +128,7 @@ async fn a_restart_keeps_the_keys_and_the_servers_identity() {
     );
     assert_eq!(
         std::fs::read(dir.0.join(keys::SIGNING_KEY_FILE)).expect("readable"),
-        signing
+        b"an old key"
     );
     let (_, after) = get(&second.router, "/kem/v1/config").await;
     assert_eq!(before["serverId"], after["serverId"]);

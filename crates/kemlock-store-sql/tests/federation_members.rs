@@ -78,6 +78,7 @@ fn device(user: UserId, id: DeviceId) -> Device {
         dpop_jkt: Some(format!("jkt-{}", id.0)),
         created_at: MADE_AT,
         last_seen_at: MADE_AT,
+        client_features: None,
     }
 }
 
@@ -195,6 +196,7 @@ async fn only_a_real_removal_is_recorded_as_a_sign_out(store: &SqlStore) {
             dpop_jkt: Some("another".to_owned()),
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
+            client_features: None,
         },
     )
     .await

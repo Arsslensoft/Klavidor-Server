@@ -526,7 +526,7 @@ export type PeerOperator = 'own' | 'other';
 /** Why a server still holds a copy of a vault that is no longer copied to it. */
 export type KeptCopy = 'home' | 'own-account' | 'unsynced' | 'sends' | 'other' | 'too-large' | 'paused' | 'failed' | 'no-room';
 
-/** A server's identity as the console shows it. `identityKey` is the `sig1` public key, base64url. */
+/** A server's identity as the console shows it. `identityKey` is its `sig1` or `sig2` public key, base64url. */
 export interface ServerView {
   serverId: string;
   name: string;

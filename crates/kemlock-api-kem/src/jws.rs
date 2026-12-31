@@ -1,14 +1,17 @@
-//! Access tokens: compact JWS signed with Ed25519 (`alg: EdDSA`).
+//! Access tokens: compact JWS with an HMAC-SHA-512 tag (`alg: HS512`). Only this server checks
+//! them, so no public key is needed, and a quantum computer that could forge a signature from one
+//! has nothing to work from. The key is derived from `server.key` (`kemlock-server`'s
+//! `keys::access_token_key`), so every replica agrees on it.
 //!
 //! The claims are `sub` (account), `did` (device), `sid` (security stamp), `adm`, `atm` (time of
 //! the sign-in), `fam` (the session's refresh-token family), `iat`, `exp` and `cnf.jkt`, the
 //! thumbprint of the device's DPoP key (RFC 9449 section 6). Tokens are checked
-//! for signature and expiry here; whether `cnf.jkt` is the proof's key and whether the stamp is
+//! for their tag and expiry here; whether `cnf.jkt` is the proof's key and whether the stamp is
 //! still the account's is `kemlock_app::Authenticate`'s job.
 
 use kemlock_app::b64url;
-use kemlock_app::ports::{AccessClaims, CryptoError, TokenSigner};
-use kemlock_crypto::ed25519::{self, SigningKey};
+use kemlock_app::ports::{AccessClaims, CryptoError, TokenSigner, Zeroizing};
+use kemlock_crypto::hash;
 use kemlock_domain::{DeviceId, UserId};
 use serde_json::{Value, json};
 use std::fmt;
@@ -17,19 +20,14 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The JWS protected header of every access token.
-const HEADER: &str = r#"{"alg":"EdDSA","typ":"at+jwt"}"#;
+const HEADER: &str = r#"{"alg":"HS512","typ":"at+jwt"}"#;
 /// How far in the future an `iat` may be before the token is refused.
 const IAT_LEEWAY_SECS: i64 = 60;
 
-struct Inner {
-    key: SigningKey,
-    public_key: [u8; 32],
-}
-
-/// Signs and checks access tokens. Cheap to clone.
+/// Makes and checks access tokens. Cheap to clone.
 #[derive(Clone)]
 pub struct JwsTokenSigner {
-    inner: Arc<Inner>,
+    key: Arc<Zeroizing<[u8; 64]>>,
 }
 
 impl fmt::Debug for JwsTokenSigner {
@@ -39,16 +37,12 @@ impl fmt::Debug for JwsTokenSigner {
 }
 
 impl JwsTokenSigner {
-    pub fn new(key: SigningKey) -> Self {
-        let public_key = key.public_key();
-        JwsTokenSigner {
-            inner: Arc::new(Inner { key, public_key }),
-        }
+    pub fn new(key: Zeroizing<[u8; 64]>) -> Self {
+        JwsTokenSigner { key: Arc::new(key) }
     }
 
-    /// The public key tokens verify against.
-    pub fn public_key(&self) -> [u8; 32] {
-        self.inner.public_key
+    fn tag(&self, signing_input: &str) -> [u8; 64] {
+        hash::hmac_sha512(self.key.as_slice(), signing_input.as_bytes())
     }
 }
 
@@ -88,8 +82,8 @@ impl TokenSigner for JwsTokenSigner {
             b64url::encode(HEADER.as_bytes()),
             b64url::encode(payload.to_string().as_bytes())
         );
-        let signature = self.inner.key.sign(signing_input.as_bytes());
-        format!("{signing_input}.{}", b64url::encode(&signature))
+        let tag = self.tag(&signing_input);
+        format!("{signing_input}.{}", b64url::encode(&tag))
     }
 
     fn verify(&self, token: &str, now: OffsetDateTime) -> Result<AccessClaims, CryptoError> {
@@ -103,10 +97,10 @@ impl TokenSigner for JwsTokenSigner {
         if b64url::decode(h).as_deref() != Some(HEADER.as_bytes()) {
             return Err(CryptoError::Invalid);
         }
-        let signature = b64url::decode(s).ok_or(CryptoError::Invalid)?;
-        let signing_input = format!("{h}.{p}");
-        ed25519::verify(&self.inner.public_key, signing_input.as_bytes(), &signature)
-            .map_err(|_| CryptoError::Invalid)?;
+        let tag = b64url::decode(s).ok_or(CryptoError::Invalid)?;
+        if !hash::ct_eq(&self.tag(&format!("{h}.{p}")), &tag) {
+            return Err(CryptoError::Invalid);
+        }
 
         let payload = b64url::decode(p).ok_or(CryptoError::Invalid)?;
         let claims: Value = serde_json::from_slice(&payload).map_err(|_| CryptoError::Invalid)?;
@@ -148,10 +142,11 @@ impl TokenSigner for JwsTokenSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kemlock_crypto::ed25519::SigningKey;
     use time::Duration;
 
     fn signer() -> JwsTokenSigner {
-        JwsTokenSigner::new(SigningKey::from_seed(&[1u8; 32]))
+        JwsTokenSigner::new(Zeroizing::new([1u8; 64]))
     }
 
     fn claims(now: OffsetDateTime) -> AccessClaims {
@@ -191,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_is_eddsa() {
+    fn the_header_is_hs512() {
         let token = signer().sign(&claims(now()));
         let header = b64url::decode(token.split('.').next().expect("a header")).expect("b64");
         assert_eq!(header, HEADER.as_bytes());
@@ -218,14 +213,43 @@ mod tests {
     }
 
     #[test]
-    fn another_servers_key_is_refused() {
+    fn another_key_refuses_it() {
         let token = signer().sign(&claims(now()));
-        let other = JwsTokenSigner::new(SigningKey::from_seed(&[2u8; 32]));
+        let other = JwsTokenSigner::new(Zeroizing::new([2u8; 64]));
         assert_eq!(other.verify(&token, now()), Err(CryptoError::Invalid));
     }
 
     #[test]
-    fn tampering_with_the_payload_is_refused() {
+    fn an_ed25519_token_is_refused() {
+        // What the server wrote before: the same claims, signed with its Ed25519 key.
+        let token = signer().sign(&claims(now()));
+        let payload = token.split('.').nth(1).expect("a payload");
+        let header = b64url::encode(br#"{"alg":"EdDSA","typ":"at+jwt"}"#);
+        let signing_input = format!("{header}.{payload}");
+        let signature = SigningKey::from_seed(&[1u8; 32]).sign(signing_input.as_bytes());
+        let old = format!("{signing_input}.{}", b64url::encode(&signature));
+        assert_eq!(signer().verify(&old, now()), Err(CryptoError::Invalid));
+    }
+
+    #[test]
+    fn alg_none_is_refused() {
+        let token = signer().sign(&claims(now()));
+        let payload = token.split('.').nth(1).expect("a payload");
+        let header = b64url::encode(br#"{"alg":"none","typ":"at+jwt"}"#);
+        for bad in [
+            format!("{header}.{payload}."),
+            format!("{header}.{payload}"),
+        ] {
+            assert_eq!(
+                signer().verify(&bad, now()),
+                Err(CryptoError::Invalid),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_claim_is_refused() {
         let c = claims(now());
         let token = signer().sign(&c);
         let mut parts: Vec<&str> = token.split('.').collect();
@@ -247,12 +271,14 @@ mod tests {
         let s = signer();
         let token = s.sign(&claims(now()));
         let rest = token.split_once('.').expect("a dot").1;
-        let none_header = b64url::encode(br#"{"alg":"none","typ":"at+jwt"}"#);
+        let other_header = b64url::encode(br#"{"alg":"HS256","typ":"at+jwt"}"#);
+        let cut = &token[..token.len() - 2];
         for bad in [
             String::new(),
             "a.b".to_owned(),
             "a.b.c.d".to_owned(),
-            format!("{none_header}.{rest}"),
+            format!("{other_header}.{rest}"),
+            cut.to_owned(),
         ] {
             assert_eq!(s.verify(&bad, now()), Err(CryptoError::Invalid), "{bad}");
         }

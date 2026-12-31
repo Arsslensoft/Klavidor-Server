@@ -135,6 +135,8 @@ export interface DeviceDto {
   id?: string | null;
   name: string;
   kind?: DeviceKind | null;
+  /** Only for a server that lists `client-features`. */
+  clientFeatures?: string[];
 }
 
 export interface OpaqueFinishRequest {
@@ -172,6 +174,8 @@ export interface TwoFactorRequest {
 export interface RefreshRequest {
   grantType: 'refresh_token';
   refreshToken: string;
+  /** Only for a server that lists `client-features`. */
+  clientFeatures?: string[];
 }
 
 export interface TotpEnrolResponse {

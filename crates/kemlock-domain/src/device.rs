@@ -2,7 +2,7 @@
 
 use crate::ids::{DeviceId, UserId};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 /// What kind of app a device is, for the Devices screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,10 +46,86 @@ pub struct Device {
     pub dpop_jkt: Option<String>,
     pub created_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
+    /// The newer ways the app on the device says it supports (`clientFeatures`, such as
+    /// `opaque2`), from its last sign-in or refresh; `None` when that one didn't say.
+    pub client_features: Option<Vec<String>>,
 }
 
 impl Device {
     pub const MAX_NAME_LEN: usize = 64;
+
+    /// The most feature names a client may report.
+    pub const MAX_FEATURES: usize = 16;
+
+    /// The most characters of one feature name.
+    pub const MAX_FEATURE_LEN: usize = 32;
+
+    /// The longest the names get joined by commas, as they are stored.
+    pub const MAX_FEATURES_TEXT_LEN: usize = Self::MAX_FEATURES * (Self::MAX_FEATURE_LEN + 1) - 1;
+
+    /// How long after it was last seen a device still counts when asking what every device of an
+    /// account supports.
+    pub const FEATURE_WINDOW: Duration = Duration::days(90);
+
+    /// The feature names a client reported, as they are kept: sorted, each once. `None` when
+    /// there are more than [`MAX_FEATURES`](Self::MAX_FEATURES), or one isn't 1 to 32 of
+    /// `a-z`, `0-9` and `-`.
+    pub fn clean_features(mut names: Vec<String>) -> Option<Vec<String>> {
+        let well_formed = |name: &String| {
+            (1..=Self::MAX_FEATURE_LEN).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if names.len() > Self::MAX_FEATURES || !names.iter().all(well_formed) {
+            return None;
+        }
+        names.sort_unstable();
+        names.dedup();
+        Some(names)
+    }
+
+    /// Feature names as one text, for a column or a sealed challenge.
+    pub fn features_text(names: &[String]) -> String {
+        names.join(",")
+    }
+
+    /// The names of a [`features_text`](Self::features_text).
+    pub fn features_of_text(text: &str) -> Vec<String> {
+        text.split(',')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether the device said it supports `feature`.
+    pub fn supports(&self, feature: &str) -> bool {
+        self.client_features
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|name| name == feature))
+    }
+
+    /// Whether the device counts when asking what every device seen since `seen_since` supports.
+    /// A desktop vault that has never said counts however long ago it was seen: no released one
+    /// supports any feature, and it may be opened again at any time.
+    pub fn counts_since(&self, seen_since: OffsetDateTime) -> bool {
+        self.last_seen_at >= seen_since
+            || (self.kind == DeviceKind::Amethystora && self.client_features.is_none())
+    }
+
+    /// The names that every one of `devices` that [counts](Self::counts_since) reports. None
+    /// when no device counts.
+    pub fn shared_features(devices: &[Device], seen_since: OffsetDateTime) -> Vec<String> {
+        let mut counted = devices.iter().filter(|d| d.counts_since(seen_since));
+        let Some(first) = counted.next() else {
+            return Vec::new();
+        };
+        let mut shared = first.client_features.clone().unwrap_or_default();
+        for device in counted {
+            shared.retain(|name| device.supports(name));
+        }
+        shared
+    }
 
     /// A device name as shown: trimmed, control characters dropped, at most 64 characters.
     pub fn clean_name(raw: &str) -> String {
@@ -96,6 +172,34 @@ mod tests {
                 .iter()
                 .all(|t| browser_name(*t).is_some())
         );
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn feature_names_are_sorted_and_checked() {
+        assert_eq!(
+            Device::clean_features(names(&["passkey-mldsa", "opaque2", "opaque2"])),
+            Some(names(&["opaque2", "passkey-mldsa"]))
+        );
+        assert_eq!(Device::clean_features(Vec::new()), Some(Vec::new()));
+        for bad in ["", "Opaque2", "a b", "a,b", "a_b", &"x".repeat(33)] {
+            assert_eq!(Device::clean_features(names(&[bad])), None, "{bad:?}");
+        }
+        let many: Vec<String> = (0..17).map(|n| format!("f{n}")).collect();
+        assert_eq!(Device::clean_features(many), None);
+    }
+
+    #[test]
+    fn the_longest_report_fits_where_it_is_stored() {
+        let long: Vec<String> = (0..16).map(|n| format!("{n:0>32}")).collect();
+        let kept = Device::clean_features(long).expect("sixteen names of the full length");
+        let text = Device::features_text(&kept);
+        assert_eq!(text.len(), Device::MAX_FEATURES_TEXT_LEN);
+        assert_eq!(Device::features_of_text(&text), kept);
+        assert!(Device::features_of_text("").is_empty());
     }
 
     #[test]

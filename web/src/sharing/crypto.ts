@@ -44,7 +44,7 @@ export interface SharingCrypto {
    */
   sealEmergencyKey(bundle: Uint8Array, bundleSignature: Uint8Array, granteeId: string): Promise<Uint8Array>;
   /**
-   * A sig1 signature (3,373 bytes) over a member-confirmation statement (docs/crypto.md), under
+   * A `sig1` or `sig2` signature over a member-confirmation statement (docs/crypto.md), under
    * context `confirm`, with the account's key. The worker signs nothing else.
    */
   signStatement(statement: Uint8Array, context: string): Promise<Uint8Array>;

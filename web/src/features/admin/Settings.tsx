@@ -144,7 +144,7 @@ const EXAMPLES: Record<string, MessageId> = {
   security_encryption: 'ph.pgpKeyUrl',
   kemlock_push_relay_url: 'ph.relayUrl',
   backup_destination: 'ph.backupFolder',
-  backup_recipient: 'ph.ageRecipient',
+  backup_recipient: 'ph.backupKey',
 };
 
 /** What goes in a secret's box while none is kept. */
@@ -430,6 +430,11 @@ export function AddressCard({ address }: { address: ServerAddress }) {
   );
 }
 
+/** Whether backups are encrypted to an age key: still used, and worth replacing. */
+function usesOlderBackupKey(settings: AdminSetting[]): boolean {
+  return settings.some((setting) => setting.key === 'backup_recipient' && (setting.value ?? '').startsWith('age1'));
+}
+
 export interface SettingsViewProps {
   settings: AdminSetting[];
   onSave: (changes: SettingChanges, group: string) => void;
@@ -464,7 +469,13 @@ export function SettingsView({ settings, onSave, savedGroup, savingGroup, saves,
           saving={savingGroup === view.group}
           onSave={onSave}
           error={failedGroup === view.group ? error : undefined}
-          warning={view.group === 'reports' && breachLookupWarning ? t('admin.settings.reports.warning') : undefined}
+          warning={
+            view.group === 'reports' && breachLookupWarning
+              ? t('admin.settings.reports.warning')
+              : view.group === 'backups' && usesOlderBackupKey(view.settings)
+                ? t('admin.settings.backups.olderKey')
+                : undefined
+          }
         />
       ))}
       {address ? <AddressCard address={address} /> : null}

@@ -30,6 +30,8 @@ struct Keycloak {
 
 impl Keycloak {
     fn new(username: &'static str, password: &'static str) -> Keycloak {
+        // This client may be built before the server is, and reqwest needs a TLS provider.
+        kemlock_server::install_crypto_provider();
         Keycloak {
             http: ClientBuilder::new()
                 .redirect(Policy::none())

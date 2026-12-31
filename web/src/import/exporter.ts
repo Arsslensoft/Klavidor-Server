@@ -111,6 +111,26 @@ export function toCsv(items: VaultItem[], options: { protectFormulas?: boolean }
   return { csv: `${rows.join('\r\n')}\r\n`, written, left };
 }
 
+/**
+ * How many passkeys a Bitwarden export leaves out, as kemlock-import's `bitwarden_export` writes it:
+ * every one that is not ES256, which is what a passkey with no `algorithm` is. They are the passkey
+ * items and the lists an older save kept inside a login, each passkey counted once.
+ */
+export function passkeysBitwardenLeaves(items: VaultItem[]): number {
+  const found = new Set<unknown>();
+  for (const item of items) {
+    const held: unknown =
+      item.kind === 'passkey' ? [item.data] : item.kind === 'login' ? item.data?.['passkeys'] : undefined;
+    if (!Array.isArray(held)) continue;
+    for (const passkey of held as unknown[]) {
+      if (typeof passkey !== 'object' || passkey === null) continue;
+      const { algorithm, credentialId } = passkey as { algorithm?: unknown; credentialId?: unknown };
+      if (typeof algorithm === 'number' && algorithm !== -7) found.add(credentialId ?? passkey);
+    }
+  }
+  return found.size;
+}
+
 /** The opened, readable items of `owners`, in the shape the worker's exporters take. */
 /**
  * What a restore of a Klavidor export reads from one file (kemlock-import `Limits`): more items are

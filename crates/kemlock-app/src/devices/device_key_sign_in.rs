@@ -192,8 +192,16 @@ where
         {
             return Err(AppError::Unauthorized);
         }
+        // This sign-in carries no features, so it says none; the refresh that follows does.
+        if device.client_features.is_some() {
+            self.sessions
+                .devices
+                .set_client_features(device.id, jkt, None)
+                .await?;
+        }
         let device = Device {
             last_seen_at: now,
+            client_features: None,
             ..device
         };
         // Device-key sign-in on a replica proves only possession of a copied device key, with no

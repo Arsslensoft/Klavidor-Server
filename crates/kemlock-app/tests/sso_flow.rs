@@ -1847,6 +1847,7 @@ async fn a_password_sign_in_of_the_same_device_is_no_longer_an_sso_session() {
                 id: Some(device),
                 name: "Pixel".to_owned(),
                 kind: DeviceKind::KemlockAndroid,
+                client_features: None,
             },
             JKT,
         )

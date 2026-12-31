@@ -164,6 +164,7 @@ where
                     id: Some(challenge.device),
                     name: challenge.device_name,
                     kind: challenge.device_kind,
+                    client_features: challenge.client_features,
                 },
                 &input.jkt,
             )
@@ -270,6 +271,7 @@ where
                     id: Some(challenge.device),
                     name: challenge.device_name,
                     kind: challenge.device_kind,
+                    client_features: challenge.client_features,
                 },
                 jkt,
             )

@@ -1,4 +1,4 @@
-//! SHA-256, HMAC-SHA-256 and a constant-time comparison.
+//! SHA-256, HMAC, HKDF-SHA-512 and a constant-time comparison.
 
 use subtle::ConstantTimeEq as _;
 
@@ -12,6 +12,22 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// HMAC-SHA-256 of `data` under `key` (any length).
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     Active::hmac_sha256(key, data)
+}
+
+/// HMAC-SHA-512 of `data` under `key` (any length).
+pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+    Active::hmac_sha512(key, data)
+}
+
+/// HKDF-SHA-512 (RFC 5869) of `ikm` into `out`. An absent salt is the hash length of zero bytes.
+/// Fails only when `out` is longer than HKDF can give.
+pub fn hkdf_sha512(
+    ikm: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    out: &mut [u8],
+) -> Result<(), crate::Error> {
+    Active::hkdf_sha512(ikm, salt, info, out)
 }
 
 /// Compares two byte strings in time that depends only on their lengths.
@@ -37,6 +53,24 @@ mod tests {
             hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn hmac_sha512_rfc4231_case_2() {
+        assert_eq!(
+            hex::encode(hmac_sha512(b"Jefe", b"what do ya want for nothing?")),
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554\
+             9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+        );
+    }
+
+    #[test]
+    fn hkdf_sha512_takes_an_absent_salt_as_zeros() {
+        let mut none = [0u8; 64];
+        let mut zeros = [0u8; 64];
+        hkdf_sha512(b"ikm", None, b"info", &mut none).expect("hkdf");
+        hkdf_sha512(b"ikm", Some(&[0u8; 64]), b"info", &mut zeros).expect("hkdf");
+        assert_eq!(none, zeros);
     }
 
     #[test]

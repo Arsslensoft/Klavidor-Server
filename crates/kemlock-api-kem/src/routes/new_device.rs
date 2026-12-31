@@ -65,6 +65,7 @@ mod tests {
             dpop_jkt: None,
             created_at: created,
             last_seen_at: seen,
+            client_features: None,
         }
     }
 

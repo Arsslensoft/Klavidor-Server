@@ -65,8 +65,21 @@ impl<
 > Refresh<U, D, T, K, E, V, F>
 {
     /// `refresh_token` is what the client holds; `jkt` the thumbprint of the DPoP key that signed
-    /// this request, which must be the device's key.
+    /// this request, which must be the device's key. For a client that says nothing of what it
+    /// supports.
     pub async fn execute(&self, refresh_token: &str, jkt: &str) -> Result<TokenPair, AppError> {
+        self.execute_reporting(refresh_token, jkt, None).await
+    }
+
+    /// [`execute`](Self::execute), with what the client says it supports, which replaces what the
+    /// device had. `None` clears it: an app that was rolled back to an older version must not
+    /// keep what the newer one reported.
+    pub async fn execute_reporting(
+        &self,
+        refresh_token: &str,
+        jkt: &str,
+        client_features: Option<Vec<String>>,
+    ) -> Result<TokenPair, AppError> {
         let raw = b64url::decode(refresh_token)
             .filter(|b| b.len() == 32)
             .ok_or(AppError::Unauthorized)?;
@@ -164,6 +177,13 @@ impl<
             return Err(AppError::SessionEnded("signed-out"));
         }
         device.last_seen_at = now;
+        if device.client_features != client_features {
+            self.sessions
+                .devices
+                .set_client_features(device.id, jkt, client_features.as_deref())
+                .await?;
+            device.client_features = client_features;
+        }
         // Only now, with every check passed, does another successor take the old one's place.
         let salt = match again {
             None => salt,

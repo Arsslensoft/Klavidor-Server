@@ -241,6 +241,7 @@ mod tests {
             dpop_jkt: Some("jkt".to_owned()),
             created_at: now,
             last_seen_at: now,
+            client_features: None,
         };
         (user, device)
     }

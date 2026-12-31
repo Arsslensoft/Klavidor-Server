@@ -22,8 +22,10 @@
 //! a rotation run as root wrote. A new key is readable by that user, or its group where the old
 //! one was, and by nobody else.
 //!
-//! The access-token signing key is made anew, since it was readable with the old key: access
-//! tokens end, and clients get new ones with their refresh tokens.
+//! Access tokens end, since their key is derived from the server key, and clients get new ones
+//! with their refresh tokens. The token signing key of an earlier release, which nothing reads
+//! now, still moves, so that a server rolled back after a rotation starts: it is made anew, since
+//! it was readable with the old key.
 
 use crate::adapters::{OPAQUE_EPOCH_PURPOSE_PREFIX, OPAQUE2_EPOCH_PURPOSE_PREFIX};
 use crate::backups::{key_opens_store, open_store, server_key_of, sqlite_file};
@@ -923,11 +925,17 @@ mod tests {
         })
         .await
         .expect("the setup");
+        // The token signing key an earlier release left, which a rotation still moves.
         shared_keys::shared(&store, folder, keys::SIGNING_KEY_FILE, || {
-            Ok(keys::load_signing_key(folder, &seal)?)
+            Ok(keys::load_or_create_sealed(
+                &folder.join(keys::SIGNING_KEY_FILE),
+                &seal,
+                keys::PURPOSE_SIGNING_KEY,
+                || vec![1; 32],
+            )?)
         })
         .await
-        .expect("the signing key");
+        .expect("the old signing key");
         store.close().await.expect("closed");
     }
 

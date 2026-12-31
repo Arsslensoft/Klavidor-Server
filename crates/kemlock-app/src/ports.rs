@@ -597,6 +597,44 @@ pub trait DeviceRepo: Send + Sync {
     }
 
     fn list(&self, user: UserId) -> impl Future<Output = Result<Vec<Device>, StoreError>> + Send;
+
+    /// Whether every device of the account seen since `seen_since` reports `feature`; a desktop
+    /// vault that never reported anything counts however long ago it was seen. False when no
+    /// device counts. Callers ask about the last [`Device::FEATURE_WINDOW`].
+    fn all_support(
+        &self,
+        user: UserId,
+        feature: &str,
+        seen_since: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            let devices = self.list(user).await?;
+            Ok(Device::shared_features(&devices, seen_since)
+                .iter()
+                .any(|name| name == feature))
+        }
+    }
+
+    /// Writes what the device says it supports, only while it is still registered with the DPoP
+    /// key `jkt`, and nothing else of the row. The default reads and writes in two steps; a store
+    /// that serves requests concurrently overrides it with a conditional write.
+    fn set_client_features(
+        &self,
+        id: DeviceId,
+        jkt: &str,
+        features: Option<&[String]>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            if let Some(mut device) = self.get(id).await?
+                && device.dpop_jkt.as_deref() == Some(jkt)
+            {
+                device.client_features = features.map(<[String]>::to_vec);
+                self.upsert(&device).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Deletes the device, its refresh tokens and any key copy it holds.
     fn remove(&self, id: DeviceId) -> impl Future<Output = Result<(), StoreError>> + Send;
 
