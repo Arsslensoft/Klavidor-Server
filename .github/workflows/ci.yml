@@ -375,8 +375,14 @@ jobs:
         with:
           persist-credentials: false
       - run: tools/check-versions.sh
-      # The guard that decides whether a dependency update merges by itself (offline)
-      - run: node --test .github/scripts/dependency-guard/guard.test.mjs .github/scripts/repo-settings.test.mjs
+      # ML-DSA needs a newer Node than the runner's own
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # The guard that decides whether a dependency update merges by itself (offline), and the web
+      # vault's release signature, with keys the test makes
+      - run: node --test .github/scripts/dependency-guard/guard.test.mjs .github/scripts/repo-settings.test.mjs .github/scripts/sign-web-manifest.test.mjs
 
   ci-ok:
     # The one check branch protection requires: it passes only when every job above passed.

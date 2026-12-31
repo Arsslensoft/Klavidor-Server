@@ -40,16 +40,16 @@ they are once any `Content-Encoding` is undone. `web-manifest.json`, `web-manife
 `/web-manifest.sig.json`, in signed releases only:
 
 ```json
-{ "keyId": "<32 hex characters>", "ed25519": "<base64>", "mldsa65": "<base64>" }
+{ "keyId": "<32 hex characters>", "ed25519": "<base64>", "mldsa87": "<base64>" }
 ```
 
 Both signatures are over the same bytes: the ASCII text `klavidor-web-manifest-v1` followed by one
 line feed, then the bytes of `web-manifest.json` exactly as served. `ed25519` is Ed25519 (RFC 8032).
-`mldsa65` is ML-DSA-65 (FIPS 204, pure, with an empty context). A manifest is accepted only when both
+`mldsa87` is ML-DSA-87 (FIPS 204, pure, with an empty context). A manifest is accepted only when both
 verify.
 
 `keyId` is the first 32 hex characters of the SHA-256 of the raw Ed25519 public key (32 bytes)
-followed by the raw ML-DSA-65 public key (1952 bytes). Base64 is the standard alphabet with padding.
+followed by the raw ML-DSA-87 public key (2592 bytes). Base64 is the standard alphabet with padding.
 
 ## Public keys
 
