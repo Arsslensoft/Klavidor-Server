@@ -115,7 +115,7 @@ where
             if let Some(proof) = &proof {
                 require_proof_via_api(&api, &authed, user, proof, true).await?;
             }
-            let updated = remove.execute(user).await?;
+            let updated = remove.execute_of(account).await?;
             let tokens = other_devices(&api)
                 .renew(&authed.actor, &updated, &authed.jkt)
                 .await
