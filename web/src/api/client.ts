@@ -587,6 +587,7 @@ export function createApi(deps: ApiDeps) {
         path: `${V2}/account/sign-in/start`,
         mode: 'auth',
         body,
+        timeoutMs: KEYED_CALL_MS,
       }),
     accountMoveProve: (body: {
       ticket: string;
@@ -601,9 +602,17 @@ export function createApi(deps: ApiDeps) {
         path: `${V2}/account/sign-in/prove`,
         mode: 'auth',
         body,
+        timeoutMs: KEYED_CALL_MS,
       }),
     accountMoveCommit: (body: { pending: string; finalization: string }) =>
-      none({ method: 'POST', path: `${V2}/account/sign-in/commit`, mode: 'auth', body }),
+      none({
+        method: 'POST',
+        path: `${V2}/account/sign-in/commit`,
+        mode: 'auth',
+        body,
+        // Cut off, it is an answer lost on the way: the move sends the commit once more.
+        timeoutMs: KEYED_CALL_MS,
+      }),
 
     opaqueStart: (body: OpaqueStartRequest) =>
       json<OpaqueStartResponse>({
