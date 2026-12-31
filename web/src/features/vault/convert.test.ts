@@ -112,15 +112,86 @@ describe('what is read out of a note', () => {
     ]);
   });
 
-  it('reads a huge note without stalling', async () => {
-    // Under the limit that is read, then far past it.
-    const read = `${'1 '.repeat(40_000)}\n${'a'.repeat(40_000)}\n${'word '.repeat(8_000)}\n${'x:'.repeat(20_000)}`;
-    const huge = `${'word '.repeat(200_000)}\n${'a'.repeat(500_000)}`;
-    const started = Date.now();
-    await convertTargets(note(read));
-    await convertTargets(note(huge));
-    expect(Date.now() - started).toBeLessThan(10_000);
+  it('takes codes set apart by spaces, a tab or a comma as codes, though their digits make a card number', async () => {
+    for (const gap of ['   ', '\t', ', ']) {
+      const source = note(`1234 5678${gap}2345 6789`);
+      const made = await convertEntry(source, 'backupCodes', MAKING);
+      expect(made.data['codes']).toEqual([
+        { code: '1234 5678', used: false },
+        { code: '2345 6789', used: false },
+      ]);
+      expect(await suggested(source)).not.toContain('card');
+    }
+  });
+
+  it('takes a printed card number for no code, unless other lines are codes like its groups', async () => {
+    const card = await convertEntry(note('abcd-1234\n4111 1111 1111 1111'), 'backupCodes', MAKING);
+    expect(card.data['codes']).toEqual([{ code: 'abcd-1234', used: false }]);
+    expect(card.data['note']).toBe('4111 1111 1111 1111');
+    const codes = await convertEntry(note('3456 7890\n4111 1111 1111 1111'), 'backupCodes', MAKING);
+    expect(codes.data['codes']).toContainEqual({ code: '4111', used: false });
+    expect(codes.data['note']).toBeUndefined();
+  });
+
+  it.each(['setup key', 'Secret key', 'Setup code', 'Authenticator key', 'Clé secrète', 'Clé de configuration'])(
+    'reads a secret printed in groups after "%s", in either case',
+    async (label) => {
+      for (const secret of ['JBSW Y3DP EHPK 3PXP', 'jbsw y3dp ehpk 3pxp']) {
+        const made = await convertEntry(note(`${label}: ${secret}`), 'code', MAKING);
+        expect(made.data['secret']).toBe('JBSWY3DPEHPK3PXP');
+      }
+    },
+  );
+
+  it('takes no unlabelled words for a secret', async () => {
+    const offered = (await convertTargets(note('that with from them'))).map((found) => found.kind);
+    expect(offered).not.toContain('code');
+  });
+
+  it('takes each short line of a note as a code to check when none is one for certain', async () => {
+    const long = 'These are the words the bank read to me over the telephone when I opened it.';
+    const made = await convertEntry(note(`apple banana\n\ncherry\n${long}`), 'backupCodes', MAKING);
+    expect(made.data['codes']).toEqual([
+      { code: 'apple banana', used: false },
+      { code: 'cherry', used: false },
+    ]);
+    expect(made.data['note']).toBe(long);
+    expect(made.notices).toEqual(['codesUnsure']);
+  });
+
+  it('leaves the codes empty and the note in place for another item than a note', async () => {
+    const made = await convertEntry({ kind: 'login', data: { name: 'Shop', note: 'cherry' } }, 'backupCodes', MAKING);
+    expect(made.data['codes']).toEqual([]);
+    expect(made.data['note']).toBe('cherry');
+    expect(made.notices).toEqual([]);
+  });
+
+  it('leaves no stray "Exp" behind the expiry', async () => {
+    const made = await convertEntry(note('4111 1111 1111 1111\nExp 09/28'), 'card', MAKING);
+    expect(made.data).toMatchObject({ expMonth: 9, expYear: 2028 });
+    expect(made.data['note']).toBeUndefined();
+  });
+
+  it('carries the wish to be asked for the password again to every type', async () => {
+    const source = note('abcd-1234', { reprompt: 1 });
+    for (const to of allowedTypes(source).filter((kind) => kind !== 'code' && kind !== 'key')) {
+      expect((await convertEntry(source, to, MAKING)).data['reprompt']).toBe(1);
+    }
+  });
+
+  it('reads 40,000 lines in linear time', async () => {
+    const lines = Array.from({ length: 40_000 }, (_, at) => (at % 2 === 0 ? `number: ${at}` : `some words on line ${at}`));
+    const source = note(lines.join('\n'));
+    const started = performance.now();
+    await convertTargets(source);
+    for (const to of ['login', 'card', 'identity', 'backupCodes'] as const) await convertEntry(source, to, MAKING);
+    // Five readings of the whole note, each well under half a second.
+    expect(performance.now() - started).toBeLessThan(2_500);
   }, 20_000);
+
+  it('suggests nothing from a text past 256 KB', async () => {
+    expect(await suggested(note(`password: made-up\n${'abcd-1234\n'.repeat(30_000)}`))).toEqual([]);
+  });
 });
 
 describe('a key in a note', () => {
@@ -137,6 +208,14 @@ describe('a key in a note', () => {
     const made = await convertEntry(note(key.private), 'key', MAKING);
     expect(made.data['private']).toBe(key.private);
     expect(made.data['note']).toBeUndefined();
+  });
+
+  it.each(['', '"', "'"])('is found with its line breaks written out, inside %s quotes', async (quote) => {
+    const key = await generateEd25519();
+    const written = `${pem('PRIVATE KEY', key.private)}\n`.replaceAll('\n', '\\n');
+    const made = await convertEntry(note(`Deploy key\n${quote}${written}${quote}`), 'key', MAKING);
+    expect(made.data['private']).toBe(key.private);
+    expect(made.data['note']).toBe('Deploy key');
   });
 
   it('is found as the base64 of a PEM', async () => {
