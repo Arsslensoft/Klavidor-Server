@@ -978,8 +978,8 @@ server has to know that every app on the account can use it. Each app says what 
 
 - `clientFeatures` is a list of at most 16 names, each 1 to 32 of `a-z`, `0-9` and `-`, in the
   `device` object of a sign-in and in the body of a refresh (`POST /kem/v1/auth/token`). The names
-  are `opaque2`, `passkey-mldsa` and `device-proof-2`. The web vault reports `opaque2`; an app
-  that supports none of them yet sends an empty list.
+  are `opaque2`, `passkey-mldsa` and `device-proof-2`. The web vault reports `opaque2` and
+  `device-proof-2`; an app that supports none of them yet sends an empty list.
 - A client sends it only to a server whose `/kem/v1/config` lists the feature `client-features`,
   because an older server refuses a refresh that carries it. When a request that carried it is
   answered 400 and the config, read again, no longer lists the feature (the server was rolled
@@ -4267,7 +4267,7 @@ beside the anchors; the apps sync it with their anchors.
 
 ## Device proofs: DPoP and the second device key
 
-**Status: the server does this; no app does yet.** A client that sends no `deviceProof` is served as
+**Status: the server and the web vault do this.** A client that sends no `deviceProof` is served as
 before, so its device holds no second key.
 
 Every token is bound to a key of the device it was given to, so a stolen token is of no use alone.
