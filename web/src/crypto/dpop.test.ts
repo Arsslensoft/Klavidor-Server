@@ -77,6 +77,17 @@ describe('DPoP proofs', () => {
     expect(claims).not.toHaveProperty('ath');
   });
 
+  it('have the thumbprint of the proof key, as RFC 7638 computes it', async () => {
+    const { store } = memoryStore();
+    const dpop = createDpop({ store });
+    const thumbprint = await dpop.thumbprint();
+    const { header } = await verify(await dpop.proof('GET', 'https://v.test/a'));
+    const { x, y } = header.jwk as JsonWebKey;
+    const hash = await crypto.subtle.digest('SHA-256', utf8(`{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`));
+    expect(thumbprint).toBe(b64urlEncode(new Uint8Array(hash)));
+    expect(thumbprint).toHaveLength(43);
+  });
+
   it('carry the nonce and the hash of the access token when given', async () => {
     const { store } = memoryStore();
     const dpop = createDpop({ store });
