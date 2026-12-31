@@ -3336,7 +3336,7 @@ async fn the_older_opaque2_finish_takes_only_the_right_device_mac() {
             opaque2::client_login_finish(state, &PASSWORD, &response).expect("login finish");
         let mut body = json!({
             "email": email,
-            "loginState": started["loginState"],
+            "loginStateToken": started["loginStateToken"],
             "finalization": b64(&finalization),
             "device": test_device(),
         });
