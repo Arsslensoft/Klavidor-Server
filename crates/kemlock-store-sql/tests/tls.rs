@@ -17,7 +17,8 @@ use tokio_rustls::rustls::{NamedGroup, ServerConfig};
 /// groups; the key exchange the two agreed on.
 async fn agreed_group(stream: TcpStream) -> NamedGroup {
     // The connection asks for encryption without verification, so any certificate does.
-    let certificate: &[u8] = include_bytes!("../../kemlock-identity/tests/private_ca/localhost.der");
+    let certificate: &[u8] =
+        include_bytes!("../../kemlock-identity/tests/private_ca/localhost.der");
     let key: &[u8] = include_bytes!("../../kemlock-identity/tests/private_ca/localhost.key.der");
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()

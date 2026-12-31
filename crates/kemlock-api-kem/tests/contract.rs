@@ -754,8 +754,7 @@ mod device_features {
         .await;
         app.clock.advance(Duration::days(91));
         let phone = app.client();
-        let session =
-            sign_in_session(&phone, reporting("kemlock-android", &["opaque2"])).await;
+        let session = sign_in_session(&phone, reporting("kemlock-android", &["opaque2"])).await;
         (app, phone, session, desktop)
     }
 
@@ -774,13 +773,17 @@ mod device_features {
     async fn one_old_device_holds_the_account_back() {
         let (app, old, old_session) = signed_in().await;
         let new = app.client();
-        let new_session =
-            sign_in_session(&new, reporting("kemlock-android", &["opaque2"])).await;
+        let new_session = sign_in_session(&new, reporting("kemlock-android", &["opaque2"])).await;
         assert_eq!(kept(&app, &new_session).await, names(&["opaque2"]));
         assert!(!all_on_opaque2(&app, &new_session).await);
         assert_eq!(devices_support(&new, &new_session).await, json!([]));
 
-        refreshed(&old, &old_session, Some(json!(["opaque2", "passkey-mldsa"]))).await;
+        refreshed(
+            &old,
+            &old_session,
+            Some(json!(["opaque2", "passkey-mldsa"])),
+        )
+        .await;
         assert!(all_on_opaque2(&app, &new_session).await);
         // Only what both report.
         assert_eq!(

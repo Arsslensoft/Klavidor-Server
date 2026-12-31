@@ -68,7 +68,10 @@ impl Model {
             dpop_jkt: self.dpop_jkt,
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,
-            client_features: self.client_features.as_deref().map(Device::features_of_text),
+            client_features: self
+                .client_features
+                .as_deref()
+                .map(Device::features_of_text),
         })
     }
 }

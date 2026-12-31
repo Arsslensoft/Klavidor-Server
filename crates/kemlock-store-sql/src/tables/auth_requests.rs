@@ -92,7 +92,10 @@ impl Model {
             device: DeviceId(self.device_id),
             device_name: self.device_name,
             device_kind: kind_from(&self.device_kind)?,
-            client_features: self.client_features.as_deref().map(Device::features_of_text),
+            client_features: self
+                .client_features
+                .as_deref()
+                .map(Device::features_of_text),
             public_key: self.public_key,
             jkt: self.jkt,
             ip: self.ip,
@@ -116,7 +119,10 @@ pub(crate) fn active(request: &AuthRequest) -> ActiveModel {
         device_id: Set(request.device.0),
         device_name: Set(request.device_name.clone()),
         device_kind: Set(kind_str(request.device_kind).to_owned()),
-        client_features: Set(request.client_features.as_deref().map(Device::features_text)),
+        client_features: Set(request
+            .client_features
+            .as_deref()
+            .map(Device::features_text)),
         public_key: Set(request.public_key.clone()),
         jkt: Set(request.jkt.clone()),
         ip: Set(request.ip.clone()),

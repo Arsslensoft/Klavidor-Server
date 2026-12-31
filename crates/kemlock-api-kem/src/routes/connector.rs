@@ -287,7 +287,8 @@ mod tests {
         // A version the page doesn't know, `rs` without `v=2` and `v=2` without 32 bytes of `rs`
         // are no delivery at all.
         assert!(
-            SCRIPT.contains("if (version === null) return text === null ? { secret: null } : null;")
+            SCRIPT
+                .contains("if (version === null) return text === null ? { secret: null } : null;")
         );
         assert!(SCRIPT.contains("if (version !== '2' || text === null) return null;"));
         assert!(SCRIPT.contains("return secret.length === 32 ? { secret: secret } : null;"));
@@ -309,7 +310,9 @@ mod tests {
             .expect("the request is taken out of the address");
         for later in ["document.", "navigator.credentials", "say("] {
             assert!(
-                SCRIPT[body..].find(later).is_none_or(|at| forget < body + at),
+                SCRIPT[body..]
+                    .find(later)
+                    .is_none_or(|at| forget < body + at),
                 "{later}"
             );
         }

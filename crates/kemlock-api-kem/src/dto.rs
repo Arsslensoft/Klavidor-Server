@@ -424,9 +424,7 @@ pub struct DeviceDto {
 }
 
 /// `clientFeatures` as it is kept, or a refusal of one that isn't well formed.
-pub(crate) fn client_features(
-    names: Option<Vec<String>>,
-) -> Result<Option<Vec<String>>, Problem> {
+pub(crate) fn client_features(names: Option<Vec<String>>) -> Result<Option<Vec<String>>, Problem> {
     names
         .map(|names| {
             Device::clean_features(names).ok_or_else(|| {

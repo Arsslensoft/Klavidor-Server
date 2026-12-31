@@ -1134,7 +1134,9 @@ mod tests {
         assert!(parse_recipient("age1nope").is_err());
         // What age-keygen makes since 1.3 unless told otherwise.
         let post_quantum = parse_recipient(&format!("age1pq1{}", "q".repeat(1952)));
-        assert!(matches!(post_quantum, Err(BackupError::Key(why)) if why.contains("klavidor-cli backup keygen")));
+        assert!(
+            matches!(post_quantum, Err(BackupError::Key(why)) if why.contains("klavidor-cli backup keygen"))
+        );
         assert!(parse_recipient(&secret).is_err());
     }
 

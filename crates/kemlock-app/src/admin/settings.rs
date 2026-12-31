@@ -709,7 +709,8 @@ fn is_backup_key(value: &str) -> bool {
 
 /// Why a new backup recipient of the older kind is refused. An age public key protects against
 /// today's computers only; one saved before stays until it is replaced.
-const NEW_BACKUP_KEYS_ONLY: &str = "Use a Klavidor backup key (klavidor1-backup-...). Run klavidor-cli backup keygen to make one.";
+const NEW_BACKUP_KEYS_ONLY: &str =
+    "Use a Klavidor backup key (klavidor1-backup-...). Run klavidor-cli backup keygen to make one.";
 
 /// What a few text settings need beyond their length. `value` is trimmed.
 fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
@@ -728,7 +729,9 @@ fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
         "backup_recipient"
             if !value.is_empty() && !is_age_recipient(value) && !is_backup_key(value) =>
         {
-            Err("must be a Klavidor backup key (klavidor1-backup-...), which klavidor-cli backup keygen makes")
+            Err(
+                "must be a Klavidor backup key (klavidor1-backup-...), which klavidor-cli backup keygen makes",
+            )
         }
         _ => Ok(()),
     }

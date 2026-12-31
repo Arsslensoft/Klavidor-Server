@@ -641,7 +641,10 @@ where
     let devices = DeviceRepo::list(&api.store, user)
         .await
         .map_err(AppError::from)?;
-    Ok(Device::shared_features(&devices, api.crypto.now() - Device::FEATURE_WINDOW))
+    Ok(Device::shared_features(
+        &devices,
+        api.crypto.now() - Device::FEATURE_WINDOW,
+    ))
 }
 
 async fn handle_show<S, P, K, R>(
