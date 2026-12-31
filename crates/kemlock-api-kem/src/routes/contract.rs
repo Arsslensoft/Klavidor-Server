@@ -44,7 +44,8 @@ pub(crate) struct ManifestRequest {
     /// The manifest's exact bytes (docs/crypto.md, "Signed manifest"), base64url. The counter is
     /// read from them.
     pub(crate) manifest: String,
-    /// The `sig1` signature over the bytes under context `"manifest"`, 3,373 bytes, base64url.
+    /// The signature over the bytes under context `"manifest"` (`sig1`, 3,373 bytes, or `sig2`,
+    /// 4,691), base64url.
     pub(crate) signature: String,
 }
 

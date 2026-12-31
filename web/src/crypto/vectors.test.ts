@@ -58,13 +58,13 @@ describe.skipIf(!built)('the WebAssembly module', () => {
   });
 
   it('gives the fingerprint of every bundle vector', async () => {
-    for (const vector of vectors('bundle')) {
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       expect(await dispatch('fingerprint', [b64url(vector.bundle)])).toBe(vector.fingerprint_text);
     }
   });
 
   it('verifies the bundle vectors and nothing altered', async () => {
-    for (const vector of vectors('bundle')) {
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       const bundle = b64url(vector.bundle);
       const signature = b64url(vector.signature);
       expect(await dispatch('verifyBundle', [bundle, signature])).toBe(true);
@@ -72,6 +72,10 @@ describe.skipIf(!built)('the WebAssembly module', () => {
       const badSignature = Buffer.from(vector.signature, 'hex');
       badSignature[3] = (badSignature[3] ?? 0) ^ 1;
       expect(await dispatch('verifyBundle', [bundle, badSignature.toString('base64url')])).toBe(false);
+      // The last 64 bytes are the Ed25519 half, the rest the ML-DSA one: both have to verify.
+      const badClassical = Buffer.from(vector.signature, 'hex');
+      badClassical[badClassical.length - 40] = (badClassical[badClassical.length - 40] ?? 0) ^ 1;
+      expect(await dispatch('verifyBundle', [bundle, badClassical.toString('base64url')])).toBe(false);
 
       const badBundle = Buffer.from(vector.bundle, 'hex');
       badBundle[40] = (badBundle[40] ?? 0) ^ 1;
@@ -183,7 +187,8 @@ describe.skipIf(!built)('the sharing and space operations of the real module', (
 
 describe('the vectors the web vault relies on', () => {
   it('are present and carry the fields the checks read', () => {
-    for (const vector of vectors('bundle')) {
+    expect(vectors('bundle-v2').length).toBeGreaterThan(0);
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       expect(vector.fingerprint_text).toMatch(/^(\d{5} ){11}\d{5}$/);
     }
     expect(vectors('argon2id').length).toBeGreaterThan(0);

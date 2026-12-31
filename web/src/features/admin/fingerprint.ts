@@ -56,7 +56,7 @@ function wordsOf(hash: Uint8Array): string {
 export interface ServerKey {
   /** The server id, 16 bytes as a UUID or 32 hex characters, or base64url. */
   serverId: string;
-  /** The `sig1` identity public key, base64url. */
+  /** The identity public key (`sig1` or `sig2`), base64url. */
   identityKey: string;
 }
 
@@ -116,6 +116,11 @@ export async function shortFingerprint(identityKey: string): Promise<string> {
     .join('')
     .toUpperCase();
   return hex.match(/.{4}/g)?.join(' ') ?? hex;
+}
+
+/** What a server signs with, told by the length of its identity key: a `sig2` one is 2,624 bytes. */
+export function identityAlgorithms(identityKey: string): string {
+  return decodeB64(identityKey).length === 2624 ? 'ML-DSA-87 + Ed25519' : 'ML-DSA-65 + Ed25519';
 }
 
 export interface KeyLabels {

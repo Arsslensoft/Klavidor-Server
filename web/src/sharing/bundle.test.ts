@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   checkedFingerprint,
@@ -8,6 +10,32 @@ import {
   parseBundle,
   uuidBytes,
 } from './bundle';
+
+interface V2Vector {
+  account_id: string;
+  key_version: number;
+  kx1_public_key: string;
+  sig2_public_key: string;
+  bundle: string;
+  fingerprint_text: string;
+}
+
+/** The `sig2` bundle every client checks itself against (test-vectors/bundle-v2.json). */
+const V2 = (
+  JSON.parse(
+    readFileSync(fileURLToPath(new URL('../../../test-vectors/bundle-v2.json', import.meta.url)), 'utf8'),
+  ) as { cases: V2Vector[] }
+).cases;
+
+const bytesOf = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
+const hexOf = (bytes: Uint8Array | undefined) => Buffer.from(bytes ?? []).toString('hex');
+
+/** `bundle` under another 17-byte label. */
+function relabelled(bundle: Uint8Array, label: string): Uint8Array {
+  const out = bundle.slice();
+  out.set(new TextEncoder().encode(label), 0);
+  return out;
+}
 
 function makeBundle(version = 1): Uint8Array {
   const label = new TextEncoder().encode('kemlock/v1/bundle');
@@ -27,8 +55,40 @@ describe('bundles', () => {
     expect(parsed?.accountId).toHaveLength(16);
     expect(parsed?.kx1).toHaveLength(1600);
     expect(parsed?.kx1[0]).toBe(0x11);
-    expect(parsed?.sig1).toHaveLength(1984);
-    expect(parsed?.sig1[0]).toBe(0x22);
+    expect(parsed?.suite).toBe('sig1');
+    expect(parsed?.sig).toHaveLength(1984);
+    expect(parsed?.sig[0]).toBe(0x22);
+  });
+
+  it('reads a v2 bundle', () => {
+    expect(V2.length).toBeGreaterThan(0);
+    for (const vector of V2) {
+      const parsed = parseBundle(bytesOf(vector.bundle));
+      expect(parsed?.suite).toBe('sig2');
+      expect(hexOf(parsed?.accountId)).toBe(vector.account_id);
+      expect(parsed?.keyVersion).toBe(vector.key_version);
+      expect(hexOf(parsed?.kx1)).toBe(vector.kx1_public_key);
+      expect(parsed?.sig).toHaveLength(2624);
+      expect(hexOf(parsed?.sig)).toBe(vector.sig2_public_key);
+    }
+  });
+
+  it('the fingerprint matches the worker’s text', async () => {
+    for (const vector of V2) {
+      const checked = await checkedFingerprint(bytesOf(vector.bundle), async () => vector.fingerprint_text);
+      expect(checked?.text).toBe(vector.fingerprint_text);
+      expect(checked?.consistent).toBe(true);
+    }
+  });
+
+  it('refuses a v2 label with a v1 length', () => {
+    expect(parseBundle(relabelled(makeBundle(), 'kemlock/v2/bundle'))).toBeNull();
+  });
+
+  it('refuses a v1 label with a v2 length', () => {
+    for (const vector of V2) {
+      expect(parseBundle(relabelled(bytesOf(vector.bundle), 'kemlock/v1/bundle'))).toBeNull();
+    }
   });
 
   it('are refused when the label or the length is wrong', () => {
