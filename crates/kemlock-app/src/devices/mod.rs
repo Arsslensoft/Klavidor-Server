@@ -10,6 +10,7 @@ mod device_sign_in;
 mod key_copy;
 mod list;
 pub mod ports;
+pub mod pq_proof;
 
 pub use approvals::{
     Answer, AnswerApproval, ApprovalRequestInput, ListApprovals, NOTICES_PER_HOUR, PendingApproval,

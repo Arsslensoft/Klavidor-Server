@@ -1,6 +1,7 @@
 //! The JSON bodies of `/kem/v1`. Binary values are base64url without padding (docs/crypto.md);
 //! bodies refuse unknown fields.
 
+use crate::device_proof::DeviceProofDto;
 use crate::problem::Problem;
 use kemlock_app::federation_view::{
     EarlierRecord, MergedVersion, NotKept, SiblingSet, VaultServers,
@@ -474,6 +475,9 @@ pub struct OpaqueFinishRequest {
     /// OPAQUE's `CredentialFinalization`, base64url.
     pub finalization: String,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 const fn default_v2_secret_key_version() -> u8 {
@@ -661,6 +665,9 @@ pub struct Opaque2LoginFinishRequest {
     #[serde(default)]
     pub finalization: Option<String>,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 impl Opaque2LoginFinishRequest {
@@ -719,6 +726,9 @@ pub struct TwoFactorRequest {
     /// `"totp"`.
     pub method: String,
     pub code: String,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -730,6 +740,9 @@ pub struct RefreshRequest {
     /// As `DeviceDto.clientFeatures`. It replaces what the device reported before; left out,
     /// the device counts as supporting none.
     pub client_features: Option<Vec<String>>,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -23,6 +23,7 @@ use super::attempts;
 use super::auth::token_response;
 use super::guard;
 use super::new_device::announce;
+use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{FreshProof, TokenResponse, decode};
 use crate::extract::{Authed, Body, DPOP_NONCE, Proof};
 use crate::openapi::ProblemDoc;
@@ -83,6 +84,9 @@ pub(crate) struct StepCodeRequest {
     pub(crate) challenge: String,
     /// The emailed code.
     pub(crate) code: String,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 /// One second step the account has set up.
@@ -134,6 +138,7 @@ where
             events: api.store.clone(),
             two_factor: api.store.clone(),
             config: api.auth_config(),
+            second_key: None,
         },
     }
 }
@@ -196,6 +201,7 @@ async fn answer<S, P, K, R>(
     api: &Api<S, P, K>,
     runtime: &TwoStepRuntime<R>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
     method: TwoFactorMethod,
 ) -> Result<Json<TokenResponse>, Problem>
@@ -206,10 +212,11 @@ where
     R: ChallengeRepo + Clone + 'static,
 {
     let request: StepCodeRequest = body.json()?;
+    let second = device_proof::decoded(request.device_proof.as_ref())?;
     let challenge = decode("challenge", &request.challenge)?;
     let now = api.now();
     limit_second_step(api, proof.ip, &challenge, now)?;
-    let step = step(api, runtime);
+    let mut step = step(api, runtime);
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
@@ -218,6 +225,8 @@ where
     }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
+    // A refused device proof is no wrong try.
+    step.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
     attempts::reserve_second_step(api, user, now).await?;
     let finished = step
         .verify(TwoStepInput {
@@ -245,6 +254,7 @@ async fn handle_email<S, P, K, R>(
     State(api): State<Api<S, P, K>>,
     Extension(runtime): Extension<Arc<TwoStepRuntime<R>>>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
 ) -> Result<Json<TokenResponse>, Problem>
 where
@@ -253,7 +263,7 @@ where
     K: TokenSigner + Clone + 'static,
     R: ChallengeRepo + Clone + 'static,
 {
-    answer(&api, &runtime, proof, body, TwoFactorMethod::Email).await
+    answer(&api, &runtime, proof, dpop, body, TwoFactorMethod::Email).await
 }
 
 /// `POST /kem/v1/auth/two-factor/recovery`: the account's recovery code as the second step. It
@@ -262,6 +272,7 @@ where
 async fn handle_recovery<S, P, K>(
     State(api): State<Api<S, P, K>>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
 ) -> Result<Json<TokenResponse>, Problem>
 where
@@ -270,10 +281,11 @@ where
     K: TokenSigner + Clone + 'static,
 {
     let request: StepCodeRequest = body.json()?;
+    let second = device_proof::decoded(request.device_proof.as_ref())?;
     let challenge = decode("challenge", &request.challenge)?;
     let now = api.now();
     limit_second_step(&api, proof.ip, &challenge, now)?;
-    let step = api.recovery_sign_in();
+    let mut step = api.recovery_sign_in();
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the code is looked at.
     let user = step.challenge_user(&challenge)?;
@@ -282,6 +294,7 @@ where
     }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
+    step.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
     attempts::reserve_second_step(&api, user, now).await?;
     let finished = step.recover(&challenge, &request.code, &proof.jkt).await;
     attempts::settle_second_step(&api, user, &finished).await;

@@ -87,6 +87,9 @@ pub struct Sessions<D, T, K, E, V, F> {
     /// Read to tell whether an admin has the two-step method that admin access needs.
     pub two_factor: F,
     pub config: AuthConfig,
+    /// The second key this request proved, which a registration made now keeps with the device;
+    /// `None` when the request showed no proof ([`pq_proof`](crate::devices::pq_proof)).
+    pub second_key: Option<[u8; 32]>,
 }
 
 impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: TwoFactorRepo>
@@ -164,7 +167,14 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 }
             }
         };
-        self.devices.register(&device).await?;
+        // The same write keeps the second key this sign-in proved, or none.
+        self.devices
+            .register_with_second_key(&device, self.second_key)
+            .await?;
+        if self.second_key.is_some() {
+            self.record(crate::devices::pq_proof::EVENT_ENROLLED, user, Some(id))
+                .await;
+        }
         // However this device was signed in before, this sign-in is a new one: it is an SSO session
         // only when [`Sessions::start_sso_session`] says so after. Nor is it an approved one until
         // [`Sessions::issue_approved`] marks it.

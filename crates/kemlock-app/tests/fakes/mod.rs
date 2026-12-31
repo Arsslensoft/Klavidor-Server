@@ -1767,6 +1767,7 @@ impl World {
             events: self.store.clone(),
             two_factor: self.store.clone(),
             config: self.config,
+            second_key: None,
         }
     }
 

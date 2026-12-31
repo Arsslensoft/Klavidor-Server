@@ -3662,6 +3662,7 @@ async fn signed_in(node: &Node, user: UserId, device: DeviceId) -> String {
         events: api.store.clone(),
         two_factor: api.store.clone(),
         config: api.config.auth,
+        second_key: None,
     }
     .issue(&user, &device, &jkt, None)
     .await

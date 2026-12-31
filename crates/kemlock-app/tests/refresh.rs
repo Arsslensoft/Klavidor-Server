@@ -413,6 +413,7 @@ async fn a_refresh_racing_the_end_of_a_session_does_not_put_the_devices_key_back
             events: world.store.clone(),
             two_factor: world.store.clone(),
             config: world.config,
+            second_key: None,
         },
     };
     let result = racing.execute(&first.refresh_token, JKT).await;
@@ -660,6 +661,7 @@ async fn a_successor_used_while_it_is_being_replaced_is_reuse() {
             events: world.store.clone(),
             two_factor: world.store.clone(),
             config: world.config,
+            second_key: None,
         },
     };
     assert_eq!(
@@ -835,6 +837,7 @@ async fn ending_a_session_does_not_bring_back_a_device_removed_meanwhile() {
             events: world.store.clone(),
             two_factor: world.store.clone(),
             config: world.config,
+            second_key: None,
         },
     };
     let result = racing.execute(&first.refresh_token, JKT).await;
@@ -929,6 +932,7 @@ async fn a_successor_retired_before_it_is_written_is_not_handed_out() {
             events: world.store.clone(),
             two_factor: world.store.clone(),
             config: world.config,
+            second_key: None,
         },
     };
     let joined = racing

@@ -6,6 +6,7 @@
 //! your data, push tokens, passkeys, Sends, policies and the duplicate cleaner).
 //! `tests/openapi.rs` checks that every routed path is in the merged document.
 
+use crate::device_proof::DeviceProofDto;
 use crate::dto::{
     BundleAtDto, ClearSignedWritesRequest, ConfigResponse, EmailRequest, ItemDto,
     ItemWriteAnswerDto, ItemWriteDto, KdfDto, MethodsResponse, Opaque2LoginFinishRequest,
@@ -413,7 +414,7 @@ fn doc_two_factor() {}
     request_body = RefreshRequest,
     responses(
         (status = 200, description = "A new access token and a new refresh token", body = TokenResponse),
-        (status = 401, description = "The session ended (a refresh token used twice ends it)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "The session ended (a refresh token used twice ends it). Or, for a device with a second key, `device-proof-required`, `device-proof-invalid` or `device-proof-mismatch` (which ends the session)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -614,7 +615,7 @@ fn doc_live() {}
         doc_put_item, doc_batch, doc_read_signed_writes, doc_signed_writes, doc_clear_signed_writes, doc_bundle_at, doc_sync, doc_sync_post, doc_live
     ),
     components(schemas(
-        ProblemDoc, ConfigResponse, SetupVerifyRequest, SetupVerifyResponse, SetupFinishRequest,
+        ProblemDoc, DeviceProofDto, ConfigResponse, SetupVerifyRequest, SetupVerifyResponse, SetupFinishRequest,
         ServerBasicsDto, EmailRequest, KdfDto,
         PreloginResponse, MethodsResponse, SsoOffer, RegisterStartRequest, RegisterStartResponse,
         RegisterFinishRequest, RegisterFinishResponse, OpaqueStartRequest, OpaqueStartResponse,

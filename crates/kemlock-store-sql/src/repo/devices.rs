@@ -18,7 +18,8 @@ use kemlock_federation::home::Policy;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -101,6 +102,14 @@ impl SqlStore {
     }
 }
 
+/// Where no second key counts for `jkt`.
+fn no_second_key(jkt: &str) -> Condition {
+    Condition::any()
+        .add(devices::Column::PqKeyHash.is_null())
+        .add(devices::Column::PqKeyJkt.is_null())
+        .add(devices::Column::PqKeyJkt.ne(jkt))
+}
+
 /// Whether this server speaks for the account `user`, as `txn` sees it: it is no copy of an
 /// account of another server, and its personal vault, where federated, has this server as home.
 async fn speaks_for(
@@ -174,6 +183,14 @@ impl DeviceRepo for SqlStore {
     /// any other time the device keeps a mark it has for the same key, and loses one made for
     /// another.
     async fn register(&self, device: &Device) -> Result<(), StoreError> {
+        self.register_with_second_key(device, None).await
+    }
+
+    async fn register_with_second_key(
+        &self,
+        device: &Device,
+        second_key: Option<[u8; 32]>,
+    ) -> Result<(), StoreError> {
         // A few rounds, for a row another writer puts in between the read and the insert.
         for _ in 0..3 {
             let txn = self.writer().begin().await.store()?;
@@ -191,6 +208,8 @@ impl DeviceRepo for SqlStore {
             }
             let mut row = devices::active(device);
             row.client_features = Set(features_column(device.client_features.as_deref()));
+            row.pq_key_hash = Set(second_key.map(|hash| hash.to_vec()));
+            row.pq_key_jkt = Set(second_key.and(device.dpop_jkt.clone()));
             row.registered_jkt = Set(if speaks {
                 device.dpop_jkt.clone()
             } else {
@@ -295,6 +314,66 @@ impl DeviceRepo for SqlStore {
             .await
             .store()?
             .is_some_and(|row| row.dpop_jkt.as_deref() == Some(jkt)))
+    }
+
+    async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        match devices::Entity::find_by_id(id.0)
+            .one(self.writer())
+            .await
+            .store()?
+        {
+            Some(row) => row.second_key(),
+            None => Ok(None),
+        }
+    }
+
+    /// One conditional `UPDATE`. A key is stored only by a server that speaks for the account,
+    /// decided in the transaction that writes it, under the lock every change of a vault's home
+    /// takes. Confirming the key already held takes no lock.
+    async fn touch_seen_with_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        second_key: Option<[u8; 32]>,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let seen = || {
+            devices::Entity::update_many()
+                .col_expr(devices::Column::LastSeenAt, Expr::value(utc(at)))
+                .filter(devices::Column::Id.eq(id.0))
+                .filter(devices::Column::UserId.eq(user.0))
+                .filter(devices::Column::DpopJkt.eq(jkt))
+        };
+        let Some(hash) = second_key else {
+            let updated = seen()
+                .filter(no_second_key(jkt))
+                .exec(self.writer())
+                .await
+                .store()?;
+            return Ok(updated.rows_affected == 1);
+        };
+        let confirmed = seen()
+            .filter(devices::Column::PqKeyJkt.eq(jkt))
+            .filter(devices::Column::PqKeyHash.eq(hash.to_vec()))
+            .exec(self.writer())
+            .await
+            .store()?;
+        if confirmed.rows_affected == 1 {
+            return Ok(true);
+        }
+        let txn = self.writer().begin().await.store()?;
+        lock_meta(&txn).await?;
+        let mut enrol =
+            seen().filter(no_second_key(jkt).add(devices::Column::PqKeyHash.eq(hash.to_vec())));
+        if speaks_for(&txn, self.origin(), user).await? {
+            enrol = enrol
+                .col_expr(devices::Column::PqKeyHash, Expr::value(hash.to_vec()))
+                .col_expr(devices::Column::PqKeyJkt, Expr::value(jkt));
+        }
+        let updated = enrol.exec(&txn).await.store()?;
+        txn.commit().await.store()?;
+        Ok(updated.rows_affected == 1)
     }
 
     async fn upsert_description(&self, device: &Device) -> Result<(), StoreError> {

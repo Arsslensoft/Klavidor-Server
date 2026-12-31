@@ -28,6 +28,7 @@ use super::two_step::{
     Adding, ProofRequest, announce_change, has_password_or_step, methods_on, proof_required,
     proof_steps, require_proof, require_proof_to_add,
 };
+use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{
     DeviceDto, FreshProof, KeyAssertion, PasswordAnswer, PasswordProof, TokenResponse, decode,
 };
@@ -116,6 +117,9 @@ pub(crate) struct PasskeyVerifyRequest {
     #[schema(value_type = Object)]
     pub(crate) credential: Value,
     pub(crate) device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -308,6 +312,9 @@ pub(crate) struct KeyStepRequest {
     /// The browser's `PublicKeyCredential.toJSON()` from `navigator.credentials.get`.
     #[schema(value_type = Object)]
     pub(crate) credential: Value,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
@@ -350,6 +357,7 @@ where
         events: api.store.clone(),
         two_factor: api.store.clone(),
         config: api.auth_config(),
+        second_key: None,
     }
 }
 
@@ -507,6 +515,7 @@ async fn handle_passkey_verify<S, P, K, R, W, M>(
     State(api): State<Api<S, P, K>>,
     Extension(runtime): Extension<Arc<PasskeyRuntime<R, W, M>>>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
 ) -> Result<Json<PasskeySignInResponse>, Problem>
 where
@@ -518,17 +527,20 @@ where
     M: MembershipFacts + Clone + 'static,
 {
     let request: PasskeyVerifyRequest = body.json()?;
+    let second = device_proof::decoded(request.device_proof.as_ref())?;
     let now = api.now();
     guard(&api.limits.sign_in, &ip_key(proof.ip), now)?;
     let challenge = decode("challenge", &request.challenge)?;
     let response = credential_bytes(&request.credential)?;
-    let flow = passkey_sign_in(&api, &runtime);
+    let mut flow = passkey_sign_in(&api, &runtime);
     // Only a genuine, fresh challenge is remembered as used, so made-up ones take no room.
     flow.check_challenge(&challenge)?;
     // A change of the keys that is still running replaces the passkey's copy of them.
     if let Some(user) = flow.holder(&response).await? {
         api.settled(user).await?;
     }
+    // A refused device proof costs no challenge.
+    flow.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
     match api.spend_open_state(proof.ip, &challenge, now) {
         Ok(true) => {}
         Ok(false) => {
@@ -1037,6 +1049,7 @@ async fn handle_key_step<S, P, K, R, W, M>(
     State(api): State<Api<S, P, K>>,
     Extension(runtime): Extension<Arc<PasskeyRuntime<R, W, M>>>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
 ) -> Result<Json<TokenResponse>, Problem>
 where
@@ -1048,11 +1061,12 @@ where
     M: Send + Sync + 'static,
 {
     let request: KeyStepRequest = body.json()?;
+    let second = device_proof::decoded(request.device_proof.as_ref())?;
     let challenge = decode("challenge", &request.challenge)?;
     let response = credential_bytes(&request.credential)?;
     let now = api.now();
     limit_second_step(&api, proof.ip, &challenge, now)?;
-    let step = key_step(&api, &runtime);
+    let mut step = key_step(&api, &runtime);
     // A genuine, fresh challenge names the account its failures count against; the attempt is
     // reserved before the answer is looked at.
     let user = step.challenge_user(&challenge)?;
@@ -1061,6 +1075,8 @@ where
     }
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
+    // A refused device proof is no wrong try.
+    step.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
     attempts::reserve_second_step(&api, user, now).await?;
     let finished = step.verify(&challenge, &response, &proof.jkt).await;
     attempts::settle_second_step(&api, user, &finished).await;
