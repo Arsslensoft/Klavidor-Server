@@ -16,7 +16,7 @@ use crate::{
     backend::Backend,
     bundle::{self, Bundle},
     confirm::{STATEMENT_LEN, Statement},
-    dedup, ed25519, item_write, kem1,
+    dedup, device_proof, ed25519, item_write, kem1,
     key_box::{self, Kind as KeyBoxKind, Statement as KeyBoxStatement},
     keys::{ITEM_WRAP_LABEL, RootKey, SecretKey},
     kma1, kx1, legacy_id,
@@ -3029,6 +3029,65 @@ fn send_v2_file<B: Backend>(doc: &Value) {
     }
 }
 
+fn device_proof_file<B: Backend>(doc: &Value) {
+    let purposes = [
+        device_proof::Purpose::SignIn,
+        device_proof::Purpose::Refresh,
+        device_proof::Purpose::DeviceKeySignIn,
+        device_proof::Purpose::Approval,
+    ];
+    let mut seen = Vec::new();
+    for case in cases(doc) {
+        let number = int(case, "purpose");
+        let purpose = purposes
+            .into_iter()
+            .find(|purpose| u64::from(*purpose as u8) == number)
+            .unwrap_or_else(|| panic!("unknown purpose {number}"));
+        seen.push(number);
+        let seed: [u8; 32] = arr(case, "mldsa_seed");
+        let public = bytes(case, "public_key");
+        let proof = s(case, "proof");
+        let subject = bytes(case, "subject");
+        let signature = bytes(case, "signature");
+        assert_eq!(public.len(), 2592);
+        assert_eq!(signature.len(), 4627);
+
+        // Built here from the documented layout, not by the function under test.
+        let mut message = b"kemlock/v1/device-proof".to_vec();
+        message.push(u8::try_from(number).expect("u8"));
+        message.extend_from_slice(&B::sha3_256(proof.as_bytes()));
+        message.extend_from_slice(&B::sha3_256(&subject));
+        assert_eq!(message.len(), 88);
+        assert_eq!(message, bytes(case, "message"));
+        assert_eq!(B::sha3_256(&public).to_vec(), bytes(case, "key_hash"));
+
+        assert_eq!(
+            device_proof::public_key_in::<B>(&seed).expect("public"),
+            public,
+            "{}",
+            B::NAME
+        );
+        device_proof::verify_in::<B>(&public, purpose, proof, &subject, &signature)
+            .expect("the vector verifies");
+        for other in purposes.into_iter().filter(|other| *other != purpose) {
+            assert!(
+                device_proof::verify_in::<B>(&public, other, proof, &subject, &signature).is_err()
+            );
+        }
+        let longer = [subject.clone(), vec![0]].concat();
+        assert!(
+            device_proof::verify_in::<B>(&public, purpose, proof, &longer, &signature).is_err()
+        );
+        let changed = flip(signature.clone(), 0);
+        assert!(
+            device_proof::verify_in::<B>(&public, purpose, proof, &subject, &changed).is_err()
+        );
+        let own = device_proof::sign_in::<B>(&seed, purpose, proof, &subject).expect("sign");
+        device_proof::verify_in::<B>(&public, purpose, proof, &subject, &own).expect("own");
+    }
+    assert_eq!(seen, [1, 2, 3, 4]);
+}
+
 // ---- running them -----------------------------------------------------------------------------
 
 /// Checks one file on one backend; the backend-independent files are left to [`check_slow`].
@@ -3069,6 +3128,7 @@ pub(crate) fn check_on<B: Backend>(name: &str, doc: &Value) {
         "prf-wrap-v2" => prf_wrap_v2_file::<B>(doc),
         "secret-key-copy" => secret_key_copy_file::<B>(doc),
         "send-v2" => send_v2_file::<B>(doc),
+        "device-proof" => device_proof_file::<B>(doc),
         "argon2id" | "opaque" => {}
         other => panic!("no check for {other}"),
     }
