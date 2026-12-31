@@ -176,7 +176,8 @@ where
             space_id(&id)?,
             request.key_seq,
             sealed,
-            request.key_version,
+            // A client that doesn't say made the box for the keys its session saw.
+            request.key_version.or(Some(caller.0.key_version)),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

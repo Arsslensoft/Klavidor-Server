@@ -598,6 +598,41 @@ async fn a_copy_made_for_another_key_version_is_a_409_with_the_current_one() {
     assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.json());
 }
 
+/// Released clients may send no `keyVersion`: their copy is for the keys the request came in
+/// under.
+#[tokio::test]
+async fn a_copy_without_a_key_version_is_refused_when_the_keys_are_replaced_inside_it() {
+    let (app, open, session) = open_device().await;
+    let token = &session.access_token;
+    let id = app.store.user_by_email(EMAIL).expect("the account").id;
+    let store = app.store.clone();
+    app.store.before_wrap_check(move || {
+        let mut user = store.user(id).expect("the account");
+        user.key_version += 1;
+        store.put_user(user);
+    });
+
+    let refused = open
+        .send(
+            "PUT",
+            "/kem/v1/devices/key-copy",
+            Req {
+                access_token: Some(token),
+                body: Some(json!({
+                    "wrappedKey": b64(&[0xc3u8; 92]),
+                    "protection": "web-crypto",
+                })),
+                ..Req::default()
+            },
+        )
+        .await;
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
+    assert_eq!(refused.problem(), "key-version-stale");
+    let none = open.get_authed("/kem/v1/devices/key-copy", token).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn a_device_keeps_and_fetches_its_wrapped_copy() {
     let (_app, open, session) = open_device().await;
