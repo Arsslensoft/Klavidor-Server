@@ -77,6 +77,15 @@ describe('the ⋯ menu', () => {
     expect(names()).toEqual(['Make a copy', 'What the server holds']);
   });
 
+  it('offers Change type after what the server holds, only where the page says so', async () => {
+    const { onAction, trigger, user } = setup({ entries: { ...FULL, change: true } });
+    await user.click(trigger);
+    await screen.findByRole('menu');
+    expect(names().slice(3, 5)).toEqual(['What the server holds', 'Change type']);
+    await user.click(screen.getByRole('menuitem', { name: 'Change type' }));
+    await waitFor(() => expect(onAction).toHaveBeenCalledWith('change'));
+  });
+
   it('cannot move an item to the Trash twice while the first is going', async () => {
     const { onAction, trigger, user } = setup({ trashing: true });
     await user.click(trigger);
