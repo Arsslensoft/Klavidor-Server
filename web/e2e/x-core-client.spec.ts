@@ -5,18 +5,15 @@
 //
 // The account is the setup admin's, so it runs after 1-setup. The second account registers from the phone's side, so
 // its Secret Key is made there and handed to the browser journey.
-import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { type Browser, type Page, expect, test } from '@playwright/test';
 import { watchForCspProblems } from './helpers';
+import { CORE, phoneStep } from './phone';
 import { chooseFromAccountMenu, newItem, nextCode, signInAsAdmin, signInWithPassword } from './signin';
 import { ADMIN, readState, saveState } from './state';
 
-const CORE = process.env['KEMLOCK_CORE_DIR'];
-const RESULT = 'KEMLOCK_RESULT ';
 const SPACE = 'X-core space';
 const IN_SPACE = `${SPACE}: Team logins`;
 const MEMBER = { name: 'X Second', email: 'x-second@example.co', password: 'second account passphrase 42' };
@@ -63,34 +60,11 @@ interface SpaceReport extends Report {
   first: Report;
 }
 
-const run = promisify(execFile);
-
-/** Runs one step of the phone whose device is in `folder`. */
-async function phone<T = Report>(folder: string, step: string, input: object = {}): Promise<T> {
-  const { baseURL, totpSecret, totpStep, secretKey } = readState();
-  const env = {
-    ...process.env,
-    KEMLOCK_URL: baseURL,
-    KEMLOCK_EMAIL: ADMIN.email,
-    KEMLOCK_PASSWORD: ADMIN.password,
-    KEMLOCK_SECRET_KEY: secretKey ?? '',
-    KEMLOCK_TOTP_SECRET: totpSecret ?? '',
-    KEMLOCK_TOTP_AFTER: String(totpStep ?? 0),
-    KEMLOCK_STATE: folder,
-    KEMLOCK_STEP: step,
-    KEMLOCK_INPUT: JSON.stringify(input),
-  };
-  const args = ['test', 'test/live/web_vault_test.dart', '--reporter', 'expanded', '--no-color'];
-  let out: string;
-  try {
-    ({ stdout: out } = await run('dart', args, { cwd: CORE, env, maxBuffer: 64 * 1024 * 1024, timeout: 10 * 60_000 }));
-  } catch (error) {
-    const failed = error as { message: string; stdout?: string; stderr?: string };
-    throw new Error(`the phone's ${step} step failed: ${failed.message}\n${failed.stdout ?? ''}\n${failed.stderr ?? ''}`);
-  }
-  const line = out.split('\n').find((candidate) => candidate.includes(RESULT));
-  if (!line) throw new Error(`the phone's ${step} step printed no result:\n${out}`);
-  return JSON.parse(line.slice(line.indexOf(RESULT) + RESULT.length)) as T;
+/** Runs one step of the admin's phone, whose device is in `folder`. */
+function phone<T = Report>(folder: string, step: string, input: object = {}): Promise<T> {
+  const { totpSecret, totpStep, secretKey } = readState();
+  const admin = { email: ADMIN.email, password: ADMIN.password, secretKey, totpSecret, totpStep };
+  return phoneStep<T>(folder, step, admin, input);
 }
 
 /** An entry's name: a note's is `title`. */

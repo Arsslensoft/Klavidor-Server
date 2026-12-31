@@ -68,6 +68,11 @@ KEMLOCK_CORE_DIR="$(realpath ../../kemlock-core)" \
 
 The phone's half is `test/live/web_vault_test.dart` there, run one step at a time.
 
+`e2e/x-strong-sign-in.spec.ts` needs the same checkout. It turns `strong_sign_in` on from the admin
+console and off again, and has both sign in to accounts of their own: each moves an account to
+`opaque2` and the other follows, with and without an authenticator code, two sign-ins happen at once,
+the second device key is renewed with and lost, and an account is made with the setting on.
+
 The passkey journey (`e2e/a-passkey.spec.ts`) runs with the others after the numbered ones; it uses
 Chromium's virtual authenticator with the PRF extension, so no key is needed: it makes a passkey
 that opens the vault, confirms an admin change with it, and signs in with it.
