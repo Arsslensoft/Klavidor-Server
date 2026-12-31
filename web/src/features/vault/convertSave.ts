@@ -204,10 +204,11 @@ export async function applyConversion(
       throw error;
     }
   }
-  // Too much for one request: the new item first, so a failure never loses anything.
+  // Too much for one request: the new item first, so a failure never loses anything, and the old one
+  // last, so that until then it is there as it was.
   const created = await saveItem(vault, store, input);
   try {
-    await saveInTurn(deps, rest);
+    await saveInTurn(deps, [...rest.slice(1), ...rest.slice(0, 1)]);
   } catch {
     throw new ConvertSaveError('both-exist', created);
   }
