@@ -2,7 +2,7 @@
 
 use crate::convert::utc;
 use crate::error::StoreResult;
-use crate::owner_lock::lock_account_row;
+use crate::owner_lock::{begin_locked, lock_account_row};
 use crate::store::SqlStore;
 use crate::tables::auth_requests::{self, state_str};
 use kemlock_app::devices::{ApprovalRepo, RecentRequest};

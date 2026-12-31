@@ -116,11 +116,14 @@ struct StoreInner {
     resilience: HashMap<UserId, kemlock_domain::UserResilience>,
 }
 
+/// What a test runs once, at a chosen point inside another call.
+type Once = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 #[derive(Clone)]
 pub(crate) struct FakeStore {
     inner: Arc<Mutex<StoreInner>>,
-    after_totp_step: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
-    before_wrap_check: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    after_totp_step: Once,
+    before_wrap_check: Once,
     unlock: unlock::UnlockState,
     contract: contract::ContractState,
     dedup: dedup::DedupState,
