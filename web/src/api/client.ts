@@ -580,6 +580,31 @@ export function createApi(deps: ApiDeps) {
         mode: 'public',
         body,
       }),
+    /** The three messages that move the account to `opaque2` (docs/opaque2-pq-spec.md, 4.10). */
+    accountMoveStart: (body: { grant: string; request: string }) =>
+      json<{ epoch: number; response: string; ticket: string }>({
+        method: 'POST',
+        path: `${V2}/account/sign-in/start`,
+        mode: 'auth',
+        body,
+      }),
+    accountMoveProve: (body: {
+      ticket: string;
+      upload: string;
+      wrappedRootKey: string;
+      keyVersion: number;
+      loginRequest: string;
+      recordMac: string;
+    }) =>
+      json<{ pending: string; loginResponse: string }>({
+        method: 'POST',
+        path: `${V2}/account/sign-in/prove`,
+        mode: 'auth',
+        body,
+      }),
+    accountMoveCommit: (body: { pending: string; finalization: string }) =>
+      none({ method: 'POST', path: `${V2}/account/sign-in/commit`, mode: 'auth', body }),
+
     opaqueStart: (body: OpaqueStartRequest) =>
       json<OpaqueStartResponse>({
         method: 'POST',

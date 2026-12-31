@@ -33,9 +33,12 @@ import { PasskeyError, SecurityKeyRejectedError, assertWithPasskey } from '@/lib
 import { unsureNotes } from '@/lib/unsureNotes';
 import {
   type Answered,
+  type Move,
   type StrongApi,
   type StrongCrypto,
   checkIdentity,
+  moveAccount,
+  moveGrantOf,
   startBoth,
 } from './strongSignIn';
 
@@ -479,8 +482,9 @@ export function createSignIn(deps: SignInDeps) {
   let keyKept = false;
   /** What this sign-in signed in with: another device may move the account before it unlocks. */
   let signedWith: { protocol: 1 | 2; epoch?: number } | undefined;
-  /** The session key of a combined sign-in. */
+  /** The session key of a combined sign-in and the server's active key, for the account's move. */
   let sessionKey: Uint8Array | undefined;
+  let activeKey: Opaque2ServerKey | undefined;
 
   function releaseHandle(handle: Uint8Array | OpaqueState | undefined): void {
     if (handle === undefined) return;
@@ -498,7 +502,7 @@ export function createSignIn(deps: SignInDeps) {
     wipe(authKey, secretKeyHandle, masterKey, exportKey, sessionKey);
     loginState = authKey = secretKeyHandle = masterKey = exportKey = sessionKey = undefined;
     wrappedRootKey = sealedPrivateKeys = undefined;
-    signedWith = undefined;
+    signedWith = activeKey = undefined;
     challenge = undefined;
   }
 
@@ -508,6 +512,21 @@ export function createSignIn(deps: SignInDeps) {
       throw new Error('the combined sign-in is unavailable');
     }
     return { api: deps.api as StrongApi, crypto: deps.crypto as StrongCrypto };
+  }
+
+  /** Begins the account's move, before unlocking spends the password key. */
+  async function beginMove(): Promise<Move | undefined> {
+    if (!sessionKey || !activeKey || !masterKey) return undefined;
+    const session = sessionKey;
+    sessionKey = undefined;
+    try {
+      const handle = await strong().crypto.accountMoveBegin(session, masterKey, authKey ?? masterKey);
+      return { handle, email, server: activeKey };
+    } catch {
+      // The sign-in does not depend on it.
+      releaseHandle(session);
+      return undefined;
+    }
   }
 
   /** The export key of the account's record as it is now, when it is not the one signed in with
@@ -532,7 +551,7 @@ export function createSignIn(deps: SignInDeps) {
     throw new SignInAgainError();
   }
 
-  async function unlock(tokens: TokenResponse): Promise<SignInStatus> {
+  async function unlock(tokens: TokenResponse, grant = tokens.moveGrant ?? undefined): Promise<SignInStatus> {
     deps.session.tokenStore.set(tokensFromResponse(tokens, now()));
     rememberDeviceId(tokens.deviceId, { userId: tokens.userId, email });
     deps.session.signedIn({
@@ -541,6 +560,7 @@ export function createSignIn(deps: SignInDeps) {
       deviceId: tokens.deviceId,
       admin: tokens.admin,
     });
+    let move: Move | undefined;
     try {
       if (!masterKey || !exportKey) throw new Error('the sign-in lost its keys');
       // The account's keys come from the server unless the caller made them a moment ago. With the
@@ -550,6 +570,7 @@ export function createSignIn(deps: SignInDeps) {
       let sealed = sealedPrivateKeys;
       let keyVersion: number | undefined;
       let movedSince = false;
+      if (grant !== undefined) move = await beginMove();
       if (!wrapped) {
         const keys = await deps.api.accountKeys();
         movedSince =
@@ -594,18 +615,21 @@ export function createSignIn(deps: SignInDeps) {
       masterKey = exportKey = undefined;
       keyKept = false;
     } catch (error) {
+      releaseHandle(move?.handle);
       deps.session.end();
       throw error;
     } finally {
       forget();
     }
+    // After the sign-in, by itself, and it shows nothing.
+    if (move && grant !== undefined) void moveAccount(strong(), move, grant, tokens.userId);
     deps.session.unlocked();
     return { status: 'signed-in', admin: tokens.admin };
   }
 
   /** What a finish answer comes to: signed in, or asked for a second step. */
-  async function outcome(result: SignInResponse): Promise<SignInStatus> {
-    if (result.status === 'signed_in' && result.tokens) return await unlock(result.tokens);
+  async function outcome(result: SignInResponse, grant?: string): Promise<SignInStatus> {
+    if (result.status === 'signed_in' && result.tokens) return await unlock(result.tokens, grant);
     if (result.status === 'two_factor_required' && result.challenge) {
       challenge = result.challenge;
       return { status: 'second-step', methods: result.methods ?? ['totp'] };
@@ -653,7 +677,8 @@ export function createSignIn(deps: SignInDeps) {
     await checkIdentity(calls, answered, server.identityPublic, result, device.id != null);
     await remember?.();
     signedWith = { protocol: answered.protocol, ...(answered.epoch !== undefined ? { epoch: answered.epoch } : {}) };
-    return await outcome(result);
+    activeKey = server.keys[0];
+    return await outcome(result, result.tokens ? moveGrantOf(result, result.tokens) : undefined);
   }
 
   /**

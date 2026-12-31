@@ -231,6 +231,8 @@ export interface TokenResponse {
   userId: string;
   deviceId: string;
   admin: boolean;
+  /** After a second step of a password sign-in: the account may move to `opaque2`. */
+  moveGrant?: string | null;
 }
 
 export interface SignInResponse {
@@ -240,6 +242,7 @@ export interface SignInResponse {
   methods?: string[] | null;
   rekeyOpaqueEpoch?: number | null;
   identity?: IdentityDto | null;
+  moveGrant?: string | null;
 }
 
 export interface TwoFactorRequest {
