@@ -2609,6 +2609,8 @@ impl Vault {
 
 /// A move as far as the commit.
 struct Prepared {
+    /// What `prove` was sent.
+    proof: Value,
     pending: String,
     finalization: Vec<u8>,
 }
@@ -2647,20 +2649,15 @@ async fn prepare_move(rig: &Rig, device: &Fresh, email: &str, vault: &Vault) -> 
         &wrapped,
     )
     .expect("a record MAC");
-    let proved = move_step(
-        rig,
-        device,
-        "prove",
-        json!({
-            "ticket": started["ticket"],
-            "upload": b64(&record),
-            "wrappedRootKey": b64(&wrapped),
-            "keyVersion": 1,
-            "loginRequest": b64(&login_request),
-            "recordMac": b64(&mac),
-        }),
-    )
-    .await;
+    let proof = json!({
+        "ticket": started["ticket"],
+        "upload": b64(&record),
+        "wrappedRootKey": b64(&wrapped),
+        "keyVersion": 1,
+        "loginRequest": b64(&login_request),
+        "recordMac": b64(&mac),
+    });
+    let proved = move_step(rig, device, "prove", proof.clone()).await;
     assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
     let proved = proved.json();
     let response = unb64(proved["loginResponse"].as_str().expect("loginResponse"));
@@ -2668,6 +2665,7 @@ async fn prepare_move(rig: &Rig, device: &Fresh, email: &str, vault: &Vault) -> 
         opaque2::client_login_finish(login, &PASSWORD, &response).expect("the trial sign-in");
     assert!(vault.opens(&trial_export_key, &wrapped, user));
     Prepared {
+        proof,
         pending: proved["pending"].as_str().expect("pending").to_owned(),
         finalization: finalization.to_vec(),
     }
@@ -3387,4 +3385,31 @@ async fn an_opaque1_sign_in_started_before_a_move_does_not_finish() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn a_ticket_works_once() {
+    let rig = rig();
+    let email = "ticket-once@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let again = move_step(&rig, &device, "prove", prepared.proof).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.problem(), "invalid-request");
+}
+
+#[tokio::test]
+async fn a_pending_move_is_only_its_own_devices_and_runs_out() {
+    let rig = rig();
+    let email = "pending@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let other = sign_in_fresh(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let before = rig.app.store.user_by_email(email).expect("the account");
+    let stolen = commit_move(&rig, &other, &prepared).await;
+    assert_eq!(stolen.status, StatusCode::BAD_REQUEST);
+    rig.app.clock.advance(time::Duration::minutes(5));
+    let late = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.app.store.user_by_email(email), Some(before));
 }

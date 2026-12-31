@@ -13,13 +13,14 @@ use kemlock_app::privacy::AccountEraser;
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::sealed::account_mark;
 use kemlock_app::{AccountMoveRepo, MoveCommit, MoveOutcome};
-use kemlock_domain::{Email, EmailChange, Owner, User, UserId};
+use kemlock_domain::{CopyChange, Email, EmailChange, Owner, User, UserId, UserResilience};
 use kemlock_federation::extra::{MemberApply, MemberStore};
 use kemlock_federation::home::VaultFederation;
 use kemlock_federation::ports::VaultRepo;
 use kemlock_store_sql::SqlStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 const T0: OffsetDateTime = datetime!(2026-12-31 10:00:00 UTC);
 
@@ -157,6 +158,79 @@ async fn not_a_disabled_or_deleted_one(store: &SqlStore) {
     refused(store, &commit_of(&leaving, 1)).await;
 }
 
+/// Two commits at the same time: one writes, and the record and the wrap are the same commit's.
+async fn two_commits_at_once(store: &SqlStore) {
+    for _ in 0..4 {
+        let sam = account(store).await;
+        let first = commit_of(&sam, 1);
+        let second = MoveCommit {
+            record: vec![8; 1854],
+            wrapped_root_key: vec![9; 92],
+            ..first.clone()
+        };
+        let (a, b) = tokio::join!(commit(store, &first), commit(store, &second));
+        let written = match (a, b) {
+            (MoveOutcome::Written, MoveOutcome::Refused) => &first,
+            (MoveOutcome::Refused, MoveOutcome::Written) => &second,
+            outcomes => panic!("one of the two writes: {outcomes:?}"),
+        };
+        let after = kept(store, sam.id).await;
+        assert_eq!(after.opaque_record.as_ref(), Some(&written.record));
+        assert_eq!(after.wrapped_root_key, written.wrapped_root_key);
+
+        // The same commit twice over, as a client that gave up on the first answer sends it.
+        let sam = account(store).await;
+        let same = commit_of(&sam, 1);
+        let (a, b) = tokio::join!(commit(store, &same), commit(store, &same));
+        assert!(
+            matches!(
+                (a, b),
+                (MoveOutcome::Written, MoveOutcome::AlreadyDone)
+                    | (MoveOutcome::AlreadyDone, MoveOutcome::Written)
+            ),
+            "{a:?} {b:?}"
+        );
+    }
+}
+
+/// A move and a password change at the same time: exactly one of them lands, whole.
+async fn a_move_against_a_password_change(store: &SqlStore) {
+    for _ in 0..4 {
+        let sam = account(store).await;
+        let moving = commit_of(&sam, 1);
+        let changed = User {
+            opaque_record: Some(vec![5; 192]),
+            wrapped_root_key: vec![6; 92],
+            security_stamp: Uuid::new_v4(),
+            updated_at: T0 + Duration::seconds(1),
+            ..sam.clone()
+        };
+        let (moved, change) = tokio::join!(
+            commit(store, &moving),
+            ProfileRepo::replace_credentials_and_resilience(
+                store,
+                &sam,
+                &changed,
+                UserResilience::default(),
+                &CopyChange::Keep,
+            ),
+        );
+        let after = kept(store, sam.id).await;
+        let held = (after.opaque_record, after.wrapped_root_key);
+        match (moved, change.expect("the change")) {
+            (MoveOutcome::Written, false) => {
+                assert_eq!(held, (Some(moving.record), moving.wrapped_root_key));
+                assert_eq!(protocol_of(store, sam.id).await, (2, 1));
+            }
+            (MoveOutcome::Refused, true) => {
+                assert_eq!(held, (changed.opaque_record, changed.wrapped_root_key));
+                assert_eq!(protocol_of(store, sam.id).await, (1, 1));
+            }
+            outcomes => panic!("one of the two lands: {outcomes:?}"),
+        }
+    }
+}
+
 /// The server an account began on holds its old password record. Once the home has moved the
 /// account, that server takes the new wrap and keeps no password record at all.
 async fn a_replica_gets_the_new_wrap_and_keeps_no_password_record(
@@ -199,6 +273,8 @@ async fn all(home: &SqlStore, replica: &SqlStore) {
     moves_once(home).await;
     needs_the_account_it_was_made_for(home).await;
     not_a_disabled_or_deleted_one(home).await;
+    two_commits_at_once(home).await;
+    a_move_against_a_password_change(home).await;
     a_replica_gets_the_new_wrap_and_keeps_no_password_record(home, replica).await;
 }
 
