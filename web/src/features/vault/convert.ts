@@ -130,6 +130,7 @@ const filled = (value: unknown): boolean => Array.isArray(value) && value.length
  * The types the item may become, before its content is looked at. None for a passkey, a file, an item
  * that can't be read or is in the Trash, and for what says which device it goes with (a note with a
  * security key's management key, a key on a card) or holds passkeys, which no other type can keep.
+ * One that asks for the vault password again only becomes a type that can go on asking.
  */
 export function allowedTypes(source: ConvertSource): TargetKind[] {
   const kind = convertKindOf(source.kind);
@@ -140,7 +141,8 @@ export function allowedTypes(source: ConvertSource): TargetKind[] {
   if (kind === 'safeCode') return ['note'];
   // A contact is only ever one's own.
   const shared = source.owner?.startsWith('space:') === true;
-  return CONVERT_TYPES.filter((to) => to !== kind && !(shared && to === 'contact'));
+  const asks = Boolean(data['reprompt']);
+  return CONVERT_TYPES.filter((to) => to !== kind && !(shared && to === 'contact') && (!asks || CAN_ASK_AGAIN.has(to)));
 }
 
 /** Whether "Change type" is offered for what the item is. */
@@ -531,6 +533,9 @@ function looksLikeContact(reading: Reading): boolean {
   const who = count(reading, ['fullName', 'givenName', 'familyName', 'company', 'address']);
   return reach > 0 && reach + who >= 2;
 }
+
+/** The types whose items the apps can ask for the vault password again. */
+const CAN_ASK_AGAIN: ReadonlySet<ConvertKind> = new Set(['login', 'note', 'code', 'backupCodes', 'card', 'identity']);
 
 /** Past this much text nothing is suggested from what it says, only a key that is the whole of it. */
 const MOST_SUGGESTED = 256 * 1024;

@@ -80,7 +80,44 @@ const WORDS: Partial<Record<LabelKey, readonly string[]>> = {
   cvv: ['cvc', 'cvv2', 'cvc2', 'security code', 'code de securite', 'cryptogramme', 'cryptogramme visuel'],
   pin: ['pin code', 'code pin', 'code secret'],
   brand: ['card type', 'marque', 'type de carte', 'reseau'],
-  secret: ['totp', '2fa', 'key', 'cle', 'otp', 'secret key', 'cle secrete', 'authenticator key', 'setup key', 'setup code', 'cle de configuration'],
+  secret: [
+    'totp',
+    '2fa',
+    'mfa',
+    'key',
+    'cle',
+    'otp',
+    'secret key',
+    'setup key',
+    'setup code',
+    'setup secret',
+    'manual key',
+    'manual entry key',
+    'manual entry code',
+    'authenticator key',
+    'authenticator secret',
+    'totp key',
+    'totp secret',
+    'otp key',
+    'otp secret',
+    '2fa key',
+    '2fa secret',
+    '2fa setup key',
+    'mfa key',
+    'mfa secret',
+    'two-factor key',
+    'two factor key',
+    'cle secrete',
+    'cle de configuration',
+    'cle de configuration manuelle',
+    "cle d'authentification",
+    'cle manuelle',
+    'cle totp',
+    'cle 2fa',
+    'code de configuration',
+    'secret totp',
+    'secret 2fa',
+  ],
   codes: ['recovery codes', 'recovery code', 'backup codes', 'backup code', 'codes de recuperation', 'code de recuperation', 'codes de secours', 'code de secours'],
   title: ['civility', 'civilite'],
   givenName: ['given name', 'first name', 'firstname', 'prenom'],
@@ -535,8 +572,8 @@ export const normaliseSecret = (value: string): string => value.replace(/[\s-]/g
 
 /**
  * The base32 secret a text is, when it is nothing else: 16 characters or more in one word or in
- * groups of four. Without a label saying so it also has a digit or is all in capitals, so that no
- * word or sentence is taken for one.
+ * groups of four (the last may be shorter). Without a label saying so it also has a digit or is all
+ * in capitals, so that no word or sentence is taken for one.
  */
 export function bareSecret(value: string, labelled = false): string | undefined {
   const text = value.trim();
@@ -578,13 +615,13 @@ const hasDigit = (piece: string): boolean => piece.split(' ').every((part) => /[
 
 const isDate = (text: string): boolean => /^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$/.test(text);
 
-/** A card number as a card prints it: unbroken, or in groups of four with a space or a dash between. */
-const isPrintedCard = (text: string): boolean =>
-  /^(?:\d+|\d{4}(?:[ -]\d{4})*(?:[ -]\d{1,4})?)$/.test(text) && isCardNumber(text);
+/**
+ * A card number as a card writes it: unbroken, or in groups of four set apart by single spaces or
+ * dashes. Codes set apart by two spaces, a tab or a comma are never one.
+ */
+const CARD_FORM = /^(?:\d{12,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)$/;
 
-/** What a piece looks like: its letters and digits told apart, not which they are. */
-const shapesOf = (pieces: readonly string[]): string[] =>
-  pieces.flatMap((piece) => piece.split(' ').map((group) => group.replace(/[0-9]/g, '9').replace(/[A-Za-z]/g, 'a')));
+const shapeOf = (piece: string): string => piece.replace(/[0-9]/g, '9').replace(/[A-Za-z]/g, 'a');
 
 export interface FoundCodes {
   codes: Code[];
@@ -603,10 +640,7 @@ const codesOf = (codes: Map<string, boolean>): Code[] => [...codes].map(([code, 
  * the text share one length and none is an ordinary word. Lines of an armoured block are none.
  */
 export function sureCodes(text: NoteText, names: LabelNames): FoundCodes {
-  const lines: Array<{ index: number; pieces: string[]; used: boolean; digits: boolean; card: boolean }> = [];
-  const lengths = new Map<number, Set<string>>();
-  /** The shapes of the lines that are no card number. */
-  const shapes = new Set<string>();
+  const found: Array<{ index: number; pieces: string[]; used: boolean; digits: boolean; card: boolean }> = [];
   let armoured = false;
   for (const [index, line] of text.entries()) {
     if (line.includes('-----BEGIN ')) armoured = true;
@@ -623,21 +657,30 @@ export function sureCodes(text: NoteText, names: LabelNames): FoundCodes {
     if (pieces.length === 0 || !pieces.every(isPiece)) continue;
     const digits = pieces.every(hasDigit);
     if (!digits && !pieces.every((piece) => hasDigit(piece) || (!piece.includes(' ') && !/^[A-Z]?[a-z]+$/.test(piece)))) continue;
-    // Codes set apart by two spaces, a tab or a comma are never one card number.
-    const card = isPrintedCard(bare);
-    for (const piece of pieces) {
-      const same = lengths.get(piece.length) ?? new Set<string>();
-      same.add(piece);
-      lengths.set(piece.length, same);
+    found.push({ index, pieces, used: stripped.used, digits, card: CARD_FORM.test(bare) && isCardNumber(bare) });
+  }
+  // A line that reads as a card number is codes only when other lines are codes of the shape of its pieces.
+  const shapes = new Map<string, Set<string>>();
+  for (const line of found) {
+    if (line.card) continue;
+    for (const piece of line.pieces) {
+      const same = shapes.get(shapeOf(piece)) ?? new Set<string>();
+      shapes.set(shapeOf(piece), same.add(piece));
     }
-    if (!card) for (const shape of shapesOf(pieces)) shapes.add(shape);
-    lines.push({ index, pieces, used: stripped.used, digits, card });
+  }
+  const lines = found.filter(
+    (line) => !line.card || line.pieces.every((piece) => (shapes.get(shapeOf(piece))?.size ?? 0) >= Math.min(2, line.pieces.length)),
+  );
+  const lengths = new Map<number, Set<string>>();
+  for (const line of lines) {
+    for (const piece of line.pieces) {
+      const same = lengths.get(piece.length) ?? new Set<string>();
+      lengths.set(piece.length, same.add(piece));
+    }
   }
   const codes = new Map<string, boolean>();
   const taken: number[] = [];
   for (const line of lines) {
-    // A card number is none, unless other lines are codes that look like its groups.
-    if (line.card && !shapesOf(line.pieces).every((shape) => shapes.has(shape))) continue;
     if (!line.digits && !line.pieces.every((piece) => (lengths.get(piece.length)?.size ?? 0) >= 3)) continue;
     add(codes, line.pieces, line.used);
     taken.push(line.index);

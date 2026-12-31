@@ -66,14 +66,16 @@ function blocksOf(text: string): Block[] {
     end += close.length;
     at = end;
     const written = text.slice(start, end);
-    const block = written.includes('\\n') ? written.replace(WRITTEN_BREAK, '\n') : written;
-    if (block !== written) {
+    let block = written;
+    // Written on one line, as `.env` and JSON files hold it: its `\n` and its quotes go with it.
+    if (!written.includes('\n')) {
+      if (written.includes('\\n')) block = written.replace(WRITTEN_BREAK, '\n').replaceAll('\\/', '/');
       while (text.startsWith('\\n', end) || text.startsWith('\\r', end)) end += 2;
-    }
-    const quote = text.charAt(start - 1);
-    if ((quote === '"' || quote === "'") && text.charAt(end) === quote) {
-      start -= 1;
-      end += 1;
+      const quote = text.charAt(start - 1);
+      if ((quote === '"' || quote === "'") && text.charAt(end) === quote) {
+        start -= 1;
+        end += 1;
+      }
     }
     out.push({ label, text: block, start, end });
   }
