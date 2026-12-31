@@ -255,6 +255,19 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         jkt: &str,
     ) -> Result<(), ProfileError> {
         let account = account(&self.users, user).await?;
+        self.set_first_password_of(account, new, ticket, jkt).await
+    }
+
+    /// [`Credentials::set_first_password`] for the account as it was read before the person was
+    /// proven. It is not read again: a write that lands in between refuses this one.
+    pub async fn set_first_password_of(
+        &self,
+        account: User,
+        new: NewCredentials,
+        ticket: &[u8],
+        jkt: &str,
+    ) -> Result<(), ProfileError> {
+        let user = account.id;
         takes_first_password(&account)?;
         let ticket = self.open_for_password(&account, ticket, jkt)?;
         let mut resilience = self.users.resilience(user).await?;
@@ -387,6 +400,22 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         sign_out_others: bool,
     ) -> Result<PasswordChanged, ProfileError> {
         let account = account(&self.users, user).await?;
+        self.change_password_of(account, new, ticket, jkt, sign_out_others)
+            .await
+    }
+
+    /// [`Credentials::change_password`] for the account as it was read before the password was
+    /// proven. It is not read again, so the write is refused when the account changed since: the
+    /// new wrap is of the root key the client held then, and replaces the record that was proven.
+    pub async fn change_password_of(
+        &self,
+        account: User,
+        new: NewCredentials,
+        ticket: &[u8],
+        jkt: &str,
+        sign_out_others: bool,
+    ) -> Result<PasswordChanged, ProfileError> {
+        let user = account.id;
         changeable_password(&account)?;
         let ticket = self.open_for_password(&account, ticket, jkt)?;
         let mut resilience = self.users.resilience(user).await?;
