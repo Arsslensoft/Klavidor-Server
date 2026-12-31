@@ -483,7 +483,7 @@ function findOtp(reading: Reading): FoundOtp | undefined {
     if (!found) continue;
     // A field that says more than the address stays.
     const whole = found.end - found.start === field.value.trim().length;
-    return { otp: found.otp, consume: () => void (whole && reading.use(index, 'secret')) };
+    return { otp: found.otp, consume: () => (whole ? reading.use(index, 'secret') : undefined) };
   }
   for (const [index, line] of reading.text.entries()) {
     const found = otpUriIn(line);

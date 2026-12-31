@@ -37,7 +37,7 @@ function replaced(root: unknown, path: Path, value: unknown): unknown {
 }
 
 /** A form's resolver that lets a text the form opened with be longer than the form takes. */
-export function keepingResolver<T extends FieldValues>(check: Resolver<T>, opened: T): Resolver<T> {
+export function keepingResolver<I extends FieldValues, C, O>(check: Resolver<I, C, O>, opened: unknown): Resolver<I, C, O> {
   const texts = textsOf(opened);
   return async (values, context, options) => {
     const first = await check(values, context, options);
@@ -49,11 +49,11 @@ export function keepingResolver<T extends FieldValues>(check: Resolver<T>, opene
     // The rest is checked, and trimmed, with a short start of each in its place.
     let stood: unknown = values;
     for (const path of kept) stood = replaced(stood, path, (valueAt(values, path) as string).trim().slice(0, 16));
-    const second = await check(stood as T, context, options);
+    const second = await check(stood as I, context, options);
     if (Object.keys(second.errors).length > 0) return second;
     let out: unknown = second.values;
     for (const path of kept) out = replaced(out, path, valueAt(values, path));
-    return { values: out as T, errors: {} };
+    return { values: out as O, errors: {} };
   };
 }
 
