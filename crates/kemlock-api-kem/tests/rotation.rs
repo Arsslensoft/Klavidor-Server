@@ -1412,7 +1412,11 @@ async fn an_install_around(change: impl FnOnce(&mut User) + Send + 'static) {
         .await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
     assert_eq!(reply.problem(), "account-changed");
-    let written = written.lock().expect("lock").take().expect("the change ran");
+    let written = written
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("the change ran");
     assert_eq!(rig.app.store.user(sam.id), Some(written));
     assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
 }

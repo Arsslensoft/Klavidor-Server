@@ -425,7 +425,13 @@ async fn expired_and_answered_requests_are_not_listed() {
         .await
         .expect("accepted");
     answer_approval(&world)
-        .execute(&open, world.env.now(), world.store.stamp_of(open.user), answered.id, Answer::Deny)
+        .execute(
+            &open,
+            world.env.now(),
+            world.store.stamp_of(open.user),
+            answered.id,
+            Answer::Deny,
+        )
         .await
         .expect("denies");
 
@@ -488,7 +494,13 @@ async fn a_denial_sends_no_key() {
         .expect("accepted");
 
     answer_approval(&world)
-        .execute(&open, world.env.now(), world.store.stamp_of(open.user), requested.id, Answer::Deny)
+        .execute(
+            &open,
+            world.env.now(),
+            world.store.stamp_of(open.user),
+            requested.id,
+            Answer::Deny,
+        )
         .await
         .expect("denies");
 
@@ -514,7 +526,13 @@ async fn a_request_takes_one_answer() {
     let answer = answer_approval(&world);
 
     answer
-        .execute(&open, world.env.now(), world.store.stamp_of(open.user), requested.id, Answer::Deny)
+        .execute(
+            &open,
+            world.env.now(),
+            world.store.stamp_of(open.user),
+            requested.id,
+            Answer::Deny,
+        )
         .await
         .expect("denies");
     let again = answer

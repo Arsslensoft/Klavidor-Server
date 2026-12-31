@@ -1214,13 +1214,7 @@ where
         require_proof_via_api(&api, &authed, user, proof, true).await?;
     }
     let asked = changes
-        .request_of(
-            account.clone(),
-            &request.email,
-            new,
-            &ticket,
-            &authed.jkt,
-        )
+        .request_of(account.clone(), &request.email, new, &ticket, &authed.jkt)
         .await?;
     attempts::give_start_back(&api, &credential_id(account.email.as_str())).await;
     record(

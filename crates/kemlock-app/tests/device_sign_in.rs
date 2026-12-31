@@ -191,7 +191,13 @@ async fn no_challenge_before_approval_or_after_a_denial() {
     );
 
     answer_approval(&s.world)
-        .execute(&s.open, s.world.env.now(), s.world.store.stamp_of(s.open.user), pending.id, Answer::Deny)
+        .execute(
+            &s.open,
+            s.world.env.now(),
+            s.world.store.stamp_of(s.open.user),
+            pending.id,
+            Answer::Deny,
+        )
         .await
         .expect("denies");
     assert_eq!(
