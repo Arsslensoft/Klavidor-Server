@@ -342,10 +342,18 @@ export class NoteText {
     }
   }
 
-  /** The value of the first line labelled with one of `names` that `valid` takes; the line leaves the text. */
-  take(names: ReadonlySet<string>, valid?: (value: string) => boolean): string | undefined {
+  /** The first line labelled with one of `names` whose value isn't `value`, or `length` when there is none. */
+  another(names: ReadonlySet<string>, value: string): number {
+    return this.find(names, (said) => said !== value)?.index ?? this.length;
+  }
+
+  /**
+   * The value of the first line labelled with one of `names` that `valid` takes, when it is before the
+   * line `before`; the line leaves the text.
+   */
+  take(names: ReadonlySet<string>, valid?: (value: string) => boolean, before = this.length): string | undefined {
     const found = this.find(names, valid);
-    if (!found) return undefined;
+    if (!found || found.index >= before) return undefined;
     this.drop(found.index);
     return found.value;
   }

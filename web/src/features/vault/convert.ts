@@ -404,13 +404,16 @@ class Reading {
     );
   }
 
-  /** The value of `key`, which leaves where it was: the source's own, else a custom field, else a line of the note. */
-  take(key: LabelKey, valid?: Valid): string | undefined {
+  /**
+   * The value of `key`, which leaves where it was: the source's own, else a custom field, else a line of
+   * the note before the line `before`.
+   */
+  take(key: LabelKey, valid?: Valid, before?: number): string | undefined {
     const held = this.values.findIndex((value) => value.key === key && !value.of && (!valid || valid(value.value)));
     if (held >= 0) return this.values.splice(held, 1)[0]?.value;
     const field = this.fieldIndex(key, valid);
     if (field >= 0) return (this.fields.splice(field, 1)[0] as { value: string }).value;
-    return this.text.take(this.names.of(key), valid);
+    return this.text.take(this.names.of(key), valid, before);
   }
 
   /** Every value of `key`: the source's own when it has any, else those of the fields and the note. */
@@ -745,8 +748,15 @@ function personName(reading: Reading): string | undefined {
 }
 
 function login(reading: Reading, making: Making): Built {
-  let username = reading.take('username') ?? reading.take('email', isEmail);
-  const password = reading.take('password');
+  let username = reading.take('username');
+  let said: LabelKey = 'username';
+  if (username === undefined) {
+    username = reading.take('email', isEmail);
+    said = 'email';
+  }
+  // A password after a second user name in the note is that user's, not this one's.
+  const next = username === undefined ? undefined : reading.text.another(reading.names.of(said), username);
+  const password = reading.take('password', undefined, next);
   const sites = takeWebsites(reading, true);
   username ??= emailLine(reading.text);
   const rest = carried(reading, making.label);

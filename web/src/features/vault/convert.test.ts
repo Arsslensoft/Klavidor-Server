@@ -231,6 +231,15 @@ describe('what is read as the apps read it', () => {
     expect(two.data['note']).toBe('01/20\n01/25');
   });
 
+  it('doesn’t give a user the password of the next one', async () => {
+    const made = await convertEntry(note('user: ada\nuser: bob\npassword: made-up'), 'login', MAKING);
+    expect(made.data['username']).toBe('ada');
+    expect(made.data['password']).toBeUndefined();
+    expect(made.data['note']).toBe('user: bob\npassword: made-up');
+    const own = await convertEntry(note('user: ada\npassword: made-up\nuser: bob'), 'login', MAKING);
+    expect(own.data['password']).toBe('made-up');
+  });
+
   it('keeps the words before a number that don’t name it', async () => {
     const made = await convertEntry(note(`Visa of my mother: ${CARD}`), 'card', MAKING);
     expect(made.data['note']).toBe('Visa of my mother:');
