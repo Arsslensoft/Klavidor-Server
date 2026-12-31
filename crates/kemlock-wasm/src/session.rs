@@ -39,7 +39,12 @@ use kemlock_crypto::{
 };
 use zeroize::Zeroizing;
 
-use crate::{error::Error, rotation::Pending, spaces::SpaceKeys};
+use crate::{
+    error::Error,
+    rotation::Pending,
+    signin::{Move, SignInKey},
+    spaces::SpaceKeys,
+};
 
 /// The key version of a new account.
 pub(crate) const FIRST_KEY_VERSION: u32 = 1;
@@ -93,6 +98,10 @@ pub(crate) enum Slot {
     Login2(Box<ClientLogin2>),
     /// The Argon2id output of a Send's password (`sends.rs`, format 2).
     SendPassword(Zeroizing<[u8; 32]>),
+    /// A finished sign-in's session key (`signin.rs`).
+    SignIn(SignInKey),
+    /// An account's move to `opaque2`, between two of its messages (`signin.rs`).
+    Move(Box<Move>),
 }
 
 /// The key pair the account had before its last rotation, kept while spaces still record it: it
@@ -164,7 +173,7 @@ pub(crate) struct SealedItemRef<'a> {
 
 pub(crate) struct Session {
     next: u32,
-    slots: HashMap<u32, Slot>,
+    pub(crate) slots: HashMap<u32, Slot>,
     pub(crate) unlocked: Option<Unlocked>,
     /// A rotation of the root key that was started and not yet committed (`rotation.rs`).
     pub(crate) pending: Option<Pending>,
@@ -420,7 +429,7 @@ impl Session {
         }
     }
 
-    fn take_login2(&mut self, handle: u32) -> Result<ClientLogin2, Error> {
+    pub(crate) fn take_login2(&mut self, handle: u32) -> Result<ClientLogin2, Error> {
         match self.slots.remove(&handle) {
             Some(Slot::Login2(state)) => Ok(*state),
             Some(other) => {
@@ -442,7 +451,7 @@ impl Session {
         }
     }
 
-    fn take_login(&mut self, handle: u32) -> Result<ClientLogin, Error> {
+    pub(crate) fn take_login(&mut self, handle: u32) -> Result<ClientLogin, Error> {
         match self.slots.remove(&handle) {
             Some(Slot::Login(state)) => Ok(*state),
             Some(other) => {
