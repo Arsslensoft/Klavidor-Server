@@ -21,6 +21,7 @@ use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     TransactionTrait,
 };
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -102,12 +103,106 @@ impl SqlStore {
     }
 }
 
+/// What a write of a device from a home's record does with the second key's columns.
+#[derive(Clone, Copy)]
+pub(super) enum KeyWrite {
+    /// Leaves them alone.
+    Keep,
+    /// Writes this hash for the thumbprint being written, or neither where there is none.
+    Set(Option<[u8; 32]>),
+}
+
 /// Where no second key counts for `jkt`.
 fn no_second_key(jkt: &str) -> Condition {
     Condition::any()
         .add(devices::Column::PqKeyHash.is_null())
         .add(devices::Column::PqKeyJkt.is_null())
         .add(devices::Column::PqKeyJkt.ne(jkt))
+}
+
+impl SqlStore {
+    /// [`DeviceRepo::upsert`], writing the second key's columns too where `key` says to, in the
+    /// statement that writes the thumbprint.
+    pub(super) async fn upsert_listed(
+        &self,
+        device: &Device,
+        key: KeyWrite,
+    ) -> Result<(), StoreError> {
+        // A key another server listed for the device takes the registration mark with it, and
+        // what was reported under the old key. First, so that a failure between the writes leaves
+        // neither rather than a wrong one.
+        if let Some(jkt) = &device.dpop_jkt {
+            devices::Entity::update_many()
+                .col_expr(
+                    devices::Column::ClientFeatures,
+                    Expr::value(Option::<String>::None),
+                )
+                .filter(devices::Column::Id.eq(device.id.0))
+                .filter(devices::Column::UserId.eq(device.user.0))
+                .filter(devices::Column::DpopJkt.ne(jkt.as_str()))
+                .exec(self.writer())
+                .await
+                .store()?;
+            devices::Entity::update_many()
+                .col_expr(
+                    devices::Column::RegisteredJkt,
+                    Expr::value(Option::<String>::None),
+                )
+                .filter(devices::Column::Id.eq(device.id.0))
+                .filter(devices::Column::UserId.eq(device.user.0))
+                .filter(devices::Column::RegisteredJkt.ne(jkt.as_str()))
+                .exec(self.writer())
+                .await
+                .store()?;
+        }
+        let mut row = devices::active(device);
+        if let KeyWrite::Set(hash) = key {
+            row.pq_key_hash = Set(hash.map(|hash| hash.to_vec()));
+            row.pq_key_jkt = Set(hash.and(device.dpop_jkt.clone()));
+        }
+        self.write_device(row, device).await
+    }
+
+    /// Stores `hash` for the device `id` of `user`, only while it has the DPoP key `jkt` and
+    /// holds no second key for it. Whether it did.
+    pub(super) async fn fill_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        hash: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let filled = devices::Entity::update_many()
+            .col_expr(devices::Column::PqKeyHash, Expr::value(hash.to_vec()))
+            .col_expr(devices::Column::PqKeyJkt, Expr::value(jkt))
+            .filter(devices::Column::Id.eq(id.0))
+            .filter(devices::Column::UserId.eq(user.0))
+            .filter(devices::Column::DpopJkt.eq(jkt))
+            .filter(no_second_key(jkt))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(filled.rows_affected > 0)
+    }
+
+    /// The second key of each of the account's devices that holds one.
+    pub(super) async fn second_keys_of(
+        &self,
+        user: UserId,
+    ) -> Result<HashMap<DeviceId, [u8; 32]>, StoreError> {
+        let mut keys = HashMap::new();
+        for row in devices::Entity::find()
+            .filter(devices::Column::UserId.eq(user.0))
+            .all(self.reader())
+            .await
+            .store()?
+        {
+            if let Some(hash) = row.second_key()? {
+                keys.insert(DeviceId(row.id), hash);
+            }
+        }
+        Ok(keys)
+    }
 }
 
 /// Whether this server speaks for the account `user`, as `txn` sees it: it is no copy of an
@@ -148,34 +243,7 @@ impl DeviceRepo for SqlStore {
     /// a device is never moved between accounts (the use case checks the owner first, but reads and
     /// writes are separate statements).
     async fn upsert(&self, device: &Device) -> Result<(), StoreError> {
-        // A key another server listed for the device takes the registration mark with it, and
-        // what was reported under the old key. First, so that a failure between the writes leaves
-        // neither rather than a wrong one.
-        if let Some(jkt) = &device.dpop_jkt {
-            devices::Entity::update_many()
-                .col_expr(
-                    devices::Column::ClientFeatures,
-                    Expr::value(Option::<String>::None),
-                )
-                .filter(devices::Column::Id.eq(device.id.0))
-                .filter(devices::Column::UserId.eq(device.user.0))
-                .filter(devices::Column::DpopJkt.ne(jkt.as_str()))
-                .exec(self.writer())
-                .await
-                .store()?;
-            devices::Entity::update_many()
-                .col_expr(
-                    devices::Column::RegisteredJkt,
-                    Expr::value(Option::<String>::None),
-                )
-                .filter(devices::Column::Id.eq(device.id.0))
-                .filter(devices::Column::UserId.eq(device.user.0))
-                .filter(devices::Column::RegisteredJkt.ne(jkt.as_str()))
-                .exec(self.writer())
-                .await
-                .store()?;
-        }
-        self.write_device(devices::active(device), device).await
+        self.upsert_listed(device, KeyWrite::Keep).await
     }
 
     /// The registration mark is written only while this server speaks for the account, decided

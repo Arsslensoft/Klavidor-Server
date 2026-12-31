@@ -937,6 +937,15 @@ impl<S: FedStore> Replica<S> {
             {
                 account.past_bundles.clear();
             }
+            // The same for the second keys of the devices (field 5).
+            if !self
+                .vault_advertises(vault, members::DEVICE_PROOF2_CAPABILITY)
+                .await?
+            {
+                for device in &mut account.devices {
+                    device.second_key = None;
+                }
+            }
             match origin {
                 Some(origin) => {
                     let heir = Inherited { origin, account };
@@ -1002,6 +1011,7 @@ mod tests {
                 name: "Pixel".to_owned(),
                 kind: DeviceKind::KemlockAndroid,
                 dpop_jkt: Some("thumbprint".to_owned()),
+                second_key: None,
                 created_at: 1_700_000_050,
             }],
         }
