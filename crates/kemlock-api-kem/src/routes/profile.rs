@@ -1085,13 +1085,15 @@ where
     // From the first write on this runs to its end, whatever becomes of the request.
     api.clone()
         .writing_keys(user, "first password", async move {
+            // Read before the proof: the write is refused when the account changes after this.
+            let account = account_of(&api, &authed).await?;
             if let Some(proof) = &proof {
                 require_proof_via_api(&api, &authed, user, proof, false).await?;
             } else if let Some(signature) = &request.key_proof {
                 require_key_proof(&api, &authed, &view, &ticket, &new, signature).await?;
             }
             credentials(&api, &repos)
-                .set_first_password(user, new, &ticket, &authed.jkt)
+                .set_first_password_of(account, new, &ticket, &authed.jkt)
                 .await?;
             record(
                 &api,
@@ -1154,7 +1156,13 @@ where
                 require_proof_via_api(&api, &authed, user, proof, true).await?;
             }
             let changed = credentials
-                .change_password(user, new, &ticket, &authed.jkt, request.sign_out_others)
+                .change_password_of(
+                    account.clone(),
+                    new,
+                    &ticket,
+                    &authed.jkt,
+                    request.sign_out_others,
+                )
                 .await?;
             attempts::give_start_back(&api, &credential_id(account.email.as_str())).await;
             // The password is changed: nothing from here on can say it was not. With the other
@@ -1233,7 +1241,13 @@ where
         require_proof_via_api(&api, &authed, user, proof, true).await?;
     }
     let asked = changes
-        .request(user, &request.email, new, &ticket, &authed.jkt)
+        .request_of(
+            account.clone(),
+            &request.email,
+            new,
+            &ticket,
+            &authed.jkt,
+        )
         .await?;
     attempts::give_start_back(&api, &credential_id(account.email.as_str())).await;
     record(

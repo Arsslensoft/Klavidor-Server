@@ -171,6 +171,20 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         jkt: &str,
     ) -> Result<RekeyedEpoch, ProfileError> {
         let before = account(&self.users, user).await?;
+        self.finish_of(before, upload, wrapped_root_key, ticket, jkt)
+            .await
+    }
+
+    /// [`RekeyOpaqueEpoch::finish`] for the account as it was read before the password was
+    /// proven. It is not read again: a write that lands in between refuses this one.
+    pub async fn finish_of(
+        &self,
+        before: User,
+        upload: Vec<u8>,
+        wrapped_root_key: Vec<u8>,
+        ticket: &[u8],
+        jkt: &str,
+    ) -> Result<RekeyedEpoch, ProfileError> {
         let mut resilience = self.refuse_unless_stale(&before).await?;
         if wrapped_root_key.len() != WRAPPED_ROOT_KEY_LEN {
             return Err(AppError::Invalid("the wrapped root key is malformed").into());

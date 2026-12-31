@@ -56,14 +56,19 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
     /// mail, or no one could open the link.
     async fn allowed(&self, user: UserId) -> Result<User, ProfileError> {
         let account = account(&self.users, user).await?;
-        changeable_password(&account)?;
-        if self.repo.has_sso_identity(user).await? {
+        self.allow(&account).await?;
+        Ok(account)
+    }
+
+    async fn allow(&self, account: &User) -> Result<(), ProfileError> {
+        changeable_password(account)?;
+        if self.repo.has_sso_identity(account.id).await? {
             return Err(ProfileError::SsoManaged);
         }
         if !self.notices.mails() {
             return Err(ProfileError::MailOff);
         }
-        Ok(account)
+        Ok(())
     }
 
     /// The ticket, if it is a good one for asking for `email`: handed to this account and this
@@ -116,6 +121,22 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         jkt: &str,
     ) -> Result<EmailChangeAsked, ProfileError> {
         let account = self.allowed(user).await?;
+        self.request_of(account, email, new, ticket, jkt).await
+    }
+
+    /// [`EmailChanges::request`] for the account as it was read before the password was proven.
+    /// The pending change keeps a record and a wrap made then, so it is dropped again when the
+    /// password or the keys changed in between.
+    pub async fn request_of(
+        &self,
+        account: User,
+        email: &str,
+        new: NewCredentials,
+        ticket: &[u8],
+        jkt: &str,
+    ) -> Result<EmailChangeAsked, ProfileError> {
+        let user = account.id;
+        self.allow(&account).await?;
         let email = new_address(&account, email)?;
         let ticket = self.open_ticket(&account, &email, ticket, jkt)?;
         let taken = is_taken(&self.users, &account, &email).await?;
@@ -170,6 +191,21 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
             expires_at: now + EmailChange::LIFETIME,
         };
         self.repo.put_email_change(&change).await?;
+        // Looked at after the write: whatever replaces the password drops the pending changes, so
+        // one that did so before this write shows here, and one that does so later drops it.
+        let proven = |user: &User| {
+            (
+                user.opaque_record.clone(),
+                user.wrapped_root_key.clone(),
+                user.key_version,
+                user.security_stamp,
+            )
+        };
+        let held = self.users.by_id(user).await?;
+        if held.as_ref().map(proven) != Some(proven(&account)) {
+            self.repo.remove_email_change(user).await?;
+            return Err(ProfileError::AccountChanged);
+        }
 
         let notice = if taken {
             Notice::EmailTaken(EmailTakenNotice {
