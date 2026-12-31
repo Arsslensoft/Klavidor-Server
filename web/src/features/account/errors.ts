@@ -44,6 +44,8 @@ export function describeAccountError(error: unknown): Described {
     if (error.status === 400 && error.detail?.includes('only owner of a space')) {
       return { id: 'security.delete.lastOwner' };
     }
+    // Deleting the account while another server claims a vault that would go with it.
+    if (error.slug === 'home-change-waiting') return { id: 'security.delete.homeWaiting' };
     // The proof of a second step, which the server refuses in words only.
     if (error.slug === 'invalid-request') {
       if (error.detail?.includes('the code is wrong')) return { id: 'profile.error.proof' };
