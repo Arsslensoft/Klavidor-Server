@@ -21,6 +21,8 @@ struct Inner {
     accounts: HashMap<UserId, AgentAccountState>,
     approvers: HashMap<(UserId, ApproverId), ApproverBinding>,
     runners: HashMap<RunnerId, PairedRunner>,
+    /// The hash of each runner's second public key, once one was proved.
+    second_keys: HashMap<RunnerId, [u8; 32]>,
     /// The refresh token each runner's current one replaced: its hash, the salt and when.
     spent_refresh: HashMap<RunnerId, ([u8; 32], [u8; 32], OffsetDateTime)>,
     enroll_slots: HashMap<[u8; 32], EnrollPhoneSlot>,
@@ -678,6 +680,31 @@ impl AgentRepo for MemoryAgentRepo {
             }))
     }
 
+    async fn runner_second_key(
+        &self,
+        runner_id: RunnerId,
+    ) -> Result<Option<[u8; 32]>, StoreError> {
+        Ok(self.lock().second_keys.get(&runner_id).copied())
+    }
+
+    async fn enrol_runner_second_key(
+        &self,
+        runner_id: RunnerId,
+        jkt: &str,
+        second_key: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.lock();
+        let usable = inner
+            .runners
+            .get(&runner_id)
+            .is_some_and(|runner| !runner.revoked && runner.dpop_jkt == jkt);
+        if !usable {
+            return Ok(false);
+        }
+        let held = *inner.second_keys.entry(runner_id).or_insert(second_key);
+        Ok(held == second_key)
+    }
+
     async fn rotate_runner_tokens(
         &self,
         runner_id: RunnerId,
@@ -687,8 +714,12 @@ impl AgentRepo for MemoryAgentRepo {
         new_access_expires_at: OffsetDateTime,
         salt: [u8; 32],
         now: OffsetDateTime,
+        second_key: Option<[u8; 32]>,
     ) -> Result<Option<PairedRunner>, StoreError> {
         let mut inner = self.lock();
+        if inner.second_keys.get(&runner_id).copied() != second_key {
+            return Ok(None);
+        }
         let Some(runner) = inner.runners.get_mut(&runner_id) else {
             return Ok(None);
         };

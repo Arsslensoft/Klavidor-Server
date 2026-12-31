@@ -305,9 +305,29 @@ pub trait AgentRepo: Send + Sync {
         refresh_hash: [u8; 32],
     ) -> impl Future<Output = Result<Option<SpentRunnerRefresh>, StoreError>> + Send;
 
+    /// The hash of the runner's second public key (`docs/agent-access.md` §6.2), once a refresh
+    /// proved one.
+    fn runner_second_key(
+        &self,
+        runner_id: RunnerId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
+
+    /// Keeps `second_key` as the runner's, in one conditional write: only while the runner is not
+    /// revoked, has the DPoP key `jkt` and holds no second key or this one. False when nothing
+    /// was written.
+    fn enrol_runner_second_key(
+        &self,
+        runner_id: RunnerId,
+        jkt: &str,
+        second_key: [u8; 32],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// Atomically rotates a non-revoked runner's access and refresh token hashes, keeping
     /// `old_refresh_hash`, the `salt` of the new tokens and `now` as the spent token.
-    /// Returns `Ok(None)` if the runner is revoked or `old_refresh_hash` no longer matches.
+    /// `second_key` is the one the request proved, or none: the write names it too, so a
+    /// refresh that proved nothing can't rotate past a key stored meanwhile.
+    /// Returns `Ok(None)` if the runner is revoked, or `old_refresh_hash` or `second_key` no
+    /// longer matches.
     #[allow(clippy::too_many_arguments)]
     fn rotate_runner_tokens(
         &self,
@@ -318,6 +338,7 @@ pub trait AgentRepo: Send + Sync {
         new_access_expires_at: OffsetDateTime,
         salt: [u8; 32],
         now: OffsetDateTime,
+        second_key: Option<[u8; 32]>,
     ) -> impl Future<Output = Result<Option<PairedRunner>, StoreError>> + Send;
 
     /// Permanently revokes `runner_id` (tombstone) and purges all pending requests, notices,

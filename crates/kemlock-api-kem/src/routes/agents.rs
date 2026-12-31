@@ -11,6 +11,7 @@
 //!   (defeating spoofed `DeviceKind` attacks).
 
 use super::view::MaybeView;
+use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dpop::{DpopError, Pending, jwk_thumbprint_from_json};
 use crate::dto::{FreshProof, decode};
 use crate::extract::{
@@ -35,6 +36,7 @@ use kemlock_app::agents::{
     AgentError, AgentRepo, ReleaseFetchOutcome, generate_runner_tokens, hash_token,
     is_runner_access_token, successor_runner_tokens, verify_approver_device_pop,
 };
+use kemlock_app::devices::pq_proof::{self, KeyHash, Purpose, Shown};
 use kemlock_app::federation_view::SharedView;
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::{DeviceRepo, TokenSigner, UserRepo};
@@ -55,8 +57,8 @@ use kemlock_domain::agents::{
     MAX_PENDING_REQUESTS_PAGE_LIMIT, MAX_REQUEST_TTL_SECS, MAX_REQUESTS_PER_HOUR_PER_RUNNER,
     MAX_RESULTS_PER_HOUR_PER_RUNNER, PairedRunner, PairingSlot, PendingAgentRequest,
     QR_EXTEND_TTL_SECS, QR_MAX_TOTAL_TTL_SECS, QR_SCAN_TTL_SECS, RELEASE_BOX_LEN,
-    RUNNER_ACCESS_TTL_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SAS_TTL_SECS,
-    SasPairingSlot, StagedRunnerTokens,
+    RUNNER_ACCESS_TTL_SECS, RUNNER_REFRESH_TOKEN_PREFIX, RunnerApproverUpdate, RunnerControlItem,
+    RunnerManifest, SAS_TTL_SECS, SasPairingSlot, StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use serde::de::DeserializeOwned;
@@ -82,6 +84,8 @@ pub(crate) const MANIFEST_SEQ_HEADER: &str = "x-manifest-seq";
 const QR_CLOCK_SKEW_SECS: i64 = 30;
 /// Tight pre-buffer body limits enforced before reading request bodies into memory.
 const MAX_SMALL_JSON_BYTES: usize = 4 * 1024;
+/// A runner's refresh, with the device proof it may carry.
+const MAX_REFRESH_BODY_BYTES: usize = 16 * 1024;
 const MAX_DISABLE_BODY_BYTES: usize = 16 * 1024;
 const MAX_ENROLL_BODY_BYTES: usize = 32 * 1024;
 const MAX_UPLOAD_FRAME_BYTES: usize = 32 * 1024;
@@ -1132,6 +1136,9 @@ pub(crate) struct SasPhoneRevealRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RunnerRefreshRequest {
     pub(crate) refresh_token: String,
+    /// The runner's second key's proof, from a runner that keeps one.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 impl std::fmt::Debug for RunnerRefreshRequest {
@@ -2872,8 +2879,9 @@ where
 async fn runner_token_refresh<S, P, K, A>(
     State(env): State<Env<S, P, K, A>>,
     dpop: UnrecordedDpop,
+    dpop_text: DpopText,
     MaybeView(view): MaybeView,
-    body: CappedBody<MAX_SMALL_JSON_BYTES>,
+    body: CappedBody<MAX_REFRESH_BODY_BYTES>,
 ) -> Result<Json<RunnerTokenResponse>, Problem>
 where
     S: Store,
@@ -2882,6 +2890,7 @@ where
     A: AgentRepo + Clone + 'static,
 {
     let req: RunnerRefreshRequest = body.json()?;
+    let second = device_proof::decoded(req.device_proof.as_ref())?;
     let old_hash = hash_token(&req.refresh_token);
     let ip_k = ip_key(dpop.ip);
     let now_unix = env.api.now();
@@ -2893,7 +2902,7 @@ where
         .map_err(AppError::from)?;
     // A token that was just replaced is answered again with its successor, as for device sessions
     // (`kemlock_app::refresh`): the reply that carried it may not have arrived.
-    let (runner, replayed_salt) = if let Some(runner) = current {
+    let (runner, spent) = if let Some(runner) = current {
         (runner, None)
     } else {
         let Some(spent) = env
@@ -2905,23 +2914,54 @@ where
             env.api.limits.proof.fail(&ip_k, now_unix);
             return Err(invalid_token(Problem::from(AppError::Unauthorized)));
         };
-        if !ct_eq(spent.runner.dpop_jkt.as_bytes(), dpop.jkt.as_bytes())
-            || now - spent.rotated_at >= REUSE_GRACE
-        {
-            // Anything else is reuse: two parties hold the chain.
-            env.agents
-                .revoke_runner(spent.runner.user, spent.runner.runner_id, now)
-                .await
-                .map_err(AppError::from)?;
-            env.api.hub.revoke_runner(spent.runner.runner_id);
-            tracing::warn!(
-                user = %spent.runner.user,
-                "a spent runner refresh token was used again: the runner is revoked"
-            );
-            env.api.limits.proof.fail(&ip_k, now_unix);
-            return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+        (spent.runner, Some((spent.salt, spent.rotated_at)))
+    };
+    let own_key = ct_eq(runner.dpop_jkt.as_bytes(), dpop.jkt.as_bytes());
+    // The second key, before the rules for a replaced token. A request by another DPoP key is
+    // left to those rules, and its proof is not looked at.
+    let mut held = None;
+    let mut proven = None;
+    if own_key && !runner.revoked {
+        held = env
+            .agents
+            .runner_second_key(runner.runner_id)
+            .await
+            .map_err(AppError::from)?;
+        let checked = runner_proof(
+            device_proof::shown(second.as_ref(), &dpop_text),
+            &req.refresh_token,
+            held,
+        );
+        proven = match checked {
+            Ok(proven) => proven,
+            Err(error) => {
+                // A missing proof is what a runner repeats with one: it is no failed try.
+                if !matches!(error, AppError::DeviceProofRequired) {
+                    env.api.limits.proof.fail(&ip_k, now_unix);
+                }
+                return Err(refuse_runner_proof(&env, &runner, error).await);
+            }
+        };
+    }
+    let replayed_salt = match spent {
+        None => None,
+        Some((salt, rotated_at)) => {
+            if !own_key || now - rotated_at >= REUSE_GRACE {
+                // Anything else is reuse: two parties hold the chain.
+                env.agents
+                    .revoke_runner(runner.user, runner.runner_id, now)
+                    .await
+                    .map_err(AppError::from)?;
+                env.api.hub.revoke_runner(runner.runner_id);
+                tracing::warn!(
+                    user = %runner.user,
+                    "a spent runner refresh token was used again: the runner is revoked"
+                );
+                env.api.limits.proof.fail(&ip_k, now_unix);
+                return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+            }
+            Some(salt)
         }
-        (spent.runner, Some(spent.salt))
     };
     if runner.revoked || !ct_eq(runner.dpop_jkt.as_bytes(), dpop.jkt.as_bytes()) {
         env.api.limits.proof.fail(&ip_k, now_unix);
@@ -2955,6 +2995,13 @@ where
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
 
+    // Only the server the account lives on gets this far, so it is the one that enrols.
+    if let Some(second_key) = proven
+        && held.is_none()
+    {
+        enrol_runner(&env, &runner, second_key).await?;
+    }
+
     let (salt, expires_at) = if let Some(salt) = replayed_salt {
         (salt, runner.access_expires_at)
     } else {
@@ -2971,12 +3018,25 @@ where
                 expires_at,
                 salt,
                 now,
+                proven,
             )
             .await
             .map_err(AppError::from)?;
         if rotated.is_some() {
             (salt, expires_at)
         } else {
+            // A second key stored since this request was checked, which proved none.
+            if proven.is_none()
+                && env
+                    .agents
+                    .runner_second_key(runner.runner_id)
+                    .await
+                    .map_err(AppError::from)?
+                    .is_some()
+            {
+                let error = AppError::DeviceProofRequired;
+                return Err(refuse_runner_proof(&env, &runner, error).await);
+            }
             // Another renewal with this token got there first: join it.
             let spent = env
                 .agents
@@ -2994,6 +3054,106 @@ where
         expires_in: (expires_at - now).whole_seconds().max(0),
         refresh_token: generated.refresh_token,
     }))
+}
+
+/// Verifies the proof of a runner's refresh over the 32 bytes of its refresh token, and compares
+/// its key with the one held. The hash of the key it proved.
+fn runner_proof(
+    shown: Option<Shown<'_>>,
+    refresh_token: &str,
+    held: Option<KeyHash>,
+) -> Result<Option<KeyHash>, AppError> {
+    let subject = refresh_token
+        .strip_prefix(RUNNER_REFRESH_TOKEN_PREFIX)
+        .and_then(b64url::decode)
+        .ok_or(AppError::Unauthorized)?;
+    let proven = pq_proof::proven(shown, Purpose::Refresh, &subject)?;
+    pq_proof::compare(held.as_ref(), proven.as_ref())?;
+    Ok(proven)
+}
+
+/// Answers a refused device proof. Another key than the stored one revokes the runner: it has to
+/// pair again.
+async fn refuse_runner_proof<S, P, K, A>(
+    env: &Env<S, P, K, A>,
+    runner: &PairedRunner,
+    error: AppError,
+) -> Problem
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    A: AgentRepo + Clone + 'static,
+{
+    let action = match error {
+        AppError::DeviceProofRequired => Some(pq_proof::EVENT_MISSING),
+        AppError::DeviceProofMismatch => Some(pq_proof::EVENT_MISMATCH),
+        _ => None,
+    };
+    if matches!(error, AppError::DeviceProofMismatch) {
+        let revoked = env
+            .agents
+            .revoke_runner(runner.user, runner.runner_id, env.api.crypto.now())
+            .await;
+        if let Err(store) = revoked {
+            return Problem::from(AppError::from(store));
+        }
+        env.api.hub.revoke_runner(runner.runner_id);
+        tracing::warn!(
+            user = %runner.user,
+            "a runner proved another second key: the runner is revoked"
+        );
+    }
+    if let Some(action) = action {
+        env.api.sessions().record(action, runner.user, None).await;
+    }
+    Problem::from(error)
+}
+
+/// Keeps the second key the runner just proved. Where another refresh got there first, the
+/// stored one decides.
+async fn enrol_runner<S, P, K, A>(
+    env: &Env<S, P, K, A>,
+    runner: &PairedRunner,
+    second_key: KeyHash,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    A: AgentRepo + Clone + 'static,
+{
+    let enrolled = env
+        .agents
+        .enrol_runner_second_key(runner.runner_id, &runner.dpop_jkt, second_key)
+        .await
+        .map_err(AppError::from)?;
+    if !enrolled {
+        let usable = env
+            .agents
+            .runner_by_id(runner.runner_id)
+            .await
+            .map_err(AppError::from)?
+            .is_some_and(|now| !now.revoked && now.dpop_jkt == runner.dpop_jkt);
+        if !usable {
+            return Err(invalid_token(Problem::from(AppError::Unauthorized)));
+        }
+        let held = env
+            .agents
+            .runner_second_key(runner.runner_id)
+            .await
+            .map_err(AppError::from)?;
+        if let Err(error) = pq_proof::compare(held.as_ref(), Some(&second_key)) {
+            return Err(refuse_runner_proof(env, runner, error).await);
+        }
+        // Held already, this one: some databases count an unchanged row as not written.
+        return Ok(());
+    }
+    env.api
+        .sessions()
+        .record(pq_proof::EVENT_ENROLLED, runner.user, None)
+        .await;
+    Ok(())
 }
 
 async fn runner_create_request<S, P, K, A>(
@@ -3963,7 +4123,7 @@ fn doc_delete_notice() {}
     request_body = RunnerRefreshRequest,
     responses(
         (status = 200, description = "Fresh DPoP-bound runner access and refresh tokens", body = RunnerTokenResponse),
-        (status = 401, description = "Revoked runner, disabled account, invalid refresh token, or invalid DPoP proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "Revoked runner, disabled account, invalid refresh token, or invalid DPoP proof; `device-proof-required`, `device-proof-invalid` or `device-proof-mismatch` (which revokes the runner) for its second key", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "Replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Rate limited", body = ProblemDoc, content_type = "application/problem+json"),
     )

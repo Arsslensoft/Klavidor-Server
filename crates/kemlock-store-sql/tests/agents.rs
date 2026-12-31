@@ -1624,7 +1624,7 @@ async fn old_controls_spent_tokens_and_delivered_requests(store: &SqlStore) {
     let old = [0x51; 32];
     store
         .rotate_runner_tokens(
-            runner_id, old, [0x61; 32], [0x62; 32], later, [0x63; 32], T0,
+            runner_id, old, [0x61; 32], [0x62; 32], later, [0x63; 32], T0, None,
         )
         .await
         .expect("rotate")

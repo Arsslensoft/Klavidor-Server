@@ -120,6 +120,8 @@ pub(crate) mod runners {
         pub prev_refresh_hash: Option<Vec<u8>>,
         pub refresh_salt: Option<Vec<u8>>,
         pub refresh_rotated_at: Option<TimeDateTimeWithTimeZone>,
+        /// SHA3-256 of the runner's second public key, once a refresh proved one.
+        pub pq_key_hash: Option<Vec<u8>>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
