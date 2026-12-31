@@ -400,6 +400,7 @@ async fn the_overview_carries_keys_lag_sizes_and_the_server_profile() {
     // it shares has signed writes.
     assert_eq!(peer_row["signedWrites"], false);
     assert_eq!(peer_row["pastBundles"], false);
+    assert_eq!(peer_row["deviceProof"], false);
 
     let vault_row = &overview["vaults"][0];
     assert_eq!(vault_row["sizeBytes"], 80, "two items of 40 bytes");
