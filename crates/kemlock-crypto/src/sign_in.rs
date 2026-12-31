@@ -117,3 +117,66 @@ pub(crate) fn record_mac_in<B: Backend>(
 fn mac<B: Backend>(key: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
     B::hmac_sha512(key, &parts.concat())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 64] = [7; 64];
+    const JKT: &str = "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs";
+
+    #[test]
+    fn device_mac_is_hmac_over_the_label_and_the_thumbprint() {
+        let expected = hash::hmac_sha512(
+            &KEY,
+            format!("kemlock/v2/sign-in/device{JKT}").as_bytes(),
+        );
+        assert_eq!(device_mac(&KEY, JKT), expected);
+        assert!(verify_device_mac(&KEY, JKT, &expected));
+        assert!(!verify_device_mac(&[8; 64], JKT, &expected));
+        assert!(!verify_device_mac(&KEY, "another", &expected));
+        assert!(!verify_device_mac(&KEY, JKT, &expected[..63]));
+    }
+
+    #[test]
+    fn identity_mac_has_a_label_for_each_protocol() {
+        let identity = [3u8; 2624];
+        let one = identity_mac(1, &KEY, &identity).expect("opaque1");
+        let two = identity_mac(2, &KEY, &identity).expect("opaque2");
+        assert_ne!(one, two);
+        let input = [b"kemlock/v2/opaque2/identity".as_slice(), &identity].concat();
+        assert_eq!(two, hash::hmac_sha512(&KEY, &input));
+        assert!(identity_mac(0, &KEY, &identity).is_err());
+        assert!(identity_mac(3, &KEY, &identity).is_err());
+    }
+
+    #[test]
+    fn record_mac_covers_every_input_under_the_move_key() {
+        let key = move_key(&KEY);
+        assert_eq!(
+            *key,
+            hash::hmac_sha512(&KEY, b"kemlock/v2/account-move/key")
+        );
+        let mac = record_mac(&key, 3, 2, b"record", b"wrap").expect("mac");
+        let input = [
+            b"kemlock/v2/account-move/record".as_slice(),
+            &[0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 6],
+            b"record",
+            &[0, 0, 0, 4],
+            b"wrap",
+        ]
+        .concat();
+        assert_eq!(mac, hash::hmac_sha512(&*key, &input));
+        for other in [
+            record_mac(&key, 4, 2, b"record", b"wrap"),
+            record_mac(&key, 3, 3, b"record", b"wrap"),
+            record_mac(&key, 3, 2, b"recorD", b"wrap"),
+            record_mac(&key, 3, 2, b"record", b"wraP"),
+            // The lengths keep the two apart.
+            record_mac(&key, 3, 2, b"recordw", b"rap"),
+            record_mac(&[9; 64], 3, 2, b"record", b"wrap"),
+        ] {
+            assert_ne!(mac, other.expect("mac"));
+        }
+    }
+}
