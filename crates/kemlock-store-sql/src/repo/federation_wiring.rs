@@ -1754,18 +1754,17 @@ impl SqlStore {
         }
         // A copy carries only so many, and a server may allow an account more: the ones used
         // last go.
-        let mut registered = DeviceRepo::list(self, user).await?;
-        registered.sort_by_key(|d| std::cmp::Reverse((d.last_seen_at, d.id)));
+        let mut registered = self.list_with_second_keys(user).await?;
+        registered.sort_by_key(|(d, _)| std::cmp::Reverse((d.last_seen_at, d.id)));
         registered.truncate(members::MAX_DEVICES);
-        let second_keys = self.second_keys_of(user).await?;
         let devices = registered
             .into_iter()
-            .map(|d| MemberDevice {
+            .map(|(d, second_key)| MemberDevice {
                 id: d.id,
                 name: d.name,
                 kind: d.kind,
                 dpop_jkt: d.dpop_jkt,
-                second_key: second_keys.get(&d.id).copied(),
+                second_key,
                 created_at: d.created_at.unix_timestamp(),
             })
             .collect();

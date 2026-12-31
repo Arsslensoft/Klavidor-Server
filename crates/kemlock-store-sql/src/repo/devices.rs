@@ -21,7 +21,6 @@ use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     TransactionTrait,
 };
-use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -191,23 +190,23 @@ impl SqlStore {
         Ok(filled.rows_affected > 0)
     }
 
-    /// The second key of each of the account's devices that holds one.
-    pub(super) async fn second_keys_of(
+    /// The account's devices, each with the second key it holds, both from the same rows: a
+    /// sign-in between two reads could pair a device with another registration's key.
+    pub(super) async fn list_with_second_keys(
         &self,
         user: UserId,
-    ) -> Result<HashMap<DeviceId, [u8; 32]>, StoreError> {
-        let mut keys = HashMap::new();
-        for row in devices::Entity::find()
+    ) -> Result<Vec<(Device, Option<[u8; 32]>)>, StoreError> {
+        devices::Entity::find()
             .filter(devices::Column::UserId.eq(user.0))
             .all(self.reader())
             .await
             .store()?
-        {
-            if let Some(hash) = row.second_key()? {
-                keys.insert(DeviceId(row.id), hash);
-            }
-        }
-        Ok(keys)
+            .into_iter()
+            .map(|row| {
+                let second_key = row.second_key()?;
+                Ok((row.into_domain()?, second_key))
+            })
+            .collect()
     }
 }
 
