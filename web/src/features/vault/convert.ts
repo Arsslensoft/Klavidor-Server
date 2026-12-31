@@ -1479,6 +1479,21 @@ function hasHistory(data: ItemData): boolean {
   return filled(data['history']) || filled(data['previousPasswords']) || filled(data['passwordHistory']);
 }
 
+const KEY_KINDS = new Set(['ssh-key', 'pgp-key', 'certificate']);
+const KEY_MEMBERS = ['kind', 'algorithm', 'bits', 'private', 'public', 'certificate', 'origin', 'protected', 'fingerprint', 'expiresOn'];
+
+/**
+ * The body to save: the draft with what the form wrote over it. What a form owns and left out (the
+ * fields and links it was emptied of, a key it was given another of) does not come back from the draft.
+ */
+export function withForm(converted: Converted, written: ItemData): ItemData {
+  const out: ItemData = { ...converted.data };
+  delete out['fields'];
+  delete out['links'];
+  if (KEY_KINDS.has(converted.kind)) for (const member of KEY_MEMBERS) delete out[member];
+  return { ...out, ...written };
+}
+
 export interface ConvertOptions {
   id: string;
   /** Epoch ms. */

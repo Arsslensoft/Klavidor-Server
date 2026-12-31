@@ -3,6 +3,7 @@
 // a `FormResult` for the save: the fields to write, the links, and the files whose bytes still have
 // to go up (see saveFlow.ts).
 import { type AttachmentEntry, entryBody, noteAttachmentFields, pendingEntries } from '../attachments';
+import type { KeyPaste } from '../convert';
 import type { KnownKind } from '../kinds';
 import type { FormResult } from '../saveFlow';
 import type { ItemData, VaultItem } from '../vault';
@@ -33,6 +34,13 @@ interface Props {
   existing?: VaultItem | undefined;
   /** An item a new one is filled from (a copy): it prefills the form and is not edited. */
   seed?: VaultItem | undefined;
+  /**
+   * "Change type": the new item as convert.ts filled it. The form opens with it and makes a new
+   * item, so a key form still takes its key from its boxes.
+   */
+  prefill?: VaultItem | undefined;
+  /** For a changed key: the text its boxes open with. */
+  paste?: KeyPaste | undefined;
   /** The ids of the codes that name this item as their login (`linkedLoginId`), shown as linked. */
   incoming?: string[] | undefined;
   submitLabel: string;
@@ -68,6 +76,8 @@ function KindFormBody({
   item,
   existing,
   seed,
+  prefill,
+  paste,
   incoming = [],
   submitLabel,
   pending,
@@ -78,8 +88,13 @@ function KindFormBody({
   // A form opened from a copy is filled like an edit and written against the copy's body (so what
   // the form doesn't show is kept), yet it saves a new item.
   const editing = item !== undefined || seed !== undefined;
-  const source = item ?? seed;
+  const source = item ?? seed ?? prefill;
+  // What the fields are written against. A key form writes its key only when there is none yet, so
+  // it is not written against a prefill.
   const base = existing ?? source;
+  const halves = existing ?? item ?? seed;
+  // A changed item's password is new to its login: it is dated, and no earlier one is kept.
+  const loginBase = base !== undefined && base === prefill ? { ...base, data: { ...base.data, password: '' } } : base;
   const common = { submitLabel, pending, error, onCancel, editing };
   const key = `${kind}-${item?.id ?? (seed ? 'copy' : 'new')}`;
   // The codes that name this item as their login are linked to it, though its own body says nothing.
@@ -92,7 +107,7 @@ function KindFormBody({
           key={key}
           {...common}
           initial={linked(loginDefaults(source))}
-          onSubmit={(v) => onSubmit(plain(loginFields(v, base), v.links, false))}
+          onSubmit={(v) => onSubmit(plain(loginFields(v, loginBase), v.links, false))}
         />
       );
     case 'note':
@@ -202,9 +217,12 @@ function KindFormBody({
         <CertificateForm
           key={key}
           {...common}
-          initial={linked(certificateDefaults(source))}
+          initial={linked({
+            ...certificateDefaults(source),
+            ...(paste ? { certificate: paste.certificate ?? '', privateKey: paste.key } : {}),
+          })}
           onSubmit={(v, material) => {
-            const fields = certificateFields(v, base, material);
+            const fields = certificateFields(v, halves, material);
             if (fields) onSubmit(plain(fields, v.links, true));
           }}
         />
@@ -214,8 +232,8 @@ function KindFormBody({
         <SshKeyForm
           key={key}
           {...common}
-          initial={linked(sshKeyDefaults(source))}
-          onSubmit={(v, material) => onSubmit(plain(sshKeyFields(v, base, material), v.links, true))}
+          initial={linked({ ...sshKeyDefaults(source), ...(paste ? { pasted: paste.key } : {}) })}
+          onSubmit={(v, material) => onSubmit(plain(sshKeyFields(v, halves, material), v.links, true))}
         />
       );
     case 'pgp-key':
@@ -223,9 +241,9 @@ function KindFormBody({
         <PgpKeyForm
           key={key}
           {...common}
-          initial={linked(pgpKeyDefaults(source))}
+          initial={linked({ ...pgpKeyDefaults(source), ...(paste ? { armor: paste.key } : {}) })}
           onSubmit={(v) => {
-            const fields = pgpKeyFields(v, base);
+            const fields = pgpKeyFields(v, halves);
             if (fields) onSubmit(plain(fields, v.links, true));
           }}
         />

@@ -66,6 +66,9 @@ interface NewItemSearch {
   kind?: KnownKind;
   /** The id of an item a new one is filled from (Make a copy); its kind is the kind of the form. */
   copyOf?: string;
+  /** The id of an item whose type is changed, and the type chosen (Change type). Never what it holds. */
+  changeOf?: string;
+  to?: string;
 }
 
 const nextSearch = z.object({ next: optionalString });
@@ -82,7 +85,12 @@ const vaultSearch = z.object({
   page: z.number().int().min(1).optional().catch(undefined),
   fav: z.boolean().optional().catch(undefined),
 });
-const newItemSearch = z.object({ kind: z.enum(KIND_ORDER).optional().catch(undefined), copyOf: optionalString });
+const newItemSearch = z.object({
+  kind: z.enum(KIND_ORDER).optional().catch(undefined),
+  copyOf: optionalString,
+  changeOf: optionalString,
+  to: optionalString,
+});
 
 const rootRoute = createRootRouteWithContext<RouterContext>()({
   beforeLoad: async ({ context, location }) => {
