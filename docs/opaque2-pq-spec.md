@@ -1,19 +1,20 @@
 # Klavidor Post-Quantum Authentication Specification (`opaque2`)
 
-> **Status:** the exchange is implemented in `kemlock-crypto` and the server; the sign-in around it
-> (section 4) is specified and not built; nothing is offered yet. The independent review of 31 December
-> 2026 passed section 4 for coding; the code that moves accounts (4.10) still needs its own review  
+> **Status:** the exchange is implemented in `kemlock-crypto`, and the server has the sign-in around
+> it (section 4); the clients are not all built, and the admin setting is `off`. The independent review
+> of 31 December 2026 passed section 4 for coding; the code that moves accounts (4.10) still needs its
+> own review  
 > **Date:** 2026-12-03, section 4 and status 2026-12-31  
 > **Builds on:** [crypto.md](./crypto.md), [resilience-spec.md](./resilience-spec.md), [sig2-pq-spec.md](./sig2-pq-spec.md)
 >
-> **No client makes accounts with it yet.** The server refuses to make an account with `opaque2`, or
-> to move one to it (`400 opaque2-not-offered`), and does not list it as a feature. Accounts use
-> `opaque1` (`authProtocolVersion: 1`), and new ones an `sk2` Secret Key ([crypto.md](./crypto.md),
-> "The Secret Key").
+> **No released client makes accounts with it yet.** While `strong_sign_in` is `off`, the server makes
+> no account with `opaque2`, moves none to it, and does not list it as a feature. Accounts use `opaque1`
+> (`authProtocolVersion: 1`), and new ones an `sk2` Secret Key ([crypto.md](./crypto.md), "The Secret
+> Key").
 >
 > Before it is offered:
-> - section 4 has to be built on the server and in every client, and the code of 4.10 has to pass an
->   independent review before it is merged;
+> - section 4 has to be built in every client, and the code of 4.10 has to pass an independent review
+>   before it is merged;
 > - every client that reports `opaque2` among its features has to sign in, sign up, re-check a
 >   password and move an account as section 4 says;
 > - the admin setting stays `off` until then (4.12).
@@ -183,8 +184,7 @@ To close the Grover margin on `sk1` (128-bit → 64-bit PQ), `opaque2` pairs cle
 ## 4. Signing in, moving accounts, and what a device remembers
 
 This section is the contract for the server and for every client. It replaces the earlier section 4.
-**Specified, not built:** the code of 2026-12-31 has the two older sign-ins and none of what is marked
-*new* here. A rule marked **Decided here** settles something the plan left open.
+What is marked *new* here was not in the code of 2026-12-30. A rule marked **Decided here** settles something the plan left open.
 
 ### 4.1 Words, encodings and sizes
 

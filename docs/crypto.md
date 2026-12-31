@@ -46,7 +46,7 @@ Decisions table.
 | `sig1` | Signing keys: key bundles, manifests, member records | ML-DSA-65 + Ed25519, both must verify |
 | `aead1` | Every symmetric seal | AES-256-GCM |
 | `opaque1` | Password sign-in | OPAQUE-3DH, RFC 9807, configuration below |
-| `opaque2` | Password sign-in, not offered yet | Three `kx1` encapsulations around the same ristretto255 OPRF ([opaque2-pq-spec.md](./opaque2-pq-spec.md)) |
+| `opaque2` | Password sign-in, off unless an admin turns it on | Three `kx1` encapsulations around the same ristretto255 OPRF ([opaque2-pq-spec.md](./opaque2-pq-spec.md)) |
 
 ### Crypto library
 
@@ -3921,8 +3921,9 @@ The server's OPAQUE setup (OPRF seed and server key pair) is sealed with `server
 
 ## Signing in with either protocol
 
-**Specified, not built.** [opaque2-pq-spec.md](./opaque2-pq-spec.md), section 4, has the messages, the
-order of checks, the errors and what a device remembers. In short: one request carries an `opaque1` part
+The server has this; no released app uses it yet, and the setting that offers `opaque2`
+(`strong_sign_in`) is `off` by default. [opaque2-pq-spec.md](./opaque2-pq-spec.md), section 4, has the
+messages, the order of checks, the errors and what a device remembers. In short: one request carries an `opaque1` part
 and one `opaque2` part for each key epoch the server offers; the server answers all of them, with a
 stand-in where a part isn't the account's; the client finishes the one that opens. So neither prelogin
 nor the answer tells which protocol an account uses.

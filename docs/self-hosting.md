@@ -202,8 +202,18 @@ confirms with one of those. The master password alone confirms only for an accou
 page of this server, which takes only options the server signed, for five minutes. The signing key
 comes from `server.key`, so every replica has the same one.
 
-**Older sign-in protocol.** No new account or password can use the `opaque2` protocol: no app signs
-in with it. The setting that allows it only keeps accounts that already use it working.
+**Stronger password sign-in.** `KEMLOCK_STRONG_SIGN_IN`, or `strong_sign_in` in the console
+(Settings, Security), says which accounts get the `opaque2` protocol, which protects password
+sign-in against a future quantum computer:
+
+- `off`, the default: no account is started on it or moved to it;
+- `new-accounts`: new accounts start on it;
+- `everyone`: each other account also moves the next time its owner signs in with the password,
+  once every device that still counts says it can. A phone or browser counts for 90 days after it
+  was last seen.
+
+Accounts that have it keep it, whatever you choose later. Once any account has it, don't go back to
+an older version of this server: it can't sign that account in.
 
 ## Mail, push and live sync
 
