@@ -21,8 +21,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use common::fakes::profile::FakeProfile;
 use common::{
-    App, Client, PASSWORD, Reply, Req, Session, b64, on_opaque2, register_and_sign_in, test_device,
-    unb64,
+    App, Client, PASSWORD, Reply, Req, Session, b64, on_opaque2, password_proof,
+    register_and_sign_in, test_device, totp_now, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
@@ -1890,4 +1890,510 @@ async fn the_older_start_endpoint_answers_another_epoch_with_the_stand_in() {
             "{email}"
         );
     }
+}
+
+// ---- one sign-in request for both protocols ----
+
+/// One exchange of a combined sign-in that the client could finish.
+struct Opened {
+    protocol: u8,
+    epoch: Option<u32>,
+    finalization: Vec<u8>,
+    session_key: [u8; 64],
+}
+
+/// The answer of `sign-in/start` and what the client could make of it.
+struct Combined {
+    body: Value,
+    opened: Vec<Opened>,
+}
+
+/// One attempt of `sign-in/start`, as the parts of a 3,296-byte login request.
+fn attempt_json(request: &[u8]) -> Value {
+    let message = opaque2::LoginStartMsg::from_bytes(request).expect("a login request");
+    json!({
+        "epoch": message.epoch,
+        "clientNonce": b64(&message.client_nonce),
+        "ctS": b64(&message.ct_s),
+        "ephCPk": b64(message.eph_c_pk.as_bytes()),
+        "sealedOprfReq": b64(&message.sealed_oprf_req),
+    })
+}
+
+/// The body of a combined sign-in's first message, as an app sends it: an exchange for each of
+/// prelogin's keys and `opaque1` beside them.
+async fn combined_request(
+    client: &Client,
+    email: &str,
+    secret: &[u8],
+) -> (
+    Value,
+    kemlock_crypto::opaque::ClientLogin,
+    Vec<(u32, opaque2::ClientLogin2)>,
+) {
+    let pre = anonymous(client, "/kem/v1/auth/prelogin", json!({"email": email}))
+        .await
+        .json();
+    assert_eq!(pre["signIn"], 2);
+    let (state1, request1) =
+        kemlock_crypto::opaque::client_login_start(secret).expect("login start");
+    let mut states = Vec::new();
+    let mut attempts = Vec::new();
+    for key in pre["serverKeys"].as_array().expect("serverKeys") {
+        let epoch = u32::try_from(key["epoch"].as_u64().expect("epoch")).expect("a u32");
+        let public = kx1::PublicKey::from_bytes(&unb64(
+            key["kx1Public"].as_str().expect("kx1Public"),
+        ))
+        .expect("a kx1 key");
+        let (state, request) =
+            opaque2::client_login_start(secret, email.as_bytes(), epoch, &public)
+                .expect("login start");
+        attempts.push(attempt_json(&request));
+        states.push((epoch, state));
+    }
+    let body = json!({"email": email, "opaque1Request": b64(&request1), "attempts": attempts});
+    (body, state1, states)
+}
+
+async fn combined_start(client: &Client, email: &str, secret: &[u8]) -> Combined {
+    let (request, state1, states) = combined_request(client, email, secret).await;
+    let started = anonymous(client, "/kem/v2/auth/sign-in/start", request).await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let body = started.json();
+    let mut opened = Vec::new();
+    let response = unb64(body["opaque1Response"].as_str().expect("opaque1Response"));
+    if let Ok((finalization, session_key, _)) =
+        kemlock_crypto::opaque::client_login_finish(state1, secret, &response)
+    {
+        opened.push(Opened {
+            protocol: 1,
+            epoch: None,
+            finalization,
+            session_key: session_key.as_slice().try_into().expect("64 bytes"),
+        });
+    }
+    let answers = body["answers"].as_array().expect("answers");
+    assert_eq!(answers.len(), states.len());
+    for ((epoch, state), answer) in states.into_iter().zip(answers) {
+        assert_eq!(answer["epoch"], epoch, "answers keep the attempts' order");
+        let mut response = Vec::new();
+        for part in [
+            "serverNonce",
+            "ctE",
+            "ctC",
+            "sealedOprfAndEnvelope",
+            "serverMac",
+        ] {
+            response.extend(unb64(answer[part].as_str().expect(part)));
+        }
+        if let Ok((mac, session_key, _)) = opaque2::client_login_finish(state, secret, &response) {
+            opened.push(Opened {
+                protocol: 2,
+                epoch: Some(epoch),
+                finalization: mac.to_vec(),
+                session_key: *session_key,
+            });
+        }
+    }
+    Combined { body, opened }
+}
+
+/// The body of `sign-in/finish` for the exchange `opened`, sent with `client`'s key.
+fn finish_body(client: &Client, email: &str, login_state: &Value, opened: &Opened) -> Value {
+    json!({
+        "email": email,
+        "loginState": login_state,
+        "protocol": opened.protocol,
+        "epoch": opened.epoch,
+        "finalization": b64(&opened.finalization),
+        "deviceMac": b64(&device_mac(&opened.session_key, &client.key.thumbprint())),
+        "device": test_device(),
+    })
+}
+
+async fn combined_finish(client: &Client, body: Value) -> Reply {
+    anonymous(client, "/kem/v2/auth/sign-in/finish", body).await
+}
+
+/// Signs in through the combined request and checks the server's proof; the one exchange that
+/// opened is `(protocol, epoch)`.
+async fn signs_in_combined(client: &Client, email: &str, expected: (u8, Option<u32>)) -> Value {
+    let started = combined_start(client, email, &PASSWORD).await;
+    assert_eq!(started.opened.len(), 1, "{email}");
+    let opened = &started.opened[0];
+    assert_eq!((opened.protocol, opened.epoch), expected, "{email}");
+    let body = finish_body(client, email, &started.body["loginState"], opened);
+    let reply = combined_finish(client, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "{email}: {:?}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["status"], "signed_in");
+    assert!(body["tokens"]["accessToken"].is_string());
+    assert_identity(&body["identity"], opened.protocol, &opened.session_key);
+    body
+}
+
+#[tokio::test]
+async fn an_opaque1_account_signs_in_through_the_combined_request() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    let signed = signs_in_combined(&client, "v1@example.org", (1, None)).await;
+    assert!(signed.get("rekeyOpaqueEpoch").is_none());
+    assert!(signed.get("moveGrant").is_none(), "the setting is off");
+}
+
+#[tokio::test]
+async fn an_opaque2_account_does() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v2@example.org").await;
+    on_opaque2(&rig.app, "v2@example.org", &PASSWORD, 1).await;
+    signs_in_combined(&client, "v2@example.org", (2, Some(1))).await;
+}
+
+#[tokio::test]
+async fn after_a_key_renewal_an_account_on_the_old_epoch_still_signs_in() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    register_and_sign_in(&client, "v2@example.org").await;
+    on_opaque2(&rig.app, "v2@example.org", &PASSWORD, 1).await;
+    let active = rig.app.crypto.password.rotate_epoch();
+
+    let pre = anonymous(
+        &client,
+        "/kem/v1/auth/prelogin",
+        json!({"email": "v1@example.org"}),
+    )
+    .await
+    .json();
+    assert_eq!(pre["opaqueEpoch"], active);
+    assert_eq!(pre["serverKeys"][0]["epoch"], active);
+    assert_eq!(pre["serverKeys"][1]["epoch"], 1);
+
+    let old = signs_in_combined(&client, "v1@example.org", (1, None)).await;
+    assert_eq!(old["rekeyOpaqueEpoch"], active);
+    let moved = signs_in_combined(&client, "v2@example.org", (2, Some(1))).await;
+    assert!(
+        moved.get("rekeyOpaqueEpoch").is_none(),
+        "an opaque2 account moves epochs another way"
+    );
+}
+
+/// What an answer looks like with its values taken away: members, lengths and numbers.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::String(text) => json!(text.len()),
+        Value::Array(items) => items.iter().map(shape).collect(),
+        Value::Object(members) => members
+            .iter()
+            .map(|(name, member)| (name.clone(), shape(member)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
+/// An `opaque1` account, an `opaque2` one and an address with no account, of one length.
+const THREE_KINDS: [&str; 3] = ["v1@example.org", "v2@example.org", "no@example.org"];
+
+async fn with_the_three_kinds(rig: &Rig, client: &Client) {
+    register_and_sign_in(client, THREE_KINDS[0]).await;
+    register_and_sign_in(client, THREE_KINDS[1]).await;
+    on_opaque2(&rig.app, THREE_KINDS[1], &PASSWORD, 1).await;
+}
+
+#[tokio::test]
+async fn an_unknown_email_a_v1_and_a_v2_account_get_answers_of_the_same_shape_and_size() {
+    let rig = rig();
+    let client = rig.client();
+    with_the_three_kinds(&rig, &client).await;
+    rig.app.crypto.password.rotate_epoch();
+    let mut shapes = Vec::new();
+    for email in THREE_KINDS {
+        let pre = anonymous(&client, "/kem/v1/auth/prelogin", json!({"email": email}))
+            .await
+            .json();
+        let started = combined_start(&client, email, &PASSWORD).await;
+        shapes.push((shape(&pre), shape(&started.body)));
+    }
+    assert_eq!(shapes[0], shapes[1]);
+    assert_eq!(shapes[0], shapes[2]);
+}
+
+#[tokio::test]
+async fn the_same_work_runs_for_every_kind_of_email() {
+    let rig = rig();
+    let client = rig.client();
+    with_the_three_kinds(&rig, &client).await;
+    rig.app.crypto.password.rotate_epoch();
+    let mut work = Vec::new();
+    for email in THREE_KINDS {
+        let (request, _, _) = combined_request(&client, email, &PASSWORD).await;
+        rig.app.store.take_reads();
+        rig.app.crypto.password.take_logins();
+        let started = anonymous(&client, "/kem/v2/auth/sign-in/start", request).await;
+        assert_eq!(started.status, StatusCode::OK, "{email}");
+        // The protocols, without the epochs: an account's own `opaque1` exchange is under its
+        // epoch, a stand-in's under the active one.
+        let logins: Vec<u8> = rig
+            .app
+            .crypto
+            .password
+            .take_logins()
+            .into_iter()
+            .map(|(protocol, _)| protocol)
+            .collect();
+        work.push((rig.app.store.take_reads(), logins));
+    }
+    assert_eq!(work[0].1.len(), 3, "opaque1 and one for each epoch");
+    assert_eq!(work[0], work[1]);
+    assert_eq!(work[0], work[2]);
+}
+
+#[tokio::test]
+async fn a_ninth_or_repeated_epoch_is_refused_before_any_work() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    let (good, _, _) = combined_request(&client, "v1@example.org", &PASSWORD).await;
+    let attempt = good["attempts"][0].clone();
+    let with = |attempts: Vec<Value>| {
+        let mut body = good.clone();
+        body["attempts"] = Value::Array(attempts);
+        body
+    };
+    let numbered = |epoch: u32| {
+        let mut attempt = attempt.clone();
+        attempt["epoch"] = json!(epoch);
+        attempt
+    };
+    let mut short = attempt.clone();
+    short["ctS"] = json!(b64(&[0; 1599]));
+    let refused = [
+        ("none", with(Vec::new())),
+        ("repeated", with(vec![attempt.clone(), attempt.clone()])),
+        ("zero", with(vec![numbered(0)])),
+        ("nine", with((1..=9).map(&numbered).collect())),
+        ("short", with(vec![short])),
+    ];
+    let changed = [
+        ("an epoch not offered", with(vec![numbered(2)])),
+        ("one too many", with(vec![numbered(1), numbered(2)])),
+    ];
+    rig.app.store.take_reads();
+    rig.app.crypto.password.take_logins();
+    for (name, body) in refused {
+        let reply = anonymous(&client, "/kem/v2/auth/sign-in/start", body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(
+            reply.json()["type"],
+            "urn:kemlock:problem:invalid-request",
+            "{name}"
+        );
+    }
+    for (name, body) in changed {
+        let reply = anonymous(&client, "/kem/v2/auth/sign-in/start", body).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{name}");
+        assert_eq!(
+            reply.json()["type"],
+            "urn:kemlock:problem:sign-in-keys-changed",
+            "{name}"
+        );
+    }
+    assert!(rig.app.store.take_reads().is_empty());
+    assert!(rig.app.crypto.password.take_logins().is_empty());
+
+    // An offered epoch left out is the same answer.
+    rig.app.crypto.password.rotate_epoch();
+    let reply = anonymous(&client, "/kem/v2/auth/sign-in/start", good.clone()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_wrong_password_counts_once() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    let (request, _, _) = combined_request(&client, "v1@example.org", &[1; 32]).await;
+    let peer = next_peer();
+    // Ten unfinished starts are let through from one address. A request that counted once for
+    // each protocol would be stopped at the sixth.
+    for n in 1..=10 {
+        let started = client
+            .send(
+                "POST",
+                "/kem/v2/auth/sign-in/start",
+                Req {
+                    body: Some(request.clone()),
+                    peer: Some(peer),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "start {n}");
+    }
+}
+
+#[tokio::test]
+async fn each_check_of_a_combined_finish_fails_alone() {
+    let rig = rig();
+    let client = rig.client();
+    let other = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    register_and_sign_in(&client, "v1b@example.org").await;
+    let devices = rig
+        .app
+        .store
+        .devices_of(rig.app.store.user_by_email("v1@example.org").expect("it").id)
+        .len();
+
+    let refused = |name: &'static str,
+                   status: StatusCode,
+                   change: Box<dyn Fn(&mut Value, &Opened)>| {
+        let client = &client;
+        async move {
+            let started = combined_start(client, "v1@example.org", &PASSWORD).await;
+            let opened = &started.opened[0];
+            let mut body =
+                finish_body(client, "v1@example.org", &started.body["loginState"], opened);
+            change(&mut body, opened);
+            let reply = combined_finish(client, body).await;
+            assert_eq!(reply.status, status, "{name}: {:?}", reply.json());
+            assert!(reply.json().get("tokens").is_none(), "{name}");
+            assert!(reply.json().get("challenge").is_none(), "{name}");
+        }
+    };
+    let other_jkt = other.key.thumbprint();
+    refused(
+        "the device MAC",
+        StatusCode::UNAUTHORIZED,
+        Box::new(move |body: &mut Value, opened: &Opened| {
+            body["deviceMac"] = json!(b64(&device_mac(&opened.session_key, &other_jkt)));
+        }),
+    )
+    .await;
+    refused(
+        "the finalization",
+        StatusCode::UNAUTHORIZED,
+        Box::new(|body: &mut Value, _: &Opened| body["finalization"] = json!(b64(&[9; 64]))),
+    )
+    .await;
+    refused(
+        "another address",
+        StatusCode::BAD_REQUEST,
+        Box::new(|body: &mut Value, _: &Opened| body["email"] = json!("v1b@example.org")),
+    )
+    .await;
+    refused(
+        "an exchange not asked for",
+        StatusCode::BAD_REQUEST,
+        Box::new(|body: &mut Value, _: &Opened| {
+            body["protocol"] = json!(2);
+            body["epoch"] = json!(7);
+        }),
+    )
+    .await;
+    refused(
+        "opaque1 with an epoch",
+        StatusCode::BAD_REQUEST,
+        Box::new(|body: &mut Value, _: &Opened| body["epoch"] = json!(1)),
+    )
+    .await;
+
+    // Another device can't finish, even with a MAC of its own.
+    let started = combined_start(&client, "v1@example.org", &PASSWORD).await;
+    let body = finish_body(
+        &other,
+        "v1@example.org",
+        &started.body["loginState"],
+        &started.opened[0],
+    );
+    let reply = combined_finish(&other, body).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    // A login state finishes once.
+    let started = combined_start(&client, "v1@example.org", &PASSWORD).await;
+    let body = finish_body(
+        &client,
+        "v1@example.org",
+        &started.body["loginState"],
+        &started.opened[0],
+    );
+    assert_eq!(
+        combined_finish(&client, body.clone()).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        combined_finish(&client, body).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let id = rig.app.store.user_by_email("v1@example.org").expect("it").id;
+    assert_eq!(rig.app.store.devices_of(id).len(), devices + 1);
+}
+
+#[tokio::test]
+async fn a_v2_account_never_finishes_with_protocol_1() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v2@example.org").await;
+    let started = combined_start(&client, "v2@example.org", &PASSWORD).await;
+    let opened = &started.opened[0];
+    assert_eq!(opened.protocol, 1);
+    // The account is on `opaque2` by the time the finish arrives, its record untouched, so only
+    // the protocol check stands in the way.
+    let id = rig.app.store.user_by_email("v2@example.org").expect("it").id;
+    let mut resilience = UserRepo::resilience(&rig.app.store, id)
+        .await
+        .expect("resilience");
+    resilience.auth_protocol_version = 2;
+    rig.app
+        .store
+        .set_resilience(id, resilience)
+        .await
+        .expect("stored");
+    let body = finish_body(&client, "v2@example.org", &started.body["loginState"], opened);
+    let reply = combined_finish(&client, body).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    // And on a real `opaque2` record `opaque1` opens nothing at all.
+    on_opaque2(&rig.app, "v2@example.org", &PASSWORD, 1).await;
+    let started = combined_start(&client, "v2@example.org", &PASSWORD).await;
+    assert!(started.opened.iter().all(|opened| opened.protocol == 2));
+}
+
+#[tokio::test]
+async fn the_identity_mac_verifies_under_the_clients_session_key() {
+    let rig = rig();
+    let client = rig.client();
+    let session = register_and_sign_in(&client, "v1@example.org").await;
+    let enrol = client
+        .send(
+            "POST",
+            "/kem/v1/account/two-factor/totp",
+            Req {
+                access_token: Some(&session.access_token),
+                ..Req::default()
+            },
+        )
+        .await
+        .json();
+    let secret = enrol["secret"].as_str().expect("secret").to_owned();
+    let proof = password_proof(&client, "v1@example.org").await;
+    let confirmed = client
+        .post_authed(
+            "/kem/v1/account/two-factor/totp/confirm",
+            &session.access_token,
+            json!({"code": totp_now(&rig.app, &secret), "proof": proof}),
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::NO_CONTENT);
+
+    // A sign-in that owes a second step proves the server too.
+    let started = combined_start(&client, "v1@example.org", &PASSWORD).await;
+    let opened = &started.opened[0];
+    let body = finish_body(&client, "v1@example.org", &started.body["loginState"], opened);
+    let reply = combined_finish(&client, body).await.json();
+    assert_eq!(reply["status"], "two_factor_required");
+    assert_identity(&reply["identity"], 1, &opened.session_key);
 }
