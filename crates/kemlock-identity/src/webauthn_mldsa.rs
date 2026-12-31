@@ -203,8 +203,17 @@ pub(crate) struct MlDsaCredential {
 }
 
 impl MlDsaCredential {
-    /// The credential in `value`, if it is one this code can use.
+    /// The credential in `value`, if it is one this code can use. One that isn't is left out of
+    /// the ceremony, and logged, with nothing of it or of its account.
     pub(crate) fn load(value: Value) -> Option<Self> {
+        let usable = Self::usable(value);
+        if usable.is_none() {
+            tracing::warn!("a stored ML-DSA credential can't be used; it is left out");
+        }
+        usable
+    }
+
+    fn usable(value: Value) -> Option<Self> {
         let credential: MlDsaCredential = serde_json::from_value(value).ok()?;
         let level = level(credential.alg)?;
         let usable = credential.version == STORED_VERSION

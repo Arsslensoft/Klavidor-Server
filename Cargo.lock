@@ -3648,6 +3648,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "url",
  "webauthn-rs-core",
 ]
