@@ -11,6 +11,7 @@ import type { ItemData, VaultItem } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { WebsiteField, useLinkedWebsites } from './WebsiteField';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, num, orUndefined, str } from './parts';
 
 /** A secret as authenticator apps print it: base32, spaces and case are free. */
@@ -99,7 +100,7 @@ function digitOptions(current: string): Array<{ value: string; label: string }> 
 export function OtpForm({ initial, onSubmit, onCancel, pending, error, submitLabel }: FormProps<OtpValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<OtpValues>({
-    resolver: zodResolver(otpSchema),
+    resolver: keepingResolver(zodResolver(otpSchema), initial),
     defaultValues: initial,
   });
   const type = useWatch({ control, name: 'type' });

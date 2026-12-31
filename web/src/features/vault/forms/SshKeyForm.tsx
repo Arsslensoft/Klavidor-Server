@@ -22,6 +22,7 @@ import {
   readPastedSshKey,
   sshChoiceAlgorithm,
 } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 
 const text = (max: number) => z.string().max(max, 'error.tooLong');
@@ -96,7 +97,7 @@ type Props = Omit<FormProps<SshKeyValues>, 'onSubmit'> & {
 export function SshKeyForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: Props) {
   const t = useT();
   const { control, handleSubmit, setValue, setError } = useForm<SshKeyValues>({
-    resolver: zodResolver(editing ? sshKeyEditSchema : sshKeySchema),
+    resolver: keepingResolver(zodResolver(editing ? sshKeyEditSchema : sshKeySchema), initial),
     defaultValues: initial,
   });
   const [busy, setBusy] = useState(false);

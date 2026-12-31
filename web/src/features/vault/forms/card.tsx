@@ -23,6 +23,7 @@ import {
   numberStatus,
 } from './cardBrand';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, orUndefined, str } from './parts';
 
 export { cardDigits } from './cardBrand';
@@ -256,7 +257,7 @@ function SecurityCodeField({ control, brand }: { control: Control<CardValues>; b
 export function CardForm({ initial, onSubmit, onCancel, pending, error, submitLabel }: FormProps<CardValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<CardValues>({
-    resolver: zodResolver(cardSchema),
+    resolver: keepingResolver(zodResolver(cardSchema), initial),
     defaultValues: initial,
   });
   const number = useWatch({ control, name: 'number' });

@@ -18,6 +18,7 @@ import { GeneratorPanel } from './GeneratorPanel';
 import { useFormEnv } from './env';
 import { WebsitesEditor } from './WebsitesEditor';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 import { siteRowsOf, sitesFields, sitesSchema } from './siteRows';
 
@@ -64,14 +65,16 @@ export function loginFields(values: LoginFormValues, existing?: VaultItem): Item
 
 function Websites({ control }: { control: Control<LoginFormValues> }) {
   const { field, fieldState } = useController({ control, name: 'websites' });
-  return <WebsitesEditor value={field.value} onChange={field.onChange} showProblems={Boolean(fieldState.error)} />;
+  return (
+    <WebsitesEditor value={field.value} onChange={field.onChange} showProblems={Boolean(fieldState.error)} errors={fieldState.error} />
+  );
 }
 
 export function LoginForm({ initial, onSubmit, onCancel, pending, error, submitLabel }: FormProps<LoginFormValues>) {
   const t = useT();
   const { hideSecrets } = useFormEnv();
   const { control, handleSubmit, setValue } = useForm<LoginFormValues>({
-    resolver: zodResolver(loginFormSchema),
+    resolver: keepingResolver(zodResolver(loginFormSchema), initial),
     defaultValues: initial,
   });
   const [generator, setGenerator] = useState<GeneratorOptions>(DEFAULT_GENERATOR);

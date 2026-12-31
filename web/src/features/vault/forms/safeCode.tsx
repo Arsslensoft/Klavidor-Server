@@ -11,6 +11,7 @@ import { COMPAT_PERIOD, DEFAULT_PERIOD, WORDLIST, isCompatibilityMode, newSecret
 import type { ItemData, VaultItem } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, orUndefined, str } from './parts';
 
 export const safeCodeSchema = z.object({
@@ -60,7 +61,7 @@ export function safeCodeFields(values: SafeCodeValues, existing?: VaultItem): It
 export function SafeCodeForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: FormProps<SafeCodeValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<SafeCodeValues>({
-    resolver: zodResolver(safeCodeSchema),
+    resolver: keepingResolver(zodResolver(safeCodeSchema), initial),
     defaultValues: initial,
   });
   return (

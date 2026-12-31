@@ -15,6 +15,7 @@ import { type ItemData, type VaultItem, itemName } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
 import { pgpHalves } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, orUndefined, str } from './parts';
 
 const short = z.string().trim().max(200, 'error.tooLong');
@@ -111,7 +112,7 @@ export function contactFields(values: ContactValues, existing?: VaultItem): Item
 export function ContactForm({ initial, onSubmit, onCancel, pending, error, submitLabel }: FormProps<ContactValues>) {
   const t = useT();
   const { control, handleSubmit, setError } = useForm<ContactValues>({
-    resolver: zodResolver(contactSchema),
+    resolver: keepingResolver(zodResolver(contactSchema), initial),
     defaultValues: initial,
   });
   const armor = useWatch({ control, name: 'armor' });

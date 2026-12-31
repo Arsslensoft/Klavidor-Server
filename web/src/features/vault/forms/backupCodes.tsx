@@ -11,6 +11,7 @@ import type { ItemData, VaultItem } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { WebsiteField, useLinkedWebsites } from './WebsiteField';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, orUndefined, str } from './parts';
 
 /** One code per line; blank lines go. */
@@ -90,7 +91,7 @@ export function BackupCodesForm({
 }: FormProps<BackupCodesValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<BackupCodesValues>({
-    resolver: zodResolver(backupCodesSchema),
+    resolver: keepingResolver(zodResolver(backupCodesSchema), initial),
     defaultValues: initial,
   });
   const linked = useLinkedWebsites(control);

@@ -18,6 +18,7 @@ import { type ItemData, type VaultItem, noteOf } from '../vault';
 import { AttachmentsEditor } from './AttachmentsEditor';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned, str } from './parts';
 import { noteSchema } from '@/lib/schemas';
 
@@ -67,7 +68,7 @@ function Attachments({ control }: { control: Control<NoteFormValues> }) {
 export function NoteForm({ initial, onSubmit, onCancel, pending, error, submitLabel }: FormProps<NoteFormValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<NoteFormValues>({
-    resolver: zodResolver(noteFormSchema),
+    resolver: keepingResolver(zodResolver(noteFormSchema), initial),
     defaultValues: initial,
   });
   return (

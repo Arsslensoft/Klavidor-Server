@@ -16,6 +16,7 @@ import { type ItemData, type VaultItem, itemName } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
 import { pgpHalves, pgpSecretProtected } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 import type { WebPgpKeyType } from './pqCrypto';
 
@@ -110,7 +111,7 @@ export function pgpKeyFields(
 export function PgpKeyForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: FormProps<PgpKeyValues>) {
   const t = useT();
   const { control, getValues, handleSubmit, setValue, setError, clearErrors } = useForm<PgpKeyValues>({
-    resolver: zodResolver(editing ? pgpKeyEditSchema : pgpKeySchema),
+    resolver: keepingResolver(zodResolver(editing ? pgpKeyEditSchema : pgpKeySchema), initial),
     defaultValues: initial,
   });
   const [busy, setBusy] = useState(false);

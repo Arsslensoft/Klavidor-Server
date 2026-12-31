@@ -16,6 +16,7 @@ import {
   fieldProblem,
   removeField,
 } from './extras';
+import { tooLongAt } from './limits';
 
 const TYPE_LABELS: Record<CustomFieldType, MessageId> = {
   text: 'itemForm.fields.type.text',
@@ -32,17 +33,20 @@ interface Props {
   definitions: CustomFieldDefinitions;
   /** Show what each row needs fixed (after a Save that was refused). */
   showProblems?: boolean;
+  /** What the refused Save said of the list and its rows. */
+  errors?: unknown;
   /** The item's space hides its hidden fields from this person: those it came with are named, and stay as they are. */
   hideSecrets?: boolean | undefined;
 }
 
-export function CustomFieldsEditor({ kind, value, onChange, definitions, showProblems, hideSecrets = false }: Props) {
+export function CustomFieldsEditor({ kind, value, onChange, definitions, showProblems, errors, hideSecrets = false }: Props) {
   const t = useT();
   const id = useId();
   // What the form opened with: a hidden field added here is the person's own to type.
   const [came] = useState(() => new Set(value.filter((field) => field.type === 'hidden' && field.value !== '').map((field) => field.key)));
   const choices = adminChoices(definitions.fields, kind, value);
   const canAdd = choices.length > 0 || definitions.allowOwn;
+  const tooMany = tooLongAt(errors) ?? tooLongAt(errors, 'root');
   return (
     <section className="card pad" aria-labelledby={`${id}-h`}>
       <h2 id={`${id}-h`}>{t('itemForm.fields.title')}</h2>
@@ -59,12 +63,17 @@ export function CustomFieldsEditor({ kind, value, onChange, definitions, showPro
               key={field.key}
               field={field}
               n={index + 1}
-              problem={showProblems ? fieldProblem(field) : undefined}
+              problem={showProblems ? (fieldProblem(field) ?? tooLongAt(errors, index, 'value') ?? tooLongAt(errors, index, 'name')) : undefined}
               onChange={(patch) => onChange(changeField(value, field.key, patch))}
               onRemove={() => onChange(removeField(value, field.key))}
             />
           ),
         )}
+        {tooMany ? (
+          <span className="error" role="alert">
+            {t(tooMany)}
+          </span>
+        ) : null}
         {canAdd ? (
           <div>
             <AddFieldMenu

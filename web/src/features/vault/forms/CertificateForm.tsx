@@ -15,6 +15,7 @@ import { ExtrasSections } from './ExtrasSections';
 import { expiresOnDefault, expiresOnFields, expiresOnShape } from './keyExpiry';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
 import { type SshMaterial, fromB64, pemBlocks, readPastedSshKey } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 
 const base = {
@@ -127,7 +128,7 @@ type Props = Omit<FormProps<CertificateValues>, 'onSubmit'> & {
 export function CertificateForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: Props) {
   const t = useT();
   const { control, handleSubmit, setError, setValue } = useForm<CertificateValues>({
-    resolver: zodResolver(editing ? certificateEditSchema : certificateSchema),
+    resolver: keepingResolver(zodResolver(editing ? certificateEditSchema : certificateSchema), initial),
     defaultValues: initial,
   });
   const certPem = useWatch({ control, name: 'certificate' });
