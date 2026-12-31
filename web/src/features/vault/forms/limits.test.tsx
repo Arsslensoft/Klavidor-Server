@@ -22,14 +22,14 @@ describe('values longer than a form takes', () => {
 
   it('saves a long value the form opened with, untouched', async () => {
     const fields = [{ name: 'Key', kind: 'hidden', value: long }];
-    const { onSubmit, user } = setup('card', { name: ' Card ', note: long, fields });
+    const { onSubmit, user } = setup('card', { name: ' Card ', cardholder: 'Ana', note: long, fields });
     await user.click(save());
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
     expect((onSubmit.mock.calls[0]?.[0] as FormResult).fields).toMatchObject({ name: 'Card', note: long, fields });
   });
 
   it('says that a long custom field is too long once it is changed', async () => {
-    const { onSubmit, user } = setup('card', { name: 'Card', fields: [{ name: 'Key', kind: 'text', value: long }] });
+    const { onSubmit, user } = setup('card', { name: 'Card', cardholder: 'Ana', fields: [{ name: 'Key', kind: 'text', value: long }] });
     await user.type(screen.getByRole('textbox', { name: 'Field 1 value' }), 'x');
     await user.click(save());
     expect(await screen.findByText("That's too long.")).toBeInTheDocument();
