@@ -59,6 +59,7 @@ fn device_of(user: UserId, name: &str) -> Device {
         created_at: datetime!(2026-01-03 00:00 UTC),
         last_seen_at: datetime!(2026-02-03 00:00 UTC),
         client_features: None,
+        registered_here: true,
     }
 }
 
@@ -173,6 +174,7 @@ async fn an_export_holds_the_record_and_the_vault_as_stored() {
     assert_eq!(doc["account"]["email"], "ada@example.org");
     assert_eq!(doc["account"]["name"], "Test Person");
     assert_eq!(doc["devices"][0]["name"], "Pixel");
+    assert!(doc["devices"][0]["clientFeatures"].is_null());
     assert_eq!(doc["twoFactor"][0]["method"], "totp");
     assert_eq!(doc["spaces"][0]["role"], "member");
     // The addresses in the logs are the truncated ones.
