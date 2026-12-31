@@ -369,25 +369,24 @@ impl WebAuthn for WebAuthnRp {
             .generate_challenge_authenticate(builder)
             .map_err(failed)?;
         let mut options = serde_json::to_value(&challenge.public_key).map_err(failed)?;
-        // A discoverable sign-in may be answered by an ML-DSA passkey, so its state is ours too.
-        let state = if credentials.is_empty() || !ours.is_empty() {
-            if !ours.is_empty() {
-                options
-                    .get_mut("allowCredentials")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(|| {
-                        WebAuthnError::Failed("the options list no credentials".to_owned())
-                    })?
-                    .extend(
-                        ours.iter()
-                            .map(|id| json!({"type": "public-key", "id": b64url::encode(id)})),
-                    );
-            }
+        // A listed ML-DSA credential is answered against our state. Every other state, a
+        // discoverable sign-in's too, is the core's own, which every release reads and writes.
+        let state = if !ours.is_empty() {
+            options
+                .get_mut("allowCredentials")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| {
+                    WebAuthnError::Failed("the options list no credentials".to_owned())
+                })?
+                .extend(
+                    ours.iter()
+                        .map(|id| json!({"type": "public-key", "id": b64url::encode(id)})),
+                );
             serde_json::to_vec(&PendingSignIn::new(
                 kind,
                 serde_json::to_value(&state).map_err(failed)?,
                 mldsa::challenge_of(&options)?,
-                (!credentials.is_empty()).then_some(ours),
+                Some(ours),
             ))
         } else {
             serde_json::to_vec(&state)
@@ -412,6 +411,7 @@ impl WebAuthn for WebAuthnRp {
         credentials: &[&[u8]],
     ) -> Result<Assertion, WebAuthnError> {
         const BAD_STATE: &str = "the sign-in state isn't valid";
+        let raw = state;
         let (pending, state): (Option<PendingSignIn>, AuthenticationState) =
             match mldsa::tagged(state) {
                 Some(value) => {
@@ -447,8 +447,11 @@ impl WebAuthn for WebAuthnRp {
             }
         }
         if let Some(credential) = named_ours {
-            // A state that isn't ours listed no ML-DSA credential.
-            let pending = pending.ok_or_else(|| refused("a credential that wasn't asked for"))?;
+            // A state that isn't ours listed no ML-DSA credential: it can only have asked for
+            // one by listing none at all.
+            let pending = pending
+                .or_else(|| PendingSignIn::discoverable(kind, raw))
+                .ok_or_else(|| refused("a credential that wasn't asked for"))?;
             let (credential, user_verified) =
                 mldsa::sign_in(self.party(), &pending, credential, &response)?;
             return Ok(Assertion {

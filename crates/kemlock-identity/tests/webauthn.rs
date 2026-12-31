@@ -1279,7 +1279,7 @@ fn states_and_credentials_of_the_release_before_still_read() {
     let answer = bytes(&es256.get(&started.options));
     rp.finish_authentication(
         CredentialKind::Passkey,
-        &library_state(&started.state),
+        &started.state,
         &answer,
         &[made.credential.as_slice()],
     )
@@ -1291,6 +1291,41 @@ fn states_and_credentials_of_the_release_before_still_read() {
         .expect("options");
     let state: Value = serde_json::from_slice(&started.state).expect("a state");
     assert!(state.get("kind").is_none());
+}
+
+#[test]
+fn a_discoverable_sign_ins_state_is_the_librarys_own() {
+    for rp in [rp(), offering()] {
+        let started = rp
+            .start_authentication(CredentialKind::Passkey, &[])
+            .expect("options");
+        let state: Value = serde_json::from_slice(&started.state).expect("a state");
+        assert!(state.get("kind").is_none());
+        assert_eq!(state["credentials"], json!([]));
+        assert_eq!(state["challenge"], started.options["challenge"]);
+    }
+}
+
+#[test]
+fn an_mldsa_answer_to_a_state_that_listed_only_an_es256_key_is_refused() {
+    let rp = offering();
+    let mut es256 = authenticator();
+    let classic = register(&rp, CredentialKind::Passkey, &mut es256);
+    let mut ml = MlDsaAuthenticator::new(-49);
+    let quantum = register_ml_dsa(&rp, CredentialKind::Passkey, &mut ml);
+    let credentials = [classic.credential.as_slice(), quantum.credential.as_slice()];
+    for kind in KINDS {
+        let started = rp
+            .start_authentication(kind, &credentials[..1])
+            .expect("options");
+        let answer = ml.assertion(&started.options).bytes();
+        assert!(is_refused(rp.finish_authentication(
+            kind,
+            &started.state,
+            &answer,
+            &credentials
+        )));
+    }
 }
 
 #[test]

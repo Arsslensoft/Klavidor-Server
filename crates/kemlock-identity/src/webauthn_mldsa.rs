@@ -7,9 +7,10 @@
 //!
 //! # What is stored
 //!
-//! A credential is JSON that says `"kind":"mldsa"`, and the state of a ceremony that may end in an
-//! ML-DSA answer says so too. The library's own credentials and states have no `kind` member, so
-//! those stored before this module existed read as they always did.
+//! A credential is JSON that says `"kind":"mldsa"`. So does the state of a registration that
+//! offers ML-DSA, and of a sign-in that lists an ML-DSA credential. The library's own credentials
+//! and states have no `kind` member, so those stored before this module existed read as they always
+//! did. A discoverable sign-in's state is the library's, for either kind of key.
 //!
 //! # The checks of WebAuthn Level 3
 //!
@@ -297,6 +298,17 @@ impl PendingSignIn {
             uv_required: kind == CredentialKind::Passkey,
             allowed: allowed.map(|ids| ids.into_iter().map(Id).collect()),
         }
+    }
+
+    /// A discoverable sign-in's state is the library's own.
+    pub(crate) fn discoverable(kind: CredentialKind, state: &[u8]) -> Option<Self> {
+        let library: Value = serde_json::from_slice(state).ok()?;
+        let listed = library.get("credentials")?.as_array()?;
+        if kind != CredentialKind::Passkey || !listed.is_empty() {
+            return None;
+        }
+        let challenge = b64url::decode(library.get("challenge")?.as_str()?)?;
+        Some(Self::new(kind, library, challenge, None))
     }
 
     pub(crate) fn open(value: Value, kind: CredentialKind) -> Result<Self, WebAuthnError> {
