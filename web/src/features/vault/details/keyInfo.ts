@@ -157,9 +157,15 @@ function packets(b: Uint8Array): Packet[] {
   return out;
 }
 
-/** A binary OpenPGP export without the keys after its first: a second primary key starts another one. */
-export function pgpFirstKey(bytes: Uint8Array): Uint8Array {
-  const second = packets(bytes).filter((packet) => packet.tag === 5 || packet.tag === 6)[1];
+/**
+ * A binary OpenPGP export without the keys after its first (a second primary key starts another one);
+ * undefined when it isn't whole packets to its end, as one cut short is not.
+ */
+export function pgpFirstKey(bytes: Uint8Array): Uint8Array | undefined {
+  const all = packets(bytes);
+  const last = all[all.length - 1];
+  if (!last || last.body.byteOffset - bytes.byteOffset + last.body.length !== bytes.length) return undefined;
+  const second = all.filter((packet) => packet.tag === 5 || packet.tag === 6)[1];
   return second ? bytes.subarray(0, second.start) : bytes;
 }
 

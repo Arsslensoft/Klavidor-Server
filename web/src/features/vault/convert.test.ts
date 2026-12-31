@@ -269,6 +269,16 @@ describe('what is read as the apps read it', () => {
     expect(back.data['note']).toBeUndefined();
   });
 
+  it('leaves a website rule it can’t read in the note, and takes no website from it', async () => {
+    const lines = 'websiteRule: sometimes https://a.example\nNever fill on: https://b.example c';
+    const made = await convertEntry(note(lines), 'login', MAKING);
+    expect(made.data['urls']).toBeUndefined();
+    expect(made.data['uris']).toBeUndefined();
+    expect(made.data['note']).toBe(lines);
+    const french = await convertEntry(note('Ne jamais remplir sur: b.example'), 'login', MAKING);
+    expect(french.data['uris']).toEqual([{ uri: 'b.example', match: 5 }]);
+  });
+
   it('splits a part of a codes field at its spaces only when every piece is a code', async () => {
     const fields = [{ name: 'Recovery codes', value: 'use these wisely, abcd1234 efgh5678', kind: 'hidden' }];
     const made = await convertEntry(note('', { fields }), 'backupCodes', MAKING);
@@ -384,6 +394,14 @@ describe('a key in a note', () => {
     expect(made.kind).toBe('pgp-key');
     expect(made.data['private']).toBe(toB64(first));
     expect(made.data['note']).toBe(block);
+  });
+
+  it('takes a wrapped PGP key whole, its short last line with it', async () => {
+    const bytes = Uint8Array.from([0xc5, 100, 4, ...new Array<number>(99).fill(0)]);
+    const lines = toB64(bytes).match(/.{1,64}/g) as string[];
+    const made = await convertEntry(note(lines.join('\n')), 'key', MAKING);
+    expect(made.data['private']).toBe(toB64(bytes));
+    expect(made.data['note']).toBeUndefined();
   });
 
   it('keeps a date beside a PGP key in the note, which holds no expiry date', async () => {

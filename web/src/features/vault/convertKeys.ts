@@ -209,10 +209,11 @@ function* candidates(text: string, fields: readonly KeyField[]): Generator<Candi
   }
 }
 
-/** The first key of a PGP export: the others are not read. */
-function pgpKey(half: string): KeyRead {
+/** The first key of a PGP export: the others are not read. Undefined for one that isn't whole. */
+function pgpKey(half: string): KeyRead | undefined {
   const bytes = fromB64(half);
   const first = pgpFirstKey(bytes);
+  if (!first) return undefined;
   return first.length === bytes.length ? { type: 'pgp', private: half } : { type: 'pgp', private: toB64(first), partial: true };
 }
 
@@ -225,7 +226,7 @@ function commentOf(block: string): string | undefined {
 async function readBlock(block: Block): Promise<KeyRead | undefined> {
   if (block.label === 'PGP PRIVATE KEY BLOCK') {
     const half = pgpHalves(block.text)?.private;
-    return half === undefined ? { type: 'unread', form: 'pgp-key', paste: block.text } : pgpKey(half);
+    return (half === undefined ? undefined : pgpKey(half)) ?? { type: 'unread', form: 'pgp-key', paste: block.text };
   }
   const material = await readImportedSshKey(block.text);
   if (!material) return { type: 'unread', form: 'ssh-key', paste: block.text };
