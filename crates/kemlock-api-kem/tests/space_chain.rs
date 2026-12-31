@@ -198,13 +198,24 @@ async fn a_recovery_box_for_another_key_version_is_a_409_with_the_current_one() 
         "urn:kemlock:problem:key-version-stale"
     );
     assert_eq!(stale.json()["currentKeyVersion"], 2);
+    // An old client sends no version, so its box is held to the version its session was
+    // authenticated at (1 here): one that a rotation overtakes is refused.
+    let overtaken = enrol(None).await;
+    assert_eq!(
+        overtaken.status,
+        StatusCode::CONFLICT,
+        "{:?}",
+        overtaken.json()
+    );
+    assert_eq!(overtaken.json()["currentKeyVersion"], 2);
     // Nothing was stored, so the member has no box to read back.
     assert_eq!(
         SpaceRecoveryRepo::recovery_box(&rig.spaces, SpaceId(space), sam.id).await,
         Ok(None)
     );
     assert_eq!(enrol(Some(2)).await.status, StatusCode::NO_CONTENT);
-    // An old client sends no version, and is accepted.
+    // With no rotation in between, an old client's box is accepted.
+    rig.spaces.set_account_key_version(1);
     assert_eq!(enrol(None).await.status, StatusCode::NO_CONTENT);
 }
 

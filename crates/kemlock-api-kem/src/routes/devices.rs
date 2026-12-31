@@ -224,7 +224,8 @@ pub(crate) struct KeyCopyRequest {
     #[schema(value_type = String)]
     pub(crate) protection: KeyProtection,
     /// The account's key version the copy was made for. A copy for a version that is no longer
-    /// the account's is refused with `409 key-version-stale`; absent (an old client) is accepted.
+    /// the account's is refused with `409 key-version-stale`; absent (an old client) is taken as
+    /// the version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
 }
 
