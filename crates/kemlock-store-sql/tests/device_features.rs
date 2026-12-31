@@ -145,9 +145,14 @@ async fn a_copied_device(store: &SqlStore) {
             .expect("seen")
     );
     assert!(!all_on_opaque2(store, owner, since).await);
-    DeviceRepo::set_client_features(store, copied.id, "thumbprint", Some(&["opaque2".to_owned()]))
-        .await
-        .expect("written");
+    DeviceRepo::set_client_features(
+        store,
+        copied.id,
+        "thumbprint",
+        Some(&["opaque2".to_owned()]),
+    )
+    .await
+    .expect("written");
     assert!(all_on_opaque2(store, owner, since).await);
 }
 

@@ -15,6 +15,9 @@ merged changes by their commit titles. This file keeps the summary that people r
 - An owner can delete a space from its page in the web vault, after typing its name and proving who they
   are. A server admin can delete one in the admin console, under Users & spaces. It goes for everyone in
   it, and the servers it is replicated to are told to delete their copy.
+- The server can check passkeys and security keys that sign with ML-DSA, a signature made to hold against a
+  quantum computer. It does not offer them yet: a later release does, and its notes will name the oldest
+  version it is safe to go back to.
 
 ### Changed
 

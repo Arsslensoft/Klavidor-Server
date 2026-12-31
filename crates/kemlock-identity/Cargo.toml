@@ -23,15 +23,19 @@ hickory-resolver = "0.26.3"
 # `install_crypto_provider` installs, which offer X25519MLKEM768 first.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
 # The WebAuthn relying party: registration and sign-in ceremonies (attestation "none", ES256, ES384
 # and RS256). Used below its `WebauthnCore`, so each ceremony chooses its own user verification.
 webauthn-rs-core = "0.6.2"
 
 [dev-dependencies]
+# The tests' authenticator signs with ML-DSA at all three levels; the server only verifies.
+ml-dsa.workspace = true
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
