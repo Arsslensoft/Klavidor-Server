@@ -5678,13 +5678,26 @@ struct MoveRun {
     credential: Vec<u8>,
 }
 
-/// Signs an account in with `opaque1`, unlocks it and takes its move to the trial, checking what
-/// the server is sent. `secret_key` is the account's Secret Key, when it has one.
-fn moved_as_far_as_the_trial(secret_key: Option<[u8; 32]>) -> MoveRun {
-    use kemlock_crypto::{opaque2::Opaque2ServerSetup, sig2, sign_in, sk2::ClientSecretKeyV2};
+/// The epoch and the address every move here is made with.
+const EPOCH: u32 = 3;
+const MOVING: &str = "mina@example.com";
 
-    const EPOCH: u32 = 3;
-    let email = "mina@example.com";
+/// A move as far as its beginning: signed in, the server's identity proven, the vault unlocked.
+struct BegunMove {
+    session: Session,
+    handle: u32,
+    identity: kemlock_crypto::sig2::SigningKey,
+    session_key: [u8; 64],
+    account_id: [u8; 16],
+    credential: Vec<u8>,
+}
+
+/// Signs an account in with `opaque1`, begins its move and unlocks it. `secret_key` is the
+/// account's Secret Key, when it has one.
+fn move_begun(secret_key: Option<[u8; 32]>) -> BegunMove {
+    use kemlock_crypto::{sig2, sign_in, sk2::ClientSecretKeyV2};
+
+    let email = MOVING;
     let credential = opaque::credential_id(email);
     let account_id = [9u8; 16];
     let root = RootKey::from_bytes(&[5; 64]);
@@ -5775,16 +5788,46 @@ fn moved_as_far_as_the_trial(secret_key: Option<[u8; 32]>) -> MoveRun {
             .expect("unlock"),
     }
 
-    let server = Opaque2ServerSetup::generate(EPOCH).expect("setup");
-    let server_public = server.server_kx1_public().as_bytes().to_vec();
+    BegunMove {
+        session,
+        handle,
+        identity,
+        session_key,
+        account_id,
+        credential: credential.to_vec(),
+    }
+}
+
+/// The server's `opaque2` setup, its login key, and that key signed by `identity`.
+fn signed_setup(
+    identity: &kemlock_crypto::sig2::SigningKey,
+) -> (kemlock_crypto::opaque2::Opaque2ServerSetup, Vec<u8>, Vec<u8>) {
+    let server = kemlock_crypto::opaque2::Opaque2ServerSetup::generate(EPOCH).expect("setup");
+    let public = server.server_kx1_public().as_bytes().to_vec();
     let signature = kemlock_crypto::opaque2::sign_server_kx1_public(
         EPOCH,
         server.server_kx1_public(),
-        &identity,
+        identity,
     )
     .expect("signature");
+    (server, public, signature)
+}
+
+/// [`move_begun`], then as far as the trial, checking what the server is sent.
+fn moved_as_far_as_the_trial(secret_key: Option<[u8; 32]>) -> MoveRun {
+    use kemlock_crypto::sign_in;
+
+    let BegunMove {
+        mut session,
+        handle,
+        identity,
+        session_key,
+        account_id,
+        credential,
+    } = move_begun(secret_key);
+    let (server, server_public, signature) = signed_setup(&identity);
     let request = session
-        .account_move_register_start(handle, email, EPOCH, &server_public, &signature)
+        .account_move_register_start(handle, MOVING, EPOCH, &server_public, &signature)
         .expect("register start");
     let response = server
         .registration_response(&credential, &request)
@@ -5813,7 +5856,7 @@ fn moved_as_far_as_the_trial(secret_key: Option<[u8; 32]>) -> MoveRun {
         server,
         handle,
         made,
-        credential: credential.to_vec(),
+        credential,
     }
 }
 
@@ -5857,6 +5900,76 @@ fn a_move_whose_trial_fails_gives_nothing_to_commit() {
     assert!(
         run.session
             .account_move_trial(run.handle, &response)
+            .is_err()
+    );
+}
+
+/// A trial answered as it should be, from the record that was sent.
+fn good_answer(run: &MoveRun) -> Vec<u8> {
+    let (_, response) = run
+        .server
+        .login_start(
+            &run.credential,
+            Some(&run.made.upload),
+            &run.made.login_request,
+        )
+        .expect("trial start");
+    response
+}
+
+#[wasm_bindgen_test]
+fn a_move_whose_wrap_does_not_open_gives_nothing_to_commit() {
+    let mut run = moved_as_far_as_the_trial(None);
+    let response = good_answer(&run);
+    run.session.change_sent_wrap(run.handle);
+    assert!(
+        run.session
+            .account_move_trial(run.handle, &response)
+            .is_err()
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_move_whose_wrap_holds_another_root_key_gives_nothing_to_commit() {
+    let mut run = moved_as_far_as_the_trial(None);
+    let response = good_answer(&run);
+    run.session.unlocked.as_mut().expect("unlocked").root = RootKey::from_bytes(&[6; 64]);
+    assert!(
+        run.session
+            .account_move_trial(run.handle, &response)
+            .is_err()
+    );
+}
+
+#[wasm_bindgen_test]
+fn a_move_registers_only_to_a_key_the_proven_identity_signed() {
+    let mut begun = move_begun(None);
+    let (_, server_public, signature) =
+        signed_setup(&kemlock_crypto::sig2::SigningKey::generate());
+    assert!(
+        begun
+            .session
+            .account_move_register_start(
+                begun.handle,
+                MOVING,
+                EPOCH,
+                &server_public,
+                &signature
+            )
+            .is_err()
+    );
+    // Nothing of the move is left to try again with.
+    let (_, server_public, signature) = signed_setup(&begun.identity);
+    assert!(
+        begun
+            .session
+            .account_move_register_start(
+                begun.handle,
+                MOVING,
+                EPOCH,
+                &server_public,
+                &signature
+            )
             .is_err()
     );
 }

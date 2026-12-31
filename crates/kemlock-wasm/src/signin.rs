@@ -195,6 +195,18 @@ impl Session {
         Ok(handle)
     }
 
+    /// Flips a byte of the wrap a move has sent, as a fault between its two halves would.
+    #[cfg(all(test, target_arch = "wasm32"))]
+    pub(crate) fn change_sent_wrap(&mut self, handle: u32) {
+        match self.slots.get_mut(&handle) {
+            Some(Slot::Move(moving)) => match &mut moving.step {
+                Step::Trying { wrapped, .. } => wrapped[0] ^= 1,
+                _ => panic!("the move is not at its trial"),
+            },
+            _ => panic!("no such move"),
+        }
+    }
+
     /// Takes a move out of the table: a step that fails leaves nothing of it behind.
     fn take_move(&mut self, handle: u32) -> Result<Box<Move>, Error> {
         match self.slots.remove(&handle) {
