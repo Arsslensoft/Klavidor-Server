@@ -1,7 +1,7 @@
 // Free text read for what an item's form takes (convert.ts): a note's lines, the labels on them, and
 // the shapes of an address, a card number, a secret and a recovery code. The rules are the apps'
 // (kemlock-core lib/features/convert). Every pattern walks its text in linear time, since a note can
-// be huge, and lines past `MAX_READ` are left where they are. Nothing here logs or throws.
+// be huge. Nothing here logs or throws.
 import { normaliseWebsite } from '@/features/reports/sites';
 import { type OtpValue, parseOtp } from '@/import/otpLink';
 import { luhn } from './forms/cardBrand';
@@ -80,7 +80,7 @@ const WORDS: Partial<Record<LabelKey, readonly string[]>> = {
   cvv: ['cvc', 'cvv2', 'cvc2', 'security code', 'code de securite', 'cryptogramme', 'cryptogramme visuel'],
   pin: ['pin code', 'code pin', 'code secret'],
   brand: ['card type', 'marque', 'type de carte', 'reseau'],
-  secret: ['totp', '2fa', 'key', 'cle', 'otp', 'secret key', 'cle secrete', 'authenticator key'],
+  secret: ['totp', '2fa', 'key', 'cle', 'otp', 'secret key', 'cle secrete', 'authenticator key', 'setup key', 'setup code', 'cle de configuration'],
   codes: ['recovery codes', 'recovery code', 'backup codes', 'backup code', 'codes de recuperation', 'code de recuperation', 'codes de secours', 'code de secours'],
   title: ['civility', 'civilite'],
   givenName: ['given name', 'first name', 'firstname', 'prenom'],
@@ -195,27 +195,23 @@ export function labelledLine(line: string): Labelled | undefined {
   return { name: text.slice(0, at).trim(), value: text.slice(at + 1).trim() };
 }
 
-/** How much of a note is read line by line; what is past it stays in the note. */
-export const MAX_READ = 200_000;
-
-/** A note's text read line by line: what a reader takes out of it leaves, and the rest stays in its order. */
+/**
+ * A note's text read line by line: what a reader takes out of it leaves, and the rest stays in its
+ * order. The labelled lines are indexed once, so looking a label up does not walk the note again.
+ */
 export class NoteText {
   private readonly lines: Array<string | null>;
   private readonly labels = new Map<number, Labelled | null>();
+  /** The lines with a value, by the name of their label, in order. */
+  private index: Map<string, Set<number>> | undefined;
   private changed = false;
-  /** The number of lines that are read. */
-  readonly length: number;
 
   constructor(readonly original: string) {
     this.lines = original === '' ? [] : original.split(LINE_BREAK);
-    let read = 0;
-    let length = 0;
-    for (const line of this.lines) {
-      read += (line?.length ?? 0) + 1;
-      if (read > MAX_READ + 1) break;
-      length += 1;
-    }
-    this.length = length;
+  }
+
+  get length(): number {
+    return this.lines.length;
   }
 
   /** The line at `index`; null once taken. */
@@ -241,14 +237,40 @@ export class NoteText {
     return known ?? undefined;
   }
 
+  private nameAt(index: number): string | undefined {
+    const said = this.labelled(index);
+    return said && said.value !== '' ? labelName(said.name) : undefined;
+  }
+
+  private byName(): Map<string, Set<number>> {
+    if (!this.index) {
+      this.index = new Map();
+      for (let i = 0; i < this.length; i += 1) {
+        const name = this.nameAt(i);
+        if (name === undefined) continue;
+        const lines = this.index.get(name);
+        if (lines) lines.add(i);
+        else this.index.set(name, new Set([i]));
+      }
+    }
+    return this.index;
+  }
+
   drop(index: number): void {
+    if (this.index) {
+      const name = this.nameAt(index);
+      if (name !== undefined) this.index.get(name)?.delete(index);
+    }
     this.lines[index] = null;
     this.labels.set(index, null);
     this.changed = true;
   }
 
   clear(): void {
-    for (let i = 0; i < this.lines.length; i += 1) this.drop(i);
+    this.lines.fill(null);
+    this.labels.clear();
+    this.index = undefined;
+    this.changed = true;
   }
 
   /** Takes `start` to `end` out of a line. The line goes when only a label is left of it. */
@@ -261,6 +283,7 @@ export class NoteText {
     } else {
       this.lines[index] = next;
       this.labels.delete(index);
+      this.index = undefined;
       this.changed = true;
     }
   }
@@ -274,26 +297,33 @@ export class NoteText {
   }
 
   find(names: ReadonlySet<string>, valid?: (value: string) => boolean): { index: number; value: string } | undefined {
-    for (let i = 0; i < this.length; i += 1) {
-      const said = this.labelled(i);
-      if (!said || said.value === '' || !names.has(labelName(said.name))) continue;
-      if (valid && !valid(said.value)) continue;
-      return { index: i, value: said.value };
+    const index = this.byName();
+    let first: { index: number; value: string } | undefined;
+    for (const name of names) {
+      for (const at of index.get(name) ?? []) {
+        if (first && at >= first.index) break;
+        const value = this.labelled(at)?.value ?? '';
+        if (valid && !valid(value)) continue;
+        first = { index: at, value };
+        break;
+      }
     }
-    return undefined;
+    return first;
   }
 
   /** The values of every line labelled with one of `names` that `valid` takes; the lines leave the text. */
   takeAll(names: ReadonlySet<string>, valid?: (value: string) => boolean): string[] {
-    const out: string[] = [];
-    for (let i = 0; i < this.length; i += 1) {
-      const said = this.labelled(i);
-      if (!said || said.value === '' || !names.has(labelName(said.name))) continue;
-      if (valid && !valid(said.value)) continue;
-      this.drop(i);
-      out.push(said.value);
+    const index = this.byName();
+    const found: Array<{ at: number; value: string }> = [];
+    for (const name of names) {
+      for (const at of index.get(name) ?? []) {
+        const value = this.labelled(at)?.value ?? '';
+        if (!valid || valid(value)) found.push({ at, value });
+      }
     }
-    return out;
+    found.sort((a, b) => a.at - b.at);
+    for (const { at } of found) this.drop(at);
+    return found.map((line) => line.value);
   }
 
   /** What is left: the text exactly as it was when nothing was taken. */
@@ -447,6 +477,20 @@ export function expiryIn(line: string): (Expiry & { start: number; end: number }
     : undefined;
 }
 
+/**
+ * Where the word that names an expiry starts, when it stands just before `start`: `Exp 09/28` is taken
+ * whole.
+ */
+export function expiryStart(line: string, start: number, names: LabelNames): number {
+  const head = fold(line.slice(0, start)).replace(/(?<![\s.:=])[\s.:=]+$/, '');
+  let from = start;
+  for (const name of names.of('expires')) {
+    const at = head.length - name.length;
+    if (at >= 0 && at < from && head.endsWith(name) && (at === 0 || !/[a-z0-9]/.test(head.charAt(at - 1)))) from = at;
+  }
+  return from;
+}
+
 /** Whether `value` is a `yyyy-mm-dd` date. */
 export function isIsoDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -491,15 +535,16 @@ export const normaliseSecret = (value: string): string => value.replace(/[\s-]/g
 
 /**
  * The base32 secret a text is, when it is nothing else: 16 characters or more in one word or in
- * groups of four, with a digit or all in capitals, so that no word or sentence is taken for one.
+ * groups of four. Without a label saying so it also has a digit or is all in capitals, so that no
+ * word or sentence is taken for one.
  */
-export function bareSecret(value: string): string | undefined {
+export function bareSecret(value: string, labelled = false): string | undefined {
   const text = value.trim();
   if (text.length > 200) return undefined;
   if (!/^[A-Za-z2-7]+=*$/.test(text) && !/^[A-Za-z2-7]{4}(?:[ -][A-Za-z2-7]{4}){3,}(?:[ -][A-Za-z2-7]{1,4})?$/.test(text)) {
     return undefined;
   }
-  if (!/[0-9]/.test(text) && text !== text.toUpperCase()) return undefined;
+  if (!labelled && !/[0-9]/.test(text) && text !== text.toUpperCase()) return undefined;
   const secret = normaliseSecret(text);
   return secret.length >= 16 && isValidSecret(secret) ? secret.replace(/=/g, '') : undefined;
 }
@@ -533,6 +578,14 @@ const hasDigit = (piece: string): boolean => piece.split(' ').every((part) => /[
 
 const isDate = (text: string): boolean => /^(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})$/.test(text);
 
+/** A card number as a card prints it: unbroken, or in groups of four with a space or a dash between. */
+const isPrintedCard = (text: string): boolean =>
+  /^(?:\d+|\d{4}(?:[ -]\d{4})*(?:[ -]\d{1,4})?)$/.test(text) && isCardNumber(text);
+
+/** What a piece looks like: its letters and digits told apart, not which they are. */
+const shapesOf = (pieces: readonly string[]): string[] =>
+  pieces.flatMap((piece) => piece.split(' ').map((group) => group.replace(/[0-9]/g, '9').replace(/[A-Za-z]/g, 'a')));
+
 export interface FoundCodes {
   codes: Code[];
   /** The lines they were on. */
@@ -550,8 +603,10 @@ const codesOf = (codes: Map<string, boolean>): Code[] => [...codes].map(([code, 
  * the text share one length and none is an ordinary word. Lines of an armoured block are none.
  */
 export function sureCodes(text: NoteText, names: LabelNames): FoundCodes {
-  const lines: Array<{ index: number; pieces: string[]; used: boolean; digits: boolean }> = [];
+  const lines: Array<{ index: number; pieces: string[]; used: boolean; digits: boolean; card: boolean }> = [];
   const lengths = new Map<number, Set<string>>();
+  /** The shapes of the lines that are no card number. */
+  const shapes = new Set<string>();
   let armoured = false;
   for (const [index, line] of text.entries()) {
     if (line.includes('-----BEGIN ')) armoured = true;
@@ -563,22 +618,26 @@ export function sureCodes(text: NoteText, names: LabelNames): FoundCodes {
     let bare = stripped.text;
     const said = labelledLine(bare);
     if (said && names.says(said.name, 'codes')) bare = said.value;
-    // A number written in groups is a card's; one solid run of digits can be a code.
-    if (bare === '' || isDate(bare) || (bare.includes(' ') && isCardNumber(bare))) continue;
+    if (bare === '' || isDate(bare)) continue;
     const pieces = parseCodes(bare);
     if (pieces.length === 0 || !pieces.every(isPiece)) continue;
     const digits = pieces.every(hasDigit);
     if (!digits && !pieces.every((piece) => hasDigit(piece) || (!piece.includes(' ') && !/^[A-Z]?[a-z]+$/.test(piece)))) continue;
+    // Codes set apart by two spaces, a tab or a comma are never one card number.
+    const card = isPrintedCard(bare);
     for (const piece of pieces) {
       const same = lengths.get(piece.length) ?? new Set<string>();
       same.add(piece);
       lengths.set(piece.length, same);
     }
-    lines.push({ index, pieces, used: stripped.used, digits });
+    if (!card) for (const shape of shapesOf(pieces)) shapes.add(shape);
+    lines.push({ index, pieces, used: stripped.used, digits, card });
   }
   const codes = new Map<string, boolean>();
   const taken: number[] = [];
   for (const line of lines) {
+    // A card number is none, unless other lines are codes that look like its groups.
+    if (line.card && !shapesOf(line.pieces).every((shape) => shapes.has(shape))) continue;
     if (!line.digits && !line.pieces.every((piece) => (lengths.get(piece.length)?.size ?? 0) >= 3)) continue;
     add(codes, line.pieces, line.used);
     taken.push(line.index);
@@ -586,22 +645,17 @@ export function sureCodes(text: NoteText, names: LabelNames): FoundCodes {
   return { codes: codesOf(codes), lines: taken };
 }
 
-/** Every line, for a text where no line is a code for certain. A user name, a password and an address are still none. */
-export function everyCode(text: NoteText, names: LabelNames): FoundCodes {
+/** The longest line of a note taken as a code when none is one for certain. */
+const MAX_CODE_LINE = 64;
+
+/** Each line of a note as one code, as it is, for a note where no line is a code for certain. */
+export function lineCodes(text: NoteText): FoundCodes {
   const codes = new Map<string, boolean>();
   const taken: number[] = [];
   for (const [index, line] of text.entries()) {
-    const stripped = stripListMarker(line);
-    let bare = stripped.text;
-    const said = labelledLine(bare);
-    if (said) {
-      if (names.says(said.name, 'username') || names.says(said.name, 'password')) continue;
-      if (names.says(said.name, 'codes')) bare = said.value;
-    }
-    if (bare === '' || bare.includes('://')) continue;
-    const pieces = parseCodes(bare);
-    if (pieces.length === 0) continue;
-    add(codes, pieces, stripped.used);
+    const code = line.trim();
+    if (code === '' || code.length > MAX_CODE_LINE) continue;
+    add(codes, [code], false);
     taken.push(index);
   }
   return { codes: codesOf(codes), lines: taken };

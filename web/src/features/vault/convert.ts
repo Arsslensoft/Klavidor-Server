@@ -16,14 +16,15 @@ import {
   cardNumberIn,
   codeLines,
   emailIn,
-  everyCode,
   expiryIn,
   expiryOf,
+  expiryStart,
   fieldCodes,
   isCardNumber,
   isEmail,
   isIsoDate,
   isWebsite,
+  lineCodes,
   normaliseSecret,
   otpUriIn,
   saysRecoveryCodes,
@@ -165,6 +166,8 @@ interface Source {
   note: string;
   tags: string[] | undefined;
   pinned: boolean;
+  /** Asks for the vault password again before the item is shown. */
+  reprompt: unknown;
   spaceId: string | undefined;
   /** The custom fields as the item holds them. */
   fields: unknown[];
@@ -245,6 +248,7 @@ function sourceOf(item: ConvertSource): Source {
     note: itemNote(item.kind, data),
     tags,
     pinned: data['pinned'] === true || data['favorite'] === true,
+    reprompt: data['reprompt'] || undefined,
     spaceId: str(data, 'spaceId') || undefined,
     fields: Array.isArray(data['fields']) ? data['fields'] : [],
     rules: [],
@@ -473,13 +477,13 @@ function findOtp(reading: Reading): FoundOtp | undefined {
   }
   for (const [index, field] of fields.entries()) {
     if (!readableField(field) || !names.says(field.name, 'secret')) continue;
-    const secret = bareSecret(field.value);
+    const secret = bareSecret(field.value, true);
     if (secret) return { secret, consume: () => void fields.splice(index, 1) };
   }
   for (const [index] of reading.text.entries()) {
     const said = reading.text.labelled(index);
     if (!said || !names.says(said.name, 'secret')) continue;
-    const secret = bareSecret(said.value);
+    const secret = bareSecret(said.value, true);
     if (secret) return { secret, consume: () => reading.text.drop(index) };
   }
   const secret = bareSecret(reading.text.original);
@@ -528,6 +532,9 @@ function looksLikeContact(reading: Reading): boolean {
   return reach > 0 && reach + who >= 2;
 }
 
+/** Past this much text nothing is suggested from what it says, only a key that is the whole of it. */
+const MOST_SUGGESTED = 256 * 1024;
+
 /**
  * The types the item can become: those its content says it is first, marked suggested, then the
  * others. A code and a key are offered only where a secret or a key is found. Whether the person may
@@ -539,6 +546,7 @@ export async function convertTargets(item: ConvertSource): Promise<ConvertTarget
   const reading = new Reading(sourceOf(item));
   const key = allowed.includes('key') && (await findKey(reading.text.original, reading.keyFields())) !== undefined;
   const code = allowed.includes('code') && findOtp(reading) !== undefined;
+  const long = reading.text.original.length > MOST_SUGGESTED;
   const suggested: Record<TargetKind, () => boolean> = {
     key: () => key,
     code: () => code,
@@ -551,7 +559,7 @@ export async function convertTargets(item: ConvertSource): Promise<ConvertTarget
   };
   const targets = allowed
     .filter((to) => (to !== 'key' || key) && (to !== 'code' || code))
-    .map((to) => ({ kind: to, suggested: suggested[to]() }));
+    .map((to) => ({ kind: to, suggested: long && to !== 'key' ? false : suggested[to]() }));
   return [...targets.filter((target) => target.suggested), ...targets.filter((target) => !target.suggested)];
 }
 
@@ -598,10 +606,13 @@ function body(members: ItemData): ItemData {
 
 const websiteMembers = (rules: WebsiteRule[]): ItemData => (rules.length === 0 ? {} : { ...writeWebsites(rules) });
 
-/** What every draft is given: its id, the time it was made, and the tags, pin and space carried over. */
+/**
+ * What every draft is given: its id, the time it was made, and the tags, pin, space and the wish to be
+ * asked for the password again, carried over. Every type's body keeps them.
+ */
 function marks(reading: Reading, making: Making): ItemData {
-  const { tags, pinned, spaceId } = reading.source;
-  return { id: making.id, tags, pinned: pinned ? true : undefined, spaceId, addedAt: making.now };
+  const { tags, pinned, reprompt, spaceId } = reading.source;
+  return { id: making.id, tags, pinned: pinned ? true : undefined, reprompt, spaceId, addedAt: making.now };
 }
 
 /** The custom fields and note of a draft, once its form has taken what it has a place for. */
@@ -799,8 +810,9 @@ function backupCodes(reading: Reading, making: Making): Built {
   let unsure = false;
   if (codes.length === 0) {
     let found = sureCodes(reading.text, reading.names);
-    if (found.codes.length === 0) {
-      found = everyCode(reading.text, reading.names);
+    // A note's lines are then taken as they are, to be checked; another item's note stays where it is.
+    if (found.codes.length === 0 && reading.source.kind === 'note') {
+      found = lineCodes(reading.text);
       unsure = found.codes.length > 0;
     }
     codes = found.codes;
@@ -849,7 +861,7 @@ function card(reading: Reading, making: Making): Built {
       const found = expiryIn(line);
       if (!found) continue;
       expiry = { month: found.month, year: found.year };
-      reading.text.cut(index, found.start, found.end);
+      reading.text.cut(index, expiryStart(line, found.start, reading.names), found.end);
       break;
     }
   }
