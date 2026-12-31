@@ -15,15 +15,16 @@ import {
   cardDigits,
   cardNumberIn,
   codeLines,
+  datedCodes,
   emailIn,
-  expiryIn,
+  cardDates,
   expiryOf,
-  expiryStart,
   fieldCodes,
   isCardNumber,
   isEmail,
   isIsoDate,
   isWebsite,
+  labelName,
   lineCodes,
   normaliseSecret,
   otpUriIn,
@@ -33,7 +34,9 @@ import {
   sureCodes,
   trimAddress,
   urlsIn,
+  usedOnLines,
 } from './convertText';
+import { RULE_KEYS, type RuleKey, readRule, sameRule, writtenRule } from './convertWebsites';
 import { pgpSecretProtected } from './forms/keyMaterial';
 import { itemNote } from './members';
 import { isValidSecret, safeCodeOf } from './safeCode';
@@ -437,6 +440,16 @@ class Reading {
     return this.fieldIndex(key, valid) >= 0 || this.text.find(this.names.of(key), valid) !== undefined;
   }
 
+  /**
+   * Takes the custom field at `index`, whose value is now `key`'s; a name that isn't one of `key`'s
+   * stays in the note, at `at` among the names kept.
+   */
+  use(index: number, key: LabelKey, at = this.kept.length): void {
+    const taken = this.fields.splice(index, 1)[0] as { name: string };
+    const name = taken.name.trim();
+    if (name !== '' && !this.names.says(name, key)) this.kept.splice(at, 0, name);
+  }
+
   keyFields(): KeyField[] {
     return this.fields.flatMap((field, index) => (readableField(field) ? [{ index, value: field.value }] : []));
   }
@@ -467,11 +480,11 @@ function findOtp(reading: Reading): FoundOtp | undefined {
     if (!found) continue;
     // A field that says more than the address stays.
     const whole = found.end - found.start === field.value.trim().length;
-    return { otp: found.otp, consume: () => void (whole && fields.splice(index, 1)) };
+    return { otp: found.otp, consume: () => void (whole && reading.use(index, 'secret')) };
   }
   for (const [index, line] of reading.text.entries()) {
     const found = otpUriIn(line);
-    if (found) return { otp: found.otp, consume: () => reading.text.cut(index, found.start, found.end) };
+    if (found) return { otp: found.otp, consume: () => reading.text.cut(index, [found], names.of('secret')) };
   }
   for (const [index, value] of values.entries()) {
     const secret = normaliseSecret(value.value);
@@ -482,7 +495,7 @@ function findOtp(reading: Reading): FoundOtp | undefined {
   for (const [index, field] of fields.entries()) {
     if (!readableField(field) || !names.says(field.name, 'secret')) continue;
     const secret = bareSecret(field.value, true);
-    if (secret) return { secret, consume: () => void fields.splice(index, 1) };
+    if (secret) return { secret, consume: () => reading.use(index, 'secret') };
   }
   for (const [index] of reading.text.entries()) {
     const said = reading.text.labelled(index);
@@ -622,12 +635,19 @@ function marks(reading: Reading, making: Making): ItemData {
   return { id: making.id, tags, pinned: pinned ? true : undefined, reprompt, spaceId, addedAt: making.now };
 }
 
+/** When the codes were used, for a type whose codes keep no time. */
+function usedOn(reading: Reading): Value | undefined {
+  const lines = usedOnLines(reading.codes);
+  return lines.length === 0 ? undefined : { key: 'usedOn', value: lines.join('\n'), secret: true };
+}
+
 /** The custom fields and note of a draft, once its form has taken what it has a place for. */
 function carried(reading: Reading, label: ConvertLabel): { fields: unknown[]; note: string | undefined } {
   const { armour, certificate } = reading.source;
-  const websites = reading.rules.map((rule): Value => ({ key: 'website', value: rule.uri, secret: false }));
-  const values: Value[] = [...reading.values, ...websites];
+  const values: Value[] = [...reading.values, ...reading.rules.map(ruleValue)];
   if (reading.codes.length > 0) values.push({ key: 'codes', value: codeLines(reading.codes).join(', '), secret: true });
+  const dates = usedOn(reading);
+  if (dates) values.push(dates);
   if (armour !== undefined) values.push({ key: 'privateKey', value: armour, secret: true });
   if (certificate !== undefined) values.push({ key: 'certificate', value: certificate, secret: false });
   const added: Field[] = [];
@@ -642,27 +662,52 @@ function carried(reading: Reading, label: ConvertLabel): { fields: unknown[]; no
   return { fields: [...reading.fields, ...added], note: note === '' ? undefined : note };
 }
 
+const ruleValue = (rule: WebsiteRule): Value => ({ ...writtenRule(rule), secret: false });
+
+/**
+ * Takes into `rules` what the custom fields and then the lines of the note say of websites, in that
+ * order, while the form has room.
+ */
+function takeRules(reading: Reading, rules: WebsiteRule[]): void {
+  const keys = new Map<string, RuleKey>();
+  for (const key of RULE_KEYS) for (const name of reading.names.of(key)) keys.set(name, key);
+  /** Whether the rule was taken: one the form already has says no more. */
+  const take = (name: string, value: string): boolean => {
+    const key = keys.get(labelName(name));
+    const rule = key === undefined ? undefined : readRule(key, value);
+    if (!rule) return false;
+    if (rules.some((held) => sameRule(held, rule))) return true;
+    if (rules.length >= MOST_WEBSITES) return false;
+    rules.push(rule);
+    return true;
+  };
+  reading.fields = reading.fields.filter((entry) => !(readableField(entry) && take(entry.name, entry.value)));
+  for (const [index] of reading.text.entries()) {
+    const said = reading.text.labelled(index);
+    if (said && said.value !== '' && take(said.name, said.value)) reading.text.drop(index);
+  }
+}
+
 /** The source's websites, those labelled, and with `anyAddress` every http(s) address of the note. */
 function takeWebsites(reading: Reading, anyAddress = false): WebsiteRule[] {
   const rules = reading.rules.slice(0, MOST_WEBSITES);
   const seen = new Set(reading.rules.map((rule) => rule.uri));
   reading.rules = reading.rules.slice(MOST_WEBSITES);
-  const add = (url: string) => {
-    if (seen.has(url) || rules.length >= MOST_WEBSITES) return;
-    seen.add(url);
-    rules.push({ uri: url, match: 'default' });
-  };
-  // One at a time, so a line past the limit is not taken from the note and lost.
-  while (rules.length < MOST_WEBSITES) {
-    const next = reading.take('website', isWebsite);
-    if (next === undefined) break;
-    add(next);
-  }
+  takeRules(reading, rules);
   if (!anyAddress) return rules;
+  for (const rule of rules) seen.add(rule.uri);
+  // A rule that couldn't be read says its address too, and that is no ordinary website.
+  const unread = new Set([...reading.names.of('websiteRule'), ...reading.names.of('neverFill')]);
   for (const [index, line] of reading.text.entries()) {
+    const said = reading.text.labelled(index);
+    if (said && unread.has(labelName(said.name))) continue;
     const found = urlsIn(line);
     if (found.length === 0) continue;
-    for (const { url } of found) add(url);
+    for (const { url } of found) {
+      if (seen.has(url) || rules.length >= MOST_WEBSITES) continue;
+      seen.add(url);
+      rules.push({ uri: url, match: 'default' });
+    }
     // A line that is only the address leaves; an address in a sentence leaves the sentence as it is.
     const first = found[0]?.url as string;
     if (trimAddress(stripListMarker(line).text) === first && seen.has(first)) reading.text.drop(index);
@@ -726,17 +771,20 @@ function note(reading: Reading, making: Making): Built {
   const { label } = making;
   const { source, codes } = reading;
   const hidden: Field[] = [];
-  const lines: string[] = [];
-  const long: string[] = [];
-  const websites = reading.rules.map((rule): Value => ({ key: 'website', value: rule.uri, secret: false }));
-  for (const value of [...reading.values.filter((held) => !held.carried), ...websites]) {
-    const name = nameOf(value, label);
-    if (value.secret) hidden.push(field(name, value.value, true));
-    else if (value.value.includes('\n')) long.push(`${name}:\n${value.value}`);
-    else lines.push(`${name}: ${value.value}`);
+  const plain: Value[] = [];
+  for (const value of [...reading.values.filter((held) => !held.carried), ...reading.rules.map(ruleValue)]) {
+    if (value.secret) hidden.push(field(nameOf(value, label), value.value, true));
+    else plain.push(value);
   }
   let block = codes.length > 0 ? codeLines(codes).join('\n') : [source.armour, source.certificate].filter(Boolean).join('\n');
-  const compose = () => [block, lines.join('\n'), ...long, source.note].filter((part) => part.trim() !== '').join('\n\n');
+  const moved = new Set<Value>();
+  // A value of several lines goes under its name, after those that fit on one.
+  const compose = () => {
+    const kept = plain.filter((value) => !moved.has(value));
+    const lines = kept.filter((value) => !value.value.includes('\n')).map((value) => `${nameOf(value, label)}: ${value.value}`);
+    const long = kept.filter((value) => value.value.includes('\n')).map((value) => `${nameOf(value, label)}:\n${value.value}`);
+    return [block, lines.join('\n'), ...long, source.note].filter((part) => part.trim() !== '').join('\n\n');
+  };
   let text = compose();
   // What the note has no room for is kept in a hidden field, where a change back finds it.
   if (text.length > NOTE_LIMIT && block !== '') {
@@ -749,9 +797,23 @@ function note(reading: Reading, making: Making): Built {
     }
     text = compose();
   }
+  // Then the longest of the other values, until the note fits.
+  for (const value of [...plain].sort((a, b) => b.value.length - a.value.length)) {
+    if (text.length <= NOTE_LIMIT) break;
+    moved.add(value);
+    text = compose();
+  }
+  if (text.length > NOTE_LIMIT && block !== '') {
+    hidden.push(field(label('certificate'), block, true));
+    block = '';
+    text = compose();
+  }
+  const dates = usedOn(reading);
+  if (dates) hidden.push(field(nameOf(dates, label), dates.value, true));
+  const long = plain.filter((value) => moved.has(value)).map((value) => field(nameOf(value, label), value.value, false));
   return {
     kind: 'note',
-    data: body({ ...marks(reading, making), title: source.title, text, fields: [...reading.fields, ...hidden] }),
+    data: body({ ...marks(reading, making), title: source.title, text, fields: [...reading.fields, ...hidden, ...long] }),
   };
 }
 
@@ -825,6 +887,8 @@ function backupCodes(reading: Reading, making: Making): Built {
     codes = found.codes;
     for (const line of found.lines) reading.text.drop(line);
   }
+  const dated = reading.fieldIndex('usedOn', (value) => datedCodes(codes, value) !== undefined);
+  if (dated >= 0) codes = datedCodes(codes, (reading.fields.splice(dated, 1)[0] as { value: string }).value) as Code[];
   const { title } = reading.source;
   const rest = carried(reading, making.label);
   return {
@@ -854,25 +918,29 @@ function card(reading: Reading, making: Making): Built {
       const found = cardNumberIn(line);
       if (!found) continue;
       number = found.digits;
-      reading.text.cut(index, found.start, found.end);
+      reading.text.cut(index, [found], reading.names.of('number'));
       break;
     }
   }
   const validFrom = reading.take('validFrom', isExpiry);
   const expires = reading.take('expires', isExpiry);
   let expiry = expires === undefined ? undefined : expiryOf(expires);
-  if (!expiry && number !== undefined) {
-    for (const [index, line] of reading.text.entries()) {
-      const said = reading.text.labelled(index);
-      if (said && reading.names.says(said.name, 'validFrom')) continue;
-      const found = expiryIn(line);
-      if (!found) continue;
-      expiry = { month: found.month, year: found.year };
-      reading.text.cut(index, expiryStart(line, found.start, reading.names), found.end);
-      break;
+  let from = validFrom === undefined ? undefined : expiryOf(validFrom);
+  if (number !== undefined) {
+    // A date named as the expiry, else the only date no name stands before; a date a card is valid
+    // from is never the expiry.
+    const dates = cardDates(reading.text, reading.names);
+    const alone = dates.filter((date) => date.key === undefined);
+    const ends = expiry ? undefined : (dates.find((date) => date.key === 'expires') ?? (alone.length === 1 ? alone[0] : undefined));
+    const begins = from ? undefined : dates.find((date) => date.key === 'validFrom');
+    if (ends) expiry = { month: ends.month, year: ends.year };
+    if (begins) from = { month: begins.month, year: begins.year };
+    const labels = new Set([...reading.names.of('expires'), ...reading.names.of('validFrom')]);
+    const taken = [ends, begins].flatMap((date) => date ?? []).sort((a, b) => a.start - b.start);
+    for (const line of new Set(taken.map((date) => date.line))) {
+      reading.text.cut(line, taken.filter((date) => date.line === line), labels);
     }
   }
-  const from = validFrom === undefined ? undefined : expiryOf(validFrom);
   const brand = reading.take('brand');
   const cvv = reading.take('cvv', isSecurityCode);
   const pin = reading.take('pin', isPin);
@@ -1004,8 +1072,11 @@ async function key(reading: Reading, making: Making): Promise<Built> {
   const found: FoundKey | undefined = await findKey(reading.text.original, reading.keyFields(), { certificate: !forcedSsh });
   if (!found) throw new ConvertError('nothingFound');
   reading.text = new NoteText(found.text);
-  const used = [found.field, found.certificateField].filter((index) => index !== undefined).sort((a, b) => b - a);
-  for (const index of used) reading.fields.splice(index, 1);
+  // The later field first, so that the earlier keeps its place.
+  const used: Array<{ index: number; key: LabelKey }> = [];
+  if (found.field !== undefined) used.push({ index: found.field, key: 'privateKey' });
+  if (found.certificateField !== undefined) used.push({ index: found.certificateField, key: 'certificate' });
+  for (const { index, key: said } of used.sort((a, b) => b.index - a.index)) reading.use(index, said, 0);
   const read = found.key;
   reading.take('keyKind', saysSsh);
   // A PGP key holds its own expiry: a date beside it stays in the note.

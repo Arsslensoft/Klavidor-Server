@@ -41,6 +41,7 @@ export const LABEL_KEYS = [
   'issuingCountry',
   'keyKind',
   'middleName',
+  'neverFill',
   'number',
   'passport',
   'password',
@@ -57,9 +58,11 @@ export const LABEL_KEYS = [
   'taxNumber',
   'title',
   'type',
+  'usedOn',
   'username',
   'validFrom',
   'website',
+  'websiteRule',
   'wordlist',
 ] as const;
 export type LabelKey = (typeof LABEL_KEYS)[number];
@@ -73,6 +76,9 @@ const WORDS: Partial<Record<LabelKey, readonly string[]>> = {
   email: ['e-mail', 'mail', 'email address', 'e-mail address', 'courriel', 'adresse e-mail', 'adresse email', 'adresse mail'],
   password: ['pass', 'passwd', 'pwd', 'mot de passe', 'mdp'],
   website: ['web site', 'site', 'site web', 'url', 'link', 'web', 'lien', 'adresse web'],
+  usedOn: ['used on', 'utilise le', 'utilises le'],
+  neverFill: ['never fill', 'ne jamais remplir'],
+  websiteRule: ['website rule', 'regle de site', 'regle du site'],
   number: ['card number', 'card no', 'card', 'numero', 'numero de carte', 'carte', 'n° de carte', 'no de carte'],
   cardholder: ['card holder', 'holder', 'name on card', 'titulaire', 'titulaire de la carte', 'nom sur la carte'],
   expires: ['expiry', 'expiration', 'expiry date', 'expiration date', 'exp', 'valid thru', 'valid until', 'good thru', "date d'expiration", 'expire le', 'expire'],
@@ -310,12 +316,23 @@ export class NoteText {
     this.changed = true;
   }
 
-  /** Takes `start` to `end` out of a line. The line goes when only a label is left of it. */
-  cut(index: number, start: number, end: number): void {
+  /**
+   * Takes `spans`, in their order in the line, out of a line. The line goes when nothing is left of
+   * it, or only one of `labels`, the names of what was taken: any other words stay.
+   */
+  cut(index: number, spans: ReadonlyArray<{ start: number; end: number }>, labels: ReadonlySet<string>): void {
     const line = this.line(index) ?? '';
-    const next = `${line.slice(0, start).trimEnd()} ${line.slice(end).trimStart()}`.trim();
+    let next = '';
+    let from = 0;
+    for (const { start, end } of [...spans, { start: line.length, end: line.length }]) {
+      next = `${next.trimEnd()} ${line.slice(from, start).trimStart()}`;
+      from = end;
+    }
+    next = next.trim();
     const bare = stripListMarker(next).text;
-    if (bare === '' || (bare.length <= MAX_LABEL && (bare.endsWith(':') || bare.endsWith('=')))) {
+    const label =
+      bare.length <= MAX_LABEL && (bare.endsWith(':') || bare.endsWith('=')) && labels.has(labelName(bare.slice(0, -1)));
+    if (bare === '' || label) {
       this.drop(index);
     } else {
       this.lines[index] = next;
@@ -505,27 +522,50 @@ export function expiryOf(value: string): Expiry | undefined {
   return found && year !== undefined ? { month: Number(found[1]), year } : undefined;
 }
 
-/** The first `MM/YY` or `MM/YYYY` in a line, with where it is. */
-export function expiryIn(line: string): (Expiry & { start: number; end: number }) | undefined {
-  const found = /(?<![\d/.-])(0[1-9]|1[0-2])\s?\/\s?(\d{4}|\d{2})(?![\d/-])/.exec(line);
-  const year = found ? yearOf(found[2] as string) : undefined;
-  return found && year !== undefined
-    ? { month: Number(found[1]), year, start: found.index, end: found.index + found[0].length }
-    : undefined;
-}
-
 /**
- * Where the word that names an expiry starts, when it stands just before `start`: `Exp 09/28` is taken
- * whole.
+ * Where the name that stands just before `start` begins in `folded`, a line as `fold` gives it, when
+ * it is one of `names`; else `start`.
  */
-export function expiryStart(line: string, start: number, names: LabelNames): number {
-  const head = fold(line.slice(0, start)).replace(/(?<![\s.:=])[\s.:=]+$/, '');
+function nameStart(folded: string, start: number, names: ReadonlySet<string>): number {
+  const head = folded.slice(0, start).replace(/(?<![\s.:=])[\s.:=]+$/, '');
   let from = start;
-  for (const name of names.of('expires')) {
+  for (const name of names) {
     const at = head.length - name.length;
     if (at >= 0 && at < from && head.endsWith(name) && (at === 0 || !/[a-z0-9]/.test(head.charAt(at - 1)))) from = at;
   }
   return from;
+}
+
+/**
+ * A `MM/YY` or `MM/YYYY` in a note: `key` says which name stands before it, so that `Exp 09/28` is taken
+ * whole from `start` to `end`, and is undefined for a date alone.
+ */
+export interface CardDate extends Expiry {
+  line: number;
+  start: number;
+  end: number;
+  key: 'expires' | 'validFrom' | undefined;
+}
+
+/** The dates of a card in the lines of a text. */
+export function cardDates(text: NoteText, names: LabelNames): CardDate[] {
+  const out: CardDate[] = [];
+  for (const [index, line] of text.entries()) {
+    let folded: string | undefined;
+    let seen = 0;
+    for (const match of line.matchAll(/(?<![\d/.-])(0[1-9]|1[0-2])\s?\/\s?(\d{4}|\d{2})(?![\d/-])/g)) {
+      if ((seen += 1) > 8) break;
+      const year = yearOf(match[2] as string);
+      if (year === undefined) continue;
+      folded ??= fold(line);
+      const expires = nameStart(folded, match.index, names.of('expires'));
+      const validFrom = nameStart(folded, match.index, names.of('validFrom'));
+      const key = validFrom < expires ? 'validFrom' : expires < match.index ? 'expires' : undefined;
+      const start = Math.min(expires, validFrom);
+      out.push({ line: index, month: Number(match[1]), year, start, end: match.index + match[0].length, key });
+    }
+  }
+  return out;
 }
 
 /** Whether `value` is a `yyyy-mm-dd` date. */
@@ -704,18 +744,54 @@ export function lineCodes(text: NoteText): FoundCodes {
   return { codes: codesOf(codes), lines: taken };
 }
 
-/** The codes of a custom field that keeps them, `[x] ` before a used one. */
+/** Whether `piece` reads as a code by itself, not as a word of a longer one. */
+const isCode = (piece: string): boolean =>
+  isPiece(piece) && (hasDigit(piece) || (!piece.includes(' ') && !/^[A-Z]?[a-z]+$/.test(piece)));
+
+/**
+ * The codes of a custom field that keeps them, `[x] ` before a used one. A part between commas or line
+ * breaks is split at its spaces only when every piece is a code; else it is one code as it is.
+ */
 export function fieldCodes(value: string): Code[] {
   const codes = new Map<string, boolean>();
   for (const part of value.split(/[\r\n,]+/)) {
     const { text, used } = stripListMarker(part);
-    add(codes, parseCodes(text), used);
+    const pieces = parseCodes(text);
+    add(codes, pieces.every(isCode) ? pieces : [text], used);
   }
   return codesOf(codes);
 }
 
 /** Codes one to a line, `[x] ` before a used one. */
 export const codeLines = (codes: readonly Code[]): string[] => codes.map((entry) => `${entry.used ? '[x] ' : ''}${entry.code}`);
+
+/** The furthest time, either side of 1970 in ms, that has a date. */
+const LAST_TIME = 8_640_000_000_000_000;
+
+/** When each used code was, one to a line: the code, then the time in UTC in the ISO 8601 form. */
+export const usedOnLines = (codes: readonly Code[]): string[] =>
+  codes.flatMap((entry) => {
+    const at = entry['usedAt'];
+    if (typeof at !== 'number' || !Number.isInteger(at)) return [];
+    return `${entry.code} ${Math.abs(at) > LAST_TIME ? at : new Date(at).toISOString()}`;
+  });
+
+/** `codes` with the times `value` says (`usedOnLines`); undefined when a line of it says none or names no code of them. */
+export function datedCodes(codes: readonly Code[], value: string): Code[] | undefined {
+  const held = new Set(codes.map((entry) => entry.code));
+  const times = new Map<string, number>();
+  for (const line of value.split(LINE_BREAK)) {
+    const said = line.trim();
+    const space = said.lastIndexOf(' ');
+    if (space < 0) return undefined;
+    const code = said.slice(0, space);
+    const time = said.slice(space + 1);
+    const at = /^-?\d+$/.test(time) ? Number(time) : time.endsWith('Z') ? Date.parse(time) : Number.NaN;
+    if (!Number.isFinite(at) || !held.has(code)) return undefined;
+    times.set(code, at);
+  }
+  return codes.map((entry) => (times.has(entry.code) ? { ...entry, usedAt: times.get(entry.code) } : entry));
+}
 
 const CODES_WORDS = 'recovery codes?|backup codes?|codes? de recuperation|codes? de secours';
 

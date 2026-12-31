@@ -222,6 +222,7 @@
   "convert.field.issuingCountry": "Issuing country",
   "convert.field.keyKind": "Key type",
   "convert.field.middleName": "Middle name",
+  "convert.field.neverFill": "Never fill",
   "convert.field.number": "Number",
   "convert.field.passport": "Passport",
   "convert.field.password": "Password",
@@ -238,8 +239,10 @@
   "convert.field.taxNumber": "Tax number",
   "convert.field.title": "Title",
   "convert.field.type": "Type",
+  "convert.field.usedOn": "Used on",
   "convert.field.username": "Username",
   "convert.field.validFrom": "Valid from",
   "convert.field.website": "Website",
+  "convert.field.websiteRule": "Website rule",
   "convert.field.wordlist": "Word list"
 }

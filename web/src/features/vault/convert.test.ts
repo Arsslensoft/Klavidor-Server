@@ -219,6 +219,77 @@ describe('what is read out of a note', () => {
   });
 });
 
+describe('what is read as the apps read it', () => {
+  const CARD = '4111 1111 1111 1111';
+
+  it('takes the date named as the expiry, never the one a card is valid from', async () => {
+    const made = await convertEntry(note(`${CARD}\nValid from 01/20\nValid thru 01/25`), 'card', MAKING);
+    expect(made.data).toMatchObject({ expMonth: 1, expYear: 2025, validFromMonth: 1, validFromYear: 2020 });
+    expect(made.data['note']).toBeUndefined();
+    const two = await convertEntry(note(`${CARD}\n01/20\n01/25`), 'card', MAKING);
+    expect(two.data['expYear']).toBeUndefined();
+    expect(two.data['note']).toBe('01/20\n01/25');
+  });
+
+  it('keeps the words before a number that don’t name it', async () => {
+    const made = await convertEntry(note(`Visa of my mother: ${CARD}`), 'card', MAKING);
+    expect(made.data['note']).toBe('Visa of my mother:');
+    expect((await convertEntry(note(`Card number: ${CARD}`), 'card', MAKING)).data['note']).toBeUndefined();
+  });
+
+  it('keeps the name of a field used up that said more than what it held', async () => {
+    const uri = 'otpauth://totp/a?secret=JBSWY3DPEHPK3PXP';
+    const made = await convertEntry(note('', { fields: [{ name: 'Work VPN', value: uri, kind: 'hidden' }] }), 'code', MAKING);
+    expect(made.data['note']).toBe('Work VPN');
+    expect(made.data['fields']).toBeUndefined();
+  });
+
+  it('reads website rules back from a note as they were', async () => {
+    const uris = [
+      { uri: 'https://a.example', match: 5 },
+      { uri: 'https://b.example/x', match: 3 },
+      { uri: 'https://c.example', match: 9 },
+    ];
+    const held = await convertEntry({ kind: 'login', data: { name: 'Site', uris } }, 'note', MAKING);
+    expect(held.data['text']).toBe(
+      'neverFill: https://a.example\nwebsiteRule: exact https://b.example/x\n' +
+        'websiteRule: {"uri":"https://c.example","match":9}',
+    );
+    const back = await convertEntry({ kind: 'note', data: held.data }, 'login', MAKING);
+    expect(back.data['uris']).toEqual(uris);
+    expect(back.data['note']).toBeUndefined();
+  });
+
+  it('splits a part of a codes field at its spaces only when every piece is a code', async () => {
+    const fields = [{ name: 'Recovery codes', value: 'use these wisely, abcd1234 efgh5678', kind: 'hidden' }];
+    const made = await convertEntry(note('', { fields }), 'backupCodes', MAKING);
+    expect((made.data['codes'] as Array<{ code: string }>).map((held) => held.code)).toEqual([
+      'use these wisely',
+      'abcd1234',
+      'efgh5678',
+    ]);
+  });
+
+  it('keeps when a code was used through another type and back', async () => {
+    const codes = [
+      { code: 'a1b2c-d3e4f', used: true, usedAt: 1_700_000_000_000 },
+      { code: 'f6g7h-8i9j0', used: false },
+    ];
+    const held = await convertEntry({ kind: 'backup-codes', data: { serviceName: 'GitHub', codes } }, 'note', MAKING);
+    expect(fieldsOf(held.data)).toEqual([{ name: 'usedOn', value: 'a1b2c-d3e4f 2023-11-14T22:13:20.000Z', kind: 'hidden' }]);
+    const back = await convertEntry({ kind: 'note', data: held.data }, 'backupCodes', MAKING);
+    expect(back.data['codes']).toEqual(codes);
+    expect(back.data['fields']).toBeUndefined();
+  });
+
+  it('moves a long value out of a note over its limit into a field', async () => {
+    const username = 'u'.repeat(10_001);
+    const made = await convertEntry({ kind: 'login', data: { name: 'Site', username } }, 'note', MAKING);
+    expect(made.data['text']).toBe('');
+    expect(fieldsOf(made.data)).toEqual([{ name: 'username', value: username, kind: 'text' }]);
+  });
+});
+
 describe('a key in a note', () => {
   it('is found in prose, and the words around it stay in the note', async () => {
     const key = await generateEd25519();
