@@ -49,6 +49,10 @@ pub struct Device {
     /// The newer ways the app on the device says it supports (`clientFeatures`, such as
     /// `opaque2`), from its last sign-in or refresh; `None` when that one didn't say.
     pub client_features: Option<Vec<String>>,
+    /// Whether a device signed in on this server with the key listed for it. False for one known
+    /// only from another server's copy. The SQL store reads it from its registration mark, which
+    /// only `DeviceRepo::register` writes.
+    pub registered_here: bool,
 }
 
 impl Device {
@@ -107,10 +111,13 @@ impl Device {
 
     /// Whether the device counts when asking what every device seen since `seen_since` supports.
     /// A desktop vault that has never said counts however long ago it was seen: no released one
-    /// supports any feature, and it may be opened again at any time.
+    /// supports any feature, and it may be opened again at any time. So does a copied device not
+    /// seen here yet: its `last_seen_at` is only when it was made, and it may be in daily use on
+    /// the server it came from.
     pub fn counts_since(&self, seen_since: OffsetDateTime) -> bool {
         self.last_seen_at >= seen_since
             || (self.kind == DeviceKind::Amethystora && self.client_features.is_none())
+            || (!self.registered_here && self.last_seen_at == self.created_at)
     }
 
     /// The names that every one of `devices` that [counts](Self::counts_since) reports. None
@@ -200,6 +207,32 @@ mod tests {
         assert_eq!(text.len(), Device::MAX_FEATURES_TEXT_LEN);
         assert_eq!(Device::features_of_text(&text), kept);
         assert!(Device::features_of_text("").is_empty());
+    }
+
+    #[test]
+    fn a_copied_device_counts_until_it_is_seen_here() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(1000);
+        let made = now - Duration::days(100);
+        let mut device = Device {
+            id: DeviceId::random(),
+            user: UserId::random(),
+            name: "Phone".to_owned(),
+            kind: DeviceKind::KemlockAndroid,
+            dpop_jkt: None,
+            created_at: made,
+            last_seen_at: made,
+            client_features: None,
+            registered_here: false,
+        };
+        let since = now - Device::FEATURE_WINDOW;
+        assert!(device.counts_since(since));
+        // Registered here, its age says it is gone.
+        device.registered_here = true;
+        assert!(!device.counts_since(since));
+        // Copied, and seen here since: its age here counts.
+        device.registered_here = false;
+        device.last_seen_at = made + Duration::days(1);
+        assert!(!device.counts_since(since));
     }
 
     #[test]

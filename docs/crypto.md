@@ -953,8 +953,9 @@ server has to know that every app on the account can use it. Each app says what 
   features travel in the sealed sign-in challenge and in the stored approval request.
 - `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device
   reports. A device counts when it was seen in the last 90 days, and a desktop vault
-  (`amethystora`) that never reported anything counts however long ago it was seen. With no device
-  counted the list is empty.
+  (`amethystora`) that never reported anything counts however long ago it was seen, and so does a
+  device copied from another server that has not been seen here yet, since it may be in daily use
+  there. With no device counted the list is empty.
 - A device that signs in to a replica with its device key sends none; the refresh that follows
   does. Copies of an account between servers carry none either, so a server that takes a vault over
   counts a copied device as supporting nothing until it has refreshed there.

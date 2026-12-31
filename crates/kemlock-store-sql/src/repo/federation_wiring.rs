@@ -203,6 +203,7 @@ impl SqlStore {
                     created_at,
                     last_seen_at: created_at,
                     client_features: None,
+                    registered_here: false,
                 },
             )
             .await?;
@@ -1702,6 +1703,7 @@ impl SqlStore {
                 last_seen_at: previous.map_or(created_at, |d| d.last_seen_at),
                 // What this server heard from the device itself; no record carries it.
                 client_features: previous.and_then(|d| d.client_features.clone()),
+                registered_here: previous.is_some_and(|d| d.registered_here),
             };
             if previous != Some(&device) {
                 DeviceRepo::upsert(self, &device).await?;

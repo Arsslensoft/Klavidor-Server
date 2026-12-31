@@ -608,6 +608,7 @@ mod tests {
             created_at: datetime!(2026-11-01 00:00 UTC),
             last_seen_at: datetime!(2026-11-01 00:00 UTC),
             client_features: None,
+            registered_here: true,
         };
         devices
             .0
@@ -875,6 +876,7 @@ mod tests {
                 created_at: datetime!(2026-11-01 00:00 UTC),
                 last_seen_at: datetime!(2026-11-01 00:00 UTC),
                 client_features: None,
+                registered_here: true,
             })
             .await
             .expect("stores");

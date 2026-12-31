@@ -666,6 +666,7 @@ async fn three_servers_pair_replicate_fail_over_promote_and_fence() {
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     };
     DeviceRepo::upsert(a.store(), &device)
         .await
@@ -1745,6 +1746,7 @@ async fn a_promoted_space_home_carries_its_members_on_and_signs_out_their_device
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     });
     for device in [&phone, &laptop] {
         DeviceRepo::upsert(a.store(), device)
@@ -1901,6 +1903,7 @@ async fn a_device_added_at_one_new_home_survives_the_next_promotion_elsewhere() 
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     });
     DeviceRepo::upsert(a.store(), &old).await.expect("a device");
     let (space, _) = make_space(&a, &[&owner, &member], false).await;
@@ -2087,6 +2090,7 @@ async fn an_old_account_record_is_not_put_back_over_a_newer_copy() {
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     });
     for device in [&phone, &laptop] {
         DeviceRepo::upsert(a.store(), device)
@@ -3184,6 +3188,7 @@ async fn a_kept_account_stays_kept_and_takes_a_password_once_an_admin_allows_it(
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     };
     DeviceRepo::upsert(a.store(), &device)
         .await
@@ -3308,6 +3313,7 @@ fn keyed_device(user: UserId, key: &DpopSigner) -> Device {
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     }
 }
 
@@ -3680,6 +3686,7 @@ async fn phone_of(node: &Node, user: UserId, key: &Arc<DpopSigner>) -> DeviceId 
         created_at: OffsetDateTime::now_utc(),
         last_seen_at: OffsetDateTime::now_utc(),
         client_features: None,
+        registered_here: true,
     };
     DeviceRepo::upsert(node.store(), &device)
         .await

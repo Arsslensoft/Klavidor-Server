@@ -181,5 +181,7 @@ pub(crate) fn device(user: UserId, name: &str, created_at: OffsetDateTime) -> De
         created_at,
         last_seen_at: created_at,
         client_features: None,
+        // As a row reads that was written without a registration.
+        registered_here: false,
     }
 }

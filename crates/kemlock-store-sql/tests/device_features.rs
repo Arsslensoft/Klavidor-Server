@@ -46,6 +46,7 @@ async fn all_on_opaque2(store: &SqlStore, user: UserId, seen_since: OffsetDateTi
 async fn devices(store: &SqlStore) {
     let owner = account(store).await;
     let mut phone = device(owner, "Phone", T0);
+    phone.registered_here = true;
     DeviceRepo::register(store, &phone).await.expect("register");
     assert_eq!(kept(store, phone.id).await.client_features, None);
     assert!(!all_on_opaque2(store, owner, T0).await);
@@ -113,6 +114,32 @@ async fn devices(store: &SqlStore) {
     assert!(!all_on_opaque2(store, owner, T0).await);
 }
 
+/// What another server's record of an account brings: a device made long ago, never seen here,
+/// which may be in daily use there.
+async fn a_copied_device(store: &SqlStore) {
+    let owner = account(store).await;
+    let now = T0 + Duration::days(100);
+    let since = now - Device::FEATURE_WINDOW;
+    let mut phone = device(owner, "Phone", now);
+    phone.client_features = names(&["opaque2"]);
+    DeviceRepo::register(store, &phone).await.expect("register");
+    let copied = device(owner, "Laptop", T0);
+    DeviceRepo::upsert(store, &copied).await.expect("upsert");
+    assert!(!all_on_opaque2(store, owner, since).await);
+
+    // It refreshes here, and says what it supports.
+    assert!(
+        DeviceRepo::touch_seen(store, copied.id, "thumbprint", now)
+            .await
+            .expect("seen")
+    );
+    assert!(!all_on_opaque2(store, owner, since).await);
+    DeviceRepo::set_client_features(store, copied.id, "thumbprint", Some(&["opaque2".to_owned()]))
+        .await
+        .expect("written");
+    assert!(all_on_opaque2(store, owner, since).await);
+}
+
 async fn approval_requests(store: &SqlStore) {
     let owner = account(store).await;
     for features in [None, names(&[]), names(&["opaque2", "passkey-mldsa"])] {
@@ -149,6 +176,7 @@ async fn approval_requests(store: &SqlStore) {
 
 async fn run_all(store: &SqlStore) {
     devices(store).await;
+    a_copied_device(store).await;
     approval_requests(store).await;
 }
 

@@ -60,6 +60,7 @@ fn kind_from(s: &str) -> Result<DeviceKind, StoreError> {
 
 impl Model {
     pub(crate) fn into_domain(self) -> Result<Device, StoreError> {
+        let registered_here = self.registered_jkt.is_some();
         Ok(Device {
             id: DeviceId(self.id),
             user: UserId(self.user_id),
@@ -72,6 +73,7 @@ impl Model {
                 .client_features
                 .as_deref()
                 .map(Device::features_of_text),
+            registered_here,
         })
     }
 }
@@ -142,6 +144,7 @@ mod tests {
         assert_eq!(device.user, user);
         assert_eq!(device.kind, DeviceKind::KemlockAndroid);
         assert!(device.supports("opaque2") && device.supports("passkey-mldsa"));
+        assert!(!device.registered_here);
         assert_eq!(active(&device).kind, Set("kemlock-android".to_owned()));
     }
 }
