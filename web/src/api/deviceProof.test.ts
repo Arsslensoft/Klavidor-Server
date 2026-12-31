@@ -204,6 +204,8 @@ describe('a renewal and the second key', () => {
     expect(t.tokens()).toEqual(session);
     expect(t.onSessionEnded).not.toHaveBeenCalled();
     expect(t.onDeviceProof).toHaveBeenLastCalledWith('refused');
+    // A renewal keeps the pair: only a sign-in that is refused drops it.
+    expect(t.device.retire).not.toHaveBeenCalled();
   });
 
   it('ends the session and drops the key after a mismatch', async () => {
@@ -257,6 +259,19 @@ describe('a sign-in and the second key', () => {
     } as never);
     expect(t.device.sign.mock.calls[0]?.[4]).toEqual({ purpose: 1, subject: decodeB64('AAAA') });
     expect(tokensFromResponse(answer.tokens!, 0).secondKey).toBe('first');
+  });
+
+  it('drops a key refused twice, so that the next try makes a new one', async () => {
+    const t = setup(
+      [listed(), problem(401, 'device-proof-invalid'), problem(401, 'device-proof-invalid')],
+      [signedAs('bad'), signedAs('bad')],
+      null,
+    );
+    await expect(t.api.twoFactor({ challenge: 'AAAA', method: 'totp', code: '1' } as never)).rejects.toMatchObject({
+      slug: 'device-proof-invalid',
+    });
+    expect(t.device.retire).toHaveBeenCalledExactlyOnceWith('bad');
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
   });
 
   it('goes without a proof when there is no key to sign with', async () => {

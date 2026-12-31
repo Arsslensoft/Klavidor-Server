@@ -371,4 +371,17 @@ describe('the second device key', () => {
     expect(memory.record).toBeUndefined();
     expect(await dpop.thumbprint()).not.toBe(second);
   });
+
+  it('is dropped at a sign-in when its seed is not the one of the stored public key', async () => {
+    const memory = memoryStore();
+    const dpop = createDpop({ store: memory.store, wasm: fakeWasm().wasm });
+    await dpop.thumbprint();
+    await dpop.forSignIn();
+    const stored = memory.record!.second!;
+    const publicKey = stored.publicKey.slice();
+    publicKey[100] = 1;
+    memory.record = { ...memory.record!, second: { ...stored, publicKey } };
+    await dpop.forSignIn();
+    expect(memory.record).toBeUndefined();
+  });
 });

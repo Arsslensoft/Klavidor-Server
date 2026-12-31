@@ -354,8 +354,10 @@ export function createApi(deps: ApiDeps) {
         proving.signedAgain = true;
         return true;
       }
-      // During a sign-in the screen that made the request says so.
-      if (purpose !== 1) deps.onDeviceProof?.('refused');
+      // During a sign-in the screen that made the request says so, and the pair that signed goes: a
+      // sign-in would keep it, and the next try would be refused the same way.
+      if (purpose === 1) await deps.device.retire(proving.sent).catch(() => undefined);
+      else deps.onDeviceProof?.('refused');
     } else if (slug === 'device-proof-mismatch' && proving.sent !== undefined && purpose !== 1) {
       // Another sign-in's tokens are here by now: they are not ended over this one's key.
       if (deps.tokens.get() === held) await keyLost(proving.sent);

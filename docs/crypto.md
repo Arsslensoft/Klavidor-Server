@@ -4585,7 +4585,7 @@ refused, and renewing it would not help.
 | `401 use-dpop-nonce` | the DPoP proof has no current nonce | nothing | makes a new DPoP proof with the nonce **and signs the second one again over it**, once |
 | `400 invalid-request` | a server that doesn't know the member, or a malformed one | nothing | if it had sent `deviceProof`: reads `/config` again and sends the request once more without it |
 | `401 device-proof-required` | the device has a hash and no proof came | nothing: the session goes on and the token stays good | if it had sent none: reads `/config` again and sends the request once more with one. If its key is gone: asks the person to sign in |
-| `401 device-proof-invalid` (Decided here, 11) | the signature doesn't verify: another purpose, subject, DPoP proof or key made it | nothing | makes both again, once. Then keeps the session, says that the server refused the request, and offers to sign in again. During a sign-in: reports the error |
+| `401 device-proof-invalid` (Decided here, 11) | the signature doesn't verify: another purpose, subject, DPoP proof or key made it | nothing | makes both again, once. Then keeps the session, says that the server refused the request, and offers to sign in again. During a sign-in: reports the error, and the web vault deletes the pair that signed (Decided here, 19), so that the next try makes both keys new |
 | `401 device-proof-mismatch` | a valid proof by another key than the stored one | purposes 2 and 4: the session's refresh tokens are deleted. Purpose 3: nothing | reads its store once more: if another tab has other tokens there, it goes on with those. Else, for purposes 2 and 4, it asks the person to sign in, with both keys new. For purpose 3 it keeps both keys and doesn't use that replica now |
 | no answer, or a 5xx | | not known | purpose 2: sends the same refresh token again, with a new DPoP proof and signature. Others: as that route does today |
 
@@ -4639,7 +4639,7 @@ refused, and renewing it would not help.
 | --- | --- | --- |
 | Phone app | Every sign-in makes a new one under the vault's one tag (`dpop.<vault>`) and replaces the old | Nothing in when: the sign-in makes the second key too. The hardware keeps them as two entries, so the one record is the session's key reference, which names both and is saved with the session. A sign-in cut short between the two starts over. As today, a sign-in that is begun and abandoned ends the session before it, whose key is gone |
 | Extension | Every sign-in makes a new one under the spare one of two tags. The other goes once the sign-in is done, so an abandoned sign-in leaves the session as it was | Nothing in when: both keys are in the one record under the tag |
-| Web vault | One for the browser, shared by every account and tab, and kept from sign-in to sign-in. Each tab's worker also holds it in memory | A sign-in uses the pair it finds. Only a lost second key or a mismatch replaces the pair, as below |
+| Web vault | One for the browser, shared by every account and tab, and kept from sign-in to sign-in. Each tab's worker also holds it in memory | A sign-in uses the pair it finds. Only a lost second key, a mismatch or a sign-in refused over the signature replaces the pair, as below |
 | Agent runner | Made at pairing | A new pairing makes both, and writes the second key's file before the state file |
 
 In the web vault the pair and the second key are one IndexedDB record, which keeps its name (`dpop`)
@@ -4659,7 +4659,11 @@ at the transaction's `complete`. With several tabs:
   deletes nothing. The unconditional `reset()` is not used for this. If another tab has made a new
   pair already, that one stays. The next use makes a pair with both keys and saves it with `add`.
 - Every sign-in first drops the pair its worker holds in memory and reads the record again, then uses
-  that pair for all its steps. Else it could bind its tokens to a pair that is no longer stored.
+  that pair for all its steps. Else it could bind its tokens to a pair that is no longer stored. A
+  seed that opens but is not that of the stored public key counts as one that can't be read.
+- A sign-in answered `device-proof-invalid` a second time deletes the pair that signed, in the same
+  way. A sign-in keeps every pair it can read, so the next try would else sign with the same key and
+  be refused again. A renewal or an approval refused so keeps the pair.
 - Other tabs of this account on the same device end at once. A tab of another account goes on with
   the old pair in memory until it is loaded again; its refresh is then `session-ended`. Each signs
   in with the pair that is there. That answer never makes the keys new, so two tabs can't take turns
