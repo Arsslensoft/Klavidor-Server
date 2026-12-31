@@ -857,6 +857,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_backup_to_a_saved_age1_recipient_still_runs() {
+        let recipient = age::x25519::Identity::generate().to_public().to_string();
+        assert!(older_key_warning(&recipient).is_some());
+        assert!(older_key_warning("klavidor1-backup-AAAA").is_none());
+        let (folder, config) = migrating(&[], Some(&recipient)).await;
+        let now = time::macros::datetime!(2026-12-22 03:00 UTC);
+        back_up_before_migration(&config, 1, now)
+            .await
+            .expect("written");
+        assert_eq!(
+            archives(folder.path()),
+            [kemlock_backup::archive_name(Kind::PreMigration, now)]
+        );
+    }
+
+    #[tokio::test]
     async fn a_restart_loop_keeps_two_archives_of_one_state_before_a_migration() {
         let recipient = age::x25519::Identity::generate().to_public().to_string();
         let (folder, config) = migrating(&[], Some(&recipient)).await;

@@ -1307,6 +1307,134 @@ mod tests {
         );
     }
 
+    const AGE: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+
+    #[derive(Default)]
+    struct Mem(std::sync::Mutex<BTreeMap<String, String>>);
+
+    impl SettingsRepo for Mem {
+        async fn settings_with_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<(String, String)>, crate::ports::StoreError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect())
+        }
+
+        async fn put_setting(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> Result<(), crate::ports::StoreError> {
+            self.0
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        async fn delete_setting(&self, key: &str) -> Result<(), crate::ports::StoreError> {
+            self.0.lock().expect("lock").remove(key);
+            Ok(())
+        }
+    }
+
+    /// No setting of these tests is a secret.
+    struct NoSeal;
+
+    impl SecretSeal for NoSeal {
+        fn seal(&self, _purpose: &str, value: &[u8]) -> Vec<u8> {
+            value.to_vec()
+        }
+
+        fn open(
+            &self,
+            _purpose: &str,
+            sealed: &[u8],
+        ) -> Result<crate::ports::Zeroizing<Vec<u8>>, crate::ports::CryptoError> {
+            Ok(crate::ports::Zeroizing::new(sealed.to_vec()))
+        }
+    }
+
+    async fn store(saved_recipient: Option<&str>) -> Settings<Mem, NoSeal, NoEnv> {
+        let repo = Mem::default();
+        if let Some(recipient) = saved_recipient {
+            repo.put_setting("setting.backup_recipient", recipient)
+                .await
+                .expect("saved");
+        }
+        Settings {
+            repo,
+            seal: NoSeal,
+            env: NoEnv,
+        }
+    }
+
+    fn set(changes: &[(&str, &str)]) -> BTreeMap<String, Change> {
+        changes
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Change::Set((*value).to_owned())))
+            .collect()
+    }
+
+    async fn recipient(settings: &Settings<Mem, NoSeal, NoEnv>) -> Option<String> {
+        settings.get("backup_recipient").await.expect("read")
+    }
+
+    #[tokio::test]
+    async fn a_new_age1_recipient_is_refused() {
+        let other = format!("age1{}", "q".repeat(58));
+        for saved in [None, Some(other.as_str())] {
+            let settings = store(saved).await;
+            let refused = settings
+                .apply(&set(&[("backup_keep", "7"), ("backup_recipient", AGE)]))
+                .await
+                .expect_err("refused");
+            assert!(
+                refused.to_string().contains("klavidor1-backup-"),
+                "{refused}"
+            );
+            assert_eq!(recipient(&settings).await.as_deref(), saved);
+            // All or none: the other change isn't saved either.
+            assert_eq!(
+                settings.get("backup_keep").await.expect("read").as_deref(),
+                Some("30")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_age1_recipient_stays_when_other_settings_change() {
+        let settings = store(Some(AGE)).await;
+        settings
+            .apply(&set(&[("backup_keep", "7")]))
+            .await
+            .expect("saved");
+        // A save that sends the saved key again changes nothing about it.
+        settings
+            .apply(&set(&[("backup_keep", "14"), ("backup_recipient", AGE)]))
+            .await
+            .expect("saved");
+        assert_eq!(recipient(&settings).await.as_deref(), Some(AGE));
+    }
+
+    #[tokio::test]
+    async fn a_klavidor_key_is_accepted() {
+        let settings = store(Some(AGE)).await;
+        let key = format!("klavidor1-backup-{}", crate::b64url::encode(&[7u8; 1600]));
+        settings
+            .apply(&set(&[("backup_recipient", &key)]))
+            .await
+            .expect("saved");
+        assert_eq!(recipient(&settings).await, Some(key));
+    }
+
     #[test]
     fn control_characters_are_refused() {
         assert!(validate(def("smtp_host"), "mail\n.example.org").is_err());

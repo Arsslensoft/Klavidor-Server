@@ -136,6 +136,16 @@ describe('SettingsView', () => {
     expect(screen.getByLabelText('SMTP security')).toBeDisabled();
   });
 
+  it('says that an age key for backups is worth replacing, and nothing of a Klavidor key', () => {
+    const key = (value: string) => setting({ key: 'backup_recipient', group: 'backups', kind: 'text', maxLength: 2200, value });
+    const words = 'Your backups use an older kind of key. Make a new one so copies stay private for longer.';
+    const current = renderWithIntl(<SettingsView settings={[key(`klavidor1-backup-${'A'.repeat(2134)}`)]} onSave={vi.fn()} />);
+    expect(screen.queryByText(words)).not.toBeInTheDocument();
+    current.unmount();
+    view({ settings: [key('age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p')] });
+    expect(screen.getByText(words)).toBeInTheDocument();
+  });
+
   it('words the web vault switch', () => {
     view({ settings: [setting({ key: 'allow_web_vault', group: 'security', kind: 'bool', value: 'true' })] });
     expect(screen.getByText('Allow the web vault')).toBeInTheDocument();
