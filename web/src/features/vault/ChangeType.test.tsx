@@ -166,7 +166,7 @@ describe('Change type', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(
-      await screen.findByText('The item changed meanwhile, so nothing was saved. The form is filled from it again: check it and save.'),
+      await screen.findByText('This item changed in the meantime. Check the form again: it now holds the newest version.'),
     ).toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: 'Save' }));
     await waitFor(() => expect(state.convert).toHaveBeenCalledTimes(2));
