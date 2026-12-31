@@ -4161,10 +4161,20 @@ beside the anchors; the apps sync it with their anchors.
 `server.key` is 32 random bytes in `data/server.key` (mode 0600), an environment variable or a
 mounted secret. Secrets the server must read are sealed as
 `u8(1) ‖ AES-256-GCM(HKDF(server.key, info = "kemlock/v1/server-seal" ‖ lp(purpose)), nonce, value,
-aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"token-signing-key"`,
-`"smtp-password"`.
+aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"smtp-password"`.
 
-One key is derived from `server.key` and stored nowhere, so every replica has the same: the one that
+**Access tokens** are compact JWS that only this server checks, so they carry a MAC and no
+signature. The protected header is exactly `{"alg":"HS512","typ":"at+jwt"}`, and the tag is
+HMAC-SHA-512 over `base64url(header) ‖ "." ‖ base64url(claims)` under
+`HKDF-SHA-512(ikm = server.key, no salt, info = "kemlock/v1/access-token-mac")`, 64 bytes. The key
+is stored nowhere, so every replica has the same, and a new `server.key` ends every access token.
+A release before this one signed them with Ed25519 (`alg: EdDSA`), under a key kept sealed in
+`token-signing-key.sealed` (purpose `"token-signing-key"`): the file stays for one release, unread,
+so that the server can be rolled back, and a key rotation still moves it. A token from before the
+change gets `401` with `error="invalid_token"`, and the client renews its session with its refresh
+token.
+
+Another key derived from `server.key` and stored nowhere is the one that
 signs what the **connector page** (`/kem/v1/webauthn`, where the extension and the app run a passkey
 ceremony) may make a credential from. It is a P-256 key whose private scalar is
 `HMAC-SHA-256(server.key, "kemlock/v1/connector-signing-key")`, hashed with SHA-256 again while it

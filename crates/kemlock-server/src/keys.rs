@@ -4,16 +4,17 @@
 //! start with mode 0600 on Unix, or given by `KEMLOCK_SERVER_KEY_FILE` (a file, such as a mounted
 //! secret) or `KEMLOCK_SERVER_KEY` (64 hex characters or 43 base64url characters), so that it can
 //! live apart from the data. The sealed files have a copy
-//! in the database (`shared_keys`), so replicas agree on them. Two secrets the API needs
-//! are kept sealed under it in files, because the store has no settings API yet: the OPAQUE
-//! server setup (`opaque-setup.sealed`, purpose `"opaque-setup"`) and the access-token signing
-//! key (`token-signing-key.sealed`, purpose `"token-signing-key"`). Losing `server.key` loses
-//! them, which signs everyone out and needs every OPAQUE account to register again, so the key is
-//! never part of a backup and setup tells the admin to keep it apart.
+//! in the database (`shared_keys`), so replicas agree on them. The secrets the API needs that
+//! can't be derived from it are kept sealed under it in files, because the store has no settings
+//! API yet, among them the OPAQUE server setup (`opaque-setup.sealed`, purpose
+//! `"opaque-setup"`). The key of access tokens is derived from it and stored nowhere
+//! ([`access_token_key`]). Losing `server.key` loses the sealed files, which signs everyone out
+//! and needs every OPAQUE account to register again, so the key is never part of a backup and
+//! setup tells the admin to keep it apart.
 
 use kemlock_app::b64url;
 use kemlock_app::ports::Zeroizing;
-use kemlock_crypto::ed25519::SigningKey;
+use kemlock_crypto::hash;
 use kemlock_crypto::opaque::OpaqueServer;
 use kemlock_crypto::seal::{ServerSeal, generate_server_key};
 use std::io::{self, Write};
@@ -27,7 +28,8 @@ pub const OPAQUE_SETUP_FILE: &str = "opaque-setup.sealed";
 pub const OPAQUE2_SETUP_FILE: &str = "opaque2-setup.sealed";
 /// The sealed `opaque2` `sig2` server identity signing key's file name.
 pub const OPAQUE2_SIGNING_KEY_FILE: &str = "opaque2-signing-key.sealed";
-/// The sealed token signing key's file name.
+/// The sealed Ed25519 key an earlier release signed access tokens with. Nothing reads it: it is
+/// kept for one release, so that a server can be rolled back, and a key rotation still moves it.
 pub const SIGNING_KEY_FILE: &str = "token-signing-key.sealed";
 /// `SecretSeal` purpose of the OPAQUE setup.
 pub const PURPOSE_OPAQUE_SETUP: &str = "opaque-setup";
@@ -35,7 +37,7 @@ pub const PURPOSE_OPAQUE_SETUP: &str = "opaque-setup";
 pub const PURPOSE_OPAQUE2_SETUP: &str = "opaque2-setup";
 /// `SecretSeal` purpose of the `opaque2` `sig2` server identity key.
 pub const PURPOSE_OPAQUE2_SIGNING_KEY: &str = "opaque2-signing-key";
-/// `SecretSeal` purpose of the token signing key.
+/// `SecretSeal` purpose of [`SIGNING_KEY_FILE`].
 pub const PURPOSE_SIGNING_KEY: &str = "token-signing-key";
 
 #[derive(Debug, thiserror::Error)]
@@ -280,19 +282,18 @@ pub fn load_opaque2_signing_key(
     Ok(Sig2Key::from_bytes(&raw))
 }
 
-/// The access-token signing key, made at first start.
-pub fn load_signing_key(data: &Path, seal: &ServerSeal) -> Result<SigningKey, KeyError> {
-    let bytes = load_or_create_sealed(
-        &data.join(SIGNING_KEY_FILE),
-        seal,
-        PURPOSE_SIGNING_KEY,
-        || SigningKey::generate().seed().to_vec(),
-    )?;
-    let seed = Zeroizing::new(
-        <[u8; 32]>::try_from(bytes.as_slice())
-            .map_err(|_| KeyError::Invalid("the sealed signing key is malformed".to_owned()))?,
-    );
-    Ok(SigningKey::from_seed(&seed))
+/// The HMAC-SHA-512 key of access tokens: HKDF-SHA-512 of `server.key`, so that every replica has
+/// the same one and there is nothing to store.
+pub fn access_token_key(server_key: &[u8; 32]) -> Zeroizing<[u8; 64]> {
+    let mut key = Zeroizing::new([0u8; 64]);
+    hash::hkdf_sha512(
+        server_key,
+        None,
+        b"kemlock/v1/access-token-mac",
+        key.as_mut_slice(),
+    )
+    .expect("HKDF gives 64 bytes");
+    key
 }
 
 /// The files of the token key an earlier release kept in the data folder. Nothing reads them now.
@@ -497,15 +498,22 @@ mod tests {
     }
 
     #[test]
-    fn the_opaque_setup_and_signing_key_survive_a_restart() {
+    fn the_access_token_key_is_derived_from_the_server_key() {
+        // HKDF-SHA-512 of 32 bytes of 0x07, no salt, computed apart from this code.
+        let expected = "a87a0c1b4a8441d959ce64c88bc5251138a4b0b8a5f9e3eedaf34f3beaec0240\
+                        9a73883e154997712e8974110a1e3fd334d9af9c44f4edf475e802ef39ba14f6";
+        let key = access_token_key(&[7u8; 32]);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, expected);
+        assert_ne!(*access_token_key(&[8u8; 32]), *key);
+    }
+
+    #[test]
+    fn the_opaque_setup_survives_a_restart() {
         let dir = TempDir::new("setup");
         let seal = ServerSeal::new(&[3u8; 32]);
         let first = load_opaque_server(&dir.0, &seal).expect("made");
         let again = load_opaque_server(&dir.0, &seal).expect("reloaded");
         assert_eq!(first.to_bytes(), again.to_bytes());
-
-        let key = load_signing_key(&dir.0, &seal).expect("made");
-        let key_again = load_signing_key(&dir.0, &seal).expect("reloaded");
-        assert_eq!(key.public_key(), key_again.public_key());
     }
 }

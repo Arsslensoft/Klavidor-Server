@@ -8,8 +8,10 @@ use kemlock_backup::{
     AgeIdentity, ArchiveSpec, BackupSettings, DestinationConfig, Kind, Schedule, archive_name,
     parse_identity, write_archive,
 };
+use kemlock_crypto::seal::ServerSeal;
 use kemlock_domain::{Email, KdfParams, Role, User, UserId};
 use kemlock_server::backups::{layout, run_backup};
+use kemlock_server::keys;
 use kemlock_server::restore::{RestoreOptions, restore, restore_check};
 use kemlock_server::{Config, build};
 use kemlock_store_sql::{SnapshotTable, SqlStore};
@@ -76,6 +78,17 @@ async fn fixture_with(authenticated: bool) -> Fixture {
     let built = build(&config).await.expect("the server is built");
     let ada = account("ada@example.org");
     UserRepo::insert(&built.store, &ada).await.expect("account");
+    // The token signing key an upgraded server still has in its data folder: nothing reads it, and
+    // backups and restores still carry it, for a rollback.
+    let server_key = std::fs::read(data.join(keys::SERVER_KEY_FILE)).expect("the server key");
+    let seal = ServerSeal::new(&<[u8; 32]>::try_from(server_key).expect("32 bytes"));
+    keys::load_or_create_sealed(
+        &data.join(keys::SIGNING_KEY_FILE),
+        &seal,
+        keys::PURPOSE_SIGNING_KEY,
+        || vec![1; 32],
+    )
+    .expect("the old signing key");
 
     let identity = AgeIdentity::generate();
     let identity_file = root.path().join("identity.txt");

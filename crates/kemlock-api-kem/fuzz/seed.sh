@@ -19,6 +19,6 @@ printf '{"since":"AQAA"}' | seed sync_batch query-v1
 printf '\000eyJhbGciOiJFZERTQSJ9.e30.AAAA' | seed dpop raw
 printf '\001{}\n{"jti":"proof-2","htm":"GET"}' | seed dpop overlay
 printf '\001{"typ":"dpop+jwt"}\n{"iat":1800000100}' | seed dpop overlay-iat
-printf '\000eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCJ9.e30.AAAA' | seed jws raw
+printf '\000eyJhbGciOiJIUzUxMiIsInR5cCI6ImF0K2p3dCJ9.e30.AAAA' | seed jws raw
 printf '\001{"exp":1800000000}' | seed jws overlay-expired
 printf '\001{"adm":true,"cnf":{"jkt":"x"}}' | seed jws overlay-admin
