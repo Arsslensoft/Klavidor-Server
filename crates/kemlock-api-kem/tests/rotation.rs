@@ -21,21 +21,24 @@ use common::fakes::profile::FakeProfile;
 use common::{
     App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, on_opaque2, opaque2_public,
     opaque2_reauth, register_and_sign_in, register_and_sign_in_with, sign_in_reply, test_device,
-    unb64,
+    totp_now, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{
     RotationApiDoc, profile_router, rotation_router, space_chain_router, spaces_router,
 };
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
-use kemlock_app::ports::{DeviceRepo, KeyWriteMarks, StoreError, UserRepo};
+use kemlock_app::ports::{
+    Clock, DeviceRepo, KeyWriteMarks, SecretSeal, StoreError, TwoFactor, TwoFactorMethod,
+    TwoFactorRepo, UserRepo,
+};
 use kemlock_app::rotation::{
     Holdings, Install, Installed, PreviousKeys, ResetGrant, RotationError, RotationStore,
     StagedItem, check_install,
 };
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::unlock::{EmergencyState, GrantId};
-use kemlock_domain::{DeviceId, ItemId, KdfParams, Owner, PasskeyId, Revision, UserId};
+use kemlock_domain::{DeviceId, ItemId, KdfParams, Owner, PasskeyId, Revision, User, UserId};
 use serde_json::{Value, json};
 use space_fakes::FakeSpaces;
 use std::net::SocketAddr;
@@ -131,6 +134,11 @@ impl RotationStore for FakeRotation {
     async fn install(&self, install: Install) -> Result<Installed, RotationError> {
         let holdings = self.held();
         check_install(&install, &holdings, &[])?;
+        // Conditional on the row as it was read, as the store's write is.
+        let row = |user: &User| (user.updated_at, user.security_stamp, user.key_version);
+        if self.users.user(install.before.id).as_ref().map(row) != Some(row(&install.before)) {
+            return Err(RotationError::AccountChanged);
+        }
         UserRepo::update(&self.users, &install.after).await?;
         // Kept only for an account in a space, whose rekey needs them.
         *self.kept.lock().expect("lock") = (holdings.spaces > 0).then(|| PreviousKeys {
@@ -1455,4 +1463,65 @@ async fn a_staged_item_cannot_grow_past_what_an_edit_could() {
         .await;
     assert_eq!(refused.problem(), "storage-limit-exceeded");
     assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
+}
+
+/// Installs new keys for an account with an authenticator app while `change` is written right
+/// after the password and the code are spent. The install must be refused and write nothing.
+async fn an_install_around(change: impl FnOnce(&mut User) + Send + 'static) {
+    const TOTP_SECRET: &[u8] = b"12345678901234567890";
+    let rig = rig();
+    let sam = rig.person().await;
+    let mut body = sam.install_body().await;
+    rig.app
+        .store
+        .put(&TwoFactor {
+            user: sam.id,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: rig
+                .app
+                .crypto
+                .seal(kemlock_app::sealed::PURPOSE_TOTP, TOTP_SECRET),
+            enabled: true,
+            created_at: rig.app.clock.now(),
+        })
+        .await
+        .expect("the second step is stored");
+    body["proof"] = json!(totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+    let written = Arc::new(Mutex::new(None));
+    let (store, id, seen) = (rig.app.store.clone(), sam.id, written.clone());
+    rig.app.store.after_totp_step(move || {
+        let mut user = store.user(id).expect("user");
+        change(&mut user);
+        user.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("lock") = Some(user.clone());
+        store.put_user(user);
+    });
+
+    let reply = sam
+        .call("POST", "/kem/v1/account/rotation", Some(body))
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert_eq!(reply.problem(), "account-changed");
+    let written = written.lock().expect("lock").take().expect("the change ran");
+    assert_eq!(rig.app.store.user(sam.id), Some(written));
+    assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
+}
+
+#[tokio::test]
+async fn an_install_is_refused_when_a_move_of_the_sign_in_lands_inside_it() {
+    an_install_around(|user| {
+        user.opaque_record = Some(vec![0x61; 1854]);
+        user.wrapped_root_key = vec![0x62; 92];
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_install_is_refused_when_a_password_change_lands_inside_it() {
+    an_install_around(|user| {
+        user.opaque_record = Some(vec![0x63; 192]);
+        user.wrapped_root_key = vec![0x64; 92];
+        user.security_stamp = Uuid::new_v4();
+    })
+    .await;
 }
