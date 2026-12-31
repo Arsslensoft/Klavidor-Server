@@ -21,6 +21,16 @@ pub trait ProfileRepo: Send + Sync {
         change: &EmailChange,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// [`put_email_change`](Self::put_email_change), only while the account still has the
+    /// password record, wrapped root key, key version and security stamp of `before`, compared in
+    /// one transaction with the account locked; `false` when it doesn't. A request keeps a record
+    /// and a wrap made for the account as it was, which its link must not put back.
+    fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// The account's pending change, whether its link has run out or not.
     fn email_change_of(
         &self,

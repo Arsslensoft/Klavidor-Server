@@ -5,6 +5,7 @@ use super::items::{lock_meta, mark_signed_only, unsigned_live_in};
 use crate::column_seal::{Column as Sealed, Columns, is_unopened};
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
+use crate::owner_lock::lock_account_row;
 use crate::repo::users::release_address;
 use crate::store::SqlStore;
 use crate::tables::federation::vault_federation;
@@ -24,6 +25,44 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
     TransactionTrait,
 };
+
+/// Stores the account's pending change of address, in place of the one it had.
+async fn upsert_change<C: ConnectionTrait>(
+    db: &C,
+    columns: &Columns,
+    change: &EmailChange,
+) -> Result<(), StoreError> {
+    let conflict = OnConflict::column(email_changes::Column::UserId)
+        .update_columns([
+            email_changes::Column::Email,
+            email_changes::Column::TokenHash,
+            email_changes::Column::OpaqueRecord,
+            email_changes::Column::KdfMemoryKib,
+            email_changes::Column::KdfIterations,
+            email_changes::Column::KdfParallelism,
+            email_changes::Column::KdfSalt,
+            email_changes::Column::WrappedRootKey,
+            email_changes::Column::KeyVersion,
+            email_changes::Column::OpaqueEpoch,
+            email_changes::Column::AuthProtocolVersion,
+            email_changes::Column::SecretKeyVersion,
+            email_changes::Column::SealedSecretKey,
+            email_changes::Column::RequestedAt,
+            email_changes::Column::ExpiresAt,
+        ])
+        .to_owned();
+    let written = email_changes::Entity::insert(email_changes::active(change, columns)?)
+        .on_conflict(conflict)
+        .exec(db)
+        .await;
+    match written {
+        Ok(_) => Ok(()),
+        // MySQL counts a replaced row with identical values as zero rows affected.
+        Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
+        Err(err) if is_unique_violation(&err) => Err(StoreError::Duplicate),
+        Err(err) => Err(map_db(err)),
+    }
+}
 
 /// Commits only when the write happened (`Ok(true)`); anything else, a write that did not apply
 /// included, rolls everything back, and the outcome is handed on.
@@ -240,36 +279,32 @@ impl ProfileRepo for SqlStore {
 
     /// An upsert on the account: a new ask replaces the one before, whose link stops working.
     async fn put_email_change(&self, change: &EmailChange) -> Result<(), StoreError> {
-        let conflict = OnConflict::column(email_changes::Column::UserId)
-            .update_columns([
-                email_changes::Column::Email,
-                email_changes::Column::TokenHash,
-                email_changes::Column::OpaqueRecord,
-                email_changes::Column::KdfMemoryKib,
-                email_changes::Column::KdfIterations,
-                email_changes::Column::KdfParallelism,
-                email_changes::Column::KdfSalt,
-                email_changes::Column::WrappedRootKey,
-                email_changes::Column::KeyVersion,
-                email_changes::Column::OpaqueEpoch,
-                email_changes::Column::AuthProtocolVersion,
-                email_changes::Column::SecretKeyVersion,
-                email_changes::Column::SealedSecretKey,
-                email_changes::Column::RequestedAt,
-                email_changes::Column::ExpiresAt,
-            ])
-            .to_owned();
-        let written = email_changes::Entity::insert(email_changes::active(change, self.columns())?)
-            .on_conflict(conflict)
-            .exec(self.writer())
-            .await;
-        match written {
-            Ok(_) => Ok(()),
-            // MySQL counts a replaced row with identical values as zero rows affected.
-            Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
-            Err(err) if is_unique_violation(&err) => Err(StoreError::Duplicate),
-            Err(err) => Err(map_db(err)),
+        upsert_change(self.writer(), self.columns(), change).await
+    }
+
+    async fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> Result<bool, StoreError> {
+        // The lock waits for a password change or a rotation that is under way, which by now has
+        // dropped the pending changes, and holds off the next one until this change is stored for
+        // it to drop. An early return drops the transaction, which rolls it back.
+        let txn = self.writer().begin().await.store()?;
+        let Some(row) = lock_account_row(&txn, before.id).await? else {
+            return Ok(false);
+        };
+        let held = row.into_domain(self.columns())?;
+        if held.opaque_record != before.opaque_record
+            || held.wrapped_root_key != before.wrapped_root_key
+            || held.key_version != before.key_version
+            || held.security_stamp != before.security_stamp
+        {
+            return Ok(false);
         }
+        upsert_change(&txn, self.columns(), change).await?;
+        txn.commit().await.store()?;
+        Ok(true)
     }
 
     async fn email_change_of(&self, user: UserId) -> Result<Option<EmailChange>, StoreError> {

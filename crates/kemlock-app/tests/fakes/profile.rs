@@ -88,6 +88,27 @@ impl ProfileRepo for FakeProfile {
         Ok(())
     }
 
+    async fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> Result<bool, StoreError> {
+        let credentials = |user: &User| {
+            (
+                user.opaque_record.clone(),
+                user.wrapped_root_key.clone(),
+                user.key_version,
+                user.security_stamp,
+            )
+        };
+        let held = UserRepo::by_id(&self.store, before.id).await?;
+        if held.as_ref().map(credentials) != Some(credentials(before)) {
+            return Ok(false);
+        }
+        self.put_email_change(change).await?;
+        Ok(true)
+    }
+
     async fn email_change_of(&self, user: UserId) -> Result<Option<EmailChange>, StoreError> {
         Ok(self.pending(user))
     }
