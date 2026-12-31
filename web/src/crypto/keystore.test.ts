@@ -1,6 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { indexedDbTabKeyStore, purgeTabKeys, tabKeyFresh, touchTabKey } from './keystore';
+import {
+  type DeviceKeys,
+  type SecondKey,
+  indexedDbKeyStore,
+  indexedDbTabKeyStore,
+  purgeTabKeys,
+  tabKeyFresh,
+  touchTabKey,
+} from './keystore';
 
 interface Req {
   result?: unknown;
@@ -52,6 +60,8 @@ function fakeIndexedDb(): { factory: IDBFactory; data: Map<string, unknown> } {
                   request.onerror?.();
                   tx.error = error;
                   tx.onerror?.();
+                  // A request that failed and was not answered aborts its transaction.
+                  tx.onabort?.();
                 }
                 outstanding -= 1;
                 settle();
@@ -154,5 +164,51 @@ describe('deleting the keys of closed tabs at the start of a page load', () => {
     data.set('tab-wrap:damaged', 'not a record');
     await purgeTabKeys({ now: NOW, maxAgeMs: MAX, factory });
     expect(data.size).toBe(0);
+  });
+});
+
+describe('the DPoP record', () => {
+  const pair = (name: string) => ({ privateKey: `${name}-private`, publicKey: `${name}-public` }) as unknown as DeviceKeys;
+  const second = (byte: number): SecondKey => ({
+    publicKey: new Uint8Array(2592).fill(byte),
+    wrapKey: {} as CryptoKey,
+    iv: new Uint8Array(12),
+    sealed: new Uint8Array(48),
+  });
+
+  it('keeps the first pair saved', async () => {
+    const { factory, data } = fakeIndexedDb();
+    const store = indexedDbKeyStore(factory);
+    expect(await store.add(pair('first'))).toBe(true);
+    expect(await store.add(pair('later'))).toBe(false);
+    expect(data.get('dpop')).toEqual(pair('first'));
+  });
+
+  it('gives a pair a second key only while it has none, under its old names', async () => {
+    const { factory, data } = fakeIndexedDb();
+    const store = indexedDbKeyStore(factory);
+    await store.addSecond(second(1));
+    expect(data.has('dpop')).toBe(false);
+    await store.add(pair('p'));
+    await store.addSecond(second(1));
+    await store.addSecond(second(2));
+    expect(data.get('dpop')).toEqual({ ...pair('p'), second: second(1) });
+  });
+
+  it('retires the pair of the key named, or one with none that can be read', async () => {
+    const { factory, data } = fakeIndexedDb();
+    const store = indexedDbKeyStore(factory);
+    await store.add({ ...pair('p'), second: second(1) });
+    await store.retire(second(2).publicKey);
+    await store.retire();
+    expect(data.has('dpop')).toBe(true);
+    await store.retire(second(1).publicKey);
+    expect(data.has('dpop')).toBe(false);
+
+    for (const unreadable of [pair('none'), { ...pair('short'), second: { ...second(1), iv: new Uint8Array(1) } }]) {
+      data.set('dpop', unreadable);
+      await store.retire();
+      expect(data.has('dpop')).toBe(false);
+    }
   });
 });
