@@ -4200,8 +4200,8 @@ beside the anchors; the apps sync it with their anchors.
 
 ## Device proofs: DPoP and the second device key
 
-**Status: not built yet.** "The first proof" is what every server does today. The rest is the format
-that feature `device-proof-2` will have, and no server lists that feature so far.
+**Status: the server does this; no app does yet.** A client that sends no `deviceProof` is served as
+before, so its device holds no second key.
 
 Every token is bound to a key of the device it was given to, so a stolen token is of no use alone.
 That key is P-256 or Ed25519, and a quantum computer could work it out from any proof made with it.

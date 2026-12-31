@@ -416,8 +416,8 @@ in, so it stops receiving the changes of a vault whose writes are signed. A vaul
 only after **every server of its set is upgraded**. A server says in its descriptor that it reads
 writer signatures and ranks heads by revision (`x-kemlock-signed-writes1`) and that it reads the past
 bundles of a member account (`x-kemlock-past-bundles1`), and the admin console marks each paired
-server that doesn't ("Upgrade needed"). A third name, `x-kemlock-device-proof2`, will say that it reads
-the hash of a device's second key ("A device's second key", not built yet).
+server that doesn't ("Upgrade needed"). A third name, `x-kemlock-device-proof2`, says that it reads
+the hash of a device's second key ("A device's second key").
 The home leaves the past bundles out of a member account record
 while a server of the vault's set doesn't say so, and makes the record again, with them, when every
 server does: an older server would refuse the whole record for the unknown key. Nothing else is held
@@ -875,9 +875,8 @@ last go.
 
 **A device's second key.** A device may keep an ML-DSA-87 key beside its DPoP key, and the server
 stores its hash (docs/crypto.md, "Device proofs: DPoP and the second device key", whose words are
-used here). **This is not built yet**, like the feature `device-proof-2` it belongs to. The hash is
-part of the registration that a home copies to its replicas, in field 5 of each device of a
-`member-account` or `member-heir` payload, a byte string:
+used here). The hash is part of the registration that a home copies to its replicas, in field 5 of
+each device of a `member-account` or `member-heir` payload, a byte string:
 
 | Field 5 | Means |
 | --- | --- |
