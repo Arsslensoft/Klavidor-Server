@@ -32,6 +32,12 @@ async fn config_describes_the_server_and_setup() {
             .as_array()
             .is_some_and(|f| f.contains(&serde_json::json!("sends")))
     );
+    // The app asks the passkey page for the second seal only of a server that lists it.
+    assert!(
+        json["features"]
+            .as_array()
+            .is_some_and(|f| f.contains(&serde_json::json!("webauthn-seal-2")))
+    );
 }
 
 #[tokio::test]
