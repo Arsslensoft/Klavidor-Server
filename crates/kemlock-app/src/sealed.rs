@@ -776,4 +776,43 @@ mod tests {
         assert_eq!(encoded[0], 5);
         assert_eq!(Challenge::decode(&encoded), Some(deferred));
     }
+
+    #[test]
+    fn a_challenge_keeps_the_devices_features_and_older_ones_still_read() {
+        let approval = Approval {
+            device: DeviceId::random(),
+            signed_in_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        for (features, approval) in [
+            (Vec::new(), None),
+            (vec!["opaque2".to_owned()], None),
+            (
+                vec!["opaque2".to_owned(), "passkey-mldsa".to_owned()],
+                Some(approval),
+            ),
+        ] {
+            let mut c = Challenge {
+                expires_at: 5,
+                user: UserId::random(),
+                device: DeviceId::random(),
+                device_name: "Pixel".into(),
+                device_kind: DeviceKind::KemlockAndroid,
+                client_features: Some(features),
+                jkt: "abc".into(),
+                stamp: Uuid::from_u128(5),
+                via_sso: false,
+                sso: None,
+                approval,
+            };
+            let bytes = c.encode();
+            assert_eq!(bytes[0], CHALLENGE_WITH_FEATURES);
+            assert_eq!(Challenge::decode(&bytes).as_ref(), Some(&c));
+            assert_eq!(Challenge::decode(&bytes[..bytes.len() - 1]), None);
+            // As it was sealed before features were kept.
+            c.client_features = None;
+            let old = c.encode();
+            assert_ne!(old[0], CHALLENGE_WITH_FEATURES);
+            assert_eq!(Challenge::decode(&old), Some(c));
+        }
+    }
 }
