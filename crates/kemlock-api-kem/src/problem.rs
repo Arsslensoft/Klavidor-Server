@@ -228,6 +228,15 @@ impl From<AppError> for Problem {
                 "account-being-deleted",
                 "This account is being deleted",
             ),
+            AppError::HomeUnsettled => Problem::new(
+                StatusCode::CONFLICT,
+                "home-change-waiting",
+                "A change of a vault's home waits for a server admin",
+            )
+            .detail(
+                "another server asks to be the home of the account's vault, or of a space that goes \
+                 with it: a server admin settles that first, then the account can be deleted",
+            ),
             AppError::EmailNotConfirmed => Problem::new(
                 StatusCode::FORBIDDEN,
                 "email-not-confirmed",

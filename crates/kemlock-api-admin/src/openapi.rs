@@ -245,7 +245,7 @@ doc!(
         ),
         (
             status = 409,
-            description = "Your own account, the last admin, or the only owner of a space",
+            description = "Your own account, the last admin, or the only owner of a space; or another server asks to be the home of the account's vault, or of a space that goes with it, and a server admin has to settle that first (`home-change-waiting`)",
             body = ProblemDoc,
             content_type = "application/problem+json"
         ),

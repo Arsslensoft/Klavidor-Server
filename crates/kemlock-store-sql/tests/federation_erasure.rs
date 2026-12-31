@@ -13,7 +13,7 @@ use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::{
     DeviceRepo, ItemStore, RefreshToken, ServerInfo, StoreError, TokenRepo, UserRepo,
 };
-use kemlock_app::privacy::{AccountEraser, PrivacyLog};
+use kemlock_app::privacy::{AccountEraser, ErasedRows, PrivacyLog};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::sends::SendRepo;
@@ -2879,6 +2879,100 @@ async fn a_space_is_not_deleted_while_its_home_is_elsewhere_or_in_question() {
         store.pending_erasures(other).await.expect("pending").len(),
         1
     );
+}
+
+#[tokio::test]
+async fn an_account_is_not_erased_while_another_server_claims_a_vault_that_goes_with_it() {
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let other = ServerId::random();
+    let (ada, _) = account_with_items(&store, "ada", 2).await;
+    let (bob, _) = account_with_items(&store, "bob", 0).await;
+    let alone = space_homed_at(&store, me, ada.id).await;
+    let shared = space_homed_at(&store, me, ada.id).await;
+    let mut changes = SpaceChanges::new(shared);
+    let mut member = Member::invited(
+        shared,
+        bob.id,
+        SpaceRole::Owner,
+        CustomPermissions::NONE,
+        ada.id,
+        datetime!(2026-06-01 12:00 UTC),
+    );
+    member.state = MemberState::Confirmed;
+    changes.members.push(member);
+    SpaceRepo::apply(&store, changes).await.expect("Bob joins");
+    let refused = Err(StoreError::Backend(
+        kemlock_app::privacy::HOME_UNSETTLED.to_owned(),
+    ));
+
+    // The account's own vault, then the space only Ada is in.
+    for vault in [Owner::User(ada.id), Owner::Space(alone)] {
+        let here = VaultFederation::federated(vault, me, vec![other]);
+        let mut waiting = here.clone();
+        waiting.held_demotion = vec![vec![1, 2, 3]];
+        store.put_vault(&waiting).await.expect("settings");
+        assert_eq!(
+            AccountEraser::home_unsettled(&store, ada.id).await,
+            Ok(true)
+        );
+        assert_eq!(AccountEraser::erase_user(&store, &ada).await, refused);
+        AccountEraser::schedule_erasure(&store, ada.id, MADE_AT, MADE_AT)
+            .await
+            .expect("scheduled");
+        assert_eq!(
+            AccountEraser::erase_due_user(&store, &ada, MADE_AT)
+                .await
+                .map(|_| ErasedRows::default()),
+            refused
+        );
+        // Refused whole: the account is there, and the erasure is still on the schedule.
+        assert!(
+            UserRepo::by_id(&store, ada.id)
+                .await
+                .expect("a read")
+                .is_some()
+        );
+        assert_eq!(
+            AccountEraser::scheduled_erasure(&store, ada.id).await,
+            Ok(Some(MADE_AT))
+        );
+        assert!(
+            store
+                .pending_erasures(other)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        store.put_vault(&here).await.expect("settled");
+    }
+
+    // A claim on a space that stays, or on a vault another server is the home of, is not in the way.
+    let mut stays = VaultFederation::federated(Owner::Space(shared), me, vec![other]);
+    stays.held_demotion = vec![vec![1, 2, 3]];
+    store.put_vault(&stays).await.expect("settings");
+    let mut copy = VaultFederation::federated(Owner::User(bob.id), other, vec![me]);
+    copy.held_demotion = vec![vec![1, 2, 3]];
+    store.put_vault(&copy).await.expect("settings");
+    for account in [ada.id, bob.id] {
+        assert_eq!(
+            AccountEraser::home_unsettled(&store, account).await,
+            Ok(false)
+        );
+    }
+
+    AccountEraser::erase_user(&store, &ada)
+        .await
+        .expect("the erasure works");
+    let told: Vec<Owner> = store
+        .pending_erasures(other)
+        .await
+        .expect("pending")
+        .into_iter()
+        .map(|e| e.vault)
+        .collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.contains(&Owner::User(ada.id)) && told.contains(&Owner::Space(alone)));
 }
 
 #[tokio::test]

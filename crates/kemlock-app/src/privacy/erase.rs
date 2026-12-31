@@ -160,7 +160,8 @@ where
 {
     /// Erases `user`, or schedules it when `requested_by` is the account and the settings give
     /// deleted accounts a grace period. Refused while the account is the only owner of a space
-    /// that still has other members, or the last admin who could sign in.
+    /// that still has other members, or the last admin who could sign in, or while another
+    /// server's claim to be the home of a vault that would go waits for a server admin.
     pub async fn execute(
         &self,
         user: UserId,
@@ -173,6 +174,9 @@ where
         // Before anything is scheduled: a scheduled account can't sign in to take it back.
         if account.is_admin() && self.eraser.is_last_admin(user).await? {
             return Err(AppError::Invalid(LAST_ADMIN_REFUSAL));
+        }
+        if self.eraser.home_unsettled(user).await? {
+            return Err(AppError::HomeUnsettled);
         }
         let grace = match requested_by {
             Requester::Account => self.settings.retention().await?.deleted_account_grace_days,
@@ -214,7 +218,8 @@ where
     /// Erases an account that is due, or that an admin asked to erase. The retention job calls
     /// this for each account `due_erasures` names. The grace period can end after another owner
     /// stepped down, so the check of `execute` runs again: an erasure that would leave a space with
-    /// members and no owner is held (refused now, tried again at the next run). `None` when the
+    /// members and no owner is held (refused now, tried again at the next run), as is one whose
+    /// vaults another server claims to be the home of by then. `None` when the
     /// erasure was cancelled since it was named.
     pub async fn erase_due(&self, user: UserId) -> Result<Option<Erasure>, AppError> {
         let account = self.users.by_id(user).await?.ok_or(AppError::NotFound)?;
@@ -235,7 +240,8 @@ where
         // word of the account.
         let confirmed = !self.users.email_unconfirmed(account.id).await?;
         // The store checks the owners again in the erasure's own transaction: an owner may have
-        // stepped down since `blocking_spaces` was read. It also refuses the last admin.
+        // stepped down since `blocking_spaces` was read. It also refuses the last admin, and a
+        // vault whose home another server claims.
         let outcome = if scheduled {
             self.eraser.erase_due_user(&account, self.env.now()).await
         } else {
@@ -247,6 +253,9 @@ where
             }
             Err(StoreError::Backend(why)) if why == super::LAST_ADMIN => {
                 return Err(AppError::Invalid(LAST_ADMIN_REFUSAL));
+            }
+            Err(StoreError::Backend(why)) if why == super::HOME_UNSETTLED => {
+                return Err(AppError::HomeUnsettled);
             }
             other => other?,
         };

@@ -8884,6 +8884,16 @@
             },
             "description": "Wrong password, or not signed in"
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "`home-change-waiting`: another server asks to be the home of the account's vault, or of a space that goes with it, and a server admin has to settle that first"
+          },
           "429": {
             "content": {
               "application/problem+json": {

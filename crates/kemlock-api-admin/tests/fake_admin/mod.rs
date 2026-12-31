@@ -12,6 +12,7 @@ use kemlock_app::admin::{
     EventRecord, Invite, InviteRepo, MailError, Mailer, Notice, SettingsRepo, SpaceOwner,
     SpacePage, UserCounts, UserPage, UserQuery,
 };
+use kemlock_app::error::AppError;
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::StoreError;
 use kemlock_app::spaces::SpaceRepo;
@@ -34,6 +35,8 @@ struct Inner {
     erased: Vec<UserId>,
     /// Each account the delete route erased and the admin who asked, through `AccountErasure`.
     erasures: Vec<(UserId, UserId)>,
+    /// Whether another server claims a vault that would go with an account.
+    home_unsettled: bool,
     /// Accounts whose owner deleted them and whose grace period is running.
     pending_erasures: Vec<UserId>,
     /// Kept accounts that nobody could sign in to once allowed.
@@ -108,6 +111,11 @@ impl FakeAdmin {
     /// The accounts the delete route erased through privacy's erasure, with the admin who asked.
     pub(crate) fn erasures(&self) -> Vec<(UserId, UserId)> {
         self.lock().erasures.clone()
+    }
+
+    /// Whether another server claims to be the home of the accounts' vaults from now on.
+    pub(crate) fn claim_vaults(&self, claimed: bool) {
+        self.lock().home_unsettled = claimed;
     }
 
     /// Puts the account on the erasure schedule, as its owner deleting it would.
@@ -689,6 +697,9 @@ impl AccountErasure for FakeAdmin {
     fn erase(&self, user: UserId, admin: UserId) -> BoxFuture<'_, Result<(), AdminError>> {
         Box::pin(async move {
             let mut g = self.lock();
+            if g.home_unsettled {
+                return Err(AppError::HomeUnsettled.into());
+            }
             g.tracked.retain(|u| *u != user);
             g.disabled.remove(&user);
             g.erasures.push((user, admin));

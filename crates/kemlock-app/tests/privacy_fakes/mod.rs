@@ -35,6 +35,7 @@ pub(crate) struct Inner {
     pub(crate) canned: ErasedRows,
     /// The store refuses the erasure because the account is the last admin.
     pub(crate) last_admin: bool,
+    pub(crate) home_unsettled: bool,
     pub(crate) deleted_blobs: Vec<BlobId>,
     pub(crate) queued_blobs: Vec<BlobId>,
     pub(crate) fail_files: bool,
@@ -200,11 +201,20 @@ impl AccountEraser for FakePrivacy {
         Ok(self.lock().last_admin)
     }
 
+    async fn home_unsettled(&self, _user: UserId) -> Result<bool, StoreError> {
+        Ok(self.lock().home_unsettled)
+    }
+
     async fn erase_user(&self, user: &User) -> Result<ErasedRows, StoreError> {
         let mut g = self.lock();
         if g.last_admin {
             return Err(StoreError::Backend(
                 kemlock_app::privacy::LAST_ADMIN.to_owned(),
+            ));
+        }
+        if g.home_unsettled {
+            return Err(StoreError::Backend(
+                kemlock_app::privacy::HOME_UNSETTLED.to_owned(),
             ));
         }
         g.erased.push(user.id);
