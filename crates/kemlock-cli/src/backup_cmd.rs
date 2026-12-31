@@ -1,7 +1,7 @@
 //! `klavidor-cli backup` and `klavidor-cli restore`.
 //!
 //! ```text
-//! klavidor-cli backup [--to <folder|s3://bucket/prefix>] [--recipient <age1...>]
+//! klavidor-cli backup [--to <folder|s3://bucket/prefix>] [--recipient <klavidor1-backup-...>]
 //!                    [--allow-unauthenticated]
 //! klavidor-cli restore <archive> --identity <file> [--server-key <file>]
 //!                      [--allow-unauthenticated] --yes
@@ -20,8 +20,8 @@
 
 use kemlock_server::Config;
 use kemlock_server::backups::{
-    key_opens_store, layout, new_backup_key, open_store, run_backup, server_key_of,
-    settings_from_env,
+    key_opens_store, layout, new_backup_key, older_key_warning, open_store, run_backup,
+    server_key_of, settings_from_env,
 };
 use kemlock_server::restore::{
     DRILL_KEY, RestoreOptions, drill_json, inspect_archive, restore, restore_check,
@@ -289,6 +289,9 @@ pub(crate) async fn run_backup_command(config: &Config, args: BackupArgs) -> u8 
         let _ = store.close().await;
         eprintln!("klavidor-cli: {e}");
         return 1;
+    }
+    if let Some(warning) = older_key_warning(&settings.recipient) {
+        eprintln!("klavidor-cli: warning: {warning}");
     }
     let outcome = run_backup(&store, &settings, &layout).await;
     let _ = store.close().await;

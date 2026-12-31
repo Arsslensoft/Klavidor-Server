@@ -120,6 +120,15 @@ pub fn settings_from_env(
     })
 }
 
+/// What to say of backups encrypted to an older kind of key. An age key is still used, since the
+/// setting was there before, though it protects against today's computers only.
+pub fn older_key_warning(recipient: &str) -> Option<&'static str> {
+    recipient.trim().starts_with("age1").then_some(
+        "the backup recipient is an age key, which protects against today's computers only: make \
+         a Klavidor backup key with `klavidor-cli backup keygen`",
+    )
+}
+
 /// The settings from the process environment.
 pub fn settings(config: &Config) -> Result<BackupSettings, String> {
     settings_from_env(&|name| std::env::var(name).ok(), &config.data_folder)
@@ -680,9 +689,11 @@ pub fn spawn_backups(
             let problem = match &settings {
                 Err(e) => e.clone(),
                 Ok(s) if s.schedule != Schedule::Off && s.recipient.is_empty() => {
-                    "backups are scheduled but no age recipient is set; none will be made"
-                        .to_owned()
+                    "backups are scheduled but no backup key is set; none will be made".to_owned()
                 }
+                Ok(s) if s.schedule != Schedule::Off => older_key_warning(&s.recipient)
+                    .unwrap_or_default()
+                    .to_owned(),
                 Ok(_) => String::new(),
             };
             if problem != *told {

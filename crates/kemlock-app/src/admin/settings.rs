@@ -707,6 +707,10 @@ fn is_backup_key(value: &str) -> bool {
         .is_some_and(|key| key.len() == 1600)
 }
 
+/// Why a new backup recipient of the older kind is refused. An age public key protects against
+/// today's computers only; one saved before stays until it is replaced.
+const NEW_BACKUP_KEYS_ONLY: &str = "Use a Klavidor backup key (klavidor1-backup-...). Run klavidor-cli backup keygen to make one.";
+
 /// What a few text settings need beyond their length. `value` is trimmed.
 fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
     match key {
@@ -717,14 +721,14 @@ fn check_text(key: &str, value: &str) -> Result<(), &'static str> {
             Err("must be a folder inside the data folder, such as backups")
         }
         "backup_recipient" if value.starts_with("age1pq1") => Err(
-            "is a post-quantum age key, which backups can't use yet: make one with age-keygen -pq=false",
+            "is a post-quantum age key, which backups can't use: make a Klavidor backup key with klavidor-cli backup keygen",
         ),
+        // An age key passes here, since a saved one stays: `Settings::apply` and first set-up
+        // refuse a new one.
         "backup_recipient"
             if !value.is_empty() && !is_age_recipient(value) && !is_backup_key(value) =>
         {
-            Err(
-                "must be a Klavidor backup key (klavidor1-backup-...) or an age public key: age1 and 58 more characters",
-            )
+            Err("must be a Klavidor backup key (klavidor1-backup-...), which klavidor-cli backup keygen makes")
         }
         _ => Ok(()),
     }
@@ -987,6 +991,15 @@ impl<R: SettingsRepo, S: SecretSeal, E: EnvSettings> Settings<R, S, E> {
                 Change::Reset => writes.push((d.key, None)),
                 Change::Set(value) => {
                     let value = validate(d, value)?;
+                    if d.key == "backup_recipient"
+                        && value.starts_with("age1")
+                        && self.saved().await?.get(d.key) != Some(&value)
+                    {
+                        return Err(AdminError::Invalid(format!(
+                            "{}: {NEW_BACKUP_KEYS_ONLY}",
+                            d.key
+                        )));
+                    }
                     if d.key == "signups_verify" && value == "true" {
                         verifies = true;
                     }
@@ -1288,7 +1301,10 @@ mod tests {
         // What age-keygen makes since 1.3 unless told otherwise.
         let post_quantum = format!("age1pq1{}", "q".repeat(1952));
         let refused = validate(def("backup_recipient"), &post_quantum).expect_err("refused");
-        assert!(refused.to_string().contains("-pq=false"), "{refused}");
+        assert!(
+            refused.to_string().contains("klavidor-cli backup keygen"),
+            "{refused}"
+        );
     }
 
     #[test]
