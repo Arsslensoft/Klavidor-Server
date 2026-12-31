@@ -1976,9 +1976,10 @@ async fn answers_proving(rig: &Rig, device: &Client, path: &str, challenge: &Val
 #[tokio::test]
 async fn an_app_code_step_takes_the_proof_and_the_password_step_stores_nothing() {
     let rig = rig();
+    // The server keeps the secret's bytes; the app shows them in base32.
     let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
     let first = rig
-        .account_with(TwoFactorMethod::Totp, PURPOSE_TOTP, secret)
+        .account_with(TwoFactorMethod::Totp, PURPOSE_TOTP, "12345678901234567890")
         .await;
     let user = UserId(uuid::Uuid::parse_str(&first.user_id).expect("a UUID"));
 

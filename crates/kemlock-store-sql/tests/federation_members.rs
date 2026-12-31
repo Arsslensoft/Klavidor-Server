@@ -1144,13 +1144,10 @@ async fn a_followed_home_keeps_a_write_it_did_not_see(store: &SqlStore) {
         .await
         .expect("the lock");
     hold.restamp(sam.id, stamp).await.expect("a new stamp");
-    let (applied, ()) = tokio::join!(
-        store.apply_member_account(vault, home, &record),
-        async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            hold.commit().await.expect("commits");
-        }
-    );
+    let (applied, ()) = tokio::join!(store.apply_member_account(vault, home, &record), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        hold.commit().await.expect("commits");
+    });
     assert_eq!(applied, Ok(MemberApply::Applied));
     let kept = found(store, sam.id).await.expect("the account");
     assert_eq!(kept.security_stamp, stamp);

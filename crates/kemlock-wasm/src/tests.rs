@@ -5755,11 +5755,7 @@ fn move_begun(secret_key: Option<[u8; 32]>) -> BegunMove {
     ));
 
     let identity = sig2::SigningKey::generate();
-    let identity_public = identity
-        .public_key()
-        .expect("identity")
-        .as_bytes()
-        .to_vec();
+    let identity_public = identity.public_key().expect("identity").as_bytes().to_vec();
     let proof = sign_in::identity_mac(1, &session_key, &identity_public).expect("mac");
     assert!(
         session
@@ -5801,7 +5797,11 @@ fn move_begun(secret_key: Option<[u8; 32]>) -> BegunMove {
 /// The server's `opaque2` setup, its login key, and that key signed by `identity`.
 fn signed_setup(
     identity: &kemlock_crypto::sig2::SigningKey,
-) -> (kemlock_crypto::opaque2::Opaque2ServerSetup, Vec<u8>, Vec<u8>) {
+) -> (
+    kemlock_crypto::opaque2::Opaque2ServerSetup,
+    Vec<u8>,
+    Vec<u8>,
+) {
     let server = kemlock_crypto::opaque2::Opaque2ServerSetup::generate(EPOCH).expect("setup");
     let public = server.server_kx1_public().as_bytes().to_vec();
     let signature = kemlock_crypto::opaque2::sign_server_kx1_public(
@@ -5944,18 +5944,11 @@ fn a_move_whose_wrap_holds_another_root_key_gives_nothing_to_commit() {
 #[wasm_bindgen_test]
 fn a_move_registers_only_to_a_key_the_proven_identity_signed() {
     let mut begun = move_begun(None);
-    let (_, server_public, signature) =
-        signed_setup(&kemlock_crypto::sig2::SigningKey::generate());
+    let (_, server_public, signature) = signed_setup(&kemlock_crypto::sig2::SigningKey::generate());
     assert!(
         begun
             .session
-            .account_move_register_start(
-                begun.handle,
-                MOVING,
-                EPOCH,
-                &server_public,
-                &signature
-            )
+            .account_move_register_start(begun.handle, MOVING, EPOCH, &server_public, &signature)
             .is_err()
     );
     // Nothing of the move is left to try again with.
@@ -5963,13 +5956,7 @@ fn a_move_registers_only_to_a_key_the_proven_identity_signed() {
     assert!(
         begun
             .session
-            .account_move_register_start(
-                begun.handle,
-                MOVING,
-                EPOCH,
-                &server_public,
-                &signature
-            )
+            .account_move_register_start(begun.handle, MOVING, EPOCH, &server_public, &signature)
             .is_err()
     );
 }
@@ -5985,9 +5972,13 @@ fn the_second_device_key_signs_what_the_vectors_name() {
         assert_eq!(device_key::key_hash(&public), bytes(&case, "key_hash"));
 
         let purpose = u8::try_from(number(&case, "purpose")).expect("a purpose");
-        let signature =
-            device_key::sign(seed, purpose, text(&case, "proof"), &bytes(&case, "subject"))
-                .expect("sign");
+        let signature = device_key::sign(
+            seed,
+            purpose,
+            text(&case, "proof"),
+            &bytes(&case, "subject"),
+        )
+        .expect("sign");
         let expected = match purpose {
             1 => Purpose::SignIn,
             2 => Purpose::Refresh,

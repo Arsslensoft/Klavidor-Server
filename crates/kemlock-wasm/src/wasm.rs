@@ -548,7 +548,10 @@ impl Vault {
     /// The finish call's `deviceMac` (base64url) for the DPoP key with thumbprint `jkt`.
     #[wasm_bindgen(js_name = signInDeviceMac)]
     pub fn sign_in_device_mac(&mut self, session: u32, jkt: &str) -> Result<String, JsError> {
-        let mac = self.session.sign_in_device_mac(session, jkt).map_err(fail)?;
+        let mac = self
+            .session
+            .sign_in_device_mac(session, jkt)
+            .map_err(fail)?;
         Ok(b64::encode(&mac))
     }
 

@@ -76,7 +76,11 @@ impl FakeStore {
 
     /// The security stamp the account has now, as a session started now would hold it.
     pub(crate) fn stamp_of(&self, user: UserId) -> uuid::Uuid {
-        self.lock().users.get(&user).expect("the account").security_stamp
+        self.lock()
+            .users
+            .get(&user)
+            .expect("the account")
+            .security_stamp
     }
 
     pub(crate) fn auth_request_count(&self) -> usize {

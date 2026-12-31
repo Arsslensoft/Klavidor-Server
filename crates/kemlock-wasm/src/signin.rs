@@ -145,11 +145,7 @@ impl Session {
     }
 
     /// The finish call's `deviceMac`, for the thumbprint of this device's DPoP key.
-    pub(crate) fn sign_in_device_mac(
-        &mut self,
-        session: u32,
-        jkt: &str,
-    ) -> Result<Vec<u8>, Error> {
+    pub(crate) fn sign_in_device_mac(&mut self, session: u32, jkt: &str) -> Result<Vec<u8>, Error> {
         Ok(sign_in::device_mac(&self.sign_in_key(session)?.key, jkt).to_vec())
     }
 

@@ -3263,7 +3263,7 @@ async fn a_second_step_after_the_combined_request_keeps_the_key_of_its_own_proof
                 sealed_secret: rig
                     .app
                     .crypto
-                    .seal(kemlock_app::sealed::PURPOSE_TOTP, SECRET.as_bytes()),
+                    .seal(kemlock_app::sealed::PURPOSE_TOTP, b"12345678901234567890"),
                 enabled: true,
                 created_at: rig.app.clock.now(),
             })
