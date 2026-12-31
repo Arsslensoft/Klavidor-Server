@@ -4562,21 +4562,27 @@ refused, and renewing it would not help.
 | Agent runner | Made at pairing | A new pairing makes both, and writes the second key's file before the state file |
 
 In the web vault the pair and the second key are one IndexedDB record, which keeps its name (`dpop`)
-and its members `privateKey` and `publicKey`, so that a tab with older code still reads it. With
-several tabs:
+and its members `privateKey` and `publicKey`, so that a tab with older code still reads it.
+
+Keys are made, sealed and opened before the transaction, never inside it. The record holds the
+second public key in the clear, so the transaction compares it without waiting. A save counts only
+at the transaction's `complete`. With several tabs:
 
 - A pair that has no second key yet gets one in **one** `readwrite` transaction, which reads the
   record, and writes only if it still has none, with the pair it has just read. The tab then reads
   the record and uses what is there.
 - After a mismatch or a loss, one `readwrite` transaction reads the record and deletes it **only if**
-  it still has the second key this tab used, or none that can be read. If another tab has made a new
+  it still has the second key this tab used, or none that can be read. "Used" means the key that
+  signed the refused request or, after a loss, the one whose hash the session saved. "Can't be read"
+  means it is missing, malformed or fails to open; a failure of IndexedDB or WebAssembly itself
+  deletes nothing. The unconditional `reset()` is not used for this. If another tab has made a new
   pair already, that one stays. The next use makes a pair with both keys and saves it with `add`.
 - Every sign-in first drops the pair its worker holds in memory and reads the record again, then uses
   that pair for all its steps. Else it could bind its tokens to a pair that is no longer stored.
-- A tab of another account, or another tab of this one, goes on with the old pair in its memory until
-  it is loaded again. Its refresh is then `session-ended` with `dpop-key-mismatch`, as today, and it
-  signs in with the pair that is there. That answer never makes the keys new, so two tabs can't take
-  turns ending each other.
+- Other tabs of this account on the same device end at once. A tab of another account goes on with
+  the old pair in memory until it is loaded again; its refresh is then `session-ended`. Each signs
+  in with the pair that is there. That answer never makes the keys new, so two tabs can't take turns
+  ending each other.
 
 Where the key is kept, by what the device has when the key is made. A later version of the system
 doesn't move a key: it stays where it is until its DPoP key is replaced.
@@ -4586,7 +4592,7 @@ doesn't move a key: it stays where it is until its DPoP key is replaced.
 | iPhone or iPad with iOS 26 or later | made in the Secure Enclave, never leaves it |
 | Android 17 or later, where the Keystore makes ML-DSA-87 keys in secure hardware | made there, never leaves it |
 | Any other phone or desktop app | the seed, sealed in the device's secure store, signed with in the app |
-| Web vault and extension | the seed, sealed with a non-extractable AES-256-GCM WebCrypto key in IndexedDB, signed with in WebAssembly |
+| Web vault and extension | the seed, sealed with a non-extractable AES-256-GCM WebCrypto key in IndexedDB, signed with in WebAssembly. The AES key is made for this seed alone and is in the same record. It is never the trusted-device key |
 | Agent runner | the seed, in a file of its own beside the state file (mode 0600), which an older agent leaves alone |
 
 ### Older and rolled-back versions
