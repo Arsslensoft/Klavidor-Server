@@ -69,7 +69,7 @@ export interface PreloginResponse {
   opaqueEpoch?: number;
   authProtocolVersion?: number;
   oprfSuite?: number;
-  serverIdentityPublic?: string;
+  serverIdentityPublic?: string | null;
   /** 2 where the server offers the combined sign-in; absent on older ones. */
   signIn?: number;
   /** The `opaque2` keys a sign-in tries, newest first. */
@@ -137,6 +137,39 @@ export interface RegisterStart2Request {
 export interface RegisterStart2Response {
   epoch: number;
   response: string;
+}
+
+/** `POST /kem/v2/account/sign-in/start`: a move's first step. */
+export interface MoveStartRequest {
+  grant: string;
+  request: string;
+}
+
+export interface MoveStartResponse {
+  epoch: number;
+  response: string;
+  ticket: string;
+}
+
+/** `POST /kem/v2/account/sign-in/prove`: the new record, tried before it is stored. */
+export interface MoveProveRequest {
+  ticket: string;
+  upload: string;
+  wrappedRootKey: string;
+  keyVersion: number;
+  loginRequest: string;
+  recordMac: string;
+}
+
+export interface MoveProveResponse {
+  pending: string;
+  loginResponse: string;
+}
+
+/** `POST /kem/v2/account/sign-in/commit`. */
+export interface MoveCommitRequest {
+  pending: string;
+  finalization: string;
 }
 
 /** The server's proof of its identity key in a finish answer. */
@@ -352,10 +385,10 @@ export interface AccountKeysResponse {
   /** The exchange and signing private keys sealed under the user key. */
   sealedPrivateKeys: string;
   /** The account's Secret Key sealed under the user key, when the server holds a copy. */
-  sealedSecretKey?: string;
+  sealedSecretKey?: string | null;
   /** Present when the account has a password record, on a server that offers `opaque2`. */
-  authProtocolVersion?: number;
-  opaqueEpoch?: number;
+  authProtocolVersion?: number | null;
+  opaqueEpoch?: number | null;
 }
 
 /** An RFC 9457 problem. `type` is `urn:kemlock:problem:<slug>`. */

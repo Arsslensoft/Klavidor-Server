@@ -22,6 +22,11 @@ import type {
   ItemDto,
   KdfDto,
   MethodsResponse,
+  MoveCommitRequest,
+  MoveProveRequest,
+  MoveProveResponse,
+  MoveStartRequest,
+  MoveStartResponse,
   OpaqueFinishRequest,
   OpaqueStartRequest,
   OpaqueStartResponse,
@@ -581,30 +586,23 @@ export function createApi(deps: ApiDeps) {
         body,
       }),
     /** The three messages that move the account to `opaque2` (docs/opaque2-pq-spec.md, 4.10). */
-    accountMoveStart: (body: { grant: string; request: string }) =>
-      json<{ epoch: number; response: string; ticket: string }>({
+    accountMoveStart: (body: MoveStartRequest) =>
+      json<MoveStartResponse>({
         method: 'POST',
         path: `${V2}/account/sign-in/start`,
         mode: 'auth',
         body,
         timeoutMs: KEYED_CALL_MS,
       }),
-    accountMoveProve: (body: {
-      ticket: string;
-      upload: string;
-      wrappedRootKey: string;
-      keyVersion: number;
-      loginRequest: string;
-      recordMac: string;
-    }) =>
-      json<{ pending: string; loginResponse: string }>({
+    accountMoveProve: (body: MoveProveRequest) =>
+      json<MoveProveResponse>({
         method: 'POST',
         path: `${V2}/account/sign-in/prove`,
         mode: 'auth',
         body,
         timeoutMs: KEYED_CALL_MS,
       }),
-    accountMoveCommit: (body: { pending: string; finalization: string }) =>
+    accountMoveCommit: (body: MoveCommitRequest) =>
       none({
         method: 'POST',
         path: `${V2}/account/sign-in/commit`,
