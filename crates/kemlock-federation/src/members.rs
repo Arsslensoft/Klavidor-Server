@@ -511,6 +511,47 @@ mod tests {
         assert!(MemberAccount::from_payload(&value.encode()).is_err());
     }
 
+    /// `account()` with one device, whose field 5 is `field`.
+    fn with_field_5(field: Option<Value>) -> Vec<u8> {
+        let mut a = account();
+        a.devices.truncate(1);
+        let mut value = Value::decode(&a.to_payload()).expect("decode");
+        if let Value::Map(entries) = &mut value
+            && let Some((_, Value::Array(devices))) = entries.iter_mut().find(|(k, _)| *k == 13)
+            && let Some(Value::Map(device)) = devices.first_mut()
+            && let Some(field) = field
+        {
+            device.push((5, field));
+        }
+        value.encode()
+    }
+
+    #[test]
+    fn a_second_key_hash_is_field_5_of_a_device() {
+        let mut a = account();
+        a.devices.truncate(1);
+        a.devices[0].second_key = Some([9; 32]);
+        let back = MemberAccount::from_payload(&a.to_payload()).expect("a payload");
+        assert_eq!(back.devices[0].second_key, Some([9; 32]));
+
+        // Absent says nothing.
+        let back = MemberAccount::from_payload(&with_field_5(None)).expect("a payload");
+        assert_eq!(back.devices[0].second_key, None);
+    }
+
+    #[test]
+    fn a_second_key_hash_of_another_length_is_malformed() {
+        for length in [0, 31, 33] {
+            let field = Value::bytes(&vec![9; length]);
+            assert!(
+                MemberAccount::from_payload(&with_field_5(Some(field))).is_err(),
+                "{length} bytes"
+            );
+        }
+        let field = Value::text("none");
+        assert!(MemberAccount::from_payload(&with_field_5(Some(field))).is_err());
+    }
+
     #[test]
     fn past_bundles_travel_in_key_order_and_round_trip() {
         let mut a = account();
