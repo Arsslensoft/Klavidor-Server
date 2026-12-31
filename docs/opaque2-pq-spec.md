@@ -414,20 +414,26 @@ with the session key of the part that finished, `opaque1`'s being RFC 9807's `se
   "epoch": 3,
   "finalization": "<64 B>",
   "deviceMac": "<64 B>",
-  "device": { "id": "<uuid, optional>", "name": "Phone", "clientFeatures": ["opaque2"] }
+  "device": { "id": "<uuid, optional>", "name": "Phone", "clientFeatures": ["opaque2"] },
+  "deviceProof": { "publicKey": "<2592 B>", "signature": "<4627 B>" }
 }
 ```
+
+`deviceProof` is the second device key's, optional, of purpose 1 with `loginState` as its subject
+([crypto.md](./crypto.md), "Device proofs").
 
 `epoch` is present exactly when `protocol` is 2. `clientFeatures` is sent only to a server that lists
 the feature `client-features`; the other `device` members are today's.
 
 **Order on the server:**
 
-1. Shape: protocol 1 or 2, `epoch` as above, both MACs 64 bytes. Else `400 invalid-request`.
+1. Shape: protocol 1 or 2, `epoch` as above, both MACs 64 bytes, and the two lengths of a
+   `deviceProof`. Else `400 invalid-request`.
 2. Open the login state; check its expiry and that its `cred` is this email's. Else
    `400 invalid-request`.
-3. Wait for a running write of the account's keys (`503 account-busy`), then spend the state. Already
-   spent: `400 invalid-request`.
+3. Wait for a running write of the account's keys (`503 account-busy`), verify a `deviceProof` that
+   was sent (`401 device-proof-invalid`, with nothing used up, so no tokens, second step or move grant),
+   then spend the state. Already spent: `400 invalid-request`.
 4. The pair (`protocol`, `epoch`) is in the state. Else `400 invalid-request`.
 5. Reserve one password attempt for the account.
 6. All of these, or the one answer `401 unauthorized`, counted as one wrong password: the state's

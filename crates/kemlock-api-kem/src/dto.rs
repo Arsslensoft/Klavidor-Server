@@ -866,6 +866,9 @@ pub struct SignInFinishRequest {
     /// HMAC-SHA512 of the DPoP key's thumbprint under the session key, base64url.
     pub device_mac: String,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 /// The server's identity, proved under the sign-in's session key.

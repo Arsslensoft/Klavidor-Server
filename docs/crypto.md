@@ -4381,6 +4381,7 @@ has none.
 | --- | --- | --- | --- |
 | `POST /kem/v1/auth/opaque/finish` | 1 | `loginState` | when it answers tokens |
 | `POST /kem/v2/auth/login/finish` | 1 | `loginStateToken`, or `loginState` where that is the one read | when it answers tokens |
+| `POST /kem/v2/auth/sign-in/finish` (either protocol, "Signing in with either protocol") | 1 | `loginState`, the one value for both | when it answers tokens |
 | `POST /kem/v1/auth/passkey/verify` | 1 | `challenge`, the sealed one, not the WebAuthn challenge inside `options` | yes |
 | `POST /kem/v1/auth/sso/finish` | 1 | `code` | when it answers tokens |
 | `POST /kem/v1/auth/device/verify` (a device collects its approval) | 1 | `challenge`, from `/auth/device/challenge`, not the request id | when it answers tokens |
@@ -4398,8 +4399,6 @@ has none.
 | `POST /kem/v1/agents/pair/{pairingId}/claim` | none | the phone approved the runner | no: the first refresh does |
 | `POST /kem/v1/agents/pair/sas/{sasId}/claim` | none | the phone approved the runner | no: the first refresh does |
 
-- A password route added later that finishes two protocols at once has one sealed login state for
-  both, and its subject is that whole value.
 - Sign-up gives out no tokens, so it takes no proof. Nor do the calls that only fetch something for
   a sign-in: the `start`, `options`, `request`, `challenge` and `send` routes.
 - **The four that renew this device's tokens after a change (Decided here, 3)** all go through

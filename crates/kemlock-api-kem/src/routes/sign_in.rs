@@ -6,6 +6,7 @@ use super::attempts;
 use super::auth::{check_email_len, identity_dto};
 use super::guard;
 use super::profile::record;
+use crate::device_proof::{self, DpopText};
 use crate::dto::{
     MoveCommitRequest, MoveProveRequest, MoveProveResponse, MoveStartRequest, MoveStartResponse,
     SignInAnswerDto, SignInFinishRequest, SignInResponse, SignInStartRequest, SignInStartResponse,
@@ -127,14 +128,16 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     }
 
     /// `POST /kem/v2/auth/sign-in/finish`: the last message of the exchange that fit. Nothing is
-    /// issued before the finalization and the device's MAC have both passed; the answer proves the
-    /// server with `identity`.
+    /// issued before the finalization, the device's MAC and the device proof that was sent have
+    /// all passed; the answer proves the server with `identity`.
     pub(crate) async fn handle_sign_in_finish(
         State(api): State<Self>,
         proof: Proof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<SignInResponse>, Problem> {
         let request: SignInFinishRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         check_email_len(&request.email)?;
         if !matches!((request.protocol, request.epoch), (1, None) | (2, Some(_))) {
             return Err(Problem::bad_request(
@@ -149,6 +152,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.sign_in()
             .check_both_state_for(&login_state, &request.email)?;
         api.settled_email(&request.email).await?;
+        // A refused device proof costs no login state, and so earns no tokens and no move.
+        let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &login_state)?;
         // Spent by the first finish that opens it, whatever becomes of that finish.
         match api.spend_open_state(proof.ip, &login_state, api.now()) {
             Ok(true) => {}
@@ -168,8 +173,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             proof.ip,
         )
         .await?;
-        let finished = api
-            .sign_in()
+        let mut sign_in = api.sign_in();
+        sign_in.sessions.second_key = second_key;
+        let finished = sign_in
             .finish_both(FinishBothInput {
                 email: request.email,
                 login_state,

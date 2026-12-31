@@ -416,7 +416,7 @@ fn doc_sign_in_start() {}
     request_body = SignInFinishRequest,
     responses(
         (status = 200, description = "Signed in, or a second step is needed; `identity` proves the server", body = SignInResponse),
-        (status = 401, description = "Wrong password, device MAC or protocol, or a DPoP error", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "Wrong password, device MAC or protocol, `device-proof-invalid`, or a DPoP error", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 429, description = "Too many tries for the account: wait Retry-After seconds, then begin again at `sign-in/start`. The login state sent is used up", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
