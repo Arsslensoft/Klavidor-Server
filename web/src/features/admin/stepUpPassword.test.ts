@@ -31,6 +31,16 @@ describe('the step-up by master password', () => {
     expect(admin.stepUpPasswordFinish).toHaveBeenCalledWith('S', 'F');
   });
 
+  it('starts an account on opaque2 at the step-up route too', async () => {
+    mocks.reauthenticate.mockImplementation(async (deps) => {
+      const started = await deps.api.loginStart2({ email: 'ada@example.com', request: 'Q2' });
+      return { loginState: started.loginState, finalization: 'F' };
+    });
+    await stepUpWithPassword(admin, 'pw');
+    expect(admin.stepUpPasswordStart).toHaveBeenCalledWith('Q2');
+    expect(admin.stepUpPasswordFinish).toHaveBeenCalledWith('S', 'F');
+  });
+
   it('asks the server for nothing when nobody is signed in', async () => {
     mocks.state.mockReturnValue({ email: null });
     await expect(stepUpWithPassword(admin, 'pw')).rejects.toMatchObject({ name: 'CredentialsError' });
