@@ -173,6 +173,16 @@ describe('what is read out of a note', () => {
     expect(made.notices).toEqual([]);
   });
 
+  it('gives no more websites than the form takes, and keeps the others', async () => {
+    const urls = Array.from({ length: 60 }, (_, at) => `https://site${at}.example`);
+    const made = await convertEntry({ kind: 'login', data: { name: 'Sites', urls } }, 'backupCodes', MAKING);
+    expect(made.data['urls']).toHaveLength(50);
+    expect(fieldsOf(made.data).map((held) => held.value)).toEqual(urls.slice(50));
+    const lines = await convertEntry(note(urls.join('\n')), 'login', MAKING);
+    expect(lines.data['urls']).toHaveLength(50);
+    expect(lines.data['note']).toBe(urls.slice(50).join('\n'));
+  });
+
   it('leaves no stray "Exp" behind the expiry', async () => {
     const made = await convertEntry(note('4111 1111 1111 1111\nExp 09/28'), 'card', MAKING);
     expect(made.data).toMatchObject({ expMonth: 9, expYear: 2028 });

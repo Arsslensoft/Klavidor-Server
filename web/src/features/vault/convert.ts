@@ -367,8 +367,8 @@ function readableField(entry: unknown): entry is { name: string; value: string }
   return typeof entry['name'] === 'string' && typeof entry['value'] === 'string' && entry['value'] !== '';
 }
 
-/** The most websites a login is given; the lines of any more stay in its note. */
-const MOST_WEBSITES = 100;
+/** The most websites a form takes; any more of the source's are kept as fields, the lines of others in the note. */
+const MOST_WEBSITES = 50;
 
 type Valid = (value: string) => boolean;
 
@@ -642,9 +642,9 @@ function carried(reading: Reading, label: ConvertLabel): { fields: unknown[]; no
 
 /** The source's websites, those labelled, and with `anyAddress` every http(s) address of the note. */
 function takeWebsites(reading: Reading, anyAddress = false): WebsiteRule[] {
-  const rules = [...reading.rules];
-  reading.rules = [];
-  const seen = new Set(rules.map((rule) => rule.uri));
+  const rules = reading.rules.slice(0, MOST_WEBSITES);
+  const seen = new Set(reading.rules.map((rule) => rule.uri));
+  reading.rules = reading.rules.slice(MOST_WEBSITES);
   const add = (url: string) => {
     if (seen.has(url) || rules.length >= MOST_WEBSITES) return;
     seen.add(url);
