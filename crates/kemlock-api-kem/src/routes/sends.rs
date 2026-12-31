@@ -137,7 +137,7 @@ pub struct UpdateSendRequest {
     pub format: Option<u8>,
     /// The account's key version the client sealed `meta` and `payload` for. A change for a version
     /// that is no longer the account's is refused with `409 key-version-stale`; absent (an old
-    /// client) is accepted without the check.
+    /// client) is taken as the version the session was authenticated at.
     pub key_version: Option<u32>,
 }
 
@@ -1029,7 +1029,13 @@ where
         }
         let send = sends
             .update()
-            .execute_at(&authed.actor, id, input, request.key_version)
+            .execute_at(
+                &authed.actor,
+                id,
+                input,
+                // A client that doesn't say sealed for the keys its session saw.
+                request.key_version.or(Some(authed.key_version)),
+            )
             .await
             .map_err(|e| sends.problem(e))?;
         Ok(Json(SendDto::of(&send)))

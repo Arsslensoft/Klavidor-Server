@@ -1939,7 +1939,7 @@
         "additionalProperties": false,
         "properties": {
           "keyVersion": {
-            "description": "The key version of the root key in the box. A box for a version that is no longer the\naccount's is refused with `409 key-version-stale`; absent (an old client) is accepted.",
+            "description": "The key version of the root key in the box. A box for a version that is no longer the\naccount's is refused with `409 key-version-stale`; absent (an old client) is taken as the\nversion the session was authenticated at.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -2248,7 +2248,7 @@
             "type": "integer"
           },
           "keyVersion": {
-            "description": "The key version of the root key in the box. A box for a version that is no longer the\naccount's is refused with `409 key-version-stale`; absent (an old client) is accepted.",
+            "description": "The key version of the root key in the box. A box for a version that is no longer the\naccount's is refused with `409 key-version-stale`; absent (an old client) is taken as the\nversion the session was authenticated at.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -3331,7 +3331,7 @@
         "additionalProperties": false,
         "properties": {
           "keyVersion": {
-            "description": "The account's key version the copy was made for. A copy for a version that is no longer\nthe account's is refused with `409 key-version-stale`; absent (an old client) is accepted.",
+            "description": "The account's key version the copy was made for. A copy for a version that is no longer\nthe account's is refused with `409 key-version-stale`; absent (an old client) is taken as\nthe version the session was authenticated at.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -8681,7 +8681,7 @@
             "type": "boolean"
           },
           "keyVersion": {
-            "description": "The account's key version the client sealed `meta` and `payload` for. A change for a version\nthat is no longer the account's is refused with `409 key-version-stale`; absent (an old\nclient) is accepted without the check.",
+            "description": "The account's key version the client sealed `meta` and `payload` for. A change for a version\nthat is no longer the account's is refused with `409 key-version-stale`; absent (an old\nclient) is taken as the version the session was authenticated at.",
             "format": "int32",
             "minimum": 0,
             "type": [
