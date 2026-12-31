@@ -7,7 +7,8 @@
 //! - [`DnsTxtResolver`] implements `kemlock_app::sso::TxtLookup` over `hickory-resolver`, for the
 //!   `kemlock-verification=<token>` TXT record an admin publishes to prove an email domain.
 //! - [`WebAuthnRp`] implements `kemlock_app::passkeys::WebAuthn` over `webauthn-rs-core`: passkey and
-//!   security-key registration and sign-in for this server's own domain, and
+//!   security-key registration and sign-in for this server's own domain (ML-DSA keys, which the
+//!   library can't read, checked by `webauthn_mldsa`), and
 //!   [`authenticator::SoftwareAuthenticator`] plays the authenticator in tests.
 //! - [`testing`] has [`FakeProvider`](testing::FakeProvider), an in-process OpenID Connect
 //!   provider for tests, and an ES256 signer.
@@ -22,6 +23,7 @@ pub mod oidc;
 pub mod testing;
 pub mod token;
 pub mod webauthn;
+mod webauthn_mldsa;
 
 pub use dns::DnsTxtResolver;
 pub use oidc::OidcClient;

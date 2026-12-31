@@ -242,6 +242,7 @@ mod tests {
             created_at: now,
             last_seen_at: now,
             client_features: None,
+            registered_here: true,
         };
         (user, device)
     }

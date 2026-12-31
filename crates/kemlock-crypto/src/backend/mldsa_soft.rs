@@ -1,4 +1,5 @@
-//! ML-DSA-65 and ML-DSA-87 on RustCrypto's `ml-dsa`, for the backends that have no ML-DSA of their own.
+//! ML-DSA-65 and ML-DSA-87, and ML-DSA-44 verification, on RustCrypto's `ml-dsa`, for the backends
+//! that have no ML-DSA of their own.
 //!
 //! No aws-lc-rs FIPS build has ML-DSA: its `pqdsa` module is compiled out under `fips` in 1.17, and
 //! the AWS-LC FIPS module's certificate doesn't list it. So the `fips` build routes the ML-DSA-65
@@ -10,8 +11,8 @@
 //! deterministic; verifiers accept both").
 
 use ml_dsa::{
-    EncodedVerifyingKey, Keypair as _, MlDsa65, MlDsa87, Seed, Signature, Signer as _, SigningKey,
-    Verifier as _, VerifyingKey,
+    EncodedVerifyingKey, Keypair as _, MlDsa44, MlDsa65, MlDsa87, Seed, Signature, Signer as _,
+    SigningKey, Verifier as _, VerifyingKey,
 };
 
 use super::MLDSA_SEED_LEN;
@@ -19,6 +20,13 @@ use crate::Error;
 
 fn invalid<E>(_: E) -> Error {
     Error::invalid()
+}
+
+pub(crate) fn verify44(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    let encoded: &EncodedVerifyingKey<MlDsa44> = public.try_into().map_err(invalid)?;
+    let key = VerifyingKey::<MlDsa44>::decode(encoded);
+    let sig = Signature::<MlDsa44>::try_from(sig).map_err(invalid)?;
+    key.verify(msg, &sig).map_err(invalid)
 }
 
 /// The ML-DSA-65 public key for the 32-byte seed ξ.

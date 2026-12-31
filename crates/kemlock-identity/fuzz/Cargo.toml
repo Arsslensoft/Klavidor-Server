@@ -1,0 +1,43 @@
+[package]
+name = "kemlock-identity-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+kemlock-app = { path = "../../kemlock-app" }
+kemlock-identity = { path = ".." }
+serde_json = "1.0.157"
+
+# Its own workspace, as cargo-fuzz wants: the fuzz crate is built with sanitizers and is not part
+# of the main workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "registration"
+path = "fuzz_targets/registration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sign_in"
+path = "fuzz_targets/sign_in.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stored"
+path = "fuzz_targets/stored.rs"
+test = false
+doc = false
+bench = false

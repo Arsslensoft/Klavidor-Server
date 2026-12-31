@@ -210,7 +210,7 @@ pub struct ServerBasicsDto {
     /// `7`, `14` or `30`.
     #[serde(default = "default_backup_keep")]
     pub backup_keep: String,
-    /// The age recipient the backups are encrypted to.
+    /// The Klavidor backup key (`klavidor1-backup-...`) the backups are encrypted to.
     #[serde(default)]
     pub backup_recipient: String,
 }

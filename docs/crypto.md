@@ -427,6 +427,34 @@ vault is to be opened or a copy made (`prf=0` for second steps and proofs).
 `prf-wrap.json` pins version 1's salt, wrap key, aad and wrapped key; `private-keys.json` does the
 same for the sealed private keys above.
 
+### ML-DSA passkeys on the server
+
+A passkey or security key may sign with ML-DSA (FIPS 204): COSE algorithms −48 (ML-DSA-44), −49
+(ML-DSA-65) and −50 (ML-DSA-87), as RFC 9964 writes them. `webauthn-rs-core` can't read these keys,
+so the server checks their answers itself and leaves every other algorithm to the library
+(`crates/kemlock-identity/src/webauthn_mldsa.rs`, which maps each verification step of WebAuthn
+Level 3 to the line that does it).
+
+- The public key is the COSE key `{1: 7, 3: alg, -1: public key}` and nothing else: 1312, 1952 or
+  2592 bytes.
+- The signature is pure ML-DSA with an empty context over `authData ‖ SHA-256(clientDataJSON)`,
+  raw: 2420, 3309 or 4627 bytes.
+- Attestation is `none` with an empty statement, or `packed` self attestation by the new key.
+- A credential id is at most 1023 bytes. `appid` is never accepted.
+
+The stored credential is JSON that says `"kind": "mldsa"`, with `version` 1, `cred_id` and
+`public_key` in base64url, `alg`, `counter`, `backup_eligible`, `backup_state`, `user_verified` and
+`uv_required`. A credential without `kind` is the library's, as before.
+
+A registration that offers ML-DSA, and a sign-in that lists an ML-DSA credential, keep a state with
+the same tag, which holds the library's state beside what this check needs. Every other state is the
+library's own, a discoverable sign-in's too, so a server without this code can finish it. An ML-DSA
+passkey's answer to a discoverable sign-in is checked against the challenge in that state.
+
+**This release reads ML-DSA credentials and offers none.** Registration offers them once
+`OFFER_ML_DSA` in `crates/kemlock-identity/src/webauthn.rs` is on, in a later release, so that the
+release before the first offer can still sign every passkey in.
+
 ### The Recovery Kit
 
 The Recovery Kit opens the vault without the master password: a random 32-byte **kit key** is split
@@ -962,8 +990,9 @@ server has to know that every app on the account can use it. Each app says what 
   features travel in the sealed sign-in challenge and in the stored approval request.
 - `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device
   reports. A device counts when it was seen in the last 90 days, and a desktop vault
-  (`amethystora`) that never reported anything counts however long ago it was seen. With no device
-  counted the list is empty.
+  (`amethystora`) that never reported anything counts however long ago it was seen, and so does a
+  device copied from another server that has not been seen here yet, since it may be in daily use
+  there. With no device counted the list is empty.
 - A device that signs in to a replica with its device key sends none; the refresh that follows
   does. Copies of an account between servers carry none either, so a server that takes a vault over
   counts a copied device as supporting nothing until it has refreshed there.

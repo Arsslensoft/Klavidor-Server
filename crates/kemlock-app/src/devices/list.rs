@@ -129,6 +129,7 @@ mod tests {
             created_at: datetime!(2026-01-01 00:00:00 UTC),
             last_seen_at: seen,
             client_features: None,
+            registered_here: true,
         }
     }
 
