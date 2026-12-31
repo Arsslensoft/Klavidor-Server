@@ -27,6 +27,15 @@ pub use dns::DnsTxtResolver;
 pub use oidc::OidcClient;
 pub use webauthn::WebAuthnRp;
 
+/// Makes aws-lc-rs the process's TLS provider, so that X25519MLKEM768, the post-quantum hybrid, is
+/// the first key exchange offered. `reqwest` 0.12 is built without a provider of its own and
+/// panics when none is installed. Does nothing when one is installed already, so a program calls it
+/// first in `main` and whatever builds an HTTP client may call it again.
+pub fn install_crypto_provider() {
+    // An error only says that a provider is there already.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// The HTTP client crate the relying party uses (`reqwest` 0.12, as `openidconnect` re-exports it),
 /// for tests that play a browser against a real provider.
 pub use openidconnect::reqwest;

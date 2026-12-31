@@ -15,6 +15,8 @@ kemlock-crypto = { workspace = true, features = ["aws-lc"] }
 kemlock-federation = { path = "../kemlock-federation" }
 sea-orm.workspace = true
 sea-orm-migration.workspace = true
+# Not named in the code: it selects the TLS provider the database driver connects with.
+sqlx.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -24,6 +26,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The stand-in database servers of tests/tls.rs.
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

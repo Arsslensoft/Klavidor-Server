@@ -704,6 +704,20 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
 | nginx | `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers on the two WebSocket routes; `client_max_body_size` at the file limit |
 | HAProxy | A long `timeout tunnel`, such as `1h`, so idle WebSockets stay open |
 
+- Post-quantum connections. The connections Klavidor opens itself (sign-in provider, database,
+  push, mail, other servers) offer the hybrid key exchange X25519MLKEM768 first, and use an older
+  one where the other side has no more than that. What a phone or a browser negotiates with your
+  server is decided by the proxy or tunnel in front of it. Caddy needs a current release. nginx
+  needs OpenSSL 3.5 or newer, and
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;` beside its certificate. To check, with
+  OpenSSL 3.5 or newer:
+
+  ```sh
+  openssl s_client -connect vault.example.com:443 -groups X25519MLKEM768 </dev/null
+  ```
+
+  The connection opens and names `X25519MLKEM768` when the proxy has it, and the handshake fails
+  when it doesn't. The command offers that group alone; other clients still connect either way.
 - Real client IPs. The header named by `KEMLOCK_IP_HEADER` is trusted only from the addresses in
   `KEMLOCK_TRUSTED_PROXIES`, so rate limits and connection caps see the real client. Set both:
   without them every client looks like the proxy and shares one budget, so a few slow requests
