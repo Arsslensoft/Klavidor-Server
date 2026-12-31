@@ -10,7 +10,7 @@ use crate::{
     backend::{Backend, rustcrypto::RustCrypto},
     bundle::{self, Bundle},
     confirm::Statement,
-    dedup, item_write, kem1,
+    dedup, device_proof, item_write, kem1,
     key_box::{self, Kind as KeyBoxKind, Statement as KeyBoxStatement},
     keys::{ITEM_WRAP_LABEL, MANIFEST_LABEL, PRIVATE_KEYS_LABEL, RootKey, SecretKey, USER_LABEL},
     kma1, kx1, legacy_id,
@@ -85,6 +85,7 @@ pub(crate) fn all() -> Result<Vec<(&'static str, Value)>, Error> {
         ("prf-wrap-v2", prf_wrap_v2_doc()?),
         ("secret-key-copy", secret_key_copy_doc()?),
         ("send-v2", send_v2_doc()?),
+        ("device-proof", device_proof_doc()?),
     ])
 }
 
@@ -2745,6 +2746,68 @@ fn opaque2_doc() -> Result<Value, Error> {
             "Post-Quantum Category 5 opaque2 registration and 3-KEM mutual AKE login over kx1 + \
              tunneled ristretto255-SHA512 OPRF + sig2 server key pinning + sk2/v3 2SKD root wrap.",
             vec![case],
+        ))
+    })
+}
+
+/// One case per purpose. The DPoP proof is a string of the shape of one, not a proof a server would
+/// take: the second key hashes it as sent and reads nothing from it.
+fn device_proof_doc() -> Result<Value, Error> {
+    seeded("device-proof", || {
+        // A compact JWS as a client sends it, from fixed text and counting bytes.
+        let header = b64url(
+            br#"{"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":"AAAA","y":"BBBB"}}"#,
+        );
+        let claims = b64url(
+            br#"{"htm":"POST","htu":"https://vault.example.org/kem/v1/auth/token","iat":1800000000,"jti":"0","nonce":"n"}"#,
+        );
+        let proof = format!("{header}.{claims}.{}", b64url(&counting::<64>()));
+        // The raw bytes of each purpose's subject: a sealed value of a sign-in step, a refresh
+        // token, a sealed challenge, and a request id followed by a sealed answer.
+        let sign_in: [u8; 97] = rnd()?;
+        let refresh_token: [u8; 32] = rnd()?;
+        let challenge: [u8; 113] = rnd()?;
+        let request_id: [u8; 16] = rnd()?;
+        let sealed_answer: [u8; 1656] = rnd()?;
+        let approval = [request_id.as_slice(), sealed_answer.as_slice()].concat();
+        let mut cases = Vec::new();
+        for (name, purpose, subject) in [
+            ("sign-in", device_proof::Purpose::SignIn, sign_in.to_vec()),
+            (
+                "refresh",
+                device_proof::Purpose::Refresh,
+                refresh_token.to_vec(),
+            ),
+            (
+                "device-key-sign-in",
+                device_proof::Purpose::DeviceKeySignIn,
+                challenge.to_vec(),
+            ),
+            ("approval", device_proof::Purpose::Approval, approval),
+        ] {
+            let seed: [u8; device_proof::SEED_LEN] = rnd()?;
+            let public = device_proof::public_key_in::<G>(&seed)?;
+            let message = device_proof::message(purpose, &proof, &subject);
+            let signature = device_proof::sign_in::<G>(&seed, purpose, &proof, &subject)?;
+            cases.push(json!({
+                "name": name,
+                "purpose": purpose as u8,
+                "mldsa_seed": hx(&seed),
+                "public_key": hx(&public),
+                "key_hash": hx(&G::sha3_256(&public)),
+                "proof": proof,
+                "subject": hx(&subject),
+                "message": hx(&message),
+                "signature": hx(&signature),
+            }));
+        }
+        Ok(document(
+            "device-proof",
+            "message = \"kemlock/v1/device-proof\" || u8(purpose) || SHA3-256(proof) || \
+             SHA3-256(subject), 88 bytes; signature = ML-DSA-87.Sign(seed, message, ctx = empty) \
+             (4627), deterministic here. `proof` is text, hashed as sent; key_hash = \
+             SHA3-256(public_key).",
+            cases,
         ))
     })
 }

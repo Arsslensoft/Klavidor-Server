@@ -15,6 +15,7 @@
 use super::devices::{DeviceChallengeResponse, DeviceVerifyRequest, token_response};
 use super::guard;
 use super::view::MaybeView;
+use crate::device_proof::{self, DpopText};
 use crate::dto::{MergedVersionDto, ResolveRequest, ResolveResponse, TokenResponse, decode};
 use crate::extract::{Body, Proof};
 use crate::openapi::ProblemDoc;
@@ -75,6 +76,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 events: self.store.clone(),
                 two_factor: self.store.clone(),
                 config: self.auth_config(),
+                second_key: None,
             },
             sso: RequireSso {
                 membership: self.store.clone(),
@@ -112,6 +114,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         State(api): State<Self>,
         proof: Proof,
         MaybeView(view): MaybeView,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<TokenResponse>, Problem> {
         let now = api.now();
@@ -120,11 +123,19 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             return Err(Problem::not_found());
         }
         let request: DeviceVerifyRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         let challenge = decode("challenge", &request.challenge)?;
         if let Some(user) = api.key_sign_in().holder(&challenge).await? {
             api.settled(user).await?;
         }
-        let verified = api.key_sign_in().verify(&challenge, &proof.jkt).await;
+        let verified = api
+            .key_sign_in()
+            .verify_proving(
+                &challenge,
+                &proof.jkt,
+                device_proof::shown(second.as_ref(), &dpop),
+            )
+            .await;
         api.log_attempt(api.attempt("device-key", None, &verified, proof.ip, token_ids))
             .await;
         let tokens = verified?;
@@ -173,7 +184,7 @@ fn doc_device_key_challenge() {}
     request_body = DeviceVerifyRequest,
     responses(
         (status = 200, description = "Signed in with the device key; no password was involved", body = TokenResponse),
-        (status = 401, description = "The challenge is wrong, expired, or for another key", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "The challenge is wrong, expired, or for another key. Or `device-proof-required`, `device-proof-invalid` or `device-proof-mismatch` for the device's second key", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

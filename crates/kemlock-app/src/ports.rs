@@ -596,6 +596,45 @@ pub trait DeviceRepo: Send + Sync {
         self.upsert(device)
     }
 
+    /// [`DeviceRepo::register`] with the hash of the second key the sign-in proved, written in
+    /// the same write; `None` when it proved none, and the device then holds none
+    /// (`docs/crypto.md`, "Device proofs"). The default keeps no second key.
+    fn register_with_second_key(
+        &self,
+        device: &Device,
+        second_key: Option<[u8; 32]>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = second_key;
+        self.register(device)
+    }
+
+    /// The hash of the second key the device holds for the DPoP key it has now. The default
+    /// holds none.
+    fn second_key(
+        &self,
+        id: DeviceId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// The one conditional write of a renewal that passed every check. It marks the device seen,
+    /// as [`DeviceRepo::touch_seen`], and only while the second key held for `jkt` is none or
+    /// `second_key`; a `second_key` is kept by it at the server that speaks for the account. With
+    /// `None` it writes only where none is held. False when nothing was written. The default
+    /// keeps no second key.
+    fn touch_seen_with_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        second_key: Option<[u8; 32]>,
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = (user, second_key);
+        self.touch_seen(id, jkt, at)
+    }
+
     fn list(&self, user: UserId) -> impl Future<Output = Result<Vec<Device>, StoreError>> + Send;
 
     /// Whether every device of the account seen since `seen_since` reports `feature`; a desktop

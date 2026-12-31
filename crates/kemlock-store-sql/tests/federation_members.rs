@@ -55,6 +55,7 @@ fn registration(id: DeviceId) -> MemberDevice {
         name: "A device".to_owned(),
         kind: DeviceKind::KemlockAndroid,
         dpop_jkt: Some(format!("jkt-{}", id.0)),
+        second_key: None,
         created_at: MADE_AT.unix_timestamp(),
     }
 }

@@ -1,4 +1,4 @@
-//! SHA-256, HMAC, HKDF-SHA-512 and a constant-time comparison.
+//! SHA-256, SHA3-256, HMAC, HKDF-SHA-512 and a constant-time comparison.
 
 use subtle::ConstantTimeEq as _;
 
@@ -7,6 +7,11 @@ use crate::backend::{Active, Backend};
 /// SHA-256 of `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Active::sha256(data)
+}
+
+/// SHA3-256 (FIPS 202, not Keccak-256) of `data`.
+pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+    Active::sha3_256(data)
 }
 
 /// HMAC-SHA-256 of `data` under `key` (any length).
@@ -44,6 +49,14 @@ mod tests {
         assert_eq!(
             hex::encode(sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha3_256_known_answer() {
+        assert_eq!(
+            hex::encode(sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
         );
     }
 

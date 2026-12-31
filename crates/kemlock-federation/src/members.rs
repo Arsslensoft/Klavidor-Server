@@ -26,7 +26,7 @@
 //! | 10 | key version |
 //! | 11 | created at, Unix seconds |
 //! | 12 | updated at, Unix seconds |
-//! | 13 | devices: array of maps `{0: id (16), 1: name, 2: kind, 3: DPoP thumbprint (absent when none), 4: created at}` |
+//! | 13 | devices: array of maps `{0: id (16), 1: name, 2: kind, 3: DPoP thumbprint (absent when none), 4: created at, 5: SHA3-256 of the second public key (32 bytes, absent when none or when a server of the set doesn't read it)}` |
 //! | 14 | past bundles, absent when there are none: array of `[key version, public bundle, bundle signature, superseded at (Unix seconds)]` in ascending key version, the bundles the account had before its current key version, so a replica can check a write signed under one (docs/crypto.md, "Signed item writes") |
 
 use crate::cbor::Value;
@@ -39,6 +39,10 @@ pub const KIND: &str = "member-account";
 /// The kind a space's new home carries an account under when a former home spoke for it
 /// ([`Inherited`]). A server that predates it keeps it, and applies it once it is updated.
 pub const HEIR_KIND: &str = "member-heir";
+/// What a server's descriptor lists when it reads the hash of a device's second key, field 5 of
+/// a device (`docs/federation.md`, "A device's second key"). A server that doesn't refuses the
+/// whole record over the field, so it goes only when every server of a vault's set lists this.
+pub const DEVICE_PROOF2_CAPABILITY: &str = "x-kemlock-device-proof2";
 /// The kind that says which devices a member signed out ([`SignedOut`]).
 pub const SIGNED_OUT_KIND: &str = "member-signed-out";
 /// The most signed-out devices one record names; past it those signed out longest ago are left out.
@@ -70,6 +74,9 @@ pub struct MemberDevice {
     /// The RFC 7638 thumbprint of the device's DPoP key, which is what a replica checks a
     /// device-key sign-in against.
     pub dpop_jkt: Option<String>,
+    /// SHA3-256 of the device's second public key (`docs/crypto.md`, "Device proofs"). `None`
+    /// says nothing: a replica keeps what it holds.
+    pub second_key: Option<[u8; 32]>,
     /// Unix seconds.
     pub created_at: i64,
 }
@@ -179,6 +186,9 @@ impl MemberAccount {
                             if let Some(jkt) = &d.dpop_jkt {
                                 e.push((3, Value::text(jkt)));
                             }
+                            if let Some(hash) = &d.second_key {
+                                e.push((5, Value::bytes(hash)));
+                            }
                             Value::map(e)
                         })
                         .collect(),
@@ -233,7 +243,7 @@ impl MemberAccount {
         let mut devices = Vec::with_capacity(device_values.len());
         for v in device_values {
             let d = v.as_fields()?;
-            d.only(&[0, 1, 2, 3, 4])?;
+            d.only(&[0, 1, 2, 3, 4, 5])?;
             devices.push(MemberDevice {
                 id: DeviceId(uuid16(d.fixed::<16>(0)?)),
                 name: d.text(1)?.to_owned(),
@@ -241,6 +251,14 @@ impl MemberAccount {
                 dpop_jkt: d
                     .get(3)
                     .map(|v| v.as_text().map(str::to_owned))
+                    .transpose()?,
+                second_key: d
+                    .get(5)
+                    .map(|v| {
+                        <[u8; 32]>::try_from(v.as_bytes()?).map_err(|_| {
+                            FedError::Malformed("the hash of a second key is 32 bytes")
+                        })
+                    })
                     .transpose()?,
                 created_at: from_secs(d.uint(4)?)?,
             });
@@ -431,6 +449,7 @@ mod tests {
                     name: "Pixel".to_owned(),
                     kind: DeviceKind::KemlockAndroid,
                     dpop_jkt: Some("thumbprint".to_owned()),
+                    second_key: None,
                     created_at: 1_700_000_050,
                 },
                 MemberDevice {
@@ -438,6 +457,7 @@ mod tests {
                     name: "Web".to_owned(),
                     kind: DeviceKind::Other,
                     dpop_jkt: None,
+                    second_key: None,
                     created_at: 1_700_000_060,
                 },
             ],
@@ -489,6 +509,47 @@ mod tests {
             entries.push((20, Value::Uint(1)));
         }
         assert!(MemberAccount::from_payload(&value.encode()).is_err());
+    }
+
+    /// `account()` with one device, whose field 5 is `field`.
+    fn with_field_5(field: Option<Value>) -> Vec<u8> {
+        let mut a = account();
+        a.devices.truncate(1);
+        let mut value = Value::decode(&a.to_payload()).expect("decode");
+        if let Value::Map(entries) = &mut value
+            && let Some((_, Value::Array(devices))) = entries.iter_mut().find(|(k, _)| *k == 13)
+            && let Some(Value::Map(device)) = devices.first_mut()
+            && let Some(field) = field
+        {
+            device.push((5, field));
+        }
+        value.encode()
+    }
+
+    #[test]
+    fn a_second_key_hash_is_field_5_of_a_device() {
+        let mut a = account();
+        a.devices.truncate(1);
+        a.devices[0].second_key = Some([9; 32]);
+        let back = MemberAccount::from_payload(&a.to_payload()).expect("a payload");
+        assert_eq!(back.devices[0].second_key, Some([9; 32]));
+
+        // Absent says nothing.
+        let back = MemberAccount::from_payload(&with_field_5(None)).expect("a payload");
+        assert_eq!(back.devices[0].second_key, None);
+    }
+
+    #[test]
+    fn a_second_key_hash_of_another_length_is_malformed() {
+        for length in [0, 31, 33] {
+            let field = Value::bytes(&vec![9; length]);
+            assert!(
+                MemberAccount::from_payload(&with_field_5(Some(field))).is_err(),
+                "{length} bytes"
+            );
+        }
+        let field = Value::text("none");
+        assert!(MemberAccount::from_payload(&with_field_5(Some(field))).is_err());
     }
 
     #[test]

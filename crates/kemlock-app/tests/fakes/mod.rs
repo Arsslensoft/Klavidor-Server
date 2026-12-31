@@ -61,6 +61,12 @@ struct StoreInner {
     sign_in_requests_off: HashSet<UserId>,
     users: HashMap<UserId, User>,
     devices: HashMap<DeviceId, Device>,
+    /// The second key of a device, with the DPoP thumbprint it was written for.
+    second_keys: HashMap<DeviceId, (String, [u8; 32])>,
+    /// Another server speaks for the accounts here, as at a replica: nothing is enrolled.
+    speaks_elsewhere: bool,
+    /// What another request does between a renewal's check and its write.
+    meanwhile: Option<Meanwhile>,
     tokens: HashMap<[u8; 32], RefreshToken>,
     /// Families that were revoked: a token of one is dead whatever rows it has.
     revoked: HashSet<Uuid>,
@@ -116,6 +122,17 @@ struct StoreInner {
     resilience: HashMap<UserId, kemlock_domain::UserResilience>,
 }
 
+/// What happens to a device between a renewal's check of it and its write.
+#[derive(Clone, Copy)]
+pub(crate) enum Meanwhile {
+    /// Another request enrols the key with this hash.
+    Enrolled([u8; 32]),
+    /// The device is signed out.
+    SignedOut,
+    /// The database says it wrote no row, as one may for a row that already had the values.
+    NotReported,
+}
+
 #[derive(Clone)]
 pub(crate) struct FakeStore {
     inner: Arc<Mutex<StoreInner>>,
@@ -138,6 +155,34 @@ impl FakeStore {
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().expect("the store lock isn't poisoned")
+    }
+
+    /// The hash of the second key `device` holds for the DPoP key it has now.
+    pub(crate) fn second_key_of(&self, device: DeviceId) -> Option<[u8; 32]> {
+        let g = self.lock();
+        let (jkt, hash) = g.second_keys.get(&device)?;
+        let now = g.devices.get(&device)?.dpop_jkt.as_deref()?;
+        (now == jkt).then_some(*hash)
+    }
+
+    /// From here on another server speaks for the accounts, as at a replica.
+    pub(crate) fn speak_elsewhere(&self, elsewhere: bool) {
+        self.lock().speaks_elsewhere = elsewhere;
+    }
+
+    /// Holds `hash` for `device`, as a record copied from the home leaves it.
+    pub(crate) fn hold_second_key(&self, device: DeviceId, hash: [u8; 32]) {
+        let mut g = self.lock();
+        let jkt = g.devices[&device]
+            .dpop_jkt
+            .clone()
+            .expect("the device has a key");
+        g.second_keys.insert(device, (jkt, hash));
+    }
+
+    /// Makes `event` happen just before the next write of a renewal.
+    pub(crate) fn before_renewal_write(&self, event: Meanwhile) {
+        self.lock().meanwhile = Some(event);
     }
 
     /// The devices an SSO sign-in started that a second step finished.
@@ -703,6 +748,70 @@ impl DeviceRepo for FakeStore {
     async fn upsert(&self, device: &Device) -> Result<(), StoreError> {
         self.lock().devices.insert(device.id, device.clone());
         Ok(())
+    }
+
+    async fn register_with_second_key(
+        &self,
+        device: &Device,
+        second_key: Option<[u8; 32]>,
+    ) -> Result<(), StoreError> {
+        let mut g = self.lock();
+        g.devices.insert(device.id, device.clone());
+        match (second_key, &device.dpop_jkt) {
+            (Some(hash), Some(jkt)) => {
+                g.second_keys.insert(device.id, (jkt.clone(), hash));
+            }
+            _ => {
+                g.second_keys.remove(&device.id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        Ok(self.second_key_of(id))
+    }
+
+    async fn touch_seen_with_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        second_key: Option<[u8; 32]>,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let mut g = self.lock();
+        match g.meanwhile.take() {
+            Some(Meanwhile::Enrolled(hash)) => {
+                g.second_keys.insert(id, (jkt.to_owned(), hash));
+            }
+            Some(Meanwhile::SignedOut) => {
+                g.devices.remove(&id);
+            }
+            Some(Meanwhile::NotReported) => return Ok(false),
+            None => {}
+        }
+        let held = g
+            .second_keys
+            .get(&id)
+            .filter(|(of, _)| of == jkt)
+            .map(|(_, hash)| *hash);
+        if held.is_some() && held != second_key {
+            return Ok(false);
+        }
+        let speaks = !g.speaks_elsewhere;
+        match g.devices.get_mut(&id) {
+            Some(device) if device.user == user && device.dpop_jkt.as_deref() == Some(jkt) => {
+                device.last_seen_at = at;
+            }
+            _ => return Ok(false),
+        }
+        if let Some(hash) = second_key
+            && speaks
+        {
+            g.second_keys.insert(id, (jkt.to_owned(), hash));
+        }
+        Ok(true)
     }
 
     async fn list(&self, user: UserId) -> Result<Vec<Device>, StoreError> {
@@ -1675,6 +1784,8 @@ pub(crate) struct World {
     pub(crate) setup: Arc<SetupState>,
     pub(crate) config: AuthConfig,
     pub(crate) prelogin_secret: [u8; 32],
+    /// The hash of the second key the next sign-in proved, if it proved one.
+    pub(crate) second_key: Option<[u8; 32]>,
 }
 
 impl World {
@@ -1690,6 +1801,7 @@ impl World {
             setup: SetupState::new(),
             config: AuthConfig::default(),
             prelogin_secret: [9u8; 32],
+            second_key: None,
         }
     }
 
@@ -1767,6 +1879,7 @@ impl World {
             events: self.store.clone(),
             two_factor: self.store.clone(),
             config: self.config,
+            second_key: self.second_key,
         }
     }
 

@@ -1805,3 +1805,135 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     assert_eq!(rk_fin.status, StatusCode::OK);
     assert_eq!(rk_fin.json()["epoch"], 2);
 }
+
+#[tokio::test]
+async fn an_opaque2_login_takes_a_device_proof_over_the_login_state() {
+    use kemlock_crypto::{
+        bundle::Bundle,
+        kx1,
+        opaque2::{self, LoginStartMsg, RegistrationStartMsg},
+        password_wrap::{auth_secret_v3, seal_v3},
+        sig2,
+        sk2::ClientSecretKeyV2,
+    };
+
+    let rig = rig();
+    let client = rig.client();
+    rig.app.api.live.set_allow_opaque2(true);
+    let email = "pq@example.org";
+    let pre = client
+        .post("/kem/v1/auth/prelogin", json!({"email": email}))
+        .await
+        .json();
+    let epoch = u32::try_from(pre["opaqueEpoch"].as_u64().expect("an epoch")).expect("small");
+    let server = kx1::PublicKey::from_bytes(&unb64(
+        pre["serverKx1Public"].as_str().expect("serverKx1Public"),
+    ))
+    .expect("a key");
+    let sk2 = ClientSecretKeyV2::generate();
+    let salt = [0x12u8; 16];
+    let secret: [u8; 32] =
+        *auth_secret_v3(&PASSWORD, sk2.as_bytes(), &salt).expect("auth_secret_v3");
+    let (state, request) =
+        opaque2::client_registration_start(&secret, email.as_bytes(), epoch, &server)
+            .expect("registration start");
+    let message = RegistrationStartMsg::from_bytes(&request).expect("a message");
+    let started = client
+        .post(
+            "/kem/v2/auth/register/start",
+            json!({
+                "email": email,
+                "epoch": message.epoch,
+                "ctS": b64(&message.ct_s),
+                "sealedOprfReq": b64(&message.sealed_oprf_req),
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let (record, export_key) = opaque2::client_registration_finish(
+        state,
+        &secret,
+        &unb64(started.json()["sealedOprfResp"].as_str().expect("a response")),
+    )
+    .expect("registration finish");
+    let user = UserId::random();
+    let wrapped_root = seal_v3(
+        &PASSWORD,
+        sk2.as_bytes(),
+        &export_key,
+        &RootKey::from_bytes(&[0x7a; 64]),
+        user.as_bytes(),
+        1,
+    )
+    .expect("seal_v3");
+    let signing = sig2::SigningKey::from_bytes(&[0x33; 64]);
+    let (_, user_key) = kx1::generate().expect("a key pair");
+    let bundle = Bundle {
+        account_id: *user.as_bytes(),
+        key_version: 1,
+        kx1_public: user_key,
+        sig_public: signing.public_key().expect("a public key").into(),
+    };
+    let finished = client
+        .post(
+            "/kem/v2/auth/register/finish",
+            json!({
+                "userId": user.to_string(),
+                "email": email,
+                "name": "Ada",
+                "opaque2Record": b64(&record),
+                "kdf": default_kdf_json(&salt),
+                "wrappedRootKey": b64(&wrapped_root),
+                "publicBundle": b64(&bundle.to_bytes()),
+                "bundleSignature": b64(&bundle.sign(&signing).expect("a signature")),
+                "sealedPrivateKeys": b64(&[0xcc; 189]),
+                "secretKeyVersion": 2,
+            }),
+        )
+        .await;
+    assert_eq!(finished.status, StatusCode::CREATED, "{:?}", finished.json());
+
+    let (state, request) =
+        opaque2::client_login_start(&secret, email.as_bytes(), epoch, &server)
+            .expect("login start");
+    let message = LoginStartMsg::from_bytes(&request).expect("a message");
+    let started = client
+        .post(
+            "/kem/v2/auth/login/start",
+            json!({
+                "email": email,
+                "epoch": message.epoch,
+                "clientNonce": b64(&message.client_nonce),
+                "ctS": b64(&message.ct_s),
+                "ephCPk": b64(message.eph_c_pk.as_bytes()),
+                "sealedOprfReq": b64(&message.sealed_oprf_req),
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let (client_mac, _session_key, _export_key) = opaque2::client_login_finish(
+        state,
+        &secret,
+        &unb64(started["response"].as_str().expect("a response")),
+    )
+    .expect("login finish");
+    let login_state = started["loginStateToken"].as_str().expect("a state");
+    let body = json!({
+        "email": email,
+        "loginStateToken": login_state,
+        "clientMac": b64(&client_mac),
+        "device": test_device(),
+    });
+
+    common::signs_in_proving(
+        &rig.app,
+        &client,
+        "/kem/v2/auth/login/finish",
+        &body,
+        &unb64(login_state),
+        kemlock_app::devices::pq_proof::Purpose::Refresh,
+        kemlock_app::devices::pq_proof::Purpose::SignIn,
+    )
+    .await;
+}

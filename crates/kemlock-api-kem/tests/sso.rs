@@ -7,9 +7,10 @@ mod sso_fakes;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{App, Client, Reply, Req, Session, b64};
+use common::{App, Client, Reply, Req, Session, b64, signs_in_proving, unb64};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{SsoApiDoc, SsoRuntime, sso_router};
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox, SecurityChange};
 use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
 use kemlock_app::sso::links::link_id;
@@ -334,6 +335,31 @@ async fn a_full_sign_in_makes_an_account_and_issues_tokens_the_api_accepts() {
         .get_authed("/kem/v1/sync", &session.access_token)
         .await;
     assert_eq!(stolen.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn finish_takes_a_device_proof_over_the_code() {
+    let sso = sso();
+    let client = sso.device();
+    sso.start(&client).await;
+    let redirected = sso.browser(&client, "provider-code-1").await;
+    let code = code_of(redirected.header("location").expect("Location"));
+    let body = json!({
+        "code": code,
+        "verifier": sso.verifier,
+        "device": {"name": "Pixel", "kind": "kemlock-android"},
+    });
+
+    signs_in_proving(
+        &sso.app,
+        &client,
+        "/kem/v1/auth/sso/finish",
+        &body,
+        &unb64(&code),
+        Purpose::Refresh,
+        Purpose::SignIn,
+    )
+    .await;
 }
 
 #[tokio::test]

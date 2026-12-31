@@ -134,6 +134,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     "reload-share",
                     "rotation-2",
                     "client-features",
+                    // Refresh, sign-in and approval take a second device key's proof.
+                    "device-proof-2",
                 ]
                 .map(str::to_owned)
                 .to_vec();

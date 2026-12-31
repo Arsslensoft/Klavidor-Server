@@ -78,6 +78,7 @@ pub mod argon2id;
 pub mod bundle;
 pub mod confirm;
 pub mod dedup;
+pub mod device_proof;
 pub mod ed25519;
 #[cfg(feature = "fips")]
 pub mod fips;

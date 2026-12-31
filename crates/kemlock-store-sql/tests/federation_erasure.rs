@@ -253,6 +253,7 @@ async fn a_replica_deletes_its_copy_of_an_erased_vault_and_the_copied_account() 
             name: "Pixel".to_owned(),
             kind: DeviceKind::KemlockAndroid,
             dpop_jkt: Some("jkt".to_owned()),
+            second_key: None,
             created_at: MADE_AT.unix_timestamp(),
         }],
     };
@@ -519,6 +520,7 @@ async fn a_copied_account_follows_the_home_it_came_from_and_no_other() {
         name: "Thief".to_owned(),
         kind: DeviceKind::KemlockAndroid,
         dpop_jkt: Some("thief-jkt".to_owned()),
+        second_key: None,
         created_at: MADE_AT.unix_timestamp(),
     }];
     assert_eq!(
@@ -573,6 +575,7 @@ async fn a_copied_account_cannot_take_a_device_of_another_account() {
         name: "Mine".to_owned(),
         kind: DeviceKind::KemlockAndroid,
         dpop_jkt: Some("eve-jkt".to_owned()),
+        second_key: None,
         created_at: MADE_AT.unix_timestamp(),
     }];
     store
@@ -882,6 +885,7 @@ fn registration(id: DeviceId, name: &str) -> MemberDevice {
         name: name.to_owned(),
         kind: DeviceKind::KemlockAndroid,
         dpop_jkt: Some(format!("{name}-jkt")),
+        second_key: None,
         created_at: MADE_AT.unix_timestamp(),
     }
 }

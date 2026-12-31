@@ -3,6 +3,7 @@
 use super::attempts;
 use super::guard;
 use super::new_device::announce;
+use crate::device_proof::{self, DpopText};
 use crate::dto::{
     EmailRequest, KdfDto, MethodsResponse, Opaque2LoginFinishRequest, Opaque2LoginStartRequest,
     Opaque2LoginStartResponse, Opaque2RegisterFinishRequest, Opaque2RegisterStartRequest,
@@ -306,9 +307,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     pub(crate) async fn handle_opaque_finish(
         State(api): State<Self>,
         proof: Proof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<SignInResponse>, Problem> {
         let request: OpaqueFinishRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         check_email_len(&request.email)?;
         let login_state = decode("loginState", &request.login_state)?;
         let finalization = decode("finalization", &request.finalization)?;
@@ -322,6 +325,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // A change of the account's sign-in that is still running is waited out, so that this
         // answer holds. Before the login state is spent: an answer of "busy" costs nothing.
         api.settled_email(&request.email).await?;
+        // A refused device proof costs no login state.
+        let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &login_state)?;
         // A login state finishes once, whether the password was right or not, and is spent before
         // the request takes a place in the account's line: a replayed one costs nobody anything.
         match api.spend_open_state(proof.ip, &login_state, api.now()) {
@@ -339,8 +344,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             proof.ip,
         )
         .await?;
-        let finished = api
-            .sign_in()
+        let mut sign_in = api.sign_in();
+        sign_in.sessions.second_key = second_key;
+        let finished = sign_in
             .finish(OpaqueFinishInput {
                 email: request.email,
                 login_state,
@@ -566,9 +572,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     pub(crate) async fn handle_opaque2_login_finish(
         State(api): State<Self>,
         proof: Proof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<SignInResponse>, Problem> {
         let request: Opaque2LoginFinishRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         check_email_len(&request.email)?;
         let login_state = request.state_bytes()?;
         let finalization = request.mac_bytes()?;
@@ -577,6 +585,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.sign_in()
             .check_login_state_v2_for(&login_state, &request.email)?;
         api.settled_email(&request.email).await?;
+        let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &login_state)?;
         match api.spend_open_state(proof.ip, &login_state, api.now()) {
             Ok(true) => {}
             Ok(false) => return Err(Problem::bad_request("the login state was already used")),
@@ -589,8 +598,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             proof.ip,
         )
         .await?;
-        let finished = api
-            .sign_in()
+        let mut sign_in = api.sign_in();
+        sign_in.sessions.second_key = second_key;
+        let finished = sign_in
             .finish_v2(OpaqueFinishInput {
                 email: request.email,
                 login_state,
@@ -655,9 +665,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     pub(crate) async fn handle_two_factor(
         State(api): State<Self>,
         proof: Proof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<TokenResponse>, Problem> {
         let request: TwoFactorRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         let challenge = decode("challenge", &request.challenge)?;
         let now = api.now();
         guard(&api.limits.sign_in, &ip_key(proof.ip), now)?;
@@ -678,9 +690,12 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             return Err(AppError::ChallengeExpired.into());
         }
         api.settled(user).await?;
+        // A refused device proof is no wrong try.
+        let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
         attempts::reserve_second_step(&api, user, now).await?;
-        let finished = api
-            .sign_in()
+        let mut sign_in = api.sign_in();
+        sign_in.sessions.second_key = second_key;
+        let finished = sign_in
             .second_step(SecondStepInput {
                 challenge: challenge.clone(),
                 method,
@@ -707,6 +722,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     pub(crate) async fn handle_token(
         State(api): State<Self>,
         proof: RefreshProof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Json<TokenResponse>, Problem> {
         let request: RefreshRequest = body.json()?;
@@ -715,9 +731,15 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         }
         // Checked before the refresh token is used up.
         let features = client_features(request.client_features)?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         let refreshed = api
             .refresh()
-            .execute_reporting(&request.refresh_token, &proof.jkt, features)
+            .execute_proving(
+                &request.refresh_token,
+                &proof.jkt,
+                features,
+                device_proof::shown(second.as_ref(), &dpop),
+            )
             .await;
         if let Ok(tokens) = &refreshed {
             // A proof raced to the same end is refused here, and the refresh token's rotation

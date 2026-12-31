@@ -167,6 +167,23 @@ impl From<AppError> for Problem {
                 "unauthorized",
                 "The credentials are wrong or have expired",
             ),
+            // No `WWW-Authenticate: DPoP error="invalid_token"`: the access token is not what
+            // was refused, and renewing it would not help.
+            AppError::DeviceProofRequired => Problem::new(
+                StatusCode::UNAUTHORIZED,
+                "device-proof-required",
+                "This device has to prove itself",
+            ),
+            AppError::DeviceProofInvalid => Problem::new(
+                StatusCode::UNAUTHORIZED,
+                "device-proof-invalid",
+                "The device's proof could not be checked",
+            ),
+            AppError::DeviceProofMismatch => Problem::new(
+                StatusCode::UNAUTHORIZED,
+                "device-proof-mismatch",
+                "The device's proof does not match this device",
+            ),
             AppError::CodeWrong => Problem::new(
                 StatusCode::UNAUTHORIZED,
                 "code-wrong",

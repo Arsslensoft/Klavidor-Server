@@ -937,6 +937,15 @@ impl<S: FedStore> Replica<S> {
             {
                 account.past_bundles.clear();
             }
+            // The same for the second keys of the devices (field 5).
+            if !self
+                .vault_advertises(vault, members::DEVICE_PROOF2_CAPABILITY)
+                .await?
+            {
+                for device in &mut account.devices {
+                    device.second_key = None;
+                }
+            }
             match origin {
                 Some(origin) => {
                     let heir = Inherited { origin, account };
@@ -1002,6 +1011,7 @@ mod tests {
                 name: "Pixel".to_owned(),
                 kind: DeviceKind::KemlockAndroid,
                 dpop_jkt: Some("thumbprint".to_owned()),
+                second_key: None,
                 created_at: 1_700_000_050,
             }],
         }
@@ -1563,6 +1573,72 @@ mod tests {
             .expect("updated");
         assert_eq!(a.publish_members(space).await.expect("published"), 1);
         assert_eq!(published(&a).await, 1);
+    }
+
+    /// A server that doesn't know field 5 refuses the whole account record, so none reaches it.
+    #[tokio::test]
+    async fn an_older_replica_never_receives_the_new_field() {
+        use crate::ports::{Peer, PeerRepo, PeerState};
+        let ia = identity(1, NOW, &Suite::IMPLEMENTED);
+        let a = Replica::new(MemoryStore::new(ia.server), Arc::new(ia));
+        let snapshot = crate::testing::space_snapshot(SpaceId::random());
+        let space = Owner::Space(snapshot.state.space.id);
+        let member = snapshot.state.members[0].clone();
+        let mut acct = account(member.user);
+        acct.devices[0].second_key = Some([9; 32]);
+        let peer = ServerId::random();
+        let paired = |suites: Vec<String>| Peer {
+            id: peer,
+            operator: "Other".to_owned(),
+            identity_key: vec![1; 8],
+            addresses: vec!["https://other.example.org".to_owned()],
+            suites,
+            state: PeerState::Paired,
+            paired_at: NOW,
+            last_seen: None,
+        };
+        a.store
+            .insert_peer(&paired(Vec::new()))
+            .await
+            .expect("a peer");
+        a.federate(space, vec![peer]).await.expect("federate");
+        a.store.set_members(space, vec![member.user]);
+        a.store.set_member_account(acct.clone());
+
+        let published = |a: &Replica<MemoryStore>| {
+            let store = a.store.clone();
+            async move {
+                let records = store
+                    .home_records(space, 0, u32::MAX)
+                    .await
+                    .expect("records");
+                let last = records
+                    .iter()
+                    .filter(|r| r.record.kind == members::KIND)
+                    .max_by_key(|r| r.record.index)
+                    .expect("an account record");
+                MemberAccount::from_payload(&last.record.payload)
+                    .expect("the record still reads")
+                    .devices[0]
+                    .second_key
+            }
+        };
+        a.publish_members(space).await.expect("published");
+        assert_eq!(published(&a).await, None);
+
+        // It is upgraded and says so: the record is made again, with the hash.
+        let upgraded = paired(vec![members::DEVICE_PROOF2_CAPABILITY.to_owned()]);
+        a.store
+            .update_peer_descriptor(
+                peer,
+                &upgraded.operator,
+                &upgraded.addresses,
+                &upgraded.suites,
+            )
+            .await
+            .expect("updated");
+        assert_eq!(a.publish_members(space).await.expect("published"), 1);
+        assert_eq!(published(&a).await, Some([9; 32]));
     }
 
     #[tokio::test]

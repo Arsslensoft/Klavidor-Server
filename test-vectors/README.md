@@ -46,6 +46,7 @@ carries the bytes, and the check is to open them and to re-seal with the nonce t
 | `prf-wrap-v2.json` | The passkey PRF wrap, version 2: the wrap key from the PRF output and the Secret Key, aad, wrapped root key |
 | `secret-key-copy.json` | The sealed copy of the Secret Key: user key, child key, aad, the 60 sealed bytes and the key's `KL2-` text |
 | `send-v2.json` | Sends with a password, format 2: the Argon2id output, the proof the server is given, the payload key from the link key and the password, the sealed payload, meta and link key, a KMA1 file and the link with its format |
+| `device-proof.json` | The second device key, one case per purpose: the ML-DSA-87 seed, public key and its SHA3-256, the DPoP proof as a string, the subject bytes, the 88-byte message and a deterministic signature |
 
 `SHA256SUMS` lists the files in `sha256sum -c` format.
 

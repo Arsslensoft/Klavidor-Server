@@ -787,6 +787,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             events: self.store.clone(),
             two_factor: self.store.clone(),
             config: self.auth_config(),
+            second_key: None,
         }
     }
 

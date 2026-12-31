@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use common::*;
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::b64url;
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::federation_view::{
     BoxFut, CancelOutcome, EarlierRecord, FederationView, NotKept, PeerHealthView, PeerStatus,
     Resolution, ResumeOutcome, ServerEntry, ServerRole, SharedView, SiblingSet, VaultServers,
@@ -675,6 +676,41 @@ async fn a_copied_accounts_device_signs_in_with_its_key_and_no_password() {
         .get_authed("/kem/v1/sync", &tokens.access_token)
         .await;
     assert_eq!(synced.status, StatusCode::OK, "{:?}", synced.json());
+}
+
+#[tokio::test]
+async fn a_device_key_sign_in_takes_the_second_keys_proof() {
+    let view = Arc::new(FakeView::default());
+    let (app, client) = with_view(view.clone());
+    let registered = register_and_sign_in(&client, "sam@example.org").await;
+    // An account this server speaks for again, without its password: a copy enrols nothing.
+    view.returned_accounts
+        .lock()
+        .expect("lock")
+        .insert(user_of(&registered));
+    view.registered_here
+        .lock()
+        .expect("lock")
+        .insert(registered.device_id.clone());
+    let challenge = client
+        .post(CHALLENGE, json!({"deviceId": registered.device_id}))
+        .await;
+    assert_eq!(challenge.status, StatusCode::OK, "{:?}", challenge.json());
+    let challenge = challenge.json()["challenge"]
+        .as_str()
+        .expect("a challenge")
+        .to_owned();
+
+    signs_in_proving(
+        &app,
+        &client,
+        VERIFY,
+        &json!({"challenge": challenge}),
+        &unb64(&challenge),
+        Purpose::SignIn,
+        Purpose::DeviceKeySignIn,
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod background;
+pub mod device_proof;
 pub mod dpop;
 pub mod dto;
 pub mod extract;
