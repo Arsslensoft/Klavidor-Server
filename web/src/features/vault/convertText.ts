@@ -283,6 +283,19 @@ export class NoteText {
     return undefined;
   }
 
+  /** The values of every line labelled with one of `names` that `valid` takes; the lines leave the text. */
+  takeAll(names: ReadonlySet<string>, valid?: (value: string) => boolean): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.length; i += 1) {
+      const said = this.labelled(i);
+      if (!said || said.value === '' || !names.has(labelName(said.name))) continue;
+      if (valid && !valid(said.value)) continue;
+      this.drop(i);
+      out.push(said.value);
+    }
+    return out;
+  }
+
   /** What is left: the text exactly as it was when nothing was taken. */
   rest(): string {
     return this.changed ? tidyText(this.lines.filter((line) => line !== null).join('\n')) : this.original;
@@ -461,8 +474,11 @@ export function otpUriIn(text: string): { otp: OtpValue; start: number; end: num
     if (lineEnd < 0) lineEnd = text.length;
     const whole = text.slice(match.index, Math.min(lineEnd, match.index + 4096)).trimEnd();
     const space = whole.search(/\s/);
-    // An issuer written with its spaces reads as the whole line; a sentence after the address as its first word.
-    for (const candidate of space > 0 ? [whole, whole.slice(0, space)] : [whole]) {
+    // A space with more parameters after it is inside the address, as an issuer written with its
+    // spaces; else the sentence goes on.
+    const word = whole.slice(0, space);
+    const candidates = space <= 0 ? [whole] : whole.indexOf('&', space) >= 0 ? [whole, word] : [word, whole];
+    for (const candidate of candidates) {
       const address = trimAddress(candidate);
       const otp = readOtpUri(address);
       if (otp) return { otp, start: match.index, end: match.index + address.length };

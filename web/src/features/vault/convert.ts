@@ -361,8 +361,8 @@ function readableField(entry: unknown): entry is { name: string; value: string }
   return typeof entry['name'] === 'string' && typeof entry['value'] === 'string' && entry['value'] !== '';
 }
 
-/** The most values of one kind read out of a note; the lines of any more stay in it. */
-const MOST_OF_ONE = 50;
+/** The most websites a login is given; the lines of any more stay in its note. */
+const MOST_WEBSITES = 100;
 
 type Valid = (value: string) => boolean;
 
@@ -410,12 +410,11 @@ class Reading {
       this.values = this.values.filter((value) => !own(value));
       return out;
     }
-    while (out.length < MOST_OF_ONE) {
-      const next = this.take(key, valid);
-      if (next === undefined) break;
-      out.push(next);
-    }
-    return out;
+    const named = (field: unknown): field is { name: string; value: string } =>
+      readableField(field) && this.names.says(field.name, key) && (!valid || valid(field.value));
+    const fromFields = this.fields.filter(named).map((field) => field.value);
+    this.fields = this.fields.filter((field) => !named(field));
+    return [...fromFields, ...this.text.takeAll(this.names.of(key), valid)];
   }
 
   /** Drops what says `value` again under `key`. */
@@ -631,11 +630,16 @@ function takeWebsites(reading: Reading, anyAddress = false): WebsiteRule[] {
   reading.rules = [];
   const seen = new Set(rules.map((rule) => rule.uri));
   const add = (url: string) => {
-    if (seen.has(url) || rules.length >= MOST_OF_ONE) return;
+    if (seen.has(url) || rules.length >= MOST_WEBSITES) return;
     seen.add(url);
     rules.push({ uri: url, match: 'default' });
   };
-  reading.takeAll('website', isWebsite).forEach(add);
+  // One at a time, so a line past the limit is not taken from the note and lost.
+  while (rules.length < MOST_WEBSITES) {
+    const next = reading.take('website', isWebsite);
+    if (next === undefined) break;
+    add(next);
+  }
   if (!anyAddress) return rules;
   for (const [index, line] of reading.text.entries()) {
     const found = urlsIn(line);
