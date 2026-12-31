@@ -203,11 +203,11 @@ page of this server, which takes only options the server signed, for five minute
 comes from `server.key`, so every replica has the same one.
 
 **Stronger password sign-in.** `KEMLOCK_STRONG_SIGN_IN`, or `strong_sign_in` in the console
-(Settings, Security), says which accounts get the `opaque2` protocol, which protects password
-sign-in against a future quantum computer:
+(Settings, Security), says which accounts get the `opaque2` protocol. It keeps sign-ins recorded
+from now on safe from future quantum computers. Older apps can't sign in to an account that has it.
 
 - `off`, the default: no account is started on it or moved to it;
-- `new-accounts`: new accounts start on it;
+- `new-accounts`: new accounts start on it when the app they sign up with can;
 - `everyone`: each other account also moves the next time its owner signs in with the password,
   once every device that still counts says it can. A phone or browser counts for 90 days after it
   was last seen.
