@@ -434,10 +434,20 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             SignedIn::Tokens(tokens) => tokens.user,
             SignedIn::SecondStep(step) => self.sign_in().challenge_user(&step.challenge)?,
         };
-        // A move takes the account to the active epoch itself.
-        let rekey_opaque_epoch = match &move_grant {
-            Some(_) => None,
-            None => self.sign_in().needed_opaque_rekey(user).await?,
+        // A move takes the account to the active epoch itself, so the hint to renew is left out
+        // beside a grant, and here when the second step will bring one.
+        let moves = match &signed_in {
+            SignedIn::Tokens(_) => move_grant.is_some(),
+            SignedIn::SecondStep(step) => {
+                self.sign_in()
+                    .move_due(&step.challenge, self.live.strong_sign_in())
+                    .await
+            }
+        };
+        let rekey_opaque_epoch = if moves {
+            None
+        } else {
+            self.sign_in().needed_opaque_rekey(user).await?
         };
         let move_grant = move_grant.map(|grant| b64url::encode(&grant));
         Ok(Json(match signed_in {

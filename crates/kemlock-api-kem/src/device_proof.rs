@@ -120,11 +120,7 @@ pub const TOKEN_ROUTES: &[TokenRoute] = &[
         "loginStateToken",
     ),
     // One login state for both protocols: the subject is the whole value.
-    proving(
-        "/kem/v2/auth/sign-in/finish",
-        Purpose::SignIn,
-        "loginState",
-    ),
+    proving("/kem/v2/auth/sign-in/finish", Purpose::SignIn, "loginState"),
     proving("/kem/v1/auth/passkey/verify", Purpose::SignIn, "challenge"),
     proving("/kem/v1/auth/sso/finish", Purpose::SignIn, "code"),
     proving("/kem/v1/auth/device/verify", Purpose::SignIn, "challenge"),

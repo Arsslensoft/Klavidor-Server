@@ -256,8 +256,10 @@ async fn refuse_ninth(store: &SqlStore, oldest: u32) -> u8 {
             eprintln!("  {account}");
         }
         eprintln!(
-            "Each moves to a newer epoch when it signs in. Ask them to, or delete them, then run \
-             `klavidor-cli opaque-epoch purge {oldest} --yes` and rotate again."
+            "Ask each person to change their master password, which moves the account; signing \
+             in alone isn't always enough. Enable a disabled account first. Delete only accounts \
+             nobody needs. Then run `klavidor-cli opaque-epoch purge {oldest} --yes` and rotate \
+             again."
         );
     }
     1

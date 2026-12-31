@@ -798,12 +798,17 @@ where
     }
 
     /// Installs the rotation. `actor` is the signed-in device. Returns the account as it is now.
+    ///
+    /// `before` is the account as [`Rotation::check`] read it before the password was spent, and
+    /// it is not read again: the store writes only while the row is still that one. A change of the
+    /// password, or a move of the sign-in, that lands in between refuses the install, which would
+    /// otherwise put a wrap made under the old record's export key beside the new record.
     pub async fn install(
         &self,
         actor: &Actor,
+        before: User,
         request: InstallRequest,
     ) -> Result<User, RotationError> {
-        let before = self.check(actor.user, &request).await?;
         let now = self.env.now();
         let manifest = signed_manifest(&before, &request, now)?;
         let records = request.new_records.clone();

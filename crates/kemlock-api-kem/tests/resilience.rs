@@ -53,6 +53,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 fn next_peer() -> SocketAddr {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -2176,6 +2177,20 @@ async fn a_wrong_password_counts_once() {
             .await;
         assert_eq!(started.status, StatusCode::OK, "start {n}");
     }
+    // A minute on the address may start again: what stops the eleventh is the account's count.
+    rig.app.clock.advance(time::Duration::seconds(61));
+    let refused = client
+        .send(
+            "POST",
+            "/kem/v2/auth/sign-in/start",
+            Req {
+                body: Some(request),
+                peer: Some(peer),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -2217,6 +2232,7 @@ async fn each_check_of_a_combined_finish_fails_alone() {
             }
         };
     let other_jkt = other.key.thumbprint();
+    let other_jkt_again = other_jkt.clone();
     refused(
         "the device MAC",
         StatusCode::UNAUTHORIZED,
@@ -2287,6 +2303,18 @@ async fn each_check_of_a_combined_finish_fails_alone() {
         .expect("it")
         .id;
     assert_eq!(rig.app.store.devices_of(id).len(), devices + 1);
+
+    // With a second step on, a wrong device MAC brings no challenge either.
+    rig.app.clock.advance(time::Duration::seconds(61));
+    set_totp(&rig, "v1@example.org", true).await;
+    refused(
+        "the device MAC, with a second step on",
+        StatusCode::UNAUTHORIZED,
+        Box::new(move |body: &mut Value, opened: &Opened| {
+            body["deviceMac"] = json!(b64(&device_mac(&opened.session_key, &other_jkt_again)));
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2582,6 +2610,8 @@ impl Vault {
 
 /// A move as far as the commit.
 struct Prepared {
+    /// What `prove` was sent.
+    proof: Value,
     pending: String,
     finalization: Vec<u8>,
 }
@@ -2620,20 +2650,15 @@ async fn prepare_move(rig: &Rig, device: &Fresh, email: &str, vault: &Vault) -> 
         &wrapped,
     )
     .expect("a record MAC");
-    let proved = move_step(
-        rig,
-        device,
-        "prove",
-        json!({
-            "ticket": started["ticket"],
-            "upload": b64(&record),
-            "wrappedRootKey": b64(&wrapped),
-            "keyVersion": 1,
-            "loginRequest": b64(&login_request),
-            "recordMac": b64(&mac),
-        }),
-    )
-    .await;
+    let proof = json!({
+        "ticket": started["ticket"],
+        "upload": b64(&record),
+        "wrappedRootKey": b64(&wrapped),
+        "keyVersion": 1,
+        "loginRequest": b64(&login_request),
+        "recordMac": b64(&mac),
+    });
+    let proved = move_step(rig, device, "prove", proof.clone()).await;
     assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
     let proved = proved.json();
     let response = unb64(proved["loginResponse"].as_str().expect("loginResponse"));
@@ -2641,6 +2666,7 @@ async fn prepare_move(rig: &Rig, device: &Fresh, email: &str, vault: &Vault) -> 
         opaque2::client_login_finish(login, &PASSWORD, &response).expect("the trial sign-in");
     assert!(vault.opens(&trial_export_key, &wrapped, user));
     Prepared {
+        proof,
         pending: proved["pending"].as_str().expect("pending").to_owned(),
         finalization: finalization.to_vec(),
     }
@@ -3163,8 +3189,10 @@ async fn an_opaque2_login_takes_a_device_proof_over_the_login_state() {
 const COMBINED_FINISH: &str = "/kem/v2/auth/sign-in/finish";
 
 /// An address for an account on each protocol, with the pair its sign-in finishes with.
-const BOTH_PROTOCOLS: [(&str, (u8, Option<u32>)); 2] =
-    [("v1@example.org", (1, None)), ("v2@example.org", (2, Some(1)))];
+const BOTH_PROTOCOLS: [(&str, (u8, Option<u32>)); 2] = [
+    ("v1@example.org", (1, None)),
+    ("v2@example.org", (2, Some(1))),
+];
 
 /// An account of `email` on `protocol`, with a session of it.
 async fn account_on(rig: &Rig, client: &Client, email: &str, protocol: u8) -> Session {
@@ -3338,4 +3366,283 @@ async fn a_move_goes_around_no_second_key() {
         .await;
     assert_eq!(bare.status, StatusCode::UNAUTHORIZED, "{:?}", bare.json());
     assert_eq!(bare.problem(), "device-proof-required");
+}
+
+// Writes that bring a password record or a wrap, with the account replaced inside them.
+
+/// Turns the authenticator app on for `email`, and writes what a key replacement writes right after
+/// its next code is taken. Returns the code, and the row as that write left it once it ran.
+async fn replace_keys_after_the_code(rig: &Rig, email: &str) -> (String, Arc<Mutex<Option<User>>>) {
+    set_totp(rig, email, true).await;
+    let written = Arc::new(Mutex::new(None));
+    let (store, seen) = (rig.app.store.clone(), written.clone());
+    let id = store.user_by_email(email).expect("the account").id;
+    rig.app.store.after_totp_step(move || {
+        let mut user = store.user(id).expect("the account");
+        user.wrapped_root_key = vec![0x64; WRAPPED_ROOT_KEY_LEN];
+        user.key_version += 1;
+        user.security_stamp = Uuid::new_v4();
+        user.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("the lock") = Some(user.clone());
+        store.put_user(user);
+    });
+    let code = totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    (code, written)
+}
+
+fn assert_refused_and_untouched(
+    rig: &Rig,
+    email: &str,
+    reply: &Reply,
+    written: &Mutex<Option<User>>,
+) {
+    assert_account_changed(reply);
+    let written = written.lock().expect("the lock").clone();
+    assert!(written.is_some(), "the write ran");
+    assert_eq!(rig.app.store.user_by_email(email), written);
+}
+
+/// A registration of `PASSWORD` over `credentials/start`, for `address` when the address changes.
+async fn new_record(
+    rig: &Rig,
+    client: &Client,
+    session: &Session,
+    address: Option<&str>,
+) -> (Value, Vec<u8>) {
+    let (state, request) =
+        kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("registration start");
+    let mut body = json!({"request": b64(&request)});
+    if let Some(address) = address {
+        body["email"] = json!(address);
+    }
+    let started = rig
+        .authed(
+            client,
+            session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(body),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let (upload, _) = kemlock_crypto::opaque::client_registration_finish(
+        state,
+        &PASSWORD,
+        &unb64(started["response"].as_str().expect("response")),
+    )
+    .expect("registration finish");
+    (started, upload)
+}
+
+#[tokio::test]
+async fn a_password_change_is_refused_when_the_keys_are_replaced_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "change-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let (started, upload) = new_record(&rig, &client, &session, None).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/password",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "kdf": default_kdf_json(&[0x46; 16]),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+}
+
+#[tokio::test]
+async fn a_key_renewal_is_refused_when_the_keys_are_replaced_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "renewal-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    assert_eq!(rig.app.crypto.password.rotate_epoch(), 2);
+    let (started, upload) = start_rekey_on(&rig, &client, &session).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/opaque-epoch/finish",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+}
+
+#[tokio::test]
+async fn an_address_change_is_not_kept_when_the_keys_are_replaced_inside_it() {
+    let rig = rig_over(App::mailing(true, Arc::new(Mailbox::default())));
+    let client = rig.client();
+    let email = "address-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let address = "address-inside-new@example.org";
+    let (started, upload) = new_record(&rig, &client, &session, Some(address)).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/email",
+            Some(json!({
+                "email": address,
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "kdf": default_kdf_json(&[0x46; 16]),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+    let user = rig.app.store.user_by_email(email).expect("the account").id;
+    assert_eq!(rig.repos.profile.email_change_of(user).await, Ok(None));
+}
+
+#[tokio::test]
+async fn the_renewal_hint_is_left_out_when_the_second_step_will_bring_a_move() {
+    let rig = rig();
+    let email = "hint@example.org";
+    ready_with_a_second_step(&rig, email).await;
+    assert_eq!(rig.app.crypto.password.rotate_epoch(), 2);
+    let (_, first, _) = password_step(&rig, email).await;
+    assert!(first.get("rekeyOpaqueEpoch").is_none(), "{first}");
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Off);
+    let (_, first, _) = password_step(&rig, email).await;
+    assert_eq!(first["rekeyOpaqueEpoch"], 2, "{first}");
+}
+
+#[tokio::test]
+async fn the_older_opaque2_finish_takes_only_the_right_device_mac() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "older-finish@example.org";
+    moved_account(&rig, &client, email).await;
+    let public = opaque2_public(&rig.app, 1);
+    for (mac_of, status) in [
+        (None, StatusCode::BAD_REQUEST),
+        (
+            Some(rig.client().key.thumbprint()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (Some(client.key.thumbprint()), StatusCode::OK),
+    ] {
+        let (state, request) = opaque2::client_login_start(&PASSWORD, email.as_bytes(), 1, &public)
+            .expect("login start");
+        let started = anonymous(
+            &client,
+            "/kem/v2/auth/login/start",
+            json!({"email": email, "request": b64(&request)}),
+        )
+        .await;
+        assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+        let started = started.json();
+        let response = unb64(started["response"].as_str().expect("response"));
+        let (finalization, session_key, _) =
+            opaque2::client_login_finish(state, &PASSWORD, &response).expect("login finish");
+        let mut body = json!({
+            "email": email,
+            "loginStateToken": started["loginStateToken"],
+            "finalization": b64(&finalization),
+            "device": test_device(),
+        });
+        if let Some(jkt) = &mac_of {
+            body["deviceMac"] = json!(b64(&device_mac(&session_key, jkt)));
+        }
+        let reply = anonymous(&client, "/kem/v2/auth/login/finish", body).await;
+        assert_eq!(reply.status, status, "{:?}", reply.json());
+        assert_eq!(
+            reply.json().get("tokens").is_some(),
+            status == StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_opaque1_sign_in_started_before_a_move_does_not_finish() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "moved-meanwhile@example.org";
+    register_and_sign_in(&client, email).await;
+    let (state, request) =
+        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("login start");
+    let started = anonymous(
+        &client,
+        "/kem/v1/auth/opaque/start",
+        json!({"email": email, "request": b64(&request)}),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (finalization, _, _) =
+        kemlock_crypto::opaque::client_login_finish(state, &PASSWORD, &response)
+            .expect("login finish");
+    on_opaque2(&rig.app, email, &PASSWORD, 1).await;
+    let reply = anonymous(
+        &client,
+        "/kem/v1/auth/opaque/finish",
+        json!({
+            "email": email,
+            "loginState": started["loginState"],
+            "finalization": b64(&finalization),
+            "device": test_device(),
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn a_ticket_works_once() {
+    let rig = rig();
+    let email = "ticket-once@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let again = move_step(&rig, &device, "prove", prepared.proof).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.problem(), "invalid-request");
+}
+
+#[tokio::test]
+async fn a_pending_move_is_only_its_own_devices_and_runs_out() {
+    let rig = rig();
+    let email = "pending@example.org";
+    let device = ready_to_move(&rig, email).await;
+    let other = sign_in_fresh(&rig, email).await;
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let before = rig.app.store.user_by_email(email).expect("the account");
+    let stolen = commit_move(&rig, &other, &prepared).await;
+    assert_eq!(stolen.status, StatusCode::BAD_REQUEST);
+    rig.app.clock.advance(time::Duration::minutes(5));
+    let late = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.app.store.user_by_email(email), Some(before));
 }

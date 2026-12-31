@@ -911,7 +911,7 @@
   "admin.settings.hint.security_contact": "An email address, or a mailto:, tel: or https: address. Security researchers find it at /.well-known/security.txt.",
   "admin.settings.hint.security_encryption": "An https: address, so a report can be sent encrypted.",
   "admin.settings.hint.space_chain_external_changes": "Your sign-in provider or this console can change the members of a shared space without a signature. Where the space keeps a signed record of its members, such a change waits for an Owner or Admin to sign it, or is refused.",
-  "admin.settings.hint.strong_sign_in": "Protects password sign-in against future quantum computers. With Everyone, an account moves when its owner signs in, once all of their devices can. Accounts that have it keep it whatever you choose. After any account has it, don't go back to an older version of this server.",
+  "admin.settings.hint.strong_sign_in": "Keeps sign-ins recorded from now on safe from future quantum computers. Older apps can't sign in to an account that has it. With Everyone, an account moves when its owner signs in with their password, once all of their devices can. Accounts that have it keep it whatever you choose. After any account has it, don't go back to an older version of this server.",
   "admin.settings.hint.kemlock_push_relay_url": "An https: address of your own push relay. Leave it empty to use none.",
   "admin.settings.relayNoAddress": "Set a push relay address first.",
   "admin.settings.hint.backup_destination": "Inside the data folder. Empty means a folder called backups.",

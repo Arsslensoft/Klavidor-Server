@@ -464,7 +464,8 @@ identity.mac = HMAC-SHA512(session_key, "kemlock/v2/opaque1/identity" ‖ public
 `identity` is in every success, `signed_in` and `two_factor_required` alike (**Decided here**, so the
 device can check it before it hands over a second step). `moveGrant` comes with tokens only, so after a
 second step it is in that step's token answer (4.10). `rekeyOpaqueEpoch` is given only to a protocol 1
-account, never beside a `moveGrant`, and not while a change of address waits, because the write it asks
+account, never beside a `moveGrant` nor on the first answer when the second step will bring one, and
+not while a change of address waits, because the write it asks
 for would cancel that change (**Decided here** for the last).
 
 **The client then**, before it uses a token or asks for a second step:
@@ -508,8 +509,9 @@ screen can offer "Server was restored" (4.11). It never tells which parts failed
   `identity` and no `moveGrant`.
 - `/kem/v2/auth/login/start` stays, for re-checks (4.9) and rolled-back servers (4.11).
 - `/kem/v2/auth/login/finish` stays and **requires `deviceMac`** (*new*, same label), and answers
-  `identity` (**Decided here**). No released client signs in through it, since prelogin has always
-  said protocol 1. So stripping `signIn` gains nothing against a device with a protocol pin: its
+  `identity` (**Decided here**). Releases 0.2.1 to 0.5.2 could answer protocol 2 at prelogin, but the
+  web vault they served never signed in through it, and a client that sends no `deviceMac` is now
+  refused. So stripping `signIn` gains nothing against a device with a protocol pin: its
   fallback carries no `deviceMac` and is refused with `400`. A device without one falls back to
   `opaque1`, as in 4.14.
 - None of them gives a `moveGrant`.
@@ -726,8 +728,11 @@ A client that supports it makes a protocol 2 account when the feature is listed:
 - `opaque-epoch purge <epoch>` stays as it is: it removes an epoch that **no** account uses, and
   refuses otherwise.
 - There is no `retire` yet. `rotate` refuses a ninth live epoch, names the oldest and lists the
-  accounts on it: they must sign in, so that they move, or be deleted; then `purge` removes it.
-  `retire` may be added only together with a route that gives such an account a new password.
+  accounts on it; then `purge` removes it. Each person changes their master password, which moves the
+  account. Signing in alone isn't always enough: an `opaque1` account doesn't move while its client
+  owes a second step or ignores `rekeyOpaqueEpoch`, or while a change of address waits. A disabled
+  account is enabled first, and only accounts nobody needs are deleted. `retire` may be added only
+  together with a route that gives such an account a new password.
 - `rotate` and `purge` take effect when the server is restarted, on every replica. While replicas
   differ, a start can meet `409 sign-in-keys-changed`.
 

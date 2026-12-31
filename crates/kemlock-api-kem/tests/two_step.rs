@@ -2004,14 +2004,7 @@ async fn an_app_code_step_takes_the_proof_and_the_password_step_stores_nothing()
     let challenge = owed.json()["challenge"].clone();
     let code = common::totp_now(&rig.app, secret);
     let body = json!({"challenge": challenge, "method": "totp", "code": code});
-    answers_proving(
-        &rig,
-        &device,
-        "/kem/v1/auth/two-factor",
-        &challenge,
-        body,
-    )
-    .await;
+    answers_proving(&rig, &device, "/kem/v1/auth/two-factor", &challenge, body).await;
 }
 
 #[tokio::test]

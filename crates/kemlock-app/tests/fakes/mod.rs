@@ -143,6 +143,7 @@ pub(crate) enum Meanwhile {
 #[derive(Clone)]
 pub(crate) struct FakeStore {
     inner: Arc<Mutex<StoreInner>>,
+    after_totp_step: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     unlock: unlock::UnlockState,
     contract: contract::ContractState,
     dedup: dedup::DedupState,
@@ -153,11 +154,18 @@ impl FakeStore {
     pub(crate) fn new() -> Self {
         FakeStore {
             inner: Arc::new(Mutex::new(StoreInner::default())),
+            after_totp_step: Arc::default(),
             unlock: unlock::UnlockState::default(),
             contract: contract::ContractState::default(),
             dedup: dedup::DedupState::default(),
             server: ServerId(Uuid::from_u128(0x5e47e4)),
         }
+    }
+
+    /// Runs `then` right after the next authenticator code is taken: for a write that lands
+    /// between the proof of a request and its own write.
+    pub(crate) fn after_totp_step(&self, then: impl FnOnce() + Send + 'static) {
+        *self.after_totp_step.lock().expect("the hook lock") = Some(Box::new(then));
     }
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
@@ -1160,6 +1168,11 @@ impl TwoFactorRepo for FakeStore {
             return Ok(false);
         }
         g.totp_steps.insert(user, step);
+        drop(g);
+        let then = self.after_totp_step.lock().expect("the hook lock").take();
+        if let Some(then) = then {
+            then();
+        }
         Ok(true)
     }
 }

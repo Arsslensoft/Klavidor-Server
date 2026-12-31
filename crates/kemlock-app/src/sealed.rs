@@ -570,17 +570,19 @@ const CHALLENGE_WITH_FEATURES: u8 = 6;
 const CHALLENGE_WITH_MOVER: u8 = 7;
 
 impl Challenge {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
         let rest = self.encode_without_mover();
         let Some(mover) = &self.mover else {
-            return rest;
+            return Zeroizing::new(rest);
         };
-        let mut w = Writer::new();
+        // The capacity is for every part, so the buffer doesn't move and leave copies behind.
+        let size = 1 + mover.move_key.len() + mover.account.len() + rest.len();
+        let mut w = Writer(Vec::with_capacity(size));
         w.u8(CHALLENGE_WITH_MOVER);
         w.raw(mover.move_key.as_slice());
         w.raw(&mover.account);
         w.raw(&rest);
-        w.0
+        Zeroizing::new(w.0)
     }
 
     fn encode_without_mover(&self) -> Vec<u8> {
@@ -987,7 +989,8 @@ mod tests {
         old[0] = 1;
         old.pop();
         // Nor did it keep the account's stamp, the 16 bytes before the flag.
-        old.truncate(old.len() - 16);
+        let len = old.len();
+        old.truncate(len - 16);
         let read = Challenge::decode(&old).expect("the old form reads");
         assert!(!read.via_sso);
         assert_eq!(read.jkt, "abc");
