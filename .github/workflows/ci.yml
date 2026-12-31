@@ -382,7 +382,10 @@ jobs:
           package-manager-cache: false
       # The guard that decides whether a dependency update merges by itself (offline), and the web
       # vault's release signature, with keys the test makes
-      - run: node --test .github/scripts/dependency-guard/guard.test.mjs .github/scripts/repo-settings.test.mjs .github/scripts/sign-web-manifest.test.mjs
+      - run: node --test .github/scripts/dependency-guard/guard.test.mjs .github/scripts/repo-settings.test.mjs .github/scripts/sign-web-manifest.test.mjs .github/scripts/check-classical-crypto.test.mjs
+      # P-256, Ed25519, X25519, RSA and ristretto255 only where .github/scripts/classical-crypto.txt
+      # says why
+      - run: node .github/scripts/check-classical-crypto.mjs
 
   ci-ok:
     # The one check branch protection requires: it passes only when every job above passed.

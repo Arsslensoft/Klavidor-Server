@@ -1,0 +1,111 @@
+# Files that may use P-256, Ed25519, X25519, RSA or ristretto255, for check-classical-crypto.mjs.
+# One entry a line: a path, then why. "Partner" names the post-quantum half used beside it; "Outside"
+# who needs the older algorithm. A file that holds two kinds of use gives the reason for each.
+
+# Tests and development tools
+*.test.ts  Tests of the listed code.
+*.test.tsx  Tests of the listed code.
+*.test.mjs  Tests of the listed code.
+crates/kemlock-api-fed/tests/  Tests of the listed code.
+crates/kemlock-api-kem/fuzz/  Fuzzes the device proof parser.
+crates/kemlock-api-kem/tests/  Tests of the listed code.
+crates/kemlock-app/tests/  Tests of the listed code.
+crates/kemlock-backup/fuzz/  Fuzzes the backup reader, age1 backups included.
+crates/kemlock-backup/tests/  Tests of the listed code.
+crates/kemlock-crypto/src/backend/tests.rs  Tests of the listed code.
+crates/kemlock-identity/tests/  Tests of the listed code.
+crates/kemlock-store-sql/tests/  Tests of the listed code.
+tools/full-test/  The full test round's scripts, run by hand against throwaway servers.
+web/e2e/  Browser tests of the listed code.
+
+# The primitives and our own protocols
+Cargo.toml  Declares the libraries the files below use.
+crates/kemlock-crypto/Cargo.toml  Declares the libraries the files below use.
+crates/kemlock-crypto/src/lib.rs  Declares the modules listed below.
+crates/kemlock-crypto/src/backend/mod.rs  The primitives' interface; partners are in kx1, sig1, sig2 and opaque2.
+crates/kemlock-crypto/src/backend/aws_lc.rs  The primitives natively; partners are in kx1, sig1, sig2 and opaque2.
+crates/kemlock-crypto/src/backend/rustcrypto.rs  The primitives in WebAssembly; partners as above.
+crates/kemlock-crypto/src/ed25519.rs  The classical half only; partner: ML-DSA in sig1 and sig2.
+crates/kemlock-crypto/src/p256.rs  For device proofs (partner: the ML-DSA-87 device key), the passkey page and passkeys.
+crates/kemlock-crypto/src/kx1.rs  Partner: ML-KEM-1024.
+crates/kemlock-crypto/src/sig1.rs  Partner: ML-DSA-65.
+crates/kemlock-crypto/src/sig2.rs  Partner: ML-DSA-87.
+crates/kemlock-crypto/src/opaque.rs  The old sign-in, refused once accounts have moved to opaque2 (end of 2027 at latest).
+crates/kemlock-crypto/src/opaque2.rs  The OPRF inside opaque2; no post-quantum OPRF is standardised. Partner: ML-KEM around it.
+crates/kemlock-crypto/src/agent1/pairing.rs  Sample agent device proof key in tests; pairing itself uses sig2 and kx1.
+crates/kemlock-crypto/src/agent1/vectors.rs  Generates agent test vectors.
+crates/kemlock-crypto/src/vectors/check.rs  Checks the test vectors of the listed formats.
+crates/kemlock-crypto/src/vectors/generate.rs  Generates the test vectors of the listed formats.
+crates/kemlock-crypto/src/vectors/sig1_edge.rs  Generates the Ed25519 edge-case vectors of sig1.
+crates/kemlock-server/src/adapters.rs  Sets up opaque2; partner: ML-KEM around the ristretto255 OPRF.
+crates/kemlock-federation/src/suite.rs  Server-to-server suites; partner: ML-KEM-1024.
+crates/kemlock-federation/src/pairing.rs  CPace under a one-time code; admins also compare ML-DSA identity fingerprints.
+crates/kemlock-federation/src/vectors.rs  Generates the pairing test vectors.
+crates/kemlock-api-fed/src/admin/console.rs  Names the server-to-server suite, ML-KEM-1024 + X25519.
+
+# Device proofs and sign-in
+crates/kemlock-api-kem/src/dpop.rs  Device proofs; partner: the ML-DSA-87 device key at sign-in and refresh.
+crates/kemlock-api-kem/src/extract.rs  Says which device proof algorithms are accepted; partner as dpop.rs.
+crates/kemlock-api-kem/src/testing.rs  Test support that signs device proofs.
+crates/kemlock-api-kem/src/jws.rs  Only its tests: an Ed25519 access token is refused.
+crates/kemlock-app/src/register.rs  Only its tests: a weak Ed25519 half of a bundle is refused.
+crates/kemlock-server/src/federation.rs  Only its tests: the device proof challenge a replica reads.
+web/src/crypto/dpop.ts  The web vault's device proofs; partner: its ML-DSA-87 device key.
+
+# The passkey page (left as it is, or with a second seal)
+crates/kemlock-api-kem/assets/webauthn.js  Options check left on P-256; the answer also takes the app's 32-byte secret (v=2).
+crates/kemlock-api-kem/src/routes/connector.rs  Signs the page's options with P-256, left on purpose.
+crates/kemlock-api-kem/src/state.rs  Holds the passkey page's P-256 options key.
+crates/kemlock-api-kem/src/openapi.rs  Describes the passkey page.
+web/scripts/webauthn-seal-vector.mjs  Generates the vector of the passkey page's sealed answer.
+
+# Other parties
+crates/kemlock-notify/src/push/apns.rs  Outside: Apple's push service takes only ES256.
+crates/kemlock-notify/src/push/webpush.rs  Outside: browser push (RFC 8291) is P-256.
+crates/kemlock-app/src/push.rs  Outside: a push subscription's P-256 key.
+crates/kemlock-api-kem/src/routes/push.rs  Outside: takes a push subscription's P-256 key.
+crates/kemlock-store-sql/src/repo/push.rs  Outside: stores a push subscription's P-256 key.
+crates/kemlock-store-sql/src/tables/push_tokens.rs  Outside: stores a push subscription's P-256 key.
+crates/kemlock-store-sql/src/migration/m20261223_p_060001_push_keys.rs  Outside: the columns of a push subscription's key.
+crates/kemlock-identity/src/logout.rs  Outside: sign-in providers choose the algorithm their logout tokens are signed with.
+crates/kemlock-identity/src/oidc.rs  Outside: sign-in providers' signatures.
+crates/kemlock-identity/src/testing.rs  A stand-in sign-in provider for tests.
+crates/kemlock-identity/src/authenticator.rs  A software security key for tests.
+crates/kemlock-import/src/bitwarden.rs  Outside: imports ES256 passkeys made elsewhere.
+crates/kemlock-import/src/bitwarden_export.rs  Outside: writes ES256 passkeys and SSH keys in Bitwarden's format.
+crates/kemlock-import/src/kdbx.rs  Outside: imports passkeys from KeePass files.
+crates/kemlock-import/src/model.rs  Outside: the COSE number of the ES256 passkeys sites registered.
+crates/kemlock-import/src/passkey.rs  Outside: reads imported passkeys; ML-DSA ones are read too.
+crates/kemlock-import/src/protonpass.rs  Outside: recognises an imported SSH key.
+crates/kemlock-import/src/keeper.rs  Only its tests: an imported SSH key.
+crates/kemlock-import/src/onepassword.rs  Only its tests: an imported SSH key.
+web/src/import/sshKey.ts  Outside: imports SSH keys made elsewhere.
+
+# Backups and keys no longer used
+crates/kemlock-backup/src/keys.rs  Existing age1 backup recipients keep working; new ones are refused. Partner for new: ML-KEM.
+crates/kemlock-backup/src/lib.rs  Exports the age1 identity type, as keys.rs.
+crates/kemlock-backup/src/archive.rs  age1 backups, as keys.rs; the old token key's file names.
+crates/kemlock-server/src/backups.rs  Only its tests: an age1 recipient.
+crates/kemlock-server/src/keys.rs  Deletes the old RSA token key.
+crates/kemlock-server/src/app.rs  Logs that the old RSA token key was deleted.
+crates/kemlock-server/src/rotate.rs  Reseals the unused old Ed25519 token key, so that a rollback still starts.
+crates/kemlock-app/src/admin/settings.rs  Names an old secret setting, and an SSH key in its tests.
+crates/kemlock-app/src/setup_basics.rs  Only its tests: an SSH key is not a backup recipient.
+
+# The signed web vault
+.github/scripts/sign-web-manifest.mjs  Partner: ML-DSA-87.
+.github/scripts/make-web-manifest-keys.mjs  Partner: ML-DSA-87.
+.github/workflows/release.yml  Passes the signing keys; partner: ML-DSA-87.
+
+# SSH, signing and PGP keys people make or import in the web vault: other programs need these
+# formats, and the post-quantum types are offered first
+web/src/features/vault/forms/keyMaterial.ts  Outside: makes SSH keys; post-quantum first.
+web/src/features/vault/forms/pqCrypto.ts  Makes post-quantum keys, whose composite ones hold an older half.
+web/src/features/vault/forms/SshKeyForm.tsx  Outside: offers SSH key types; post-quantum first.
+web/src/features/vault/forms/PgpKeyForm.tsx  Outside: offers PGP key types; post-quantum first.
+web/src/features/vault/details/keyInfo.ts  Outside: names keys of every kind.
+web/src/features/vault/keyWarnings.ts  Warns that a key is not post-quantum or is weak.
+web/src/features/vault/CryptoWarningNotices.tsx  Shows the weak RSA warning.
+web/src/features/admin/PeerSecurity.tsx  Names the server-to-server suites, each with ML-KEM-1024.
+web/src/features/admin/fingerprint.ts  Names sig1 and sig2: ML-DSA + Ed25519.
+web/src/features/admin/fixtures.ts  Sample server-to-server suites for the console's tests.
