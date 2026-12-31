@@ -21,8 +21,8 @@
 //! `TOTP Seed` and `TOTP Settings`, as its code; every other field is a custom field (hidden when
 //! protected); tags are kept; history versions with other passwords give the previous passwords;
 //! attachments are files; KeePassXC passkeys (`KPEX_PASSKEY_*` fields) are passkeys when they are
-//! ES256. An entry with nothing to sign in with but notes is a note. Groups are folders, nested as
-//! in the file, the top group being no folder; the recycle bin's entries are skipped.
+//! ES256 or ML-DSA. An entry with nothing to sign in with but notes is a note. Groups are folders,
+//! nested as in the file, the top group being no folder; the recycle bin's entries are skipped.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -36,11 +36,12 @@ use crate::context::Context;
 use crate::error::{ImportError, Result};
 use crate::limits::Limits;
 use crate::model::{
-    COSE_ES256, CustomField, FieldKind, Format, ImportBatch, ItemRef, Login, Meta, Note, Passkey,
+    CustomField, FieldKind, Format, ImportBatch, ItemRef, Login, Meta, Note, Passkey,
     PreviousPassword, SkipReason,
 };
 use crate::passkey::{
-    cose_algorithm_of_pkcs8, decode_base64_any, encode_base64, encode_base64url, pem_to_der,
+    PasskeyKeyRead, cose_algorithm_of_pkcs8, decode_base64_any, encode_base64, encode_base64url,
+    pem_to_der, read_passkey_key,
 };
 use crate::util::{clean_name, clean_notes, is_noteworthy_login, kvp, make_uris, nonblank};
 
@@ -455,6 +456,7 @@ enum Passkeys {
     None,
     Key(Box<Passkey>),
     Unsupported,
+    NoSeed,
     Damaged,
 }
 
@@ -560,7 +562,12 @@ impl Walk<'_> {
             Passkeys::Unsupported => self.b.skip(
                 Some(title),
                 SkipReason::UnsupportedPasskey,
-                Some("only ES256 passkeys are kept"),
+                Some("a passkey of a type Klavidor doesn't keep"),
+            ),
+            Passkeys::NoSeed => self.b.skip(
+                Some(title),
+                SkipReason::PasskeyWithoutSeed,
+                Some("a passkey's key was saved without its seed"),
             ),
             Passkeys::Damaged => self.b.skip(
                 Some(title),
@@ -763,9 +770,16 @@ fn passkey_of(e: &Entry, created_ms: Option<i64>) -> Passkeys {
     if credential.is_empty() || handle.is_empty() || rp.trim().is_empty() {
         return Passkeys::Damaged;
     }
-    if cose_algorithm_of_pkcs8(&der) != Some(COSE_ES256) {
+    // A key of a kind this crate can't name, such as another curve's, is unsupported here.
+    if cose_algorithm_of_pkcs8(&der).is_none() {
         return Passkeys::Unsupported;
     }
+    let (der, algorithm) = match read_passkey_key(&der) {
+        PasskeyKeyRead::Kept { der, algorithm } => (der, algorithm),
+        PasskeyKeyRead::Unsupported => return Passkeys::Unsupported,
+        PasskeyKeyRead::NoSeed => return Passkeys::NoSeed,
+        PasskeyKeyRead::Damaged => return Passkeys::Damaged,
+    };
     Passkeys::Key(Box::new(Passkey {
         credential_id: encode_base64url(&credential),
         rp_id: rp.trim().to_lowercase(),
@@ -774,7 +788,7 @@ fn passkey_of(e: &Entry, created_ms: Option<i64>) -> Passkeys {
         user_name: e.get("KPEX_PASSKEY_USERNAME").unwrap_or("").to_string(),
         user_display_name: None,
         private_key: encode_base64(&der),
-        algorithm: COSE_ES256,
+        algorithm,
         created_ms,
     }))
 }
@@ -820,6 +834,7 @@ fn previous_passwords(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::COSE_ES256;
     use keepass::config::KdfConfig;
     use keepass::db::Value;
 

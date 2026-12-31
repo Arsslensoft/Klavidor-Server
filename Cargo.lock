@@ -3662,6 +3662,7 @@ dependencies = [
  "hmac 0.13.0",
  "keepass",
  "miniz_oxide",
+ "ml-dsa",
  "pgp",
  "serde",
  "serde_json",

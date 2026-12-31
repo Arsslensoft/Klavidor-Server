@@ -10,8 +10,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The COSE number of ES256, the only passkey algorithm Klavidor keeps today.
+/// The COSE number of ES256.
 pub const COSE_ES256: i32 = -7;
+/// The COSE number of ML-DSA-44 (RFC 9964).
+pub const COSE_ML_DSA_44: i32 = -48;
+/// The COSE number of ML-DSA-65 (RFC 9964).
+pub const COSE_ML_DSA_65: i32 = -49;
+/// The COSE number of ML-DSA-87 (RFC 9964).
+pub const COSE_ML_DSA_87: i32 = -50;
 
 /// An export format this crate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -265,9 +271,10 @@ pub struct Passkey {
     pub user_name: String,
     /// A display name.
     pub user_display_name: Option<String>,
-    /// The private key, PKCS#8 DER in standard base64.
+    /// The private key, PKCS#8 DER in standard base64; an ML-DSA key holds its seed alone.
     pub private_key: String,
-    /// The COSE algorithm; parsers keep only [`COSE_ES256`].
+    /// The COSE algorithm; parsers keep only what
+    /// [`is_supported_passkey`](crate::passkey::is_supported_passkey) accepts.
     pub algorithm: i32,
     /// Epoch milliseconds when it was made, when the source says.
     pub created_ms: Option<i64>,
@@ -293,7 +300,7 @@ pub struct Login {
     pub fields: Vec<CustomField>,
     /// Earlier passwords, newest first, at most five.
     pub previous_passwords: Vec<PreviousPassword>,
-    /// Passkeys, ES256 with their private keys.
+    /// Passkeys with their private keys, ES256 or ML-DSA.
     pub passkeys: Vec<Passkey>,
     /// Folder, spaces, dates.
     pub meta: Meta,
@@ -519,6 +526,8 @@ pub enum SkipReason {
     UnsupportedKind,
     /// A passkey whose algorithm Klavidor doesn't keep.
     UnsupportedPasskey,
+    /// A passkey whose key was saved without the seed Klavidor signs from.
+    PasskeyWithoutSeed,
     /// A passkey or key that is damaged or missing what it needs.
     BadKey,
     /// Missing what makes it an entry, or damaged.

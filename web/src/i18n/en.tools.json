@@ -85,6 +85,7 @@
   "ie.left.trashed": "in the source's trash",
   "ie.left.unsupported-kind": "a kind Klavidor doesn't have",
   "ie.left.unsupported-passkey": "a passkey of a type Klavidor doesn't keep",
+  "ie.left.passkey-without-seed": "a passkey saved in a way Klavidor can't use; make a new one on the website",
   "ie.left.bad-key": "a damaged or incomplete key or passkey",
   "ie.left.malformed": "damaged or incomplete",
   "ie.left.over-limit": "more entries than Klavidor reads in one go",

@@ -1605,6 +1605,13 @@ A passkey item is the body `kemlock-core` writes (`Passkey`): `id`, `credentialI
 `userHandle`, `userName`, `userDisplayName`?, `privateKey` (PKCS#8 DER, base64), `algorithm`, `label`?,
 `note`?, `tags`?, `addedAt`, `updatedAt`?, `links`?, and the keys a later version adds.
 
+`algorithm` is the key's COSE number: -7 (ES256, also what an absent `algorithm` means), or -48, -49
+or -50 (ML-DSA-44, -65 and -87). An ML-DSA `privateKey` holds the seed alone: the 54-byte PKCS#8 of
+RFC 9881. The import parsers (`kemlock-import`) keep ES256 and ML-DSA keys. A file's ML-DSA key that
+holds both the seed and the expanded key is kept, as its seed, only when the seed gives that very
+expanded key; one that holds the expanded key alone is listed as left out, as the seed can't be
+worked out from it.
+
 #### Passkeys in a space
 
 Since 2026-12-07 a `passkey` item may be in a space (owner `space:<id>`, in a collection), like every
