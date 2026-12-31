@@ -27,7 +27,8 @@ function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens,
     dpop,
     onSessionEnded,
     now: () => 1_000_000,
-    ...(names ? { clientFeatures: names } : {}),
+    // Nothing to report unless a test says so: a renewal would read the config first.
+    clientFeatures: names ?? [],
     wait: async (ms) => {
       waited.push(ms);
       if (meanwhile) stored = meanwhile();
@@ -313,6 +314,7 @@ describe('tokens', () => {
         return answers.shift()!();
       }) as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       wait: async () => undefined,
       now: () => 1_000_000,
       tokens: {
@@ -367,6 +369,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {
@@ -406,6 +409,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {

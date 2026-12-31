@@ -18,6 +18,7 @@
   "secretKey.signInAgain": "This needs a recent sign-in. Sign out, sign in again, then try once more.",
   "secretKey.sheet.continue": "Continue",
   "secretKey.card.title": "Secret Key",
+  "secretKey.card.stronger": "Add a stronger Secret Key. Someone who copied data from your server couldn't guess your password without it.",
   "secretKey.card.has": "Your account has a Secret Key. You need it, with your master password, to sign in on a new device. It is on your emergency sheet.",
   "secretKey.card.hasNoPassword": "Your account has a Secret Key. A passkey needs it to open your vault. It is on your emergency sheet.",
   "secretKey.card.show": "Show my emergency sheet",

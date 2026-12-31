@@ -16,18 +16,21 @@ import type { Proof, WebauthnProof } from '@/api/twoStep';
 import type { EmailChangeRequested, NewCredential, PasswordChanged, ProfileApi } from '@/api/profile';
 import type { CryptoPort } from '@/crypto-port';
 import {
-  type PasswordKeyCrypto,
   type PasswordLoginOptions,
-  type PreloginApi,
+  type RecheckApi,
+  type RecheckCrypto,
+  type RecordProtocol,
+  activeRecord,
   derivePasswordAuthKeys,
 } from '@/features/auth/signIn';
 import { NEW_ACCOUNT_KDF } from '@/features/setup/registerAccount';
-import { decodeB64, encodeB64 } from '@/lib/b64url';
+import { encodeB64 } from '@/lib/b64url';
 import { CredentialsError } from '@/lib/errors';
 import { type NewPasswordProblem, newPasswordProblem } from '@/lib/passwordRule';
 import { type UnsureNotes, unsureNotes } from '@/lib/unsureNotes';
 import { type ServerFeatures, assertSecretKeyKept, copiedSecretKey, sealedCopy } from '@/features/secretKey/account';
 import { type SecretKeyStore, secretKeys } from '@/features/secretKey/store';
+import { type RecordCrypto, assertCanRecord, registerRecord } from './newRecord';
 import { proveWithKey } from './reauth';
 
 /** The current password was not it: the OPAQUE exchange failed here, or the server refused the proof. */
@@ -42,10 +45,9 @@ export class WrongPasswordError extends Error {
 }
 
 export interface ProfileDeps {
-  api: Pick<ProfileApi, 'credentialsStart' | 'changePassword' | 'requestEmailChange'> &
-    PreloginApi &
-    Pick<Api, 'opaqueStart'>;
-  crypto: PasswordKeyCrypto &
+  api: Pick<ProfileApi, 'credentialsStart' | 'changePassword' | 'requestEmailChange'> & RecheckApi;
+  crypto: RecheckCrypto &
+    Partial<Pick<CryptoPort, 'opaque2RegisterStart' | 'opaque2RegisterFinish'>> &
     Pick<
       CryptoPort,
       | 'masterKey'
@@ -119,6 +121,7 @@ async function proveCurrent(
  * again (under `email` when the address is changing), the ticket of that registration, and the open
  * root key wrapped under the new keys. Unspent handles are given back to the worker if anything fails.
  * `accountKey` is the Secret Key the account has now, which no record made here replaces.
+ * `account` says the protocol the account is on and the address it signs in with now.
  */
 export async function makeCredential(
   deps: ProfileDeps,
@@ -126,22 +129,28 @@ export async function makeCredential(
   email?: string,
   secretKey?: string,
   accountKey?: string,
+  account: { record: RecordProtocol; email: string } = { record: { protocol: 1 }, email: '' },
 ): Promise<NewCredential> {
   assertSecretKeyKept(accountKey, secretKey);
+  const { record } = account;
+  assertCanRecord(record);
   const randomBytes = deps.randomBytes ?? ((n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n)));
   const salt = randomBytes(16);
   const keys = await derivePasswordAuthKeys(deps.crypto, password, { ...NEW_ACCOUNT_KDF, salt }, secretKey);
   let exportKey: Uint8Array | undefined;
   let wrapped = false;
   try {
-    const first = await deps.crypto.opaqueRegisterStart(keys.opaqueKey);
-    const started = await deps.api.credentialsStart(encodeB64(first.request), email);
-    const second = await deps.crypto.opaqueRegisterFinish(
-      first.state,
+    const registered = await registerRecord(
+      deps.crypto as RecordCrypto,
+      record,
+      email ?? account.email,
       keys.opaqueKey,
-      decodeB64(started.response),
+      (request) =>
+        record.protocol === 2
+          ? deps.api.credentialsStart(request, email, 2)
+          : deps.api.credentialsStart(request, email),
     );
-    exportKey = second.exportKey;
+    exportKey = registered.exportKey;
     let wrap: Uint8Array;
     if (keys.secretKey) {
       if (!deps.crypto.rewrapRootV3) throw new Error('the Secret Key crypto is unavailable');
@@ -152,8 +161,9 @@ export async function makeCredential(
     wrapped = true;
     const copy = await sealedCopy(deps, secretKey);
     return {
-      ticket: started.ticket,
-      upload: encodeB64(second.upload),
+      ticket: registered.ticket,
+      upload: registered.upload,
+      ...(record.protocol === 2 ? { authProtocolVersion: 2 as const } : {}),
       kdf: { ...NEW_ACCOUNT_KDF, salt: encodeB64(salt) },
       wrappedRootKey: encodeB64(wrap),
       ...(secretKey !== undefined ? { secretKeyVersion: 2 as const } : {}),
@@ -190,9 +200,12 @@ export interface PasswordChangeInput {
  * the caller must take up: the old ones stopped working with the others.
  */
 export async function changePassword(deps: ProfileDeps, input: PasswordChangeInput): Promise<PasswordChanged> {
-  const { proof, secretKey } = await proveCurrent(deps, input.email, input.current, input.secretKey);
+  const { proof, secretKey, record } = await proveCurrent(deps, input.email, input.current, input.secretKey);
   // The key the current password has just been proven with stays with the new one.
-  const credential = await makeCredential(deps, input.next, undefined, secretKey, secretKey);
+  const credential = await makeCredential(deps, input.next, undefined, secretKey, secretKey, {
+    record,
+    email: input.email,
+  });
   const notes = deps.unsure ?? unsureNotes;
   const putNoteBack = notes.raise(input.email, 'password');
   try {
@@ -229,10 +242,24 @@ export async function setFirstPassword(
   input: { email: string; password: string; secretKey: string; proof: WebauthnProof },
 ): Promise<void> {
   const store = deps.secretKeys ?? secretKeys;
-  const registering = { ...deps, api: { ...deps.api, credentialsStart: deps.api.firstPasswordStart } };
+  const registering: ProfileDeps = {
+    ...deps,
+    api: {
+      ...deps.api,
+      credentialsStart: (request, _email, protocol) =>
+        protocol === undefined
+          ? deps.api.firstPasswordStart(request)
+          : deps.api.firstPasswordStart(request, protocol),
+    },
+  };
+  // A first password keeps the protocol the account is on (4.9).
+  const record = await activeRecord(deps, input.email);
   // An account signed into without a password may have its Secret Key already.
   const has = await copiedSecretKey(deps, input.email);
-  const credential = await makeCredential(registering, input.password, undefined, input.secretKey, has);
+  const credential = await makeCredential(registering, input.password, undefined, input.secretKey, has, {
+    record,
+    email: input.email,
+  });
   const before = (await store.find(input.email)).pending;
   // Kept before it is sent: a lost answer must not lose the key the account may now need.
   await store.pend(input.email, input.secretKey);
@@ -261,10 +288,13 @@ export async function addSecretKey(
 ): Promise<void> {
   const store = deps.secretKeys ?? secretKeys;
   // An earlier try whose answer was lost may or may not have given the account this key.
-  const { proof, secretKey } = await proveCurrent(deps, input.email, input.password, undefined, {
+  const { proof, secretKey, record } = await proveCurrent(deps, input.email, input.password, undefined, {
     withoutKey: 'also',
   });
-  const credential = await makeCredential(deps, input.password, undefined, input.secretKey, secretKey);
+  const credential = await makeCredential(deps, input.password, undefined, input.secretKey, secretKey, {
+    record,
+    email: input.email,
+  });
   const before = (await store.find(input.email)).pending;
   await store.pend(input.email, input.secretKey, { passwordOnly: true });
   const notes = deps.unsure ?? unsureNotes;
@@ -308,8 +338,11 @@ export interface EmailChangeInput {
  */
 export async function requestEmailChange(deps: ProfileDeps, input: EmailChangeInput): Promise<EmailChangeRequested> {
   const newEmail = input.newEmail.trim().toLowerCase();
-  const { proof, secretKey } = await proveCurrent(deps, input.email, input.current, input.secretKey);
-  const credential = await makeCredential(deps, input.current, newEmail, secretKey, secretKey);
+  const { proof, secretKey, record } = await proveCurrent(deps, input.email, input.current, input.secretKey);
+  const credential = await makeCredential(deps, input.current, newEmail, secretKey, secretKey, {
+    record,
+    email: input.email,
+  });
   // The address changes when the link is opened, perhaps elsewhere: the key is found under both.
   await (deps.secretKeys ?? secretKeys).carry(input.email, newEmail);
   try {

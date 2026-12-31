@@ -122,6 +122,7 @@ export function useSecretKeyCard({
       : {
           email,
           state: face,
+          version,
           secondStep,
           passwordless,
           keyProof,
@@ -136,6 +137,8 @@ export function useSecretKeyCard({
                     api: {
                       ...profileApi,
                       prelogin: api.prelogin,
+                      accountProtocol: api.accountProtocol,
+                      loginStart2: api.loginStart2,
                       opaqueStart: api.opaqueStart,
                     },
                     crypto: vaultCrypto,

@@ -39,6 +39,7 @@ const PASSWORD_WRAP: &str = include_str!("../../../test-vectors/password-wrap.js
 const SEALED_BOX: &str = include_str!("../../../test-vectors/sealed-box.json");
 const SIG1: &str = include_str!("../../../test-vectors/sig1.json");
 const SIG2: &str = include_str!("../../../test-vectors/sig2.json");
+const SIGN_IN: &str = include_str!("../../../test-vectors/sign-in.json");
 const BUNDLE_V2: &str = include_str!("../../../test-vectors/bundle-v2.json");
 const SK2: &str = include_str!("../../../test-vectors/sk2.json");
 const TWO_SKD_WRAP_V3: &str = include_str!("../../../test-vectors/2skd-wrap-v3.json");
@@ -5615,4 +5616,246 @@ fn a_chain_somebody_else_wrote_is_never_taken_as_this_accounts_own() {
     assert_eq!(view["trusted"], false, "{view}");
     assert_eq!(view["firstContact"]["kind"], "pick");
     assert_eq!(view["firstContact"]["others"], json!([]));
+}
+
+#[wasm_bindgen_test]
+fn the_sign_in_macs_match_the_vectors() {
+    for case in cases(SIGN_IN) {
+        let identity = bytes(&case, "identity_public_key");
+        for (protocol, mine, other) in [
+            (1, "identity_mac_opaque1", "identity_mac_opaque2"),
+            (2, "identity_mac_opaque2", "identity_mac_opaque1"),
+        ] {
+            let mut session = Session::new();
+            let signed_in = session
+                .insert_sign_in_key(protocol, array(&case, "session_key"))
+                .expect("handle");
+            assert_eq!(
+                session
+                    .sign_in_device_mac(signed_in, text(&case, "jkt"))
+                    .expect("device mac"),
+                bytes(&case, "device_mac")
+            );
+            assert!(
+                !session
+                    .sign_in_identity_ok(signed_in, &identity, &bytes(&case, other))
+                    .expect("check"),
+                "the other protocol's MAC is refused"
+            );
+            // No proven identity, no move.
+            let master = session.insert_master([7; 32]).expect("handle");
+            assert!(
+                session
+                    .account_move_begin(signed_in, master, master)
+                    .is_err()
+            );
+            assert!(
+                session
+                    .sign_in_identity_ok(signed_in, &identity, &bytes(&case, mine))
+                    .expect("check")
+            );
+            let moving = session
+                .account_move_begin(signed_in, master, master)
+                .expect("move");
+            // The session key is gone once the move key is made.
+            assert!(
+                session
+                    .sign_in_device_mac(signed_in, text(&case, "jkt"))
+                    .is_err()
+            );
+            session.release(moving);
+        }
+    }
+}
+
+/// A move as far as its trial: the server's half of both sign-ins is played here.
+struct MoveRun {
+    session: Session,
+    server: kemlock_crypto::opaque2::Opaque2ServerSetup,
+    handle: u32,
+    made: crate::signin::MoveRecord,
+    credential: Vec<u8>,
+}
+
+/// Signs an account in with `opaque1`, unlocks it and takes its move to the trial, checking what
+/// the server is sent. `secret_key` is the account's Secret Key, when it has one.
+fn moved_as_far_as_the_trial(secret_key: Option<[u8; 32]>) -> MoveRun {
+    use kemlock_crypto::{opaque2::Opaque2ServerSetup, sig2, sign_in, sk2::ClientSecretKeyV2};
+
+    const EPOCH: u32 = 3;
+    let email = "mina@example.com";
+    let credential = opaque::credential_id(email);
+    let account_id = [9u8; 16];
+    let root = RootKey::from_bytes(&[5; 64]);
+    let jkt = "vRIoMwkN3aQCV9Nk9lVnCfXiTa3NHv8Sx06uDU0JRZU";
+
+    let first = OpaqueServer::generate();
+    let mut session = Session::new();
+    let master = session.insert_master([7; 32]).expect("handle");
+    let (auth, secret_handle) = match secret_key {
+        Some(key) => {
+            let secret = session
+                .insert_secret_key_v2(ClientSecretKeyV2::from_bytes(&key))
+                .expect("sk2");
+            let auth = session
+                .derive_2skd_auth_secret_v3(master, secret, &[4; 16])
+                .expect("auth secret");
+            (auth, Some(secret))
+        }
+        None => (master, None),
+    };
+
+    let (state, request) = session.opaque_register_start(auth).expect("start");
+    let response = first
+        .registration_response(&credential, &request)
+        .expect("response");
+    let (upload, registered) = session
+        .opaque_register_finish(state, auth, &response)
+        .expect("finish");
+    let record = OpaqueServer::registration_record(&upload).expect("record");
+    let export = *session.export_bytes(registered).expect("export key");
+    let password_key = *session.master_bytes(master).expect("password key");
+    let wrapped = match secret_key {
+        Some(key) => password_wrap::seal_v3(&password_key, &key, &export, &root, &account_id, 1),
+        None => password_wrap::seal(&password_key, &export, &root, &account_id, 1),
+    }
+    .expect("wrap");
+
+    let (state, request) = session.opaque_login_start(auth).expect("login start");
+    let (server_state, response) = first
+        .login_start(&credential, Some(record.as_slice()), &request)
+        .expect("server start");
+    let signed_in = session
+        .sign_in_finish(1, state, auth, &response)
+        .expect("sign in");
+    let session_key: [u8; 64] = OpaqueServer::login_finish(&server_state, &signed_in.finalization)
+        .expect("server finish")
+        .try_into()
+        .expect("64 bytes");
+    assert!(sign_in::verify_device_mac(
+        &session_key,
+        jkt,
+        &session
+            .sign_in_device_mac(signed_in.session, jkt)
+            .expect("mac")
+    ));
+
+    let identity = sig2::SigningKey::generate();
+    let identity_public = identity
+        .public_key()
+        .expect("identity")
+        .as_bytes()
+        .to_vec();
+    let proof = sign_in::identity_mac(1, &session_key, &identity_public).expect("mac");
+    assert!(
+        session
+            .sign_in_identity_ok(signed_in.session, &identity_public, &proof)
+            .expect("check")
+    );
+
+    // The move copies what it needs before unlock consumes the password key.
+    let handle = session
+        .account_move_begin(signed_in.session, master, auth)
+        .expect("move");
+    match secret_handle {
+        Some(secret) => session
+            .unlock_v3(
+                &account_id,
+                &wrapped,
+                master,
+                secret,
+                signed_in.export_key,
+                1,
+                None,
+            )
+            .expect("unlock"),
+        None => session
+            .unlock(&account_id, &wrapped, master, signed_in.export_key, 1, None)
+            .expect("unlock"),
+    }
+
+    let server = Opaque2ServerSetup::generate(EPOCH).expect("setup");
+    let server_public = server.server_kx1_public().as_bytes().to_vec();
+    let signature = kemlock_crypto::opaque2::sign_server_kx1_public(
+        EPOCH,
+        server.server_kx1_public(),
+        &identity,
+    )
+    .expect("signature");
+    let request = session
+        .account_move_register_start(handle, email, EPOCH, &server_public, &signature)
+        .expect("register start");
+    let response = server
+        .registration_response(&credential, &request)
+        .expect("response");
+    let made = session
+        .account_move_record(handle, &response, &account_id)
+        .expect("record");
+    assert_eq!(made.upload.len(), 1854);
+    assert_eq!(made.wrapped_root_key.len(), 92);
+    assert_eq!(made.login_request.len(), 3296);
+    assert_eq!(made.key_version, 1);
+    assert_eq!(
+        made.record_mac,
+        sign_in::record_mac(
+            &sign_in::move_key(&session_key),
+            EPOCH,
+            1,
+            &made.upload,
+            &made.wrapped_root_key
+        )
+        .expect("record mac")
+        .to_vec()
+    );
+    MoveRun {
+        session,
+        server,
+        handle,
+        made,
+        credential: credential.to_vec(),
+    }
+}
+
+#[wasm_bindgen_test]
+fn an_account_moves_once_the_trial_opens_the_new_wrap() {
+    use kemlock_crypto::opaque2::Opaque2ServerSetup;
+
+    for secret_key in [None, Some([6u8; 32])] {
+        let mut run = moved_as_far_as_the_trial(secret_key);
+        let (state, response) = run
+            .server
+            .login_start(
+                &run.credential,
+                Some(&run.made.upload),
+                &run.made.login_request,
+            )
+            .expect("trial start");
+        let finalization = run
+            .session
+            .account_move_trial(run.handle, &response)
+            .expect("trial");
+        let finalization: [u8; 64] = finalization.try_into().expect("64 bytes");
+        Opaque2ServerSetup::login_finish(&state, &finalization).expect("server finish");
+        // Nothing of the move is left.
+        assert!(
+            run.session
+                .account_move_trial(run.handle, &response)
+                .is_err()
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn a_move_whose_trial_fails_gives_nothing_to_commit() {
+    let mut run = moved_as_far_as_the_trial(None);
+    // The server answers for no record at all, as it would had it dropped the new one.
+    let (_, response) = run
+        .server
+        .login_start(&run.credential, None, &run.made.login_request)
+        .expect("trial start");
+    assert!(
+        run.session
+            .account_move_trial(run.handle, &response)
+            .is_err()
+    );
 }

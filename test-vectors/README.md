@@ -47,6 +47,7 @@ carries the bytes, and the check is to open them and to re-seal with the nonce t
 | `secret-key-copy.json` | The sealed copy of the Secret Key: user key, child key, aad, the 60 sealed bytes and the key's `KL2-` text |
 | `send-v2.json` | Sends with a password, format 2: the Argon2id output, the proof the server is given, the payload key from the link key and the password, the sealed payload, meta and link key, a KMA1 file and the link with its format |
 | `device-proof.json` | The second device key, one case per purpose: the ML-DSA-87 seed, public key and its SHA3-256, the DPoP proof as a string, the subject bytes, the 88-byte message and a deterministic signature |
+| `sign-in.json` | What both sides make from a password sign-in's session key: `deviceMac`, the server's `identity.mac` for each protocol, the move key and `recordMac`, with their inputs ([`docs/opaque2-pq-spec.md`](../docs/opaque2-pq-spec.md), 4.6 and 4.10) |
 
 `SHA256SUMS` lists the files in `sha256sum -c` format.
 
@@ -59,6 +60,9 @@ lists all third-party material.
 
 ## What a client checks
 
+- **sign-in**: compute every value from `session_key` and its inputs as `docs/opaque2-pq-spec.md`
+  4.6 and 4.10 say. `jkt` is ASCII text, `epoch` and `key_version` are numbers, everything else is
+  hex. `upload` and `wrapped_root_key` are stand-ins of the right lengths.
 - **kx1, sealed-box, bundle**: derive the public key from the private key (ML-KEM-1024 from the
   64-byte seed `d ‖ z`, FIPS 203 `KeyGen_internal`; X25519), decapsulate the ciphertext and get the
   shared secret, open the box under its context, and refuse it under every context in

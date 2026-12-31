@@ -36,6 +36,7 @@ describe('asking whether the session still stands', () => {
       origin: 'https://vault.example.org',
       fetch: fetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded: ended,
       tokens: {
         get: () => tokens,

@@ -22,6 +22,7 @@
 //! - `sharing`: sealing the root key, the member confirmation and a released emergency key;
 //! - `spaces`: a space's keys and their encrypted names;
 //! - `chain`: a space's signed chain, verified, and the keys opened only through it;
+//! - `signin`: the values of a sign-in that only its session key makes, and the move to `opaque2`;
 //! - `chain_build`: the records of a space's chain made here, signed, and checked before they leave;
 //! - `b64`, `ids`, `totp`, `error`: small pieces of both.
 //!
@@ -43,6 +44,7 @@ mod rotation;
 mod sends;
 mod session;
 mod sharing;
+mod signin;
 mod spaces;
 mod totp;
 mod wasm;

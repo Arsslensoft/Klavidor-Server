@@ -111,6 +111,7 @@ pub mod send;
 pub mod sig;
 pub mod sig1;
 pub mod sig2;
+pub mod sign_in;
 pub mod sk1;
 pub mod sk2;
 #[cfg(feature = "vectors")]

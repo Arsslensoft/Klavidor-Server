@@ -18,6 +18,8 @@ export interface DpopDeps {
 
 export interface Dpop {
   proof(htm: string, htu: string, nonce?: string, accessToken?: string): Promise<string>;
+  /** The RFC 7638 SHA-256 thumbprint of the key proofs are signed with, base64url (`jkt`). */
+  thumbprint(): Promise<string>;
   /** Forgets the key: the next proof makes a new one. */
   reset(): Promise<void>;
 }
@@ -97,6 +99,13 @@ export function createDpop(deps: DpopDeps): Dpop {
         utf8(signingInput),
       );
       return `${signingInput}.${b64urlEncode(new Uint8Array(signature))}`;
+    },
+
+    async thumbprint() {
+      const { crv, kty, x, y } = (await key()).jwk;
+      // RFC 7638: the required members only, in lexicographic order, with no white space.
+      const hash = await subtle.digest('SHA-256', utf8(JSON.stringify({ crv, kty, x, y })));
+      return b64urlEncode(new Uint8Array(hash));
     },
 
     async reset() {
