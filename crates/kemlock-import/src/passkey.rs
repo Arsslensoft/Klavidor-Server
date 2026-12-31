@@ -344,8 +344,10 @@ mod tests {
         );
     }
 
+    type Level = (i32, &'static [u8], &'static [u8], &'static [u8]);
+
     /// Each level's COSE number with its keys: seed only, both, expanded only.
-    const MLDSA: [(i32, &[u8], &[u8], &[u8]); 3] = [
+    const MLDSA: [Level; 3] = [
         (COSE_ML_DSA_44, SEED_44, BOTH_44, EXPANDED_44),
         (COSE_ML_DSA_65, SEED_65, BOTH_65, EXPANDED_65),
         (COSE_ML_DSA_87, SEED_87, BOTH_87, EXPANDED_87),

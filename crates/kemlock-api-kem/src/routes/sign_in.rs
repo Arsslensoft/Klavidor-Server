@@ -21,7 +21,7 @@ use crate::state::{Api, Crypto, Store};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use kemlock_app::ports::{Clock, TokenSigner};
+use kemlock_app::ports::TokenSigner;
 use kemlock_app::sign_in::credential_id;
 use kemlock_app::{
     AppError, FinishBothInput, Finished, MAX_OFFERED_EPOCHS, MoveOutcome, MoveProof,

@@ -2200,6 +2200,9 @@ async fn a_wrong_password_counts_once() {
     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// What a wrong finish changes in the body of a right one.
+type Change = Box<dyn Fn(&mut Value, &Opened)>;
+
 #[tokio::test]
 async fn each_check_of_a_combined_finish_fails_alone() {
     let rig = rig();
@@ -2219,25 +2222,24 @@ async fn each_check_of_a_combined_finish_fails_alone() {
         )
         .len();
 
-    let refused =
-        |name: &'static str, status: StatusCode, change: Box<dyn Fn(&mut Value, &Opened)>| {
-            let client = &client;
-            async move {
-                let started = combined_start(client, "v1@example.org", &PASSWORD).await;
-                let opened = &started.opened[0];
-                let mut body = finish_body(
-                    client,
-                    "v1@example.org",
-                    &started.body["loginState"],
-                    opened,
-                );
-                change(&mut body, opened);
-                let reply = combined_finish(client, body).await;
-                assert_eq!(reply.status, status, "{name}: {:?}", reply.json());
-                assert!(reply.json().get("tokens").is_none(), "{name}");
-                assert!(reply.json().get("challenge").is_none(), "{name}");
-            }
-        };
+    let refused = |name: &'static str, status: StatusCode, change: Change| {
+        let client = &client;
+        async move {
+            let started = combined_start(client, "v1@example.org", &PASSWORD).await;
+            let opened = &started.opened[0];
+            let mut body = finish_body(
+                client,
+                "v1@example.org",
+                &started.body["loginState"],
+                opened,
+            );
+            change(&mut body, opened);
+            let reply = combined_finish(client, body).await;
+            assert_eq!(reply.status, status, "{name}: {:?}", reply.json());
+            assert!(reply.json().get("tokens").is_none(), "{name}");
+            assert!(reply.json().get("challenge").is_none(), "{name}");
+        }
+    };
     let other_jkt = other.key.thumbprint();
     let other_jkt_again = other_jkt.clone();
     refused(

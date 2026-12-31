@@ -300,18 +300,21 @@ fn facts_of(
 /// The public half of the second device key whose 32-byte seed is `seed`. These three stand
 /// apart from the [`Vault`]: a device key belongs to the browser, not to an account.
 #[wasm_bindgen(js_name = deviceKeyPublic)]
+#[allow(unreachable_pub)] // wasm-bindgen exports only `pub` functions
 pub fn device_key_public(seed: Vec<u8>) -> Result<Vec<u8>, JsError> {
     device_key::public_key(seed).map_err(fail)
 }
 
 /// `SHA3-256` of a second key's public half.
 #[wasm_bindgen(js_name = deviceKeyHash)]
+#[allow(unreachable_pub)] // wasm-bindgen exports only `pub` functions
 pub fn device_key_hash(public_key: &[u8]) -> Vec<u8> {
     device_key::key_hash(public_key)
 }
 
 /// The second key's signature beside `dpop_proof`, the `DPoP` header of the request it goes with.
 #[wasm_bindgen(js_name = deviceProofSign)]
+#[allow(unreachable_pub)] // wasm-bindgen exports only `pub` functions
 pub fn device_proof_sign(
     seed: Vec<u8>,
     purpose: u8,

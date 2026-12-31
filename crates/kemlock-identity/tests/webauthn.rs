@@ -915,9 +915,13 @@ fn one_map_of_extensions_is_taken_after_the_key_and_at_sign_in() {
     .expect("an empty map of extensions");
 }
 
+/// What is wrong, what the refusal says, and the change that makes it so.
+type SpoiltRegistration = (&'static str, Option<&'static str>, fn(&mut Registration));
+type SpoiltSignIn = (&'static str, &'static str, fn(&mut SignInAnswer));
+
 #[test]
 fn wrong_mldsa_registrations_are_refused() {
-    let spoilers: [(&str, Option<&str>, fn(&mut Registration)); 32] = [
+    let spoilers: [SpoiltRegistration; 32] = [
         (
             "another challenge",
             Some("an answer to another challenge"),
@@ -1152,7 +1156,7 @@ fn an_excluded_id_is_refused_for_mldsa_too() {
 
 #[test]
 fn wrong_mldsa_sign_ins_are_refused() {
-    let spoilers: [(&str, &str, fn(&mut SignInAnswer)); 24] = [
+    let spoilers: [SpoiltSignIn; 24] = [
         ("another challenge", "an answer to another challenge", |a| {
             a.client_data["challenge"] = json!("AAAA");
         }),
