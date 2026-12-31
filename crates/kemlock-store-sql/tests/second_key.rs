@@ -103,6 +103,33 @@ async fn the_stored_key_never_changes_without_a_new_sign_in(store: &SqlStore) {
     assert_eq!(held(store, phone.id).await, Some(B));
 }
 
+/// Two renewals that both found no key and write at once: one key is kept, and only its owner's
+/// write goes through. The same key twice goes through twice.
+async fn two_enrolments_at_once_keep_one_key(store: &SqlStore) {
+    let owner = account(store).await;
+    for _ in 0..8 {
+        let phone = device(owner, "Phone", MADE_AT);
+        DeviceRepo::register(store, &phone).await.expect("register");
+        let (first, other) = tokio::join!(
+            renew(store, &phone, JKT, Some(A), 1),
+            renew(store, &phone, JKT, Some(B), 2),
+        );
+        assert_ne!(first, other, "one of the two");
+        assert_eq!(held(store, phone.id).await, Some(if first { A } else { B }));
+
+        let tablet = device(owner, "Tablet", MADE_AT);
+        DeviceRepo::register(store, &tablet)
+            .await
+            .expect("register");
+        let (first, other) = tokio::join!(
+            renew(store, &tablet, JKT, Some(A), 1),
+            renew(store, &tablet, JKT, Some(A), 2),
+        );
+        assert!(first && other, "the same key");
+        assert_eq!(held(store, tablet.id).await, Some(A));
+    }
+}
+
 async fn a_replica_never_enrols(store: &SqlStore) {
     let owner = account(store).await;
     let phone = device(owner, "Phone", MADE_AT);
@@ -244,6 +271,7 @@ async fn a_home_publishes_the_hash_it_holds(store: &SqlStore) {
 
 async fn run_all(store: &SqlStore) {
     the_stored_key_never_changes_without_a_new_sign_in(store).await;
+    two_enrolments_at_once_keep_one_key(store).await;
     a_replica_never_enrols(store).await;
     a_record_is_applied_by_the_table(store).await;
     a_record_never_replaces_a_hash_where_the_account_began(store).await;
