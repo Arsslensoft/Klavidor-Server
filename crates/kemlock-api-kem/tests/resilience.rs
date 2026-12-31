@@ -2184,20 +2184,23 @@ async fn a_wrong_password_counts_once() {
             .await;
         assert_eq!(started.status, StatusCode::OK, "start {n}");
     }
-    // A minute on the address may start again: what stops the eleventh is the account's count.
+    // A minute on both waits are over. The address starts counting anew, but the account's window is
+    // longer: one more start is let through, and the next is stopped by the account's count alone.
     rig.app.clock.advance(time::Duration::seconds(61));
-    let refused = client
-        .send(
-            "POST",
-            "/kem/v2/auth/sign-in/start",
-            Req {
-                body: Some(request),
-                peer: Some(peer),
-                ..Req::default()
-            },
-        )
-        .await;
-    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let started = client
+            .send(
+                "POST",
+                "/kem/v2/auth/sign-in/start",
+                Req {
+                    body: Some(request.clone()),
+                    peer: Some(peer),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(started.status, expected);
+    }
 }
 
 /// What a wrong finish changes in the body of a right one.
