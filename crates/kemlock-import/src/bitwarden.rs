@@ -756,6 +756,53 @@ mod tests {
         );
     }
 
+    /// A login with one passkey whose key is `der`, its other members as `names` writes them.
+    fn with_key(der: &[u8], names: &str) -> ImportBatch {
+        let text = format!(
+            r#"{{"items":[{{"type":1,"name":"X","login":{{"fido2Credentials":[
+                {{"keyType":"public-key",{names}"credentialId":"b64.AQIDBA","keyValue":"{}","rpId":"a.b","userHandle":"AQID"}}]}}}}]}}"#,
+            encode_base64url(der)
+        );
+        read(&text, None).expect("batch")
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_is_kept_as_its_seed_whatever_the_members_name() {
+        use crate::model::{COSE_ML_DSA_44, COSE_ML_DSA_65, COSE_ML_DSA_87};
+
+        const SEED_44: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa44-seed.der");
+        const SEED_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-seed.der");
+        const BOTH_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-both.der");
+        const SEED_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-seed.der");
+        const BOTH_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-both.der");
+
+        let es256 = r#""keyAlgorithm":"ECDSA","keyCurve":"P-256","#;
+        let other = r#""keyAlgorithm":"ML-DSA","#;
+        for (cose, seed, der) in [
+            (COSE_ML_DSA_44, SEED_44, SEED_44),
+            (COSE_ML_DSA_65, SEED_65, BOTH_65),
+            (COSE_ML_DSA_87, SEED_87, BOTH_87),
+        ] {
+            for names in [es256, other, ""] {
+                let batch = with_key(der, names);
+                assert!(batch.skipped.is_empty(), "{:?}", batch.skipped);
+                let passkey = &batch.logins[0].passkeys[0];
+                assert_eq!(passkey.algorithm, cose);
+                assert_eq!(passkey.private_key, encode_base64(seed));
+            }
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_with_no_seed_is_listed_with_its_reason() {
+        let expanded = include_bytes!("../tests/fixtures/passkeys/mldsa65-expanded.der");
+        let batch = with_key(expanded, "");
+        assert!(batch.logins[0].passkeys.is_empty());
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].reason, SkipReason::PasskeyWithoutSeed);
+        assert_eq!(batch.skipped[0].name.as_deref(), Some("X"));
+    }
+
     #[test]
     fn guids_are_read_as_bytes() {
         assert_eq!(

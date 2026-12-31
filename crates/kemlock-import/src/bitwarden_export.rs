@@ -1933,6 +1933,44 @@ mod tests {
         assert_eq!(passkeys[0]["counter"], "0");
     }
 
+    #[test]
+    fn an_ml_dsa_passkey_is_left_out_and_its_key_is_nowhere_in_bitwardens_part() {
+        let key = encode_base64url(&[7u8; 54]);
+        let passkey = |id: &str, credential: u8, links: Value| {
+            item(
+                id,
+                "passkey",
+                json!({"name": "PQ", "credentialId": encode_base64url(&[credential; 16]),
+                       "rpId": "example.com", "userHandle": encode_base64url(b"u"),
+                       "userName": "ada", "privateKey": key, "algorithm": -50, "links": links}),
+            )
+        };
+        let items = [
+            item(
+                "l",
+                "login",
+                json!({"name": "Mail", "passkeys": [
+                    {"credentialId": encode_base64url(&[3u8; 16]), "rpId": "example.com",
+                     "userHandle": encode_base64url(b"u"), "privateKey": key, "algorithm": -49}
+                ]}),
+            ),
+            passkey("p", 1, json!([{"id": "l"}])),
+            passkey("q", 2, json!([])),
+        ];
+
+        let root = exported(&items);
+        assert_eq!(root["items"].as_array().map(Vec::len), Some(1));
+        assert!(root["items"][0]["login"].get("fido2Credentials").is_none());
+        assert!(!root.to_string().contains(&key));
+
+        // The Klavidor export keeps them whole in its own member.
+        let clear = plain_json(ExportKind::Kemlock, &items).expect("plain");
+        let root: Value = serde_json::from_str(&clear).expect("json");
+        assert_eq!(root["kemlock"]["items"].as_array().map(Vec::len), Some(3));
+        assert_eq!(root["kemlock"]["items"][1]["data"]["algorithm"], -50);
+        assert_eq!(root["kemlock"]["items"][1]["data"]["privateKey"], key);
+    }
+
     fn exported(items: &[ExportItem]) -> Value {
         let clear = plain_json(ExportKind::Bitwarden, items).expect("plain");
         serde_json::from_str(&clear).expect("json")

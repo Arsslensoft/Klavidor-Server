@@ -284,6 +284,16 @@ impl Level {
 mod tests {
     use super::*;
 
+    const SEED_44: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa44-seed.der");
+    const BOTH_44: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa44-both.der");
+    const EXPANDED_44: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa44-expanded.der");
+    const SEED_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-seed.der");
+    const BOTH_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-both.der");
+    const EXPANDED_65: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa65-expanded.der");
+    const SEED_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-seed.der");
+    const BOTH_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-both.der");
+    const EXPANDED_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-expanded.der");
+
     // PKCS#8 of a P-256 key: the fixed prefix every such key starts with, then a zeroed body.
     fn p256_pkcs8() -> Vec<u8> {
         let mut der = vec![
@@ -332,5 +342,109 @@ mod tests {
             cose_algorithm_of_pkcs8(&[0x30, 0x03, 0x01, 0x02, 0x03]),
             None
         );
+    }
+
+    /// Each level's COSE number with its keys: seed only, both, expanded only.
+    const MLDSA: [(i32, &[u8], &[u8], &[u8]); 3] = [
+        (COSE_ML_DSA_44, SEED_44, BOTH_44, EXPANDED_44),
+        (COSE_ML_DSA_65, SEED_65, BOTH_65, EXPANDED_65),
+        (COSE_ML_DSA_87, SEED_87, BOTH_87, EXPANDED_87),
+    ];
+
+    #[test]
+    fn es256_and_ml_dsa_are_the_passkeys_kept() {
+        for cose in [-7, -48, -49, -50] {
+            assert!(is_supported_passkey(cose), "{cose}");
+        }
+        for cose in [-8, -257, -47, -51, 0] {
+            assert!(!is_supported_passkey(cose), "{cose}");
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_key_names_its_level_in_every_form() {
+        for (cose, seed, both, expanded) in MLDSA {
+            for der in [seed, both, expanded] {
+                assert_eq!(cose_algorithm_of_pkcs8(der), Some(cose));
+            }
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_key_is_kept_as_its_seed() {
+        for (cose, seed, both, _) in MLDSA {
+            assert_eq!(seed.len(), 54);
+            let kept = PasskeyKeyRead::Kept {
+                der: seed.to_vec(),
+                algorithm: cose,
+            };
+            assert_eq!(read_passkey_key(seed), kept, "{cose} seed");
+            // The expanded key OpenSSL derived is the one derived here.
+            assert_eq!(read_passkey_key(both), kept, "{cose} both");
+        }
+    }
+
+    #[test]
+    fn an_expanded_ml_dsa_key_has_no_seed_to_keep() {
+        for (cose, _, _, expanded) in MLDSA {
+            assert_eq!(read_passkey_key(expanded), PasskeyKeyRead::NoSeed, "{cose}");
+        }
+    }
+
+    #[test]
+    fn halves_that_do_not_agree_are_damaged() {
+        for (cose, _, both, _) in MLDSA {
+            // The last byte is in the expanded key.
+            let mut other = both.to_vec();
+            *other.last_mut().expect("bytes") ^= 1;
+            assert_eq!(read_passkey_key(&other), PasskeyKeyRead::Damaged, "{cose}");
+            // The first byte of the seed, which follows the head.
+            let mut other = both.to_vec();
+            let at = other.len() - usize::from(expanded_len(cose)) - 4 - SEED_LEN;
+            other[at] ^= 1;
+            assert_eq!(read_passkey_key(&other), PasskeyKeyRead::Damaged, "{cose}");
+        }
+    }
+
+    fn expanded_len(cose: i32) -> u16 {
+        LEVELS
+            .iter()
+            .find(|level| level.cose == cose)
+            .expect("level")
+            .expanded_len
+    }
+
+    #[test]
+    fn a_cut_or_longer_ml_dsa_key_is_damaged() {
+        for (_, seed, both, expanded) in MLDSA {
+            for der in [seed, both, expanded] {
+                assert_eq!(
+                    read_passkey_key(&der[..der.len() - 1]),
+                    PasskeyKeyRead::Damaged
+                );
+                let mut longer = der.to_vec();
+                longer.push(0);
+                assert_eq!(read_passkey_key(&longer), PasskeyKeyRead::Damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn other_keys_are_read_as_before() {
+        let der = p256_pkcs8();
+        assert_eq!(
+            read_passkey_key(&der),
+            PasskeyKeyRead::Kept {
+                der: der.clone(),
+                algorithm: COSE_ES256
+            }
+        );
+        let mut ed = vec![
+            0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+        ];
+        ed.extend_from_slice(&[0; 40]);
+        assert_eq!(read_passkey_key(&ed), PasskeyKeyRead::Unsupported);
+        assert_eq!(read_passkey_key(b"not der"), PasskeyKeyRead::Damaged);
+        assert_eq!(read_passkey_key(&[]), PasskeyKeyRead::Damaged);
     }
 }

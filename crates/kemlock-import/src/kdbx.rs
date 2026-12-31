@@ -1047,6 +1047,51 @@ mod tests {
         DatabaseKey::new().with_password(password)
     }
 
+    fn pem(der: &[u8]) -> String {
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encode_base64(der)
+        )
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_is_kept_and_one_with_no_seed_is_listed() {
+        use crate::model::COSE_ML_DSA_87;
+
+        const SEED_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-seed.der");
+        const BOTH_87: &[u8] = include_bytes!("../tests/fixtures/passkeys/mldsa87-both.der");
+        const EXPANDED_44: &[u8] =
+            include_bytes!("../tests/fixtures/passkeys/mldsa44-expanded.der");
+
+        let mut db = Database::new();
+        db.config.kdf_config = KdfConfig::Aes { rounds: 100 };
+        {
+            let mut root = db.root_mut();
+            for (title, der) in [("Kept", BOTH_87), ("No seed", EXPANDED_44)] {
+                let mut e = root.add_entry();
+                e.set_unprotected("Title", title);
+                e.set_unprotected("UserName", "ada");
+                e.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", encode_base64url(&[1]));
+                e.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", pem(der));
+                e.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", "pq.example");
+                e.set_unprotected("KPEX_PASSKEY_USER_HANDLE", encode_base64url(&[2]));
+            }
+        }
+        let bytes = save(&db, password_key("pw"));
+        let batch = open(&bytes, Some("pw"), None).expect("batch");
+
+        let kept = &batch.logins[0].passkeys[0];
+        assert_eq!(kept.algorithm, COSE_ML_DSA_87);
+        assert_eq!(kept.private_key, encode_base64(SEED_87));
+        assert!(batch.logins[1].passkeys.is_empty());
+        let reasons: Vec<(Option<&str>, SkipReason)> = batch
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_deref(), s.reason))
+            .collect();
+        assert_eq!(reasons, [(Some("No seed"), SkipReason::PasskeyWithoutSeed)]);
+    }
+
     fn fake_p256_pem() -> String {
         // The start every PKCS#8 P-256 key has, then filler: only the algorithm is read.
         let mut der = vec![
