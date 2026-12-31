@@ -92,15 +92,24 @@ async fn devices(store: &SqlStore) {
     DeviceRepo::upsert(store, &rekeyed).await.expect("upsert");
     assert_eq!(kept(store, phone.id).await.client_features, None);
 
-    // A key that goes takes the report with it, and one bound after it starts with none.
+    // A device that signs out keeps its report, which nothing writes any more, and one bound to a
+    // key another server lists starts with none.
     DeviceRepo::register(store, &phone).await.expect("register");
     DeviceRepo::clear_key(store, phone.id, "thumbprint")
         .await
         .expect("cleared");
-    assert_eq!(kept(store, phone.id).await.client_features, None);
-    DeviceRepo::set_client_features(store, phone.id, "thumbprint", Some(&report))
+    assert_eq!(
+        kept(store, phone.id).await.client_features,
+        names(&["opaque2"])
+    );
+    DeviceRepo::set_client_features(store, phone.id, "thumbprint", None)
         .await
         .expect("nothing to write");
+    assert_eq!(
+        kept(store, phone.id).await.client_features,
+        names(&["opaque2"])
+    );
+    DeviceRepo::upsert(store, &rekeyed).await.expect("upsert");
     assert_eq!(kept(store, phone.id).await.client_features, None);
 
     // The longest report fits.

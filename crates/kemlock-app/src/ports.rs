@@ -763,8 +763,9 @@ pub trait DeviceRepo: Send + Sync {
     }
 
     /// Clears the device's DPoP key, only while it is still `jkt`, and writes nothing else: a
-    /// device removed meanwhile stays removed, and a key a new sign-in bound stays. Ends what the
-    /// session had approved too. The default reads and writes in two steps; a store that serves
+    /// device removed meanwhile stays removed, and a key a new sign-in bound stays. What the device
+    /// reported stays too: a signed-out device that can follow a move of the account must not hold
+    /// it back, and the next sign-in reports afresh. Ends what the session had approved. The default reads and writes in two steps; a store that serves
     /// requests concurrently overrides it with one conditional update.
     fn clear_key(
         &self,
@@ -776,7 +777,6 @@ pub trait DeviceRepo: Send + Sync {
                 && device.dpop_jkt.as_deref() == Some(jkt)
             {
                 device.dpop_jkt = None;
-                device.client_features = None;
                 self.upsert(&device).await?;
             }
             Ok(())

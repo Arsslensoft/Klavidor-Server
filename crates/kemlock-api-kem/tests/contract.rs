@@ -840,6 +840,37 @@ mod device_features {
     }
 
     #[tokio::test]
+    async fn a_device_that_signed_out_holds_nothing_back_that_it_supports() {
+        let (app, old, old_session) = signed_in().await;
+        let old_session = refreshed(&old, &old_session, Some(json!(["opaque2"]))).await;
+        let out = old
+            .post_authed(
+                "/kem/v1/auth/sign-out",
+                &old_session.access_token,
+                json!({}),
+            )
+            .await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT, "{:?}", out.json());
+        let new = app.client();
+        let session = sign_in_session(&new, reporting("kemlock-android", &["opaque2"])).await;
+        assert!(all_on_opaque2(&app, &session).await);
+
+        // One that never said it does still counts: it may sign in again.
+        let silent = app.client();
+        let silent_session =
+            sign_in_session(&silent, json!({"name": "Old", "kind": "kemlock-ios"})).await;
+        let out = silent
+            .post_authed(
+                "/kem/v1/auth/sign-out",
+                &silent_session.access_token,
+                json!({}),
+            )
+            .await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT, "{:?}", out.json());
+        assert!(!all_on_opaque2(&app, &session).await);
+    }
+
+    #[tokio::test]
     async fn a_refresh_updates_the_features() {
         let (app, client, session) = signed_in().await;
         let session = refreshed(&client, &session, Some(json!(["opaque2"]))).await;

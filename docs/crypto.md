@@ -998,6 +998,9 @@ server has to know that every app on the account can use it. Each app says what 
   back), the client sends the request once more without it.
 - A sign-in or a refresh without the member means none, and clears what was kept: an app that was
   rolled back must not keep what the newer one said.
+- Signing out keeps what the device said last: a signed-out device that can follow a move must not
+  hold the account back, and its next sign-in says it afresh. One that never said anything still
+  counts while it was seen in the last 90 days, because it may sign in again.
 - A sign-in that owes a second step or waits for an approval registers the device later. The
   features travel in the sealed sign-in challenge and in the stored approval request.
 - `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device

@@ -349,11 +349,6 @@ impl DeviceRepo for SqlStore {
                 devices::Column::DpopJkt,
                 Expr::value(Option::<String>::None),
             )
-            // What was reported under the key goes with it.
-            .col_expr(
-                devices::Column::ClientFeatures,
-                Expr::value(Option::<String>::None),
-            )
             .filter(devices::Column::Id.eq(id.0))
             .filter(devices::Column::DpopJkt.eq(jkt))
             .exec(&txn)
