@@ -1,5 +1,5 @@
 // The words for a sign-in that did not go through, for the screens that ask an authenticator.
-import { isApiError } from '@/api/errors';
+import { isApiError, isDeviceProofRefusal } from '@/api/errors';
 import {
   CredentialsError,
   type Described,
@@ -55,7 +55,9 @@ export function describeSignInError(error: unknown): Described {
  */
 export function describePasskeySignInError(error: unknown): Described {
   if (isApiError(error, 'challenge-expired')) return { id: 'signIn.passkeyExpired' };
-  if (isApiError(error) && error.status === 401) return { id: 'signIn.passkeyRejected' };
+  if (isApiError(error) && error.status === 401 && !isDeviceProofRefusal(error)) {
+    return { id: 'signIn.passkeyRejected' };
+  }
   return describeSignInError(error);
 }
 

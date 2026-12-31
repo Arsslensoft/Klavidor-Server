@@ -16,6 +16,9 @@ export async function stepUpWithPassword(admin: PasswordStepUpApi, password: str
     {
       api: {
         prelogin: api.prelogin,
+        accountProtocol: api.accountProtocol,
+        // Both protocols start at the step-up's own route: its finish opens no other state.
+        loginStart2: ({ request }) => admin.stepUpPasswordStart(request),
         opaqueStart: ({ request }) => admin.stepUpPasswordStart(request),
       },
       crypto: vaultCrypto,

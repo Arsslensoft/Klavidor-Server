@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 use kemlock_crypto::space_chain::KeyRef;
 
 use crate::{
-    b64, chain, chain_build,
+    b64, chain, chain_build, device_key,
     error::Error,
     ids, item_writes, kit, manifests, sends,
     session::{self, SealedItemRef, Session},
@@ -55,6 +55,24 @@ struct RegistrationFinished {
 struct LoginFinished {
     finalization: String,
     export_key: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedIn {
+    finalization: String,
+    export_key: u32,
+    session: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveRecord {
+    upload: String,
+    wrapped_root_key: String,
+    key_version: u32,
+    record_mac: String,
+    login_request: String,
 }
 
 #[derive(Serialize)]
@@ -279,6 +297,30 @@ fn facts_of(
     facts_in(space_id, member_id, member_key_version, fingerprint).map_err(fail)
 }
 
+/// The public half of the second device key whose 32-byte seed is `seed`. These three stand
+/// apart from the [`Vault`]: a device key belongs to the browser, not to an account.
+#[wasm_bindgen(js_name = deviceKeyPublic)]
+pub fn device_key_public(seed: Vec<u8>) -> Result<Vec<u8>, JsError> {
+    device_key::public_key(seed).map_err(fail)
+}
+
+/// `SHA3-256` of a second key's public half.
+#[wasm_bindgen(js_name = deviceKeyHash)]
+pub fn device_key_hash(public_key: &[u8]) -> Vec<u8> {
+    device_key::key_hash(public_key)
+}
+
+/// The second key's signature beside `dpop_proof`, the `DPoP` header of the request it goes with.
+#[wasm_bindgen(js_name = deviceProofSign)]
+pub fn device_proof_sign(
+    seed: Vec<u8>,
+    purpose: u8,
+    dpop_proof: &str,
+    subject: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    device_key::sign(seed, purpose, dpop_proof, subject).map_err(fail)
+}
+
 /// The vault's keys and the operations on them. One per worker; `lock` wipes it.
 #[wasm_bindgen]
 pub struct Vault {
@@ -478,6 +520,126 @@ impl Vault {
             finalization: b64::encode(&finalization),
             export_key,
         })
+    }
+
+    /// The last message of a sign-in with `protocol` 1 or 2: `{finalization, exportKey,
+    /// session}`, where `session` is the handle of the session key. Consumes `state`. Fails when
+    /// the password is wrong or the server's answer was a fake one.
+    #[wasm_bindgen(js_name = signInFinish)]
+    pub fn sign_in_finish(
+        &mut self,
+        protocol: u8,
+        state: u32,
+        secret: u32,
+        response: &str,
+    ) -> Result<String, JsError> {
+        let response = b64::decode(response).map_err(fail)?;
+        let done = self
+            .session
+            .sign_in_finish(protocol, state, secret, &response)
+            .map_err(fail)?;
+        json(&SignedIn {
+            finalization: b64::encode(&done.finalization),
+            export_key: done.export_key,
+            session: done.session,
+        })
+    }
+
+    /// The finish call's `deviceMac` (base64url) for the DPoP key with thumbprint `jkt`.
+    #[wasm_bindgen(js_name = signInDeviceMac)]
+    pub fn sign_in_device_mac(&mut self, session: u32, jkt: &str) -> Result<String, JsError> {
+        let mac = self.session.sign_in_device_mac(session, jkt).map_err(fail)?;
+        Ok(b64::encode(&mac))
+    }
+
+    /// Whether `mac` is the server's `identity.mac` of this sign-in for `identity_public` (both
+    /// base64url).
+    #[wasm_bindgen(js_name = signInIdentityOk)]
+    pub fn sign_in_identity_ok(
+        &mut self,
+        session: u32,
+        identity_public: &str,
+        mac: &str,
+    ) -> Result<bool, JsError> {
+        let identity = b64::decode(identity_public).map_err(fail)?;
+        let mac = b64::decode(mac).map_err(fail)?;
+        self.session
+            .sign_in_identity_ok(session, &identity, &mac)
+            .map_err(fail)
+    }
+
+    /// Starts an account's move from a sign-in whose identity check passed, consuming its session
+    /// key: the handle of the move. The password key and the OPAQUE secret are copied.
+    #[wasm_bindgen(js_name = accountMoveBegin)]
+    pub fn account_move_begin(
+        &mut self,
+        session: u32,
+        password_key: u32,
+        auth_secret: u32,
+    ) -> Result<u32, JsError> {
+        self.session
+            .account_move_begin(session, password_key, auth_secret)
+            .map_err(fail)
+    }
+
+    /// The move's registration request (base64url), made only for a server key that the proven
+    /// identity signed.
+    #[wasm_bindgen(js_name = accountMoveRegisterStart)]
+    pub fn account_move_register_start(
+        &mut self,
+        handle: u32,
+        email: &str,
+        epoch: u32,
+        server_kx1_public: &str,
+        server_kx1_sig: &str,
+    ) -> Result<String, JsError> {
+        let server_pk = b64::decode(server_kx1_public).map_err(fail)?;
+        let signature = b64::decode(server_kx1_sig).map_err(fail)?;
+        let request = self
+            .session
+            .account_move_register_start(handle, email, epoch, &server_pk, &signature)
+            .map_err(fail)?;
+        Ok(b64::encode(&request))
+    }
+
+    /// The new record of a move for the open account: `{upload, wrappedRootKey, keyVersion,
+    /// recordMac, loginRequest}`.
+    #[wasm_bindgen(js_name = accountMoveRecord)]
+    pub fn account_move_record(
+        &mut self,
+        handle: u32,
+        response: &str,
+        account_id: &str,
+    ) -> Result<String, JsError> {
+        let response = b64::decode(response).map_err(fail)?;
+        let account_id = ids::parse_uuid(account_id).map_err(fail)?;
+        let made = self
+            .session
+            .account_move_record(handle, &response, &account_id)
+            .map_err(fail)?;
+        json(&MoveRecord {
+            upload: b64::encode(&made.upload),
+            wrapped_root_key: b64::encode(&made.wrapped_root_key),
+            key_version: made.key_version,
+            record_mac: b64::encode(&made.record_mac),
+            login_request: b64::encode(&made.login_request),
+        })
+    }
+
+    /// The trial sign-in's last message (base64url), given only when the new wrap opens to the
+    /// root key the account holds. The move is over either way.
+    #[wasm_bindgen(js_name = accountMoveTrial)]
+    pub fn account_move_trial(
+        &mut self,
+        handle: u32,
+        login_response: &str,
+    ) -> Result<String, JsError> {
+        let response = b64::decode(login_response).map_err(fail)?;
+        let finalization = self
+            .session
+            .account_move_trial(handle, &response)
+            .map_err(fail)?;
+        Ok(b64::encode(&finalization))
     }
 
     /// Generates a fresh 256-bit `sk2` Secret Key, stores it in a handle, and returns

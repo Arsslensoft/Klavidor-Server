@@ -1,5 +1,5 @@
 // Turns what went wrong into a message id, so every screen words its failures the same way.
-import { ApiError, KeyWriteUnknownError, NetworkError, SessionRenewedError, isApiError } from '@/api/errors';
+import { ApiError, DeviceKeyBusyError, KeyWriteUnknownError, NetworkError, SessionRenewedError, isApiError } from '@/api/errors';
 import { CryptoError } from '@/crypto/types';
 import type { MessageId, Values } from '@/i18n';
 
@@ -13,6 +13,33 @@ export class CredentialsError extends Error {
     this.tried = tried;
   }
 }
+
+/** The server did not prove it is the one it said it was at the start of the sign-in. */
+export class ServerChangedError extends Error {
+  constructor() {
+    super('the server could not prove its identity');
+    this.name = 'ServerChangedError';
+  }
+}
+
+/** The server's sign-in keys changed twice while this sign-in was being made. */
+export class SignInKeysChangedError extends Error {
+  constructor() {
+    super('the sign-in keys of the server changed');
+    this.name = 'SignInKeysChangedError';
+  }
+}
+
+/** What this needs can only be made or opened after a new sign-in. */
+export class SignInAgainError extends Error {
+  constructor() {
+    super('a new sign-in is needed');
+    this.name = 'SignInAgainError';
+  }
+}
+
+/** The same, where the sign-in being made has been dropped: there is nothing left to sign out of. */
+export class SignInEndedError extends SignInAgainError {}
 
 /** A wrap, the account keys and the public bundle that are not of one key version. */
 export class KeysMismatchError extends Error {
@@ -217,6 +244,14 @@ export function describeError(error: unknown): Described {
     if (error.tried === 'typed') return { id: 'error.credentialsTypedKey' };
     return { id: 'error.credentials' };
   }
+  if (error instanceof ServerChangedError) return { id: 'error.serverChanged' };
+  if (error instanceof SignInKeysChangedError) return { id: 'error.signInKeysChanged' };
+  if (error instanceof DeviceKeyBusyError) return { id: 'deviceKey.busy' };
+  if (isApiError(error, 'device-proof-invalid') || isApiError(error, 'device-proof-required')) {
+    return { id: 'deviceKey.refused' };
+  }
+  if (error instanceof SignInEndedError) return { id: 'error.signInEnded' };
+  if (error instanceof SignInAgainError) return { id: 'error.signOutAndIn' };
   if (error instanceof KeysMismatchError) return { id: 'error.keysMismatch' };
   if (error instanceof WrongCodeError) return { id: 'error.codeWrong' };
   if (error instanceof SecretKeyRequiredError) return { id: 'password.secretKeyRequired' };

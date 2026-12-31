@@ -34,6 +34,16 @@ describe('describePasskeySignInError', () => {
     expect(describePasskeySignInError(unauthorized()).id).toBe('signIn.passkeyRejected');
   });
 
+  it('does not blame the passkey or the password for a refused device proof', () => {
+    const refused = new ApiError(401, {
+      type: 'urn:kemlock:problem:device-proof-invalid',
+      title: 'no',
+      status: 401,
+    });
+    expect(describePasskeySignInError(refused).id).toBe('deviceKey.refused');
+    expect(describeSignInError(refused).id).toBe('deviceKey.refused');
+  });
+
   it('keeps the other words', () => {
     expect(describePasskeySignInError(new PasskeyError('cancelled')).id).toBe('signIn.passkeyCancelled');
     expect(describePasskeySignInError(new NetworkError(new Error('offline'))).id).toBe('error.network');

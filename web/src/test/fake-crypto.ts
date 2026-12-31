@@ -65,6 +65,75 @@ export const crypto: CryptoPort = {
     calls.push('opaqueLoginFinish');
     return { finalization: utf8(`fin:${fromUtf8(response)}`), exportKey: utf8('export-key') };
   },
+  // The combined sign-in's stand-ins. An answer of the server's whose first byte is 0 does not
+  // open, as one made for another password would not, and neither does a key signature that starts
+  // with 0. An identity MAC is right when its first byte is the protocol that signed in.
+  async verifyOpaque2ServerKey(key) {
+    calls.push('verifyOpaque2ServerKey');
+    if (decodeB64(key.signature)[0] === 0) throw new Error('invalid');
+  },
+  async opaque2RegisterStart(authSecret, _email, server) {
+    calls.push('opaque2RegisterStart');
+    return {
+      request: utf8(`reg2-req:${server.epoch}:${fromUtf8(authSecret)}`),
+      state: { kind: 'register2' },
+    };
+  },
+  async opaque2RegisterFinish(_state, _authSecret, response) {
+    calls.push('opaque2RegisterFinish');
+    return { upload: utf8(`upload2:${fromUtf8(response)}`), exportKey: utf8('export-key') };
+  },
+  async opaque2LoginStart(_authSecret, _email, server) {
+    calls.push('opaque2LoginStart');
+    const request = new Uint8Array(3296);
+    new DataView(request.buffer).setUint32(0, server.epoch);
+    return { request, state: { kind: 'login2', epoch: server.epoch } };
+  },
+  async opaque2LoginFinish(_state, _authSecret, response) {
+    calls.push('opaque2LoginFinish');
+    if (response[0] === 0) throw new Error('invalid');
+    return { finalization: utf8(`fin2:${response[1]}`), exportKey: utf8('export-key') };
+  },
+  async signInFinish(protocol, _state, _secret, response) {
+    calls.push('signInFinish');
+    if (response[0] === 0) throw new Error('invalid');
+    return {
+      finalization: utf8(`fin:${protocol}:${response[1]}`),
+      exportKey: utf8('export-key'),
+      session: utf8(`session:${protocol}`),
+    };
+  },
+  async signInDeviceMac(session) {
+    calls.push('signInDeviceMac');
+    return encodeB64(utf8(`device-mac:${fromUtf8(session)}`));
+  },
+  async signInIdentityOk(session, _identityPublic, mac) {
+    calls.push('signInIdentityOk');
+    return decodeB64(mac)[0] === Number(fromUtf8(session).split(':')[1]);
+  },
+  async accountMoveBegin() {
+    calls.push('accountMoveBegin');
+    return utf8('move');
+  },
+  async accountMoveRegisterStart(_move, _email, server) {
+    calls.push('accountMoveRegisterStart');
+    return encodeB64(utf8(`move-reg:${server.epoch}`));
+  },
+  async accountMoveRecord() {
+    calls.push('accountMoveRecord');
+    return {
+      upload: encodeB64(utf8('move-upload')),
+      wrappedRootKey: encodeB64(utf8('move-wrap')),
+      keyVersion: fakeKeyVersion,
+      recordMac: encodeB64(utf8('move-record-mac')),
+      loginRequest: encodeB64(new Uint8Array(3296)),
+    };
+  },
+  async accountMoveTrial(_move, loginResponse) {
+    calls.push('accountMoveTrial');
+    if (decodeB64(loginResponse)[0] === 0) throw new Error('invalid');
+    return encodeB64(utf8('move-fin'));
+  },
   async rewrapRoot(masterKey, exportKey) {
     calls.push('rewrapRoot');
     if (locked) throw new Error('the vault is locked');
@@ -179,6 +248,16 @@ export const crypto: CryptoPort = {
   async dpopProof(htm, htu, nonce, accessToken) {
     calls.push('dpopProof');
     return ['proof', htm, htu, nonce ?? '', accessToken ? 'ath' : ''].join('|');
+  },
+  async dpopSign(htm, htu, nonce, accessToken) {
+    const proof = await this.dpopProof(htm, htu, nonce, accessToken);
+    return { proof, device: { status: 'none' as const } };
+  },
+  async dpopForSignIn() {
+    calls.push('dpopForSignIn');
+  },
+  async dpopRetire() {
+    calls.push('dpopRetire');
   },
   async totpUri(secret) {
     return `otpauth://totp/Kemlock?secret=${secret ?? 'NEWSECRET'}`;

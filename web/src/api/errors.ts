@@ -57,6 +57,22 @@ export class SessionRenewedError extends Error {
 }
 
 /**
+ * The second device key couldn't be used just now, so the request that needs it was not sent: the
+ * session stays and it can be tried again.
+ */
+export class DeviceKeyBusyError extends Error {
+  constructor() {
+    super('The sign-in key of this browser could not be used');
+    this.name = 'DeviceKeyBusyError';
+  }
+}
+
+/** A refusal of the second key's proof, not of the password or the token sent beside it. */
+export function isDeviceProofRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.slug.startsWith('device-proof-');
+}
+
+/**
  * Whether a write that failed like this may have been stored all the same: the answer was lost, or
  * the server failed after it could have committed. Only a refusal (4xx) says nothing was written.
  */
@@ -99,7 +115,7 @@ export function asKeyWriteError(error: unknown): unknown {
 /** Whether a request that failed may well get through later: the network, the server, or too many requests, not an answer. */
 export function isPassing(error: unknown): boolean {
   if (error instanceof ApiError) return error.status >= 500 || error.status === 408 || error.status === 429;
-  return error instanceof NetworkError;
+  return error instanceof NetworkError || error instanceof DeviceKeyBusyError;
 }
 
 export function isApiError(error: unknown, slug?: string): error is ApiError {

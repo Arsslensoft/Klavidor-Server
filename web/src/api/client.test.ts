@@ -27,7 +27,8 @@ function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens,
     dpop,
     onSessionEnded,
     now: () => 1_000_000,
-    ...(names ? { clientFeatures: names } : {}),
+    // Nothing to report unless a test says so: a renewal would read the config first.
+    clientFeatures: names ?? [],
     wait: async (ms) => {
       waited.push(ms);
       if (meanwhile) stored = meanwhile();
@@ -251,6 +252,21 @@ describe('tokens', () => {
     ).rejects.toBeInstanceOf(NetworkError);
   });
 
+  it('puts a time limit on every call of an account move', async () => {
+    const t = setup([jsonResponse({}), jsonResponse({}), new Response(null, { status: 204 })], fresh);
+    await t.api.accountMoveStart({ grant: 'g', request: 'r' });
+    await t.api.accountMoveProve({
+      ticket: 't',
+      upload: 'u',
+      wrappedRootKey: 'w',
+      keyVersion: 1,
+      loginRequest: 'l',
+      recordMac: 'm',
+    });
+    await t.api.accountMoveCommit({ pending: 'p', finalization: 'f' });
+    for (const call of [0, 1, 2]) expect(t.fetch.mock.calls[call]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it('does not refresh on a 401 unauthorized without WWW-Authenticate error="invalid_token"', async () => {
     const t = setup([problem(401, 'unauthorized')], fresh);
     await expect(t.api.sync()).rejects.toMatchObject({ status: 401, slug: 'unauthorized' });
@@ -313,6 +329,7 @@ describe('tokens', () => {
         return answers.shift()!();
       }) as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       wait: async () => undefined,
       now: () => 1_000_000,
       tokens: {
@@ -367,6 +384,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {
@@ -406,6 +424,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {

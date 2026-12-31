@@ -18,6 +18,8 @@ import type {
   ChainRekeyed,
   PreviousKeys,
   SecretKeyProblem,
+  MoveRecord,
+  Opaque2ServerKey,
 } from '@/crypto/types';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 
@@ -154,6 +156,49 @@ export interface CryptoPort {
     masterKey: Uint8Array,
     response: Uint8Array,
   ): Promise<{ finalization: Uint8Array; exportKey: Uint8Array }>;
+  /** Fails unless the identity key signed the server's `opaque2` key for its epoch. */
+  verifyOpaque2ServerKey(key: Opaque2ServerKey, identityPublic: string): Promise<void>;
+  /** `opaque2` registration, first message (1,664 bytes). */
+  opaque2RegisterStart(
+    authSecret: Uint8Array,
+    email: string,
+    server: Opaque2ServerKey,
+  ): Promise<{ request: Uint8Array; state: OpaqueState }>;
+  opaque2RegisterFinish(
+    state: OpaqueState,
+    authSecret: Uint8Array,
+    response: Uint8Array,
+  ): Promise<{ upload: Uint8Array; exportKey: Uint8Array }>;
+  /** `opaque2` login, first message (3,296 bytes). */
+  opaque2LoginStart(
+    authSecret: Uint8Array,
+    email: string,
+    server: Opaque2ServerKey,
+  ): Promise<{ request: Uint8Array; state: OpaqueState }>;
+  opaque2LoginFinish(
+    state: OpaqueState,
+    authSecret: Uint8Array,
+    response: Uint8Array,
+  ): Promise<{ finalization: Uint8Array; exportKey: Uint8Array }>;
+  /** The last message of a combined sign-in with either protocol. `session` names the session key,
+   * which stays in the worker. */
+  signInFinish(
+    protocol: 1 | 2,
+    state: OpaqueState,
+    secret: Uint8Array,
+    response: Uint8Array,
+  ): Promise<{ finalization: Uint8Array; exportKey: Uint8Array; session: Uint8Array }>;
+  /** The finish call's `deviceMac` for this browser's DPoP key, base64url. */
+  signInDeviceMac(session: Uint8Array): Promise<string>;
+  /** Whether `mac` is the server's `identity.mac` of this sign-in for `identityPublic` (base64url). */
+  signInIdentityOk(session: Uint8Array, identityPublic: string, mac: string): Promise<boolean>;
+  /** Starts a move from a sign-in whose identity check passed; `session` is spent. */
+  accountMoveBegin(session: Uint8Array, passwordKey: Uint8Array, authSecret: Uint8Array): Promise<Uint8Array>;
+  /** The move's registration request, base64url, made only for a key the proven identity signed. */
+  accountMoveRegisterStart(move: Uint8Array, email: string, server: Opaque2ServerKey): Promise<string>;
+  accountMoveRecord(move: Uint8Array, response: string, accountId: string): Promise<MoveRecord>;
+  /** The trial sign-in's last message, base64url, given only when the new wrap opened. */
+  accountMoveTrial(move: Uint8Array, loginResponse: string): Promise<string>;
   /**
    * Wraps the open account's root key under a new master key and OPAQUE export key (both made for
    * the new password, or the new address), for a change of either: the 92-byte wrap the server
@@ -227,6 +272,12 @@ export interface CryptoPort {
   openItem(input: OpenInput): Promise<string>;
   /** An RFC 9449 proof signed with the device's DPoP key, which never leaves the worker. */
   dpopProof(htm: string, htu: string, nonce?: string, accessToken?: string): Promise<string>;
+  /** A DPoP proof and, over it, the second device key's signature. */
+  dpopSign: CryptoApi['dpopSign'];
+  /** Before a sign-in: reads the stored device keys anew. */
+  dpopForSignIn(): Promise<void>;
+  /** After a mismatch or a loss of the second key: deletes the pair that held it. */
+  dpopRetire(hash?: string): Promise<void>;
   /** An `otpauth://` URI for a base32 secret, or for a fresh one when none is given. */
   totpUri(secret?: string): Promise<string>;
   /** A new Send link key: 32 random bytes, base64url. */
@@ -534,6 +585,62 @@ export function fromWorker(api: CryptoApi): CryptoPort {
       );
       return { finalization: decodeB64(done.finalization), exportKey: handleBytes(done.exportKey) };
     },
+    verifyOpaque2ServerKey: (key, identityPublic) => api.verifyOpaque2ServerKey(key, identityPublic),
+    async opaque2RegisterStart(authSecret, email, server) {
+      const started = await api.opaque2RegisterStart(handleOf<'master-key'>(authSecret), email, server);
+      return { request: decodeB64(started.request), state: started.state };
+    },
+    async opaque2RegisterFinish(state, authSecret, response) {
+      const done = await api.opaque2RegisterFinish(
+        state as OpaqueStateHandle,
+        handleOf<'master-key'>(authSecret),
+        encodeB64(response),
+      );
+      return { upload: decodeB64(done.upload), exportKey: handleBytes(done.exportKey) };
+    },
+    async opaque2LoginStart(authSecret, email, server) {
+      const started = await api.opaque2LoginStart(handleOf<'master-key'>(authSecret), email, server);
+      return { request: decodeB64(started.request), state: started.state };
+    },
+    async opaque2LoginFinish(state, authSecret, response) {
+      const done = await api.opaque2LoginFinish(
+        state as OpaqueStateHandle,
+        handleOf<'master-key'>(authSecret),
+        encodeB64(response),
+      );
+      return { finalization: decodeB64(done.finalization), exportKey: handleBytes(done.exportKey) };
+    },
+    async signInFinish(protocol, state, secret, response) {
+      const done = await api.signInFinish(
+        protocol,
+        state as OpaqueStateHandle,
+        handleOf<'master-key'>(secret),
+        encodeB64(response),
+      );
+      return {
+        finalization: decodeB64(done.finalization),
+        exportKey: handleBytes(done.exportKey),
+        session: handleBytes(done.session),
+      };
+    },
+    signInDeviceMac: (session) => api.signInDeviceMac(handleOf<'sign-in'>(session)),
+    signInIdentityOk: (session, identityPublic, mac) =>
+      api.signInIdentityOk(handleOf<'sign-in'>(session), identityPublic, mac),
+    async accountMoveBegin(session, passwordKey, authSecret) {
+      return handleBytes(
+        await api.accountMoveBegin(
+          handleOf<'sign-in'>(session),
+          handleOf<'master-key'>(passwordKey),
+          handleOf<'master-key'>(authSecret),
+        ),
+      );
+    },
+    accountMoveRegisterStart: (move, email, server) =>
+      api.accountMoveRegisterStart(handleOf<'account-move'>(move), email, server),
+    accountMoveRecord: (move, response, accountId) =>
+      api.accountMoveRecord(handleOf<'account-move'>(move), response, accountId),
+    accountMoveTrial: (move, loginResponse) =>
+      api.accountMoveTrial(handleOf<'account-move'>(move), loginResponse),
     async rewrapRoot(masterKey, exportKey) {
       return decodeB64(
         await api.rewrapRoot(handleOf<'master-key'>(masterKey), handleOf<'export-key'>(exportKey)),
@@ -651,6 +758,9 @@ export function fromWorker(api: CryptoApi): CryptoPort {
         itemKey: encodeB64(input.itemKey),
       }),
     dpopProof: (htm, htu, nonce, accessToken) => api.dpopProof(htm, htu, nonce, accessToken),
+    dpopSign: (htm, htu, nonce, accessToken, ask) => api.dpopSign(htm, htu, nonce, accessToken, ask),
+    dpopForSignIn: () => api.dpopForSignIn(),
+    dpopRetire: (hash) => api.dpopRetire(hash),
     async totpUri(secret) {
       return (await api.totpUri(secret)).uri;
     },

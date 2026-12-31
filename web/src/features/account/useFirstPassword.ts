@@ -62,6 +62,8 @@ export function useFirstPassword(passwordless: Passwordless | undefined, email: 
                     ...profileApi,
                     accountKeys: api.accountKeys,
                     prelogin: api.prelogin,
+                    accountProtocol: api.accountProtocol,
+                    loginStart2: api.loginStart2,
                     opaqueStart: api.opaqueStart,
                   },
                   crypto: vaultCrypto,

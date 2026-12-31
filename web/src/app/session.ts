@@ -133,7 +133,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readTokens(value: unknown): Tokens | undefined {
   if (!isRecord(value)) return undefined;
-  const { access, refresh, accessExpiresAt, refreshExpiresAt } = value;
+  const { access, refresh, accessExpiresAt, refreshExpiresAt, secondKey } = value;
   if (
     typeof access !== 'string' ||
     typeof refresh !== 'string' ||
@@ -142,7 +142,13 @@ function readTokens(value: unknown): Tokens | undefined {
   ) {
     return undefined;
   }
-  return { access, refresh, accessExpiresAt, refreshExpiresAt };
+  return {
+    access,
+    refresh,
+    accessExpiresAt,
+    refreshExpiresAt,
+    ...(typeof secondKey === 'string' ? { secondKey } : {}),
+  };
 }
 
 function readInfo(value: unknown): SignedInInfo | undefined {

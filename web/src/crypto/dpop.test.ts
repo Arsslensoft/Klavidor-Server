@@ -6,11 +6,12 @@
 import { describe, expect, it } from 'vitest';
 
 import { b64urlEncode, utf8 } from './b64';
-import { createDpop, normaliseHtu } from './dpop';
-import type { KeyStore } from './keystore';
+import { type SecondKeyWasm, createDpop, normaliseHtu } from './dpop';
+import { type DeviceKeys, type KeyStore, sameBytes, wellFormedSecond } from './keystore';
+import type { DeviceAsk, DeviceSigned } from './types';
 
 function memoryStore() {
-  let pair: CryptoKeyPair | undefined;
+  let pair: DeviceKeys | undefined;
   const calls = { load: 0, save: 0, clear: 0 };
   const store: KeyStore = {
     async load() {
@@ -23,12 +24,55 @@ function memoryStore() {
       pair = p;
       return true;
     },
+    async addSecond(second) {
+      if (pair && !pair.second) pair = { ...pair, second };
+    },
+    async retire(publicKey) {
+      const second = pair?.second;
+      if (!wellFormedSecond(second) || (publicKey && sameBytes(second.publicKey, publicKey))) pair = undefined;
+    },
     async clear() {
       calls.clear++;
       pair = undefined;
     },
   };
-  return { store, calls };
+  return {
+    store,
+    calls,
+    get record() {
+      return pair;
+    },
+    set record(next: DeviceKeys | undefined) {
+      pair = next;
+    },
+  };
+}
+
+/** Not ML-DSA: a public key that begins with its seed, and a signature that says what it got. */
+function fakeWasm() {
+  const signed: Array<{ seed: number[]; purpose: number; proof: string; subject: number[] }> = [];
+  const wasm: SecondKeyWasm = {
+    deviceKeyPublic(seed) {
+      const publicKey = new Uint8Array(2592);
+      publicKey.set(seed);
+      return publicKey;
+    },
+    deviceKeyHash: (publicKey) => publicKey.slice(0, 32),
+    deviceProofSign(seed, purpose, proof, subject) {
+      signed.push({ seed: [...seed], purpose, proof, subject: [...subject] });
+      return new Uint8Array([purpose]);
+    },
+  };
+  return { wasm: async () => wasm, signed };
+}
+
+const URL_A = 'https://v.test/a';
+const subject = utf8('subject');
+const ask = (more: Partial<DeviceAsk> = {}): DeviceAsk => ({ purpose: 2, subject, ...more });
+
+function hashOf(device: DeviceSigned): string {
+  if (device.status !== 'signed') throw new Error(`not signed: ${device.status}`);
+  return device.hash;
 }
 
 function decode(part: string): Record<string, unknown> {
@@ -75,6 +119,17 @@ describe('DPoP proofs', () => {
     expect(typeof claims.jti).toBe('string');
     expect(claims).not.toHaveProperty('nonce');
     expect(claims).not.toHaveProperty('ath');
+  });
+
+  it('have the thumbprint of the proof key, as RFC 7638 computes it', async () => {
+    const { store } = memoryStore();
+    const dpop = createDpop({ store });
+    const thumbprint = await dpop.thumbprint();
+    const { header } = await verify(await dpop.proof('GET', 'https://v.test/a'));
+    const { x, y } = header.jwk as JsonWebKey;
+    const hash = await crypto.subtle.digest('SHA-256', utf8(`{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`));
+    expect(thumbprint).toBe(b64urlEncode(new Uint8Array(hash)));
+    expect(thumbprint).toHaveLength(43);
   });
 
   it('carry the nonce and the hash of the access token when given', async () => {
@@ -168,5 +223,152 @@ describe('DPoP proofs', () => {
     const [h, p, s] = proof.split('.') as [string, string, string];
     const tampered = `${h}.${Buffer.from(JSON.stringify({ ...decode(p), htm: 'DELETE' })).toString('base64url')}.${s}`;
     expect((await verify(tampered)).ok).toBe(false);
+  });
+});
+
+describe('the second device key', () => {
+  const sign = (dpop: ReturnType<typeof createDpop>, more: Partial<DeviceAsk> = {}) =>
+    dpop.signed('POST', URL_A, undefined, undefined, ask(more));
+
+  it('is made with a new pair, sealed, and signs over the very proof sent', async () => {
+    const memory = memoryStore();
+    const { wasm, signed } = fakeWasm();
+    const dpop = createDpop({ store: memory.store, wasm });
+    const { proof, device } = await sign(dpop);
+    expect((await verify(proof)).ok).toBe(true);
+    expect(signed).toEqual([{ seed: signed[0]!.seed, purpose: 2, proof, subject: [...subject] }]);
+    const second = memory.record!.second!;
+    expect(device).toEqual({
+      status: 'signed',
+      publicKey: b64urlEncode(second.publicKey),
+      signature: b64urlEncode(new Uint8Array([2])),
+      hash: b64urlEncode(second.publicKey.slice(0, 32)),
+    });
+    expect(second.wrapKey.extractable).toBe(false);
+    expect(second.wrapKey.algorithm.name).toBe('AES-GCM');
+    // What is stored is sealed: the seed is not in it.
+    expect(second.sealed).toHaveLength(48);
+    expect([...second.sealed.slice(0, 32)]).not.toEqual(signed[0]!.seed);
+  });
+
+  it('is added to a pair that has none, once for two tabs', async () => {
+    const memory = memoryStore();
+    const before = await verify(await createDpop({ store: memory.store }).proof('GET', URL_A));
+    expect(memory.record!.second).toBeUndefined();
+    const { wasm } = fakeWasm();
+    const [a, b] = await Promise.all(
+      [createDpop({ store: memory.store, wasm }), createDpop({ store: memory.store, wasm })].map((tab) => sign(tab)),
+    );
+    expect(hashOf(a!.device)).toBe(hashOf(b!.device));
+    expect((await verify(a!.proof)).header.jwk).toEqual(before.header.jwk);
+  });
+
+  it('is not made for an approval, nor in place of one the server knows', async () => {
+    const memory = memoryStore();
+    await createDpop({ store: memory.store }).proof('GET', URL_A);
+    const dpop = createDpop({ store: memory.store, wasm: fakeWasm().wasm });
+    expect((await sign(dpop, { purpose: 4 })).device).toEqual({ status: 'none' });
+    expect((await sign(dpop, { enrolled: 'known' })).device).toEqual({ status: 'lost' });
+    expect((await sign(dpop, { required: true })).device).toEqual({ status: 'lost' });
+    expect(memory.record!.second).toBeUndefined();
+  });
+
+  it('that the server knows by another hash, or that does not open, is lost', async () => {
+    const memory = memoryStore();
+    const { wasm } = fakeWasm();
+    const known = hashOf((await sign(createDpop({ store: memory.store, wasm }))).device);
+    expect((await sign(createDpop({ store: memory.store, wasm }), { enrolled: 'other' })).device).toEqual({
+      status: 'lost',
+    });
+
+    const second = memory.record!.second!;
+    memory.record = { ...memory.record!, second: { ...second, sealed: new Uint8Array(48) } };
+    expect((await sign(createDpop({ store: memory.store, wasm }), { enrolled: known })).device).toEqual({
+      status: 'lost',
+    });
+    expect((await sign(createDpop({ store: memory.store, wasm }))).device).toEqual({ status: 'none' });
+  });
+
+  it('is taken up from the store when another tab added it', async () => {
+    const memory = memoryStore();
+    const { wasm } = fakeWasm();
+    const tab = createDpop({ store: memory.store, wasm });
+    await createDpop({ store: memory.store }).proof('GET', URL_A);
+    await tab.proof('GET', URL_A);
+    const added = hashOf((await sign(createDpop({ store: memory.store, wasm }))).device);
+    expect(hashOf((await sign(tab, { enrolled: added })).device)).toBe(added);
+  });
+
+  it('signs a sign-in with the key that is there, whatever a session saved', async () => {
+    const memory = memoryStore();
+    const dpop = createDpop({ store: memory.store, wasm: fakeWasm().wasm });
+    expect((await sign(dpop, { purpose: 1, enrolled: 'other' })).device.status).toBe('signed');
+  });
+
+  it('is busy, not lost, while storage or WebAssembly fail', async () => {
+    const memory = memoryStore();
+    const { wasm } = fakeWasm();
+    const known = hashOf((await sign(createDpop({ store: memory.store, wasm }))).device);
+    const record = memory.record;
+
+    const broken = createDpop({
+      store: memory.store,
+      wasm: async () => {
+        throw new Error('no WebAssembly');
+      },
+    });
+    expect((await sign(broken, { enrolled: known })).device).toEqual({ status: 'busy' });
+    expect((await sign(broken)).device).toEqual({ status: 'none' });
+
+    const dpop = createDpop({ store: memory.store, wasm });
+    await dpop.proof('GET', URL_A);
+    const load = memory.store.load;
+    memory.store.load = async () => {
+      throw new Error('no IndexedDB');
+    };
+    expect((await sign(dpop, { enrolled: 'other' })).device).toEqual({ status: 'busy' });
+    await dpop.retire('other');
+    memory.store.load = load;
+    expect(memory.record).toBe(record);
+    expect(hashOf((await sign(dpop, { enrolled: known })).device)).toBe(known);
+  });
+
+  it('goes with its pair after a mismatch, but never another pair', async () => {
+    const memory = memoryStore();
+    const { wasm } = fakeWasm();
+    const dpop = createDpop({ store: memory.store, wasm });
+    const used = hashOf((await sign(dpop)).device);
+    const jwk = (await verify(await dpop.proof('GET', URL_A))).header.jwk;
+
+    await dpop.retire('the key of an older pair');
+    expect(memory.record).toBeDefined();
+    await dpop.retire(used);
+    expect(memory.record).toBeUndefined();
+
+    const next = await sign(dpop);
+    expect(hashOf(next.device)).not.toBe(used);
+    expect((await verify(next.proof)).header.jwk).not.toEqual(jwk);
+  });
+
+  it('is read anew at a sign-in, which drops only a pair whose key cannot be read', async () => {
+    const memory = memoryStore();
+    const { wasm } = fakeWasm();
+    const dpop = createDpop({ store: memory.store, wasm });
+    const first = await dpop.thumbprint();
+    await dpop.forSignIn();
+    expect(await dpop.thumbprint()).toBe(first);
+
+    // Another tab replaced the pair: this one must not bind its tokens to what it held.
+    memory.record = undefined;
+    const second = await createDpop({ store: memory.store, wasm }).thumbprint();
+    expect(await dpop.thumbprint()).toBe(first);
+    await dpop.forSignIn();
+    expect(await dpop.thumbprint()).toBe(second);
+
+    const stored = memory.record!.second!;
+    memory.record = { ...memory.record!, second: { ...stored, sealed: new Uint8Array(48) } };
+    await dpop.forSignIn();
+    expect(memory.record).toBeUndefined();
+    expect(await dpop.thumbprint()).not.toBe(second);
   });
 });

@@ -103,6 +103,16 @@ beforeEach(async () => {
 });
 
 describe('keeping the vault open across a reload', () => {
+  it('keeps the hash of the second device key with the tokens', async () => {
+    const storage = tabStore();
+    const enrolled = { ...tokens, secondKey: 'hash' };
+    await signInAndUnlock(storage, enrolled);
+    leave(storage);
+    const back = setup(storage);
+    await restoreSession(back.deps);
+    expect(back.session.tokenStore.get()).toEqual(enrolled);
+  });
+
   it('seals the root key when the vault opens, and a reload opens it again', async () => {
     const storage = tabStore();
     await signInAndUnlock(storage);
