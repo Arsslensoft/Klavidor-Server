@@ -3956,8 +3956,11 @@ One JSON object, two-space indented, members in this order:
   becomes a custom field. A one-time-password item of a login that has no code of its own becomes
   that login's `totp` (one only: the login's `accountId`, else a `linkedLoginId`, else a two-way
   link), and passkey items linked to a login become its `fido2Credentials`, as Bitwarden has no
-  item that is only a code or a passkey. A code whose settings are not the usual ones is written
-  as an `otpauth://` or `steam://` link. A folder is one entry per path, named by the path, with the id
+  item that is only a code or a passkey. A passkey that is not ES256 is left out of `folders` and
+  `items` whole, as Bitwarden has no place for its key, and the web vault says how many before it
+  writes the file; `kemlock` holds it like any other item. A code whose settings are not the usual
+  ones is written as an `otpauth://` or `steam://` link. A folder is one entry per path, named by
+  the path, with the id
   `uuid4form(SHA-256("kemlock/v1/export-folder" ‖ path)[0..16])`, where `uuid4form` sets the version
   nibble to 4 and the variant bits as RFC 9562 does, so the same vault always names its folders the
   same.
