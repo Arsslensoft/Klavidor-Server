@@ -53,6 +53,16 @@ fn is_refused<T>(result: Result<T, WebAuthnError>) -> bool {
     matches!(result, Err(WebAuthnError::Refused(_)))
 }
 
+/// What an answer was turned down with.
+fn why<T>(result: Result<T, WebAuthnError>) -> String {
+    match result {
+        Ok(_) => "accepted".to_owned(),
+        Err(WebAuthnError::Refused(why)) => why,
+        Err(WebAuthnError::Malformed(why)) => why.to_owned(),
+        Err(other) => other.to_string(),
+    }
+}
+
 fn sorted_keys(value: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = value
         .as_object()
@@ -904,89 +914,117 @@ fn one_map_of_extensions_is_taken_after_the_key_and_at_sign_in() {
 
 #[test]
 fn wrong_mldsa_registrations_are_refused() {
-    let spoilers: [(&str, fn(&mut Registration)); 32] = [
-        ("another challenge", |a| {
+    let spoilers: [(&str, Option<&str>, fn(&mut Registration)); 32] = [
+        ("another challenge", Some("an answer to another challenge"), |a| {
             a.client_data["challenge"] = json!("AAAA");
         }),
-        ("another origin", |a| {
+        ("another origin", Some("another origin"), |a| {
             a.client_data["origin"] = json!("https://evil.test");
         }),
-        ("another port", |a| {
+        ("another port", Some("another origin"), |a| {
             a.client_data["origin"] = json!("https://kemlock.test:9999");
         }),
-        ("cross origin", |a| a.client_data["crossOrigin"] = json!(true)),
-        ("a top origin", |a| {
+        ("cross origin", Some("a cross-origin credential"), |a| {
+            a.client_data["crossOrigin"] = json!(true)
+        }),
+        ("a top origin", Some("a framed page"), |a| {
             a.client_data["topOrigin"] = json!("https://evil.test");
         }),
-        ("a sign-in's client data", |a| {
+        ("a sign-in's client data", Some("another type of client data"), |a| {
             a.client_data["type"] = json!("webauthn.get");
         }),
-        ("another relying party", |a| a.rp_id = "evil.test".to_owned()),
-        ("no user presence", |a| a.flags = UV | AT),
-        ("no user verification", |a| a.flags = UP | AT),
-        ("backed up but not eligible", |a| a.flags |= BS),
-        ("no attested credential data", |a| a.flags = UP | UV),
-        ("another id in rawId", |a| a.raw_id = Some(vec![9; 32])),
-        ("another response type", |a| a.kind = "password"),
-        ("an id over 1023 bytes", |a| a.credential_id = vec![1; 1024]),
-        ("an empty id", |a| a.credential_id = Vec::new()),
-        ("an algorithm not offered", |a| {
+        ("another relying party", Some("another relying party"), |a| {
+            a.rp_id = "evil.test".to_owned()
+        }),
+        ("no user presence", Some("the user wasn't present"), |a| a.flags = UV | AT),
+        ("no user verification", Some("the user wasn't verified"), |a| a.flags = UP | AT),
+        ("backed up but not eligible", Some("backed up but not backup eligible"), |a| {
+            a.flags |= BS
+        }),
+        ("no attested credential data", None, |a| a.flags = UP | UV),
+        ("another id in rawId", Some("the response names another credential"), |a| {
+            a.raw_id = Some(vec![9; 32])
+        }),
+        ("another response type", Some("not a public key credential"), |a| a.kind = "password"),
+        ("an id over 1023 bytes", Some("a credential id of a wrong length"), |a| {
+            a.credential_id = vec![1; 1024]
+        }),
+        ("an empty id", Some("a credential id of a wrong length"), |a| {
+            a.credential_id = Vec::new()
+        }),
+        ("an algorithm not offered", None, |a| {
             let (public, _) = keyed(a.alg, a.seed, b"");
             a.key = cose_key(7, -51, &public);
         }),
-        ("another level's key", |a| {
+        ("another level's key", Some("a public key of a wrong length"), |a| {
             let (public, _) = keyed(-50, a.seed, b"");
             a.key = cose_key(7, -49, &public);
         }),
-        ("a short key", |a| {
+        ("a short key", Some("a public key of a wrong length"), |a| {
             let (public, _) = keyed(a.alg, a.seed, b"");
             a.key = cose_key(7, a.alg, &public[1..]);
         }),
-        ("another key type", |a| {
+        ("another key type", Some("the ML-DSA public key isn't valid"), |a| {
             let (public, _) = keyed(a.alg, a.seed, b"");
             a.key = cose_key(2, a.alg, &public);
         }),
-        ("a member too many in the key", |a| {
+        ("a member too many in the key", Some("the ML-DSA public key isn't valid"), |a| {
             a.key[0] = 0xa4;
             a.key.extend_from_slice(&[0x21, 0x40]);
         }),
-        ("the same member twice", |a| {
+        ("the same member twice", None, |a| {
             a.key[0] = 0xa4;
             a.key.extend_from_slice(&[0x01, 0x07]);
         }),
-        ("trailing bytes after the key", |a| a.tail = vec![0]),
-        ("a map without the flag", |a| a.tail = vec![0xa0]),
-        ("the flag without a map", |a| a.flags |= ED),
-        ("two maps", |a| {
+        ("trailing bytes after the key", Some("the authenticator data has the wrong end"), |a| {
+            a.tail = vec![0]
+        }),
+        ("a map without the flag", Some("the authenticator data has the wrong end"), |a| {
+            a.tail = vec![0xa0]
+        }),
+        ("the flag without a map", Some("the authenticator data has the wrong end"), |a| {
+            a.flags |= ED
+        }),
+        ("two maps", Some("the authenticator data has the wrong end"), |a| {
             a.flags |= ED;
             a.tail = vec![0xa0, 0xa0];
         }),
-        ("extensions that are no map", |a| {
+        ("extensions that are no map", Some("the authenticator data has the wrong end"), |a| {
             a.flags |= ED;
             a.tail = vec![0x01];
         }),
-        ("an unknown format", |a| a.format = "fido-u2f"),
-        ("a none attestation with a statement", |a| {
+        ("an unknown format", Some("an attestation format that isn't accepted"), |a| {
+            a.format = "fido-u2f"
+        }),
+        ("a none attestation with a statement", Some("a none attestation with a statement"), |a| {
             a.statement = Statement::Raw(vec![0xa1, 0x61, b'a', 0x01]);
         }),
-        ("a packed attestation with no statement", |a| {
+        ("a packed attestation with no statement", Some("not a self attestation"), |a| {
             a.format = "packed";
         }),
-        ("a self attestation that doesn't verify", |a| {
-            a.format = "packed";
-            a.statement = Statement::SelfSigned {
-                alg: a.alg,
-                spoiled: true,
-            };
-        }),
-        ("a self attestation by another algorithm", |a| {
-            a.format = "packed";
-            a.statement = Statement::SelfSigned {
-                alg: -7,
-                spoiled: false,
-            };
-        }),
-        ("a certificate chain", |a| {
+        (
+            "a self attestation that doesn't verify",
+            Some("the attestation signature doesn't verify"),
+            |a| {
+                a.format = "packed";
+                a.statement = Statement::SelfSigned {
+                    alg: a.alg,
+                    spoiled: true,
+                };
+            },
+        ),
+        (
+            "a self attestation by another algorithm",
+            Some("a self attestation by another algorithm"),
+            |a| {
+                a.format = "packed";
+                a.statement = Statement::SelfSigned {
+                    alg: -7,
+                    spoiled: false,
+                };
+            },
+        ),
+        ("a certificate chain", Some("not a self attestation"), |a| {
             // {"alg": -49, "sig": h'', "x5c": []}
             a.format = "packed";
             a.statement = Statement::Raw(vec![
@@ -1002,10 +1040,14 @@ fn wrong_mldsa_registrations_are_refused() {
     };
     let mut authenticator = MlDsaAuthenticator::new(-49);
     finish(&authenticator.registration(&started.options)).expect("unspoiled, it is accepted");
-    for (what, spoil) in spoilers {
+    for (what, message, spoil) in spoilers {
         let mut answer = authenticator.registration(&started.options);
         spoil(&mut answer);
-        assert!(finish(&answer).is_err(), "{what}");
+        match message {
+            Some(message) => assert_eq!(why(finish(&answer)), message, "{what}"),
+            // An answer the library is left to judge, in its own words.
+            None => assert!(finish(&answer).is_err(), "{what}"),
+        }
     }
 }
 
@@ -1043,49 +1085,53 @@ fn an_excluded_id_is_refused_for_mldsa_too() {
 
 #[test]
 fn wrong_mldsa_sign_ins_are_refused() {
-    let spoilers: [(&str, fn(&mut SignInAnswer)); 24] = [
-        ("another challenge", |a| {
+    let spoilers: [(&str, &str, fn(&mut SignInAnswer)); 24] = [
+        ("another challenge", "an answer to another challenge", |a| {
             a.client_data["challenge"] = json!("AAAA");
         }),
-        ("another origin", |a| {
+        ("another origin", "another origin", |a| {
             a.client_data["origin"] = json!("https://evil.test");
         }),
-        ("cross origin", |a| a.client_data["crossOrigin"] = json!(true)),
-        ("a top origin", |a| {
+        ("cross origin", "a cross-origin credential", |a| {
+            a.client_data["crossOrigin"] = json!(true)
+        }),
+        ("a top origin", "a framed page", |a| {
             a.client_data["topOrigin"] = json!("https://evil.test");
         }),
-        ("a registration's client data", |a| {
+        ("a registration's client data", "another type of client data", |a| {
             a.client_data["type"] = json!("webauthn.create");
         }),
-        ("another relying party", |a| a.rp_id = "evil.test".to_owned()),
-        ("the appid", |a| {
+        ("another relying party", "another relying party", |a| a.rp_id = "evil.test".to_owned()),
+        ("the appid", "another relying party", |a| {
             a.rp_id = "https://kemlock.test/app-id.json".to_owned();
             a.extensions = json!({"appid": true});
         }),
-        ("no user presence", |a| a.flags = UV),
-        ("no user verification", |a| a.flags = UP),
-        ("backed up but not eligible", |a| a.flags |= BS),
-        ("attested credential data", |a| a.flags |= AT),
-        ("trailing bytes", |a| a.tail = vec![0]),
-        ("a map without the flag", |a| a.tail = vec![0xa0]),
-        ("the flag without a map", |a| a.flags |= ED),
-        ("two maps", |a| {
+        ("no user presence", "the user wasn't present", |a| a.flags = UV),
+        ("no user verification", "the user wasn't verified", |a| a.flags = UP),
+        ("backed up but not eligible", "backed up but not backup eligible", |a| a.flags |= BS),
+        ("attested credential data", "attested credential data at a sign-in", |a| a.flags |= AT),
+        ("trailing bytes", "the authenticator data has the wrong end", |a| a.tail = vec![0]),
+        ("a map without the flag", "the authenticator data has the wrong end", |a| {
+            a.tail = vec![0xa0]
+        }),
+        ("the flag without a map", "the authenticator data has the wrong end", |a| a.flags |= ED),
+        ("two maps", "the authenticator data has the wrong end", |a| {
             a.flags |= ED;
             a.tail = vec![0xa0, 0xa0];
         }),
-        ("a changed signature", |a| a.spoil = |s| s[0] ^= 1),
-        ("a short signature", |a| {
+        ("a changed signature", "the signature doesn't verify", |a| a.spoil = |s| s[0] ^= 1),
+        ("a short signature", "the signature doesn't verify", |a| {
             a.spoil = |s| {
                 s.pop();
             };
         }),
-        ("a long signature", |a| a.spoil = |s| s.push(0)),
-        ("no signature", |a| a.spoil = Vec::clear),
-        ("another key's signature", |a| a.seed[0] ^= 1),
-        ("a counter that did not grow", |a| a.counter = 5),
-        ("a counter that went back", |a| a.counter = 4),
-        ("a counter that went to zero", |a| a.counter = 0),
-        ("another response type", |a| a.kind = "password"),
+        ("a long signature", "the signature doesn't verify", |a| a.spoil = |s| s.push(0)),
+        ("no signature", "the signature doesn't verify", |a| a.spoil = Vec::clear),
+        ("another key's signature", "the signature doesn't verify", |a| a.seed[0] ^= 1),
+        ("a counter that did not grow", "the signature counter didn't grow", |a| a.counter = 5),
+        ("a counter that went back", "the signature counter didn't grow", |a| a.counter = 4),
+        ("a counter that went to zero", "the signature counter didn't grow", |a| a.counter = 0),
+        ("another response type", "not a public key credential", |a| a.kind = "password"),
     ];
     let rp = offering();
     let mut authenticator = MlDsaAuthenticator::new(-49);
@@ -1103,10 +1149,10 @@ fn wrong_mldsa_sign_ins_are_refused() {
         )
     };
     finish(&authenticator.assertion(&started.options)).expect("unspoiled, it is accepted");
-    for (what, spoil) in spoilers {
+    for (what, message, spoil) in spoilers {
         let mut answer = authenticator.assertion(&started.options);
         spoil(&mut answer);
-        assert!(finish(&answer).is_err(), "{what}");
+        assert_eq!(why(finish(&answer)), message, "{what}");
     }
 }
 
