@@ -13,13 +13,16 @@ kemlock-app.workspace = true
 # the server's gate test and this crate's tests both use it.
 axum.workspace = true
 kemlock-crypto = { workspace = true, features = ["aws-lc"] }
-# `accept-string-booleans`: some providers send `email_verified` as the string "true".
-openidconnect = { version = "4.1.0", features = ["accept-string-booleans"] }
+# `accept-string-booleans`: some providers send `email_verified` as the string "true". No default
+# features: its `rustls-tls` builds reqwest on ring.
+openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "accept-string-booleans"] }
 hickory-resolver = "0.26.3"
-# The release openidconnect uses. On its own it trusts only the authorities built into the program;
-# `rustls-tls-native-roots` adds the machine's (`SSL_CERT_FILE` too), for a provider at home behind a
-# private one.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+# The release openidconnect uses. It trusts the authorities built into the program
+# (`webpki-roots`) and the machine's (`native-roots`, `SSL_CERT_FILE` too), for a provider at home
+# behind a private one. `no-provider`: the TLS primitives are the ones
+# `install_crypto_provider` installs, which offer X25519MLKEM768 first.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true

@@ -11,7 +11,7 @@ use kemlock_app::ports::Clock;
 use kemlock_crypto::bundle::Bundle;
 use kemlock_crypto::manifest::{Entry, Manifest};
 use kemlock_crypto::owner::Owner as CryptoOwner;
-use kemlock_crypto::{kx1, sig1};
+use kemlock_crypto::{ed25519, kx1, sig1};
 use kemlock_domain::UserId;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -48,6 +48,50 @@ async fn authed(
             },
         )
         .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Access tokens.
+
+/// The access token an earlier release would have given for the same claims: signed with the
+/// server's Ed25519 key, under `alg: EdDSA`.
+fn old_token(token: &str) -> String {
+    let payload = token.split('.').nth(1).expect("a payload");
+    let header = b64(br#"{"alg":"EdDSA","typ":"at+jwt"}"#);
+    let signing_input = format!("{header}.{payload}");
+    let signature = ed25519::SigningKey::from_seed(&[1; 32]).sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", b64(&signature))
+}
+
+#[tokio::test]
+async fn a_session_from_before_the_change_refreshes() {
+    let (_app, client, session) = signed_in().await;
+
+    let old = old_token(&session.access_token);
+    let refused = client.get_authed("/kem/v1/sync", &old).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.json()
+    );
+    // What makes a client refresh and try again.
+    assert!(
+        refused
+            .header("www-authenticate")
+            .is_some_and(|header| header.contains("invalid_token")),
+        "{:?}",
+        refused.header("www-authenticate")
+    );
+
+    let body = json!({"grantType": "refresh_token", "refreshToken": session.refresh_token});
+    let renewed = client.post("/kem/v1/auth/token", body).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+    let renewed = Session::from_tokens(&renewed.json());
+    let reply = client
+        .get_authed("/kem/v1/sync", &renewed.access_token)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
 }
 
 // ---------------------------------------------------------------------------------------------

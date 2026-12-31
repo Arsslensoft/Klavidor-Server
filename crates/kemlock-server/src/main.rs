@@ -4,11 +4,12 @@
 //! `HEALTHCHECK`, so the image needs no second binary. Any other argument is refused.
 
 use kemlock_server::healthcheck::healthy;
-use kemlock_server::{Config, logging, run};
+use kemlock_server::{Config, install_crypto_provider, logging, run};
 use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_crypto_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let healthcheck = match args.as_slice() {
         [] => false,

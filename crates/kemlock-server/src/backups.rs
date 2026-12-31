@@ -120,6 +120,15 @@ pub fn settings_from_env(
     })
 }
 
+/// What to say of backups encrypted to an older kind of key. An age key is still used, since the
+/// setting was there before, though it protects against today's computers only.
+pub fn older_key_warning(recipient: &str) -> Option<&'static str> {
+    recipient.trim().starts_with("age1").then_some(
+        "the backup recipient is an age key, which protects against today's computers only: make \
+         a Klavidor backup key with `klavidor-cli backup keygen`",
+    )
+}
+
 /// The settings from the process environment.
 pub fn settings(config: &Config) -> Result<BackupSettings, String> {
     settings_from_env(&|name| std::env::var(name).ok(), &config.data_folder)
@@ -680,9 +689,11 @@ pub fn spawn_backups(
             let problem = match &settings {
                 Err(e) => e.clone(),
                 Ok(s) if s.schedule != Schedule::Off && s.recipient.is_empty() => {
-                    "backups are scheduled but no age recipient is set; none will be made"
-                        .to_owned()
+                    "backups are scheduled but no backup key is set; none will be made".to_owned()
                 }
+                Ok(s) if s.schedule != Schedule::Off => older_key_warning(&s.recipient)
+                    .unwrap_or_default()
+                    .to_owned(),
                 Ok(_) => String::new(),
             };
             if problem != *told {
@@ -843,6 +854,22 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn a_backup_to_a_saved_age1_recipient_still_runs() {
+        let recipient = age::x25519::Identity::generate().to_public().to_string();
+        assert!(older_key_warning(&recipient).is_some());
+        assert!(older_key_warning("klavidor1-backup-AAAA").is_none());
+        let (folder, config) = migrating(&[], Some(&recipient)).await;
+        let now = time::macros::datetime!(2026-12-22 03:00 UTC);
+        back_up_before_migration(&config, 1, now)
+            .await
+            .expect("written");
+        assert_eq!(
+            archives(folder.path()),
+            [kemlock_backup::archive_name(Kind::PreMigration, now)]
+        );
     }
 
     #[tokio::test]

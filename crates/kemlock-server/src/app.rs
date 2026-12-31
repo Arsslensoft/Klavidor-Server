@@ -432,10 +432,6 @@ where
             Ok(keys::load_opaque2_signing_key(folder, &seal)?)
         })
         .await?;
-    let signing_key = shared_keys::shared(&store, folder, keys::SIGNING_KEY_FILE, || {
-        Ok(keys::load_signing_key(folder, &seal)?)
-    })
-    .await?;
     let crypto = {
         use kemlock_app::ports::OpaqueEpochRepo;
         use kemlock_domain::{OpaqueEpoch, OpaqueEpochStatus};
@@ -625,7 +621,7 @@ where
     let api = Api::new(
         store.clone(),
         crypto.clone(),
-        JwsTokenSigner::new(signing_key),
+        JwsTokenSigner::new(keys::access_token_key(&server_key)),
         notifications.hub.clone(),
         api_config,
         secrets,

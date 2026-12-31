@@ -310,6 +310,7 @@ async fn reset_admin(config: &Config, yes: bool, promote: Option<String>) -> u8 
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    kemlock_server::install_crypto_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match parse(&args) {
         Ok(command) => command,

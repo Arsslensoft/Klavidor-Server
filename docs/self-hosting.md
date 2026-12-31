@@ -496,8 +496,7 @@ or only behind is written again from the copy. To put a file of your own in its 
 server, replace the file and start it: a file that changed while the database did not is stored.
 To have the copy dropped, stop every server and run
 `klavidor-cli forget-key-copy <file> --yes`; the next start stores the file it finds, or makes a new
-key when there is none. A new token signing key signs everybody out and a new federation identity
-unpairs every peer. Never make `opaque-setup.sealed` or the `opaque2` files anew on a server with
+key when there is none. A new federation identity unpairs every peer. Never make `opaque-setup.sealed` or the `opaque2` files anew on a server with
 accounts: no password would work again. Get those back from a backup.
 
 ## Docker and Compose
@@ -554,7 +553,7 @@ database is PostgreSQL, attachments are in S3 (`blob.type=s3`, settings in `extr
 replica shares one server key (`serverKey.existingSecret`) and persistence is off, because a
 SQLite file and a local folder can't be shared. The PVC is kept when the release is deleted.
 
-The other keys (token signing, OPAQUE, the `opaque2` identity and the federation identity) are
+The other keys (OPAQUE, the `opaque2` identity and the federation identity) are
 files sealed under the server key, with a copy in the database that every replica takes, so they
 agree and survive a pod's replacement. A server that already has the files stores them when it
 first starts with this release. A release before this one made new ones in every pod: a phone that
@@ -720,6 +719,20 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
 | nginx | `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers on the two WebSocket routes; `client_max_body_size` at the file limit |
 | HAProxy | A long `timeout tunnel`, such as `1h`, so idle WebSockets stay open |
 
+- Post-quantum connections. The connections Klavidor opens itself (sign-in provider, database,
+  push, mail, other servers) offer the hybrid key exchange X25519MLKEM768 first, and use an older
+  one where the other side has no more than that. What a phone or a browser negotiates with your
+  server is decided by the proxy or tunnel in front of it. Caddy needs a current release. nginx
+  needs OpenSSL 3.5 or newer, and
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;` beside its certificate. To check, with
+  OpenSSL 3.5 or newer:
+
+  ```sh
+  openssl s_client -connect vault.example.com:443 -groups X25519MLKEM768 </dev/null
+  ```
+
+  The connection opens and names `X25519MLKEM768` when the proxy has it, and the handshake fails
+  when it doesn't. The command offers that group alone; other clients still connect either way.
 - Real client IPs. The header named by `KEMLOCK_IP_HEADER` is trusted only from the addresses in
   `KEMLOCK_TRUSTED_PROXIES`, so rate limits and connection caps see the real client. Set both:
   without them every client looks like the proxy and shares one budget, so a few slow requests

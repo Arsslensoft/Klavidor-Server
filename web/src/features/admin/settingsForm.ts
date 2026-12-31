@@ -3,7 +3,7 @@
 // will check it. Values are text on the wire (`"true"`, `"587"`).
 import type { AdminSetting, SettingChanges } from '@/api/admin';
 import type { MessageId } from '@/i18n';
-import { BACKUP_RECIPIENT } from '@/lib/schemas';
+import { BACKUP_KEY } from '@/lib/schemas';
 
 /** The console's sections, in the order they are shown; a group the server adds goes after them. */
 export const GROUP_ORDER = ['smtp', 'push', 'backups', 'signups', 'files', 'retention', 'rate-limits', 'security', 'federation', 'reports'] as const;
@@ -45,7 +45,7 @@ const HOST = new RegExp(`^${HOST_PATTERN}$`);
 /** What a few text settings need beyond their length, as the server asks for it, or as it uses it. */
 const TEXT_CHECKS: Record<string, [(value: string) => boolean, MessageId]> = {
   smtp_host: [(value) => HOST.test(value), 'admin.settings.error.host'],
-  backup_recipient: [(value) => BACKUP_RECIPIENT.test(value), 'error.ageRecipient'],
+  backup_recipient: [(value) => BACKUP_KEY.test(value), 'error.backupKey'],
   backup_destination: [(value) => !/^\/|:|(^|[\\/])\.\.?([\\/]|$)/.test(value), 'admin.settings.error.folder'],
   kemlock_push_relay_url: [(value) => /^https:\/\/[^\s/]+\.[^\s/]/.test(value), 'admin.settings.error.https'],
   // security.txt takes the last two as well: a fingerprint, and a record in the DNS.

@@ -15,7 +15,6 @@ use kemlock_app::b64url;
 use kemlock_app::ports::{Clock, CryptoError, PasswordAuth, Random, SecretSeal, Totp, Zeroizing};
 use kemlock_app::register::{BUNDLE_SIGNATURE_LEN, WRAPPED_ROOT_KEY_LEN};
 use kemlock_app::{AuthConfig, Hasher};
-use kemlock_crypto::ed25519;
 use kemlock_domain::UserId;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -240,7 +239,7 @@ impl App {
             dpop_nonce: [8u8; 32],
             connector: [7u8; 32],
         };
-        let signer = JwsTokenSigner::new(ed25519::SigningKey::from_seed(&[1u8; 32]));
+        let signer = JwsTokenSigner::new(Zeroizing::new([1u8; 64]));
         let api = Api::new(
             store.clone(),
             crypto.clone(),
@@ -291,7 +290,7 @@ impl App {
         let api = Api::new(
             self.store.clone(),
             self.crypto.clone(),
-            JwsTokenSigner::new(ed25519::SigningKey::from_seed(&[1u8; 32])),
+            JwsTokenSigner::new(Zeroizing::new([1u8; 64])),
             LiveHub::new(),
             self.api.config.clone(),
             ApiSecrets {

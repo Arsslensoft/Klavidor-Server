@@ -71,14 +71,14 @@ pub struct ArchiveSpec<'a> {
 pub fn parse_recipient(text: &str) -> Result<Recipient, BackupError> {
     if text.trim().is_empty() {
         return Err(BackupError::Key(
-            "no age recipient is set: put your age public key (age1...) in KEMLOCK_BACKUP_RECIPIENT"
+            "no backup key is set: put a Klavidor backup key (klavidor1-backup-..., from klavidor-cli backup keygen) in KEMLOCK_BACKUP_RECIPIENT"
                 .to_owned(),
         ));
     }
     if text.trim().starts_with("age1pq1") {
         return Err(BackupError::Key(
-            "the backup recipient is a post-quantum age key, which backups can't use yet: make one with \
-             age-keygen -pq=false"
+            "the backup recipient is a post-quantum age key, which backups can't use: make a Klavidor backup key \
+             with klavidor-cli backup keygen"
                 .to_owned(),
         ));
     }
@@ -1134,7 +1134,7 @@ mod tests {
         assert!(parse_recipient("age1nope").is_err());
         // What age-keygen makes since 1.3 unless told otherwise.
         let post_quantum = parse_recipient(&format!("age1pq1{}", "q".repeat(1952)));
-        assert!(matches!(post_quantum, Err(BackupError::Key(why)) if why.contains("-pq=false")));
+        assert!(matches!(post_quantum, Err(BackupError::Key(why)) if why.contains("klavidor-cli backup keygen")));
         assert!(parse_recipient(&secret).is_err());
     }
 
