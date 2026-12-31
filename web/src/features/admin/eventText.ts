@@ -51,6 +51,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`account.two_step_removed`]: 'admin.events.action.twoStepRemoved',
   [`account.name_changed`]: 'admin.events.action.nameChanged',
   [`account.password_changed`]: 'admin.events.action.passwordChanged',
+  [`account.sign_in_moved`]: 'admin.events.action.signInMoved',
   [`account.email_change_requested`]: 'admin.events.action.emailChangeRequested',
   [`account.email_changed`]: 'admin.events.action.emailChanged',
   [`incident.export`]: 'admin.events.action.incidentExport',

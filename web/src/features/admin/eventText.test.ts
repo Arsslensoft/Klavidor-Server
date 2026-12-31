@@ -18,7 +18,7 @@ const SERVER_ACTIONS = [
   'account.recovery_code_made', 'account.recovery_code_shown',
   'account.recovery_kit_created', 'account.recovery_kit_regenerated', 'account.recovery_kit_removed',
   'account.sso_created', 'account.two_step_added', 'account.two_step_removed',
-  'account.name_changed', 'account.password_changed', 'account.email_change_requested',
+  'account.name_changed', 'account.password_changed', 'account.sign_in_moved', 'account.email_change_requested',
   'account.email_changed',
   'admin.custom_field.create', 'admin.custom_field.update', 'admin.custom_field.delete',
   'admin.custom_field.allow_own',
