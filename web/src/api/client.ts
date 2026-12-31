@@ -5,6 +5,7 @@
 // Every authenticated call carries `Authorization: DPoP <token>` and a proof from the crypto
 // worker, whose key the token is bound to. The server's DPoP nonce is remembered from every
 // response and retried once on `use-dpop-nonce`; an expired access token is refreshed once.
+import type { CryptoApi } from '@/crypto/types';
 import {
   CLIENT_FEATURES,
   clientFeatures,
@@ -12,7 +13,8 @@ import {
   serverTakesFeatures,
   withoutClientFeatures,
 } from '@/lib/clientFeatures';
-import { ApiError, NetworkError, SessionRenewedError } from './errors';
+import { DEVICE_PROOF_FEATURE, deviceAsk, startsSignIn } from './deviceProof';
+import { ApiError, DeviceKeyBusyError, NetworkError, SessionRenewedError } from './errors';
 import type { Proof } from './twoStep';
 import type {
   AccountKeysResponse,
@@ -82,6 +84,8 @@ export interface Tokens {
   /** Milliseconds since the epoch. */
   accessExpiresAt: number;
   refreshExpiresAt: number;
+  /** The hash of the second device key the server last answered this session's tokens to. */
+  secondKey?: string;
 }
 
 export interface TokenStore {
@@ -104,7 +108,24 @@ export interface ApiDeps {
   clientFeatures?: readonly string[];
   /** Called when the refresh token no longer works: the person has to sign in again. */
   onSessionEnded?: () => void;
+  /** The second device key (docs/crypto.md, "Device proofs"); without it no proof is sent. */
+  device?: DeviceKeys;
+  /** What became of the second key, for the page to say. */
+  onDeviceProof?: (state: DeviceProofState) => void;
 }
+
+/** The crypto client's `dpopSign`, `dpopForSignIn` and `dpopRetire`. */
+export interface DeviceKeys {
+  sign: CryptoApi['dpopSign'];
+  forSignIn: () => Promise<void>;
+  retire: (hash?: string) => Promise<void>;
+}
+
+/**
+ * `refused`: the server doesn't accept this browser's second key. `busy` and `stuck`: it couldn't
+ * be used, once or again and again. `lost`: it is gone, and the session with it. `ok`: it signed.
+ */
+export type DeviceProofState = 'ok' | 'refused' | 'busy' | 'stuck' | 'lost';
 
 export type Mode = 'public' | 'proof' | 'auth';
 
@@ -122,6 +143,8 @@ export interface Call {
   timeoutMs?: number;
   /** A 304 is an answer, not an error (sync). */
   allowNotModified?: boolean;
+  /** With a renewal: the second key the server knows of the session whose token is sent. */
+  enrolled?: string;
 }
 
 export type Precondition = { ifMatch: number } | { ifNoneMatch: true };
@@ -135,8 +158,19 @@ export type SyncResult =
   | { notModified: true; cursor: string | null }
   | { notModified: false; page: SyncResponse };
 
+/** The second key each answered set of tokens was proven with. */
+const provenBy = new WeakMap<object, string>();
+
+function noteSecondKey(body: unknown, hash: string): void {
+  if (typeof body !== 'object' || body === null) return;
+  const { tokens } = body as { tokens?: unknown };
+  provenBy.set(typeof tokens === 'object' && tokens !== null ? tokens : body, hash);
+}
+
 export function tokensFromResponse(response: TokenResponse, now: number): Tokens {
+  const secondKey = provenBy.get(response);
   return {
+    ...(secondKey === undefined ? {} : { secondKey }),
     access: response.accessToken,
     refresh: response.refreshToken,
     accessExpiresAt: now + response.expiresIn * 1000,
@@ -155,6 +189,24 @@ export const SYNC_CALL_MS = 60_000;
 
 /** How long to wait before each further try of a renewal that got no answer or a server error. */
 const RENEW_AGAIN_MS = [500, 2_000];
+
+/** Refusals of the second key's proof after which the session and its token stay good. */
+const SESSION_GOES_ON = new Set(['device-proof-required', 'device-proof-invalid']);
+
+/** After this many requests in a row that the second key couldn't sign, the person is told so. */
+const BUSY_LIMIT = 5;
+
+/** What one request has done about the second key: each repeat happens at most once. */
+interface Proving {
+  /** The hash of the key whose signature went with the last try. */
+  sent?: string;
+  /** The server refused the member: the request goes without. */
+  off?: boolean;
+  refused?: boolean;
+  /** The server asked for the proof that had not been sent. */
+  required?: boolean;
+  signedAgain?: boolean;
+}
 
 const ONE_SHOT_BODY_KEYS = new Set(['loginState', 'proof', 'code', 'credential']);
 
@@ -213,6 +265,10 @@ export function createApi(deps: ApiDeps) {
   /** The first tokens of the session that renewed ones belong to. */
   const sessions = new WeakMap<Tokens, Tokens>();
   const sessionOf = (tokens: Tokens | undefined) => (tokens ? (sessions.get(tokens) ?? tokens) : undefined);
+  /** Whether the server lists `device-proof-2`; undefined before its config was read. */
+  let proofListed: boolean | undefined;
+  let busyInARow = 0;
+  const sentBy = new WeakMap<Response, string>();
   /** Key replacements and password changes at work (`holdSession`): meanwhile a refused renewal ends nothing. */
   let held = 0;
 
@@ -222,8 +278,84 @@ export function createApi(deps: ApiDeps) {
     deps.onSessionEnded?.();
   }
 
+  /** The session cannot go on with the second key it had: the keys go, and it ends. */
+  async function keyLost(hash: string | undefined): Promise<void> {
+    await deps.device?.retire(hash).catch(() => undefined);
+    deps.onDeviceProof?.('lost');
+    end();
+  }
+
+  /** The DPoP proof of a request and, where it takes one, its body with the second key's proof. */
+  async function prove(
+    call: Call,
+    htu: string,
+    access: string | undefined,
+    proving: Proving,
+  ): Promise<{ proof: string; body: unknown }> {
+    proving.sent = undefined;
+    const ask = deps.device && proofListed && !proving.off ? deviceAsk(call.method, call.path, call.body) : undefined;
+    if (!deps.device || !ask) {
+      const token: [string?] = access === undefined ? [] : [access];
+      return { proof: await deps.dpop(call.method, htu, nonce, ...token), body: call.body };
+    }
+    const enrolled =
+      ask.purpose === 2 ? call.enrolled : ask.purpose === 4 ? deps.tokens.get()?.secondKey : undefined;
+    const { proof, device } = await deps.device.sign(call.method, htu, nonce, access, {
+      ...ask,
+      ...(enrolled === undefined ? {} : { enrolled }),
+      ...(proving.required ? { required: true } : {}),
+    });
+    if (device.status === 'signed') {
+      busyInARow = 0;
+      proving.sent = device.hash;
+      const deviceProof = { publicKey: device.publicKey, signature: device.signature };
+      return { proof, body: { ...(call.body as object), deviceProof } };
+    }
+    // A sign-in compares with nothing, so it goes without rather than not at all.
+    if (ask.purpose !== 1 && device.status === 'busy') {
+      busyInARow += 1;
+      deps.onDeviceProof?.(busyInARow < BUSY_LIMIT ? 'busy' : 'stuck');
+      throw new DeviceKeyBusyError();
+    }
+    if (ask.purpose !== 1 && device.status === 'lost') {
+      await keyLost(enrolled);
+      throw new ApiError(401, undefined, 'The session has ended');
+    }
+    return { proof, body: call.body };
+  }
+
+  /** Whether a request refused over the second key is to be made again. */
+  async function againAfterRefusal(
+    call: Call,
+    slug: string,
+    proving: Proving,
+    held: Tokens | undefined,
+  ): Promise<boolean> {
+    if (!deps.device) return false;
+    const purpose = deviceAsk(call.method, call.path, call.body)?.purpose;
+    if (slug === 'device-proof-required') {
+      if (proving.sent === undefined && !proving.required && !proving.refused) {
+        proving.required = true;
+        await readConfig().catch(() => undefined);
+        if (proofListed) return true;
+      }
+      deps.onDeviceProof?.('refused');
+    } else if (slug === 'device-proof-invalid' && proving.sent !== undefined) {
+      if (!proving.signedAgain) {
+        proving.signedAgain = true;
+        return true;
+      }
+      // During a sign-in the screen that made the request says so.
+      if (purpose !== 1) deps.onDeviceProof?.('refused');
+    } else if (slug === 'device-proof-mismatch' && proving.sent !== undefined && purpose !== 1) {
+      // Another sign-in's tokens are here by now: they are not ended over this one's key.
+      if (deps.tokens.get() === held) await keyLost(proving.sent);
+    }
+    return false;
+  }
+
   /** `bearer` is an access token sent in place of the session's, with a proof bound to it. */
-  async function once(call: Call, bearer?: string): Promise<Response> {
+  async function once(call: Call, bearer?: string, proving: Proving = {}): Promise<Response> {
     const htu = `${deps.origin}${call.path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -235,16 +367,18 @@ export function createApi(deps: ApiDeps) {
     // A Uint8Array goes as it is (a file Send's bytes); anything else is JSON.
     const binary = call.body instanceof Uint8Array;
     if (call.body !== undefined && !binary) headers['Content-Type'] = 'application/json';
+    let access = bearer;
     if (call.mode === 'auth') {
       const tokens = deps.tokens.get();
       if (!tokens) throw new ApiError(401, undefined, 'Not signed in');
-      headers['Authorization'] = `DPoP ${tokens.access}`;
-      headers['DPoP'] = await deps.dpop(call.method, htu, nonce, tokens.access);
-    } else if (bearer !== undefined) {
-      headers['Authorization'] = `DPoP ${bearer}`;
-      headers['DPoP'] = await deps.dpop(call.method, htu, nonce, bearer);
-    } else if (call.mode === 'proof') {
-      headers['DPoP'] = await deps.dpop(call.method, htu, nonce);
+      access = tokens.access;
+    }
+    if (access !== undefined) headers['Authorization'] = `DPoP ${access}`;
+    let body = call.body;
+    if (call.mode !== 'public' || access !== undefined) {
+      const proven = await prove(call, htu, access, proving);
+      headers['DPoP'] = proven.proof;
+      body = proven.body;
     }
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(call.query ?? {})) {
@@ -257,12 +391,7 @@ export function createApi(deps: ApiDeps) {
       res = await doFetch(url, {
         method: call.method,
         headers,
-        body:
-          call.body === undefined
-            ? undefined
-            : binary
-              ? (call.body as BodyInit)
-              : JSON.stringify(call.body),
+        body: body === undefined ? undefined : binary ? (body as BodyInit) : JSON.stringify(body),
         cache: 'no-store',
         credentials: 'same-origin',
         referrerPolicy: 'no-referrer',
@@ -272,6 +401,10 @@ export function createApi(deps: ApiDeps) {
       throw new NetworkError(cause);
     }
     nonce = res.headers.get('DPoP-Nonce') ?? nonce;
+    if (res.ok && proving.sent !== undefined) {
+      sentBy.set(res, proving.sent);
+      deps.onDeviceProof?.('ok');
+    }
     return res;
   }
 
@@ -293,6 +426,7 @@ export function createApi(deps: ApiDeps) {
           body: { grantType: 'refresh_token', refreshToken: current.refresh, ...clientFeatures(names) },
           // Such a call may be the one that renews, and waits for this.
           timeoutMs: KEYED_CALL_MS,
+          ...(current.secondKey === undefined ? {} : { enrolled: current.secondKey }),
         });
       } catch (error) {
         const pause = RENEW_AGAIN_MS[attempt];
@@ -315,6 +449,9 @@ export function createApi(deps: ApiDeps) {
       try {
         const res = await renewal(current);
         const tokens = tokensFromResponse((await res.json()) as TokenResponse, now());
+        // Renewed without a proof, the session still has the key the server knows.
+        const secondKey = sentBy.get(res) ?? current.secondKey;
+        if (secondKey !== undefined) tokens.secondKey = secondKey;
         // If another session replaced or cleared the tokens while this refresh was in flight,
         // never clobber the newer session with stale tokens.
         if (deps.tokens.get() !== current) {
@@ -325,7 +462,14 @@ export function createApi(deps: ApiDeps) {
         deps.tokens.set(tokens);
         return tokens;
       } catch (error) {
-        if (error instanceof ApiError && error.status === 401 && deps.tokens.get() === current) end();
+        if (
+          error instanceof ApiError &&
+          error.status === 401 &&
+          !SESSION_GOES_ON.has(error.slug) &&
+          deps.tokens.get() === current
+        ) {
+          end();
+        }
         throw error;
       }
     })().finally(() => {
@@ -340,17 +484,36 @@ export function createApi(deps: ApiDeps) {
       const tokens = deps.tokens.get();
       if (tokens && tokens.accessExpiresAt - now() < 15_000) await refresh();
     }
+    if (deps.device && startsSignIn(call.path, deps.tokens.get() !== undefined)) {
+      await deps.device.forSignIn().catch(() => undefined);
+    }
+    if (deps.device && proofListed === undefined && deviceAsk(call.method, call.path, call.body)) {
+      await readConfig().catch(() => undefined);
+    }
+    const proving: Proving = {};
+    let held = deps.tokens.get();
     let refreshed = false;
     let nonceRetried = false;
     let limited = 0;
     for (;;) {
-      const res = await once(call);
+      const res = await once(call, undefined, proving);
       if (res.ok || (call.allowNotModified && res.status === 304)) return res;
       const error = await readProblem(res);
       if (error.slug === 'use-dpop-nonce' && call.mode !== 'public' && !nonceRetried) {
         nonceRetried = true;
         continue;
       }
+      // A server rolled back to a release without `deviceProof` refuses the member: the config is
+      // read again, and the request goes once more without it.
+      if (proving.sent !== undefined && !proving.refused && error.status === 400 && error.slug === 'invalid-request') {
+        proving.refused = true;
+        proving.off = true;
+        await readConfig().catch(() => undefined);
+        const plain = serverTakesFeatures() === false ? withoutClientFeatures(call.body) : undefined;
+        if (plain) call = { ...call, body: plain };
+        continue;
+      }
+      if (error.status === 401 && (await againAfterRefusal(call, error.slug, proving, held))) continue;
       // A server rolled back to a release that does not know `clientFeatures` refuses the member:
       // its config is read again, and the call goes once more without it.
       if (error.status === 400) {
@@ -382,7 +545,7 @@ export function createApi(deps: ApiDeps) {
         deps.tokens.get()
       ) {
         refreshed = true;
-        await refresh();
+        held = await refresh();
         // The proof is not sent twice: the person is asked to try again with a new one.
         if (hasOneShotBody(call.body)) throw new SessionRenewedError();
         continue;
@@ -393,12 +556,16 @@ export function createApi(deps: ApiDeps) {
 
   async function json<T>(call: Call): Promise<T> {
     const res = await run(call);
-    return (await res.json()) as T;
+    const body = (await res.json()) as T;
+    const secondKey = sentBy.get(res);
+    if (secondKey !== undefined) noteSecondKey(body, secondKey);
+    return body;
   }
 
   async function readConfig(query = ''): Promise<ConfigResponse> {
     const config = await json<ConfigResponse>({ method: 'GET', path: `${BASE}/config${query}`, mode: 'public' });
     noteServerFeatures(config.features);
+    proofListed = config.features?.includes(DEVICE_PROOF_FEATURE) ?? false;
     return config;
   }
 
