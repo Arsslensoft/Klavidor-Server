@@ -362,6 +362,9 @@ pub struct Authed {
     pub family: Option<Uuid>,
     /// The security stamp the access token carries, for the same connections to check.
     pub security_stamp: Uuid,
+    /// The account's key version, read with the stamp the token was checked against: what a wrap
+    /// of the root key in this request is for, when the client doesn't say.
+    pub key_version: u32,
     /// Whether the client named `proof-refused` in [`ANSWERS_HEADER`], so a refused proof is
     /// answered with it.
     pub reads_proof_refused: bool,
@@ -458,9 +461,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
             )
             .map_err(|e| dpop_problem(api, e))?;
         let jkt = pending.jkt.clone();
-        let actor = api
+        let (actor, key_version) = api
             .authenticate()
-            .execute(token, &jkt)
+            .execute_with_key_version(token, &jkt)
             .await
             .map_err(|e| invalid_token(Problem::from(e)))?;
         api.limits
@@ -489,6 +492,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
             auth_time: claims.auth_time.unix_timestamp(),
             family: claims.family,
             security_stamp: claims.security_stamp,
+            key_version,
             reads_proof_refused: names_answer(&parts.headers, "proof-refused"),
         })
     }

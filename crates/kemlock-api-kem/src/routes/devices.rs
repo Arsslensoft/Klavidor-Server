@@ -563,7 +563,8 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
                 &authed.actor,
                 decode("wrappedKey", &request.wrapped_key)?,
                 request.protection,
-                request.key_version,
+                // A client that doesn't say made the copy for the keys its session saw.
+                request.key_version.or(Some(authed.key_version)),
             )
             .await?;
         Ok(Json(KeyCopyResponse::from_copy(&copy)))

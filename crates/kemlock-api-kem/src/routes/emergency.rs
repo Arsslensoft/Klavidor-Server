@@ -363,7 +363,8 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
                 &authed.actor,
                 id,
                 decode("sealedKey", &request.sealed_key)?,
-                request.key_version,
+                // A client that doesn't say made the box for the keys its session saw.
+                request.key_version.or(Some(authed.key_version)),
             )
             .await?;
         // A confirmed contact can come to open the vault, so the grantor is told by mail.

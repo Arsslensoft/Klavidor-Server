@@ -120,6 +120,7 @@ struct StoreInner {
 pub(crate) struct FakeStore {
     inner: Arc<Mutex<StoreInner>>,
     after_totp_step: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    before_wrap_check: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     unlock: unlock::UnlockState,
     contract: contract::ContractState,
     dedup: dedup::DedupState,
@@ -131,6 +132,7 @@ impl FakeStore {
         FakeStore {
             inner: Arc::new(Mutex::new(StoreInner::default())),
             after_totp_step: Arc::default(),
+            before_wrap_check: Arc::default(),
             unlock: unlock::UnlockState::default(),
             contract: contract::ContractState::default(),
             dedup: dedup::DedupState::default(),
@@ -142,6 +144,12 @@ impl FakeStore {
     /// between the proof of a request and its own write.
     pub(crate) fn after_totp_step(&self, then: impl FnOnce() + Send + 'static) {
         *self.after_totp_step.lock().expect("the hook lock") = Some(Box::new(then));
+    }
+
+    /// Runs `then` as the next wrap of a root key is about to be checked and written: for a
+    /// rotation that lands inside the request that writes it.
+    pub(crate) fn before_wrap_check(&self, then: impl FnOnce() + Send + 'static) {
+        *self.before_wrap_check.lock().expect("the hook lock") = Some(Box::new(then));
     }
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {

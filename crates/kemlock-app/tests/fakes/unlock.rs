@@ -216,6 +216,10 @@ impl FakeStore {
     /// What the real stores do under the account's lock: refuse a wrap made for a key version the
     /// account no longer has (an account at version 0 accepts any).
     fn check_key_version(&self, user: UserId, key_version: Option<u32>) -> Result<(), StoreError> {
+        let then = self.before_wrap_check.lock().expect("the hook lock").take();
+        if let Some(then) = then {
+            then();
+        }
         let Some(key_version) = key_version else {
             return Ok(());
         };
