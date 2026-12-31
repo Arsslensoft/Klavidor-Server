@@ -2397,3 +2397,44 @@ async fn a_moved_accounts_password_change_accepts_a_password_re_check() {
     assert_eq!(signed.opened.len(), 1);
     assert_eq!(signed.opened[0].protocol, 2);
 }
+
+/// Whether `/kem/v1/config` lists `opaque2`.
+async fn lists_opaque2(client: &Client) -> bool {
+    client.get("/kem/v1/config").await.json()["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .any(|feature| feature == "opaque2")
+}
+
+#[tokio::test]
+async fn the_setting_says_who_gets_the_stronger_sign_in() {
+    let rig = rig();
+    let client = rig.client();
+    register_and_sign_in(&client, "v1@example.org").await;
+    register_and_sign_in(&client, "v2@example.org").await;
+    // An account that has it already keeps signing in under every value.
+    on_opaque2(&rig.app, "v2@example.org", &PASSWORD, 1).await;
+    for (value, offered) in [
+        (StrongSignIn::Off, false),
+        (StrongSignIn::NewAccounts, true),
+        (StrongSignIn::Everyone, true),
+    ] {
+        rig.app.api.live.set_strong_sign_in(value);
+        assert_eq!(lists_opaque2(&client).await, offered, "{value:?}");
+        let started = anonymous(
+            &client,
+            "/kem/v2/auth/register/start",
+            json!({"email": "new@example.org"}),
+        )
+        .await;
+        assert_eq!(
+            started.json()["type"] == "urn:kemlock:problem:opaque2-not-offered",
+            !offered,
+            "sign-up, {value:?}: {:?}",
+            started.json()
+        );
+        signs_in_combined(&client, "v2@example.org", (2, Some(1))).await;
+        signs_in_combined(&client, "v1@example.org", (1, None)).await;
+    }
+}

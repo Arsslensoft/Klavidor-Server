@@ -170,6 +170,20 @@ describe('SettingsView', () => {
     expect(screen.getByText(/waits for an Owner or Admin to sign it, or is refused\./)).toBeInTheDocument();
   });
 
+  it('words the choice of who gets the stronger sign-in', () => {
+    const strong = setting({
+      key: 'strong_sign_in',
+      group: 'security',
+      kind: 'choice',
+      choices: ['off', 'new-accounts', 'everyone'],
+      value: 'off',
+    });
+    view({ settings: [strong] });
+    const select = within(screen.getByLabelText('Stronger password sign-in'));
+    expect(select.getAllByRole('option').map((option) => option.textContent)).toEqual(['Off', 'New accounts only', 'Everyone']);
+    expect(screen.getByText(/don't go back to an older version of this server\./)).toBeInTheDocument();
+  });
+
   it('keeps secrets out of the page', () => {
     view();
     const password = screen.getByLabelText('SMTP password');
