@@ -3269,3 +3269,16 @@ async fn an_address_change_is_not_kept_when_the_keys_are_replaced_inside_it() {
     let user = rig.app.store.user_by_email(email).expect("the account").id;
     assert_eq!(rig.repos.profile.email_change_of(user).await, Ok(None));
 }
+
+#[tokio::test]
+async fn the_renewal_hint_is_left_out_when_the_second_step_will_bring_a_move() {
+    let rig = rig();
+    let email = "hint@example.org";
+    ready_with_a_second_step(&rig, email).await;
+    assert_eq!(rig.app.crypto.password.rotate_epoch(), 2);
+    let (_, first, _) = password_step(&rig, email).await;
+    assert!(first.get("rekeyOpaqueEpoch").is_none(), "{first}");
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Off);
+    let (_, first, _) = password_step(&rig, email).await;
+    assert_eq!(first["rekeyOpaqueEpoch"], 2, "{first}");
+}

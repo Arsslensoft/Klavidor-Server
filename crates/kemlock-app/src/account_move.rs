@@ -221,6 +221,21 @@ where
         self.move_grant(challenge.user, jkt, &mover, setting).await
     }
 
+    /// Whether a move would be offered once the second step of `challenge` is done. A failure
+    /// here counts as no.
+    pub async fn move_due(&self, challenge: &[u8], setting: StrongSignIn) -> bool {
+        let Ok(challenge) = self.open_challenge(challenge) else {
+            return false;
+        };
+        let Some(mover) = challenge.mover else {
+            return false;
+        };
+        matches!(
+            self.movable(challenge.user, &mover.account, setting).await,
+            Ok(Some(_))
+        )
+    }
+
     /// Whether `bound` is of this caller and still good.
     fn check_bound(&self, bound: &MoveBound, user: UserId, jkt: &str) -> Result<(), AppError> {
         if bound.user != user
