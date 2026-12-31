@@ -8,62 +8,12 @@ use axum::http::StatusCode;
 use common::*;
 use kemlock_api_kem::device_proof::TOKEN_ROUTES;
 use kemlock_app::devices::pq_proof::Purpose;
-use kemlock_crypto::device_proof as wire;
-use kemlock_domain::DeviceId;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 const EMAIL: &str = "sam@example.org";
 const TOKEN: &str = "/kem/v1/auth/token";
 const FINISH: &str = "/kem/v1/auth/opaque/finish";
-
-/// The `deviceProof` member of the key made from `seed`.
-fn proof_json(seed: u8, purpose: Purpose, dpop: &str, subject: &[u8]) -> Value {
-    let seed = [seed; wire::SEED_LEN];
-    json!({
-        "publicKey": b64(&wire::public_key(&seed).expect("a public key")),
-        "signature": b64(&wire::sign(&seed, purpose, dpop, subject).expect("a signature")),
-    })
-}
-
-/// Posts `body` with the proof of the key of `seed` over `subject`, signed over the DPoP proof
-/// the request carries.
-async fn post_proving(
-    client: &Client,
-    path: &str,
-    access_token: Option<&str>,
-    body: &Value,
-    seed: u8,
-    purpose: Purpose,
-    subject: &[u8],
-) -> Reply {
-    let mut attempt = 0;
-    loop {
-        let dpop = client.proof_for("POST", path, access_token);
-        let mut body = body.clone();
-        body["deviceProof"] = proof_json(seed, purpose, &dpop, subject);
-        let reply = client
-            .once(
-                "POST",
-                path,
-                &Req {
-                    access_token,
-                    proof: Some(dpop),
-                    body: Some(body),
-                    ..Req::default()
-                },
-            )
-            .await;
-        attempt += 1;
-        if attempt == 1
-            && reply.status == StatusCode::UNAUTHORIZED
-            && reply.problem() == "use-dpop-nonce"
-        {
-            continue;
-        }
-        return reply;
-    }
-}
 
 fn refresh_body(session: &Session) -> Value {
     json!({"grantType": "refresh_token", "refreshToken": session.refresh_token})
@@ -90,7 +40,7 @@ async fn refresh_proving(client: &Client, session: &Session, seed: u8) -> Reply 
 async fn signed_in_with_key(client: &Client, seed: u8) -> Session {
     let (reply, _user) = register(client, EMAIL, None).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
-    let (body, login_state) = finish_body(client).await;
+    let (body, login_state) = finish_body(client, EMAIL).await;
     let signed = post_proving(
         client,
         FINISH,
@@ -103,37 +53,6 @@ async fn signed_in_with_key(client: &Client, seed: u8) -> Session {
     .await;
     assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
     Session::from_tokens(&signed.json()["tokens"])
-}
-
-/// The first OPAQUE login message, and the body of the second with the login state in it.
-async fn finish_body(client: &Client) -> (Value, String) {
-    let (state, request) =
-        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("client login start");
-    let started = client
-        .post(
-            "/kem/v1/auth/opaque/start",
-            json!({"email": EMAIL, "request": b64(&request)}),
-        )
-        .await;
-    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
-    let started = started.json();
-    let response = unb64(started["response"].as_str().expect("response"));
-    let (finalization, _session_key, _export_key) =
-        kemlock_crypto::opaque::client_login_finish(state, &PASSWORD, &response)
-            .expect("client login finish");
-    let login_state = started["loginState"].as_str().expect("state").to_owned();
-    let body = json!({
-        "email": EMAIL,
-        "loginState": login_state,
-        "finalization": b64(&finalization),
-        "device": test_device(),
-    });
-    (body, login_state)
-}
-
-fn held(app: &App, session: &Session) -> Option<[u8; 32]> {
-    let id = DeviceId(uuid::Uuid::parse_str(&session.device_id).expect("a UUID"));
-    app.store.second_key_of(id)
 }
 
 fn assert_refused(reply: &Reply, slug: &str) {
@@ -156,7 +75,7 @@ async fn a_client_without_the_feature_keeps_working() {
             .any(|f| f == "device-proof-2")
     );
     let session = register_and_sign_in(&client, EMAIL).await;
-    assert_eq!(held(&app, &session), None);
+    assert_eq!(held_second_key(&app, &session), None);
     let next = refresh(&client, &session).await;
     assert_eq!(next.status, StatusCode::OK, "{:?}", next.json());
 }
@@ -166,8 +85,7 @@ async fn a_sign_in_stores_the_key_and_every_refresh_then_takes_it() {
     let app = App::new(true);
     let client = app.client();
     let session = signed_in_with_key(&client, 1).await;
-    let hash = wire::key_hash(&wire::public_key(&[1; wire::SEED_LEN]).expect("a public key"));
-    assert_eq!(held(&app, &session), Some(hash));
+    assert_eq!(held_second_key(&app, &session), Some(second_key_hash(1)));
 
     assert_refused(&refresh(&client, &session).await, "device-proof-required");
     let wrong = post_proving(
@@ -203,7 +121,7 @@ async fn a_sign_in_proof_is_checked_before_anything_is_used_up() {
     let client = app.client();
     let (reply, _user) = register(&client, EMAIL, None).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
-    let (body, login_state) = finish_body(&client).await;
+    let (body, login_state) = finish_body(&client, EMAIL).await;
     let subject = unb64(&login_state);
 
     let wrong = post_proving(&client, FINISH, None, &body, 1, Purpose::Refresh, &subject).await;

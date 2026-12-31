@@ -5,6 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::*;
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
 use kemlock_app::sealed::PURPOSE_TOTP;
@@ -1217,4 +1218,45 @@ async fn an_old_session_with_nothing_to_prove_with_approves_no_device() {
         refused.json()
     );
     assert_eq!(refused.problem(), "sign-in-again");
+}
+
+/// The sign-in of an approved device takes a device proof over the sealed challenge.
+#[tokio::test]
+async fn an_approved_device_signs_in_proving_its_second_key() {
+    let (app, open, session) = open_device().await;
+    let new_device = app.client();
+    let asked = ask(&new_device, EMAIL).await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.json());
+    let id = asked.json()["requestId"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let proof = password_proof(&open, EMAIL).await;
+    let approved = answer(
+        &open,
+        &session,
+        &id,
+        json!({"decision": "approve", "sealedKey": sealed_box(), "proof": proof}),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT);
+    let challenge = new_device
+        .post("/kem/v1/auth/device/challenge", json!({"requestId": id}))
+        .await;
+    assert_eq!(challenge.status, StatusCode::OK, "{:?}", challenge.json());
+    let challenge = challenge.json()["challenge"]
+        .as_str()
+        .expect("a challenge")
+        .to_owned();
+
+    signs_in_proving(
+        &app,
+        &new_device,
+        "/kem/v1/auth/device/verify",
+        &json!({"challenge": challenge}),
+        &unb64(&challenge),
+        Purpose::Refresh,
+        Purpose::SignIn,
+    )
+    .await;
 }

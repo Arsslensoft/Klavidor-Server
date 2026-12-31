@@ -11,11 +11,12 @@ mod sso_fakes;
 use axum::Router;
 use axum::http::StatusCode;
 use common::{
-    App, Client, Reply, Req, Session, b64, register_and_sign_in, sign_in_reply, test_device,
-    totp_now,
+    App, Client, Reply, Req, Session, b64, register_and_sign_in, sign_in_reply, signs_in_proving,
+    test_device, totp_now, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{PasskeyRuntime, PasskeysApiDoc, passkeys_router};
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::TwoFactorRepo;
 use kemlock_app::register::FIRST_KEY_VERSION;
@@ -2155,4 +2156,52 @@ async fn an_old_copy_moves_without_a_proof_only_once_in_the_session_its_passkey_
         .await
         .expect("stored");
     refused(move_copy(&pk, &d2, &s2, &laptop).await, "current already");
+}
+
+#[tokio::test]
+async fn a_passkey_sign_in_takes_a_device_proof_over_the_challenge() {
+    let pk = pk();
+    let (d1, s1) = pk.signed_in("sam@example.org").await;
+    let (_, mut authenticator) = pk.new_passkey(&d1, &s1, "Laptop", None).await;
+    let new_device = pk.device();
+    let body = pk.passkey_answer(&new_device, &mut authenticator).await;
+    let subject = unb64(body["challenge"].as_str().expect("a challenge"));
+
+    signs_in_proving(
+        &pk.app,
+        &new_device,
+        "/kem/v1/auth/passkey/verify",
+        &body,
+        &subject,
+        Purpose::Refresh,
+        Purpose::SignIn,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_security_key_step_takes_a_device_proof_over_the_challenge() {
+    let pk = pk();
+    let (d1, s1) = pk.signed_in("sam@example.org").await;
+    let mut key = enrol_key(&pk, &d1, &s1, "Yubi").await;
+    let d2 = pk.device();
+    let first = sign_in_reply(&d2, "sam@example.org", test_device()).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+    let challenge = first.json()["challenge"].clone();
+    let asked = pk.key_options(&d2, json!({"challenge": challenge})).await;
+    assert_eq!(asked.status, StatusCode::OK, "{:?}", asked.json());
+    let options = asked.json()["options"].clone();
+    let body = json!({"challenge": challenge, "credential": key.get(&options)});
+    let subject = unb64(challenge.as_str().expect("a challenge"));
+
+    signs_in_proving(
+        &pk.app,
+        &d2,
+        "/kem/v1/auth/two-factor/webauthn",
+        &body,
+        &subject,
+        Purpose::Refresh,
+        Purpose::SignIn,
+    )
+    .await;
 }
