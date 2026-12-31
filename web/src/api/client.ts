@@ -31,8 +31,13 @@ import type {
   RegisterFinishResponse,
   RegisterStartRequest,
   RegisterStartResponse,
+  RegisterStart2Request,
+  RegisterStart2Response,
   SetupVerifyResponse,
+  SignInFinishRequest,
   SignInResponse,
+  SignInStartRequest,
+  SignInStartResponse,
   SyncResponse,
   TokenResponse,
   TotpEnrolResponse,
@@ -40,6 +45,12 @@ import type {
 } from './types';
 
 const BASE = '/kem/v1';
+/** The `opaque2` sign-in's routes. */
+const V2 = '/kem/v2';
+
+/** What a password is derived with, and, where the server offers the combined sign-in
+ * (`signIn: 2`), its whole prelogin answer. */
+export type Prelogin = KdfDto & { stronger?: PreloginResponse };
 
 /**
  * The server basics `POST /setup/finish` takes. The address is only recorded (the server's
@@ -206,7 +217,8 @@ export function createApi(deps: ApiDeps) {
     deps.onSessionEnded?.();
   }
 
-  async function once(call: Call): Promise<Response> {
+  /** `bearer` is an access token sent in place of the session's, with a proof bound to it. */
+  async function once(call: Call, bearer?: string): Promise<Response> {
     const htu = `${deps.origin}${call.path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -223,6 +235,9 @@ export function createApi(deps: ApiDeps) {
       if (!tokens) throw new ApiError(401, undefined, 'Not signed in');
       headers['Authorization'] = `DPoP ${tokens.access}`;
       headers['DPoP'] = await deps.dpop(call.method, htu, nonce, tokens.access);
+    } else if (bearer !== undefined) {
+      headers['Authorization'] = `DPoP ${bearer}`;
+      headers['DPoP'] = await deps.dpop(call.method, htu, nonce, bearer);
     } else if (call.mode === 'proof') {
       headers['DPoP'] = await deps.dpop(call.method, htu, nonce);
     }
@@ -473,15 +488,17 @@ export function createApi(deps: ApiDeps) {
         ...(basics ? { body: { basics } } : {}),
       }),
 
-    prelogin: async (email: string): Promise<KdfDto> =>
-      (
-        await json<PreloginResponse>({
-          method: 'POST',
-          path: `${BASE}/auth/prelogin`,
-          mode: 'public',
-          body: { email },
-        })
-      ).kdf,
+    /** The account's KDF settings, with the whole answer beside them where the server offers the
+     * combined sign-in. */
+    prelogin: async (email: string): Promise<Prelogin> => {
+      const dto = await json<PreloginResponse>({
+        method: 'POST',
+        path: `${BASE}/auth/prelogin`,
+        mode: 'public',
+        body: { email },
+      });
+      return dto.signIn === 2 ? { ...dto.kdf, stronger: dto } : dto.kdf;
+    },
 
     preloginInfo: (email: string): Promise<PreloginResponse> =>
       json<PreloginResponse>({
@@ -509,6 +526,60 @@ export function createApi(deps: ApiDeps) {
         body,
       }),
 
+    /** A sign-in with both protocols' first messages at once (docs/opaque2-pq-spec.md, 4.4). */
+    signInStart: (body: SignInStartRequest) =>
+      json<SignInStartResponse>({
+        method: 'POST',
+        path: `${V2}/auth/sign-in/start`,
+        mode: 'proof',
+        body,
+      }),
+    signInFinish: (body: SignInFinishRequest) =>
+      json<SignInResponse>({
+        method: 'POST',
+        path: `${V2}/auth/sign-in/finish`,
+        mode: 'proof',
+        body,
+      }),
+    /**
+     * Signs out the session a sign-in was handed, without ever keeping its tokens: the server did
+     * not prove who it is. One try.
+     */
+    dropSession: async (tokens: TokenResponse): Promise<void> => {
+      await once(
+        { method: 'POST', path: `${BASE}/auth/sign-out`, mode: 'proof' },
+        tokens.accessToken,
+      );
+    },
+    /** A re-check with `opaque2`, for a signed-in account that is on it. */
+    loginStart2: (body: { email: string; request: string }) =>
+      json<{ loginState: string; response: string }>({
+        method: 'POST',
+        path: `${V2}/auth/login/start`,
+        mode: 'proof',
+        body,
+      }),
+    /** The protocol and epoch of the signed-in account's password record, read anew. */
+    accountProtocol: () =>
+      json<{ authProtocolVersion?: number; opaqueEpoch?: number }>({
+        method: 'GET',
+        path: `${BASE}/account/profile`,
+        mode: 'auth',
+      }),
+    registerStart2: (body: RegisterStart2Request) =>
+      json<RegisterStart2Response>({
+        method: 'POST',
+        path: `${V2}/auth/register/start`,
+        mode: 'public',
+        body,
+      }),
+    registerFinish2: (body: RegisterFinishRequest) =>
+      json<RegisterFinishResponse>({
+        method: 'POST',
+        path: `${V2}/auth/register/finish`,
+        mode: 'public',
+        body,
+      }),
     opaqueStart: (body: OpaqueStartRequest) =>
       json<OpaqueStartResponse>({
         method: 'POST',

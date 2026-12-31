@@ -51,6 +51,8 @@ export interface NewCredential {
   secretKeyVersion?: 2;
   /** The Secret Key's copy for the person's other devices, where the server takes one (`secret-key`). */
   sealedSecretKey?: string;
+  /** 2 when the record is an `opaque2` one; left out, it is `opaque1`. */
+  authProtocolVersion?: 2;
 }
 
 export interface PasswordChange extends PasswordProof, NewCredential {
@@ -94,21 +96,25 @@ export function createProfileApi(http: Http) {
      * OPAQUE registration, first answer: bound to the account's address, or, with `email`, to the
      * address it is about to have, and a ticket that the last call must carry back.
      */
-    credentialsStart: (request: string, email?: string) =>
+    credentialsStart: (request: string, email?: string, authProtocolVersion?: 2) =>
       http.request<{ response: string; ticket: string }>({
         method: 'POST',
         path: '/kem/v1/account/credentials/start',
-        body: email === undefined ? { request } : { request, email },
+        body: {
+          request,
+          ...(email === undefined ? {} : { email }),
+          ...(authProtocolVersion === undefined ? {} : { authProtocolVersion }),
+        },
       }),
     /**
      * The same first answer for an account with no password record, which the server allows only
      * where it took the account over from another server (403 `no-password` elsewhere).
      */
-    firstPasswordStart: (request: string) =>
+    firstPasswordStart: (request: string, authProtocolVersion?: 2) =>
       http.request<{ response: string; ticket: string }>({
         method: 'POST',
         path: '/kem/v1/account/password/first/start',
-        body: { request },
+        body: authProtocolVersion === undefined ? { request } : { request, authProtocolVersion },
       }),
     /** Stores that first record. `proof` is a passkey's or security key's answer, nothing else. */
     firstPassword: (first: NewCredential & { proof: WebauthnProof }) =>

@@ -14,6 +14,30 @@ export class CredentialsError extends Error {
   }
 }
 
+/** The server did not prove it is the one it said it was at the start of the sign-in. */
+export class ServerChangedError extends Error {
+  constructor() {
+    super('the server could not prove its identity');
+    this.name = 'ServerChangedError';
+  }
+}
+
+/** The server's sign-in keys changed twice while this sign-in was being made. */
+export class SignInKeysChangedError extends Error {
+  constructor() {
+    super('the sign-in keys of the server changed');
+    this.name = 'SignInKeysChangedError';
+  }
+}
+
+/** What this needs can only be made or opened after a new sign-in. */
+export class SignInAgainError extends Error {
+  constructor() {
+    super('a new sign-in is needed');
+    this.name = 'SignInAgainError';
+  }
+}
+
 /** A wrap, the account keys and the public bundle that are not of one key version. */
 export class KeysMismatchError extends Error {
   constructor() {
@@ -217,6 +241,9 @@ export function describeError(error: unknown): Described {
     if (error.tried === 'typed') return { id: 'error.credentialsTypedKey' };
     return { id: 'error.credentials' };
   }
+  if (error instanceof ServerChangedError) return { id: 'error.serverChanged' };
+  if (error instanceof SignInKeysChangedError) return { id: 'error.signInKeysChanged' };
+  if (error instanceof SignInAgainError) return { id: 'error.signOutAndIn' };
   if (error instanceof KeysMismatchError) return { id: 'error.keysMismatch' };
   if (error instanceof WrongCodeError) return { id: 'error.codeWrong' };
   if (error instanceof SecretKeyRequiredError) return { id: 'password.secretKeyRequired' };

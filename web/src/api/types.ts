@@ -67,6 +67,82 @@ export interface PreloginResponse {
   kdf: KdfDto;
   secretKeyVersion?: number;
   opaqueEpoch?: number;
+  authProtocolVersion?: number;
+  oprfSuite?: number;
+  serverIdentityPublic?: string;
+  /** 2 where the server offers the combined sign-in; absent on older ones. */
+  signIn?: number;
+  /** The `opaque2` keys a sign-in tries, newest first. */
+  serverKeys?: ServerKeyDto[];
+}
+
+export interface ServerKeyDto {
+  epoch: number;
+  kx1Public: string;
+  signature: string;
+}
+
+/** One `opaque2` attempt of a combined sign-in: the members of a login request. */
+export interface SignInAttempt {
+  epoch: number;
+  clientNonce: string;
+  ctS: string;
+  ephCPk: string;
+  sealedOprfReq: string;
+}
+
+/** `POST /kem/v2/auth/sign-in/start`. */
+export interface SignInStartRequest {
+  email: string;
+  opaque1Request: string;
+  attempts: SignInAttempt[];
+}
+
+export interface SignInAnswer {
+  epoch: number;
+  serverNonce: string;
+  ctE: string;
+  ctC: string;
+  sealedOprfAndEnvelope: string;
+  serverMac: string;
+}
+
+export interface SignInStartResponse {
+  loginState: string;
+  opaque1Response?: string | null;
+  answers: SignInAnswer[];
+}
+
+/** `POST /kem/v2/auth/sign-in/finish`. */
+export interface SignInFinishRequest {
+  email: string;
+  loginState: string;
+  protocol: 1 | 2;
+  /** With protocol 2 only. */
+  epoch?: number;
+  finalization: string;
+  deviceMac: string;
+  device: DeviceDto;
+}
+
+/** `POST /kem/v2/auth/register/start`: an `opaque2` registration request. */
+export interface RegisterStart2Request {
+  email: string;
+  epoch: number;
+  request: string;
+  setupGrant?: string | null;
+  inviteToken?: string;
+}
+
+export interface RegisterStart2Response {
+  epoch: number;
+  response: string;
+}
+
+/** The server's proof of its identity key in a finish answer. */
+export interface IdentityDto {
+  publicKey: string;
+  mac: string;
 }
 
 export interface MethodsResponse {
@@ -163,6 +239,7 @@ export interface SignInResponse {
   challenge?: string | null;
   methods?: string[] | null;
   rekeyOpaqueEpoch?: number | null;
+  identity?: IdentityDto | null;
 }
 
 export interface TwoFactorRequest {
@@ -273,6 +350,9 @@ export interface AccountKeysResponse {
   sealedPrivateKeys: string;
   /** The account's Secret Key sealed under the user key, when the server holds a copy. */
   sealedSecretKey?: string;
+  /** Present when the account has a password record, on a server that offers `opaque2`. */
+  authProtocolVersion?: number;
+  opaqueEpoch?: number;
 }
 
 /** An RFC 9457 problem. `type` is `urn:kemlock:problem:<slug>`. */

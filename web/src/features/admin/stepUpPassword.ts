@@ -16,6 +16,8 @@ export async function stepUpWithPassword(admin: PasswordStepUpApi, password: str
     {
       api: {
         prelogin: api.prelogin,
+        accountProtocol: api.accountProtocol,
+        loginStart2: api.loginStart2,
         opaqueStart: ({ request }) => admin.stepUpPasswordStart(request),
       },
       crypto: vaultCrypto,

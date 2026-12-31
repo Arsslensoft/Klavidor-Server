@@ -1,8 +1,8 @@
 // What this web vault says it supports (`clientFeatures`), in the device of a sign-in and with a
 // renewal. Only a server that lists `client-features` takes it: an older one refuses the member.
 
-/** Names such as `opaque2`, `passkey-mldsa` and `device-proof-2`. None yet. */
-export const CLIENT_FEATURES: readonly string[] = [];
+/** Names such as `opaque2`, `passkey-mldsa` and `device-proof-2`. */
+export const CLIENT_FEATURES: readonly string[] = ['opaque2'];
 
 const SERVER_FEATURE = 'client-features';
 

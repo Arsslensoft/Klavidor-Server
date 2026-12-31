@@ -414,6 +414,8 @@ export function useRotateKeys(email: string, twoStep: boolean, usesSecretKey = f
               api: {
                 ...rotationApi,
                 prelogin: api.prelogin,
+                accountProtocol: api.accountProtocol,
+                loginStart2: api.loginStart2,
                 opaqueStart: api.opaqueStart,
               },
               mover: spaceMover,
@@ -544,6 +546,8 @@ export function useRotateKeys(email: string, twoStep: boolean, usesSecretKey = f
           api: {
             ...rotationApi,
             prelogin: api.prelogin,
+            accountProtocol: api.accountProtocol,
+            loginStart2: api.loginStart2,
             opaqueStart: api.opaqueStart,
             sync: api.sync,
             credentialsStart: profileApi.credentialsStart,

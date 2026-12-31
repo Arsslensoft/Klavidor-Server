@@ -11,7 +11,7 @@ describe('clientFeatures', () => {
     noteServerFeatures(['sync']);
     expect(thisDevice()).not.toHaveProperty('clientFeatures');
     noteServerFeatures(['sync', 'client-features']);
-    expect(thisDevice().clientFeatures).toEqual([]);
+    expect(thisDevice().clientFeatures).toEqual(['opaque2']);
     expect(clientFeatures(['opaque2'])).toEqual({ clientFeatures: ['opaque2'] });
   });
 

@@ -62,6 +62,8 @@ export function useDeleteAccount(
               api: {
                 erase: eraseApi.erase,
                 prelogin: api.prelogin,
+                accountProtocol: api.accountProtocol,
+                loginStart2: api.loginStart2,
                 opaqueStart: api.opaqueStart,
               },
               crypto: vaultCrypto,
