@@ -1,7 +1,7 @@
 import { Link, getRouteApi, useNavigate, useRouter } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createNewDeviceApi } from '@/api/devices';
-import { isApiError } from '@/api/errors';
+import { isApiError, isDeviceProofRefusal } from '@/api/errors';
 import { createSecurityKeyStepApi, type SecurityKeyStepApi } from '@/api/passkeys';
 import type { TokenResponse } from '@/api/types';
 import { discardSignIn } from '@/app/actions';
@@ -308,7 +308,8 @@ export default function DeviceApproval({ deps = realDeps }: { deps?: ScreenDeps 
       tryStep(async (challenge) => {
         const credential = await assertWithPasskey(await deps.securityKey.options(challenge));
         return deps.securityKey.verify({ challenge, credential }).catch((error: unknown) => {
-          throw isApiError(error) && error.status === 401 ? new SecurityKeyRejectedError() : error;
+          const rejected = isApiError(error) && error.status === 401 && !isDeviceProofRefusal(error);
+          throw rejected ? new SecurityKeyRejectedError() : error;
         });
       }),
     onOver: (over) => waiting.current?.reject(new SecondStepOver(over)),

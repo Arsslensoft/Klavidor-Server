@@ -9,7 +9,7 @@
 // this browser's trusted-device copy (trustedDevice.ts), or another device's approval
 // (approvalFlow.ts). An account that SSO has just made has no keys at all: this device makes them
 // (enrolKeys.ts).
-import { isApiError } from '@/api/errors';
+import { isApiError, isDeviceProofRefusal } from '@/api/errors';
 import { tokensFromResponse } from '@/api/client';
 import type { SecurityKeyStepApi } from '@/api/passkeys';
 import type { SsoApi } from '@/api/sso';
@@ -166,7 +166,8 @@ export async function secondSsoKeyStep(deps: SsoDeps, email: string): Promise<Ss
   const options = await deps.securityKey.options(challenge);
   const credential = await (deps.assert ?? assertWithPasskey)(options);
   const tokens = await deps.securityKey.verify({ challenge, credential }).catch((error: unknown) => {
-    throw isApiError(error) && error.status === 401 ? new SecurityKeyRejectedError() : error;
+    const rejected = isApiError(error) && error.status === 401 && !isDeviceProofRefusal(error);
+    throw rejected ? new SecurityKeyRejectedError() : error;
   });
   waiting = undefined;
   signedIn(deps, email, tokens);

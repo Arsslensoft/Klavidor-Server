@@ -10,7 +10,7 @@
 // wrap, together with the ticket the registration's first message got (it binds the registration to
 // this device and this use) and a fresh proof of the current password.
 import { z } from 'zod';
-import { ApiError, asKeyWriteError } from '@/api/errors';
+import { ApiError, asKeyWriteError, isDeviceProofRefusal } from '@/api/errors';
 import type { Api } from '@/api/client';
 import type { Proof, WebauthnProof } from '@/api/twoStep';
 import type { EmailChangeRequested, NewCredential, PasswordChanged, ProfileApi } from '@/api/profile';
@@ -108,7 +108,8 @@ async function proveCurrent(
   try {
     return await proveWithKey(deps, email, password, secretKey, options);
   } catch (error) {
-    if (error instanceof CredentialsError || (error instanceof ApiError && error.status === 401)) {
+    const refused = error instanceof ApiError && error.status === 401 && !isDeviceProofRefusal(error);
+    if (error instanceof CredentialsError || refused) {
       throw new WrongPasswordError(error);
     }
     throw error;
@@ -353,7 +354,7 @@ export async function requestEmailChange(deps: ProfileDeps, input: EmailChangeIn
       ...(input.proof !== undefined ? { proof: input.proof } : {}),
     });
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401) throw new WrongPasswordError();
+    if (error instanceof ApiError && error.status === 401 && !isDeviceProofRefusal(error)) throw new WrongPasswordError();
     throw error;
   }
 }

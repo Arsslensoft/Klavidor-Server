@@ -1,5 +1,5 @@
 // Turns what went wrong into a message id, so every screen words its failures the same way.
-import { ApiError, KeyWriteUnknownError, NetworkError, SessionRenewedError, isApiError } from '@/api/errors';
+import { ApiError, DeviceKeyBusyError, KeyWriteUnknownError, NetworkError, SessionRenewedError, isApiError } from '@/api/errors';
 import { CryptoError } from '@/crypto/types';
 import type { MessageId, Values } from '@/i18n';
 
@@ -246,6 +246,10 @@ export function describeError(error: unknown): Described {
   }
   if (error instanceof ServerChangedError) return { id: 'error.serverChanged' };
   if (error instanceof SignInKeysChangedError) return { id: 'error.signInKeysChanged' };
+  if (error instanceof DeviceKeyBusyError) return { id: 'deviceKey.busy' };
+  if (isApiError(error, 'device-proof-invalid') || isApiError(error, 'device-proof-required')) {
+    return { id: 'deviceKey.refused' };
+  }
   if (error instanceof SignInEndedError) return { id: 'error.signInEnded' };
   if (error instanceof SignInAgainError) return { id: 'error.signOutAndIn' };
   if (error instanceof KeysMismatchError) return { id: 'error.keysMismatch' };

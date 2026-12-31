@@ -10,7 +10,7 @@
 // Whether an account's password goes with a Secret Key is decided here, by what this browser holds
 // or was given, never by what the server answers.
 import { type Api, type Prelogin, tokensFromResponse } from '@/api/client';
-import { NetworkError, isApiError } from '@/api/errors';
+import { NetworkError, isApiError, isDeviceProofRefusal } from '@/api/errors';
 import type { SecurityKeyStepApi } from '@/api/passkeys';
 import type { AccountKeysResponse, DeviceDto, SignInResponse, TokenResponse } from '@/api/types';
 import type { Session } from '@/app/session';
@@ -890,7 +890,9 @@ export function createSignIn(deps: SignInDeps) {
         // tried again. Anything else ends the sign-in.
         const over = isApiError(error, 'challenge-expired');
         if (over || (!isApiError(error) && !(error instanceof PasskeyError) && !(error instanceof NetworkError))) forget();
-        if (isApiError(error) && error.status === 401) throw new SecurityKeyRejectedError();
+        if (isApiError(error) && error.status === 401 && !isDeviceProofRefusal(error)) {
+          throw new SecurityKeyRejectedError();
+        }
         throw error;
       }
     },
