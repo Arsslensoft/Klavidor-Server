@@ -26,6 +26,7 @@ use common::{
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
+use kemlock_app::admin::StrongSignIn;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::{Clock, PasswordAuth, StoreError, UserRepo};
@@ -1383,8 +1384,10 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
 
     let rig = rig();
     let client = rig.client();
-    // The server makes no such accounts; this test is of the protocol it still signs in with.
-    rig.app.api.live.set_allow_opaque2(true);
+    rig.app
+        .api
+        .live
+        .set_strong_sign_in(StrongSignIn::NewAccounts);
 
     // 1. Fetch server sig2 identity key from /kem/v1/config and prelogin for a new account.
     let cfg = client.get("/kem/v1/config").await.json();
@@ -1607,96 +1610,29 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         .await;
     assert_eq!(downgrade_start.status, StatusCode::BAD_REQUEST);
 
-    // 7. `opaque1 -> opaque2` + `sk1 -> sk2` seamless upgrade on `PUT /kem/v1/account/password`
-    //    without rotating `key_version` or re-encrypting vault items!
-    let legacy_email = "legacy-upgrade@example.org";
-    let legacy_session = register_and_sign_in(&client, legacy_email).await;
-    let legacy_uid = UserId(legacy_session.user_id.parse().unwrap());
-    let pre_leg = client
-        .post("/kem/v1/auth/prelogin", json!({"email": legacy_email}))
-        .await
-        .json();
-    assert_eq!(pre_leg["authProtocolVersion"], 1);
-
-    let new_sk2 = ClientSecretKeyV2::generate();
-    let new_salt = [0x45u8; 16];
-    let new_pw = [0x99u8; 32];
-    let new_auth_sec: [u8; 32] = *auth_secret_v3(&new_pw, new_sk2.as_bytes(), &new_salt).unwrap();
-    let (up_reg_state, up_reg_req) = opaque2::client_registration_start(
-        &new_auth_sec,
-        legacy_email.as_bytes(),
+    // 7. Writing a password never moves an `opaque1` account to `opaque2`, whatever the setting:
+    //    only a move right after a sign-in does.
+    let legacy = register_and_sign_in(&client, "legacy@example.org").await;
+    let (_, up_reg_req) = opaque2::client_registration_start(
+        &auth_sec,
+        b"legacy@example.org",
         epoch,
         &srv_kx1_pk,
     )
     .unwrap();
-    let cred_start = rig
+    let refused = rig
         .authed(
             &client,
-            &legacy_session,
+            &legacy,
             "POST",
             "/kem/v1/account/credentials/start",
-            Some(json!({
-                "request": b64(&up_reg_req),
-                "authProtocolVersion": 2,
-            })),
+            Some(json!({"request": b64(&up_reg_req), "authProtocolVersion": 2})),
         )
         .await;
-    assert_eq!(cred_start.status, StatusCode::OK, "{:?}", cred_start.json());
-    let csj = cred_start.json();
-    let (up_record, up_export) = opaque2::client_registration_finish(
-        up_reg_state,
-        &new_auth_sec,
-        &unb64(csj["response"].as_str().unwrap()),
-    )
-    .unwrap();
-    let up_wrapped = seal_v3(
-        &new_pw,
-        new_sk2.as_bytes(),
-        &up_export,
-        &root_key,
-        legacy_uid.as_bytes(),
-        1,
-    )
-    .unwrap();
-    let (leg_ls, leg_fin) = rig.reauth(&client, legacy_email, &PASSWORD).await;
-    let upgraded = rig
-        .authed(
-            &client,
-            &legacy_session,
-            "PUT",
-            "/kem/v1/account/password",
-            Some(json!({
-                "loginState": leg_ls,
-                "finalization": leg_fin,
-                "upload": b64(&up_record),
-                "kdf": default_kdf_json(&new_salt),
-                "wrappedRootKey": b64(&up_wrapped),
-                "ticket": csj["ticket"],
-                "secretKeyVersion": 2,
-                "authProtocolVersion": 2,
-            })),
-        )
-        .await;
-    assert_eq!(upgraded.status, StatusCode::OK, "{:?}", upgraded.json());
-    let upgraded_session = Session::from_tokens(&upgraded.json()["tokens"]);
-
-    // Verify profile reflects authProtocolVersion = 2, secretKeyVersion = 2, and unchanged key_version = 1!
-    let up_prof = rig
-        .authed(
-            &client,
-            &upgraded_session,
-            "GET",
-            "/kem/v1/account/profile",
-            None,
-        )
-        .await
-        .json();
-    assert_eq!(up_prof["authProtocolVersion"], 2);
-    assert_eq!(up_prof["secretKeyVersion"], 2);
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        rig.app.store.user(legacy_uid).unwrap().key_version,
-        1,
-        "root key / vault items did not need re-encryption"
+        refused.json()["type"],
+        "urn:kemlock:problem:opaque2-not-offered"
     );
 
     // 8. Rotate epoch (1 -> 2): existing `opaque2` user logs in on epoch 1, is not told to re-key,

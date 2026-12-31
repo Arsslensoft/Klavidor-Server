@@ -73,6 +73,7 @@ const LABELS: Record<string, MessageId> = {
   security_encryption: 'admin.settings.key.security_encryption',
   space_chain_external_changes: 'admin.settings.key.space_chain_external_changes',
   allow_web_vault: 'admin.settings.key.allow_web_vault',
+  strong_sign_in: 'admin.settings.key.strong_sign_in',
   federation_promotion: 'admin.settings.key.federation_promotion',
   breach_lookup_enabled: 'admin.settings.key.breach_lookup_enabled',
   hibp_api_key: 'admin.settings.key.hibp_api_key',
@@ -95,6 +96,11 @@ const CHOICE_LABELS: Record<string, Record<string, MessageId>> = {
   space_chain_external_changes: {
     queue: 'admin.settings.choice.space_chain_external_changes.queue',
     refuse: 'admin.settings.choice.space_chain_external_changes.refuse',
+  },
+  strong_sign_in: {
+    off: 'admin.settings.choice.strong_sign_in.off',
+    'new-accounts': 'admin.settings.choice.strong_sign_in.new-accounts',
+    everyone: 'admin.settings.choice.strong_sign_in.everyone',
   },
   max_session_days: {
     '0': 'admin.settings.choice.max_session_days.0',
@@ -133,6 +139,7 @@ const BOX_HINTS: Record<string, MessageId> = {
   user_send_count_limit: 'admin.settings.hint.user_send_count_limit',
   storage_free_floor_mib: 'admin.settings.hint.storage_free_floor_mib',
   max_session_days: 'admin.settings.hint.max_session_days',
+  strong_sign_in: 'admin.settings.hint.strong_sign_in',
 };
 
 /** An example of what goes in a box. */

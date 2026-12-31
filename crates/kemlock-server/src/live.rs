@@ -22,7 +22,7 @@ use kemlock_api_kem::Limits;
 use kemlock_app::admin::settings::{
     DEFINITIONS, Kind, SettingView, Source, misread_bool, validate,
 };
-use kemlock_app::admin::{AdminError, EnvSettings, Live, Settings, SettingsRepo};
+use kemlock_app::admin::{AdminError, EnvSettings, Live, Settings, SettingsRepo, StrongSignIn};
 use kemlock_app::notices::BoxFuture;
 use kemlock_app::ports::SecretSeal;
 use kemlock_app::quota::StorageLimits;
@@ -310,6 +310,8 @@ pub struct Snapshot {
     pub max_session_days: u32,
     /// Klavidor Agent Access feature flag (`KEMLOCK_AGENT_ACCESS_1`, default `false`).
     pub agent_access_1: bool,
+    /// `strong_sign_in`: who gets the stronger password sign-in.
+    pub strong_sign_in: StrongSignIn,
 }
 
 fn flag(view: &SettingView) -> bool {
@@ -459,6 +461,7 @@ impl Snapshot {
             allow_web_vault: flag(view("allow_web_vault")?),
             max_session_days: text("max_session_days")?.parse().unwrap_or(0),
             agent_access_1: flag(view("agent_access_1")?),
+            strong_sign_in: StrongSignIn::parse(&text("strong_sign_in")?),
         })
     }
 }
@@ -610,6 +613,7 @@ pub fn apply(snapshot: &Snapshot, live: &Live, limits: &Limits, mailer: &SwitchM
     live.set_allow_web_vault(snapshot.allow_web_vault);
     live.set_max_session_days(snapshot.max_session_days);
     live.set_agent_access_1(snapshot.agent_access_1);
+    live.set_strong_sign_in(snapshot.strong_sign_in);
     mailer.follow(snapshot);
 }
 

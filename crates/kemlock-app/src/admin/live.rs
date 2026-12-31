@@ -11,7 +11,7 @@ use super::invites::InviteGate;
 use crate::quota::StorageLimits;
 use kemlock_domain::Email;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 /// What a quota holds when there is none: no number of bytes is that many.
@@ -21,6 +21,47 @@ fn quota(value: &AtomicU64) -> Option<u64> {
     match value.load(Ordering::Relaxed) {
         NO_QUOTA => None,
         bytes => Some(bytes),
+    }
+}
+
+/// The setting `strong_sign_in`: who gets the stronger password sign-in (`opaque2`,
+/// docs/opaque2-pq-spec.md 4.12). It says nothing about accounts that have it already: they keep
+/// signing in, changing their password and moving epochs under every value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrongSignIn {
+    /// Nobody new.
+    #[default]
+    Off,
+    /// Accounts made from now on may have it.
+    NewAccounts,
+    /// New accounts, and existing ones move to it when they sign in.
+    Everyone,
+}
+
+impl StrongSignIn {
+    /// The setting's value; anything it doesn't name is [`StrongSignIn::Off`].
+    pub fn parse(value: &str) -> StrongSignIn {
+        match value.trim() {
+            "new-accounts" => StrongSignIn::NewAccounts,
+            "everyone" => StrongSignIn::Everyone,
+            _ => StrongSignIn::Off,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            StrongSignIn::Off => 0,
+            StrongSignIn::NewAccounts => 1,
+            StrongSignIn::Everyone => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> StrongSignIn {
+        match code {
+            1 => StrongSignIn::NewAccounts,
+            2 => StrongSignIn::Everyone,
+            _ => StrongSignIn::Off,
+        }
     }
 }
 
@@ -53,9 +94,8 @@ struct Shared {
     password_limit: AtomicU32,
     /// Post-breach resilience policy toggles (`resilience-spec.md`, Pillars 2 & 4).
     require_2skd: AtomicBool,
-    /// Whether accounts may be made, or moved, to `opaque2`. No client signs in with it, so the
-    /// server leaves it off; tests of the protocol turn it on.
-    allow_opaque2: AtomicBool,
+    /// [`StrongSignIn`], as its code.
+    strong_sign_in: AtomicU8,
     allow_web_vault: AtomicBool,
     /// `KEMLOCK_AGENT_ACCESS_1`: whether `/kem/v1/agents/*` is enabled on this server (default false).
     agent_access_1: AtomicBool,
@@ -108,7 +148,7 @@ impl Live {
             storage_low: AtomicBool::new(false),
             password_limit: AtomicU32::new(10),
             require_2skd: AtomicBool::new(false),
-            allow_opaque2: AtomicBool::new(false),
+            strong_sign_in: AtomicU8::new(StrongSignIn::Off.code()),
             allow_web_vault: AtomicBool::new(true),
             agent_access_1: AtomicBool::new(false),
             max_session_days: AtomicU32::new(0),
@@ -124,12 +164,12 @@ impl Live {
         self.0.require_2skd.store(require, Ordering::Relaxed);
     }
 
-    pub fn allow_opaque2(&self) -> bool {
-        self.0.allow_opaque2.load(Ordering::Relaxed)
+    pub fn strong_sign_in(&self) -> StrongSignIn {
+        StrongSignIn::from_code(self.0.strong_sign_in.load(Ordering::Relaxed))
     }
 
-    pub fn set_allow_opaque2(&self, allow: bool) {
-        self.0.allow_opaque2.store(allow, Ordering::Relaxed);
+    pub fn set_strong_sign_in(&self, value: StrongSignIn) {
+        self.0.strong_sign_in.store(value.code(), Ordering::Relaxed);
     }
 
     pub fn allow_web_vault(&self) -> bool {

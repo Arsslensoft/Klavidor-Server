@@ -22,6 +22,7 @@ use crate::state::{Api, Crypto, Store};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use kemlock_app::admin::StrongSignIn;
 use kemlock_app::notices::{Notice, RecoveryCodeShownNotice};
 use kemlock_app::ports::{Clock, TokenSigner, TwoFactorMethod, TwoFactorRepo, UserRepo};
 use kemlock_app::sign_in::credential_id;
@@ -460,7 +461,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<Json<Opaque2RegisterStartResponse>, Problem> {
-        if !api.live.allow_opaque2() {
+        if api.live.strong_sign_in() == StrongSignIn::Off {
             return Err(opaque2_not_offered());
         }
         guard(&api.limits.register, &ip_key(ip), api.now())?;
@@ -499,7 +500,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<(StatusCode, Json<RegisterFinishResponse>), Problem> {
-        if !api.live.allow_opaque2() {
+        if api.live.strong_sign_in() == StrongSignIn::Off {
             return Err(opaque2_not_offered());
         }
         guard(
