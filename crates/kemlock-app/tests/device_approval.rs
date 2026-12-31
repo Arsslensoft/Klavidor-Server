@@ -7,7 +7,7 @@ use fakes::*;
 use kemlock_app::devices::{
     Answer, ApprovalRepo, ApprovalRequestInput, NOTICES_PER_HOUR, Poll, phrase_for,
 };
-use kemlock_app::ports::{Clock, TokenSigner};
+use kemlock_app::ports::{Clock, TokenSigner, UserRepo};
 use kemlock_app::{Actor, AppError, DeviceInfo, SignedIn};
 use kemlock_domain::unlock::{
     ApprovalState, HARD_HOURLY_REQUEST_LIMIT, HOURLY_REQUEST_LIMIT, KX1_PUBLIC_KEY_LEN,
@@ -426,7 +426,7 @@ async fn expired_and_answered_requests_are_not_listed() {
         .await
         .expect("accepted");
     answer_approval(&world)
-        .execute(&open, world.env.now(), answered.id, Answer::Deny)
+        .execute(&open, world.env.now(), world.store.stamp_of(open.user), answered.id, Answer::Deny)
         .await
         .expect("denies");
 
@@ -456,6 +456,7 @@ async fn approving_relays_the_sealed_key_to_the_new_device() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -488,7 +489,7 @@ async fn a_denial_sends_no_key() {
         .expect("accepted");
 
     answer_approval(&world)
-        .execute(&open, world.env.now(), requested.id, Answer::Deny)
+        .execute(&open, world.env.now(), world.store.stamp_of(open.user), requested.id, Answer::Deny)
         .await
         .expect("denies");
 
@@ -514,13 +515,14 @@ async fn a_request_takes_one_answer() {
     let answer = answer_approval(&world);
 
     answer
-        .execute(&open, world.env.now(), requested.id, Answer::Deny)
+        .execute(&open, world.env.now(), world.store.stamp_of(open.user), requested.id, Answer::Deny)
         .await
         .expect("denies");
     let again = answer
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -552,6 +554,7 @@ async fn only_the_accounts_own_devices_can_answer() {
         .execute(
             &actor(stranger),
             world.env.now(),
+            world.store.stamp_of(stranger),
             requested.id,
             Answer::Deny,
         )
@@ -581,6 +584,7 @@ async fn a_box_of_the_wrong_size_or_an_expired_request_is_refused() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: vec![1; 40],
@@ -594,6 +598,7 @@ async fn a_box_of_the_wrong_size_or_an_expired_request_is_refused() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -622,6 +627,7 @@ async fn only_the_requesting_key_can_read_the_answer() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -652,6 +658,7 @@ async fn an_approval_not_used_in_time_expires() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -725,6 +732,7 @@ async fn an_approved_device_inherits_its_approvers_auth_time() {
         .execute(
             &open,
             approver_auth_time,
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -785,6 +793,7 @@ async fn a_fresh_approvers_auth_time_carries_into_the_approved_device() {
         .execute(
             &open,
             approver_auth_time,
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -820,6 +829,7 @@ async fn a_pre_migration_approval_without_approver_auth_time_is_never_fresh() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: sealed_box(),
@@ -859,4 +869,43 @@ async fn a_pre_migration_approval_without_approver_auth_time_is_never_fresh() {
         .verify(&refreshed.access_token, world.env.now())
         .expect("valid refreshed token");
     assert_eq!(refreshed_claims.auth_time, OffsetDateTime::UNIX_EPOCH);
+}
+
+#[tokio::test]
+async fn an_approval_is_refused_when_the_session_ended_before_it_was_saved() {
+    let (world, user, open) = account().await;
+    let notices = FakeNotices::default();
+    let requested = request_approval(&world, &notices)
+        .execute(input(EMAIL, public_key(7)))
+        .await
+        .expect("accepted");
+    // The session was checked, then a password change or a rotation replaced the stamp.
+    let held = world.store.stamp_of(user);
+    world
+        .store
+        .set_security_stamp(user, uuid::Uuid::new_v4(), world.env.now())
+        .await
+        .expect("a new stamp");
+
+    let refused = answer_approval(&world)
+        .execute(
+            &open,
+            world.env.now(),
+            held,
+            requested.id,
+            Answer::Approve {
+                sealed_key: sealed_box(),
+            },
+        )
+        .await;
+
+    assert_eq!(refused, Err(AppError::Unauthorized));
+    assert_eq!(
+        world
+            .store
+            .auth_request(requested.id)
+            .expect("stored")
+            .state,
+        ApprovalState::Pending
+    );
 }

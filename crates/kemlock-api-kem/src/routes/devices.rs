@@ -570,7 +570,13 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         let approver_auth_time = OffsetDateTime::from_unix_timestamp(authed.auth_time)
             .unwrap_or(OffsetDateTime::UNIX_EPOCH);
         api.answer_approval()
-            .execute(&authed.actor, approver_auth_time, id, answer)
+            .execute(
+                &authed.actor,
+                approver_auth_time,
+                authed.security_stamp,
+                id,
+                answer,
+            )
             .await?;
         Ok(StatusCode::NO_CONTENT)
     }
