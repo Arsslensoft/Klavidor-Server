@@ -1115,13 +1115,19 @@ comes from outside, such as a DPoP proof's key.
 ## Public-key bundle and fingerprint
 
 ```
-bundle      = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
-              ‖ kx1 public key (1600) ‖ sig1 public key (1984)
+bundle_v1   = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig1 public key (1984)        (3621 bytes)
+bundle_v2   = "kemlock/v2/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig2 public key (2624)        (4261 bytes)
 fingerprint = SHA-512("kemlock/v1/fingerprint" ‖ bundle)
 ```
 
-The bundle is signed with the account's own `sig1` key under context `"bundle"`. The server checks
-that signature, under the key the bundle itself carries, when an account registers its keys and
+The label and the length together say which signing suite the account is on: `sig1`, or `sig2`
+([sig2-pq-spec.md](./sig2-pq-spec.md)). Any other label or length is refused. Readers take both,
+so someone on `sig2` is shared with like anyone else.
+
+The bundle is signed with the account's own signing key, the one it carries, under context
+`"bundle"`. The server checks that signature, under the key the bundle itself carries, when an account registers its keys and
 when a device enrols them, and refuses a bundle whose signature does not verify (invalid), so no
 client is ever given a bundle that does not prove its own key. People compare
 the fingerprint as 12 groups of 5 digits: group `i` (0 to 11) is
