@@ -46,6 +46,10 @@ pub enum AppError {
     /// not be so a moment later. Nothing is known, and the same ask can be made again.
     #[error("a write to the account's keys is still running")]
     AccountBusy,
+    /// The account changed while its sign-in was being moved, so nothing was written. It works as
+    /// before, and its next sign-in may offer the move again.
+    #[error("the account changed")]
+    AccountChanged,
     /// Browser web-vault sessions (`KemlockWeb`) are disabled for this server or account.
     #[error("web vault access is disabled")]
     WebVaultDisabled,

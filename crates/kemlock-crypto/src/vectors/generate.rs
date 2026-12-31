@@ -24,7 +24,7 @@ use crate::{
         self, context::BUNDLE, context::CONFIRM, context::ITEM_WRITE, context::KEY_BOX,
         context::MANIFEST,
     },
-    sig2,
+    sig2, sign_in,
     sk1::ClientSecretKey,
     sk2::ClientSecretKeyV2,
 };
@@ -86,6 +86,7 @@ pub(crate) fn all() -> Result<Vec<(&'static str, Value)>, Error> {
         ("secret-key-copy", secret_key_copy_doc()?),
         ("send-v2", send_v2_doc()?),
         ("device-proof", device_proof_doc()?),
+        ("sign-in", sign_in_doc()?),
     ])
 }
 
@@ -2808,6 +2809,51 @@ fn device_proof_doc() -> Result<Value, Error> {
              (4627), deterministic here. `proof` is text, hashed as sent; key_hash = \
              SHA3-256(public_key).",
             cases,
+        ))
+    })
+}
+
+fn sign_in_doc() -> Result<Value, Error> {
+    seeded("sign-in", || {
+        let session_key: [u8; 64] = rnd()?;
+        // An RFC 7638 thumbprint is the base64url of 32 bytes: 43 ASCII characters.
+        let jkt = b64url(&rnd::<32>()?);
+        let identity_seed: [u8; 64] = rnd()?;
+        let identity = sig2::public_key_in::<G>(&sig2::SigningKey::from_bytes(&identity_seed))?;
+        let epoch = 3u32;
+        let key_version = 2u32;
+        // Stand-ins of the right lengths: the MAC is over the bytes, whatever they hold.
+        let upload: [u8; opaque2::RECORD_LEN] = rnd()?;
+        let wrapped_root_key: [u8; 92] = rnd()?;
+        let move_key = sign_in::move_key_in::<G>(&session_key);
+
+        let case = json!({
+            "name": "session-key-values",
+            "session_key": hx(&session_key),
+            "jkt": jkt,
+            "device_mac": hx(&sign_in::device_mac_in::<G>(&session_key, &jkt)),
+            "identity_public_key": hx(identity.as_bytes()),
+            "identity_mac_opaque1": hx(&sign_in::identity_mac_in::<G>(1, &session_key, identity.as_bytes())?),
+            "identity_mac_opaque2": hx(&sign_in::identity_mac_in::<G>(2, &session_key, identity.as_bytes())?),
+            "move_key": hx(move_key.as_slice()),
+            "epoch": epoch,
+            "key_version": key_version,
+            "upload": hx(&upload),
+            "wrapped_root_key": hx(&wrapped_root_key),
+            "record_mac": hx(&sign_in::record_mac_in::<G>(
+                &move_key, epoch, key_version, &upload, &wrapped_root_key,
+            )?),
+        });
+        Ok(document(
+            "sign-in",
+            "What both sides make from a password sign-in's session key, each HMAC-SHA512: \
+             device_mac = HMAC(session_key, \"kemlock/v2/sign-in/device\" || jkt); identity_mac = \
+             HMAC(session_key, \"kemlock/v2/opaque1/identity\" or \"kemlock/v2/opaque2/identity\" || \
+             identity_public_key); move_key = HMAC(session_key, \"kemlock/v2/account-move/key\"); \
+             record_mac = HMAC(move_key, \"kemlock/v2/account-move/record\" || u32be(epoch) || \
+             u32be(key_version) || u32be(len(upload)) || upload || u32be(len(wrapped_root_key)) || \
+             wrapped_root_key). jkt is text; everything else is hex.",
+            vec![case],
         ))
     })
 }

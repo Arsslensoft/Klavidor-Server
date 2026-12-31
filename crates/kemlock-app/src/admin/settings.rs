@@ -391,6 +391,16 @@ pub const DEFINITIONS: &[Definition] = &[
         default: "true",
         env: "KEMLOCK_ALLOW_WEB_VAULT",
     },
+    // Who gets the stronger password sign-in (docs/opaque2-pq-spec.md 4.12): nobody new (the
+    // default), new accounts, or everyone, whose accounts move to it when they sign in. An account
+    // that has it keeps it whatever this says.
+    Definition {
+        key: "strong_sign_in",
+        group: "security",
+        kind: Kind::Choice(&["off", "new-accounts", "everyone"]),
+        default: "off",
+        env: "KEMLOCK_STRONG_SIGN_IN",
+    },
     // Klavidor Agent Access (`agent-access-1`): off by default; opt-in per account.
     Definition {
         key: "agent_access_1",

@@ -85,6 +85,8 @@ impl ProfileRepo for FakeProfile {
             .expect("the lock")
             .changes
             .insert(change.user, change.clone());
+        self.store
+            .note_change_of_address(change.user, Some(change.expires_at));
         Ok(())
     }
 
@@ -113,6 +115,7 @@ impl ProfileRepo for FakeProfile {
 
     async fn remove_email_change(&self, user: UserId) -> Result<(), StoreError> {
         self.inner.lock().expect("the lock").changes.remove(&user);
+        self.store.note_change_of_address(user, None);
         Ok(())
     }
 
@@ -126,6 +129,7 @@ impl ProfileRepo for FakeProfile {
             .expect("the lock")
             .changes
             .remove(&before.id);
+        self.store.note_change_of_address(before.id, None);
         Ok(true)
     }
 
@@ -151,6 +155,7 @@ impl ProfileRepo for FakeProfile {
             .expect("the lock")
             .changes
             .remove(&before.id);
+        self.store.note_change_of_address(before.id, None);
         Ok(true)
     }
 
@@ -174,6 +179,7 @@ impl ProfileRepo for FakeProfile {
             .expect("the lock")
             .changes
             .remove(&before.id);
+        self.store.note_change_of_address(before.id, None);
         Ok(true)
     }
 
@@ -223,6 +229,7 @@ impl ProfileRepo for FakeProfile {
         self.store.set_resilience(before.id, updated_res).await?;
         let mut inner = self.inner.lock().expect("the lock");
         inner.changes.remove(&change.user);
+        self.store.note_change_of_address(change.user, None);
         // The grants the account is the contact of, and the invitations still waiting at the old
         // address, follow the address, unless the grantor has a grant to the new one already.
         let moving: Vec<usize> = inner

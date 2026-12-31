@@ -5,6 +5,8 @@
 //! message. The same trick carries the account between the password and a second step (purpose
 //! `"two-factor-challenge"`), bound to the DPoP key that passed the password.
 
+use crate::account_move::AccountMoveRepo;
+use crate::admin::StrongSignIn;
 use crate::error::AppError;
 use crate::platform::Platform;
 use crate::ports::{
@@ -13,14 +15,17 @@ use crate::ports::{
 };
 use crate::privacy::ensure_not_pending;
 use crate::sealed::{
-    Challenge, LoginState, NO_ACCOUNT_MARK, PURPOSE_CHALLENGE, PURPOSE_LOGIN, PURPOSE_LOGIN_V2,
-    PURPOSE_TOTP, account_mark, open_bound, seal_bound,
+    BothPart, BothState, Challenge, LoginState, Mover, NO_ACCOUNT_MARK, PURPOSE_CHALLENGE,
+    PURPOSE_LOGIN, PURPOSE_LOGIN_V2, PURPOSE_SIGN_IN_BOTH, PURPOSE_TOTP, account_mark, open_bound,
+    seal_bound,
 };
 use crate::session::{DeviceInfo, Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
 use crate::two_step::StepFilter;
-use kemlock_domain::{Device, DeviceKind, Email, User, UserId};
+use kemlock_crypto::sign_in as session;
+use kemlock_domain::{Device, DeviceKind, Email, User, UserId, UserResilience};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 #[derive(Debug)]
 /// `sso` is the Require SSO check: an account that a space requires to use single sign-on gets no
@@ -89,6 +94,75 @@ pub struct SecondStepInput {
     pub jkt: String,
 }
 
+/// The most epochs a sign-in with either protocol answers for; a server with more offers the
+/// newest ones (docs/opaque2-pq-spec.md 4.3).
+pub const MAX_OFFERED_EPOCHS: usize = 8;
+
+/// The first message of a sign-in with either protocol.
+#[derive(Clone, Debug)]
+pub struct StartBothInput {
+    pub email: String,
+    /// `opaque1`'s `CredentialRequest`, from a device that may still use it.
+    pub opaque1: Option<Vec<u8>>,
+    /// One `opaque2` login request (3,296 bytes) for each offered epoch, with its epoch.
+    pub attempts: Vec<(u32, Vec<u8>)>,
+    /// The thumbprint of the DPoP key that signed this request.
+    pub jkt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedBoth {
+    /// `opaque1`'s `CredentialResponse`, present when the request was.
+    pub opaque1: Option<Vec<u8>>,
+    /// The `opaque2` login responses with their epochs, in the order asked.
+    pub answers: Vec<(u32, Vec<u8>)>,
+    pub login_state: Vec<u8>,
+}
+
+/// The last message of a sign-in with either protocol.
+#[derive(Clone, Debug)]
+pub struct FinishBothInput {
+    pub email: String,
+    pub login_state: Vec<u8>,
+    /// The protocol of the exchange that finished, 1 or 2.
+    pub protocol: u8,
+    /// Its epoch, present exactly for protocol 2.
+    pub epoch: Option<u32>,
+    pub finalization: Vec<u8>,
+    /// HMAC of the DPoP key's thumbprint under the session key, so that nobody between the device
+    /// and the server can finish for a key of their own.
+    pub device_mac: Vec<u8>,
+    pub device: DeviceInfo,
+    pub jkt: String,
+    /// The setting `strong_sign_in`: with `everyone`, this sign-in may earn an `opaque1` account a
+    /// move.
+    pub strong_sign_in: StrongSignIn,
+}
+
+/// The server's identity key and its MAC under the session key: only a server that holds the
+/// account's record can make it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityProof {
+    pub public_key: Vec<u8>,
+    pub mac: [u8; session::MAC_LEN],
+}
+
+/// What a password sign-in that proves the server answers.
+#[derive(Debug)]
+pub struct Finished {
+    pub signed_in: SignedIn,
+    pub identity: IdentityProof,
+    /// The sealed grant of a move ([`SignIn::move_start`]), only with tokens and only from a
+    /// sign-in with either protocol.
+    pub move_grant: Option<Vec<u8>>,
+}
+
+/// The account a sign-in's start is for, if the address has one.
+struct Found {
+    user: Option<User>,
+    resilience: UserResilience,
+}
+
 /// The credential identifier OPAQUE binds: the email, trimmed and lower-cased.
 pub fn credential_id(email: &str) -> String {
     email.trim().to_lowercase()
@@ -100,7 +174,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 impl<U, D, T, F, P, S, O, K, E, V, M> SignIn<U, D, T, F, P, S, O, K, E, V, M>
 where
-    U: UserRepo,
+    U: UserRepo + AccountMoveRepo,
     D: DeviceRepo,
     T: TokenRepo,
     F: TwoFactorRepo,
@@ -112,31 +186,60 @@ where
     V: EventLog,
     M: MembershipFacts,
 {
+    /// What a sign-in's start reads of the account of `email`: the same reads for every address,
+    /// one with no account included.
+    async fn find(&self, email: &str) -> Result<Found, AppError> {
+        let user = match Email::parse(email) {
+            Ok(email) => self.users.by_email(&email).await?,
+            Err(_) => None,
+        };
+        let id = user.as_ref().map_or(UserId(Uuid::nil()), |user| user.id);
+        let resilience = self.users.resilience(id).await?;
+        Ok(Found { user, resilience })
+    }
+
+    /// The account's password record, as `(protocol, epoch, record)`, when a sign-in can use it:
+    /// its epoch is one of `epochs` and the record reads. Anything else is answered with the
+    /// stand-in, as an unknown address is, and said in the log.
+    fn usable<'a>(&self, found: &'a Found, epochs: &[u32]) -> Option<(u8, u32, &'a [u8])> {
+        let user = found.user.as_ref()?;
+        let record = user.opaque_record.as_deref()?;
+        let protocol = if found.resilience.auth_protocol_version == 2 {
+            2
+        } else {
+            1
+        };
+        let epoch = found.resilience.opaque_epoch;
+        if !epochs.contains(&epoch) {
+            tracing::warn!(user = %user.id, epoch, "an account's sign-in keys are not offered");
+            return None;
+        }
+        let read = if protocol == 2 {
+            self.auth.opaque2_registration_record(record)
+        } else {
+            self.auth.registration_record(record)
+        };
+        if read.is_err() {
+            tracing::warn!(user = %user.id, "an account's password record can't be read");
+            return None;
+        }
+        Some((protocol, epoch, record))
+    }
+
     /// OPAQUE login, first message. An unknown email gets a response that looks real.
     pub async fn start(&self, input: OpaqueStartInput) -> Result<OpaqueStarted, AppError> {
         if input.email.len() > Email::MAX_LEN * 2 {
             return Err(AppError::Invalid("the email is too long"));
         }
         let credential = credential_id(&input.email);
-        let user = match Email::parse(&input.email) {
-            Ok(email) => self.users.by_email(&email).await?,
-            Err(_) => None,
+        let found = self.find(&input.email).await?;
+        // An `opaque2` account can't sign in here: like every account with no record to use, it
+        // gets the stand-in under the active epoch, so nothing about it shows before the finish.
+        let (epoch, record) = match self.usable(&found, &self.auth.live_epochs()) {
+            Some((1, epoch, record)) => (epoch, Some(record)),
+            _ => (self.auth.active_epoch(), None),
         };
-        let (record, epoch) = match &user {
-            Some(u) => {
-                let res = self.users.resilience(u.id).await?;
-                // Anti-downgrade: an `opaque2` account cannot sign in over `opaque1`; evaluate the
-                // dummy path (`record = None`) so no account or protocol state leaks before finish.
-                let rec = if res.auth_protocol_version == 1 {
-                    u.opaque_record.as_deref()
-                } else {
-                    None
-                };
-                (rec, res.opaque_epoch)
-            }
-            None => (None, self.auth.active_epoch()),
-        };
-        let account = user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
+        let account = found.user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
         let (state, response) =
             self.auth
                 .login_start_at(epoch, credential.as_bytes(), record, &input.request)?;
@@ -166,32 +269,25 @@ where
             return Err(AppError::Invalid("the email is too long"));
         }
         let credential = credential_id(&input.email);
-        let req_epoch = input
+        let asked = input
             .request
             .get(..4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
             .unwrap_or(0);
-        let fallback_epoch = if req_epoch > 0 && self.auth.opaque2_has_epoch(req_epoch) {
-            req_epoch
+        let live = self.auth.live_epochs();
+        let epoch = if live.contains(&asked) {
+            asked
         } else {
             self.auth.active_epoch()
         };
-        let user = match Email::parse(&input.email) {
-            Ok(email) => self.users.by_email(&email).await?,
-            Err(_) => None,
+        let found = self.find(&input.email).await?;
+        // The record is used only under its own epoch: asked under another, the account is
+        // answered as an unknown address is.
+        let record = match self.usable(&found, &live) {
+            Some((2, held, record)) if held == epoch => Some(record),
+            _ => None,
         };
-        let (record, epoch) = match &user {
-            Some(u) => {
-                let res = self.users.resilience(u.id).await?;
-                if res.auth_protocol_version == 2 {
-                    (u.opaque_record.as_deref(), res.opaque_epoch)
-                } else {
-                    (None, fallback_epoch)
-                }
-            }
-            None => (None, fallback_epoch),
-        };
-        let account = user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
+        let account = found.user.as_ref().map_or(NO_ACCOUNT_MARK, account_mark);
         let (state, response) = self.auth.opaque2_login_start_at(
             epoch,
             credential.as_bytes(),
@@ -222,9 +318,39 @@ where
         self.finish_protocol(input, 1).await
     }
 
-    /// `opaque2` PQ login, last message (`POST /kem/v2/auth/login/finish`).
-    pub async fn finish_v2(&self, input: OpaqueFinishInput) -> Result<SignedIn, AppError> {
-        self.finish_protocol(input, 2).await
+    /// `opaque2` PQ login, last message (`POST /kem/v2/auth/login/finish`). `device_mac` binds it to
+    /// the DPoP key, and the answer proves the server.
+    pub async fn finish_v2(
+        &self,
+        input: OpaqueFinishInput,
+        device_mac: &[u8],
+    ) -> Result<Finished, AppError> {
+        let state = self.open_login_state_with(&input.login_state, PURPOSE_LOGIN_V2)?;
+        if !constant_time_eq(&state.credential_id, &credential_id(&input.email)) {
+            return Err(AppError::Invalid(
+                "the login state belongs to another email",
+            ));
+        }
+        if !constant_time_eq(&state.jkt, &input.jkt) {
+            return Err(AppError::Unauthorized);
+        }
+        let session_key = self
+            .auth
+            .opaque2_login_finish(&state.opaque, &input.finalization)
+            .map_err(|_| AppError::Unauthorized)?;
+        if !session::verify_device_mac(&session_key, &input.jkt, device_mac) {
+            return Err(AppError::Unauthorized);
+        }
+        let (user, resilience) = self.proven(&input.email, 2, None, &state.account).await?;
+        let identity = self.identity_proof(2, &session_key)?;
+        let signed_in = self
+            .after_password(user, resilience, input.device, input.jkt, None)
+            .await?;
+        Ok(Finished {
+            signed_in,
+            identity,
+            move_grant: None,
+        })
     }
 
     async fn finish_protocol(
@@ -232,12 +358,7 @@ where
         input: OpaqueFinishInput,
         protocol: u8,
     ) -> Result<SignedIn, AppError> {
-        let purpose = if protocol == 2 {
-            PURPOSE_LOGIN_V2
-        } else {
-            PURPOSE_LOGIN
-        };
-        let state = self.open_login_state_with(&input.login_state, purpose)?;
+        let state = self.open_login_state_with(&input.login_state, PURPOSE_LOGIN)?;
         if !constant_time_eq(&state.credential_id, &credential_id(&input.email)) {
             return Err(AppError::Invalid(
                 "the login state belongs to another email",
@@ -248,30 +369,223 @@ where
         if !constant_time_eq(&state.jkt, &input.jkt) {
             return Err(AppError::Unauthorized);
         }
-        if protocol == 2 {
-            self.auth
-                .opaque2_login_finish(&state.opaque, &input.finalization)
-                .map_err(|_| AppError::Unauthorized)?;
-        } else {
-            self.auth
-                .login_finish(&state.opaque, &input.finalization)
-                .map_err(|_| AppError::Unauthorized)?;
+        self.auth
+            .login_finish(&state.opaque, &input.finalization)
+            .map_err(|_| AppError::Unauthorized)?;
+        let (user, resilience) = self
+            .proven(&input.email, protocol, None, &state.account)
+            .await?;
+        self.after_password(user, resilience, input.device, input.jkt, None)
+            .await
+    }
+
+    /// The epochs a sign-in with either protocol answers for: the loaded ones, newest first, at
+    /// most [`MAX_OFFERED_EPOCHS`].
+    pub fn offered_epochs(&self) -> Vec<u32> {
+        let mut epochs = self.auth.live_epochs();
+        epochs.truncate(MAX_OFFERED_EPOCHS);
+        epochs
+    }
+
+    /// The first message of a sign-in with either protocol: every exchange asked for is answered,
+    /// and only the one that fits the account's record uses it. Every other one gets the stand-in,
+    /// so the answer has the same members, sizes and work for every address.
+    pub async fn start_both(&self, input: StartBothInput) -> Result<StartedBoth, AppError> {
+        if input.email.len() > Email::MAX_LEN * 2 {
+            return Err(AppError::Invalid("the email is too long"));
         }
-        let email = Email::parse(&input.email).map_err(|_| AppError::Unauthorized)?;
+        let credential = credential_id(&input.email);
+        let found = self.find(&input.email).await?;
+        let usable = self.usable(&found, &self.offered_epochs());
+        let account = match &found.user {
+            Some(user) if user.opaque_record.is_some() => account_mark(user),
+            _ => NO_ACCOUNT_MARK,
+        };
+        let mut parts = Vec::with_capacity(input.attempts.len() + 1);
+        let opaque1 = match &input.opaque1 {
+            Some(request) => {
+                // Every stand-in of `opaque1` is under the active epoch.
+                let (epoch, record) = match usable {
+                    Some((1, epoch, record)) => (epoch, Some(record)),
+                    _ => (self.auth.active_epoch(), None),
+                };
+                let (state, response) =
+                    self.auth
+                        .login_start_at(epoch, credential.as_bytes(), record, request)?;
+                parts.push(BothPart {
+                    protocol: 1,
+                    epoch: 0,
+                    state: Zeroizing::new(state),
+                });
+                Some(response)
+            }
+            None => None,
+        };
+        let mut answers = Vec::with_capacity(input.attempts.len());
+        for (epoch, request) in &input.attempts {
+            let record = match usable {
+                Some((2, held, record)) if held == *epoch => Some(record),
+                _ => None,
+            };
+            let (state, response) =
+                self.auth
+                    .opaque2_login_start_at(*epoch, credential.as_bytes(), record, request)?;
+            parts.push(BothPart {
+                protocol: 2,
+                epoch: *epoch,
+                state: Zeroizing::new(state),
+            });
+            answers.push((*epoch, response));
+        }
+        let expires_at =
+            (self.sessions.env.now() + self.sessions.config.challenge_ttl).unix_timestamp();
+        let login_state = self.seal.seal(
+            PURPOSE_SIGN_IN_BOTH,
+            &BothState {
+                expires_at,
+                credential_id: credential,
+                jkt: input.jkt,
+                account,
+                parts,
+            }
+            .encode(),
+        );
+        Ok(StartedBoth {
+            opaque1,
+            answers,
+            login_state,
+        })
+    }
+
+    /// Whether `sealed` is a genuine, unexpired state of [`SignIn::start_both`] for `email`.
+    pub fn check_both_state_for(&self, sealed: &[u8], email: &str) -> Result<(), AppError> {
+        self.open_both_state(sealed, email).map(|_| ())
+    }
+
+    /// Whether the state holds an exchange of `protocol` under `epoch`.
+    pub fn check_both_part(
+        &self,
+        sealed: &[u8],
+        email: &str,
+        protocol: u8,
+        epoch: Option<u32>,
+    ) -> Result<(), AppError> {
+        let state = self.open_both_state(sealed, email)?;
+        if state.part(protocol, epoch).is_none() {
+            return Err(AppError::Invalid(
+                "the sign-in did not ask for this protocol and epoch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The last message of a sign-in with either protocol. Nothing is issued, and nothing about
+    /// the account is said, before the finalization, the device's MAC and the account's protocol
+    /// have all passed: each failure is the one `Unauthorized`.
+    pub async fn finish_both(&self, input: FinishBothInput) -> Result<Finished, AppError> {
+        let state = self.open_both_state(&input.login_state, &input.email)?;
+        let part = state
+            .part(input.protocol, input.epoch)
+            .ok_or(AppError::Invalid(
+                "the sign-in did not ask for this protocol and epoch",
+            ))?;
+        if !constant_time_eq(&state.jkt, &input.jkt) {
+            return Err(AppError::Unauthorized);
+        }
+        let session_key = if input.protocol == 2 {
+            self.auth
+                .opaque2_login_finish(&part.state, &input.finalization)
+        } else {
+            self.auth.login_finish(&part.state, &input.finalization)
+        }
+        .map_err(|_| AppError::Unauthorized)?;
+        if !session::verify_device_mac(&session_key, &input.jkt, &input.device_mac) {
+            return Err(AppError::Unauthorized);
+        }
+        let (user, resilience) = self
+            .proven(&input.email, input.protocol, input.epoch, &state.account)
+            .await?;
+        let identity = self.identity_proof(input.protocol, &session_key)?;
+        // What a move of the account would need, kept in the challenge over a second step.
+        let id = user.id;
+        let mover = Mover {
+            move_key: session::move_key(&session_key),
+            account: account_mark(&user),
+        };
+        let signed_in = self
+            .after_password(
+                user,
+                resilience,
+                input.device,
+                input.jkt.clone(),
+                Some(mover.clone()),
+            )
+            .await?;
+        let move_grant = match &signed_in {
+            SignedIn::Tokens(_) => {
+                self.move_grant(id, &input.jkt, &mover, input.strong_sign_in)
+                    .await
+            }
+            SignedIn::SecondStep(_) => None,
+        };
+        Ok(Finished {
+            signed_in,
+            identity,
+            move_grant,
+        })
+    }
+
+    fn identity_proof(
+        &self,
+        protocol: u8,
+        session_key: &[u8; session::SESSION_KEY_LEN],
+    ) -> Result<IdentityProof, AppError> {
+        let missing = || AppError::Store("the server has no identity key".to_owned());
+        let public_key = self.auth.server_sig2_public().ok_or_else(missing)?;
+        let mac =
+            session::identity_mac(protocol, session_key, &public_key).map_err(|_| missing())?;
+        Ok(IdentityProof { public_key, mac })
+    }
+
+    /// The account of `email`, once its password proved right: it must still be on the protocol
+    /// (and for `opaque2`, when given, the epoch) that was proven, with the record and security
+    /// stamp the sign-in started against.
+    async fn proven(
+        &self,
+        email: &str,
+        protocol: u8,
+        epoch: Option<u32>,
+        account: &[u8; 32],
+    ) -> Result<(User, UserResilience), AppError> {
+        let email = Email::parse(email).map_err(|_| AppError::Unauthorized)?;
         let user = self
             .users
             .by_email(&email)
             .await?
             .ok_or(AppError::Unauthorized)?;
         let resilience = self.users.resilience(user.id).await?;
-        if resilience.auth_protocol_version.max(1) != protocol {
+        if resilience.auth_protocol_version.max(1) != protocol
+            || epoch.is_some_and(|epoch| resilience.opaque_epoch != epoch)
+        {
             return Err(AppError::Unauthorized);
         }
         // The password proved is the one the login was started with: it, or the account's
         // sessions, may have been replaced since.
-        if state.account != account_mark(&user) {
+        if *account != account_mark(&user) {
             return Err(AppError::Unauthorized);
         }
+        Ok((user, resilience))
+    }
+
+    /// What follows a proven password: the checks of the account, then tokens or a second step.
+    async fn after_password(
+        &self,
+        user: User,
+        resilience: UserResilience,
+        info: DeviceInfo,
+        jkt: String,
+        mover: Option<Mover>,
+    ) -> Result<SignedIn, AppError> {
         // Also only now: an account that is disabled says so to whoever holds its password, and
         // to nobody else.
         if self.users.account_disabled(user.id).await? {
@@ -285,7 +599,7 @@ where
         // Only now, with the password proved: the answer never tells a stranger which accounts
         // a space has locked to single sign-on.
         self.sso.check(&user, SignInMethod::Password).await?;
-        if input.device.kind == DeviceKind::KemlockWeb
+        if info.kind == DeviceKind::KemlockWeb
             && (!self.sessions.config.allow_web_vault || !resilience.allow_web_vault)
         {
             return Err(AppError::WebVaultDisabled);
@@ -301,19 +615,16 @@ where
             .filter(|t| t.enabled)
             .collect();
         if rows.is_empty() {
-            let device = self
-                .sessions
-                .register_device(user.id, &input.device, &input.jkt)
-                .await?;
+            let device = self.sessions.register_device(user.id, &info, &jkt).await?;
             return self
-                .complete(&user, device, &input.jkt)
+                .complete(&user, device, &jkt)
                 .await
                 .map(SignedIn::Tokens);
         }
 
         // The device is registered only after the second step, so a stolen password alone
         // leaves no trace on the account's device list.
-        let id = input.device.resolve(&self.sessions.env);
+        let id = info.resolve(&self.sessions.env);
         let methods = self.steps.methods(&self.seal, &rows);
         let ttl = self
             .steps
@@ -322,14 +633,15 @@ where
             expires_at: (self.sessions.env.now() + ttl).unix_timestamp(),
             user: user.id,
             device: id,
-            device_name: input.device.name,
-            device_kind: input.device.kind,
-            client_features: input.device.client_features,
-            jkt: input.jkt,
+            device_name: info.name,
+            device_kind: info.kind,
+            client_features: info.client_features,
+            jkt,
             stamp: user.security_stamp,
             via_sso: false,
             sso: None,
             approval: None,
+            mover,
         };
         Ok(SignedIn::SecondStep(SecondStep {
             challenge: self.seal.seal(PURPOSE_CHALLENGE, &challenge.encode()),
@@ -378,8 +690,10 @@ where
         Ok(())
     }
 
-    /// Returns `Some(active_epoch)` when `user` has an OPAQUE record registered under an older
-    /// OPRF epoch than the server's active epoch, prompting lazy client re-registration.
+    /// Returns `Some(active_epoch)` when `user` has an `opaque1` record registered under an older
+    /// OPRF epoch than the server's active epoch, prompting lazy client re-registration. An
+    /// `opaque2` account moves epochs another way, and an account whose change of address waits is
+    /// not asked: the write would cancel that change.
     pub async fn needed_opaque_rekey(&self, user: UserId) -> Result<Option<u32>, AppError> {
         let Some(account) = self.users.by_id(user).await? else {
             return Ok(None);
@@ -389,10 +703,16 @@ where
         }
         let resilience = self.users.resilience(user).await?;
         let active = self.auth.active_epoch();
-        Ok((resilience.opaque_epoch != active).then_some(active))
+        let stale = resilience.auth_protocol_version.max(1) == 1
+            && resilience.opaque_epoch != active
+            && !self
+                .users
+                .email_change_waits(user, self.sessions.env.now())
+                .await?;
+        Ok(stale.then_some(active))
     }
 
-    fn open_challenge(&self, challenge: &[u8]) -> Result<Challenge, AppError> {
+    pub(crate) fn open_challenge(&self, challenge: &[u8]) -> Result<Challenge, AppError> {
         let plain = self
             .seal
             .open(PURPOSE_CHALLENGE, challenge)
@@ -560,6 +880,24 @@ where
     fn open_login_state(&self, sealed: &[u8]) -> Result<LoginState, AppError> {
         self.open_login_state_with(sealed, PURPOSE_LOGIN)
             .or_else(|_| self.open_login_state_with(sealed, PURPOSE_LOGIN_V2))
+    }
+
+    fn open_both_state(&self, sealed: &[u8], email: &str) -> Result<BothState, AppError> {
+        let plain = self
+            .seal
+            .open(PURPOSE_SIGN_IN_BOTH, sealed)
+            .map_err(|_| AppError::Invalid("the login state is invalid"))?;
+        let state =
+            BothState::decode(&plain).ok_or(AppError::Invalid("the login state is invalid"))?;
+        if self.sessions.env.now().unix_timestamp() >= state.expires_at {
+            return Err(AppError::Invalid("the login has expired"));
+        }
+        if !constant_time_eq(&state.credential_id, &credential_id(email)) {
+            return Err(AppError::Invalid(
+                "the login state belongs to another email",
+            ));
+        }
+        Ok(state)
     }
 
     fn open_login_state_with(&self, sealed: &[u8], purpose: &str) -> Result<LoginState, AppError> {

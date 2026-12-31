@@ -46,6 +46,7 @@ Decisions table.
 | `sig1` | Signing keys: key bundles, manifests, member records | ML-DSA-65 + Ed25519, both must verify |
 | `aead1` | Every symmetric seal | AES-256-GCM |
 | `opaque1` | Password sign-in | OPAQUE-3DH, RFC 9807, configuration below |
+| `opaque2` | Password sign-in, off unless an admin turns it on | Three `kx1` encapsulations around the same ristretto255 OPRF ([opaque2-pq-spec.md](./opaque2-pq-spec.md)) |
 
 ### Crypto library
 
@@ -121,7 +122,9 @@ password.
   (`400`, slug `secret-key-required`). An older account keeps what it has, and may add one with
   `PUT /kem/v1/account/password` and `secretKeyVersion: 2`. Changes of password and of address
   keep the key the account has.
-- `authProtocolVersion` stays `1`: sign-in is `opaque1`, over the authentication secret below.
+- The authentication secret below is the password input of either sign-in protocol. New accounts have
+  `authProtocolVersion: 1` (`opaque1`) until the server offers `2` (`opaque2`); a Secret Key and its
+  version don't depend on it.
 - `secretKeyVersion: 1` names an older 16-byte key (`sk1`, `KL1-…`). Nothing new makes one; a
   client that holds one still signs in with it.
 
@@ -168,7 +171,9 @@ master key is the OPAQUE password and the wrap is the one above). It ignores
 made from the password alone for that account again: otherwise a server could ask for one and test
 guesses of the password against it. Prelogin answers every address alike (`secretKeyVersion: 0`,
 `authProtocolVersion: 1`, the active epoch); only a signed-in session is told the account's version
-(`GET /kem/v1/account/profile`).
+(`GET /kem/v1/account/profile`). Which protocol a client signs in with doesn't come from prelogin
+either: it asks for both at once, and a device that has used `opaque2` for the account no longer asks
+for `opaque1` ("Signing in with either protocol", below).
 
 #### The copy for the person's other devices
 
@@ -250,7 +255,11 @@ key. No item format changes.
 The routes need a session (`DPoP` and an access token); the one marked "no session" is opened from
 the mail client. Every change that writes also needs the password again, as erasing the account does:
 `loginState` and `finalization` are the last two messages of a fresh OPAQUE login
-(`POST /kem/v1/auth/opaque/start` first, with the same device key). A login state works once, a
+(`POST /kem/v1/auth/opaque/start` first, with the same device key; for an account on protocol 2,
+`POST /kem/v2/auth/login/start`, with the protocol and epoch of a profile fetched just before). The new
+record keeps the account's protocol: these changes never move an account to `opaque2`, and for one that
+is on it the record goes only to a server key the device has proof of
+([opaque2-pq-spec.md](./opaque2-pq-spec.md), 4.9). A login state works once, a
 wrong password counts against the account like a wrong sign-in. With a second step on, a fresh
 proof of it is asked beside the password, exactly as erasing the account asks it: `proof` is the code mailed by
 `POST /kem/v1/account/two-factor/proof`, a current code of the authenticator app, the recovery code,
@@ -3940,6 +3949,36 @@ RFC 9807's vectors and to the vectors in `test-vectors/opaque.json`.
 
 The server's OPAQUE setup (OPRF seed and server key pair) is sealed with `server.key`.
 
+## Signing in with either protocol
+
+The server has this; no released app uses it yet, and the setting that offers `opaque2`
+(`strong_sign_in`) is `off` by default. [opaque2-pq-spec.md](./opaque2-pq-spec.md), section 4, has the
+messages, the order of checks, the errors and what a device remembers. In short: one request carries an `opaque1` part
+and one `opaque2` part for each key epoch the server offers; the server answers all of them, with a
+stand-in where a part isn't the account's; the client finishes the one that opens. So neither prelogin
+nor the answer tells which protocol an account uses.
+
+With the 64-byte session key of the part that finished, both sides make HMAC-SHA512 values. Labels are
+ASCII, joined to the data without a length:
+
+| Value | Key | Input |
+| --- | --- | --- |
+| `deviceMac`, client to server | session key | `"kemlock/v2/sign-in/device" ‖ jkt` (43 ASCII bytes) |
+| `identity.mac`, server to client, `opaque2` | session key | `"kemlock/v2/opaque2/identity" ‖ sig2 public key` (2,624 bytes) |
+| `identity.mac`, server to client, `opaque1` | session key | `"kemlock/v2/opaque1/identity" ‖ sig2 public key` (2,624 bytes) |
+| move key, sent by neither | session key | `"kemlock/v2/account-move/key"` |
+| `recordMac`, client to server | move key | `"kemlock/v2/account-move/record" ‖ u32be(epoch) ‖ u32be(keyVersion) ‖ lp(upload) ‖ lp(wrappedRootKey)` |
+
+`deviceMac` ties the sign-in to the key the tokens are for: the server checks it before it issues tokens
+or a second-step challenge. `identity.mac` proves the server's long-term `sig2` key, which the device
+then remembers and holds the server to. `recordMac` ties the record an account moves to, to the password
+sign-in just before.
+
+A move to `opaque2`, or to a newer epoch of it, makes a new record and a new password wrap of the same
+root key, because the wrap key contains the export key. The master password, KDF salt, Secret Key and
+its version, key version and security stamp stay, and so does every other wrap. The client opens the new
+wrap through a trial sign-in before the server stores anything.
+
 ## Password-protected exports
 
 Klavidor writes a vault out as a password-protected JSON export in the file format Bitwarden uses
@@ -4714,7 +4753,10 @@ are sealed under the bare purpose; they open as before and are sealed again, bou
 used for a sign-in (the TOTP seed) or written again (the other methods and the recovery code). The
 server also keeps the state of a mailed code that confirms a change, a new address or a report's
 lookup sealed for its account. The short-lived states handed to a client (login states, challenges)
-keep a bare purpose: each carries its own expiry and the account it is for.
+keep a bare purpose: each carries its own expiry and the account it is for. The login state of the
+combined sign-in will have the purpose `"sign-in-both"`, and the three steps of a move
+`"account-move-grant"`, `"account-move-ticket"` and `"account-move"`
+([opaque2-pq-spec.md](./opaque2-pq-spec.md), 4.5 and 4.10), so none opens in another's place.
 
 The password records, wrapped vault keys and sealed copies of Secret Keys are kept sealed in their
 columns: `opaque_record`, `opaque2_record`, `wrapped_root_key` and `sealed_secret_key` of `users`,
@@ -4910,4 +4952,4 @@ web vault.
 its format version and a description, and `SHA256SUMS` lists them. The folder is CC0-1.0 so any
 client may copy it.
 
-Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key), `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give), `prf-wrap-v2.json` (the passkey wrap, version 2), `secret-key-copy.json` (the sealed copy of the Secret Key), `send-v2.json` (Sends with a password, format 2) and `device-proof.json` (the second device key's signatures, one per purpose); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).
+Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key), `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give), `prf-wrap-v2.json` (the passkey wrap, version 2), `secret-key-copy.json` (the sealed copy of the Secret Key), `send-v2.json` (Sends with a password, format 2), `sign-in.json` (what both sides make from a password sign-in's session key: `deviceMac`, the two `identity.mac`, the move key and `recordMac`) and `device-proof.json` (the second device key's signatures, one per purpose); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).

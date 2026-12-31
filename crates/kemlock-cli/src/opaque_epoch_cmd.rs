@@ -1,5 +1,6 @@
 //! `klavidor-cli opaque-epoch`: list, rotate, and purge versioned OPRF `ServerSetup` epochs.
 
+use kemlock_app::MAX_OFFERED_EPOCHS;
 use kemlock_app::ports::OpaqueEpochRepo;
 use kemlock_crypto::opaque::OpaqueServer;
 use kemlock_crypto::opaque2::Opaque2ServerSetup;
@@ -145,6 +146,12 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
             0
         }
         OpaqueEpochArgs::Rotate => {
+            // A sign-in asks about every epoch the server has loaded, and about 8 at most: a
+            // ninth would leave the accounts on the oldest one unable to sign in.
+            if rows.len() >= MAX_OFFERED_EPOCHS {
+                let oldest = rows.iter().map(|(m, _)| m.epoch).min().unwrap_or(1);
+                return refuse_ninth(store, oldest).await;
+            }
             let now = OffsetDateTime::now_utc();
             let next_epoch = rows.iter().map(|(m, _)| m.epoch).max().unwrap_or(0) + 1;
             for (meta, _) in &rows {
@@ -223,4 +230,35 @@ async fn exec(store: &SqlStore, seal: &ServerSeal, config: &Config, cmd: OpaqueE
             0
         }
     }
+}
+
+/// Says why `rotate` adds no epoch, naming the oldest one and the accounts still on it.
+async fn refuse_ninth(store: &SqlStore, oldest: u32) -> u8 {
+    let accounts = match store.emails_in_opaque_epoch(oldest).await {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            eprintln!("klavidor-cli: couldn't list the accounts in epoch {oldest}: {e}");
+            return 1;
+        }
+    };
+    eprintln!(
+        "klavidor-cli: the server has {MAX_OFFERED_EPOCHS} OPRF epochs, which is as many as a \
+         sign-in can use, so none is added. Epoch {oldest} is the oldest."
+    );
+    if accounts.is_empty() {
+        eprintln!(
+            "No account is on it: remove it with `klavidor-cli opaque-epoch purge {oldest} --yes`, \
+             then rotate again."
+        );
+    } else {
+        eprintln!("These accounts are still on it:");
+        for account in &accounts {
+            eprintln!("  {account}");
+        }
+        eprintln!(
+            "Each moves to a newer epoch when it signs in. Ask them to, or delete them, then run \
+             `klavidor-cli opaque-epoch purge {oldest} --yes` and rotate again."
+        );
+    }
+    1
 }

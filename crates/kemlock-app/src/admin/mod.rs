@@ -56,7 +56,7 @@ pub use custom_fields::{
 pub use error::AdminError;
 pub use events::{EventLogView, EventRetention};
 pub use invites::{AcceptInvite, InviteGate, InviteTicket};
-pub use live::Live;
+pub use live::{Live, StrongSignIn};
 pub use overview::{Overview, OverviewCounts};
 pub use passkey_step_up::{PasskeyStepUp, PasskeyStepUpChallenge, PasskeyStepper, StepUpKeys};
 pub use ports::{

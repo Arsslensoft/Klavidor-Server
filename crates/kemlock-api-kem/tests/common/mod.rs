@@ -13,10 +13,13 @@ use kemlock_api_kem::testing::{DpopSigner, ProofClaims};
 use kemlock_api_kem::{Api, ApiConfig, ApiSecrets, JwsTokenSigner, LiveHub, router};
 use kemlock_app::b64url;
 use kemlock_app::devices::pq_proof::Purpose;
-use kemlock_app::ports::{Clock, CryptoError, PasswordAuth, Random, SecretSeal, Totp, Zeroizing};
+use kemlock_app::ports::{
+    Clock, CryptoError, PasswordAuth, Random, SecretSeal, Totp, UserRepo, Zeroizing,
+};
 use kemlock_app::register::{BUNDLE_SIGNATURE_LEN, WRAPPED_ROOT_KEY_LEN};
 use kemlock_app::{AuthConfig, Hasher};
 use kemlock_crypto::device_proof as wire;
+use kemlock_crypto::{kx1, opaque2};
 use kemlock_domain::{DeviceId, UserId};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -76,6 +79,9 @@ impl PasswordAuth for TestCrypto {
     fn active_epoch(&self) -> u32 {
         self.password.active_epoch()
     }
+    fn live_epochs(&self) -> Vec<u32> {
+        self.password.live_epochs()
+    }
     fn registration_response(&self, id: &[u8], request: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.password.registration_response(id, request)
     }
@@ -107,7 +113,11 @@ impl PasswordAuth for TestCrypto {
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
         self.password.login_start_at(epoch, id, record, request)
     }
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         self.password.login_finish(state, finalization)
     }
     fn server_sig2_public(&self) -> Option<Vec<u8>> {
@@ -155,7 +165,7 @@ impl PasswordAuth for TestCrypto {
         &self,
         state: &[u8],
         client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         self.password.opaque2_login_finish(state, client_mac)
     }
 }
@@ -825,6 +835,75 @@ impl ItemKeys {
         .expect("the item opens");
         String::from_utf8(plaintext.to_vec()).expect("UTF-8")
     }
+}
+
+/// Puts the account of `email` on `opaque2` under `epoch`, as one made on it, with `secret` as its
+/// password input. Answers the record's export key.
+pub(crate) async fn on_opaque2(app: &App, email: &str, secret: &[u8], epoch: u32) -> Vec<u8> {
+    let public = opaque2_public(app, epoch);
+    let (state, request) =
+        opaque2::client_registration_start(secret, email.as_bytes(), epoch, &public)
+            .expect("registration start");
+    let response = app
+        .crypto
+        .opaque2_registration_response_at(epoch, email.as_bytes(), &request)
+        .expect("registration response");
+    let (record, export_key) =
+        opaque2::client_registration_finish(state, secret, &response).expect("registration finish");
+    let mut user = app.store.user_by_email(email).expect("the account");
+    let id = user.id;
+    user.opaque_record = Some(record);
+    app.store.put_user(user);
+    let mut resilience = UserRepo::resilience(&app.store, id)
+        .await
+        .expect("resilience");
+    resilience.auth_protocol_version = 2;
+    resilience.opaque_epoch = epoch;
+    app.store
+        .set_resilience(id, resilience)
+        .await
+        .expect("stored");
+    export_key.to_vec()
+}
+
+/// The server's `opaque2` public key of `epoch`.
+pub(crate) fn opaque2_public(app: &App, epoch: u32) -> kx1::PublicKey {
+    let (public, _, _) = app
+        .crypto
+        .opaque2_server_key(epoch)
+        .expect("the epoch's key");
+    kx1::PublicKey::from_bytes(&public).expect("a kx1 key")
+}
+
+/// The `loginState` and `finalization` of a password re-check by an `opaque2` account.
+pub(crate) async fn opaque2_reauth(
+    app: &App,
+    client: &Client,
+    email: &str,
+    secret: &[u8],
+    epoch: u32,
+) -> (String, String) {
+    let public = opaque2_public(app, epoch);
+    let (state, request) =
+        opaque2::client_login_start(secret, email.as_bytes(), epoch, &public).expect("login start");
+    let started = client
+        .post(
+            "/kem/v2/auth/login/start",
+            json!({"email": email, "request": b64(&request)}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (mac, _session_key, _export_key) =
+        opaque2::client_login_finish(state, secret, &response).expect("login finish");
+    (
+        started["loginState"]
+            .as_str()
+            .expect("loginState")
+            .to_owned(),
+        b64(&mac),
+    )
 }
 
 // The second device key (`docs/crypto.md`, "Device proofs"): a client's side of it.

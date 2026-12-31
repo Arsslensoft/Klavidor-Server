@@ -570,18 +570,26 @@ impl SqlStore {
         };
         // A new Secret Key comes with the password's new records.
         if let Some(records) = &request.new_records {
-            row.opaque_record = Set(Some(self.columns().seal(
-                Sealed::OpaqueRecord,
-                user.0,
-                records.opaque_record.clone(),
-            )?));
-            row.opaque2_record = Set(None);
+            let record = Some(records.opaque_record.clone());
+            let (v1, v2) = if records.auth_protocol_version == 2 {
+                (None, record)
+            } else {
+                (record, None)
+            };
+            row.opaque_record =
+                Set(self
+                    .columns()
+                    .seal_optional(Sealed::OpaqueRecord, user.0, v1)?);
+            row.opaque2_record =
+                Set(self
+                    .columns()
+                    .seal_optional(Sealed::Opaque2Record, user.0, v2)?);
             row.kdf_memory_kib = Set(i64::from(records.kdf.memory_kib));
             row.kdf_iterations = Set(i64::from(records.kdf.iterations));
             row.kdf_parallelism = Set(i64::from(records.kdf.parallelism));
             row.kdf_salt = Set(records.kdf.salt.clone());
             row.opaque_epoch = Set(i64::from(records.opaque_epoch.max(1)));
-            row.auth_protocol_version = Set(1);
+            row.auth_protocol_version = Set(i64::from(records.auth_protocol_version.max(1)));
             row.secret_key_version = Set(2);
         }
         // A copy sealed under the old user key opens with nothing, and is not served (its key

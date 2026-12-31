@@ -5,13 +5,14 @@ use super::guard;
 use super::new_device::announce;
 use crate::device_proof::{self, DpopText};
 use crate::dto::{
-    EmailRequest, KdfDto, MethodsResponse, Opaque2LoginFinishRequest, Opaque2LoginStartRequest,
-    Opaque2LoginStartResponse, Opaque2RegisterFinishRequest, Opaque2RegisterStartRequest,
-    Opaque2RegisterStartResponse, OpaqueFinishRequest, OpaqueStartRequest, OpaqueStartResponse,
-    PreloginResponse, RecoveryCodeRequest, RecoveryCodeResponse, RefreshRequest,
-    RegisterFinishRequest, RegisterFinishResponse, RegisterStartRequest, RegisterStartResponse,
-    SignInResponse, SsoOffer, TokenResponse, TotpConfirmRequest, TotpEnrolResponse,
-    TwoFactorRequest, client_features, decode,
+    EmailRequest, IdentityDto, KdfDto, MethodsResponse, Opaque2LoginFinishRequest,
+    Opaque2LoginStartRequest, Opaque2LoginStartResponse, Opaque2RegisterFinishRequest,
+    Opaque2RegisterStartRequest, Opaque2RegisterStartResponse, OpaqueFinishRequest,
+    OpaqueStartRequest, OpaqueStartResponse, PreloginResponse, RecoveryCodeRequest,
+    RecoveryCodeResponse, RefreshRequest, RegisterFinishRequest, RegisterFinishResponse,
+    RegisterStartRequest, RegisterStartResponse, ServerKeyDto, SignInResponse, SsoOffer,
+    TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest, client_features,
+    decode, decode_exact,
 };
 use crate::extract::{Authed, Body, ClientIp, Proof, RefreshProof, SecureConnection};
 use crate::problem::{Problem, rate_limited};
@@ -22,15 +23,17 @@ use crate::state::{Api, Crypto, Store};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use kemlock_app::admin::StrongSignIn;
 use kemlock_app::notices::{Notice, RecoveryCodeShownNotice};
 use kemlock_app::ports::{Clock, TokenSigner, TwoFactorMethod, TwoFactorRepo, UserRepo};
 use kemlock_app::sign_in::credential_id;
 use kemlock_app::{
-    AppError, OpaqueFinishInput, OpaqueStartInput, RegisterInput, RegisterStartInput,
-    SecondStepInput, SignedIn, TokenPair, b64url,
+    AppError, Finished, IdentityProof, OpaqueFinishInput, OpaqueStartInput, RegisterInput,
+    RegisterStartInput, SecondStepInput, SignedIn, TokenPair, b64url,
 };
 use kemlock_crypto::hash;
-use kemlock_domain::{Email, SetupError, UserId};
+use kemlock_domain::{DeviceId, Email, SetupError, UserId};
+use std::net::IpAddr;
 
 /// Registering with a setup grant makes the first admin, so it needs the same secure connection
 /// the setup code did (HTTPS, or a browser on this machine). Ordinary sign-ups are not held to it.
@@ -42,11 +45,18 @@ fn require_secure_for_setup(setup_grant: Option<&str>, secure: bool) -> Result<(
 }
 
 /// Refuses an email longer than any address can be, before anything is keyed or stored by it.
-fn check_email_len(email: &str) -> Result<(), Problem> {
+pub(super) fn check_email_len(email: &str) -> Result<(), Problem> {
     if email.len() > Email::MAX_LEN {
         return Err(Problem::bad_request("the email is too long"));
     }
     Ok(())
+}
+
+pub(super) fn identity_dto(identity: &IdentityProof) -> IdentityDto {
+    IdentityDto {
+        public_key: b64url::encode(&identity.public_key),
+        mac: b64url::encode(&identity.mac),
+    }
 }
 
 pub(super) fn method_name(method: TwoFactorMethod) -> &'static str {
@@ -63,6 +73,7 @@ pub(super) fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 
@@ -107,6 +118,20 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             .crypto
             .server_sig2_public()
             .map(|pk| b64url::encode(&pk));
+        // Whatever the setting, so that an account already on `opaque2` can always sign in.
+        let server_keys = api
+            .sign_in()
+            .offered_epochs()
+            .into_iter()
+            .filter_map(|epoch| {
+                let (public, signature, _) = api.crypto.opaque2_server_key(epoch)?;
+                Some(ServerKeyDto {
+                    epoch,
+                    kx1_public: b64url::encode(&public),
+                    signature: b64url::encode(&signature),
+                })
+            })
+            .collect();
         Ok(Json(PreloginResponse {
             kdf: KdfDto::from_params(&info.kdf),
             secret_key_version: info.secret_key_version,
@@ -116,6 +141,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             server_kx1_public,
             server_kx1_sig,
             server_identity_public,
+            sign_in: 2,
+            server_keys,
         }))
     }
 
@@ -356,44 +383,72 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             })
             .await;
         attempts::end_password_attempt(&api, &attempt, &finished).await;
-        // The password was right but the address of a new account isn't confirmed: a new link is
-        // mailed when one is due, so the person isn't left with a mail that ran out.
-        if matches!(&finished, Err(AppError::EmailNotConfirmed))
+        api.record_password_attempt(&finished, address, proof.ip, signed_in_ids)
+            .await;
+        api.answer_sign_in(finished?, None, None, proof.ip).await
+    }
+
+    /// After a password was looked at: the log row, and a new confirmation link for a new account
+    /// whose password was right but whose address isn't confirmed, so the person isn't left with a
+    /// mail that ran out.
+    pub(super) async fn record_password_attempt<T>(
+        &self,
+        finished: &Result<T, AppError>,
+        address: Option<Email>,
+        ip: IpAddr,
+        ids: fn(&T) -> (Option<UserId>, Option<DeviceId>),
+    ) {
+        if matches!(finished, Err(AppError::EmailNotConfirmed))
             && let Some(address) = address
-            && let Err(error) = api.signup_verify().resend(&address).await
+            && let Err(error) = self.signup_verify().resend(&address).await
         {
             tracing::warn!(%error, "couldn't send a new link to confirm an address");
         }
-        api.log_attempt(api.attempt("password", None, &finished, proof.ip, signed_in_ids))
+        self.log_attempt(self.attempt("password", None, finished, ip, ids))
             .await;
-        let signed_in = finished?;
+    }
+
+    /// What a password sign-in answers once its proof passed: tokens, or the challenge of a second
+    /// step.
+    pub(super) async fn answer_sign_in(
+        &self,
+        signed_in: SignedIn,
+        identity: Option<IdentityDto>,
+        move_grant: Option<Vec<u8>>,
+        ip: IpAddr,
+    ) -> Result<Json<SignInResponse>, Problem> {
         if let SignedIn::SecondStep(step) = &signed_in {
             // A challenge is sealed, not stored, so nothing counts the open ones: an account is
             // given only so many in a while, or whoever holds the password could pile them up
             // to guess codes on.
-            let user = api.sign_in().challenge_user(&step.challenge)?;
-            api.limits
+            let user = self.sign_in().challenge_user(&step.challenge)?;
+            self.limits
                 .challenges
-                .check(&format!("challenges:{user}"), api.now())
+                .check(&format!("challenges:{user}"), self.now())
                 .map_err(rate_limited)?;
         }
         if let SignedIn::Tokens(tokens) = &signed_in {
-            announce(&api, tokens, proof.ip).await;
+            announce(self, tokens, ip).await;
         }
-        let rekey_opaque_epoch = match &signed_in {
-            SignedIn::Tokens(tokens) => api.sign_in().needed_opaque_rekey(tokens.user).await?,
-            SignedIn::SecondStep(step) => {
-                let u = api.sign_in().challenge_user(&step.challenge)?;
-                api.sign_in().needed_opaque_rekey(u).await?
-            }
+        let user = match &signed_in {
+            SignedIn::Tokens(tokens) => tokens.user,
+            SignedIn::SecondStep(step) => self.sign_in().challenge_user(&step.challenge)?,
         };
+        // A move takes the account to the active epoch itself.
+        let rekey_opaque_epoch = match &move_grant {
+            Some(_) => None,
+            None => self.sign_in().needed_opaque_rekey(user).await?,
+        };
+        let move_grant = move_grant.map(|grant| b64url::encode(&grant));
         Ok(Json(match signed_in {
             SignedIn::Tokens(tokens) => SignInResponse {
                 status: "signed_in".to_owned(),
-                tokens: Some(token_response(&tokens, api.now())),
+                tokens: Some(token_response(&tokens, self.now())),
                 challenge: None,
                 methods: None,
                 rekey_opaque_epoch,
+                identity,
+                move_grant,
             },
             SignedIn::SecondStep(step) => SignInResponse {
                 status: "two_factor_required".to_owned(),
@@ -406,6 +461,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                         .collect(),
                 ),
                 rekey_opaque_epoch,
+                identity,
+                move_grant: None,
             },
         }))
     }
@@ -417,7 +474,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<Json<Opaque2RegisterStartResponse>, Problem> {
-        if !api.live.allow_opaque2() {
+        if api.live.strong_sign_in() == StrongSignIn::Off {
             return Err(opaque2_not_offered());
         }
         guard(&api.limits.register, &ip_key(ip), api.now())?;
@@ -456,7 +513,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         SecureConnection(secure): SecureConnection,
         body: Body,
     ) -> Result<(StatusCode, Json<RegisterFinishResponse>), Problem> {
-        if !api.live.allow_opaque2() {
+        if api.live.strong_sign_in() == StrongSignIn::Off {
             return Err(opaque2_not_offered());
         }
         guard(
@@ -485,7 +542,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                             user: UserId(request.user_id),
                             email: request.email,
                             name: request.name,
-                            sealed_secret_key: None,
+                            sealed_secret_key: request
+                                .sealed_secret_key
+                                .as_deref()
+                                .map(|sealed| decode("sealedSecretKey", sealed))
+                                .transpose()?,
                             upload,
                             kdf: request.kdf.to_params()?,
                             public_bundle: decode("publicBundle", &request.public_bundle)?,
@@ -580,6 +641,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         check_email_len(&request.email)?;
         let login_state = request.state_bytes()?;
         let finalization = request.mac_bytes()?;
+        let device_mac = decode_exact("deviceMac", &request.device_mac, 64)?;
         let device = request.device.into_info()?;
         let address = Email::parse(&request.email).ok();
         api.sign_in()
@@ -601,62 +663,30 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let mut sign_in = api.sign_in();
         sign_in.sessions.second_key = second_key;
         let finished = sign_in
-            .finish_v2(OpaqueFinishInput {
-                email: request.email,
-                login_state,
-                finalization,
-                device,
-                jkt: proof.jkt,
-            })
+            .finish_v2(
+                OpaqueFinishInput {
+                    email: request.email,
+                    login_state,
+                    finalization,
+                    device,
+                    jkt: proof.jkt,
+                },
+                &device_mac,
+            )
             .await;
         attempts::end_password_attempt(&api, &attempt, &finished).await;
-        if matches!(&finished, Err(AppError::EmailNotConfirmed))
-            && let Some(address) = address
-            && let Err(error) = api.signup_verify().resend(&address).await
-        {
-            tracing::warn!(%error, "couldn't send a new link to confirm an address");
-        }
-        api.log_attempt(api.attempt("password", None, &finished, proof.ip, signed_in_ids))
-            .await;
-        let signed_in = finished?;
-        if let SignedIn::SecondStep(step) = &signed_in {
-            let user = api.sign_in().challenge_user(&step.challenge)?;
-            api.limits
-                .challenges
-                .check(&format!("challenges:{user}"), api.now())
-                .map_err(rate_limited)?;
-        }
-        if let SignedIn::Tokens(tokens) = &signed_in {
-            announce(&api, tokens, proof.ip).await;
-        }
-        let rekey_opaque_epoch = match &signed_in {
-            SignedIn::Tokens(tokens) => api.sign_in().needed_opaque_rekey(tokens.user).await?,
-            SignedIn::SecondStep(step) => {
-                let u = api.sign_in().challenge_user(&step.challenge)?;
-                api.sign_in().needed_opaque_rekey(u).await?
-            }
-        };
-        Ok(Json(match signed_in {
-            SignedIn::Tokens(tokens) => SignInResponse {
-                status: "signed_in".to_owned(),
-                tokens: Some(token_response(&tokens, api.now())),
-                challenge: None,
-                methods: None,
-                rekey_opaque_epoch,
-            },
-            SignedIn::SecondStep(step) => SignInResponse {
-                status: "two_factor_required".to_owned(),
-                tokens: None,
-                challenge: Some(b64url::encode(&step.challenge)),
-                methods: Some(
-                    step.methods
-                        .into_iter()
-                        .map(|m| method_name(m).to_owned())
-                        .collect(),
-                ),
-                rekey_opaque_epoch,
-            },
-        }))
+        api.record_password_attempt(&finished, address, proof.ip, |finished: &Finished| {
+            signed_in_ids(&finished.signed_in)
+        })
+        .await;
+        // No move is offered here: only the sign-in with either protocol gives one.
+        let Finished {
+            signed_in,
+            identity,
+            ..
+        } = finished?;
+        api.answer_sign_in(signed_in, Some(identity_dto(&identity)), None, proof.ip)
+            .await
     }
 
     /// `POST /kem/v1/auth/two-factor`: the second step, with the same DPoP key as the first.
@@ -700,7 +730,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 challenge: challenge.clone(),
                 method,
                 code: request.code,
-                jkt: proof.jkt,
+                jkt: proof.jkt.clone(),
             })
             .await;
         attempts::settle_second_step(&api, user, &finished).await;
@@ -713,7 +743,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             Err(Full) => return Err(Problem::overloaded()),
         }
         announce(&api, &tokens, proof.ip).await;
-        Ok(Json(token_response(&tokens, now)))
+        let mut answer = token_response(&tokens, now);
+        answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
+        Ok(Json(answer))
     }
 
     /// `POST /kem/v1/auth/token`: refresh. The refresh token rotates at every use. The proof is

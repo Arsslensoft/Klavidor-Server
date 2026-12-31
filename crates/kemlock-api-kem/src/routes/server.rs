@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use kemlock_app::admin::{FnEnv, Settings, SettingsRepo};
+use kemlock_app::admin::{FnEnv, Settings, SettingsRepo, StrongSignIn};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::{AppError, SetupPhase, record_domain, save_basics, without_env_set};
 use kemlock_domain::Owner;
@@ -139,7 +139,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 ]
                 .map(str::to_owned)
                 .to_vec();
-                if api.live.allow_opaque2() {
+                // A client that knows `opaque2` may offer it.
+                if api.live.strong_sign_in() != StrongSignIn::Off {
                     features.push("opaque2".to_owned());
                 }
                 if api.live.agent_access_1() {

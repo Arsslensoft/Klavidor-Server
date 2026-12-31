@@ -1,10 +1,12 @@
 mod fakes;
 
 use fakes::*;
-use kemlock_app::ports::{Clock, SecretSeal, TokenSigner, TwoFactorMethod};
+use kemlock_app::admin::StepUp;
+use kemlock_app::ports::{Clock, PasswordAuth, SecretSeal, TokenSigner, TwoFactorMethod, UserRepo};
 use kemlock_app::{
     AppError, DeviceInfo, OpaqueFinishInput, OpaqueStartInput, SecondStepInput, SignedIn, b64url,
 };
+use kemlock_crypto::{kx1, opaque2};
 use kemlock_domain::{DeviceKind, UserId};
 use time::Duration;
 
@@ -995,4 +997,55 @@ async fn a_second_step_started_before_the_stamp_changed_is_refused() {
         Err(AppError::ChallengeExpired)
     );
     assert!(world.store.refresh_tokens().is_empty());
+}
+
+#[tokio::test]
+async fn a_moved_accounts_step_up_accepts_its_password() {
+    let (world, user) = signed_in_world().await;
+    // The account as it is after a move: an `opaque2` record and the protocol beside it.
+    let (public, _, _) = world.password.opaque2_server_key(1).expect("the key");
+    let public = kx1::PublicKey::from_bytes(&public).expect("a kx1 key");
+    let (state, request) =
+        opaque2::client_registration_start(&PASSWORD, EMAIL.as_bytes(), 1, &public)
+            .expect("registration start");
+    let response = world
+        .password
+        .opaque2_registration_response_at(1, EMAIL.as_bytes(), &request)
+        .expect("registration response");
+    let (record, _) = opaque2::client_registration_finish(state, &PASSWORD, &response)
+        .expect("registration finish");
+    let mut account = world.store.user_by_email(EMAIL).expect("the account");
+    account.opaque_record = Some(record);
+    world.store.put_user(account);
+    let mut resilience = world.store.resilience(user).await.expect("resilience");
+    resilience.auth_protocol_version = 2;
+    resilience.opaque_epoch = 1;
+    world
+        .store
+        .set_resilience(user, resilience)
+        .await
+        .expect("stored");
+
+    let step_up = StepUp {
+        users: world.store.clone(),
+        two_factor: world.store.clone(),
+        auth: world.password.clone(),
+        seal: world.seal.clone(),
+        totp: FakeTotp,
+        env: world.env.clone(),
+    };
+    let admin = actor(user);
+    let (login, request) =
+        opaque2::client_login_start(&PASSWORD, EMAIL.as_bytes(), 1, &public).expect("login start");
+    let started = step_up
+        .password_start(&admin, &request)
+        .await
+        .expect("step-up starts");
+    let (mac, _, _) =
+        opaque2::client_login_finish(login, &PASSWORD, &started.response).expect("login finish");
+    let issued = step_up
+        .password_finish(&admin, &started.login_state, &mac)
+        .await
+        .expect("the password is accepted");
+    assert!(!issued.token.is_empty());
 }

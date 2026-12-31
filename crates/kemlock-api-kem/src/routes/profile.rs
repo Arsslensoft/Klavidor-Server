@@ -523,7 +523,9 @@ fn new_credentials(
     })
 }
 
-/// Refuses to move an account to `opaque2`. One that is on it already keeps it: it can't go back.
+/// Refuses to move an account to `opaque2` by writing a password, whatever `strong_sign_in` says:
+/// an account moves only right after a sign-in proved its password, with every device able to
+/// follow (docs/opaque2-pq-spec.md 4.9). One that is on it already keeps it.
 async fn refuse_opaque2<S, P, K>(
     api: &Api<S, P, K>,
     user: UserId,
@@ -534,7 +536,7 @@ where
     P: Crypto,
     K: TokenSigner + Clone + 'static,
 {
-    if asked != Some(2) || api.live.allow_opaque2() {
+    if asked != Some(2) {
         return Ok(());
     }
     let resilience = api.store.resilience(user).await.map_err(AppError::from)?;

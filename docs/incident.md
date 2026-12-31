@@ -55,6 +55,10 @@ Accounts move to the new epoch as people sign in. Once `list` shows no account o
 remove it with `klavidor-cli opaque-epoch purge <epoch> --yes`. Never delete the `opaque` or
 `opaque2` files by hand: no password would work again.
 
+A server keeps at most eight epochs, as many as one sign-in can use. With eight, `rotate` adds no
+ninth: it names the accounts still on the oldest one. Ask them to sign in, or delete them, then
+purge that epoch and rotate again.
+
 Make a new backup key (`klavidor-cli backup keygen <file>`, `docs/backups.md`) if the identity file
 was on the machine, and set `KEMLOCK_BACKUP_RECIPIENT` to it.
 

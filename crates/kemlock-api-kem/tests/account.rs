@@ -11,7 +11,10 @@ mod privacy_fakes;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{App, Client, PASSWORD, Req, Session, b64, register_and_sign_in, unb64};
+use common::{
+    App, Client, PASSWORD, Req, Session, b64, on_opaque2, opaque2_reauth, register_and_sign_in,
+    unb64,
+};
 use kemlock_api_kem::account_router;
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::ports::{Clock, DeviceRepo};
@@ -160,6 +163,26 @@ async fn the_export_needs_a_signed_in_device_and_is_rate_limited() {
     let sixth = sam.call("GET", "/kem/v1/account/export", None).await;
     assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(sixth.header("retry-after").is_some());
+}
+
+#[tokio::test]
+async fn a_moved_accounts_deletion_accepts_a_password_re_check() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    on_opaque2(&rig.app, &sam.email, &PASSWORD, 1).await;
+    let (login_state, finalization) =
+        opaque2_reauth(&rig.app, &sam.client, &sam.email, &PASSWORD, 1).await;
+
+    let reply = sam
+        .call(
+            "DELETE",
+            "/kem/v1/account",
+            Some(json!({"loginState": login_state, "finalization": finalization})),
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{:?}", reply.body);
+    assert_eq!(rig.privacy.lock().erased, vec![sam.id]);
 }
 
 #[tokio::test]
