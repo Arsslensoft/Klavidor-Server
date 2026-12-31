@@ -18,7 +18,7 @@ describe('the notice to add a stronger Secret Key', () => {
     look: vi.fn(async () => undefined),
     useHere: vi.fn(async () => true),
   } satisfies SecretKeyCardProps['actions'];
-  const card = (state: SecretKeyCardProps['state'], version: number, replaceKey = vi.fn()) => (
+  const card = (state: SecretKeyCardProps['state'], version: number) => (
     <SecretKeyCard
       email="ada@example.org"
       state={state}
@@ -26,7 +26,7 @@ describe('the notice to add a stronger Secret Key', () => {
       secondStep={false}
       busy={false}
       actions={actions}
-      replaceKey={replaceKey}
+      replaceKey={vi.fn()}
     />
   );
 
@@ -34,15 +34,12 @@ describe('the notice to add a stronger Secret Key', () => {
     renderWithIntl(card('add', 0));
     expect(screen.getByText(NOTICE)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Add a Secret Key' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Replace vault key' })).not.toBeInTheDocument();
   });
 
-  it('shows for an older, shorter key, and leads to the replacement that makes a new one', async () => {
-    const replaceKey = vi.fn();
-    renderWithIntl(card('show', 1, replaceKey));
-    expect(screen.getByText(NOTICE)).toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Replace vault key' }));
-    expect(replaceKey).toHaveBeenCalled();
+  it('does not show for the older key, which the web vault cannot read to replace it', () => {
+    renderWithIntl(card('show', 1));
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Replace vault key' })).not.toBeInTheDocument();
   });
 
   it('does not show for an account with the stronger key', () => {
