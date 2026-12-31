@@ -9,6 +9,7 @@ use super::unkept::settle_unkept;
 use super::users::{insert_account, is_space_copy, release_address, set_aside_address, update_in};
 use crate::convert::{corrupt, from_i64};
 use crate::error::{StoreResult, is_unique_violation, map_db};
+use crate::owner_lock::lock_account;
 use crate::store::SqlStore;
 use crate::tables::attachments::{self, READY};
 use crate::tables::devices;
@@ -136,11 +137,14 @@ impl SqlStore {
     /// it adds has not registered here, so it never signs in here by its key, this server home
     /// again or not ([`MemberStore::may_sign_in_by_key`]). An admin's account only ever loses
     /// devices, so that no other server can become an admin here.
+    ///
+    /// `None`, with nothing written, when the account is no longer `current` once the lock is
+    /// held.
     async fn follow_home(
         &self,
         current: User,
         account: &MemberAccount,
-    ) -> Result<MemberApply, StoreError> {
+    ) -> Result<Option<MemberApply>, StoreError> {
         let admin = current.is_admin();
         let mut changed = false;
         // What this server changed since the home last saw it stays. Keys the account has
@@ -168,6 +172,20 @@ impl SqlStore {
             if next != current {
                 let txn = self.writer().begin().await.store()?;
                 lock_meta(&txn).await?;
+                // Read before the lock: what was written since, a new password say, must not
+                // be written over. The row's own lock holds off the writes that take no other.
+                lock_account(&txn, current.id).await?;
+                let held = users::Entity::find_by_id(current.id.0)
+                    .one(&txn)
+                    .await
+                    .store()?
+                    .map(|row| row.into_domain(self.columns()))
+                    .transpose()?;
+                if held.as_ref() != Some(&current) {
+                    // Nothing was written: end it, and decide again from what is there now.
+                    txn.commit().await.store()?;
+                    return Ok(None);
+                }
                 update_in(&txn, &next, self.columns()).await?;
                 if replaced {
                     keys_were_replaced(&txn, ReplicaStore::server_id(self), &next).await?;
@@ -207,11 +225,11 @@ impl SqlStore {
             .await?;
             changed = true;
         }
-        Ok(if changed {
+        Ok(Some(if changed {
             MemberApply::Applied
         } else {
             MemberApply::Unchanged
-        })
+        }))
     }
 }
 
@@ -1479,7 +1497,7 @@ impl SqlStore {
                 Owner::User(owner)
                     if owner == account.id && self.handed_over(owner, home).await? =>
                 {
-                    self.follow_home(current.clone(), account).await.map(Some)
+                    self.follow_home(current.clone(), account).await
                 }
                 _ => Ok(Some(refused)),
             };
