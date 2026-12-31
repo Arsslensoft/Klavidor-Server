@@ -3640,6 +3640,7 @@ dependencies = [
  "hickory-resolver",
  "kemlock-app",
  "kemlock-crypto",
+ "ml-dsa",
  "openidconnect",
  "reqwest 0.12.28",
  "serde",

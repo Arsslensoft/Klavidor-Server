@@ -768,3 +768,100 @@ pub(crate) fn sign_in(
     credential.backup_state = data.flags & FLAG_BS != 0;
     Ok((credential, data.flags & FLAG_UV != 0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbor_reads_what_an_answer_uses() {
+        assert_eq!(whole(&[0x17]), Some(Cbor::Int(23)));
+        assert_eq!(whole(&[0x38, 0x31]), Some(Cbor::Int(-50)));
+        assert_eq!(whole(&[0x19, 0x01, 0x00]), Some(Cbor::Int(256)));
+        assert_eq!(whole(&[0x42, 1, 2]), Some(Cbor::Bytes(&[1, 2])));
+        assert_eq!(whole(&[0x62, b'h', b'i']), Some(Cbor::Text("hi")));
+        assert_eq!(whole(&[0x81, 0xf5]), Some(Cbor::Array(vec![Cbor::Simple])));
+        assert_eq!(
+            whole(&[0xa1, 0x01, 0x07]),
+            Some(Cbor::Map(vec![(Cbor::Int(1), Cbor::Int(7))]))
+        );
+    }
+
+    #[test]
+    fn cbor_refuses_what_it_should() {
+        for bad in [
+            &[][..],
+            // Cut short.
+            &[0x19, 0x01],
+            &[0x42, 1],
+            &[0x81],
+            &[0xa1, 0x01],
+            // Trailing bytes.
+            &[0x00, 0x00],
+            // Indefinite lengths, and a break.
+            &[0x5f, 0x41, 1, 0xff],
+            &[0x9f, 0xff],
+            &[0xbf, 0xff],
+            &[0xff],
+            // A tag, a float, another simple value.
+            &[0xc0, 0x00],
+            &[0xf9, 0x3c, 0x00],
+            &[0xf7],
+            // The same key twice, however it is written.
+            &[0xa2, 0x01, 0x07, 0x01, 0x07],
+            &[0xa2, 0x01, 0x07, 0x18, 0x01, 0x07],
+            // A key that is neither a number nor text.
+            &[0xa1, 0x80, 0x00],
+            // Lengths past the end, and more entries than any answer has.
+            &[0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0x98, 0x21],
+            // Text that isn't UTF-8.
+            &[0x61, 0xff],
+        ] {
+            assert_eq!(whole(bad), None, "{bad:02x?}");
+        }
+    }
+
+    #[test]
+    fn cbor_stops_at_a_depth() {
+        let mut nested = vec![0x81; MAX_DEPTH];
+        nested.push(0x00);
+        assert!(whole(&nested).is_some());
+        nested.insert(0, 0x81);
+        assert_eq!(whole(&nested), None);
+        // However deep: no recursion past the limit.
+        assert_eq!(whole(&vec![0x81; 100_000]), None);
+    }
+
+    #[test]
+    fn a_stored_credential_of_another_version_or_shape_is_not_used() {
+        let good = serde_json::json!({
+            "kind": "mldsa",
+            "version": 1,
+            "cred_id": "AAAA",
+            "alg": -48,
+            "public_key": b64url::encode(&[0; 1312]),
+            "counter": 0,
+            "backup_eligible": false,
+            "backup_state": false,
+            "user_verified": true,
+            "uv_required": true,
+        });
+        assert!(MlDsaCredential::load(good.clone()).is_some());
+        for (member, value) in [
+            ("kind", serde_json::json!("other")),
+            ("version", serde_json::json!(2)),
+            ("alg", serde_json::json!(-7)),
+            // Another level's length.
+            ("alg", serde_json::json!(-49)),
+            ("cred_id", serde_json::json!("")),
+            ("public_key", serde_json::json!("not base64url!")),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut bad = good.clone();
+            bad[member] = value;
+            assert!(MlDsaCredential::load(bad).is_none(), "{member}");
+        }
+    }
+}
