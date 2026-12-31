@@ -21,8 +21,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use common::fakes::profile::FakeProfile;
 use common::{
-    App, Client, PASSWORD, Reply, Req, Session, b64, on_opaque2, password_proof,
-    register_and_sign_in, test_device, totp_now, unb64,
+    App, Client, PASSWORD, Reply, Req, Session, b64, on_opaque2, opaque2_public, opaque2_reauth,
+    password_proof, register_and_sign_in, test_device, totp_now, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
@@ -2400,4 +2400,64 @@ async fn the_identity_mac_verifies_under_the_clients_session_key() {
     let reply = combined_finish(&client, body).await.json();
     assert_eq!(reply["status"], "two_factor_required");
     assert_identity(&reply["identity"], 1, &opened.session_key);
+}
+
+/// An account that signs in with `opaque2`, and a session of it.
+async fn moved_account(rig: &Rig, client: &Client, email: &str) -> Session {
+    let session = register_and_sign_in(client, email).await;
+    on_opaque2(&rig.app, email, &PASSWORD, 1).await;
+    session
+}
+
+#[tokio::test]
+async fn a_moved_accounts_password_change_accepts_a_password_re_check() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "v2@example.org";
+    let session = moved_account(&rig, &client, email).await;
+    let public = opaque2_public(&rig.app, 1);
+    let next = [0x99u8; 32];
+    let (state, request) =
+        opaque2::client_registration_start(&next, email.as_bytes(), 1, &public)
+            .expect("registration start");
+    let started = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&request)})),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let (record, _) = opaque2::client_registration_finish(
+        state,
+        &next,
+        &unb64(started["response"].as_str().expect("response")),
+    )
+    .expect("registration finish");
+    let (login_state, finalization) =
+        opaque2_reauth(&rig.app, &client, email, &PASSWORD, 1).await;
+    let changed = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/password",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&record),
+                "kdf": default_kdf_json(&[5; 16]),
+                "wrappedRootKey": b64(&[0xdd; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "signOutOthers": false,
+            })),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json());
+    let signed = combined_start(&client, email, &next).await;
+    assert_eq!(signed.opened.len(), 1);
+    assert_eq!(signed.opened[0].protocol, 2);
 }

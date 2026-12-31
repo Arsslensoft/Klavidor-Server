@@ -18,8 +18,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use chain_kit::{Chain, Person as Keys, request as chain_request};
 use common::{
-    App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, register_and_sign_in,
-    register_and_sign_in_with, sign_in_reply, test_device, unb64,
+    App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, on_opaque2, opaque2_reauth,
+    register_and_sign_in, register_and_sign_in_with, sign_in_reply, test_device, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{RotationApiDoc, rotation_router, space_chain_router, spaces_router};
@@ -592,6 +592,23 @@ async fn a_stale_version_or_an_unchanged_key_pair_is_refused() {
         .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
     assert_eq!(rig.app.store.user(sam.id).expect("user").key_version, 1);
+}
+
+#[tokio::test]
+async fn a_moved_accounts_key_replacement_accepts_a_password_re_check() {
+    let rig = rig();
+    let sam = rig.person().await;
+    // The body is made while the account can still answer `opaque1`; its proof is replaced below.
+    let mut body = sam.install_body().await;
+    on_opaque2(&rig.app, EMAIL, &PASSWORD, 1).await;
+    let (login_state, finalization) =
+        opaque2_reauth(&rig.app, &sam.client, EMAIL, &PASSWORD, 1).await;
+    body["loginState"] = json!(login_state);
+    body["finalization"] = json!(finalization);
+    let reply = sam
+        .call("POST", "/kem/v1/account/rotation", Some(body))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
 }
 
 #[tokio::test]
