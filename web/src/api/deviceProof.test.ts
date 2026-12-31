@@ -144,7 +144,10 @@ function setup(responses: Response[], keys: DeviceSigned[] = [], tokens: Tokens 
   });
   const bodyOf = (call: number) => JSON.parse(String(fetch.mock.calls[call]?.[1]?.body)) as Record<string, unknown>;
   const paths = () => fetch.mock.calls.map(([url]) => String(url));
-  return { api, fetch, device, onDeviceProof, onSessionEnded, bodyOf, paths, tokens: () => stored };
+  const signIn = (next: Tokens) => {
+    stored = next;
+  };
+  return { api, fetch, device, onDeviceProof, onSessionEnded, bodyOf, paths, signIn, tokens: () => stored };
 }
 
 beforeEach(() => forgetServerFeatures());
@@ -169,6 +172,12 @@ describe('a renewal and the second key', () => {
     expect(t.device.sign).not.toHaveBeenCalled();
     expect(t.bodyOf(1)).not.toHaveProperty('deviceProof');
     expect(t.tokens()?.secondKey).toBe('known');
+  });
+
+  it('says all is well after a renewal that needed no proof', async () => {
+    const t = setup([unlisted(), jsonResponse(granted)]);
+    await t.api.refresh();
+    expect(t.onDeviceProof).toHaveBeenLastCalledWith('ok');
   });
 
   it('goes again without the member a rolled-back server refuses, and stops if it then asks', async () => {
@@ -197,6 +206,23 @@ describe('a renewal and the second key', () => {
     expect(t.tokens()?.secondKey).toBe('new');
   });
 
+  it('is not sent while the config cannot be read, and the key is not blamed', async () => {
+    const down = () => problem(503, 'internal');
+    const t = setup([down(), down(), down()]);
+    await expect(t.api.refresh()).rejects.toMatchObject({ status: 503 });
+    expect(t.paths().every((path) => path.endsWith('/config'))).toBe(true);
+    expect(t.device.sign).not.toHaveBeenCalled();
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
+    expect(t.tokens()).toEqual(session);
+  });
+
+  it('reports a config it cannot read after the server asks for the proof', async () => {
+    const t = setup([unlisted(), problem(401, 'device-proof-required'), problem(429, 'rate-limited')]);
+    await expect(t.api.refresh()).rejects.toMatchObject({ slug: 'rate-limited' });
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
+    expect(t.tokens()).toEqual(session);
+  });
+
   it('signs a refused proof once more, then keeps the session and says so', async () => {
     const t = setup([listed(), problem(401, 'device-proof-invalid'), problem(401, 'device-proof-invalid')]);
     await expect(t.api.refresh()).rejects.toMatchObject({ slug: 'device-proof-invalid' });
@@ -204,6 +230,8 @@ describe('a renewal and the second key', () => {
     expect(t.tokens()).toEqual(session);
     expect(t.onSessionEnded).not.toHaveBeenCalled();
     expect(t.onDeviceProof).toHaveBeenLastCalledWith('refused');
+    // A renewal keeps the pair: only a sign-in that is refused drops it.
+    expect(t.device.retire).not.toHaveBeenCalled();
   });
 
   it('ends the session and drops the key after a mismatch', async () => {
@@ -222,6 +250,19 @@ describe('a renewal and the second key', () => {
     expect(t.device.retire).toHaveBeenCalledWith('known');
     expect(t.tokens()).toBeUndefined();
     expect(t.onDeviceProof).toHaveBeenCalledWith('lost');
+  });
+
+  it('ends no newer session when the key of an older one is found gone', async () => {
+    const t = setup([listed()]);
+    const newer = { ...session, access: 'newer', refresh: 'CCCC' };
+    t.device.sign.mockImplementationOnce(async () => {
+      t.signIn(newer);
+      return { proof: 'signed-proof', device: { status: 'lost' } };
+    });
+    await expect(t.api.refresh()).rejects.toMatchObject({ status: 401 });
+    expect(t.tokens()).toEqual(newer);
+    expect(t.device.retire).not.toHaveBeenCalled();
+    expect(t.onSessionEnded).not.toHaveBeenCalled();
   });
 
   it('is not sent while the key is busy, and says after a while that it keeps failing', async () => {
@@ -257,6 +298,19 @@ describe('a sign-in and the second key', () => {
     } as never);
     expect(t.device.sign.mock.calls[0]?.[4]).toEqual({ purpose: 1, subject: decodeB64('AAAA') });
     expect(tokensFromResponse(answer.tokens!, 0).secondKey).toBe('first');
+  });
+
+  it('drops a key refused twice, so that the next try makes a new one', async () => {
+    const t = setup(
+      [listed(), problem(401, 'device-proof-invalid'), problem(401, 'device-proof-invalid')],
+      [signedAs('bad'), signedAs('bad')],
+      null,
+    );
+    await expect(t.api.twoFactor({ challenge: 'AAAA', method: 'totp', code: '1' } as never)).rejects.toMatchObject({
+      slug: 'device-proof-invalid',
+    });
+    expect(t.device.retire).toHaveBeenCalledExactlyOnceWith('bad');
+    expect(t.onDeviceProof).not.toHaveBeenCalled();
   });
 
   it('goes without a proof when there is no key to sign with', async () => {

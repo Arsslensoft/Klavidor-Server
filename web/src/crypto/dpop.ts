@@ -9,7 +9,7 @@
 // signs in WebAssembly. Only a lost second key or a mismatch replaces the pair.
 
 import { b64urlEncode, b64urlOfText, utf8 } from './b64';
-import { type DeviceKeys, type KeyStore, type SecondKey, wellFormedSecond } from './keystore';
+import { type DeviceKeys, type KeyStore, type SecondKey, sameBytes, wellFormedSecond } from './keystore';
 import { CryptoError, type DeviceAsk, type DeviceSigned } from './types';
 
 /** The second key's work, done in WebAssembly (crates/kemlock-wasm/src/device_key.rs). */
@@ -41,7 +41,10 @@ export interface Dpop {
     accessToken: string | undefined,
     ask: DeviceAsk,
   ): Promise<{ proof: string; device: DeviceSigned }>;
-  /** Before a sign-in: reads the record anew, and drops a pair whose second key can't be read. */
+  /**
+   * Before a sign-in: reads the record anew, and drops a pair whose second key can't be read or
+   * whose seed is not that of the stored public key.
+   */
   forSignIn(): Promise<void>;
   /**
    * After a mismatch or a loss: deletes the pair if its second key is still the one of `hash`, or
@@ -186,8 +189,9 @@ export function createDpop(deps: DpopDeps): Dpop {
         seed.fill(0);
       }
     } catch {
-      // IndexedDB or WebAssembly failing now says nothing about the key.
-      return { status: owed ? 'busy' : 'none' };
+      // IndexedDB or WebAssembly failing now says nothing about the key. A renewal never goes
+      // without a proof because signing with the key that is there failed; one with no key does.
+      return { status: owed || (ask.purpose === 2 && held.second) ? 'busy' : 'none' };
     }
   }
 
@@ -246,8 +250,15 @@ export function createDpop(deps: DpopDeps): Dpop {
         if (second === undefined) return;
         if (!wellFormedSecond(second)) return await store.retire();
         const seed = await openSeed(second);
-        if (!seed) return await store.retire(second.publicKey);
-        seed.fill(0);
+        if (seed) {
+          try {
+            // A seed of another key signs nothing the server can check.
+            if (!deps.wasm || sameBytes((await deps.wasm()).deviceKeyPublic(seed), second.publicKey)) return;
+          } finally {
+            seed.fill(0);
+          }
+        }
+        await store.retire(second.publicKey);
       } catch {
         // A failure that may pass deletes nothing.
       }

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import type { SecondKeyWasm } from './dpop';
 import { codeOf, createDispatcher, type Dispatcher } from './protocol';
 import type { WasmFactory } from './wasm';
 
@@ -42,14 +43,16 @@ const b64url = (hex: string) => Buffer.from(hex, 'hex').toString('base64url');
 
 describe.skipIf(!built)('the WebAssembly module', () => {
   let dispatch: Dispatcher;
+  let deviceKey: SecondKeyWasm;
 
   beforeAll(async () => {
-    const module = (await (loaders['./pkg/kemlock_wasm.js'] as () => Promise<unknown>)()) as {
+    const module = (await (loaders['./pkg/kemlock_wasm.js'] as () => Promise<unknown>)()) as SecondKeyWasm & {
       initSync: (input: { module: Uint8Array }) => unknown;
       Vault: new () => import('./wasm').WasmVault;
     };
     const wasm = readFileSync(fileURLToPath(new URL('./pkg/kemlock_wasm_bg.wasm', import.meta.url)));
     module.initSync({ module: wasm });
+    deviceKey = module;
     const factory: WasmFactory = () => new module.Vault();
     dispatch = createDispatcher({
       loadWasm: async () => factory,
@@ -62,6 +65,24 @@ describe.skipIf(!built)('the WebAssembly module', () => {
         retire: async () => undefined,
       },
     });
+  });
+
+  // Called by the names dpop.ts uses: there a wrong one would pass for a key that can't be used.
+  it('makes, names and signs with the second device key of the vectors', () => {
+    const bytes = (hex: string | undefined) => new Uint8Array(Buffer.from(hex ?? '', 'hex'));
+    for (const vector of vectors('device-proof')) {
+      const seed = () => bytes(vector['mldsa_seed']);
+      const publicKey = deviceKey.deviceKeyPublic(seed());
+      expect(publicKey).toEqual(bytes(vector['public_key']));
+      expect(deviceKey.deviceKeyHash(publicKey)).toEqual(bytes(vector['key_hash']));
+      const signature = deviceKey.deviceProofSign(
+        seed(),
+        Number(vector['purpose']),
+        vector['proof'] ?? '',
+        bytes(vector['subject']),
+      );
+      expect(signature).toHaveLength(4627);
+    }
   });
 
   it('gives the fingerprint of every bundle vector', async () => {

@@ -45,7 +45,7 @@
   "error.signInEnded": "Sign in again.",
   "deviceKey.refused": "The server didn't accept this browser's sign-in key. Sign in again.",
   "deviceKey.busy": "This browser couldn't use its sign-in key just now. Try again in a moment.",
-  "deviceKey.stuck": "This browser keeps failing to use its sign-in key. Sign in again to make a new one.",
+  "deviceKey.stuck": "This browser keeps failing to use its sign-in key. Reload the page, or sign in again.",
   "deviceKey.lost": "This browser's sign-in key is gone or was replaced, so you were signed out. Your vault is safe: sign in again.",
   "deviceKey.signIn": "Sign in again",
   "error.signOutAndIn": "Sign out and sign in again, then try this once more.",

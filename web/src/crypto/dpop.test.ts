@@ -318,7 +318,10 @@ describe('the second device key', () => {
       },
     });
     expect((await sign(broken, { enrolled: known })).device).toEqual({ status: 'busy' });
-    expect((await sign(broken)).device).toEqual({ status: 'none' });
+    // A renewal that saved no hash waits too: there is a key, and signing with it failed.
+    expect((await sign(broken)).device).toEqual({ status: 'busy' });
+    expect((await sign(broken, { purpose: 1 })).device).toEqual({ status: 'none' });
+    expect((await sign(broken, { purpose: 4 })).device).toEqual({ status: 'none' });
 
     const dpop = createDpop({ store: memory.store, wasm });
     await dpop.proof('GET', URL_A);
@@ -331,6 +334,18 @@ describe('the second device key', () => {
     memory.store.load = load;
     expect(memory.record).toBe(record);
     expect(hashOf((await sign(dpop, { enrolled: known })).device)).toBe(known);
+  });
+
+  it('that could never be made holds back no renewal', async () => {
+    const memory = memoryStore();
+    const dpop = createDpop({
+      store: memory.store,
+      wasm: async () => {
+        throw new Error('no WebAssembly');
+      },
+    });
+    expect((await sign(dpop)).device).toEqual({ status: 'none' });
+    expect(memory.record!.second).toBeUndefined();
   });
 
   it('goes with its pair after a mismatch, but never another pair', async () => {
@@ -370,5 +385,18 @@ describe('the second device key', () => {
     await dpop.forSignIn();
     expect(memory.record).toBeUndefined();
     expect(await dpop.thumbprint()).not.toBe(second);
+  });
+
+  it('is dropped at a sign-in when its seed is not the one of the stored public key', async () => {
+    const memory = memoryStore();
+    const dpop = createDpop({ store: memory.store, wasm: fakeWasm().wasm });
+    await dpop.thumbprint();
+    await dpop.forSignIn();
+    const stored = memory.record!.second!;
+    const publicKey = stored.publicKey.slice();
+    publicKey[100] = 1;
+    memory.record = { ...memory.record!, second: { ...stored, publicKey } };
+    await dpop.forSignIn();
+    expect(memory.record).toBeUndefined();
   });
 });

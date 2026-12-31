@@ -18,7 +18,7 @@ Does not ship: `crates/kemlock-loadgen`, `perf/`, `test-vectors/`, `web/e2e/`, `
 - P8 Paired agent runner: A machine that a user paired from their phone, holding a DPoP key and `klv_ra_*` tokens. Controls: sealed requests, notices and results, cancels and wake-ups. Trusted for: only `/kem/v1/agents/runner/*` and live nudges of its own account; never vault, device or account routes.
 
 ## Assets
-- A1 Vault plaintext and client keys: End-to-end encrypted items, `KMA1` attachments, Send payloads, wrapped root keys, and client signing keys (compromise of web vault origin or `/kem/v1/webauthn` exposes client-side secrets).
+- A1 Vault plaintext and client keys: End-to-end encrypted items, `KMA1` attachments, Send payloads, wrapped root keys, and client signing keys (compromise of web vault origin or `/kem/v1/webauthn` exposes client-side secrets, and a script of the web vault's origin can decrypt the second device key's seed with the key stored beside it and take it away: `docs/crypto.md`, "What this doesn't stop").
 - A2 Authentication and session authority: OPAQUE/OPAQUE2 server setups, the access-token MAC key (derived from `server.key`), DPoP key bindings, refresh tokens, security stamps, 2FA/WebAuthn/passkey credentials, SSO links, and admin step-up tokens.
 - A3 Server master key (`server.key`) and sealed secrets: 32-byte key protecting `*.sealed` files, DB-stored TOTP/SSO/SMTP/push-relay secrets, DPoP nonce HMAC key, and backup `manifest.mac` key.
 - A4 Tenant, space, and federation isolation: Per-user vault boundaries, Space role/collection/signed-chain ACLs, federated home-epoch fences, and writer-signature / anti-rollback guarantees.
