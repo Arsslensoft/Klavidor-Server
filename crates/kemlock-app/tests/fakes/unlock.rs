@@ -74,6 +74,11 @@ impl FakeStore {
         self.unlock.lock().requests.get(&id).cloned()
     }
 
+    /// The security stamp the account has now, as a session started now would hold it.
+    pub(crate) fn stamp_of(&self, user: UserId) -> uuid::Uuid {
+        self.lock().users.get(&user).expect("the account").security_stamp
+    }
+
     pub(crate) fn auth_request_count(&self) -> usize {
         self.unlock.lock().requests.len()
     }
@@ -150,6 +155,17 @@ impl ApprovalRepo for FakeStore {
         request: &AuthRequest,
         from: ApprovalState,
     ) -> Result<bool, StoreError> {
+        if request.state == ApprovalState::Approved
+            && let Some(stamp) = request.approver_stamp
+            && self
+                .lock()
+                .users
+                .get(&request.user)
+                .map(|row| row.security_stamp)
+                != Some(stamp)
+        {
+            return Ok(false);
+        }
         let ended = {
             let mut g = self.unlock.lock();
             match g.requests.get_mut(&request.id) {

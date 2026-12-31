@@ -133,6 +133,7 @@ async fn an_approved_device_is_refused_for_a_member_of_a_requiring_space() {
         .execute(
             &open,
             world.env.now(),
+            world.store.stamp_of(open.user),
             requested.id,
             Answer::Approve {
                 sealed_key: vec![0x5b; SEALED_BOX_OVERHEAD + 64],
