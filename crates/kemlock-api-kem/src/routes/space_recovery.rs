@@ -62,7 +62,8 @@ pub(crate) struct EnrolRecoveryRequest {
     /// in the box's aad.
     key_seq: u64,
     /// The key version of the root key in the box. A box for a version that is no longer the
-    /// account's is refused with `409 key-version-stale`; absent (an old client) is accepted.
+    /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
+    /// version the session was authenticated at.
     key_version: Option<u32>,
 }
 

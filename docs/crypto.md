@@ -813,11 +813,14 @@ wrap of `R` behind. The version comes from what the write carries: a PRF wrap's 
 `keyVersion`, the `u32be` that begins a new Send's `sealedKey`, and the optional `keyVersion` of a
 Send's edit (`PUT /kem/v1/sends/{id}`), of a device copy (`PUT /kem/v1/devices/key-copy`), of an
 emergency confirmation (`POST .../emergency/grants/{id}/confirm`) and of a space recovery
-enrolment. **What this does not cover:** a request from a client that doesn't send `keyVersion`
-(one made before this field) is accepted without the check, so a Send edit's `meta`, a device copy,
-an emergency box or a recovery box made from the old keys could land after an install that replaced
-them (the next rotation covers it, as it covers any wrap, and a copy of an old version opens
-nothing); and a device approval, which carries no key version, is never checked. Nothing else the
+enrolment. A request from a client that doesn't send `keyVersion` (one made before this field) is
+checked against the version its session was authenticated at, so a write the install overtakes is
+refused too. **What this does not cover:** such a request authenticated after the install but sealed
+with keys read before it passes, so a Send edit's `meta`, a device copy, an emergency box or a
+recovery box made from the old keys could land (the next rotation covers it, as it covers any wrap,
+and a copy of an old version opens nothing). A device approval carries no key version: it is refused
+when the session that answers it has ended, which an install does to every session made before it.
+Nothing else the
 server holds refers to `R` afterwards: **no wrap of `R` stays in this server's database** except
 those. That holds for this server only: a backup taken earlier still has the old
 wraps and ciphertexts, a device that was offline keeps its own copy of what it opened (its trusted
