@@ -121,7 +121,7 @@ describe('SetupServerForm', () => {
   it('names a switch by its label alone and describes it by its hint', () => {
     renderWithIntl(<SetupServerForm initial={defaultBasics('https://vault.example.org')} onSubmit={vi.fn()} />);
     const backups = screen.getByRole('switch', { name: 'Encrypted backups' });
-    expect(backups).toHaveAccessibleDescription(/encrypted to an age recipient before they're written/);
+    expect(backups).toHaveAccessibleDescription(/before they're written/);
   });
 
   it('asks for the server.key confirmation once backups are on', async () => {
@@ -130,7 +130,7 @@ describe('SetupServerForm', () => {
     const user = userEvent.setup({ delay: null });
     await user.click(screen.getByRole('switch', { name: /Encrypted backups/ }));
     await user.click(screen.getByRole('button', { name: 'Save and finish' }));
-    expect(await screen.findByText(/isn't a key backups can use/, { selector: '.error' })).toBeInTheDocument();
+    expect(await screen.findByText(/Use a Klavidor backup key/, { selector: '.error' })).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
 });

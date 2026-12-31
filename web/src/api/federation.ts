@@ -119,6 +119,8 @@ export interface WirePeer {
   theySendLogs: boolean;
   signedWrites: boolean;
   pastBundles: boolean;
+  /** Whether it reads the hash of a device's second key. */
+  deviceProof: boolean;
 }
 
 export interface WireAwaiting {
@@ -382,6 +384,7 @@ export function peerOf(peer: WirePeer, ownOperator: string): Peer {
     theySendLogs: peer.theySendLogs,
     signedWrites: peer.signedWrites,
     pastBundles: peer.pastBundles,
+    deviceProof: peer.deviceProof,
     unverified: status?.vaults.reduce((sum, vault) => sum + (vault.unverified ?? 0), 0) ?? 0,
     mismatch: (status?.keyMismatch !== null && status?.keyMismatch !== undefined) || peer.health === 'key-mismatch',
   };

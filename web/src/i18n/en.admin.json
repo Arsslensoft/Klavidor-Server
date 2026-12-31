@@ -567,6 +567,7 @@
   "admin.fed.upgrade.tag": "Upgrade needed",
   "admin.fed.upgrade.signed": "This server doesn't read signed writes yet. Upgrade every server of a vault before its writes are signed: until then it refuses what the signing servers write.",
   "admin.fed.upgrade.bundles": "This server doesn't read a member's past keys yet, so this server doesn't send them. Upgrade it, then writes signed before a key replacement can be checked there.",
+  "admin.fed.upgrade.devices": "This server doesn't read devices' second keys yet, so none are sent to the servers of the vaults you share with it. Upgrade it, then every server can check them.",
   "admin.fed.mismatch.open": "Possible man in the middle",
   "admin.fed.mismatch.of": "Possible man in the middle with {name}",
   "admin.fed.vaults": "Vaults on this server",

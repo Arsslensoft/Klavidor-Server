@@ -440,11 +440,17 @@ export function FederationView({
                         <div className="adm-cell-sub">{t('admin.fed.unverified', { count: peer.unverified })}</div>
                       </div>
                     ) : null}
-                    {!peer.signedWrites || !peer.pastBundles ? (
+                    {!peer.signedWrites || !peer.pastBundles || !peer.deviceProof ? (
                       <div>
                         <span className="tag warn">{t('admin.fed.upgrade.tag')}</span>
                         <div className="adm-cell-sub">
-                          {t(peer.signedWrites ? 'admin.fed.upgrade.bundles' : 'admin.fed.upgrade.signed')}
+                          {t(
+                            !peer.signedWrites
+                              ? 'admin.fed.upgrade.signed'
+                              : !peer.pastBundles
+                                ? 'admin.fed.upgrade.bundles'
+                                : 'admin.fed.upgrade.devices',
+                          )}
                         </div>
                       </div>
                     ) : null}

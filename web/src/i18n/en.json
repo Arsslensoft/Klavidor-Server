@@ -274,7 +274,7 @@
   "setup.server.s3Config": "The bucket and its keys are set in the server's configuration.",
   "setup.server.backups": "Backups",
   "setup.server.backupsLabel": "Encrypted backups",
-  "setup.server.backupsHint": "The database and files, encrypted before they're written to the public half of a backup key you make.",
+  "setup.server.backupsHint": "The database and files, encrypted before they're written. Only the backup key you make can open them.",
   "setup.server.backupEvery": "Every",
   "setup.server.backupNight": "Night at 03:00",
   "setup.server.backupSixHours": "6 hours",
