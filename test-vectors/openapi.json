@@ -1432,6 +1432,16 @@
       "DeviceDto": {
         "description": "The device a sign-in names. A field it doesn't know is ignored, not refused: apps that are out\nin the world send fields this server no longer reads, and a sign-in must not fail on them.",
         "properties": {
+          "clientFeatures": {
+            "description": "The newer ways this app supports, such as `\"opaque2\"`: at most 16 names of 1 to 32 of\n`a-z`, `0-9` and `-`. Send it only to a server that lists `client-features`. Left out,\nthe device counts as supporting none.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "deviceType": {
             "description": "With `kind` `\"kemlock-browser\"`: the browser, by device type: 2 Chrome, 3 Firefox,\n4 Opera, 5 Edge, 20 Safari. The server adds the browser's name to the device's name\nwhen it isn't there. Refused with any other kind.",
             "format": "int32",
@@ -3140,7 +3150,7 @@
             "type": "integer"
           },
           "writeSignature": {
-            "description": "The writer's `sig1` signature of the write, 3373 bytes, base64url.",
+            "description": "The writer's signature of the write (`sig1`, 3373 bytes, or `sig2`, 4691), base64url.",
             "type": [
               "string",
               "null"
@@ -3554,7 +3564,7 @@
             "type": "string"
           },
           "signature": {
-            "description": "The `sig1` signature over the bytes under context `\"manifest\"`, 3,373 bytes, base64url.",
+            "description": "The signature over the bytes under context `\"manifest\"` (`sig1`, 3,373 bytes, or `sig2`,\n4,691), base64url.",
             "type": "string"
           }
         },
@@ -5800,6 +5810,13 @@
             "description": "The account has none and may be given its first: this server took it over from another one\n(`POST /account/password/first/start`).",
             "type": "boolean"
           },
+          "devicesSupport": {
+            "description": "The newer ways every device of the account supports: a name is here only when each device\nseen in the last 90 days, and each desktop vault that never reported any, reports it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "email": {
             "description": "The address the account signs in with.",
             "type": "string"
@@ -5863,7 +5880,8 @@
           "opaqueEpoch",
           "allowWebVault",
           "authProtocolVersion",
-          "allowDeviceRequests"
+          "allowDeviceRequests",
+          "devicesSupport"
         ],
         "type": "object"
       },
@@ -6020,6 +6038,16 @@
       "RefreshRequest": {
         "additionalProperties": false,
         "properties": {
+          "clientFeatures": {
+            "description": "As `DeviceDto.clientFeatures`. It replaces what the device reported before; left out,\nthe device counts as supporting none.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "grantType": {
             "description": "Must be `\"refresh_token\"`.",
             "type": "string"
@@ -7477,7 +7505,7 @@
             "type": "string"
           },
           "backupRecipient": {
-            "description": "The age recipient the backups are encrypted to.",
+            "description": "The Klavidor backup key (`klavidor1-backup-...`) the backups are encrypted to.",
             "type": "string"
           },
           "backups": {
@@ -8813,7 +8841,7 @@
             "type": "string"
           },
           "signature": {
-            "description": "The signer's `sig1` signature, 3373 bytes.",
+            "description": "The signer's signature: `sig1`, 3373 bytes, or `sig2`, 4691.",
             "type": "string"
           }
         },
@@ -31240,7 +31268,7 @@
                 }
               }
             },
-            "description": "A static HTML page a client that is not a page of this server (the browser extension) opens to ask for a passkey or security key, with the PRF extension, for this server's relying party, or (with `mode=create`) to make one. It takes the request in the URL fragment (`options`, `state`, `redirect` or `extension`, `rk`, `prf`, `mode`) and answers only an extension redirect address, or opener, named by `KEMLOCK_BROWSER_EXTENSION_IDS`, or the Klavidor app's callback `kemlock://sso` (exact text; it needs `rk` in the fragment, the app's one-time ECDH P-256 public key, base64url of the 65-byte uncompressed point, and the page does nothing without it; the answer is sealed to it with ECDH P-256, HKDF-SHA-256 (salt `epk || rk`, info `kemlock-webauthn-result-v1`) and AES-256-GCM (additional data the `state`), and is in its query, `?epk=...&result=...&state=...`, not a fragment). That callback only ever carries the result of `mode=create`: any app can claim the `kemlock` scheme on Android, so `mode=get` (or no `mode`) for it is refused as `invalid` before any prompt, and no assertion or PRF evaluation of one is ever sent to it. With `mode` left out or `get`, for an extension redirect address or opener, `options` are the PublicKeyCredentialRequestOptions and the answer is `{state, credential, prf?}` with an assertion. With `mode=create`, `options` are the PublicKeyCredentialCreationOptions of `POST /kem/v1/account/passkeys/options` or the security key's (every binary value base64url; an `rp.id` other than this server's host is refused as `invalid`), `prf=0` makes a security key without the PRF extension, and the answer is `{state, credential, prf?}` with `credential` as PublicKeyCredential.toJSON() writes it and the PRF output only in `prf`. A failure is `{state, error}` with `cancelled`, `unavailable`, `invalid` or, in create mode, `exists` (the authenticator already holds a credential the options excluded)"
+            "description": "A static HTML page a client that is not a page of this server (the browser extension) opens to ask for a passkey or security key, with the PRF extension, for this server's relying party, or (with `mode=create`) to make one. It takes the request in the URL fragment (`options`, `state`, `redirect` or `extension`, `rk`, `v`, `rs`, `prf`, `mode`) and answers only an extension redirect address, or opener, named by `KEMLOCK_BROWSER_EXTENSION_IDS`, or the Klavidor app's callback `kemlock://sso` (exact text; it needs `rk` in the fragment, the app's one-time ECDH P-256 public key, base64url of the 65-byte uncompressed point, and the page does nothing without it; the answer is sealed to it with ECDH P-256, HKDF-SHA-256 (salt `epk || rk`, info `kemlock-webauthn-result-v1`) and AES-256-GCM (additional data the `state`), and is in its query, `?epk=...&result=...&state=...`, not a fragment). A server that lists `webauthn-seal-2` also takes a second seal: with `v=2` and `rs` (base64url of 32 random bytes the app makes for this request) in the fragment, the HKDF input is the ECDH secret followed by `rs`, the info is `kemlock-webauthn-result-v2` and the query also carries `v=2`. It never falls back to the first seal: the page does nothing for another `v`, for `rs` without `v=2`, for `v=2` without exactly 32 bytes of `rs`, or for either of them with any other address. That callback only ever carries the result of `mode=create`: any app can claim the `kemlock` scheme on Android, so `mode=get` (or no `mode`) for it is refused as `invalid` before any prompt, and no assertion or PRF evaluation of one is ever sent to it. With `mode` left out or `get`, for an extension redirect address or opener, `options` are the PublicKeyCredentialRequestOptions and the answer is `{state, credential, prf?}` with an assertion. With `mode=create`, `options` are the PublicKeyCredentialCreationOptions of `POST /kem/v1/account/passkeys/options` or the security key's (every binary value base64url; an `rp.id` other than this server's host is refused as `invalid`), `prf=0` makes a security key without the PRF extension, and the answer is `{state, credential, prf?}` with `credential` as PublicKeyCredential.toJSON() writes it and the PRF output only in `prf`. A failure is `{state, error}` with `cancelled`, `unavailable`, `invalid` or, in create mode, `exists` (the authenticator already holds a credential the options excluded)"
           },
           "429": {
             "content": {
