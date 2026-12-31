@@ -1,6 +1,6 @@
 // Saving a change of type (convert.ts): the new item in the old one's place, the links moved to it,
 // and the old item to the Trash, in one batch that either does all of it or none. Undo takes the same
-// steps back. No React in here: the writes are injected, so the order and the failures are tested
+// steps back. The links move as the apps move them (kemlock-core lib/features/convert/apply.dart). No React in here: the writes are injected, so the order and the failures are tested
 // with fakes.
 //
 // A note with files is not trashed: a file is kept by the server under one item's id, and only a note
@@ -73,6 +73,31 @@ export function relinkFields(other: VaultItem, oldId: string, newId: string, new
   return Object.keys(fields).length > 0 ? fields : undefined;
 }
 
+/** The fields that make `other` stop naming `oldId`. */
+function dropFields(other: VaultItem, oldId: string): ItemData | undefined {
+  const old = oldId.toLowerCase();
+  const fields: ItemData = {};
+  const links = readLinks(other.data);
+  if (links.includes(old)) fields['links'] = writeLinks(other.data, links.filter((held) => held !== old));
+  if (accountLink(other.data) === old) fields['accountId'] = undefined;
+  if (legacyLink(other.data) === old) fields['linkedLoginId'] = undefined;
+  return Object.keys(fields).length > 0 ? fields : undefined;
+}
+
+/**
+ * What becomes of the old item: its links move to the new one, so it goes to the Trash without them.
+ * A note with files stays, linked to the new item alone.
+ */
+function oldFields(source: VaultItem, request: ConvertRequest, now: Date): ItemData {
+  const fields: ItemData = request.filesStay ? {} : { trashedAt: now.toISOString() };
+  if (request.filesStay || source.data?.['links'] !== undefined) {
+    fields['links'] = writeLinks(source.data, request.filesStay ? [request.id] : []);
+  }
+  if (legacyLink(source.data) !== undefined) fields['linkedLoginId'] = undefined;
+  if (accountLink(source.data) !== undefined) fields['accountId'] = undefined;
+  return fields;
+}
+
 /** The new item's body with the links the form chose, the one-way ones kept where the type has them. */
 function createdFields(request: ConvertRequest): ItemData {
   const { source, kind, fields } = request;
@@ -131,17 +156,18 @@ export async function applyConversion(
   if (!made && (!current || current.revision !== source.revision)) throw new ConvertSaveError('changed');
 
   const fields = createdFields(request);
-  const old: ItemData = request.filesStay
-    ? { links: writeLinks(source.data, [id]), linkedLoginId: undefined, accountId: undefined }
-    : { trashedAt: (vault.now?.() ?? new Date()).toISOString() };
-  const writes: Array<{ item: VaultItem; fields: ItemData }> = [{ item: source, fields: old }];
-  const chosen = new Set(request.links.map((other) => other.toLowerCase()));
   const all = [...store.items.values()];
+  const writes: Array<{ item: VaultItem; fields: ItemData }> = [
+    { item: source, fields: oldFields(source, request, vault.now?.() ?? new Date()) },
+  ];
+  const chosen = new Set(request.links.map((other) => other.toLowerCase()));
+  const linked = new Set(linkedItems(source, all).map((other) => other.id));
   for (const other of all) {
-    if (other.id === source.id || other.id === id || !chosen.has(other.id.toLowerCase())) continue;
+    const picked = chosen.has(other.id.toLowerCase());
+    if (other.id === source.id || other.id === id || !(picked || linked.has(other.id))) continue;
     if (other.data === null || other.held || !deps.writable(other)) continue;
-    // An item only the form added links to the new one; one linked to the old item moves over.
-    const change = relinkFields(other, source.id, id, kind);
+    // One the form links to moves over to the new item; one the person took out of it lets go.
+    const change = picked ? relinkFields(other, source.id, id, kind) : dropFields(other, source.id);
     if (change) writes.push({ item: other, fields: change });
   }
   const undo: Conversion = {
@@ -201,13 +227,10 @@ export async function undoConversion(deps: ConvertDeps, conversion: Conversion):
   for (const entry of conversion.changed) {
     const item = store.items.get(entry.id);
     if (!item || item.data === null || item.held) continue;
-    if (item.revision === entry.revision) {
+    if (item.revision === entry.revision || item.id === source.id) {
       inputs.push(inputFor(item, entry.before));
-    } else if (item.id === source.id) {
-      // Changed since: only what made it give way is taken back.
-      const others = readLinks(item.data).filter((other) => other !== created.id.toLowerCase());
-      inputs.push(inputFor(item, { trashedAt: undefined, links: writeLinks(item.data, others) }));
     } else {
+      // Changed since: its other edits stay, and its link goes back to the old item.
       const change = renamedLinkFields(item, created.id, source.id);
       if (change) inputs.push(inputFor(item, change));
     }
