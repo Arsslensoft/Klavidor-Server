@@ -349,6 +349,15 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     dpopProof(htm, htu, nonce, accessToken) {
       return deps.dpop.proof(htm, htu, nonce, accessToken);
     },
+    dpopSign(htm, htu, nonce, accessToken, ask) {
+      return deps.dpop.signed(htm, htu, nonce, accessToken, ask);
+    },
+    dpopForSignIn() {
+      return deps.dpop.forSignIn();
+    },
+    dpopRetire(hash) {
+      return deps.dpop.retire(hash);
+    },
     async totpUri(secret, options) {
       return parse<TotpEnrolment>(
         (await current()).totpEnrol(

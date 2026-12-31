@@ -249,6 +249,16 @@ export const crypto: CryptoPort = {
     calls.push('dpopProof');
     return ['proof', htm, htu, nonce ?? '', accessToken ? 'ath' : ''].join('|');
   },
+  async dpopSign(htm, htu, nonce, accessToken) {
+    const proof = await this.dpopProof(htm, htu, nonce, accessToken);
+    return { proof, device: { status: 'none' as const } };
+  },
+  async dpopForSignIn() {
+    calls.push('dpopForSignIn');
+  },
+  async dpopRetire() {
+    calls.push('dpopRetire');
+  },
   async totpUri(secret) {
     return `otpauth://totp/Kemlock?secret=${secret ?? 'NEWSECRET'}`;
   },

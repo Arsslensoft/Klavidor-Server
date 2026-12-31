@@ -272,6 +272,12 @@ export interface CryptoPort {
   openItem(input: OpenInput): Promise<string>;
   /** An RFC 9449 proof signed with the device's DPoP key, which never leaves the worker. */
   dpopProof(htm: string, htu: string, nonce?: string, accessToken?: string): Promise<string>;
+  /** A DPoP proof and, over it, the second device key's signature. */
+  dpopSign: CryptoApi['dpopSign'];
+  /** Before a sign-in: reads the stored device keys anew. */
+  dpopForSignIn(): Promise<void>;
+  /** After a mismatch or a loss of the second key: deletes the pair that held it. */
+  dpopRetire(hash?: string): Promise<void>;
   /** An `otpauth://` URI for a base32 secret, or for a fresh one when none is given. */
   totpUri(secret?: string): Promise<string>;
   /** A new Send link key: 32 random bytes, base64url. */
@@ -752,6 +758,9 @@ export function fromWorker(api: CryptoApi): CryptoPort {
         itemKey: encodeB64(input.itemKey),
       }),
     dpopProof: (htm, htu, nonce, accessToken) => api.dpopProof(htm, htu, nonce, accessToken),
+    dpopSign: (htm, htu, nonce, accessToken, ask) => api.dpopSign(htm, htu, nonce, accessToken, ask),
+    dpopForSignIn: () => api.dpopForSignIn(),
+    dpopRetire: (hash) => api.dpopRetire(hash),
     async totpUri(secret) {
       return (await api.totpUri(secret)).uri;
     },

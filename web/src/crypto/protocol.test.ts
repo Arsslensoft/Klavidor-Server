@@ -240,6 +240,9 @@ function dpopStub(): Dpop {
     proof: vi.fn(async () => 'proof'),
     thumbprint: vi.fn(async () => 'thumbprint'),
     reset: vi.fn(async () => undefined),
+    signed: vi.fn(async () => ({ proof: 'signed-proof', device: { status: 'none' as const } })),
+    forSignIn: vi.fn(async () => undefined),
+    retire: vi.fn(async () => undefined),
   };
 }
 

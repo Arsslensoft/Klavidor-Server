@@ -766,6 +766,25 @@ export class CryptoError extends Error {
   }
 }
 
+/** What a request needs the second device key for. */
+export interface DeviceAsk {
+  /** 1 sign-in, 2 refresh, 4 approval. */
+  purpose: 1 | 2 | 4;
+  subject: Uint8Array;
+  /** The hash of the key the server last answered this session's tokens to. */
+  enrolled?: string;
+  /** The server refused the request for want of a proof. */
+  required?: boolean;
+}
+
+/**
+ * The second key's part of a request, base64url. `none`: it goes without one. `busy`: the key can't
+ * be used just now. `lost`: the server knows a key this browser no longer has.
+ */
+export type DeviceSigned =
+  | { status: 'signed'; publicKey: string; signature: string; hash: string }
+  | { status: 'none' | 'busy' | 'lost' };
+
 /** The page's view of the worker: `crypto` in index.ts. */
 export interface CryptoApi {
   /** `Argon2id(password, salt, m, t, p)`. A `Uint8Array` is transferred and wiped. */
@@ -893,6 +912,21 @@ export interface CryptoApi {
    * `htu` may carry a query; it is dropped.
    */
   dpopProof(htm: string, htu: string, nonce?: string, accessToken?: string): Promise<string>;
+  /**
+   * A DPoP proof and, over it, the second device key's signature (docs/crypto.md, "Device
+   * proofs"). The second key never leaves the worker.
+   */
+  dpopSign(
+    htm: string,
+    htu: string,
+    nonce: string | undefined,
+    accessToken: string | undefined,
+    ask: DeviceAsk,
+  ): Promise<{ proof: string; device: DeviceSigned }>;
+  /** Before a sign-in: reads the stored keys anew, dropping a pair whose second key is unreadable. */
+  dpopForSignIn(): Promise<void>;
+  /** After a mismatch or a loss: deletes the pair while it still holds the key of `hash`. */
+  dpopRetire(hash?: string): Promise<void>;
   /** A TOTP enrolment: a fresh secret, or the URI for `secret` (base32) when given. */
   totpUri(secret?: string, options?: TotpOptions): Promise<TotpEnrolment>;
 
@@ -1415,6 +1449,12 @@ export interface Ops {
     args: [htm: string, htu: string, nonce?: string, accessToken?: string];
     result: string;
   };
+  dpopSign: {
+    args: [htm: string, htu: string, nonce: string | undefined, accessToken: string | undefined, ask: DeviceAsk];
+    result: { proof: string; device: DeviceSigned };
+  };
+  dpopForSignIn: { args: []; result: void };
+  dpopRetire: { args: [hash?: string]; result: void };
   totpUri: { args: [secret?: string, options?: TotpOptions]; result: TotpEnrolment };
   sendNewKey: { args: []; result: string };
   sealSend: { args: [input: SealSendInput]; result: SealedSend };
