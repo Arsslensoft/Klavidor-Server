@@ -2176,6 +2176,20 @@ async fn a_wrong_password_counts_once() {
             .await;
         assert_eq!(started.status, StatusCode::OK, "start {n}");
     }
+    // A minute on the address may start again: what stops the eleventh is the account's count.
+    rig.app.clock.advance(time::Duration::seconds(61));
+    let refused = client
+        .send(
+            "POST",
+            "/kem/v2/auth/sign-in/start",
+            Req {
+                body: Some(request),
+                peer: Some(peer),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -2217,6 +2231,7 @@ async fn each_check_of_a_combined_finish_fails_alone() {
             }
         };
     let other_jkt = other.key.thumbprint();
+    let other_jkt_again = other_jkt.clone();
     refused(
         "the device MAC",
         StatusCode::UNAUTHORIZED,
@@ -2287,6 +2302,18 @@ async fn each_check_of_a_combined_finish_fails_alone() {
         .expect("it")
         .id;
     assert_eq!(rig.app.store.devices_of(id).len(), devices + 1);
+
+    // With a second step on, a wrong device MAC brings no challenge either.
+    rig.app.clock.advance(time::Duration::seconds(61));
+    set_totp(&rig, "v1@example.org", true).await;
+    refused(
+        "the device MAC, with a second step on",
+        StatusCode::UNAUTHORIZED,
+        Box::new(move |body: &mut Value, opened: &Opened| {
+            body["deviceMac"] = json!(b64(&device_mac(&opened.session_key, &other_jkt_again)));
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3281,4 +3308,83 @@ async fn the_renewal_hint_is_left_out_when_the_second_step_will_bring_a_move() {
     rig.app.api.live.set_strong_sign_in(StrongSignIn::Off);
     let (_, first, _) = password_step(&rig, email).await;
     assert_eq!(first["rekeyOpaqueEpoch"], 2, "{first}");
+}
+
+#[tokio::test]
+async fn the_older_opaque2_finish_takes_only_the_right_device_mac() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "older-finish@example.org";
+    moved_account(&rig, &client, email).await;
+    let public = opaque2_public(&rig.app, 1);
+    for (mac_of, status) in [
+        (None, StatusCode::BAD_REQUEST),
+        (Some(rig.client().key.thumbprint()), StatusCode::UNAUTHORIZED),
+        (Some(client.key.thumbprint()), StatusCode::OK),
+    ] {
+        let (state, request) =
+            opaque2::client_login_start(&PASSWORD, email.as_bytes(), 1, &public)
+                .expect("login start");
+        let started = anonymous(
+            &client,
+            "/kem/v2/auth/login/start",
+            json!({"email": email, "request": b64(&request)}),
+        )
+        .await;
+        assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+        let started = started.json();
+        let response = unb64(started["response"].as_str().expect("response"));
+        let (finalization, session_key, _) =
+            opaque2::client_login_finish(state, &PASSWORD, &response).expect("login finish");
+        let mut body = json!({
+            "email": email,
+            "loginState": started["loginState"],
+            "finalization": b64(&finalization),
+            "device": test_device(),
+        });
+        if let Some(jkt) = &mac_of {
+            body["deviceMac"] = json!(b64(&device_mac(&session_key, jkt)));
+        }
+        let reply = anonymous(&client, "/kem/v2/auth/login/finish", body).await;
+        assert_eq!(reply.status, status, "{:?}", reply.json());
+        assert_eq!(
+            reply.json().get("tokens").is_some(),
+            status == StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_opaque1_sign_in_started_before_a_move_does_not_finish() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "moved-meanwhile@example.org";
+    register_and_sign_in(&client, email).await;
+    let (state, request) =
+        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("login start");
+    let started = anonymous(
+        &client,
+        "/kem/v1/auth/opaque/start",
+        json!({"email": email, "request": b64(&request)}),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (finalization, _, _) =
+        kemlock_crypto::opaque::client_login_finish(state, &PASSWORD, &response)
+            .expect("login finish");
+    on_opaque2(&rig.app, email, &PASSWORD, 1).await;
+    let reply = anonymous(
+        &client,
+        "/kem/v1/auth/opaque/finish",
+        json!({
+            "email": email,
+            "loginState": started["loginState"],
+            "finalization": b64(&finalization),
+            "device": test_device(),
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
 }
