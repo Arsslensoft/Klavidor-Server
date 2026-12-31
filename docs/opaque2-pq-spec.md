@@ -1,7 +1,8 @@
 # Klavidor Post-Quantum Authentication Specification (`opaque2`)
 
 > **Status:** the exchange is implemented in `kemlock-crypto` and the server; the sign-in around it
-> (section 4) is specified and not built; nothing is offered yet  
+> (section 4) is specified and not built; nothing is offered yet. The independent review of 31 December
+> 2026 passed section 4 for coding; the code that moves accounts (4.10) still needs its own review  
 > **Date:** 2026-12-03, section 4 and status 2026-12-31  
 > **Builds on:** [crypto.md](./crypto.md), [resilience-spec.md](./resilience-spec.md), [sig2-pq-spec.md](./sig2-pq-spec.md)
 >
@@ -11,7 +12,8 @@
 > "The Secret Key").
 >
 > Before it is offered:
-> - section 4 has to pass an independent review, and then be built on the server and in every client;
+> - section 4 has to be built on the server and in every client, and the code of 4.10 has to pass an
+>   independent review before it is merged;
 > - every client that reports `opaque2` among its features has to sign in, sign up, re-check a
 >   password and move an account as section 4 says;
 > - the admin setting stays `off` until then (4.12).
@@ -259,6 +261,10 @@ login response       = server_nonce (32) ‖ ct_e (1600) ‖ ct_c (1600)
   session_key        = HKDF(ikm, tr2, L("session"), 64)
 ```
 
+The OPRF is RFC 9497 ristretto255-SHA512 in mode OPRF (0x00). `blinded` is Blind(password input);
+`oprf_output` is Finalize(password input, blind, evaluated). A client refuses an `evaluated` equal to
+its `blinded`.
+
 The client accepts a response only when the envelope opens, the hash inside it is that of the
 `kx1Public` it used, and `server_mac` verifies in constant time. Only then does it hold a finalization,
 a session key and an export key. **Every client library must return the session key** (*new*:
@@ -350,6 +356,7 @@ No session. A DPoP proof is required, as at today's start.
 6. Seal the login state and answer.
 
 A part whose GCM tag, point or ciphertext doesn't open is `400 invalid-request` for the whole request.
+The reserved guess is given back, since nothing was answered.
 That depends only on what the caller sent, never on the account.
 
 The rule of step 5 holds at **every** start endpoint, `/kem/v1/auth/opaque/start` and
@@ -460,12 +467,16 @@ for would cancel that change (**Decided here** for the last).
 2. `publicKey` is the advertised key of 4.3, byte for byte (and so the remembered one, if any).
 3. If either fails: `serverChanged`. It drops the tokens, tries to sign the new session out without
    waiting for the result, and remembers nothing (**Decided here** for the sign-out).
+   It signs out only if it sent no `device.id`; otherwise it just drops the tokens.
 4. It remembers the identity key if it had none, and after `protocol: 2` sets the protocol pin to 2.
    It does so at once, also when a second step is still owed (**Decided here**: the server has proven
    itself by then). After `protocol: 1` it remembers the identity key and **no** pin.
 5. The Secret Key version pin is set as today.
 
 The web vault makes every check and remembers nothing: the server serves its code.
+
+`test-vectors/sign-in.json`, made by `kemlock-crypto`, pins `deviceMac`, both `identity.mac`, `move_key`
+and `recordMac`. Every client tests against it.
 
 ### 4.7 Errors, and what the client does
 
@@ -492,8 +503,9 @@ screen can offer "Server was restored" (4.11). It never tells which parts failed
 - `/kem/v2/auth/login/start` stays, for re-checks (4.9) and rolled-back servers (4.11).
 - `/kem/v2/auth/login/finish` stays and **requires `deviceMac`** (*new*, same label), and answers
   `identity` (**Decided here**). No released client signs in through it, since prelogin has always
-  said protocol 1. So whoever strips `signIn` from the answer of a new server gains nothing: the
-  device's fallback carries no `deviceMac` and is refused with `400`.
+  said protocol 1. So stripping `signIn` gains nothing against a device with a protocol pin: its
+  fallback carries no `deviceMac` and is refused with `400`. A device without one falls back to
+  `opaque1`, as in 4.14.
 - None of them gives a `moveGrant`.
 
 ### 4.9 A signed-in device: re-checks, password changes and the account's keys
@@ -528,6 +540,7 @@ it alone checks the other devices and tries the new record first. The server ans
 
 **A first password** keeps the stored protocol, which is 1 unless the account had moved before. For
 protocol 2 with no remembered identity the advertised key is used, as at sign-up (**Decided here**).
+It remembers nothing. As at sign-up, a false server could take this record; 4.14 says so.
 
 **`GET /kem/v1/account/keys`** gains `authProtocolVersion` and `opaqueEpoch` (*new*), present when the
 account has a password record. If they differ from what the device just signed in with, another device
@@ -546,8 +559,9 @@ signed in. The device does it by itself after a sign-in and shows nothing.
 
 **When a `moveGrant` is given.** Only for a sign-in through 4.6 whose **first step was the password**,
 whichever second step finished it. Never for single sign-on, a passkey, an approval or a session. The
-second-step challenge therefore carries the move key below when its first step was such a sign-in
-(*new*); a challenge without one brings no grant. And all of these hold:
+second-step challenge therefore carries the move key below and the account mark checked at finish, when
+its first step was such a sign-in (*new*); a challenge without them brings no grant. A grant is given
+only if the account's mark is still that one, and carries that mark. And all of these hold:
 
 - the account has a password record, its home is this server, it isn't disabled or being deleted;
 - no change of address waits;
@@ -565,6 +579,9 @@ move_key  = HMAC-SHA512(session_key, "kemlock/v2/account-move/key")
 recordMac = HMAC-SHA512(move_key, "kemlock/v2/account-move/record" ‖ u32be(epoch) ‖ u32be(keyVersion)
                                   ‖ lp(upload) ‖ lp(wrappedRootKey))
 ```
+
+`test-vectors/sign-in.json`, made by `kemlock-crypto`, pins `deviceMac`, both `identity.mac`, `move_key`
+and `recordMac`. Every client tests against it.
 
 **The three sealed values** share these rules. Each has its own purpose and the expiry of the grant:
 the whole move ends **5 minutes** after it was given (**Decided here**). Each is bound to the account,
@@ -619,7 +636,8 @@ start a token refresh, and not counted as a wrong password: **Decided here**); t
    the vault's home is this server, the account isn't disabled or being deleted, `epoch` is still the
    active one, and the change goes up: from protocol 1 to 2, or to a higher epoch;
 4. write record, wrap, protocol 2 and epoch, on the condition that the row hasn't changed since it was
-   read. Nothing else is written; a waiting change of address is not deleted.
+   read. It also sets `updated_at`, the condition other writes of the account depend on. Nothing else
+   is written; a waiting change of address is not deleted.
 
 If a check of step 3 or the condition fails nothing is written, and the answer is `409
 account-changed`. After the transaction it writes the audit event `account.sign_in_moved` (device, no
@@ -698,21 +716,14 @@ A client that supports it makes a protocol 2 account when the feature is listed:
 
 ### 4.13 Epochs
 
-- `klavidor-cli opaque-epoch rotate` refuses to make a ninth live epoch, and says which is the oldest
-  and how many accounts still use it.
+- `klavidor-cli opaque-epoch rotate` makes a new active epoch.
 - `opaque-epoch purge <epoch>` stays as it is: it removes an epoch that **no** account uses, and
   refuses otherwise.
-- `opaque-epoch retire <epoch>` (*new*) removes an epoch **although** accounts use it, so that a
-  renewal after a break-in is never stuck. It lists those accounts, says that their password will no
-  longer work and that they need their Recovery Kit or another device, and does nothing without
-  `--yes`. It refuses the active epoch. Those accounts then get the stand-in.
-- Both, and `rotate`, take effect when the server is restarted, on every replica. While replicas
+- There is no `retire` yet. `rotate` refuses a ninth live epoch, names the oldest and lists the
+  accounts on it: they must sign in, so that they move, or be deleted; then `purge` removes it.
+  `retire` may be added only together with a route that gives such an account a new password.
+- `rotate` and `purge` take effect when the server is restarted, on every replica. While replicas
   differ, a start can meet `409 sign-in-keys-changed`.
-
-**Open before `retire` ships:** a person whose epoch was retired can open the vault with the Recovery
-Kit, a passkey or another device, but the server has no route that gives them a new password: a change
-asks for the old one, and a first password is only for an account with no record. Task 2 has to add one
-or `retire` has to say so.
 
 ### 4.14 What this doesn't protect against
 
@@ -733,7 +744,12 @@ or `retire` has to say so.
   It ends when they move, or when the old sign-in is removed. Nothing else in an answer tells the
   protocol: every email gets the same members and sizes, and the same work.
 - **The older `opaque1` finish** has no `deviceMac`: someone in between can still bind such a sign-in
-  of an old client to their own device key.
+  of an old client, or of a new one without a protocol pin whose prelogin answer lost `signIn`, to
+  their own device key.
+- **New records sent after a re-check** (password, address, key replacement, re-key) have no
+  `recordMac`. Someone who can change the traffic can swap them, as today.
+- **A first password on protocol 2**, on a device that remembers no identity key, goes to the advertised
+  key. It remembers nothing. As at sign-up, a false server could take this record.
 - **Whoever has the database and `server.key`** can answer as the server and test guesses offline. That
   is unchanged.
 - **Spent states, grants and tickets** are remembered per process, so several replicas could each accept
@@ -764,10 +780,10 @@ the password can't make a device remember a wrong identity key, at sign-in (4.6)
      and run the same number of OPRF, KEM and database operations.
    - Each check of 4.3, 4.4 and 4.6 fails alone, with the answer given there. A wrong `deviceMac` gets no
      token and no challenge. A wrong or missing `identity` leaves nothing remembered.
-   - Vectors, made by the server's crypto crate and used by Rust, WebAssembly and Dart: `deviceMac`,
-     `identity.mac` for both protocols, `move_key` and `recordMac`.
-5. **The move (4.10), to be written with it:** a grant, ticket or `pending` of another account, device key
-   or mark is refused, and so is a record without the right `recordMac`; a grant and a ticket work once; keys replaced, a change of address or a
-   new epoch during the move make the commit fail and leave the old record; a repeated commit answers
-   `204`; a false server can't receive the new record; a replica gets the new wrap and keeps no password
-   record.
+   - `test-vectors/sign-in.json` holds in Rust, WebAssembly and Dart (4.6).
+5. **The move (4.10), to be written with it:** a grant, ticket or `pending` of another account, device
+   key or mark is refused, and so is a record without the right `recordMac`; a grant and a ticket work
+   once; keys replaced, a change of address or a new epoch during the move make the commit fail and
+   leave the old record; a repeated commit answers `204`; a false server can't receive the new record;
+   a replica gets the new wrap and keeps no password record;
+   `a_password_changed_during_the_second_step_brings_no_grant`.
