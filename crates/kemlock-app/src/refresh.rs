@@ -266,10 +266,13 @@ impl<
         raw: &[u8],
         shown: Option<Shown<'_>>,
     ) -> Result<(Option<KeyHash>, Option<KeyHash>), AppError> {
-        if !self.holds_key(token, jkt).await? {
+        let held = self.sessions.devices.second_key(token.device).await?;
+        // With no hash held and no proof shown there is nothing to check. And a proof is not
+        // looked at for a device that is gone or has another DPoP key: today's rules end that
+        // session.
+        if (held.is_none() && shown.is_none()) || !self.holds_key(token, jkt).await? {
             return Ok((None, None));
         }
-        let held = self.sessions.devices.second_key(token.device).await?;
         let proven = pq_proof::proven(shown, Purpose::Refresh, raw)?;
         if let Err(error) = pq_proof::compare(held.as_ref(), proven.as_ref()) {
             // Another key than the device's: whoever sends it is not the device that enrolled.
