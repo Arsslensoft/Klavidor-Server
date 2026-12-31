@@ -27,6 +27,7 @@ use common::{
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
 use kemlock_app::admin::StrongSignIn;
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::{
@@ -3151,8 +3152,190 @@ async fn an_opaque2_login_takes_a_device_proof_over_the_login_state() {
         "/kem/v2/auth/login/finish",
         &body,
         &unb64(login_state),
-        kemlock_app::devices::pq_proof::Purpose::Refresh,
-        kemlock_app::devices::pq_proof::Purpose::SignIn,
+        Purpose::Refresh,
+        Purpose::SignIn,
     )
     .await;
+}
+
+// ---- the second device key through the combined request (docs/crypto.md, "Device proofs") ----
+
+const COMBINED_FINISH: &str = "/kem/v2/auth/sign-in/finish";
+
+/// An address for an account on each protocol, with the pair its sign-in finishes with.
+const BOTH_PROTOCOLS: [(&str, (u8, Option<u32>)); 2] =
+    [("v1@example.org", (1, None)), ("v2@example.org", (2, Some(1)))];
+
+/// An account of `email` on `protocol`, with a session of it.
+async fn account_on(rig: &Rig, client: &Client, email: &str, protocol: u8) -> Session {
+    let session = register_and_sign_in(client, email).await;
+    if protocol == 2 {
+        on_opaque2(&rig.app, email, &PASSWORD, 1).await;
+    }
+    session
+}
+
+/// A combined sign-in ready to finish: the exchange that opened, the finish's body and the
+/// subject its device proof signs.
+async fn ready_to_finish(
+    client: &Client,
+    email: &str,
+    expected: (u8, Option<u32>),
+) -> (Opened, Value, Vec<u8>) {
+    let mut started = combined_start(client, email, &PASSWORD).await;
+    assert_eq!(started.opened.len(), 1, "{email}");
+    let opened = started.opened.remove(0);
+    assert_eq!((opened.protocol, opened.epoch), expected, "{email}");
+    let login_state = &started.body["loginState"];
+    let body = finish_body(client, email, login_state, &opened);
+    let subject = unb64(login_state.as_str().expect("loginState"));
+    (opened, body, subject)
+}
+
+#[tokio::test]
+async fn the_combined_request_takes_a_device_proof_with_either_protocol() {
+    for (email, expected) in BOTH_PROTOCOLS {
+        let rig = rig();
+        let client = rig.client();
+        account_on(&rig, &client, email, expected.0).await;
+        let (_opened, body, subject) = ready_to_finish(&client, email, expected).await;
+        common::signs_in_proving(
+            &rig.app,
+            &client,
+            COMBINED_FINISH,
+            &body,
+            &subject,
+            Purpose::Refresh,
+            Purpose::SignIn,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_step_after_the_combined_request_keeps_the_key_of_its_own_proof() {
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    for (email, expected) in BOTH_PROTOCOLS {
+        let rig = rig();
+        let client = rig.client();
+        account_on(&rig, &client, email, expected.0).await;
+        let user = rig.app.store.user_by_email(email).expect("the account").id;
+        rig.app
+            .store
+            .put(&TwoFactor {
+                user,
+                method: TwoFactorMethod::Totp,
+                sealed_secret: rig
+                    .app
+                    .crypto
+                    .seal(kemlock_app::sealed::PURPOSE_TOTP, SECRET.as_bytes()),
+                enabled: true,
+                created_at: rig.app.clock.now(),
+            })
+            .await
+            .expect("the second step is stored");
+
+        let (_opened, body, subject) = ready_to_finish(&client, email, expected).await;
+        let owed = common::post_proving(
+            &client,
+            COMBINED_FINISH,
+            None,
+            &body,
+            1,
+            Purpose::SignIn,
+            &subject,
+        )
+        .await;
+        assert_eq!(owed.status, StatusCode::OK, "{:?}", owed.json());
+        assert_eq!(owed.json()["status"], "two_factor_required");
+        let devices = rig.app.store.devices_of(user);
+        assert_eq!(devices.len(), 1, "the password step registers nothing");
+        assert_eq!(rig.app.store.second_key_of(devices[0].id), None);
+
+        let challenge = owed.json()["challenge"]
+            .as_str()
+            .expect("a challenge")
+            .to_owned();
+        let code = totp_now(&rig.app, SECRET);
+        common::signs_in_proving(
+            &rig.app,
+            &client,
+            "/kem/v1/auth/two-factor",
+            &json!({"challenge": challenge, "method": "totp", "code": code}),
+            &unb64(&challenge),
+            Purpose::Refresh,
+            Purpose::SignIn,
+        )
+        .await;
+    }
+}
+
+/// A move is no way around a second key: a refused proof earns no grant, and the move leaves the
+/// device's hash where it was.
+#[tokio::test]
+async fn a_move_goes_around_no_second_key() {
+    let rig = rig();
+    let email = "v1@example.org";
+    register_and_sign_in(&rig.client(), email).await;
+    all_devices_can(&rig, email).await;
+    rig.app.api.live.set_strong_sign_in(StrongSignIn::Everyone);
+
+    let client = rig.client();
+    let (opened, mut body, subject) = ready_to_finish(&client, email, (1, None)).await;
+    body["device"] = device_that_can();
+    let refused = common::post_proving(
+        &client,
+        COMBINED_FINISH,
+        None,
+        &body,
+        1,
+        Purpose::Refresh,
+        &subject,
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.problem(), "device-proof-invalid");
+    assert!(refused.json()["moveGrant"].is_null());
+
+    let signed = common::post_proving(
+        &client,
+        COMBINED_FINISH,
+        None,
+        &body,
+        1,
+        Purpose::SignIn,
+        &subject,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    let body = signed.json();
+    assert!(body["moveGrant"].is_string(), "{body}");
+    let device = Fresh {
+        session: Session::from_tokens(&body["tokens"]),
+        client,
+        body,
+        opened,
+    };
+
+    let prepared = prepare_move(&rig, &device, email, &Vault::new()).await;
+    let committed = commit_move(&rig, &device, &prepared).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        common::held_second_key(&rig.app, &device.session),
+        Some(common::second_key_hash(1))
+    );
+    let bare = device
+        .client
+        .post(
+            "/kem/v1/auth/token",
+            json!({"grantType": "refresh_token", "refreshToken": device.session.refresh_token}),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::UNAUTHORIZED, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "device-proof-required");
 }
