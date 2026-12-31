@@ -1481,6 +1481,7 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
                 "bundleSignature": b64(&bundle_sig),
                 "sealedPrivateKeys": b64(&[0xcc; 189]),
                 "secretKeyVersion": 2,
+                "sealedSecretKey": b64(&[0x5e; 60]),
             }),
         )
         .await;
@@ -1564,6 +1565,9 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
     )
     .expect("open_v3");
     assert_eq!(recovered.as_bytes(), root_key.as_bytes());
+    // The copy of the Secret Key sent at registration is stored.
+    let keys = account_keys(&rig, &client, &pq_session).await;
+    assert_eq!(keys["sealedSecretKey"], b64(&[0x5e; 60]));
 
     // 5. Anti-enumeration on `/kem/v2/auth/login/start` for unknown email: returns identical 3608 B response.
     let (_ghost_state, ghost_req) =

@@ -587,6 +587,9 @@ pub struct Opaque2RegisterFinishRequest {
     /// `epoch` of the start's answer. The finish is refused when it is no longer the server's.
     #[serde(default)]
     pub opaque_epoch: Option<u32>,
+    /// With a Secret Key: it sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    pub sealed_secret_key: Option<String>,
 }
 
 impl Opaque2RegisterFinishRequest {

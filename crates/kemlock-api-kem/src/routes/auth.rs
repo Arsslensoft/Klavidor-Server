@@ -528,7 +528,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                             user: UserId(request.user_id),
                             email: request.email,
                             name: request.name,
-                            sealed_secret_key: None,
+                            sealed_secret_key: request
+                                .sealed_secret_key
+                                .as_deref()
+                                .map(|sealed| decode("sealedSecretKey", sealed))
+                                .transpose()?,
                             upload,
                             kdf: request.kdf.to_params()?,
                             public_bundle: decode("publicBundle", &request.public_bundle)?,
