@@ -92,6 +92,17 @@ async fn devices(store: &SqlStore) {
     DeviceRepo::upsert(store, &rekeyed).await.expect("upsert");
     assert_eq!(kept(store, phone.id).await.client_features, None);
 
+    // A key that goes takes the report with it, and one bound after it starts with none.
+    DeviceRepo::register(store, &phone).await.expect("register");
+    DeviceRepo::clear_key(store, phone.id, "thumbprint")
+        .await
+        .expect("cleared");
+    assert_eq!(kept(store, phone.id).await.client_features, None);
+    DeviceRepo::set_client_features(store, phone.id, "thumbprint", Some(&report))
+        .await
+        .expect("nothing to write");
+    assert_eq!(kept(store, phone.id).await.client_features, None);
+
     // The longest report fits.
     phone.client_features = Some((0..16).map(|n| format!("{n:0>32}")).collect());
     DeviceRepo::register(store, &phone).await.expect("register");
