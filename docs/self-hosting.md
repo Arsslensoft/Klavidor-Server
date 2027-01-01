@@ -265,7 +265,10 @@ verifying the email of a new account (below) does not change this answer. What l
   the real client address (see "Reverse proxies").
 - Asking about a free address makes the account, so it can't be done without leaving a trace.
 
-If who has an account is private, keep sign-ups closed and invite people.
+If who has an account is private, keep sign-ups closed and invite people. That closes it to
+outsiders only: anyone who can sign in can still ask, by making a space and looking up an address to
+invite. Each account gets 100 "no account" answers a day (counted by each replica), and the event
+log has who looked.
 
 ### Turning the web vault off (`KEMLOCK_ALLOW_WEB_VAULT`)
 
