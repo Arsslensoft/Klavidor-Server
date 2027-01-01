@@ -29,7 +29,7 @@ const MAIL_NAME_WORDS: usize = 6;
 /// The asking device's name as a mail shows it. Whoever asks chose it, with no account of their
 /// own, and knows the request's words. So a name is left out when it holds one of those words,
 /// letters that only look like plain ones, more words than a device's name has, or something a
-/// mail program could turn into a link.
+/// mail program could turn into a link or a number to call.
 fn mail_name(name: &str, phrase: &str) -> String {
     fn letters(text: &str) -> String {
         text.chars()
@@ -57,7 +57,12 @@ fn mail_name(name: &str, phrase: &str) -> String {
         .windows(2)
         .any(|pair| pair[0] == b'.' && pair[1].is_ascii_alphabetic())
         || name.matches('.').count() >= 3;
-    if plain && !quotes && !address && words <= MAIL_NAME_WORDS {
+    // Seven digits with no letter between them, however they are spaced out, is a number a phone
+    // offers to call.
+    let number = name
+        .split(|c: char| c.is_ascii_alphabetic())
+        .any(|run| run.chars().filter(char::is_ascii_digit).count() >= 7);
+    if plain && !quotes && !address && !number && words <= MAIL_NAME_WORDS {
         name.to_owned()
     } else {
         "(name not shown)".to_owned()
@@ -586,6 +591,7 @@ mod tests {
             "Web vault, a browser on macOS",
             "Klavidor for browsers, Chrome",
             "Klavidor on iPhone 15.2.1",
+            "Pixel 9 128 GB 2026",
         ] {
             assert_eq!(mail_name(name, phrase), name);
         }
@@ -593,6 +599,9 @@ mod tests {
             "klavidor-help.com",
             "See Example.COM",
             "Go to 203.0.113.9",
+            "Locked. Call 18005551234",
+            "Call 1-800-555-1234 now",
+            "Call (800) 555_12,34",
             "Blocked. Confirm your account with us today",
             "Your-account-is-locked-call-us-today",
         ] {
