@@ -13,8 +13,9 @@
 //!   client that never reads its response doesn't hold the connection (and its buffers) for ever;
 //! - a cap on the connections one client address holds (an IPv6 address by its /48), with the
 //!   trusted proxies exempt, because behind a proxy every connection comes from the proxy; for
-//!   those, the same number caps the requests with a body that one forwarded client has unanswered
-//!   ([`limit_proxied_client`]);
+//!   those, the same number caps the requests with a body that one forwarded client has unanswered,
+//!   and a quarter of the connection pool caps every request of that client until its answer has
+//!   been sent ([`limit_proxied_client`]);
 //! - a cap on the answers one client address has unread, so HTTP/2 streams with a shut window
 //!   cannot pin memory or open files without bound; further ones are answered 429;
 //! - a cap on all connections (4096 by default, and at most three quarters of the open-file limit);
@@ -372,28 +373,39 @@ impl HttpBody for HeldAnswer {
     }
 }
 
-/// The requests with a body that each client of a trusted proxy has not yet been answered. The
+/// The requests of each client of a trusted proxy that have not yet been answered. The
 /// per-address cap on connections can't count them (they all arrive from the proxy), and one
 /// client sending bodies a byte at a time would hold every connection the proxy may open.
+/// A second, higher cap counts every request until its answer's body has ended, so a client
+/// that asks for large files and reads nothing cannot take the pool.
 #[derive(Debug)]
 pub struct ProxiedClients {
     max: usize,
+    max_answers: usize,
     trusted: Vec<Proxy>,
     open: Mutex<HashMap<IpAddr, usize>>,
+    answers: Mutex<HashMap<IpAddr, usize>>,
 }
 
 impl ProxiedClients {
-    /// `max` for each client (0 for no limit), where `trusted` are the proxies.
-    pub fn new(max: usize, trusted: Vec<Proxy>) -> Arc<Self> {
+    /// `max` bodies for each client and `max_answers` requests in all (0 for no limit), where
+    /// `trusted` are the proxies.
+    pub fn new(max: usize, max_answers: usize, trusted: Vec<Proxy>) -> Arc<Self> {
         Arc::new(ProxiedClients {
             max,
+            max_answers,
             trusted,
             open: Mutex::new(HashMap::new()),
+            answers: Mutex::new(HashMap::new()),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_answers(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whom a request from `peer` for `client` is counted under: `None` unless a trusted proxy
@@ -402,19 +414,48 @@ impl ProxiedClients {
     fn key(&self, peer: IpAddr, client: IpAddr) -> Option<IpAddr> {
         let trusted = |ip: IpAddr| self.trusted.iter().any(|proxy| proxy.contains(ip));
         let (peer, client) = (peer.to_canonical(), client.to_canonical());
-        (self.max > 0 && trusted(peer) && !trusted(client)).then(|| address_key(client))
+        ((self.max > 0 || self.max_answers > 0) && trusted(peer) && !trusted(client))
+            .then(|| address_key(client))
     }
 
     fn admit(self: &Arc<Self>, key: IpAddr) -> Option<Proxied> {
-        let mut open = self.lock();
+        if self.max == 0 {
+            return Some(Proxied {
+                clients: None,
+                answers: false,
+                key,
+            });
+        }
+        Self::take(self, key, false)
+    }
+
+    fn admit_answer(self: &Arc<Self>, key: IpAddr) -> Option<Proxied> {
+        if self.max_answers == 0 {
+            return Some(Proxied {
+                clients: None,
+                answers: true,
+                key,
+            });
+        }
+        Self::take(self, key, true)
+    }
+
+    fn take(this: &Arc<Self>, key: IpAddr, answers: bool) -> Option<Proxied> {
+        let max = if answers { this.max_answers } else { this.max };
+        let mut open = if answers {
+            this.lock_answers()
+        } else {
+            this.lock()
+        };
         let count = open.entry(key).or_insert(0);
-        if *count >= self.max {
+        if *count >= max {
             return None;
         }
         *count += 1;
         drop(open);
         Some(Proxied {
-            clients: Arc::clone(self),
+            clients: Some(Arc::clone(this)),
+            answers,
             key,
         })
     }
@@ -422,13 +463,21 @@ impl ProxiedClients {
 
 /// One counted request; it ends when this is dropped.
 struct Proxied {
-    clients: Arc<ProxiedClients>,
+    clients: Option<Arc<ProxiedClients>>,
+    answers: bool,
     key: IpAddr,
 }
 
 impl Drop for Proxied {
     fn drop(&mut self) {
-        let mut open = self.clients.lock();
+        let Some(clients) = &self.clients else {
+            return;
+        };
+        let mut open = if self.answers {
+            clients.lock_answers()
+        } else {
+            clients.lock()
+        };
         if let Some(count) = open.get_mut(&self.key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -438,9 +487,44 @@ impl Drop for Proxied {
     }
 }
 
+/// Holds `permit` until the answer's body has been handed over or dropped.
+struct HeldProxied {
+    inner: Body,
+    _permit: Proxied,
+}
+
+impl HttpBody for HeldProxied {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn upgraded(response: &Response) -> bool {
+    response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS
+        || response
+            .headers()
+            .get(axum::http::header::UPGRADE)
+            .is_some()
+}
+
 /// The middleware for [`ProxiedClients`]: 429 for a client that has as many requests with a body
-/// unanswered as it may. It needs the client address settled, so it goes inside
-/// [`settle_client_address`](crate::client_addr::settle_client_address).
+/// unanswered as it may, or as many requests in all whose answers are still going out. Upgraded
+/// sockets are left out of the second count. It needs the client address settled, so it goes
+/// inside [`settle_client_address`](crate::client_addr::settle_client_address).
 pub async fn limit_proxied_client(
     State(clients): State<Arc<ProxiedClients>>,
     request: Request,
@@ -449,19 +533,36 @@ pub async fn limit_proxied_client(
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
     let client = request.extensions().get::<ClientAddr>();
     let key = match (peer, client) {
-        // A request without a body is whole once its head is here.
-        (Some(peer), Some(client)) if !request.body().is_end_stream() => {
-            clients.key(peer.0.ip(), client.0)
-        }
+        (Some(peer), Some(client)) => clients.key(peer.0.ip(), client.0),
         _ => None,
     };
     let Some(key) = key else {
         return next.run(request).await;
     };
-    let Some(_counted) = clients.admit(key) else {
+    // A request without a body is whole once its head is here.
+    let _counted = if request.body().is_end_stream() {
+        None
+    } else {
+        match clients.admit(key) {
+            Some(counted) => Some(counted),
+            None => return rate_limited(1).into_response(),
+        }
+    };
+    let Some(answer) = clients.admit_answer(key) else {
         return rate_limited(1).into_response();
     };
-    next.run(request).await
+    let response = next.run(request).await;
+    if upgraded(&response) || response.body().is_end_stream() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(HeldProxied {
+            inner: body,
+            _permit: answer,
+        }),
+    )
 }
 
 /// A socket that fails a write that makes no progress for `write_timeout`, and holds the
@@ -1677,7 +1778,7 @@ mod tests {
 
         let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
         let proxy = Proxy::parse("10.0.0.1").expect("an address");
-        let clients = ProxiedClients::new(1, vec![proxy]);
+        let clients = ProxiedClients::new(1, 8, vec![proxy]);
         let app = Router::new()
             .route("/", axum::routing::post(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(
@@ -1713,6 +1814,57 @@ mod tests {
         // The proxy itself, and a peer that is no proxy, are not counted.
         assert_eq!(clients.key(ip("10.0.0.1"), ip("10.0.0.1")), None);
         assert_eq!(clients.key(ip("203.0.113.5"), ip("198.51.100.7")), None);
+    }
+
+    #[tokio::test]
+    async fn a_proxys_client_may_have_only_so_many_answers_going_out() {
+        use tower::ServiceExt as _;
+
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        let proxy = Proxy::parse("10.0.0.1").expect("an address");
+        let clients = ProxiedClients::new(8, 1, vec![proxy]);
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "file-bytes" }))
+            .route(
+                "/upgrade",
+                axum::routing::get(|| async {
+                    let mut response = Response::new(Body::from("switched"));
+                    *response.status_mut() = axum::http::StatusCode::SWITCHING_PROTOCOLS;
+                    response
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&clients),
+                limit_proxied_client,
+            ));
+        let ask = |client: IpAddr, path: &'static str| {
+            let mut request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(Body::empty())
+                .expect("request");
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip("10.0.0.1"), 40_000)));
+            request.extensions_mut().insert(ClientAddr(client));
+            app.clone().oneshot(request)
+        };
+        let client = ip("198.51.100.7");
+        let held = ask(client, "/").await.expect("held");
+        assert_eq!(held.status(), 200);
+        let refused = ask(client, "/").await.expect("response");
+        assert_eq!(refused.status(), 429);
+        // Another client is answered, and an upgraded socket is left out of the count.
+        let other = ask(ip("198.51.100.8"), "/").await.expect("response");
+        assert_eq!(other.status(), 200);
+        let upgrade = ask(client, "/upgrade").await.expect("response");
+        assert_eq!(
+            upgrade.status(),
+            axum::http::StatusCode::SWITCHING_PROTOCOLS
+        );
+        drop(held);
+        let after = ask(client, "/").await.expect("response");
+        assert_eq!(after.status(), 200);
     }
 
     #[test]

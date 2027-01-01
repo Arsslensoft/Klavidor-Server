@@ -931,6 +931,11 @@ where
         .layer(axum::middleware::from_fn_with_state(
             ProxiedClients::new(
                 config.max_connections_per_ip,
+                if config.max_connections == 0 {
+                    0
+                } else {
+                    (config.max_connections / 4).max(1)
+                },
                 config.trusted_proxies.clone(),
             ),
             limit_proxied_client,

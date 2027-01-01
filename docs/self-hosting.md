@@ -776,7 +776,10 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   it are closed. The addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt, because behind a proxy
   every connection comes from the proxy. For the clients such a proxy names in the
   `KEMLOCK_IP_HEADER` header, the same number caps the requests with a body that one of them has
-  waiting for an answer; further ones are answered 429. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
+  waiting for an answer; further ones are answered 429. Every request of such a client is also
+  counted until its answer has been sent, up to a quarter of `KEMLOCK_MAX_CONNECTIONS`, so one
+  client cannot take the pool by asking for large files and reading nothing; upgraded sockets are
+  left out of that count. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
   (default 4096, and never more than three quarters of the open-file limit the server runs under,
   read at start from `/proc/self/limits`; 0 for no limit): further clients wait in the operating
   system's queue until one ends, so a client that holds many connections can fill it, which is why
