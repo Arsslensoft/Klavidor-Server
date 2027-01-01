@@ -245,6 +245,8 @@ struct Extras {
     offers: BTreeMap<Owner, crate::extra::StoredOffer>,
     /// The owners that accept signed `kem1` writes only.
     signed_only: HashSet<Owner>,
+    /// Whether storing that flag fails.
+    flag_unwritable: bool,
     /// The owners pinned to ranking by revision.
     rank_pins: HashSet<Owner>,
 }
@@ -356,6 +358,11 @@ impl MemoryStore {
 
     fn extras(&self) -> MutexGuard<'_, Extras> {
         self.extras.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes storing an owner's signed-only flag fail, or work again.
+    pub fn set_flag_unwritable(&self, unwritable: bool) {
+        self.extras().flag_unwritable = unwritable;
     }
 
     /// Makes reading `vault`'s home records fail.
@@ -975,6 +982,9 @@ impl ReplicaStore for MemoryStore {
     }
 
     async fn set_owner_signed_only(&self, owner: Owner, required: bool) -> Result<(), StoreError> {
+        if self.extras().flag_unwritable {
+            return Err(StoreError::Backend("the flag can't be stored".to_owned()));
+        }
         self.set_signed_only(owner, required);
         Ok(())
     }
@@ -1771,18 +1781,26 @@ impl KeyStore for MemoryStore {
     async fn put_key_record(&self, record: &StoredKeyRecord) -> Result<bool, StoreError> {
         let mut extras = self.extras();
         let same = |r: &StoredKeyRecord| r.server == record.server && r.kind == record.kind;
-        if extras
-            .key_records
-            .iter()
-            .any(|r| same(r) && r.issued_at >= record.issued_at)
-        {
+        let key = keyrecs::record_key(&record.envelope);
+        if extras.key_records.iter().any(|r| {
+            same(r) && r.issued_at >= record.issued_at && keyrecs::record_key(&r.envelope) == key
+        }) {
             return Ok(false);
         }
-        extras
-            .key_records
-            .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, record.issued_at));
         extras.key_records.push(record.clone());
+        if record.kind == "rotation" {
+            let newest = extras
+                .key_records
+                .iter()
+                .filter(|r| same(r))
+                .map(|r| r.issued_at)
+                .fold(record.issued_at, u64::max);
+            extras
+                .key_records
+                .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, newest));
+        }
         // Oldest first, so the ones over the count are the oldest.
+        extras.key_records.sort_by_key(|r| r.issued_at);
         let mut over = extras
             .key_records
             .iter()
@@ -1842,19 +1860,20 @@ impl KeyStore for MemoryStore {
         held: &crate::keyrecs::HeldRotation,
     ) -> Result<bool, StoreError> {
         let mut extras = self.extras();
-        if extras
-            .held_rotations
-            .iter()
-            .any(|h| h.server == held.server && h.fingerprint == held.fingerprint)
-        {
-            return Ok(true);
-        }
-        let waiting = extras
+        let replaced = crate::keyrecs::rotation_old_key(&held.envelope);
+        let of_the_same_key: Vec<&crate::keyrecs::HeldRotation> = extras
             .held_rotations
             .iter()
             .filter(|h| h.server == held.server)
-            .count();
-        if waiting >= crate::keyrecs::MAX_HELD_ROTATIONS {
+            .filter(|h| crate::keyrecs::rotation_old_key(&h.envelope) == replaced)
+            .collect();
+        if of_the_same_key
+            .iter()
+            .any(|h| h.fingerprint == held.fingerprint)
+        {
+            return Ok(true);
+        }
+        if of_the_same_key.len() >= crate::keyrecs::MAX_HELD_ROTATIONS {
             return Ok(false);
         }
         extras.held_rotations.push(held.clone());
@@ -1867,6 +1886,20 @@ impl KeyStore for MemoryStore {
 
     async fn drop_held_rotations(&self, server: ServerId) -> Result<(), StoreError> {
         self.extras().held_rotations.retain(|h| h.server != server);
+        Ok(())
+    }
+
+    async fn drop_held_rotation(
+        &self,
+        server: ServerId,
+        fingerprint: &str,
+        old_key: &[u8],
+    ) -> Result<(), StoreError> {
+        self.extras().held_rotations.retain(|h| {
+            h.server != server
+                || h.fingerprint != fingerprint
+                || crate::keyrecs::rotation_old_key(&h.envelope).as_deref() != Some(old_key)
+        });
         Ok(())
     }
 

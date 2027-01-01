@@ -15,7 +15,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::ServerId;
 use kemlock_federation::keyrecs::{
     HeldRotation, KeyStore, MAX_HELD_ROTATIONS, MAX_KEPT_RECORDS, PastKey, PendingAddresses,
-    StoredKeyRecord, still_kept,
+    StoredKeyRecord, fingerprint_of, record_key, rotation_old_key, still_kept,
 };
 use kemlock_federation::relay::{LearnedKey, OriginKeys};
 use sea_orm::ActiveValue::Set;
@@ -23,9 +23,16 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 
 /// What the `kind` column of an earlier record starts with: the newest of a kind is under the
-/// kind's own name, and those before it under this and their time.
+/// kind's own name, and the others under this and their time.
 fn earlier_prefix(kind: &str) -> &'static str {
     if kind == "revocation" { "v:" } else { "r:" }
+}
+
+/// What a held rotation is filed under for the key it replaces.
+fn replaced_fingerprint(envelope: &[u8]) -> String {
+    rotation_old_key(envelope)
+        .map(|key| fingerprint_of(&key))
+        .unwrap_or_default()
 }
 
 /// The record kind a `kind` column stands for.
@@ -60,19 +67,60 @@ impl KeyStore for SqlStore {
     async fn put_key_record(&self, record: &StoredKeyRecord) -> Result<bool, StoreError> {
         let issued_at = to_i64(record.issued_at, "key record time")?;
         let server = record.server.0;
+        let prefix = earlier_prefix(&record.kind);
         let txn = self.writer().begin().await.store()?;
         lock_meta(&txn).await?;
-        let held = key_records::Entity::find_by_id((server, record.kind.clone()))
+        let head = key_records::Entity::find_by_id((server, record.kind.clone()))
             .one(&txn)
             .await
             .store()?;
-        match held {
-            Some(row) if row.issued_at >= issued_at => return Ok(false),
+        let before = key_records::Entity::find()
+            .filter(key_records::Column::Server.eq(server))
+            .filter(key_records::Column::Kind.starts_with(prefix))
+            .all(&txn)
+            .await
+            .store()?;
+        let key = record_key(&record.envelope);
+        let known = head
+            .iter()
+            .chain(&before)
+            .any(|row| row.issued_at >= issued_at && record_key(&row.envelope) == key);
+        if known {
+            return Ok(false);
+        }
+        // Records of two keys can bear one time: the second takes a number after it.
+        let taken: Vec<&str> = before.iter().map(|row| row.kind.as_str()).collect();
+        let earlier_name = |at: i64| {
+            let base = format!("{prefix}{at}");
+            let mut name = base.clone();
+            let mut n = 0;
+            while taken.contains(&name.as_str()) {
+                n += 1;
+                name = format!("{base}.{n}");
+            }
+            name
+        };
+        let newest = head
+            .as_ref()
+            .map_or(issued_at, |row| row.issued_at.max(issued_at));
+        match head {
+            // Older than the newest, and of another key: kept beside it.
+            Some(row) if row.issued_at >= issued_at => {
+                key_records::Entity::insert(key_records::ActiveModel {
+                    server: Set(server),
+                    kind: Set(earlier_name(issued_at)),
+                    issued_at: Set(issued_at),
+                    envelope: Set(record.envelope.clone()),
+                })
+                .exec(&txn)
+                .await
+                .store()?;
+            }
             Some(row) => {
                 // The one it replaces is kept beside it, under its time.
                 key_records::Entity::insert(key_records::ActiveModel {
                     server: Set(server),
-                    kind: Set(format!("{}{}", earlier_prefix(&record.kind), row.issued_at)),
+                    kind: Set(earlier_name(row.issued_at)),
                     issued_at: Set(row.issued_at),
                     envelope: Set(row.envelope),
                 })
@@ -105,15 +153,18 @@ impl KeyStore for SqlStore {
         }
         let earlier = key_records::Entity::find()
             .filter(key_records::Column::Server.eq(server))
-            .filter(key_records::Column::Kind.starts_with(earlier_prefix(&record.kind)))
+            .filter(key_records::Column::Kind.starts_with(prefix))
             .order_by_desc(key_records::Column::IssuedAt)
             .all(&txn)
             .await
             .store()?;
+        let newest = from_i64(newest, "key record time")?;
         for (newer, row) in earlier.into_iter().enumerate() {
             let at = from_i64(row.issued_at, "key record time")?;
+            // A revocation has no age: a revoked key stays revoked.
+            let stale = record.kind == "rotation" && !still_kept(at, newest);
             // The newest is one of those counted.
-            if newer + 1 >= MAX_KEPT_RECORDS || !still_kept(at, record.issued_at) {
+            if newer + 1 >= MAX_KEPT_RECORDS || stale {
                 key_records::Entity::delete_by_id((server, row.kind))
                     .exec(&txn)
                     .await
@@ -281,17 +332,22 @@ impl KeyStore for SqlStore {
     }
 
     async fn put_held_rotation(&self, held: &HeldRotation) -> Result<bool, StoreError> {
-        let already =
-            peer_held_rotations::Entity::find_by_id((held.server.0, held.fingerprint.clone()))
-                .one(self.writer())
-                .await
-                .store()?
-                .is_some();
+        let replaced = replaced_fingerprint(&held.envelope);
+        let already = peer_held_rotations::Entity::find_by_id((
+            held.server.0,
+            replaced.clone(),
+            held.fingerprint.clone(),
+        ))
+        .one(self.writer())
+        .await
+        .store()?
+        .is_some();
         if already {
             return Ok(true);
         }
         let waiting = peer_held_rotations::Entity::find()
             .filter(peer_held_rotations::Column::Server.eq(held.server.0))
+            .filter(peer_held_rotations::Column::OldFingerprint.eq(replaced.clone()))
             .all(self.writer())
             .await
             .store()?
@@ -301,6 +357,7 @@ impl KeyStore for SqlStore {
         }
         peer_held_rotations::Entity::insert(peer_held_rotations::ActiveModel {
             server: Set(held.server.0),
+            old_fingerprint: Set(replaced),
             fingerprint: Set(held.fingerprint.clone()),
             issued_at: Set(to_i64(held.issued_at, "rotation time")?),
             received_at: Set(to_i64(held.received_at, "rotation receipt time")?),
@@ -317,6 +374,7 @@ impl KeyStore for SqlStore {
             .order_by_asc(peer_held_rotations::Column::ReceivedAt)
             .order_by_asc(peer_held_rotations::Column::Server)
             .order_by_asc(peer_held_rotations::Column::Fingerprint)
+            .order_by_asc(peer_held_rotations::Column::OldFingerprint)
             .all(self.reader())
             .await
             .store()?
@@ -336,6 +394,23 @@ impl KeyStore for SqlStore {
     async fn drop_held_rotations(&self, server: ServerId) -> Result<(), StoreError> {
         peer_held_rotations::Entity::delete_many()
             .filter(peer_held_rotations::Column::Server.eq(server.0))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn drop_held_rotation(
+        &self,
+        server: ServerId,
+        fingerprint: &str,
+        old_key: &[u8],
+    ) -> Result<(), StoreError> {
+        peer_held_rotations::Entity::delete_by_id((
+            server.0,
+            fingerprint_of(old_key),
+            fingerprint.to_owned(),
+        ))
             .exec(self.writer())
             .await
             .store()?;

@@ -162,7 +162,10 @@ under that key; the timestamp is within 300 seconds of B's clock; field 7 equals
 field 6 equals A's descriptor's list; and the chosen suite is what the rule above gives for those two
 lists. Then it decapsulates field 5 with the KEM key field 3 names, and only then records the nonce:
 a nonce seen in the last 5 minutes is a replay. One server is answered for 300 hellos a
-minute, so it can't fill the cache of nonces, which every peer shares.
+minute, so it can't fill the cache of nonces, which every peer shares. Hellos that fail these checks
+are counted by the address they came from (an IPv6 one by its `/64`): after 20 in a minute that
+address's hellos are refused unread, and after 600 from all addresses together so are those of every
+address no hello has held from since the server started.
 
 ### Reply (B to A)
 
@@ -408,7 +411,9 @@ record checks, before it applies it:
 reaches the replicas as a home record of kind `signed-writes`, deterministic CBOR `{0: 1, 1: owner (17
 bytes), 2: 1 or 0}`, made once when the flag is set and again when it is cleared (an owner that never
 asked has none). A replica applies it under the epoch fence like every home record, and only for the
-vault whose home sent it. A server that doesn't know the kind keeps it for relaying and ignores it, so
+vault whose home sent it. It stores the flag before it keeps the record, so a failed store has the
+record fetched again, and at its start, and before it promotes itself, it turns on a flag that the
+newest record of another server asks for and it does not hold. A server that doesn't know the kind keeps it for relaying and ignores it, so
 it is safe to publish before every server is upgraded, and such a server just doesn't hold the flag.
 
 **Mixed versions.** A server that doesn't know field 15 refuses the record and, with it, the batch it came
@@ -609,8 +614,11 @@ another server announces is the admin setting `federation_promotion` (environmen
 
 The admin sees the held promotions at `GET /admin/v1/federation/promotions` (and as `heldPromotions`
 beside each vault), accepts one with `POST /admin/v1/federation/vaults/{owner}/demotion` (with a
-step-up token) and refuses it with `DELETE` on the same path (with a step-up
-token), naming the server with `?newHome=<server id>` when more than one waits; the console shows both beside the vault. Accepting checks the record again and applies it
+step-up token) and refuses it with `DELETE` on the same path (with a step-up token); the console
+shows both beside the vault. Accepting names what was read, as `?newHome=<server id>&epoch=<n>&issuedAt=<seconds>`,
+and is refused (409) if what waits is another record: a promotion can be replaced between the
+read and the accept. Refusing names the server with `?newHome=<server id>` when more than one
+waits. Accepting checks the record again and applies it
 as above; refusing drops it, and the other server announces it again at its next visit. A changed
 set of servers drops a held promotion, which no longer fits it.
 
@@ -620,8 +628,8 @@ Two admins pair their servers once. One console shows a one-time code; the other
 
 **The code** is 12 characters of Crockford's base32 (`0-9 A-Z` without `I L O U`; 60 bits),
 shown as `XXXX-XXXX-XXXX`. When typed, dashes and spaces are ignored, case doesn't matter and
-`O`, `I`, `L` read as `0`, `1`, `1`. It is good for one attempt and 10 minutes; the responder takes
-it by value, so one run uses it up.
+`O`, `I`, `L` read as `0`, `1`, `1`. It does one pairing and is good for 10 minutes; each run gives
+its sender one guess at it ("Pairing over HTTP").
 
 **CPace** (draft-irtf-cfrg-cpace) with the ristretto255 + SHA-512 suite (domain separator
 `CPaceRistretto255`), initiator-responder mode, through the `pakery-cpace` 0.6 crate, which is
@@ -673,6 +681,15 @@ words       = the first 12 bytes as six big-endian u16, each as a proquint, join
 
 `id₁` and its identity key are those of the server with the lower id, so both sides get the same
 words. That is 96 bits.
+
+**What a server id says.** Nothing binds an id to a key: a descriptor is signed by the key it
+carries, and anyone can put another server's id in one. So the confirmation names the identity key
+whose words the admin compared, and a waiting pairing that came in over the network never takes the
+place of one under the same id with another key. A key whose revocation is held is not pinned. When
+the id is known here under another key (a peer's, paired or not, or a learned one), or vaults here
+name it (as home, as replica or in their home history) and hold no copy of the offered key for it,
+the console says how many vaults do and the confirmation needs `sameServer: true`: the admin's word
+that it is the same server with a new key.
 
 **Pairing again.** Confirming a pairing with a server this one already holds writes over it in one
 step: the key, the descriptor and the state are the new ones, and the earlier pairing's key history,
@@ -1241,16 +1258,21 @@ every peer. Both are envelopes whose body is deterministic CBOR:
 | 4 | issued at (Unix seconds) |
 | 5 | rotation only: the new descriptor, its envelope bytes, self-signed by the new key |
 
-A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
+A receiver first checks a record under the key it names (field 3), before it answers anything from
+the keys it holds: a record nobody signed gets the same answer whether or not the server is known
+here. A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
 accepts it only when the old key is the one it holds for that server, `issued at` is not more than
 300 seconds ahead of its clock (nor older than a descriptor lives, 37 days), and the new descriptor
 is for the same server, verifies under its own key and carries another key. The old key may be a
 stolen one, and a thief can make a new key and sign both, so a rotation **pins nothing until this
 server's admin confirms it**, as a promotion does (unless `federation_promotion` is `auto`, which
-applies it at once): it is kept, with the SHA-256 fingerprint of the new key (at most eight for one
-server), and the console lists it (`GET /admin/v1/federation/rotations`). The admin compares the
+applies it at once): it is kept, with the SHA-256 fingerprint of the new key, once for each pair of
+old and new key (at most eight for one server signed by the same key, so what one key signed
+neither takes another's room nor stands in for it), and the console lists it
+(`GET /admin/v1/federation/rotations`), once for each new key. The admin compares the
 fingerprint with the peer's admin and confirms (`POST /admin/v1/federation/peers/{id}/rotation`,
-`?fingerprint=` when several wait) or refuses (`DELETE` on the same path), both with a step-up
+`?fingerprint=` when several new keys wait; every rotation to that key is then applied) or refuses
+(`DELETE` on the same path), both with a step-up
 token. Until then the old key stays pinned and the new key's sessions are refused; a revocation of
 the old key counts as before. On confirmation the receiver pins the new key and remembers the old
 one, with when it replaced it. A rotation that keeps the server's
@@ -1272,10 +1294,13 @@ not revoked but **contested** (peer state `contested`): no session is accepted f
 it, so nothing syncs either way, nothing it sent or holds is deleted, and the console shows it in a
 card of its own. Its admin settles it: unpair it and pair again with a new code, or, knowing the
 rotation was honest, trust it again (`DELETE /admin/v1/federation/peers/{id}/contest`, with a
-step-up token). A revocation signed by the key the receiver holds still revokes outright. So does
-a revocation of the key a waiting rotation would pin: the rotations held for the server are dropped,
-and a rotation from or to a revoked key is refused. A revocation of a key replaced longer ago does
-nothing, and so does the same record twice. One of a key the receiver doesn't know is refused, not
+step-up token). A revocation signed by the key the receiver holds still revokes outright, a
+contested peer too, and a contested peer whose pinned key is revoked can't be trusted again. So does
+a revocation of the key a waiting rotation would pin: the rotations that would pin it are dropped
+(with a learned key's copies, the key they replace), and a rotation from or to a revoked key is
+refused. A revocation of a key replaced longer ago does nothing, and so does the same record twice:
+a replaced key contests a peer once, whatever it signs afterwards, and what was settled for one key
+says nothing of another's. One of a key the receiver doesn't know is refused, not
 taken as known, so the sender offers it again once the rotation that brings the key has arrived;
 a server delivers its rotations before its revocations. The history of a peer's keys goes when the
 peer is unpaired.
@@ -1286,8 +1311,9 @@ its pending records to a peer before it opens a session to it. The route is open
 its own authentication, so it is rate-limited: 20 posts a minute from one source address (an IPv6
 one counted by its `/64`) and 300 from all addresses together, then `429` with `Retry-After`. A
 record that wasn't delivered is sent again at the next visit. Each server keeps the newest record of
-each kind for each server, with those before it for 37 days (at most 32), so a peer that missed one
-rotation gets it before the next, and passes them on to its other peers, so a revocation reaches peers the
+each kind for each server, with the others beside it: rotations for 37 days, so a peer that missed
+one gets it before the next, and revocations at any age (at most 32 of a kind). A record dated
+before the newest is kept too when it names another key. It passes them on to its other peers, so a revocation reaches peers the
 revoked server isn't paired with. The admin console rotates with
 `POST /admin/v1/federation/identity/rotate` and revokes with `.../identity/revoke`, both with a
 step-up token; a revoking server takes a new key and every peer must pair with it again.
@@ -1487,21 +1513,25 @@ too, and logs how many.
 
 The three pairing messages travel between the two servers as plain HTTP bodies, authenticated by
 the code alone: `POST /fed/v1/pair/start` (message 1 in, message 2 out) and
-`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is good for one attempt
-and 10 minutes, kept in memory. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a version
-other than 1, the receiver's own id as the initiator), and one whose key share the receiver can't
-read, is refused without using the code up: nothing about the code can make a message 1 fail, so
-the receiver keeps the code. The code is used up when an answer (message 2) is sent, right code or
-wrong. A message 3 that doesn't open leaves the pairing it names as it was, so junk sent in the
-initiator's name (its server id is no secret) can't cancel the pairing its admin is in the middle
-of; the pairing ends when a message 3 opens or after the 10 minutes. The two routes answer 429 past 20 requests a minute
+`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is kept in memory for 10
+minutes. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a
+version other than 1, the receiver's own id as the initiator), and one whose key share the receiver
+can't read, is refused. One that is answered does not use the code up, since nothing shows yet that
+its sender knows it and anyone can send one: the code is used up when a message 3 opens, which only
+the holder of the code can make. Each answered message 1 starts a run that lasts 10 minutes (at most
+512 are kept, the oldest making room) and gives its sender one guess at the 60 bits. A message 3 is
+tried against every run under its initiator id, and one that opens none leaves them as they were, so
+neither junk nor another run in that name (a server id is no secret) cancels the pairing its admin
+is in the middle of. The two routes answer 429 past 20 requests a minute
 from one source address (the address the server's request layer settled, which honours a trusted
 proxy; an IPv6 address counts by its /64) and past 300 a minute from all of them together, so one
 host can't use up the limit of the admin who is pairing. After a successful exchange each side holds the other's verified
 descriptor and the fingerprint but pins nothing: its admin compares the six words and confirms
-(`POST /admin/v1/federation/pairings/{peer}/confirm`), and for a peer whose operator is not this
-server's the admin also acknowledges the three points of "Peers run by other organisations", which
-the server keeps as the record of the data sharing.
+(`POST /admin/v1/federation/pairings/{peer}/confirm` with `fingerprintMatches`, the `identityKey`
+compared, and `sameServer` where it is needed), and the admin acknowledges the three points of "Peers
+run by other organisations", which the server keeps as the record of the data sharing. An operator
+name is the peer's own claim, so the three are asked of every peer, unless the admin says the server
+is their own (`ownServer: true`), which counts only when both carry the same operator name.
 
 ## The replication job
 

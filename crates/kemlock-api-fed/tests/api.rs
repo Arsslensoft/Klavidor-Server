@@ -390,6 +390,39 @@ async fn a_peer_holds_only_so_many_sessions_and_a_silent_one_is_let_go() {
 }
 
 #[tokio::test]
+async fn a_session_ends_once_another_identity_key_is_pinned_for_the_peer() {
+    use kemlock_federation::keyrecs::KeyStore as _;
+
+    let a = server(12);
+    let b = server(13);
+    pin_each_other(&a, &b).await;
+    let state = FedState::new(a.clone());
+    let (mut server_end, client_end) = ends();
+    let running = tokio::spawn(async move { serve(&state, &mut server_end).await });
+    let mut channel = b
+        .connect(
+            a.server_id(),
+            &a.identity().descriptor,
+            client_end,
+            unix_now(),
+        )
+        .await
+        .expect("connect");
+    // The server stays paired, as after a rotation or a new pairing.
+    let replacement = server(14);
+    a.store()
+        .set_peer_identity(b.server_id(), replacement.identity().public.as_bytes())
+        .await
+        .expect("another key");
+    let vault = Owner::User(UserId::random());
+    assert!(b.nudge(&mut channel, vault).await.is_err());
+    assert_eq!(
+        running.await.expect("the session task"),
+        SessionEnd::Refused(FedError::UnknownPeer)
+    );
+}
+
+#[tokio::test]
 async fn an_address_that_sends_failing_hellos_is_refused_unread_and_nobody_else_is() {
     let a = server(8);
     let b = server(9);

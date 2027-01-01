@@ -6,7 +6,7 @@
 //! end, `kemlock_federation::SecureChannel` on the near end), and pairing messages are handed to
 //! the other server's `Pairings`. The phone is a DPoP key and the servers' own routers.
 //!
-//! The script: pairing with a code and a fingerprint (a wrong code fails and burns the code);
+//! The script: pairing with a code and a fingerprint (a wrong code fails and leaves the code);
 //! federating a vault, its consent and replication to two replicas (items, the member's account
 //! without an OPAQUE record, the device registration); the phone signs in on a replica with its
 //! device key; the home goes down and items keep syncing through the replicas, two of them
@@ -603,6 +603,9 @@ async fn pair(shower: &Node, typer: &Node) {
                 other.id,
                 Confirmation {
                     fingerprint_matches: true,
+                    identity_key: other.built.replica.identity().public.as_bytes().to_vec(),
+                    own_server: false,
+                    same_server: false,
                     acknowledgement: Some(ack()),
                 },
                 now,
@@ -620,7 +623,7 @@ async fn three_servers_pair_replicate_fail_over_promote_and_fence() {
     let c = Node::new("c", &fabric).await;
 
     // ---- pairing ----
-    // A wrong code is a refusal that tells the typing side nothing, and burns the code.
+    // A wrong code is a refusal that tells the typing side nothing, and uses nothing up.
     let now = unix_now();
     let (code, _) = a.pairings.new_code(now);
     let wrong = if code.starts_with('0') {
@@ -629,11 +632,11 @@ async fn three_servers_pair_replicate_fail_over_promote_and_fence() {
         code.replacen(&code[..1], "0", 1)
     };
     assert!(b.pairings.start(&a.domain, &wrong, now).await.is_err());
-    assert!(
-        b.pairings.start(&a.domain, &code, now).await.is_err(),
-        "the code was good for one attempt"
-    );
     assert!(a.pairings.awaiting(now).is_empty());
+    assert!(
+        a.pairings.code_waiting(now),
+        "a guess doesn't use the code up"
+    );
 
     pair(&a, &b).await;
     pair(&a, &c).await;

@@ -370,6 +370,7 @@ impl<S: FedStore> Connector for WsConnector<S> {
             };
             // A key that isn't the pinned one is not "try the next address": it is the alert.
             descriptor.verify(now, Some(&pinned))?;
+            descriptor.names(peer.id)?;
             let d = &descriptor.descriptor;
             let trusted = self
                 .replica
@@ -416,6 +417,7 @@ impl<S: FedStore> Connector for WsConnector<S> {
             match self.http.descriptor(address, trust).await {
                 Ok(descriptor) => {
                     descriptor.verify(unix_now(), Some(&pinned))?;
+                    descriptor.names(peer.id)?;
                     return Ok(());
                 }
                 Err(e) => {

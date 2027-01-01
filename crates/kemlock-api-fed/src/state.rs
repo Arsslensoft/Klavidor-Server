@@ -10,10 +10,15 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// How many hellos that fail their checks one source address may send in a minute before its
-/// hellos are refused unread. A hello that holds costs the sender nothing against this: a paired
-/// server's own are counted per server, once they hold.
+/// How many hellos that fail their checks one source address (an IPv6 one by its `/64`) may send
+/// in a minute before its hellos are refused unread. A hello that holds costs the sender nothing
+/// against this: a paired server's own are counted per server, once they hold.
 pub const FAILED_HELLOS_PER_MINUTE: u32 = 20;
+/// How many failed hellos all source addresses together may send in a minute before every hello
+/// is refused unread, except from an address a hello has held from.
+pub const FAILED_HELLOS_PER_MINUTE_ALL: u32 = 600;
+/// The most addresses remembered because a hello held from them, the oldest making room.
+const MAX_KNOWN_SOURCES: usize = 1024;
 /// How many key records one source address (an IPv6 one by its `/64`) may post to
 /// `POST /fed/v1/keys` in a minute before it is answered `429 Too Many Requests`. Key rotations
 /// and revocations are rare, so this is far above legitimate traffic while bounding signature
@@ -121,29 +126,69 @@ impl KeyRecordLimits {
     }
 }
 
-/// Failed hellos per source address in the current minute: when it started, and how many.
+/// Failed hellos per source network in the current minute, and from all of them together.
 #[derive(Debug, Default)]
 pub(crate) struct FailedHellos {
+    /// When each network's minute started, and how many failed in it.
     by_source: HashMap<IpAddr, (u64, u32)>,
+    all: Window,
+    /// The networks a hello held from, and when it last did.
+    known: HashMap<IpAddr, u64>,
 }
 
 impl FailedHellos {
-    /// Whether `source` has used its failed hellos for this minute.
-    pub(crate) fn blocked(&self, source: IpAddr, now: u64) -> bool {
-        self.by_source.get(&source).is_some_and(|(started, count)| {
+    /// Whether a hello from `source` is refused unread: its network has used its failed hellos
+    /// for this minute, or, for a network no hello has held from, all of them together have or
+    /// there is no room to count another.
+    pub(crate) fn blocked(&mut self, source: IpAddr, now: u64) -> bool {
+        let source = network_of(source);
+        let spent = self.by_source.get(&source).is_some_and(|(started, count)| {
             now < started.saturating_add(60) && *count >= FAILED_HELLOS_PER_MINUTE
-        })
+        });
+        if spent {
+            return true;
+        }
+        if self.known.contains_key(&source) {
+            return false;
+        }
+        let all_spent = now < self.all.started.saturating_add(60)
+            && self.all.count >= FAILED_HELLOS_PER_MINUTE_ALL;
+        all_spent || !self.has_room(source, now)
+    }
+
+    /// Whether a failure of `network` can be counted, dropping minutes that are over to make room.
+    fn has_room(&mut self, network: IpAddr, now: u64) -> bool {
+        if self.by_source.len() >= MAX_SOURCES && !self.by_source.contains_key(&network) {
+            self.by_source
+                .retain(|_, (started, _)| now < started.saturating_add(60));
+        }
+        self.by_source.len() < MAX_SOURCES || self.by_source.contains_key(&network)
+    }
+
+    /// A hello from `source` held.
+    pub(crate) fn held(&mut self, source: IpAddr, now: u64) {
+        let source = network_of(source);
+        if self.known.len() >= MAX_KNOWN_SOURCES
+            && !self.known.contains_key(&source)
+            && let Some(oldest) = self
+                .known
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(network, _)| *network)
+        {
+            self.known.remove(&oldest);
+        }
+        self.known.insert(source, now);
     }
 
     pub(crate) fn failed(&mut self, source: IpAddr, now: u64) {
-        if self.by_source.len() >= MAX_SOURCES && !self.by_source.contains_key(&source) {
-            self.by_source
-                .retain(|_, (started, _)| now < started.saturating_add(60));
-            if self.by_source.len() >= MAX_SOURCES {
-                // Full of addresses that all failed this minute: the newcomer goes uncounted
-                // rather than push out one that is.
-                return;
-            }
+        let source = network_of(source);
+        // Only counted: the limit is read by `blocked`.
+        let _ = self.all.allow(now, FAILED_HELLOS_PER_MINUTE_ALL);
+        if !self.has_room(source, now) {
+            // Full of networks that all failed this minute: this one is a known network's, and
+            // goes uncounted rather than push out one that is.
+            return;
         }
         let entry = self.by_source.entry(source).or_insert((now, 0));
         if now >= entry.0.saturating_add(60) {
@@ -251,6 +296,14 @@ impl<S: FedStore> FedState<S> {
             .blocked(source, now)
     }
 
+    /// Remembers that a paired server's hello held from `source`.
+    pub(crate) fn hello_held(&self, source: IpAddr, now: u64) {
+        self.failed_hellos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held(source, now);
+    }
+
     /// Counts a hello from `source` that failed its checks.
     pub(crate) fn hello_failed(&self, source: IpAddr, now: u64) {
         self.failed_hellos
@@ -282,6 +335,35 @@ mod tests {
 
     fn ip(text: &str) -> Option<IpAddr> {
         Some(text.parse().expect("an address"))
+    }
+
+    #[test]
+    fn failed_hellos_are_counted_by_network_and_capped_over_all() {
+        let at = |text: &str| -> IpAddr { text.parse().expect("an address") };
+        let mut failed = FailedHellos::default();
+        for n in 0..FAILED_HELLOS_PER_MINUTE {
+            failed.failed(at(&format!("2001:db8:1:2::{:x}", n + 1)), 100);
+        }
+        assert!(failed.blocked(at("2001:db8:1:2::ffff"), 101));
+        assert!(!failed.blocked(at("2001:db8:1:3::1"), 101));
+
+        // All networks together: then only one a hello held from is read.
+        failed.held(at("198.51.100.9"), 100);
+        for n in 0..FAILED_HELLOS_PER_MINUTE_ALL {
+            failed.failed(IpAddr::from([10, 0, (n >> 8) as u8, n as u8]), 102);
+        }
+        assert!(failed.blocked(at("203.0.113.1"), 103));
+        assert!(!failed.blocked(at("198.51.100.9"), 103));
+        assert!(!failed.blocked(at("203.0.113.1"), 160));
+
+        // A full table refuses what it couldn't count.
+        let mut full = FailedHellos::default();
+        for n in 0..MAX_SOURCES as u32 {
+            let source = IpAddr::from([10, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+            full.by_source.insert(source, (100, 1));
+        }
+        assert!(full.blocked(at("203.0.113.1"), 110));
+        assert!(!full.blocked(at("203.0.113.1"), 170));
     }
 
     #[test]

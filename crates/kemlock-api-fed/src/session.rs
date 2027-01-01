@@ -103,7 +103,8 @@ pub async fn serve_session_within<S: FedStore, D: Duplex>(
 
 /// [`serve_session_within`] for a connection from `source`, when it is known: a source that has
 /// sent [`FAILED_HELLOS_PER_MINUTE`] hellos that failed their checks this minute has its next
-/// hello refused unread, before any signature is checked for it.
+/// hello refused unread, before any signature is checked for it. So has one no hello ever held
+/// from, once all sources together sent [`crate::FAILED_HELLOS_PER_MINUTE_ALL`] of them.
 pub async fn serve_session_from<S: FedStore, D: Duplex>(
     state: &FedState<S>,
     io: &mut D,
@@ -136,6 +137,9 @@ pub async fn serve_session_from<S: FedStore, D: Duplex>(
             return refuse(state, error);
         }
     };
+    if let Some(source) = source {
+        state.hello_held(source, clock());
+    }
     let mut server = SessionServer::new(state.replica.clone(), session);
     let Some(_slot) = state.open_session(server.peer()) else {
         return refuse(
@@ -153,9 +157,11 @@ pub async fn serve_session_from<S: FedStore, D: Duplex>(
         let Ok(Some(frame)) = tokio::time::timeout(state.idle_timeout, io.recv()).await else {
             return SessionEnd::Cut;
         };
-        // Revoked, contested or removed since the hello: nothing more is served to it.
+        // Revoked, contested, removed or under another identity key since the hello (a rotation,
+        // or a new pairing): nothing more is served to this session.
         match state.replica.store().get_peer(server.peer()).await {
-            Ok(Some(peer)) if peer.state == PeerState::Paired => {}
+            Ok(Some(peer))
+                if peer.state == PeerState::Paired && peer.identity_key == server.peer_key() => {}
             Ok(_) => return SessionEnd::Refused(FedError::UnknownPeer),
             Err(error) => return refuse(state, error.into()),
         }

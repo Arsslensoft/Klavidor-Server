@@ -431,7 +431,7 @@ describe('the calls', () => {
     });
     const paired = await admin.confirmPairing(
       OFFICE,
-      { wordsMatch: true, acknowledged: ['metadata', 'no-delete', 'cross-border'], offer: [FAMILY], sendLogs: true, pullLogs: false },
+      { wordsMatch: true, identityKey: 'BAUG', acknowledged: ['metadata', 'no-delete', 'cross-border'], offer: [FAMILY], sendLogs: true, pullLogs: false },
       'grant',
     );
     expect(paired.serverId).toBe(OFFICE);
@@ -444,6 +444,7 @@ describe('the calls', () => {
     ]);
     expect(calls[1]?.body).toEqual({
       fingerprintMatches: true,
+      identityKey: '040506',
       acknowledgement: { metadata: true, deletion: true, crossBorder: true, by: 'admin-1' },
     });
     expect(calls[2]?.body).toEqual({ send: true, pull: false });
@@ -451,14 +452,14 @@ describe('the calls', () => {
     expect(calls[1]?.headers).toEqual({ 'Step-Up-Token': 'grant' });
   });
 
-  it('sends no acknowledgement for a peer of the same organisation, and no extra calls', async () => {
+  it('sends no acknowledgement for a server the admin calls theirs, and no extra calls', async () => {
     const { admin, calls } = transport({ [`GET ${BASE}`]: overview({ peers: [peer({ id: OFFICE })] }) });
-    await admin.confirmPairing(OFFICE, { wordsMatch: true, acknowledged: [], offer: [], sendLogs: false, pullLogs: false });
+    await admin.confirmPairing(OFFICE, { wordsMatch: true, identityKey: 'BAUG', ownServer: true, acknowledged: [], offer: [], sendLogs: false, pullLogs: false });
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
       `POST ${BASE}/pairings/${OFFICE}/confirm`,
       `GET ${BASE}`,
     ]);
-    expect(calls[0]?.body).toEqual({ fingerprintMatches: true });
+    expect(calls[0]?.body).toEqual({ fingerprintMatches: true, identityKey: '040506', ownServer: true });
   });
 
   it('accepts and declines an offer, and promotes, by the vault\'s owner', async () => {

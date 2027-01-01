@@ -152,6 +152,14 @@ impl Counts {
     }
 }
 
+/// What the admin read of a held promotion: [`Replica::accept_promotion_as_seen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenPromotion {
+    pub new_home: ServerId,
+    pub epoch: u64,
+    pub issued_at: u64,
+}
+
 /// The outcome of [`Replica::pull`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullReport {
@@ -1709,6 +1717,11 @@ impl<S: FedStore> Replica<S> {
                     record,
                     status,
                 };
+                // The signed-only flag is stored before its record: a record kept as applied is
+                // not fetched again, so a flag that failed to store after it would stay off.
+                if status == HomeStatus::Applied && stored.record.kind == crate::signedflag::KIND {
+                    self.apply_signed_writes_record(&stored.record).await?;
+                }
                 if release {
                     // Should the put below fail, the record is no longer held and the cursor is
                     // still behind it, so the next visit fetches it again.
@@ -1751,6 +1764,8 @@ impl<S: FedStore> Replica<S> {
             .await?
             .ok_or(FedError::UnknownVault)?;
         let record = PromotionRecord::build(&current, self.server_id(), now)?;
+        // As the new home this server says the flag to the others: it must hold it first.
+        self.restore_signed_writes(vault).await?;
         let signed = record.sign(&self.identity().signing)?.encode();
         let mut next = home::apply_promotion(&current, &record)?;
         next.promotion = Some(signed.clone());
@@ -1780,7 +1795,43 @@ impl<S: FedStore> Replica<S> {
             .await?
             .ok_or(FedError::UnknownVault)?;
         let record = pick_held(&current, new_home)?;
-        let keys = self.directory(vault).await?;
+        self.apply_held(current, record).await
+    }
+
+    /// [`accept_promotion_of`](Self::accept_promotion_of) for the record the admin read. What is
+    /// held can change at any time, so anything else is refused, as is a request that doesn't say
+    /// what was read.
+    pub async fn accept_promotion_as_seen(
+        &self,
+        vault: Owner,
+        seen: Option<SeenPromotion>,
+    ) -> Result<VaultFederation> {
+        let current = self
+            .store
+            .get_vault(vault)
+            .await?
+            .ok_or(FedError::UnknownVault)?;
+        let Some(seen) = seen else {
+            return Err(FedError::Refused(
+                "say which promotion was read: its new home, epoch and time",
+            ));
+        };
+        let record = pick_held(&current, Some(seen.new_home))?;
+        let held = home::peek_promotion(&record)?;
+        if held.epoch != seen.epoch || held.issued_at != seen.issued_at {
+            return Err(FedError::Refused(
+                "the promotion that waits is not the one that was read: look again",
+            ));
+        }
+        self.apply_held(current, record).await
+    }
+
+    async fn apply_held(
+        &self,
+        current: VaultFederation,
+        record: Vec<u8>,
+    ) -> Result<VaultFederation> {
+        let keys = self.directory(current.owner).await?;
         let promotion = home::open_promotion(&record, &keys)?;
         let mut next = home::apply_promotion(&current, &promotion)?;
         next.promotion = Some(record);
@@ -2655,6 +2706,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_promotion_that_was_read_is_accepted() {
+        let t = two().await;
+        let promotion = t.b.promote(t.vault, NOW).await.expect("promote");
+        let mut to_a = Direct {
+            remote: &t.a,
+            caller: t.b.server_id(),
+        };
+        t.b.announce(&mut to_a, promotion).await.expect_err("held");
+        let read = SeenPromotion {
+            new_home: t.b.server_id(),
+            epoch: 2,
+            issued_at: NOW,
+        };
+        for other in [
+            None,
+            Some(SeenPromotion {
+                new_home: t.a.server_id(),
+                ..read
+            }),
+            Some(SeenPromotion { epoch: 3, ..read }),
+            Some(SeenPromotion {
+                issued_at: NOW - 1,
+                ..read
+            }),
+        ] {
+            assert!(
+                matches!(
+                    t.a.accept_promotion_as_seen(t.vault, other).await,
+                    Err(FedError::Refused(_))
+                ),
+                "{other:?}"
+            );
+        }
+        let next =
+            t.a.accept_promotion_as_seen(t.vault, Some(read))
+                .await
+                .expect("the one that was read");
+        assert_eq!(next.home, t.b.server_id());
+    }
+
+    #[tokio::test]
     async fn a_record_too_large_for_one_travels_in_parts() {
         use crate::cbor::Value;
         let t = two().await;
@@ -3488,6 +3580,31 @@ mod tests {
             t.a.serve(t.b.server_id(), &Request::Summary { vault: t.vault }, NOW)
                 .await;
         assert!(matches!(served.response, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_signed_only_flag_that_failed_to_store_is_fetched_again() {
+        let t = two().await;
+        let a = t.a.server_id();
+        t.a.store.set_signed_only(t.vault, true);
+        assert_eq!(t.a.publish_signed_writes(t.vault).await, Ok(true));
+        let mut b_from_a = Direct {
+            remote: &t.a,
+            caller: t.b.server_id(),
+        };
+        t.b.store.set_flag_unwritable(true);
+        assert!(
+            t.b.pull_home_records(&mut b_from_a, a, t.vault)
+                .await
+                .is_err()
+        );
+        t.b.store.set_flag_unwritable(false);
+        let pulled =
+            t.b.pull_home_records(&mut b_from_a, a, t.vault)
+                .await
+                .expect("pulls again");
+        assert_eq!(pulled.applied, 1);
+        assert_eq!(t.b.store.owner_signed_only(t.vault).await, Ok(true));
     }
 
     #[tokio::test]

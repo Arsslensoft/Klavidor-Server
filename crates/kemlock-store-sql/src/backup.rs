@@ -96,9 +96,13 @@ const EXCLUDED: [&str; 7] = [
 ];
 
 /// Whether a snapshot's table has a shape this schema can't take: `learned_keys` from before it
-/// named a vault. A restore passes over such rows: a visit to each peer learns them again.
+/// named a vault, and `peer_held_rotations` from before it named the key a rotation replaces. A
+/// restore passes over such rows: a visit to each peer learns the keys again, and a peer sends a
+/// rotation again.
 fn of_old_shape(table: &SnapshotTable) -> bool {
-    table.name == "learned_keys" && !table.columns.iter().any(|c| c == "owner_type")
+    let lacks = |column: &str| !table.columns.iter().any(|c| c == column);
+    (table.name == "learned_keys" && lacks("owner_type"))
+        || (table.name == "peer_held_rotations" && lacks("old_fingerprint"))
 }
 
 /// Rows read or inserted at a time.

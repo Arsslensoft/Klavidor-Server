@@ -34,10 +34,18 @@ describe('canConfirm', () => {
     expect(canConfirm(SESSION, true, ALL_ACKS)).toBe(true);
   });
 
-  it('needs no acknowledgement for a server you run yourself', () => {
+  it('needs no acknowledgement for a server the admin says they run, under the same name', () => {
     const own = { ...SESSION, peer: { ...SESSION.peer, operator: 'own' as const, operatorName: null } };
-    expect(canConfirm(own, true, [])).toBe(true);
-    expect(canConfirm(own, false, [])).toBe(false);
+    expect(canConfirm(own, true, [])).toBe(false);
+    expect(canConfirm(own, true, [], true)).toBe(true);
+    expect(canConfirm(own, false, [], true)).toBe(false);
+    expect(canConfirm(SESSION, true, [], true)).toBe(false);
+  });
+
+  it('needs the admin to say it is the same server when its id is known already', () => {
+    const known = { ...SESSION, knownIdVaults: 2 };
+    expect(canConfirm(known, true, ALL_ACKS)).toBe(false);
+    expect(canConfirm(known, true, ALL_ACKS, false, true)).toBe(true);
   });
 
   it('takes two servers nobody named for two organisations', () => {
@@ -51,7 +59,7 @@ describe('PairView, step 1', () => {
   it('shows this server\'s one-time code with its expiry, and makes a new one on request', async () => {
     const { onNewCode } = view({ code: { code: 'HXQ7-42MD-R9KT', expiresAt: NOW + 540 }, session: null });
     expect(screen.getByText('HXQ7-42MD-R9KT')).toBeInTheDocument();
-    expect(screen.getByText(/Good for one try, right or wrong\. Expires at .*, in 9 minutes\./)).toBeInTheDocument();
+    expect(screen.getByText(/Good for one pairing\. Expires at .*, in 9 minutes\./)).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Make a new code' }));
     expect(onNewCode).toHaveBeenCalled();
   });
@@ -92,7 +100,7 @@ describe('PairView, the connect form', () => {
     const problem = (status: number, slug: string) =>
       new ApiError(status, { type: `urn:kemlock:problem:${slug}`, title: slug, status });
     view({ code: null, session: null }, { error: problem(400, 'pairing-failed') });
-    expect(screen.getByRole('alert')).toHaveTextContent('good for one try');
+    expect(screen.getByRole('alert')).toHaveTextContent('works for one pairing');
     cleanup();
     view({ code: null, session: null }, { error: problem(502, 'peer-unavailable') });
     expect(screen.getByRole('alert')).toHaveTextContent('could not be reached');
@@ -133,6 +141,15 @@ describe('PairView, with a connected server', () => {
     expect(screen.getByText('9F14 D6A2 3C78 E05B')).toBeInTheDocument();
   });
 
+  it('asks whether it is the same server when the identifier is known, without saying it changed', async () => {
+    view({ code: null, session: { ...SESSION, knownIdVaults: 1 } });
+    expect(
+      await screen.findByRole('heading', { name: 'This server already knows the identifier Office server gives' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/can't tell whether it is the same server\. 1 vault here names that identifier\./)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /^It is the same server/ })).not.toBeChecked();
+  });
+
   it('stays closed until the words match and every acknowledgement is given', async () => {
     const { onConfirm } = await ready();
     const user = userEvent.setup();
@@ -148,6 +165,7 @@ describe('PairView, with a connected server', () => {
     await user.click(pair);
     expect(onConfirm).toHaveBeenCalledWith({
       wordsMatch: true,
+      identityKey: SESSION.peer.identityKey,
       acknowledged: ['metadata', 'no-delete', 'cross-border'],
       offer: [],
       sendLogs: false,
@@ -177,13 +195,19 @@ describe('PairView, with a connected server', () => {
     expect(screen.getByText(/changed homes may not send/)).toBeInTheDocument();
   });
 
-  it('asks for no acknowledgements from a server of the same organisation', async () => {
+  it('asks for acknowledgements from a server with the same name until the admin calls it theirs', async () => {
     const own = { ...SESSION, peer: { ...SESSION.peer, operator: 'own' as const, operatorName: null } };
-    view({ code: null, session: own });
+    const { onConfirm } = view({ code: null, session: own });
     await screen.findByText('tulip-anchor-rover-mint-ladle-orbit');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('checkbox', { name: /six words match/ }));
+    const pair = screen.getByRole('button', { name: 'Pair with Office server' });
+    expect(screen.getByRole('checkbox', { name: /sees the metadata/ })).toBeInTheDocument();
+    expect(pair).toBeDisabled();
+    await user.click(screen.getByRole('checkbox', { name: /I run Office server myself/ }));
     expect(screen.queryByRole('checkbox', { name: /sees the metadata/ })).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole('checkbox', { name: /six words match/ }));
-    expect(screen.getByRole('button', { name: 'Pair with Office server' })).toBeEnabled();
+    await user.click(pair);
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ ownServer: true, acknowledged: [] }));
   });
 
   it('asks for them when neither server names who runs it', async () => {

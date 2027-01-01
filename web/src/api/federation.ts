@@ -9,7 +9,7 @@
 //     account's vault, the short id for a space;
 //   - a peer's `name` is the host of its first address (a descriptor carries no name), and its
 //     database and country are not in its descriptor: only this server knows its own.
-import { encodeB64 } from '@/lib/b64url';
+import { decodeB64, encodeB64 } from '@/lib/b64url';
 import type {
   ConsistencyEntry,
   FedVault,
@@ -129,8 +129,10 @@ export interface WireAwaiting {
   addresses: string[];
   /** The six words both admins compare. */
   fingerprint: string[];
-  /** The peer's operator is not this server's: three acknowledgements are needed. */
+  /** The peer's operator name is not this server's: it can't be confirmed as the admin's own. */
   otherOrganisation: boolean;
+  /** Set when this server knows the id under another key, or vaults here name it: how many do. */
+  knownIdVaults?: number | null;
   /** The peer's `sig1` identity key from its descriptor, hex: what this pairing would pin. */
   identityKey: string;
   /** `typed` when the admin here typed the code, `showed` when they showed it. */
@@ -299,9 +301,13 @@ export interface WireMismatch {
   localVaults: number;
 }
 
-/** `POST /pairings/{peer}/confirm`: the three acknowledgements of a peer run by another operator. */
+/** `POST /pairings/{peer}/confirm`: what was compared, and the three acknowledgements. */
 export interface WireConfirm {
   fingerprintMatches: boolean;
+  /** The identity key whose words were compared, hex. */
+  identityKey: string;
+  ownServer?: boolean;
+  sameServer?: boolean;
   acknowledgement?: { metadata: boolean; deletion: boolean; crossBorder: boolean; by: string };
 }
 
@@ -311,6 +317,11 @@ export interface WireConfirm {
 export function hexToB64(hex: string | undefined): string {
   if (hex === undefined || !/^(?:[0-9a-fA-F]{2})+$/.test(hex)) return '';
   return encodeB64(Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16)));
+}
+
+/** The hex of unpadded base64url, as the server reads a key. */
+export function b64ToHex(text: string): string {
+  return Array.from(decodeB64(text), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 /** The first eight characters of an id, without the `user:` or `space:` of an owner. */
@@ -370,6 +381,9 @@ export function peerOf(peer: WirePeer, ownOperator: string): Peer {
   const status = peer.status;
   return {
     ...serverView(peer.id, peer.name, peer.operator, peer.addresses, peer.identityKey, ownOperator),
+    // An operator name is the server's own word. One the admin acknowledged as another
+    // organization's stays that, whatever name it gives.
+    ...(peer.acknowledgement ? { operator: 'other' as const, operatorName: peer.operator } : {}),
     state: peerState(peer),
     offlineSince: peer.failingSince ?? status?.downSince ?? null,
     lastSeen: peer.lastSeen,
@@ -535,6 +549,7 @@ export function sessionOf(
     peer: serverView(awaiting.peerId, '', awaiting.operator, awaiting.addresses, awaiting.identityKey, own),
     shareable: shareable.map(shareableOf),
     words: awaiting.fingerprint.join('-'),
+    ...(typeof awaiting.knownIdVaults === 'number' ? { knownIdVaults: awaiting.knownIdVaults } : {}),
   };
 }
 

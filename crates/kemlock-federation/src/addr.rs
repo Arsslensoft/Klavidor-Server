@@ -321,6 +321,11 @@ mod tests {
             "64:ff9b:1:a9fe:a9:fe00:808:808",
             "2002:7f00:1::1",
             "::7f00:1",
+            // Local-use NAT64: the IPv4 address's place depends on the translator's prefix.
+            "64:ff9b:1:a00:0:500:808:808",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1:0:a:0:800:0",
+            "64:ff9b:1::808:808",
         ] {
             assert!(!is_public_ip(ip(text)), "{text}");
         }
@@ -458,6 +463,7 @@ mod tests {
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::169.254.169.254",
             "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1::8.8.8.8",
             "2002:a9fe:a9fe::1",
             "::169.254.169.254",
             "::ffff:0:169.254.169.254",

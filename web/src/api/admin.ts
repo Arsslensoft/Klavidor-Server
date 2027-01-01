@@ -13,6 +13,7 @@ import { isApiError } from './errors';
 import type { FeatureCall } from './client';
 import type { SignInLinksDto } from './signInLinks';
 import {
+  b64ToHex,
   type WireAwaiting,
   type WireConfirm,
   type WireConsistency,
@@ -671,6 +672,8 @@ export interface PairingSession {
   shareable: ShareableVault[];
   /** The six words as the server worked them out, for when a key is missing to work them out here. */
   words?: string | null;
+  /** Present when the server knows the peer's id already, not with this key: the vaults naming it. */
+  knownIdVaults?: number;
 }
 
 /** The code this server shows (kept by the page: the server does not repeat it), and the pairing that waits. */
@@ -686,7 +689,13 @@ export const ALL_ACKNOWLEDGEMENTS: PairingAck[] = ['metadata', 'no-delete', 'cro
 
 export interface PairingConfirm {
   wordsMatch: boolean;
-  /** Every acknowledgement a peer run by another organisation needs. */
+  /** The peer's identity key as it was shown, unpadded base64url. */
+  identityKey: string;
+  /** The admin says the peer is their own server. */
+  ownServer?: boolean;
+  /** The admin says the peer is the server already known under its id, with a new key. */
+  sameServer?: boolean;
+  /** Every acknowledgement a peer the admin doesn't call their own needs. */
   acknowledged: PairingAck[];
   /** Vaults (`user:<uuid>` or `space:<uuid>`) to make federated, with the new peer as replica. */
   offer: string[];
@@ -859,6 +868,11 @@ function fingerOf(fingerprint: string | undefined): string {
 /** The query that names which held promotion a route means, when the caller says. */
 function pickOf(newHome: string | undefined): string {
   return newHome ? `?newHome=${encodeURIComponent(newHome)}` : '';
+}
+
+/** A held promotion as the admin read it: accepting refuses anything else. */
+function seenOf(seen: { newHomeId: string; epoch: number; at: number } | undefined): string {
+  return seen ? `${pickOf(seen.newHomeId)}&epoch=${seen.epoch}&issuedAt=${seen.at}` : '';
 }
 
 /**
@@ -1124,8 +1138,8 @@ export function createAdminApi(api: AdminTransport) {
      * promotion is held become the home of a vault this server is the home of. Needs a step-up
      * token (403 `step-up-required` without one).
      */
-    acceptDemotion: (owner: string, grant?: string, newHome?: string) =>
-      act('POST', `/federation/vaults/${encodeURIComponent(owner)}/demotion${pickOf(newHome)}`, undefined, grant),
+    acceptDemotion: (owner: string, grant?: string, seen?: { newHomeId: string; epoch: number; at: number }) =>
+      act('POST', `/federation/vaults/${encodeURIComponent(owner)}/demotion${seenOf(seen)}`, undefined, grant),
     /**
      * `DELETE /admin/v1/federation/vaults/{owner}/demotion`: drops the held promotion without
      * applying it, at the home or at a replica that holds promotions for its admin. Needs a
@@ -1231,7 +1245,12 @@ export function createAdminApi(api: AdminTransport) {
      * .../vaults/{owner} { policy: "federated", replicas: [peer] }`). Answers the new peer.
      */
     confirmPairing: async (id: string, confirm: PairingConfirm, grant?: string): Promise<Peer> => {
-      const body: WireConfirm = { fingerprintMatches: confirm.wordsMatch };
+      const body: WireConfirm = {
+        fingerprintMatches: confirm.wordsMatch,
+        identityKey: b64ToHex(confirm.identityKey),
+        ...(confirm.ownServer ? { ownServer: true } : {}),
+        ...(confirm.sameServer ? { sameServer: true } : {}),
+      };
       if (ALL_ACKNOWLEDGEMENTS.every((ack) => confirm.acknowledged.includes(ack))) {
         const me = await get<AdminMe>('/me');
         body.acknowledgement = { metadata: true, deletion: true, crossBorder: true, by: me.userId };
