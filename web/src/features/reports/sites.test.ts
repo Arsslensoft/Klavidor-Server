@@ -44,3 +44,17 @@ describe('registrable', () => {
     expect(registrable('intranet')).toBe('intranet');
   });
 });
+
+describe('an address too long to be a host', () => {
+  it('is refused before it is encoded', () => {
+    const distinct = String.fromCodePoint(...Array.from({ length: 20_000 }, (_, i) => 0x4e00 + i));
+    expect(normaliseWebsite(`${distinct}.com`)).toBeNull();
+    expect(normaliseWebsite(`${'ü'.repeat(64)}.com`)).toBeNull();
+    expect(normaliseWebsite(`${'a.'.repeat(200_000)}com`)).toBeNull();
+  });
+
+  it('leaves a long international label that fits as it was', () => {
+    expect(normaliseWebsite(`${'ü'.repeat(40)}.com`)).toBe(`xn--${punycodeEncode('ü'.repeat(40))}.com`);
+  });
+});
+
