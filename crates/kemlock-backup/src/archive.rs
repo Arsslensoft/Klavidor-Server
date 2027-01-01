@@ -31,9 +31,11 @@ use crate::manifest::{
 };
 use age::x25519::{Identity, Recipient};
 use kemlock_store_sql::Snapshot;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -505,6 +507,34 @@ impl UnpackLimits {
     }
 }
 
+/// What may be read between two files of an archive: the end of one, the next one's header and
+/// the long name a header may bring with it.
+const BETWEEN_ENTRIES: u64 = 1 << 20;
+
+/// A reader that gives no more than `left` allows. `tar` reads a long-name or PAX record whole
+/// into memory before it hands out the entry it names, so the limits on what is unpacked never
+/// see it: a few compressed kilobytes could claim gigabytes.
+struct Metered<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 && !buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a header of the archive is larger than any this server writes",
+            ));
+        }
+        let room = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buf[..room])?;
+        self.left.set(left.saturating_sub(read as u64));
+        Ok(read)
+    }
+}
+
 /// Decrypts, decompresses and unpacks `archive` into `dest`, within [`UnpackLimits::for_archive`].
 /// Only plain files go out, and only to paths inside `dest`; anything else in the archive stops
 /// the restore.
@@ -536,13 +566,23 @@ pub fn read_archive_within(
         .map_err(age_error)?;
     let decompressed = zstd::stream::read::Decoder::new(decrypted)
         .map_err(|e| BackupError::io("can't start decompressing", e))?;
-    let mut tar = tar::Archive::new(decompressed);
-    let entries = tar
+    let left = Rc::new(Cell::new(0));
+    let mut tar = tar::Archive::new(Metered {
+        inner: decompressed,
+        left: Rc::clone(&left),
+    });
+    let mut entries = tar
         .entries()
         .map_err(|e| BackupError::io("can't read the archive", e))?;
     let mut count = 0u64;
     let mut total = 0u64;
-    for entry in entries {
+    loop {
+        left.set(BETWEEN_ENTRIES);
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        // A file's own bytes are counted where they are copied, below.
+        left.set(u64::MAX);
         let mut entry = entry.map_err(|e| BackupError::io("can't read the archive", e))?;
         count += 1;
         if count > limits.max_entries {
@@ -951,6 +991,49 @@ mod tests {
             matches!(&err, BackupError::Verify(m) if m.contains("more than 2 files")),
             "{err}"
         );
+    }
+
+    /// A long-name or PAX record is read into memory before the entry it belongs to is handed
+    /// out, so no limit on what is unpacked would see it.
+    #[test]
+    fn a_header_record_that_claims_too_much_is_refused() {
+        let f = fixture();
+        let identity = Identity::generate();
+        let recipient = identity.to_public();
+        let out = f._root.path().join("out.age");
+        let file = File::create(&out).expect("a file");
+        let encrypted = age::Encryptor::with_recipients(std::iter::once(
+            &recipient as &dyn age::Recipient,
+        ))
+        .expect("an encryptor")
+        .wrap_output(file)
+        .expect("encrypting");
+        let compressed = zstd::stream::write::Encoder::new(encrypted, 1).expect("compressing");
+        let mut tar = tar::Builder::new(compressed);
+        let mut append = |kind: tar::EntryType, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_path("data/x").expect("a path");
+            header.set_entry_type(kind);
+            header.set_mode(0o600);
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            tar.append(&header, bytes).expect("appended");
+        };
+        // A PAX record of 4 MiB, its own length included, ahead of a small file.
+        let record = format!("4194321 comment={}\n", "a".repeat(4 << 20));
+        append(tar::EntryType::XHeader, record.as_bytes());
+        append(tar::EntryType::Regular, b"x");
+        tar.into_inner()
+            .expect("finished")
+            .finish()
+            .expect("compressed")
+            .finish()
+            .expect("encrypted");
+
+        let err = read_archive(&out, &identity, &f._root.path().join("unpacked"))
+            .expect_err("refused");
+
+        assert!(matches!(err, BackupError::Io { .. }), "{err}");
     }
 
     #[test]
