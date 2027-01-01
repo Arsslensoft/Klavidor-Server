@@ -1361,7 +1361,10 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         // only of a peer that says it answers: an older one drops the session on a request it
         // doesn't know, and the vaults after this one would not sync.
         if peer.advertises(crate::sendsync::SENDS_CAPABILITY) {
-            match replica.sync_sends(channel, peer.id, owner).await {
+            match replica
+                .sync_sends_until(channel, peer.id, owner, until)
+                .await
+            {
                 Ok(sends) => {
                     run.status.sends_copied = sends.rows + sends.updated;
                     run.status.files_fetched += sends.fetched;

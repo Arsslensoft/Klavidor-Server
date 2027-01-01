@@ -28,6 +28,7 @@ use kemlock_domain::sends::{
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use std::collections::HashSet;
 use std::future::{Future, ready};
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 type R<T> = std::result::Result<T, StoreError>;
@@ -506,6 +507,19 @@ impl<S: FedStore> Replica<S> {
         peer: ServerId,
         vault: Owner,
     ) -> Result<SendReport> {
+        let far = Instant::now() + Duration::from_secs(60 * 60 * 24);
+        self.sync_sends_until(channel, peer, vault, far).await
+    }
+
+    /// [`sync_sends`](Self::sync_sends) that copies no file past `until`: what didn't arrive is
+    /// left for a later visit.
+    pub async fn sync_sends_until<C: Channel>(
+        &self,
+        channel: &mut C,
+        peer: ServerId,
+        vault: Owner,
+        until: Instant,
+    ) -> Result<SendReport> {
         let settings = self.authorize(peer, vault).await?;
         let Owner::User(owner) = vault else {
             return Ok(SendReport::default());
@@ -589,7 +603,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 // Whether its file could be had has no bearing on deleting what the peer dropped:
                 // `seen` is the peer's whole list.
-                self.take_send(channel, peer, entry, held.as_ref(), &mut report)
+                self.take_send(channel, peer, entry, held.as_ref(), until, &mut report)
                     .await?;
             }
             if !more {
@@ -634,6 +648,7 @@ impl<S: FedStore> Replica<S> {
         peer: ServerId,
         entry: &SendRecord,
         held: Option<&SendRecord>,
+        until: Instant,
         report: &mut SendReport,
     ) -> Result<bool> {
         if !within_bounds(entry) {
@@ -658,7 +673,9 @@ impl<S: FedStore> Replica<S> {
                 report.deferred += 1;
                 return Ok(false);
             }
-            if !self.send_takes(owner, cost).await {
+            if entry.file.is_some_and(|f| f.size > self.largest_file())
+                || !self.send_takes(owner, cost).await
+            {
                 tracing::info!(%peer, send = %entry.id, "no room for a Send");
                 report.skipped += 1;
                 return Ok(false);
@@ -689,12 +706,27 @@ impl<S: FedStore> Replica<S> {
                 None => true,
             };
             if !present && !have_row && file.size <= ON_DEMAND_THRESHOLD {
-                if let Err(e) = self.fetch_file(channel, owner, file.blob, file.size).await {
-                    tracing::info!(%peer, send = %entry.id, error = %e, "a Send's file didn't copy");
-                    report.skipped += 1;
+                // Held to so many bytes an hour from one peer, as attachments are. What didn't
+                // arrive is not given back: a peer can't have it copied again and again.
+                if !self.reserve_taken(peer, file.size) {
+                    report.deferred += 1;
                     return Ok(false);
                 }
-                report.fetched += 1;
+                let fetched = self
+                    .fetch_file_until(channel, owner, file.blob, file.size, Some(until), None)
+                    .await;
+                match fetched {
+                    Ok(true) => report.fetched += 1,
+                    Ok(false) => {
+                        report.deferred += 1;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        tracing::info!(%peer, send = %entry.id, error = %e, "a Send's file didn't copy");
+                        report.skipped += 1;
+                        return Ok(false);
+                    }
+                }
             } else if !present && file.size > ON_DEMAND_THRESHOLD {
                 report.deferred += 1;
             }
@@ -1100,6 +1132,47 @@ mod tests {
         assert_eq!(t.sync().await.expect("sync").updated, 1);
         let held = t.b.store.send(note.id).expect("held");
         assert_eq!((held.payload, held.disabled), (kept, true));
+    }
+
+    #[tokio::test]
+    async fn a_peers_send_file_is_held_to_the_largest_file_and_the_hourly_share() {
+        let mut t = pair().await;
+        t.b = t
+            .b
+            .with_largest_file(|| 1_000)
+            .with_take_back_budget(1_000);
+        let large = t.file_send(1_001, SendFileFormat::Kma1);
+        let first = t.file_send(600, SendFileFormat::Kma1);
+        let second = t.file_send(600, SendFileFormat::Kma1);
+
+        let report = t.sync().await.expect("sync");
+        // One of the two fits the hour, and the other waits.
+        assert_eq!((report.rows, report.fetched), (1, 1));
+        assert_eq!((report.skipped, report.deferred), (1, 1));
+        assert!(t.b.store.send(large.id).is_none());
+        let held = [first, second]
+            .iter()
+            .filter(|s| t.b.store.send(s.id).is_some())
+            .count();
+        assert_eq!(held, 1);
+    }
+
+    #[tokio::test]
+    async fn no_send_file_is_copied_once_the_time_is_up() {
+        let t = pair().await;
+        let send = t.file_send(600, SendFileFormat::Kma1);
+        let mut channel = Direct {
+            remote: &t.a,
+            caller: t.b_id,
+        };
+        let report = t
+            .b
+            .sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
+            .await
+            .expect("sync");
+        assert_eq!((report.fetched, report.deferred), (0, 1));
+        assert!(t.b.store.send(send.id).is_none());
+        assert_eq!(t.b_files.get(send.file.expect("file").blob), None);
     }
 
     #[tokio::test]

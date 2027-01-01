@@ -793,9 +793,10 @@ size alone. A file that can't be fetched or fails its check leaves its Send out 
 visit, and the other Sends go on. A Send a peer lists is held to what a Send made
 here is held to: at most 16 KiB of meta, 256 KiB of payload and a deletion date 30 days away (a
 later one is brought back to that); no row is added while the server's disk is under its free
-floor, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
+floor, for a file larger than this server takes, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
 storage; and a Send that got longer without room for it keeps the content held here, while the
-rest of its revision is taken. A row already held takes the larger of the two view counts, so
+rest of its revision is taken. Files copied
+with their Sends count to the 2 GiB an hour taken from one peer, also when the copy didn't finish. A row already held takes the larger of the two view counts, so
 a view limit used up at one server stays used up at the others: from any server in the vault's set for
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server
