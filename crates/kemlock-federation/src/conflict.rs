@@ -8,8 +8,10 @@
 //! order the versions arrived in.
 
 use crate::change::ChangeRecord;
+use crate::crypto::sha256;
 use crate::wire::ChangeKey;
-use kemlock_domain::{Hlc, Revision};
+use kemlock_domain::spaces::CollectionId;
+use kemlock_domain::{Hlc, Item, ItemId, Revision};
 
 /// What a merge needs to know about a stored version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +26,63 @@ pub struct Version {
     /// replaces none, whatever its revision and lineage. Not set by [`Version::of`]; the store
     /// knows the account's keys.
     pub stale: bool,
+    /// A digest of the writer's signed content: item, revision, key version, collection,
+    /// ciphertext and item key. A writer signs neither the change id nor the lineage.
+    pub content: [u8; 32],
+    /// The signed content is already known here under another change id. Such a record
+    /// replaces nothing by its lineage.
+    pub replayed: bool,
+}
+
+/// The digest of what a writer signs of a version.
+pub fn signed_content(
+    item: ItemId,
+    revision: Revision,
+    key_version: u32,
+    collection: Option<CollectionId>,
+    ciphertext: Option<&[u8]>,
+    item_key: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(item.as_bytes());
+    buf.extend_from_slice(&revision.0.to_be_bytes());
+    buf.extend_from_slice(&key_version.to_be_bytes());
+    match collection {
+        Some(id) => {
+            buf.push(1);
+            buf.extend_from_slice(id.0.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    match ciphertext {
+        Some(bytes) => {
+            buf.push(1);
+            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        None => buf.push(0),
+    }
+    match item_key {
+        Some(bytes) => {
+            buf.push(1);
+            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        None => buf.push(0),
+    }
+    sha256(&buf)
+}
+
+/// [`signed_content`] of a stored item.
+pub fn content_of(item: &Item, collection: Option<CollectionId>) -> [u8; 32] {
+    signed_content(
+        item.id,
+        item.revision,
+        item.key_version,
+        collection,
+        item.ciphertext.as_deref(),
+        item.item_key.as_deref(),
+    )
 }
 
 impl Version {
@@ -34,6 +93,15 @@ impl Version {
             revision: record.revision,
             lineage: record.lineage.clone(),
             stale: false,
+            content: signed_content(
+                record.item,
+                record.revision,
+                record.key_version,
+                record.collection,
+                record.ciphertext.as_deref(),
+                record.item_key.as_deref(),
+            ),
+            replayed: false,
         }
     }
 
@@ -61,7 +129,7 @@ impl Version {
     /// one that is as far along as it. Across a key replacement the keys decide instead: one the
     /// current keys open replaces what they don't open, and never the other way round.
     fn replaces(&self, other: &Version, by: Rank) -> bool {
-        if self.key == other.key || !self.lineage.contains(&other.key) {
+        if self.replayed || self.key == other.key || !self.lineage.contains(&other.key) {
             return false;
         }
         match (self.stale, other.stale) {
@@ -121,6 +189,16 @@ pub fn merge_ranked(
     incoming: &Version,
     rank: Rank,
 ) -> Merge {
+    // The writer's signature covers the content, not the change id or the lineage. A record
+    // whose content is already known under another change id replaces nothing by its lineage.
+    let mut incoming = incoming.clone();
+    if held
+        .iter()
+        .any(|v| v.key != incoming.key && v.content == incoming.content)
+    {
+        incoming.replayed = true;
+    }
+    let incoming = &incoming;
     // A version replaces the head only at a higher revision (docs/federation.md, "Rollback"): a
     // replica that re-signs an old ciphertext as a new change naming the head can't roll it back.
     // Revisions compare only between two versions on the same side of a key replacement: what
@@ -191,12 +269,17 @@ mod tests {
     }
 
     fn v(origin: u8, seq: u64, hlc: u64, revision: u64, lineage: &[ChangeKey]) -> Version {
+        let mut content = [0u8; 32];
+        content[0] = origin;
+        content[1..9].copy_from_slice(&seq.to_be_bytes());
         Version {
             key: key(origin, seq),
             hlc: Hlc(hlc),
             revision: Revision(revision),
             lineage: lineage.to_vec(),
             stale: false,
+            content,
+            replayed: false,
         }
     }
 
@@ -468,5 +551,24 @@ mod tests {
         assert!(m.kept);
         assert!(!m.regressed);
         assert_eq!(m.head, merged.key);
+    }
+
+    #[test]
+    fn a_resent_signed_version_replaces_nothing_by_its_lineage() {
+        // Head H is revision 5. Sibling S is revision 4. A replica sends H's signed content
+        // again as a change of its own, naming S. The revision is above S, but the content is
+        // already known, so S stays.
+        let head = v(1, 9, 20, 5, &[]);
+        let sibling = v(2, 5, 15, 4, &[]);
+        let mut replay = v(3, 1, 40, 5, &[sibling.key]);
+        replay.content = head.content;
+        let held = [head.clone(), sibling.clone()];
+        for rank in [Rank::Clock, Rank::Revision] {
+            let m = merge_ranked(&held, Some(head.key), &replay, rank);
+            assert!(m.kept, "{rank:?}");
+            assert!(m.dropped.is_empty(), "{rank:?}");
+            assert_eq!(m.head, head.key, "{rank:?}");
+            assert!(m.siblings.contains(&sibling.key), "{rank:?}");
+        }
     }
 }

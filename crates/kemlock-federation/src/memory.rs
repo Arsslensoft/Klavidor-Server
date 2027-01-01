@@ -43,6 +43,7 @@ struct LogRow {
 struct Meta {
     lineage: Vec<ChangeKey>,
     signature: Option<Vec<u8>>,
+    content: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,10 @@ impl State {
                 Meta {
                     lineage,
                     signature: None,
+                    content: Some(crate::conflict::content_of(
+                        item,
+                        self.collections.get(&item.id).copied(),
+                    )),
                 },
             );
         }
@@ -297,6 +302,7 @@ impl MemoryStore {
             item: item.id,
             hlc,
         });
+        st.ensure_meta(&item);
         drop(st);
         Ok(item)
     }
@@ -838,6 +844,7 @@ impl ReplicaStore for MemoryStore {
         let meta = st.meta.entry(key).or_insert_with(|| Meta {
             lineage: lineage.to_vec(),
             signature: None,
+            content: None,
         });
         if meta.signature.is_none() {
             meta.signature = Some(signature.to_vec());
@@ -896,10 +903,24 @@ impl ReplicaStore for MemoryStore {
                 revision: item.revision,
                 lineage: st.lineage_of(item),
                 stale: item.ciphertext.is_some() && item.key_version < current,
+                content: crate::conflict::content_of(
+                    item,
+                    st.collections.get(&item.id).copied(),
+                ),
+                replayed: false,
             })
             .collect();
         let held_head = st.heads.get(&record.item).map(|h| ChangeKey::of(&h.change));
         let mut incoming = Version::of(record);
+        let known: Vec<[u8; 32]> = st
+            .meta
+            .values()
+            .filter_map(|m| m.content)
+            .chain(held.iter().map(|v| v.content))
+            .collect();
+        if known.contains(&incoming.content) {
+            incoming.replayed = true;
+        }
         incoming.stale = record.ciphertext.is_some() && record.key_version < current;
         let m = merge_ranked(&held, held_head, &incoming, rank);
         if m.regressed {
@@ -935,6 +956,7 @@ impl ReplicaStore for MemoryStore {
             Meta {
                 lineage: record.lineage.clone(),
                 signature: Some(signature.to_vec()),
+                content: Some(incoming.content),
             },
         );
         st.last_hlc = st.last_hlc.max(record.change.hlc);

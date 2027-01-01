@@ -23,7 +23,7 @@ use crate::tables::email_confirmations;
 use crate::tables::erased_owners;
 use crate::tables::events;
 use crate::tables::federation::{
-    change_meta, home_records, item_siblings, peer_cursors, vault_federation,
+    change_contents, change_meta, home_records, item_siblings, peer_cursors, vault_federation,
 };
 use crate::tables::federation_keys::learned_keys;
 use crate::tables::federation_logs::peer_events;
@@ -502,6 +502,12 @@ pub(super) async fn delete_owner_data(
             change_meta::Entity::delete_many()
                 .filter(change_meta::Column::Origin.eq(origin))
                 .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
+                .exec(txn)
+                .await
+                .store()?;
+            change_contents::Entity::delete_many()
+                .filter(change_contents::Column::Origin.eq(origin))
+                .filter(change_contents::Column::Seq.is_in(chunk.to_vec()))
                 .exec(txn)
                 .await
                 .store()?;

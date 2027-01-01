@@ -271,6 +271,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         federation::peer_log_switches::Entity,
         federation::peer_cursors::Entity,
         federation::change_meta::Entity,
+        federation::change_contents::Entity,
         federation::home_records::Entity,
         federation::item_siblings::Entity,
         federation_wiring::peer_acknowledgements::Entity,

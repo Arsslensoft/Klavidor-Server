@@ -117,6 +117,7 @@ mod m20261227_000001_agent_access;
 mod m20270101_000001_device_features;
 mod m20270101_000002_device_second_key;
 mod m20270102_090001_attachment_origins;
+mod m20270102_090002_change_contents;
 
 use sea_orm_migration::prelude::*;
 
@@ -239,6 +240,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000001_device_features::Migration),
             Box::new(m20270101_000002_device_second_key::Migration),
             Box::new(m20270102_090001_attachment_origins::Migration),
+            Box::new(m20270102_090002_change_contents::Migration),
         ]
     }
 }
