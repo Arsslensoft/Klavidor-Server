@@ -215,6 +215,16 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
         Ok(())
     }
 
+    /// Takes back the key a sign-in put on the account just before it was refused: a registered
+    /// key signs in by itself, on this server's replicas too. A failed write is logged.
+    pub(crate) async fn unregister_key(&self, device: &Device) {
+        if let Some(jkt) = device.dpop_jkt.as_deref()
+            && let Err(error) = self.devices.clear_key(device.id, jkt).await
+        {
+            tracing::warn!(device = %device.id, %error, "couldn't clear a refused sign-in's key");
+        }
+    }
+
     /// Records that an SSO sign-in (named by the sealed challenge a second step finishes) started
     /// `device`, so a back-channel logout for that identity or `sid` ends it. Nothing for a sign-in
     /// that did not begin with SSO. A failed write fails the sign-in: a session no logout could end
@@ -229,7 +239,8 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
             return Ok(());
         };
         let now = self.env.now();
-        self.devices
+        if let Err(error) = self
+            .devices
             .record_sso_session(&crate::sso::SsoSession {
                 device: device.id,
                 user,
@@ -238,7 +249,11 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 session_id: origin.session_id.clone(),
                 started_at: now,
             })
-            .await?;
+            .await
+        {
+            self.unregister_key(device).await;
+            return Err(error.into());
+        }
         if let Some(email) = &origin.email {
             match self
                 .devices

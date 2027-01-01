@@ -1058,6 +1058,24 @@ async fn linking_by_email_can_be_turned_off() {
 }
 
 #[tokio::test]
+async fn a_sign_in_refused_for_a_link_removed_meanwhile_leaves_no_device_key() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.repos.remove_links_meanwhile();
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-1").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    let devices = sso.world.store.devices_of(existing);
+    assert!(
+        devices.iter().all(|d| d.dpop_jkt.is_none()),
+        "{devices:?}"
+    );
+}
+
+#[tokio::test]
 async fn allowing_one_removed_link_lets_that_identity_through_and_no_other() {
     let sso = Sso::new();
     let existing = make_user(&sso.world, "ada@example.org").await;

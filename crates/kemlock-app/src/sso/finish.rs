@@ -291,7 +291,11 @@ where
         };
         // A session no logout could end is not one to hand out: a failed write fails the sign-in.
         // So does a link removed while this sign-in was under way.
-        match self.repos.record_sso_session(&started).await {
+        let recorded = self.repos.record_sso_session(&started).await;
+        if recorded.is_err() {
+            self.sessions.unregister_key(&device).await;
+        }
+        match recorded {
             Ok(()) => {}
             Err(StoreError::SignInRemoved) => {
                 return Err(SsoError::LinkRemoved {
