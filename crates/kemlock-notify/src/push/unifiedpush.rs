@@ -1050,8 +1050,7 @@ mod tests {
             .await
             .expect("taken");
         let (queued, endpoint) = (sender.clone(), format!("{base}/up"));
-        let waiting =
-            tokio::spawn(async move { queued.send_sync_for(account, &[endpoint]).await });
+        let waiting = tokio::spawn(async move { queued.send_sync_for(account, &[endpoint]).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         sender.lanes.mark_slow(account);
         drop(shared);
