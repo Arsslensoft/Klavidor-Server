@@ -4,7 +4,7 @@
 import { itemNote, previousPasswordsOf } from '@/features/vault/members';
 import type { ItemData, VaultItem } from '@/features/vault/vault';
 import { readWebsites } from '@/features/vault/websites';
-import { CONFLICT_FIELDS, lacks, stable } from './mergeFill';
+import { lacks, stable } from './mergeFill';
 import { normaliseDocumentNumber } from './normalise';
 
 export type LeftOutKind =
@@ -16,7 +16,10 @@ export type LeftOutKind =
   | 'passwords'
   | 'backupCodes'
   | 'passkeys'
-  | 'customFields';
+  | 'customFields'
+  | 'privateKeys'
+  | 'pins'
+  | 'securityCodes';
 
 /** How many of each kind; only the kinds with at least one. */
 export type LeftOut = Partial<Record<LeftOutKind, number>>;
@@ -51,6 +54,17 @@ const NOT_DETAILS = new Set([
   'documents',
 ]);
 
+/** The secrets of a kind that are named on their own: losing one can't be made good. */
+const SECRETS: Readonly<Record<string, ReadonlyArray<readonly [string, LeftOutKind]>>> = {
+  card: [
+    ['pin', 'pins'],
+    ['code', 'securityCodes'],
+  ],
+  'ssh-key': [['private', 'privateKeys']],
+  'pgp-key': [['private', 'privateKeys']],
+  certificate: [['private', 'privateKeys']],
+};
+
 const list = (data: ItemData | null | undefined, member: string): unknown[] => {
   const value = data?.[member];
   return Array.isArray(value) ? value : [];
@@ -65,7 +79,8 @@ const member = (entry: unknown, key: string): string => {
 export function leftOutOf(kept: VaultItem, fields: ItemData, elsewhere: readonly VaultItem[]): LeftOut {
   if (elsewhere.length === 0) return {};
   const result: ItemData = { ...(kept.data ?? {}), ...fields };
-  const shown = new Set(CONFLICT_FIELDS[kept.kind] ?? []);
+  const secrets = SECRETS[kept.kind] ?? [];
+  const named = new Set(secrets.map(([key]) => key));
   const out: LeftOut = {};
   /** The distinct entries `of` finds in the copies that the result lacks. */
   const count = (kind: LeftOutKind, of: (data: ItemData | null) => string[]) => {
@@ -77,15 +92,21 @@ export function leftOutOf(kept: VaultItem, fields: ItemData, elsewhere: readonly
   const details = new Set<string>();
   for (const item of elsewhere) {
     for (const [key, value] of Object.entries(item.data ?? {})) {
-      if (NOT_DETAILS.has(key) || (kept.kind === 'note' && key === 'title') || lacks(value)) continue;
-      // Earlier versions are always the copy's own; a field shown as a choice was the person's pick.
-      const left = key === 'history' ? stable(result[key]) !== stable(value) : lacks(result[key]) && !shown.has(key);
+      if (NOT_DETAILS.has(key) || named.has(key) || (kept.kind === 'note' && key === 'title') || lacks(value)) continue;
+      // Earlier versions are always the copy's own. A field the result lacks is left out, whether or
+      // not it could have been picked; one it holds was the kept item's own or the person's choice.
+      const left = key === 'history' ? stable(result[key]) !== stable(value) : lacks(result[key]);
       if (left) details.add(key);
     }
     const note = itemNote(item.kind, item.data);
     if (note !== '' && note !== itemNote(kept.kind, result)) details.add('note');
   }
   if (details.size > 0) out.details = details.size;
+
+  for (const [key, kind] of secrets) {
+    // A value picked over a copy's was the person's choice; none at all in the result is a loss.
+    if (lacks(result[key])) count(kind, (data) => [lacks(data?.[key]) ? '' : stable(data?.[key])]);
+  }
 
   count('tags', (data) => list(data, 'tags').map((tag) => stable(tag)));
   count('websites', (data) => readWebsites(data).map((rule) => rule.uri.trim().toLowerCase()));

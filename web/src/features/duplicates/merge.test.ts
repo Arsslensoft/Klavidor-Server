@@ -271,3 +271,27 @@ describe('a merge into a space’s item', () => {
     expect(planMerge([a, b], defaultPicks([a, b]), NOW)?.fields['history']).toBeUndefined();
   });
 });
+
+describe('what stays only on the copy in the Trash', () => {
+  const SPACE = 'space:00000000-0000-4000-8000-0000000000bb';
+
+  it('names a private key, a PIN and a security code that only the personal copy holds', () => {
+    const team = vaultItem('ssh-key', { name: 'Router', fingerprint: 'SHA256:x', public: 'PUB', updatedAt: 2 }, { owner: SPACE });
+    const mine = vaultItem('ssh-key', { name: 'Router', fingerprint: 'SHA256:x', public: 'PUB', private: 'PRIVATE', updatedAt: 1 });
+    const keys = planMerge([team, mine], defaultPicks([team, mine]), NOW);
+    expect(keys?.kept.id).toBe(team.id);
+    expect(keys?.fields['private']).toBeUndefined();
+    expect(keys?.leftOut).toEqual({ privateKeys: 1 });
+
+    const card = vaultItem('card', { name: 'Travel', number: '4111111111111111', updatedAt: 2 }, { owner: SPACE });
+    const own = vaultItem('card', { name: 'Travel', number: '4111111111111111', pin: '4321', code: '123', updatedAt: 1 });
+    const cards = planMerge([card, own], defaultPicks([card, own]), NOW);
+    expect(cards?.leftOut).toEqual({ pins: 1, securityCodes: 1 });
+  });
+
+  it('does not name a secret the person could pick between, once the kept item holds one', () => {
+    const team = vaultItem('card', { name: 'Travel', number: '4111111111111111', pin: '1111', updatedAt: 2 }, { owner: SPACE });
+    const mine = vaultItem('card', { name: 'Travel', number: '4111111111111111', pin: '4321', updatedAt: 1 });
+    expect(planMerge([team, mine], defaultPicks([team, mine]), NOW)?.leftOut).toEqual({});
+  });
+});
