@@ -265,6 +265,8 @@ pub struct Replica<S> {
     /// The bytes of files fetched at their first use from each peer in the hour that started at
     /// the instant.
     opened: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    /// A shorter first-use deadline, for tests.
+    first_use_limit: Option<std::time::Duration>,
 }
 
 impl<S> std::fmt::Debug for Replica<S> {
@@ -398,7 +400,18 @@ impl<S: FedStore> Replica<S> {
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
             opened: Mutex::default(),
+            first_use_limit: None,
         }
+    }
+
+    /// When a first-use fetch of `size` bytes must have finished.
+    pub(crate) fn first_use_until(&self, size: u64) -> Instant {
+        if let Some(limit) = self.first_use_limit {
+            return Instant::now() + limit;
+        }
+        // Thirty seconds to start, then at least 32 KiB a second.
+        let secs = 30 + size / (32 * 1024);
+        Instant::now() + std::time::Duration::from_secs(secs)
     }
 
     pub(crate) fn partials(&self) -> MutexGuard<'_, HashMap<(ServerId, Owner, BlobId), Partial>> {
@@ -620,6 +633,13 @@ impl<S: FedStore> Replica<S> {
     #[cfg(test)]
     fn with_home_byte_cap(mut self, cap: u64) -> Replica<S> {
         self.home_byte_cap = cap;
+        self
+    }
+
+    /// Shortens the first-use fetch deadline, to test a slow peer.
+    #[cfg(test)]
+    pub(crate) fn with_first_use_limit(mut self, limit: std::time::Duration) -> Replica<S> {
+        self.first_use_limit = Some(limit);
         self
     }
 

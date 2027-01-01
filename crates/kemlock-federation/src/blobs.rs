@@ -582,6 +582,9 @@ impl<S: FedStore> Replica<S> {
                 })
                 .await
                 .inspect_err(|_| *broke = true)?;
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return Ok(false);
+            }
             match response {
                 Response::BlobChunk {
                     vault: v,
