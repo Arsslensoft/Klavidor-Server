@@ -16,7 +16,9 @@ use crate::ports::{
     ReplicaStore, StoredHomeRecord, VaultRepo,
 };
 use crate::relay::{LearnedKey, OriginKeys};
-use crate::sendsync::{REMOVALS_KEPT, SendApply, SendSync, revised, with_removals};
+use crate::sendsync::{
+    REMOVALS_KEPT, SendApply, SendSync, promotion_issued_at, revised, with_removals,
+};
 use crate::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
 use crate::tagsync::{ItemTags, TagSync};
 use crate::wire::ChangeKey;
@@ -2168,17 +2170,18 @@ impl SendSync for MemoryStore {
             .unix_timestamp()
             .max(0)
             .unsigned_abs();
-        let (from_home, was_home) = self
+        let vault = self
             .lock()
             .vaults
             .get(&Owner::User(send.owner))
             .filter(|v| v.policy == Policy::Federated)
-            .map_or((false, false), |v| {
-                (
-                    v.home == from,
-                    crate::home::former_home_still_counts(v, from, now),
-                )
-            });
+            .cloned();
+        let (from_home, was_home) = vault.as_ref().map_or((false, false), |v| {
+            (
+                v.home == from,
+                crate::home::former_home_still_counts(v, from, now),
+            )
+        });
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
@@ -2205,6 +2208,7 @@ impl SendSync for MemoryStore {
             from,
             from_home,
             copied_from,
+            vault.as_ref().and_then(promotion_issued_at),
             OffsetDateTime::now_utc(),
         );
         // A limited Send is opened at its home only: see the SQL store.

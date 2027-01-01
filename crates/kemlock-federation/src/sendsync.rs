@@ -312,20 +312,31 @@ fn closed_further(
     Some(next)
 }
 
+/// When the promotion that made the current home was issued, if this vault has one.
+pub fn promotion_issued_at(vault: &crate::home::VaultFederation) -> Option<OffsetDateTime> {
+    let issued = crate::home::peek_promotion(vault.promotion.as_deref()?)
+        .ok()?
+        .issued_at;
+    OffsetDateTime::from_unix_timestamp(i64::try_from(issued).ok()?).ok()
+}
+
 /// The row `held` with what `offered`, from the server `from`, changes about it, or `None` when
 /// nothing is taken. The owner, the file and the view count are never changed here.
 ///
 /// The vault's home says what a Send is: its revision is taken when it is newer. When it is not
 /// newer but differs, a copy (`copied_from` names the server it came from) takes the home's
 /// revision and a Send made here keeps its row; in both, the Send is never reopened. The server
-/// a copy came from, once it is not the home, may only close the Send further: switch it off, or
-/// end it sooner. A revision time later than `now` is stored as `now`.
+/// a copy came from, once it is not the home, may take a full revision that is newer than the
+/// row held and not after `former_full_until` (the promotion that replaced it); after that time
+/// it may only close the Send further: switch it off, or end it sooner. A revision time later
+/// than `now` is stored as `now`.
 pub fn revised(
     held: &SendRecord,
     offered: &SendRecord,
     from: ServerId,
     from_home: bool,
     copied_from: Option<ServerId>,
+    former_full_until: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Option<SendRecord> {
     let newer = offered.revised_at > held.revised_at;
@@ -342,6 +353,10 @@ pub fn revised(
     }
     if copied_from != Some(from) || !newer {
         return None;
+    }
+    if former_full_until.is_some_and(|until| offered.revised_at <= until) {
+        let next = taken(held, offered, now);
+        return (next != *held).then_some(next);
     }
     closed_further(held, offered, now)
 }
@@ -2194,5 +2209,67 @@ mod tests {
         }
         visit(&b, &c, c_id, b_id, vault).await;
         assert!(c.store.send(send.id).expect("held").disabled);
+    }
+
+    async fn promote_b(t: &Pair) {
+        let promotion = t.b.promote(t.vault, NOW).await.expect("promote");
+        let mut channel = Direct {
+            remote: &t.a,
+            caller: t.b_id,
+        };
+        t.b.announce(&mut channel, promotion)
+            .await
+            .expect_err("held for admin");
+        t.a.accept_demotion(t.vault).await.expect("admin accepts");
+    }
+
+    #[tokio::test]
+    async fn a_former_homes_edit_before_the_promotion_is_taken_in_full() {
+        let t = pair().await;
+        let mut send = t.send(None);
+        send.password = None;
+        t.a.store.put_send(send.clone());
+        t.sync().await.expect("sync");
+
+        let mut guarded = send.clone();
+        guarded.password = sample(None).password;
+        guarded.revised_at += time::Duration::hours(1);
+        t.a.store.put_send(guarded.clone());
+        promote_b(&t).await;
+        let mut from_a = Direct {
+            remote: &t.a,
+            caller: t.b_id,
+        };
+        t.b.sync_sends(&mut from_a, t.a_id, t.vault)
+            .await
+            .expect("sync");
+        assert_eq!(
+            t.b.store.send(send.id).expect("held").password,
+            guarded.password
+        );
+    }
+
+    #[tokio::test]
+    async fn a_former_homes_edit_after_the_promotion_only_closes() {
+        let t = pair().await;
+        let mut send = t.send(None);
+        send.password = None;
+        t.a.store.put_send(send.clone());
+        t.sync().await.expect("sync");
+        promote_b(&t).await;
+
+        let mut guarded = send.clone();
+        guarded.password = sample(None).password;
+        guarded.revised_at =
+            OffsetDateTime::from_unix_timestamp(NOW as i64 + 3_600).expect("time");
+        t.a.store.put_send(guarded);
+        let mut from_a = Direct {
+            remote: &t.a,
+            caller: t.b_id,
+        };
+        t.b.sync_sends(&mut from_a, t.a_id, t.vault)
+            .await
+            .expect("sync");
+        assert!(t.b.store.send(send.id).expect("held").password.is_none());
     }
 }

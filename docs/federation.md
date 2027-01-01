@@ -779,9 +779,10 @@ name. A replica answers `POST /kem/v1/sends` with 503 (`send-home-unavailable`, 
 its address, or by its server id when no address is known) before it stores anything. It answers the
 same to an edit, a deletion or a file upload of a Send it holds as a copy, which would never reach
 the home. A promotion moves all this to the new home. A Send made on a server while it was the home
-can still be changed or deleted there. Of such a change the new home takes only what closes the Send
-further (switched off, an earlier expiry or deletion date), and it takes the deletion; any other
-edit stays on that server and is replaced by the home's next revision.
+can still be changed or deleted there. Of a change whose time is not after the promotion, the new
+home takes the full revision; after that time it takes only what closes the Send further
+(switched off, an earlier expiry or deletion date), and it takes the deletion. An edit made at
+the new home is later than the promotion, so a former home cannot undo it.
 
 A replica adds a row for each Send it lacks that the home lists, with the same id and so the same
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
@@ -805,8 +806,9 @@ options and the password, never the owner or file) only from the vault's current
 promotion moves. When the home's revision is not newer but differs, a copy takes it and a Send
 made here keeps its row; in both the Send is never reopened: it stays off if it is off, and the
 earlier expiry and deletion dates stay. A revision time later than now is stored as now. From the
-server a copy came from, once that is no longer the home, it takes only a
-newer revision's switch-off and earlier expiry and deletion dates. A view is not a revision: counting one
+server a copy came from, once that is no longer the home, it takes a newer revision in full when
+its time is not after the promotion, and after that only a newer revision's switch-off and
+earlier expiry and deletion dates. A view is not a revision: counting one
 leaves the revision time alone. Any other server's revision, or any
 revision of a Send made here by a server that isn't its home, changes nothing: a server in the
 vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica

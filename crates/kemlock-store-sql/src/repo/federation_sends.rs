@@ -12,7 +12,9 @@ use kemlock_domain::sends::{SendId, SendRecord};
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
-use kemlock_federation::sendsync::{REMOVALS_KEPT, SendApply, SendSync, revised, with_removals};
+use kemlock_federation::sendsync::{
+    REMOVALS_KEPT, SendApply, SendSync, promotion_issued_at, revised, with_removals,
+};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -239,6 +241,7 @@ impl SendSync for SqlStore {
             from,
             from_home,
             copied_from.map(ServerId),
+            vault.as_ref().and_then(promotion_issued_at),
             OffsetDateTime::now_utc(),
         );
         let mut more_views = send.access_count > held.access_count;
