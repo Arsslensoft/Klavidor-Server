@@ -68,7 +68,9 @@ the message says the database is still under the old key, you may instead give u
 
 Where the key comes from `KEMLOCK_SERVER_KEY` or `KEMLOCK_SERVER_KEY_FILE`, add
 `--new-key-file <path>`: the new key is written there, or read from there if you made it already
-(`openssl rand -hex 32`), and you give it to the server before you start it again. A
+(`openssl rand -hex 32`), and you give it to the server before you start it again. The path may be a
+link, as a mounted secret's files are, on a read-only mount or in a folder outside the data folder
+that only root or whoever runs the command can write in; anywhere else name the file itself. A
 file the rotation makes is readable by the server's user alone, or by its group too where the old
 key file was; if it can't be given to that user it stays with whoever ran the command, and the
 output says so. Don't call it `server.key.new`: the server takes that for a rotation that stopped.
