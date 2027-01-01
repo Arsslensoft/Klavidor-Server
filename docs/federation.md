@@ -549,7 +549,9 @@ still apply. So that the changes a former server made can still be checked, the 
 answers `OriginKeys` with the keys of its former homes and of the origins of the items it holds, the
 receiver takes those only from the home, and a server that unpairs a peer it still trusts keeps that
 peer's key for the vaults it served. A change from an origin that is neither paired, nor in the set,
-nor known to have left it is left out and counted.
+nor known to have left it is left out and counted. A vault remembers at most 256 former homes and
+servers, a former one's key is kept only with such a place, and a vault has at most 288 learned keys
+(its set and those).
 
 **Promotion record**, an envelope signed with `sig1("federation-promotion", body)` by the *new*
 home:
