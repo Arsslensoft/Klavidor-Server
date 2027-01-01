@@ -109,11 +109,28 @@ export function omnimatch(password: string, ctx: StrengthContext): Match[] {
   return sorted(matches);
 }
 
+const prefixCache = new WeakMap<ReadonlyMap<string, number>, ReadonlySet<string>>();
+
+/** Every start of every word of a dictionary, worked out once for each. */
+function prefixesOf(ranked: ReadonlyMap<string, number>): ReadonlySet<string> {
+  let prefixes = prefixCache.get(ranked);
+  if (!prefixes) {
+    const built = new Set<string>();
+    for (const word of ranked.keys()) {
+      for (let end = 1; end <= word.length; end += 1) built.add(word.slice(0, end));
+    }
+    prefixes = built;
+    prefixCache.set(ranked, prefixes);
+  }
+  return prefixes;
+}
+
 export function dictionaryMatch(password: string, dictionaries: StrengthContext['dictionaries']): Match[] {
   const matches: Match[] = [];
   const length = password.length;
   const lower = password.toLowerCase();
   for (const [name, ranked] of dictionaries) {
+    const prefixes = prefixesOf(ranked);
     for (let i = 0; i < length; i += 1) {
       for (let j = i; j < length; j += 1) {
         const word = lower.slice(i, j + 1);
@@ -131,6 +148,9 @@ export function dictionaryMatch(password: string, dictionaries: StrengthContext[
             l33t: false,
           });
         }
+        // No longer substring from here can be a word. It changes no match, only how many are looked up:
+        // l33t matching walks the dictionaries once for each way to read the substitutions.
+        if (!prefixes.has(word)) break;
       }
     }
   }
@@ -221,6 +241,9 @@ function translate(text: string, map: Record<string, string>): string {
 
 export function l33tMatch(password: string, dictionaries: StrengthContext['dictionaries']): Match[] {
   const matches: Match[] = [];
+  // Many ways to read the substitutions find the same match. The first is kept: one just like it
+  // can never win over it in the search for the fewest guesses.
+  const seen = new Set<string>();
   for (const sub of enumerateL33tSubs(relevantL33tSubtable(password))) {
     if (Object.keys(sub).length === 0) break;
     const subbed = translate(password, sub);
@@ -231,6 +254,9 @@ export function l33tMatch(password: string, dictionaries: StrengthContext['dicti
       for (const [subbedChr, chr] of Object.entries(sub)) {
         if (token.includes(subbedChr)) matchSub[subbedChr] = chr;
       }
+      const found = JSON.stringify([match.i, match.j, match.dictionaryName, match.matchedWord, matchSub]);
+      if (seen.has(found)) continue;
+      seen.add(found);
       match.l33t = true;
       match.token = token;
       match.sub = matchSub;

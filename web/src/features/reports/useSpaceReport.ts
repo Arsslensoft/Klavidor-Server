@@ -132,10 +132,11 @@ export function useSpaceReport(space: string): SpaceReportPage {
   useEffect(() => {
     if (!input) return undefined;
     let live = true;
+    const run = new AbortController();
     void (async () => {
       try {
         const estimate = await loadEstimator();
-        const next = await report(input, { estimate });
+        const next = await report(input, { estimate, signal: run.signal });
         if (live) {
           setResult({ input, result: next });
           setFailed(false);
@@ -146,6 +147,7 @@ export function useSpaceReport(space: string): SpaceReportPage {
     })();
     return () => {
       live = false;
+      run.abort();
     };
   }, [input]);
 

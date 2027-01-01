@@ -221,10 +221,11 @@ export function useSecurity(): Security {
   useEffect(() => {
     if (!input) return undefined;
     let live = true;
+    const run = new AbortController();
     void (async () => {
       try {
         const estimate = await loadEstimator();
-        const next = await report(input, { estimate });
+        const next = await report(input, { estimate, signal: run.signal });
         if (live) {
           setResult(next);
           setResultFor(input);
@@ -236,6 +237,7 @@ export function useSecurity(): Security {
     })();
     return () => {
       live = false;
+      run.abort();
     };
   }, [input]);
 

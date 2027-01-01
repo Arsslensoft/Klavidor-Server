@@ -5,6 +5,7 @@ import caseVectors from '../fixtures/strength_case.json';
 import vectors from '../fixtures/strength.json';
 import data from './strength_data.json';
 import { REFERENCE_YEAR, type StrengthData, createEstimator, scoreOf } from './estimator';
+import { buildRankedDictionary, l33tMatch } from './matching';
 
 // The copies of kemlock-core's files (../fixtures/README.md): these are their SHA-256 at the core
 // commit this repository pins for the security reports.
@@ -74,3 +75,20 @@ describe('the estimator', () => {
     expect(() => estimate('ab'.repeat(300))).not.toThrow();
   });
 });
+
+describe('a password with every substitution', () => {
+  // Another member of a space may have written it, many times over.
+  const all = '4@8({[<3691!|70$5+%2';
+
+  it('lists each l33t match once', () => {
+    const matches = l33tMatch('p4$$w0rd'.repeat(3), [['passwords', buildRankedDictionary(['password', 'pass', 'word'])]]);
+    const keys = matches.map((match) => JSON.stringify([match.i, match.j, match.matchedWord, match.sub]));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(matches.some((match) => match.matchedWord === 'password')).toBe(true);
+  });
+
+  it('is estimated', () => {
+    expect(estimate(all.repeat(5)).score).toBe(4);
+  });
+});
+
