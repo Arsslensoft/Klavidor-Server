@@ -12,9 +12,7 @@ use kemlock_domain::sends::{SendId, SendRecord};
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
-use kemlock_federation::sendsync::{
-    REMOVALS_KEPT, SendApply, SendSync, revised, with_removals,
-};
+use kemlock_federation::sendsync::{REMOVALS_KEPT, SendApply, SendSync, revised, with_removals};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use time::OffsetDateTime;
