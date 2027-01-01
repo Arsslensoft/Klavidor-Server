@@ -1635,8 +1635,52 @@ mod tests {
     /// One stream that never takes its answer must not cut another that does.
     #[tokio::test]
     async fn a_stalled_http2_stream_is_let_go_while_another_moves() {
+        use std::future::Future;
+
+        /// Pieces spaced over more than the stall, so the second stream is still going when
+        /// the first is let go.
+        #[derive(Debug)]
+        struct Paced {
+            left: usize,
+            wait: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+
+        impl HttpBody for Paced {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                let this = self.get_mut();
+                if this.left == 0 {
+                    return Poll::Ready(None);
+                }
+                if this.wait.is_none() {
+                    this.wait = Some(Box::pin(tokio::time::sleep(Duration::from_millis(40))));
+                }
+                if let Some(wait) = this.wait.as_mut()
+                    && wait.as_mut().poll(cx).is_pending()
+                {
+                    return Poll::Pending;
+                }
+                this.wait = None;
+                this.left -= 1;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![1u8; 64])))))
+            }
+        }
+
         let router = Router::new()
-            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/move",
+                axum::routing::get(|| async {
+                    Body::new(Paced {
+                        left: 24,
+                        wait: None,
+                    })
+                }),
+            )
             .route(
                 "/stall",
                 axum::routing::get(|| async { vec![7u8; 80 * 1024] }),
@@ -1655,12 +1699,13 @@ mod tests {
         let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         sent.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
         sent.extend_from_slice(&h2_get(1, "/stall"));
-        sent.extend_from_slice(&h2_get(3, "/"));
+        sent.extend_from_slice(&h2_get(3, "/move"));
         stream.write_all(&sent).await.expect("write");
 
         let stall = Duration::from_millis(60 * 5);
-        let deadline = tokio::time::Instant::now() + stall + Duration::from_millis(400);
-        let mut moving_ended = false;
+        let deadline = tokio::time::Instant::now() + stall + Duration::from_secs(2);
+        let mut stalled_let_go = false;
+        let mut moved_after = 0usize;
         while tokio::time::Instant::now() < deadline {
             let read =
                 tokio::time::timeout(Duration::from_millis(200), read_h2_frame(&mut stream)).await;
@@ -1674,6 +1719,8 @@ mod tests {
                 6 if flags & 1 == 0 => {
                     write_h2_frame(&mut stream, 6, 1, 0, &payload).await;
                 }
+                3 if id == 1 => stalled_let_go = true,
+                7 => panic!("the connection was cut while another stream was moving"),
                 0 => {
                     // Keep the connection window open, and stream 3's; leave stream 1 shut.
                     if !payload.is_empty() {
@@ -1681,22 +1728,23 @@ mod tests {
                         write_h2_frame(&mut stream, 8, 0, 0, &inc).await;
                         if id == 3 {
                             write_h2_frame(&mut stream, 8, 0, 3, &inc).await;
+                            if stalled_let_go {
+                                moved_after += payload.len();
+                            }
                         }
                     }
-                    if id == 3 && flags & 1 != 0 {
-                        moving_ended = true;
-                    }
                 }
-                1 if id == 3 && flags & 1 != 0 => moving_ended = true,
                 _ => {}
             }
-            if moving_ended
-                && tokio::time::Instant::now() > deadline - Duration::from_millis(200)
-            {
+            if stalled_let_go && moved_after > 0 {
                 break;
             }
         }
-        assert!(moving_ended, "the moving stream never finished");
+        assert!(stalled_let_go, "the stalled stream was not let go");
+        assert!(
+            moved_after > 0,
+            "the moving stream got no bytes after the stalled one was let go"
+        );
         let mut probe = [0u8; 1];
         let still = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut probe)).await;
         assert!(
