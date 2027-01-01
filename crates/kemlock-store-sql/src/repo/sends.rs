@@ -10,7 +10,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
 use kemlock_app::sends::SendRepo;
 use kemlock_domain::{BlobId, UserId};
-use kemlock_domain::sends::{SendId, SendRecord};
+use kemlock_domain::sends::{MAX_ACCESS_COUNT, SendId, SendRecord};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -342,11 +342,26 @@ impl SendRepo for SqlStore {
         let result = sends::Entity::update_many()
             .col_expr(sends::Column::AccessCount, one_more)
             .filter(sends::Column::Id.eq(id.0))
+            .filter(sends::Column::AccessCount.lt(i64::from(MAX_ACCESS_COUNT)))
             .filter(below_limit)
             .exec(self.writer())
             .await
             .store()?;
-        Ok(result.rows_affected == 1)
+        if result.rows_affected == 1 {
+            return Ok(true);
+        }
+        // At the most it holds the count stays, and a Send with no view limit still opens.
+        let full = sends::Entity::find()
+            .select_only()
+            .column(sends::Column::Id)
+            .filter(sends::Column::Id.eq(id.0))
+            .filter(sends::Column::MaxAccess.is_null())
+            .filter(sends::Column::AccessCount.gte(i64::from(MAX_ACCESS_COUNT)))
+            .into_tuple::<Uuid>()
+            .one(self.writer())
+            .await
+            .store()?;
+        Ok(full.is_some())
     }
 
     async fn remove_send(&self, id: SendId) -> Result<(), StoreError> {
@@ -370,17 +385,25 @@ impl SendRepo for SqlStore {
         let due = Condition::any()
             .add(sends::Column::DeletionAt.lte(utc(now)))
             .add(abandoned);
-        sends::Entity::find()
+        let rows = sends::Entity::find()
             .filter(due)
             .order_by_asc(sends::Column::CreatedAt)
             .order_by_asc(sends::Column::Id)
             .limit(u64::from(limit))
             .all(self.reader())
             .await
-            .store()?
+            .store()?;
+        // A row that can't be read is left where it is: it must not keep every other account's
+        // Sends from being deleted.
+        Ok(rows
             .into_iter()
-            .map(sends::Model::into_domain)
-            .collect()
+            .filter_map(|row| {
+                let id = row.id;
+                row.into_domain()
+                    .inspect_err(|e| tracing::warn!(send = %id, error = %e, "unreadable Send"))
+                    .ok()
+            })
+            .collect())
     }
 }
 

@@ -21,8 +21,8 @@ use crate::message::{MAX_PAGES_PER_VISIT, Request, Response};
 use crate::replicate::{Channel, FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{
-    PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendFormat, SendId, SendKind,
-    SendPassword, SendRecord,
+    MAX_ACCESS_COUNT, PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendFormat,
+    SendId, SendKind, SendPassword, SendRecord,
 };
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use std::collections::HashSet;
@@ -182,7 +182,7 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
         file,
         password,
         max_access: f.get(7).map(|_| small(7)).transpose()?,
-        access_count: small(8)?,
+        access_count: small(8)?.min(MAX_ACCESS_COUNT),
         hide_email: f.flag(9)?,
         disabled: f.flag(10)?,
         expires_at: f.get(11).map(|_| from_millis(f.uint(11)?)).transpose()?,
@@ -727,6 +727,14 @@ mod tests {
             }
         }
         assert!(send_from_value(&value, owner).is_err());
+    }
+
+    #[test]
+    fn a_view_count_past_the_most_a_send_holds_is_brought_down_to_it() {
+        let mut send = sample(None);
+        send.access_count = u32::MAX;
+        let back = send_from_value(&send_to_value(&send), send.owner).expect("read");
+        assert_eq!(back.access_count, MAX_ACCESS_COUNT);
     }
 
     #[test]

@@ -89,7 +89,12 @@ impl Model {
                 .max_access
                 .map(|n| from_i64_u32(n, "send view limit"))
                 .transpose()?,
-            access_count: from_i64_u32(self.access_count, "send view count")?,
+            // A count past the type is read as the most it holds: one bad count must not make
+            // the Send unreadable.
+            access_count: from_i64_u32(
+                self.access_count.min(i64::from(u32::MAX)),
+                "send view count",
+            )?,
             hide_email: self.hide_email,
             disabled: self.disabled,
             expires_at: self.expires_at,
@@ -311,6 +316,9 @@ mod tests {
         let mut row = model_of(&sample(None, None));
         row.access_count = -1;
         assert!(row.into_domain().is_err());
+        let mut row = model_of(&sample(None, None));
+        row.access_count = i64::from(u32::MAX) + 1;
+        assert_eq!(row.into_domain().map(|s| s.access_count), Ok(u32::MAX));
         let mut row = model_of(&sample(None, None));
         row.max_access = Some(i64::from(u32::MAX) + 1);
         assert!(row.into_domain().is_err());
