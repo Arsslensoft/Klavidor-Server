@@ -256,9 +256,12 @@ const ssoReturn = createRoute({
   getParentRoute: () => rootRoute,
   path: '/sign-in/sso',
   validateSearch: (search): SsoSearch => ssoSearch.parse(search),
-  // The one-time code was spent: Back to this address must not replay it.
+  // The one-time code was spent: Back to this address must not replay it. The provider's return
+  // is a page load, signed out, so a signed-in tab only gets here by going back.
   beforeLoad: ({ context }) => {
-    if (context.session.getState().status === 'unlocked') throw redirect({ to: '/vault' });
+    const status = context.session.getState().status;
+    if (status === 'unlocked') throw redirect({ to: '/vault' });
+    if (status === 'locked') throw redirect({ to: '/unlock' });
   },
   component: lazyPage(() => import('@/features/auth/SsoReturn')),
 });

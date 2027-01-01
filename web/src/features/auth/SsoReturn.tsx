@@ -30,7 +30,10 @@ function deps(): SsoDeps {
   return { sso, api, securityKey, session, device: thisDevice, origin: location.origin };
 }
 
-/** A code is good once and React may run an effect twice: one trip to `finish` per code. */
+/**
+ * A code is good once and React may run an effect twice: one trip to `finish` per code. An entry
+ * goes once its outcome is acted on, so that Back to this address cannot act on it again.
+ */
 const finishing = new Map<string, Promise<SsoOutcome>>();
 
 /**
@@ -68,7 +71,11 @@ export default function SsoReturn() {
       if (profile?.hasPassword) {
         await navigate({ to: '/unlock', search: { next: result.next }, replace: true });
       } else {
-        await navigate({ to: '/sign-in/device', search: { email: result.email, next: result.next } });
+        await navigate({
+          to: '/sign-in/device',
+          search: { email: result.email, next: result.next },
+          replace: true,
+        });
       }
     } else {
       setOutcome(result);
@@ -111,6 +118,7 @@ export default function SsoReturn() {
       finishing.set(code, attempt);
     }
     attempt.then(proceed).catch(fail);
+    void attempt.finally(() => finishing.delete(code)).catch(() => undefined);
     // `proceed` and `fail` only read the router and state setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code, state, refused]);

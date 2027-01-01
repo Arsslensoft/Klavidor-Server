@@ -54,3 +54,24 @@ describe('back from single sign-on in a browser with no copy of the key', () => 
     );
   });
 });
+
+describe('the address single sign-on came back to', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.profile.mockResolvedValue({ hasPassword: false });
+    mocks.unlockWithTrustedDevice.mockResolvedValue(false);
+  });
+
+  it('does not act again on an outcome it has already acted on', async () => {
+    mocks.search = { code: 'twice', state: 'state' };
+    mocks.completeSso
+      .mockResolvedValue({ status: 'lost' })
+      .mockResolvedValueOnce({ status: 'signed-in', email: 'ada@example.co', admin: false });
+    const first = renderWithIntl(<SsoReturn />);
+    await waitFor(() => expect(mocks.unlockWithTrustedDevice).toHaveBeenCalledOnce());
+    first.unmount();
+    renderWithIntl(<SsoReturn />);
+    await waitFor(() => expect(mocks.completeSso).toHaveBeenCalledTimes(2));
+    expect(mocks.unlockWithTrustedDevice).toHaveBeenCalledOnce();
+  });
+});
