@@ -54,7 +54,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         if entry.user.is_some() || entry.outcome != SignInOutcome::Failure {
             return true;
         }
-        let now = self.crypto.now();
+        let now = self.now();
         let source = entry.ip.map(ip_key_48).unwrap_or_default();
         self.limits.nameless_rows.flat(&source, now).is_ok()
             && self.limits.nameless_rows_all.flat("all", now).is_ok()
