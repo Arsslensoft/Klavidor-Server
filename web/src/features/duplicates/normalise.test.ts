@@ -116,3 +116,16 @@ describe('canonicalInput', () => {
     expect(canonicalInput('account', ['example.com', 'alice'])).toBe('["account","example.com","alice"]');
   });
 });
+
+describe('long runs of blanks', () => {
+  // A note may be close to 1 MiB, and another member may have written it: trimming must stay linear.
+  const run = ' '.repeat(1_000_000);
+
+  it('are trimmed in time that grows with their length', () => {
+    expect(normaliseNote(`a${run}b${run}\n${run}`)).toBe(`a${run}b`);
+    expect(normaliseUsername(`${run}a${run}b${run}`)).toBe(`a${run}b`);
+    const padding = '='.repeat(1_000_000);
+    expect(decodeBase32(`${padding}a`)).toBeNull();
+    expect(normaliseCredentialId(`${padding}a${padding}`)).toBe(`${padding}a`);
+  });
+});

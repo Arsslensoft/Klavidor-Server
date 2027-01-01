@@ -18,11 +18,28 @@ export type TagName =
   | 'document'
   | 'file';
 
-const WHITE_SPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+/** One White_Space character: every one of them is a single UTF-16 code unit. */
+const WHITE_SPACE = /\p{White_Space}/u;
+
+/**
+ * `text` without the characters `drop` matches at its end. A loop, not an anchored pattern such as
+ * `x+$`, which is tried again from every position of a long run that isn't at the end.
+ */
+function dropEnd(text: string, drop: (char: string) => boolean): string {
+  let end = text.length;
+  while (end > 0 && drop(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+}
+
+const isWhiteSpace = (char: string): boolean => WHITE_SPACE.test(char);
+const isPadding = (char: string): boolean => char === '=';
+const isBlank = (char: string): boolean => char === ' ' || char === '\t';
 
 /** Trims by Unicode White_Space (not JavaScript's trim, which also eats U+FEFF). */
 export function trimUnicode(text: string): string {
-  return text.replace(WHITE_SPACE, '');
+  let start = 0;
+  while (start < text.length && isWhiteSpace(text.charAt(start))) start += 1;
+  return dropEnd(text.slice(start), isWhiteSpace);
 }
 
 /**
@@ -59,7 +76,7 @@ const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 /** Decodes RFC 4648 base32 (any case, spaces, dashes and padding accepted); null if not base32. */
 export function decodeBase32(text: string): Uint8Array | null {
-  const clean = text.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
+  const clean = dropEnd(text.replace(/[\s-]/g, ''), isPadding).toUpperCase();
   if (clean === '') return null;
   let bits = 0;
   let value = 0;
@@ -111,7 +128,7 @@ export function normaliseSecret(text: string): string | null {
 
 /** A credential id as base64url without padding (standard base64 is accepted). */
 export function normaliseCredentialId(text: string): string {
-  return text.trim().replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return dropEnd(text.trim().replace(/\+/g, '-').replace(/\//g, '_'), isPadding);
 }
 
 /** CRLF and lone CR become LF; spaces and tabs at the end of each line and blank lines at the end go. */
@@ -119,7 +136,7 @@ export function normaliseNote(text: string): string {
   const lines = nfc(text)
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map((line) => line.replace(/[ \t]+$/, ''));
+    .map((line) => dropEnd(line, isBlank));
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   return lines.join('\n');
 }
