@@ -150,6 +150,11 @@ impl<S: FedStore> SessionServer<S> {
         self.session.peer
     }
 
+    /// The identity key the handshake was checked against.
+    pub fn peer_key(&self) -> &[u8] {
+        &self.session.peer_key
+    }
+
     /// Opens one request frame, answers it and seals the answer. Any frame that isn't the next
     /// one, unchanged, is an error and the session should be dropped.
     pub async fn on_frame(&mut self, frame: &[u8], now: u64) -> Result<Handled> {

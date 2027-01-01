@@ -153,9 +153,11 @@ pub async fn serve_session_from<S: FedStore, D: Duplex>(
         let Ok(Some(frame)) = tokio::time::timeout(state.idle_timeout, io.recv()).await else {
             return SessionEnd::Cut;
         };
-        // Revoked, contested or removed since the hello: nothing more is served to it.
+        // Revoked, contested, removed or under another identity key since the hello (a rotation,
+        // or a new pairing): nothing more is served to this session.
         match state.replica.store().get_peer(server.peer()).await {
-            Ok(Some(peer)) if peer.state == PeerState::Paired => {}
+            Ok(Some(peer))
+                if peer.state == PeerState::Paired && peer.identity_key == server.peer_key() => {}
             Ok(_) => return SessionEnd::Refused(FedError::UnknownPeer),
             Err(error) => return refuse(state, error.into()),
         }
