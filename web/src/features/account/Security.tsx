@@ -376,6 +376,7 @@ export default function Security() {
           ) : undefined,
           keyProof: secondSteps.props.keyProof,
           passwordProof,
+          confirmProof: proofNeeded ? { keyOnly } : undefined,
           askProof: () => void secondSteps.props.actions.askProof(),
           cryptoAvailable: sharingCrypto.available,
           busy: pending || !stepsKnown,
@@ -384,12 +385,12 @@ export default function Security() {
             revoke: (id) => void change(() => emergencyApi.revoke(id).then(() => true)),
             startConfirm: (view) => void startConfirm(view),
             cancelConfirm: () => setConfirming(null),
-            confirm: () => {
+            confirm: (proof) => {
               const current = confirming;
-              if (!current?.fingerprint) return;
+              if (!current?.fingerprint) return Promise.resolve(false);
               const view = current.view;
               const fingerprint = current.fingerprint;
-              void change(() =>
+              return change(async () =>
                 confirmEmergencyContact(
                   {
                     api: emergencyApi,
@@ -399,9 +400,11 @@ export default function Security() {
                   },
                   view,
                   fingerprint,
+                  proof === undefined ? undefined : await wire(proof),
                 ),
               ).then((done) => {
                 if (done) setConfirming(null);
+                return done !== undefined;
               });
             },
             approve: (id, proof) =>

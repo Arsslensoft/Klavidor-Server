@@ -118,6 +118,7 @@ mod m20270101_000001_device_features;
 mod m20270101_000002_device_second_key;
 mod m20270102_020001_used_send_ids;
 mod m20270102_020002_send_removals;
+mod m20270102_060001_auth_request_mail;
 
 use sea_orm_migration::prelude::*;
 
@@ -241,6 +242,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000002_device_second_key::Migration),
             Box::new(m20270102_020001_used_send_ids::Migration),
             Box::new(m20270102_020002_send_removals::Migration),
+            Box::new(m20270102_060001_auth_request_mail::Migration),
         ]
     }
 }

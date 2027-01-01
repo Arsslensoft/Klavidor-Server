@@ -260,9 +260,21 @@ where
             return Err(AppError::EmailNotConfirmed);
         }
         self.recovery
-            .recover(user.id, code)
+            .recover_from(user.id, code, challenge.sso.as_ref())
             .await
             .map_err(AppError::of_step_code)?;
+        // Said as soon as the code is spent: the second steps are off from here on, whatever
+        // becomes of this sign-in.
+        self.sessions
+            .record("auth.two_step_recovered", user.id, None)
+            .await;
+        self.notices
+            .send(Notice::TwoStepRecovered(TwoStepRecoveredNotice {
+                to: user.email.clone(),
+                at: self.sessions.env.now(),
+                by_admin: false,
+            }))
+            .await;
         let device = self
             .sessions
             .register_device(
@@ -283,16 +295,6 @@ where
             .sessions
             .issue_after_second_step(&user, &device, jkt, challenge.approval)
             .await?;
-        self.sessions
-            .record("auth.two_step_recovered", user.id, Some(device.id))
-            .await;
-        self.notices
-            .send(Notice::TwoStepRecovered(TwoStepRecoveredNotice {
-                to: user.email.clone(),
-                at: self.sessions.env.now(),
-                by_admin: false,
-            }))
-            .await;
         self.sessions
             .record("auth.sign_in", user.id, Some(device.id))
             .await;

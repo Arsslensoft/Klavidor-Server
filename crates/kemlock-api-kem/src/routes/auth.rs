@@ -885,18 +885,21 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         guard(&api.limits.sign_in, &ip_key(authed.ip), now)?;
         guard(&api.limits.sign_in, &format!("totp:{user}"), now)?;
         // Nothing to turn off is said before the proof is spent.
-        let on = TwoFactorRepo::list(&api.store, user)
-            .await
-            .map_err(AppError::from)?
-            .into_iter()
-            .any(|row| row.method == TwoFactorMethod::Totp && row.enabled);
-        if !on {
+        let enrolled =
+            super::two_step::enrolled_at(&api, user, TwoFactorMethod::Totp).await?;
+        super::two_step::require_proof_via_api(&api, &authed, user, &request.proof, true).await?;
+        // The authenticator the proof was asked for, not one set up while it was checked.
+        let removed = TwoFactorRepo::remove_enrolment(
+            &api.store,
+            user,
+            TwoFactorMethod::Totp,
+            enrolled,
+        )
+        .await
+        .map_err(AppError::from)?;
+        if !removed {
             return Err(AppError::NotFound.into());
         }
-        super::two_step::require_proof_via_api(&api, &authed, user, &request.proof, true).await?;
-        TwoFactorRepo::remove(&api.store, user, TwoFactorMethod::Totp)
-            .await
-            .map_err(AppError::from)?;
         super::two_step::announce_change(&api, &authed, "totp", false).await;
         Ok(StatusCode::NO_CONTENT)
     }

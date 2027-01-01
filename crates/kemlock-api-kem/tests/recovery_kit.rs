@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use common::{App, Client, Reply, Req, Session, password_proof, register_and_sign_in};
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{RecoveryKitApiDoc, TwoStepRuntime, recovery_kit_router, two_step_router};
-use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
+use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox, SecurityChange};
 use kemlock_app::passkeys::{ChallengeKind, ChallengeRepo};
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::recovery_kit::RecoveryKitRepo;
@@ -30,21 +30,38 @@ const EMAIL: &str = "sam@example.org";
 const KIT: &str = "/kem/v1/account/recovery-kit";
 const PROOF: &str = "/kem/v1/account/two-factor/proof";
 
-/// The mailed proofs.
+/// The mailed proofs, and the changes the owner was told of.
 #[derive(Clone, Default)]
-struct Mailbox(Arc<Mutex<Vec<String>>>);
+struct Mailbox(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<SecurityChange>>>);
 
 impl Outbox for Mailbox {
     fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Notice::ProtectedAction(p) = notice {
-                self.0.lock().expect("the lock").push(p.code.clone());
+            match notice {
+                Notice::ProtectedAction(p) => {
+                    self.0.lock().expect("the lock").push(p.code.clone());
+                }
+                Notice::SecurityChange(told) => {
+                    self.1.lock().expect("the lock").push(told.change);
+                }
+                _ => {}
             }
         })
     }
 }
 
 impl Mailbox {
+    /// Waits until the owner was told of `change` (it is sent from a task of its own).
+    async fn told_of(&self, change: &SecurityChange) {
+        for _ in 0..200 {
+            if self.1.lock().expect("the lock").contains(change) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the owner was not told of {change:?}");
+    }
+
     fn last_proof(&self) -> String {
         self.0
             .lock()
@@ -382,6 +399,9 @@ async fn a_kit_is_made_read_replaced_with_a_proof_and_removed_with_a_proof() {
     let shown = rig.authed(&device, "GET", KIT, token, None).await.json();
     assert_eq!(shown["kitId"], second["kitId"], "the old pieces are out");
     assert!(rig.actions().contains(&"account.recovery_kit_regenerated"));
+    rig.mailbox
+        .told_of(&SecurityChange::RecoveryKitReplaced)
+        .await;
 
     // Removing needs one too, and a proof is good once.
     let bare = rig.authed(&device, "DELETE", KIT, token, None).await;
@@ -403,6 +423,9 @@ async fn a_kit_is_made_read_replaced_with_a_proof_and_removed_with_a_proof() {
     let gone = rig.authed(&device, "GET", KIT, token, None).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     assert!(rig.actions().contains(&"account.recovery_kit_removed"));
+    rig.mailbox
+        .told_of(&SecurityChange::RecoveryKitRemoved)
+        .await;
 }
 
 #[tokio::test]

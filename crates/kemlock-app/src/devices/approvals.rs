@@ -5,11 +5,11 @@
 //! root key to that public key (docs/crypto.md, context `"device-approval"`) and posts the box;
 //! the new device opens it. The box is opaque here: only its length is checked.
 
-use super::ports::{ApprovalRepo, DeviceNotices, NewDeviceNotice};
+use super::ports::{ApprovalRepo, DeviceNotices, MailClaim, NewDeviceNotice, RequestMail};
 use crate::authenticate::Actor;
 use crate::error::AppError;
 use crate::platform::{Hasher, Platform};
-use crate::ports::{Event, EventLog, UserRepo};
+use crate::ports::{DeviceRepo, Event, EventLog, UserRepo};
 use crate::session::DeviceInfo;
 use kemlock_domain::unlock::{
     ApprovalError, ApprovalId, ApprovalState, AuthRequest, HARD_HOURLY_REQUEST_LIMIT,
@@ -17,6 +17,7 @@ use kemlock_domain::unlock::{
     phrase_from_digest, phrase_input, sealed_key_len_ok, truncate_ip,
 };
 use kemlock_domain::{Device, DeviceKind, Email, UserId};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
@@ -116,6 +117,10 @@ fn answer_error(e: ApprovalError) -> AppError {
 /// rings for. One from an address approved within the hour is always told.
 pub const NOTICES_PER_HOUR: usize = 3;
 
+/// The most mails about new requests an account gets in an hour, those from addresses approved
+/// within it included, however many addresses ask.
+const MAILS_PER_HOUR: usize = NOTICES_PER_HOUR + SOURCE_HOURLY_REQUEST_LIMIT;
+
 /// What a new device says when it asks.
 #[derive(Clone, Debug)]
 pub struct ApprovalRequestInput {
@@ -163,14 +168,16 @@ pub struct RequestApproval<U, A, N, E> {
 impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApproval<U, A, N, E> {
     /// Stores the request and tells the account's owner. The answer for an email with no account
     /// looks the same as for one with an account, so this can't be used to find accounts; the
-    /// request just never appears anywhere. An address takes 3 requests an hour for an account and
-    /// all addresses together 30, and the owner is told (by mail, and by a ring on a locked phone)
-    /// about the first 3 of them and any from an address approved within the hour: past a limit
-    /// the answer is still the same one, so no limit shows anything about the account. A request
-    /// from an address that has asked before and been answered is not held back by the
-    /// all-addresses limit, and the first one that is held back mails the owner once to say
-    /// approvals are being throttled. (A route may answer a source that asks too often with a
-    /// 429, but it must do so for any email alike.)
+    /// request just never appears anywhere. An account takes 30 requests an hour, one address
+    /// counting for 3 of them at most, and the owner is told (by mail, and by a ring on a locked
+    /// phone) about the first 3 and any from an address approved within the hour (a few of those,
+    /// as others may share it), 6 mails an hour at most: past a limit the answer is still the same
+    /// one, so no limit shows anything about the account. A request from an address that has asked
+    /// before and been answered is not held back, and while others are, the owner is mailed once
+    /// an hour to say approvals are being throttled. A request is never refused for what others
+    /// asked: a full hour drops an earlier one, and every stored one shows on the account's open
+    /// devices at once. (A route may answer a source that asks too often with a 429, but it must
+    /// do so for any email alike.)
     ///
     /// [`prepare`](Self::prepare) followed by [`complete`](Self::complete). A route answers
     /// between the two, so that the time an answer takes says nothing about the account either.
@@ -230,19 +237,27 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             .requests_since(user.id, now - Duration::hours(1))
             .await?;
         let source = truncate_ip(input.ip);
-        // One address takes only a few an hour for one account, so a few addresses can't use up
-        // the account's whole hour. A refusal would tell anyone who asks which emails have
-        // accounts: the request is dropped, as for an email with no account.
-        let from_source = recent.iter().filter(|r| r.ip == source).count();
-        if from_source >= SOURCE_HOURLY_REQUEST_LIMIT {
-            return Ok(false);
+        // No address has a limit of its own here: one is shared by many (an office, a carrier), and
+        // dropping what is past it would let any of them keep the owner's requests out.
+        let (answered, unanswered): (Vec<_>, Vec<_>) =
+            recent.iter().filter(|r| r.ip == source).partition(|r| {
+                matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
+            });
+        // All addresses together take only so many "normal" ones, and one address only a few of
+        // those, or it alone could hold the others back. An address one of whose requests was
+        // answered in the last hour is the owner's own: its request is not held back.
+        let mut per_source: HashMap<&str, usize> = HashMap::new();
+        for earlier in &recent {
+            *per_source.entry(earlier.ip.as_str()).or_default() += 1;
         }
-        // All addresses together take only so many "normal" ones too. An address one of whose
-        // requests was answered in the last hour is the owner's own: its request is not held back.
-        let known = recent.iter().any(|r| {
-            r.ip == source && matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
-        });
-        let held_back = recent.len() >= HOURLY_REQUEST_LIMIT && !known;
+        let counted: usize = per_source
+            .values()
+            .map(|asked| (*asked).min(SOURCE_HOURLY_REQUEST_LIMIT))
+            .sum();
+        let known = !answered.is_empty();
+        let held_back = counted >= HOURLY_REQUEST_LIMIT && !known;
+        // Others can share that address too, so what it rings past the first few is bounded.
+        let rings_anyway = known && unanswered.len() < SOURCE_HOURLY_REQUEST_LIMIT;
 
         let device_name = Device::clean_name(&input.device.name);
         let request = AuthRequest {
@@ -257,7 +272,7 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             ip: source,
             // A request held back is stored like any other and shown on the account's own open
             // devices: storing it as answered would hide the owner's own request behind a
-            // flood of look-alikes. Only the new device is told, and the owner is mailed once.
+            // flood of look-alikes.
             state: ApprovalState::Pending,
             sealed_key: None,
             answered_at: None,
@@ -267,63 +282,68 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             created_at: now,
             expires_at: answer.expires_at,
         };
-        // The count and the insert are one step, so racing requests can't pass the limit
-        // together. The owner's own address is not held to the hard limit.
-        let max_recent = if known {
-            usize::MAX
+        // Only the first few requests of an hour are mailed and ring a locked phone, or anyone
+        // who knows the email could keep it ringing. The owner's own address rings: what
+        // strangers elsewhere asked for doesn't silence it.
+        let claim = if held_back {
+            Some(MailClaim {
+                mail: RequestMail::Throttled,
+                limit: 1,
+            })
+        } else if recent.len() < NOTICES_PER_HOUR || rings_anyway {
+            Some(MailClaim {
+                mail: RequestMail::NewRequest,
+                limit: MAILS_PER_HOUR,
+            })
         } else {
-            HARD_HOURLY_REQUEST_LIMIT
+            None
         };
-        let stored = self
+        // The counts and the insert are one step, so racing requests can't pass a limit
+        // together. Past the hard limit an earlier request makes room: dropping the new one would
+        // let anyone who knows the email keep the owner's out.
+        let Some(mails) = self
             .approvals
-            .insert_request_within(&request, now - Duration::hours(1), max_recent)
-            .await?;
-        if !stored {
-            // Past the hard limit nothing was stored, so there is nothing to list: answered like
-            // a dropped request, not as held back, so the client doesn't say it is shown on the
-            // account's open devices. Nobody is mailed either.
+            .insert_request_within(
+                &request,
+                now - Duration::hours(1),
+                HARD_HOURLY_REQUEST_LIMIT,
+                claim,
+            )
+            .await?
+        else {
+            // Nothing could make room, so there is nothing to list: answered like a dropped
+            // request, not as held back, so the client doesn't say it is shown on the account's
+            // open devices. Nobody is mailed either.
             return Ok(false);
-        }
-        let shown_name = mail_name(&device_name, &answer.phrase);
-        if held_back {
-            // The first one held back in an hour tells the owner approvals are being
-            // throttled, so a real request that was held back with the rest isn't a silence.
-            if recent.len() == HOURLY_REQUEST_LIMIT {
-                self.notices
-                    .new_device(NewDeviceNotice {
-                        to: user.email,
-                        device_name: format!(
-                            "{shown_name} (approval requests are being held back: this \
-                             account is getting a lot of them)"
-                        ),
-                        device_kind: request.device_kind,
-                        ip: request.ip.clone(),
-                        at: now,
-                    })
-                    .await;
-            }
-            return Ok(true);
-        }
+        };
         // The person is waiting at the new device: the account's others show the request now, not
-        // at their next sync. One held back is found then. Only the first few requests of an hour
-        // are mailed and ring a locked phone, or anyone who knows the email could keep it ringing:
-        // the rest are still shown on the account's open devices. The owner's own address always
-        // rings: what strangers asked for doesn't silence it.
-        if recent.len() >= NOTICES_PER_HOUR && !known {
-            self.notices.nudge_quietly(user.id);
-        } else {
+        // at their next sync, held back or not.
+        if mails && !held_back {
             self.notices.nudge_approval(user.id, answer.expires_at);
+        } else {
+            self.notices.nudge_quietly(user.id);
+        }
+        if mails {
+            let mut device_name = mail_name(&device_name, &answer.phrase);
+            if held_back {
+                // Tells the owner approvals are being throttled, so a real request that was held
+                // back with the rest isn't a silence.
+                device_name.push_str(
+                    " (approval requests are being held back: this account is getting a lot of \
+                     them)",
+                );
+            }
             self.notices
                 .new_device(NewDeviceNotice {
                     to: user.email,
-                    device_name: shown_name,
+                    device_name,
                     device_kind: request.device_kind,
                     ip: request.ip.clone(),
                     at: now,
                 })
                 .await;
         }
-        Ok(false)
+        Ok(held_back)
     }
 }
 
@@ -508,12 +528,14 @@ pub enum Poll {
 
 /// The new device polls for the answer.
 #[derive(Debug)]
-pub struct PollApproval<A, E> {
+pub struct PollApproval<A, U, D, E> {
     pub approvals: A,
+    pub users: U,
+    pub devices: D,
     pub env: E,
 }
 
-impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
+impl<A: ApprovalRepo, U: UserRepo, D: DeviceRepo, E: Platform> PollApproval<A, U, D, E> {
     /// `jkt` is the thumbprint of the DPoP key that signed the poll: only the key that made the
     /// request can read its answer.
     pub async fn execute(&self, id: ApprovalId, jkt: &str) -> Result<Poll, AppError> {
@@ -534,6 +556,8 @@ impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
             ApprovalState::Pending if request.is_expired(now) => Poll::Expired,
             ApprovalState::Pending => Poll::Pending,
             ApprovalState::Approved if request.is_expired(now) => Poll::Expired,
+            // The sealed key goes out only while the session that approved it stands.
+            ApprovalState::Approved if !self.approver_stands(&request).await? => Poll::Expired,
             ApprovalState::Approved => match request.sealed_key {
                 Some(sealed_key) => Poll::Approved {
                     sealed_key,
@@ -544,6 +568,25 @@ impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
             ApprovalState::Denied => Poll::Denied,
             ApprovalState::Consumed => Poll::Used,
         })
+    }
+
+    /// Whether the session that approved the request is still the account's: no "sign out my
+    /// other devices" since, and the approving device still signed in.
+    async fn approver_stands(&self, request: &AuthRequest) -> Result<bool, AppError> {
+        let Some(user) = self.users.by_id(request.user).await? else {
+            return Ok(false);
+        };
+        let Some(approver) = request.approver_device else {
+            return Ok(false);
+        };
+        if request.approver_stamp != Some(user.security_stamp) {
+            return Ok(false);
+        }
+        Ok(self
+            .devices
+            .get(approver)
+            .await?
+            .is_some_and(|device| device.user == user.id && device.dpop_jkt.is_some()))
     }
 }
 

@@ -9,7 +9,7 @@ use crate::enrol_totp::base32;
 use crate::error::AppError;
 use crate::platform::Platform;
 use crate::ports::{SecretSeal, StoreError, TwoFactorRepo};
-use crate::sealed::{open_bound, seal_bound};
+use crate::sealed::{SsoOrigin, open_bound, seal_bound};
 use kemlock_domain::UserId;
 use std::future::Future;
 use time::OffsetDateTime;
@@ -61,6 +61,20 @@ pub trait RecoveryCodeRepo: Send + Sync {
         user: UserId,
         sealed: &[u8],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// [`RecoveryCodeRepo::spend_recovery_code`] for a sign-in that began at an identity
+    /// provider: `SignInRemoved`, with nothing written, when the account has removed that
+    /// identity since. Decided in the transaction that spends. The default looks at no link.
+    fn spend_recovery_code_from(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        issuer: &str,
+        subject: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = (issuer, subject);
+        self.spend_recovery_code(user, sealed)
+    }
 }
 
 /// Making, showing and spending the recovery code.
@@ -129,6 +143,17 @@ where
     pub async fn recover(&self, user: UserId, code: &str) -> Result<(), AppError> {
         spend_code(&self.recovery, &self.seal, user, code).await
     }
+
+    /// [`RecoveryCodes::recover`] for a second step that may have begun at an identity provider:
+    /// a code is not spent on a sign-in the account has refused since.
+    pub(crate) async fn recover_from(
+        &self,
+        user: UserId,
+        code: &str,
+        origin: Option<&SsoOrigin>,
+    ) -> Result<(), AppError> {
+        spend(&self.recovery, &self.seal, user, code, origin).await
+    }
 }
 
 /// The account's code, or `None` when it has none.
@@ -159,6 +184,16 @@ pub async fn spend_code<R: RecoveryCodeRepo, S: SecretSeal>(
     user: UserId,
     code: &str,
 ) -> Result<(), AppError> {
+    spend(recovery, seal, user, code, None).await
+}
+
+async fn spend<R: RecoveryCodeRepo, S: SecretSeal>(
+    recovery: &R,
+    seal: &S,
+    user: UserId,
+    code: &str,
+    origin: Option<&SsoOrigin>,
+) -> Result<(), AppError> {
     // Spaces and case don't matter.
     let entered = code.replace(' ', "").trim().to_lowercase();
     let Some(sealed) = recovery.recovery_code(user).await? else {
@@ -169,7 +204,15 @@ pub async fn spend_code<R: RecoveryCodeRepo, S: SecretSeal>(
     }
     // The code and the methods go together: of two entries of the same code, one gets it, and a
     // failure leaves both as they were.
-    if !recovery.spend_recovery_code(user, &sealed).await? {
+    let spent = match origin {
+        Some(origin) => {
+            recovery
+                .spend_recovery_code_from(user, &sealed, &origin.issuer, &origin.subject)
+                .await?
+        }
+        None => recovery.spend_recovery_code(user, &sealed).await?,
+    };
+    if !spent {
         return Err(AppError::Unauthorized);
     }
     Ok(())

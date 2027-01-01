@@ -7,7 +7,7 @@ use fakes::*;
 use kemlock_app::devices::{
     Answer, ApprovalRepo, ApprovalRequestInput, NOTICES_PER_HOUR, Poll, phrase_for,
 };
-use kemlock_app::ports::{Clock, TokenSigner, UserRepo};
+use kemlock_app::ports::{Clock, DeviceRepo, TokenSigner, UserRepo};
 use kemlock_app::{Actor, AppError, DeviceInfo, SignedIn};
 use kemlock_domain::unlock::{
     ApprovalState, HARD_HOURLY_REQUEST_LIMIT, HOURLY_REQUEST_LIMIT, KX1_PUBLIC_KEY_LEN,
@@ -185,7 +185,7 @@ fn input_from(email: &str, key: Vec<u8>, n: u8) -> ApprovalRequestInput {
 }
 
 #[tokio::test]
-async fn an_address_takes_three_requests_an_hour_and_the_rest_are_answered_like_any_other() {
+async fn what_an_address_asked_before_never_keeps_its_next_request_out() {
     let (world, _, _) = account().await;
     let notices = FakeNotices::default();
     let use_case = request_approval(&world, &notices);
@@ -195,23 +195,20 @@ async fn an_address_takes_three_requests_an_hour_and_the_rest_are_answered_like_
         use_case
             .execute(input(EMAIL, public_key(i as u8)))
             .await
-            .expect("inside the limit");
+            .expect("accepted");
     }
-    assert_eq!(
-        world.store.auth_request_count(),
-        SOURCE_HOURLY_REQUEST_LIMIT
-    );
     assert_eq!(notices.new_devices().len(), NOTICES_PER_HOUR);
 
-    // The next from the same address is answered like a request for an email with no account: no
-    // refusal tells a stranger the account exists or that its hour is spent, and nothing is
-    // stored or mailed.
+    // The next from the same address may be the owner's, behind the same office or carrier: it is
+    // stored like the others, answered as a request for an email with no account is, and costs no
+    // more mail.
     world.env.clock.advance(Duration::seconds(1));
     let key = public_key(99);
     let fourth = use_case
         .execute(input(EMAIL, key.clone()))
         .await
         .expect("answered like any other");
+    assert!(world.store.auth_request(fourth.id).is_some());
     let stranger = use_case
         .execute(input("nobody@example.org", key.clone()))
         .await
@@ -219,27 +216,7 @@ async fn an_address_takes_three_requests_an_hour_and_the_rest_are_answered_like_
     assert_eq!(fourth.phrase, phrase_for(&world.env, &key));
     assert_eq!(fourth.phrase, stranger.phrase);
     assert_eq!(fourth.expires_at, stranger.expires_at);
-    assert_eq!(
-        world.store.auth_request_count(),
-        SOURCE_HOURLY_REQUEST_LIMIT
-    );
-    assert!(world.store.auth_request(fourth.id).is_none());
     assert_eq!(notices.new_devices().len(), NOTICES_PER_HOUR);
-
-    // Another address is not held back by it: it has an hour of its own with the account.
-    let other = use_case
-        .execute(input_from(EMAIL, public_key(100), 1))
-        .await
-        .expect("answered");
-    assert!(world.store.auth_request(other.id).is_some());
-
-    // The first of the three was made 3 seconds ago, so its slot opens in 3597 seconds.
-    world.env.clock.advance(Duration::seconds(3597));
-    let later = use_case
-        .execute(input(EMAIL, public_key(101)))
-        .await
-        .expect("the first slot has opened");
-    assert!(world.store.auth_request(later.id).is_some());
 }
 
 #[tokio::test]
@@ -285,9 +262,9 @@ async fn all_addresses_take_thirty_an_hour_and_the_rest_are_stored_held_back_and
         .await
         .expect("answered like any other");
     assert_eq!(notices.new_devices().len(), NOTICES_PER_HOUR + 1);
-    // Nor do they wake its devices, which find them at their next sync.
-    assert_eq!(notices.nudged().len(), HOURLY_REQUEST_LIMIT);
-    // And only the first few ring a locked phone.
+    // The account's open devices look at once all the same: the held back one may be the owner's.
+    assert_eq!(notices.nudged().len(), HOURLY_REQUEST_LIMIT + 2);
+    // Only the first few ring a locked phone.
     assert_eq!(notices.rung(), NOTICES_PER_HOUR);
     let listed = list_approvals(&world).execute(&open).await.expect("lists");
     assert_eq!(listed.len(), HOURLY_REQUEST_LIMIT + 2);
@@ -295,7 +272,84 @@ async fn all_addresses_take_thirty_an_hour_and_the_rest_are_stored_held_back_and
 }
 
 #[tokio::test]
-async fn past_the_hard_limit_nothing_is_stored_but_the_owners_own_address_still_is() {
+async fn one_address_asking_many_times_holds_nobody_else_back() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    for i in 0..40u8 {
+        use_case
+            .execute(input(EMAIL, public_key(i)))
+            .await
+            .expect("accepted");
+    }
+    let elsewhere = use_case
+        .execute(input_from(EMAIL, public_key(100), 1))
+        .await
+        .expect("accepted");
+    assert!(!elsewhere.held_back);
+    assert!(
+        notices
+            .new_devices()
+            .iter()
+            .all(|n| !n.device_name.contains("held back"))
+    );
+}
+
+#[tokio::test]
+async fn while_requests_are_held_back_the_owner_is_mailed_of_it_once_an_hour() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    // Spaced so that the hour holds just about as many as it takes, all the way through.
+    for i in 0..60u8 {
+        world.env.clock.advance(Duration::seconds(119));
+        use_case
+            .execute(input_from(EMAIL, public_key(i), i))
+            .await
+            .expect("accepted");
+    }
+    let throttled = notices
+        .new_devices()
+        .iter()
+        .filter(|n| n.device_name.contains("held back"))
+        .count();
+    assert_eq!(throttled, 1);
+}
+
+#[tokio::test]
+async fn approved_addresses_together_ring_only_so_often() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    for n in 150..153u8 {
+        let asked = use_case
+            .execute(input_from(EMAIL, public_key(n), n))
+            .await
+            .expect("accepted");
+        let mut stored = world.store.auth_request(asked.id).expect("stored");
+        stored
+            .approve(sealed_box(), world.env.now(), world.env.now())
+            .expect("pending");
+        assert!(
+            ApprovalRepo::save_request(&world.store, &stored, ApprovalState::Pending)
+                .await
+                .expect("saved")
+        );
+    }
+    // Each of the three addresses may ring past the first few, but the account has a limit too.
+    for n in 0..9u8 {
+        use_case
+            .execute(input_from(EMAIL, public_key(n), 150 + n % 3))
+            .await
+            .expect("accepted");
+    }
+    let most = NOTICES_PER_HOUR + SOURCE_HOURLY_REQUEST_LIMIT;
+    assert_eq!(notices.new_devices().len(), most);
+    assert_eq!(notices.rung(), most);
+}
+
+#[tokio::test]
+async fn past_the_hard_limit_an_earlier_request_makes_room_for_a_new_one() {
     let (world, _, _) = account().await;
     let notices = FakeNotices::default();
     let use_case = request_approval(&world, &notices);
@@ -314,7 +368,7 @@ async fn past_the_hard_limit_nothing_is_stored_but_the_owners_own_address_still_
             .await
             .expect("saved")
     );
-    // Strangers use up the rest of the account's hour: three each from a /24 of its own.
+    // Strangers use up the rest of the account's hour, each from a /24 of its own.
     let mut n = 0u8;
     while world.store.auth_request_count() < HARD_HOURLY_REQUEST_LIMIT {
         use_case
@@ -325,14 +379,15 @@ async fn past_the_hard_limit_nothing_is_stored_but_the_owners_own_address_still_
     }
     assert_eq!(world.store.auth_request_count(), HARD_HOURLY_REQUEST_LIMIT);
 
-    // A stranger's is answered like a dropped request (it is not held back, as nothing is stored
-    // for it to be listed by) and not stored.
-    let stranger = use_case
+    // One more, from an address that has asked nothing, is stored all the same: one of the
+    // waiting ones goes, not the answered one.
+    let newcomer = use_case
         .execute(input_from(EMAIL, public_key(78), 220))
         .await
         .expect("answered");
-    assert!(!stranger.held_back);
-    assert!(world.store.auth_request(stranger.id).is_none());
+    assert!(newcomer.held_back);
+    assert!(world.store.auth_request(newcomer.id).is_some());
+    assert!(world.store.auth_request(mine.id).is_some());
     assert_eq!(world.store.auth_request_count(), HARD_HOURLY_REQUEST_LIMIT);
 
     // The owner asks again from the address that was answered: a real request, shown on the open
@@ -346,6 +401,18 @@ async fn past_the_hard_limit_nothing_is_stored_but_the_owners_own_address_still_
     assert_eq!(stored.state, ApprovalState::Pending);
     assert_eq!(notices.rung(), rung + 1);
     assert_eq!(notices.new_devices().len(), mailed + 1);
+
+    // Others may share that address: they ring it only a few times more.
+    for n in 0..5 {
+        use_case
+            .execute(input_from(EMAIL, public_key(60 + n), 150))
+            .await
+            .expect("answered");
+    }
+    assert_eq!(
+        notices.new_devices().len(),
+        mailed + SOURCE_HOURLY_REQUEST_LIMIT
+    );
 }
 
 #[tokio::test]
@@ -926,4 +993,48 @@ async fn an_approval_is_refused_when_the_session_ended_before_it_was_saved() {
             .state,
         ApprovalState::Pending
     );
+}
+
+#[tokio::test]
+async fn the_sealed_key_is_not_handed_out_once_the_approving_session_has_ended() {
+    let (world, user, open) = account().await;
+    let notices = FakeNotices::default();
+    let requested = request_approval(&world, &notices)
+        .execute(input(EMAIL, public_key(7)))
+        .await
+        .expect("accepted");
+    answer_approval(&world)
+        .execute(
+            &open,
+            world.env.now(),
+            world.store.stamp_of(open.user),
+            requested.id,
+            Answer::Approve {
+                sealed_key: sealed_box(),
+            },
+        )
+        .await
+        .expect("approves");
+    let poll = || async {
+        poll_approval(&world)
+            .execute(requested.id, NEW_JKT)
+            .await
+            .expect("polls")
+    };
+    assert!(matches!(poll().await, Poll::Approved { .. }));
+
+    // "Sign out my other devices" with a new password moves the stamp.
+    let before = world.store.user(user).expect("the account");
+    let mut moved = before.clone();
+    moved.security_stamp = uuid::Uuid::from_u128(1);
+    world.store.put_user(moved);
+    assert_eq!(poll().await, Poll::Expired);
+
+    // So does signing the approving device out.
+    world.store.put_user(before);
+    assert!(matches!(poll().await, Poll::Approved { .. }));
+    DeviceRepo::remove(&world.store, open.device)
+        .await
+        .expect("signed out");
+    assert_eq!(poll().await, Poll::Expired);
 }

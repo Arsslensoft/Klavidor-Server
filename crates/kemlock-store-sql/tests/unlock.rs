@@ -7,7 +7,7 @@
 mod common;
 
 use common::{device, external, file, memory, unique_email, user};
-use kemlock_app::devices::{ApprovalRepo, KeyCopyRepo};
+use kemlock_app::devices::{ApprovalRepo, KeyCopyRepo, MailClaim, RequestMail};
 use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::ports::{DeviceRepo, StoreError, UserRepo};
 use kemlock_domain::unlock::{
@@ -190,6 +190,44 @@ async fn approvals(store: &SqlStore) {
     );
 }
 
+/// Past the limit a request makes room for the next, and those that sent a mail are counted and
+/// kept.
+async fn a_full_hour_of_approvals(store: &SqlStore) {
+    let owner = account(store, "full-hour").await;
+    let since = T0 - Duration::hours(1);
+    let claim = Some(MailClaim {
+        mail: RequestMail::NewRequest,
+        limit: 1,
+    });
+    let first = request(owner, T0);
+    assert_eq!(
+        ApprovalRepo::insert_request_within(store, &first, since, 2, claim).await,
+        Ok(Some(true))
+    );
+    let second = request(owner, T0 + Duration::seconds(1));
+    assert_eq!(
+        ApprovalRepo::insert_request_within(store, &second, since, 2, claim).await,
+        Ok(Some(false)),
+        "the hour's one mail is sent"
+    );
+    let third = request(owner, T0 + Duration::seconds(2));
+    assert_eq!(
+        ApprovalRepo::insert_request_within(store, &third, since, 2, None).await,
+        Ok(Some(false))
+    );
+    // The oldest sent the mail, so the next one made room.
+    assert_eq!(
+        ApprovalRepo::request(store, second.id).await.expect("read"),
+        None
+    );
+    for kept in [first, third] {
+        assert_eq!(
+            ApprovalRepo::request(store, kept.id).await.expect("read"),
+            Some(kept)
+        );
+    }
+}
+
 async fn key_copies(store: &SqlStore) {
     let owner = account(store, "copies").await;
     let phone = device(owner, "Pixel", T0);
@@ -346,8 +384,11 @@ async fn emergency(store: &SqlStore) {
     );
     let started = T0 + Duration::days(1);
     grant.initiate(started).expect("confirmed");
+    // Read before a key replacement sealed the box the store holds now: the step writes no box.
+    let mut stale = grant.clone();
+    stale.sealed_key = Some(vec![0x11; 1693]);
     assert!(
-        EmergencyRepo::save_grant(store, &grant, EmergencyState::Confirmed)
+        EmergencyRepo::save_grant(store, &stale, EmergencyState::Confirmed)
             .await
             .expect("save")
     );
@@ -582,6 +623,7 @@ async fn an_approval_racing_a_new_stamp(store: &SqlStore) {
 async fn run_all(store: &SqlStore) {
     an_approval_racing_a_new_stamp(store).await;
     approvals(store).await;
+    a_full_hour_of_approvals(store).await;
     key_copies(store).await;
     emergency(store).await;
 }

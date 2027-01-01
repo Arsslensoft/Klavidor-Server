@@ -26,7 +26,8 @@ export interface EmergencyActions {
   revoke: (id: string) => void;
   startConfirm: (view: GrantViewDto) => void;
   cancelConfirm: () => void;
-  confirm: () => void;
+  /** Resolves false when the confirmation failed. */
+  confirm: (proof?: UiProof) => Promise<boolean> | void;
   /** Releases the key now; true when it is done. */
   approve: (id: string, proof: UiProof) => Promise<boolean>;
   reject: (id: string) => void;
@@ -48,6 +49,8 @@ export interface EmergencyCardProps {
   keyProof?: KeyProof | undefined;
   /** No second step is on, so the master password is the proof. */
   passwordProof?: boolean | undefined;
+  /** Confirming a contact asks a fresh proof; `keyOnly`: a key's or passkey's answer is the one there is. */
+  confirmProof?: { keyOnly: boolean } | undefined;
   /** Mails the one-time code that proves the owner. */
   askProof: () => void;
   cryptoAvailable: boolean;
@@ -65,6 +68,7 @@ export function EmergencyCard({
   releasedVault,
   keyProof,
   passwordProof = false,
+  confirmProof,
   askProof,
   cryptoAvailable,
   busy,
@@ -80,6 +84,7 @@ export function EmergencyCard({
   // The request whose Approve was pressed: nothing is released until the owner proves it is them.
   const [approving, setApproving] = useState<string | null>(null);
   const [proof, setProof] = useState<UiProof>('');
+  const [confirmingProof, setConfirmingProof] = useState<UiProof>('');
   const approvingView = trustedContacts?.find(
     (view) => view.grant.id === approving && view.grant.state === 'recovery-initiated',
   );
@@ -152,15 +157,42 @@ export function EmergencyCard({
               <p>{t('sharing.unavailable')}</p>
             </Notice>
           ) : null}
+          {confirmProof ? (
+            <>
+              {confirmProof.keyOnly ? null : <ProofHint sent="security.kit.proofSent" password={passwordProof} />}
+              <ProofInput
+                value={confirmingProof}
+                onChange={setConfirmingProof}
+                keyProof={keyProof}
+                busy={busy}
+                masterPassword={passwordProof}
+                keyOnly={confirmProof.keyOnly}
+              />
+            </>
+          ) : null}
           <div className="actions">
             <Button onPress={actions.cancelConfirm}>{t('space.confirm.notNow')}</Button>
             <Button
               variant="primary"
-              isDisabled={busy || !fp || !fp.consistent || matched !== fp.text || !cryptoAvailable}
-              onPress={actions.confirm}
+              isDisabled={
+                busy ||
+                !fp ||
+                !fp.consistent ||
+                matched !== fp.text ||
+                !cryptoAvailable ||
+                (confirmProof !== undefined && proofBlank(confirmingProof))
+              }
+              onPress={() => {
+                const given = confirmProof ? proofValue(confirmingProof) : undefined;
+                void Promise.resolve(actions.confirm(given)).then((done) => {
+                  // A security key's answer works once, so it is not kept for another try.
+                  setConfirmingProof(done === false ? keepAfterFailure : '');
+                });
+              }}
             >
               {t('space.confirm.matches')}
             </Button>
+            {confirmProof && !confirmProof.keyOnly ? <ProofAgain busy={busy} onPress={askProof} /> : null}
           </div>
         </div>
       ) : null}
@@ -196,7 +228,11 @@ export function EmergencyCard({
                     size="small"
                     variant="primary"
                     aria-label={t('emergency.confirmFor', { name: grant.granteeEmail })}
-                    onPress={() => actions.startConfirm(view)}
+                    onPress={() => {
+                      setConfirmingProof('');
+                      actions.startConfirm(view);
+                      if (confirmProof) askProof();
+                    }}
                   >
                     {t('emergency.confirm.start')}
                   </Button>

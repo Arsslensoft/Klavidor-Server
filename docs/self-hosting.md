@@ -178,7 +178,8 @@ off in their account; a request then looks as it does for an address with no acc
 
 **Changes that ask again.** Turning the web vault back on for an account, making its first Recovery
 Kit and removing a single sign-on link ask for the same fresh proof. Older apps show these as
-refused: update them, or make the change in a current web vault.
+refused: update them, or make the change in a current web vault. Confirming an emergency contact
+asks for it too, except in the phone apps and the browser extension, which don't send it yet.
 
 **Single sign-on links.** Each person sees and removes the provider accounts linked to theirs, and
 is told by mail when one is added. Admins can do the same from a person's page. Removing a link
@@ -381,8 +382,12 @@ request among the changes of one second gets one `approval` push and no `sync` b
 console's Push card shows where each stands.
 
 Only the first three sign-in requests an account gets in an hour ring a locked phone and send a
-mail, and any from an address the account approved within that hour. Later ones ring nothing, so that
-someone who knows an email can't keep that phone ringing. They show as soon as Klavidor is opened. On
+mail, and a few from an address the account approved within that hour: six mails about new requests
+an hour at most. Later ones ring nothing, so that someone who knows an email can't keep that phone
+ringing. Past thirty an hour (an address counting for three of them at most) the account is mailed,
+once an hour, that requests are being held back. They show as soon as Klavidor is
+opened. An account keeps at most 100 requests an hour: past that the oldest ones, from the address
+that asked most, are removed to make room, so a flood can't keep a new request out. On
 Android a request that comes while the notification of another still stands makes no new sound.
 
 **iPhone (Apple push), `KEMLOCK_APNS_*`.** Make a key for the Apple Push Notification service in

@@ -238,3 +238,93 @@ async fn confirming_does_not_bring_back_an_authenticator_removed_in_the_meantime
         "the removal stands"
     );
 }
+
+/// A store whose authenticator is confirmed by another request right after a plain read of it,
+/// and just before any locked edit.
+#[derive(Clone)]
+struct ConfirmsMeanwhile(FakeStore);
+
+impl ConfirmsMeanwhile {
+    async fn confirm(&self, user: UserId) -> Result<(), kemlock_app::ports::StoreError> {
+        for mut row in self.0.two_factor_of(user) {
+            row.enabled = true;
+            kemlock_app::ports::TwoFactorRepo::put(&self.0, &row).await?;
+        }
+        Ok(())
+    }
+}
+
+impl kemlock_app::ports::TwoFactorRepo for ConfirmsMeanwhile {
+    async fn list(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<kemlock_app::ports::TwoFactor>, kemlock_app::ports::StoreError> {
+        let read = self.0.list(user).await?;
+        self.confirm(user).await?;
+        Ok(read)
+    }
+
+    async fn put(
+        &self,
+        two_factor: &kemlock_app::ports::TwoFactor,
+    ) -> Result<(), kemlock_app::ports::StoreError> {
+        kemlock_app::ports::TwoFactorRepo::put(&self.0, two_factor).await
+    }
+
+    async fn update_method<R, E, F>(
+        &self,
+        user: UserId,
+        method: TwoFactorMethod,
+        edit: F,
+    ) -> Result<R, E>
+    where
+        F: FnOnce(
+                Option<kemlock_app::ports::TwoFactor>,
+            ) -> Result<(kemlock_app::ports::TwoFactorWrite, R), E>
+            + Send,
+        R: Send,
+        E: From<kemlock_app::ports::StoreError> + Send,
+    {
+        self.confirm(user).await.map_err(E::from)?;
+        self.0.update_method(user, method, edit).await
+    }
+
+    async fn accept_totp_step(
+        &self,
+        user: UserId,
+        step: u64,
+    ) -> Result<bool, kemlock_app::ports::StoreError> {
+        kemlock_app::ports::TwoFactorRepo::accept_totp_step(&self.0, user, step).await
+    }
+
+    async fn remove(
+        &self,
+        user: UserId,
+        method: TwoFactorMethod,
+    ) -> Result<(), kemlock_app::ports::StoreError> {
+        kemlock_app::ports::TwoFactorRepo::remove(&self.0, user, method).await
+    }
+}
+
+#[tokio::test]
+async fn enrolling_does_not_replace_an_authenticator_confirmed_in_the_meantime() {
+    let world = World::new().with_signups();
+    let user = make_user(&world, "sam@example.org").await;
+    world
+        .enrol_totp()
+        .execute(user)
+        .await
+        .expect("enrolment works");
+    let first = world.store.two_factor_of(user)[0].sealed_secret.clone();
+
+    let racing = kemlock_app::EnrolTotp {
+        users: world.store.clone(),
+        two_factor: ConfirmsMeanwhile(world.store.clone()),
+        seal: world.seal.clone(),
+        env: world.env.clone(),
+    };
+    assert_eq!(racing.execute(user).await, Err(AppError::Duplicate));
+    let rows = world.store.two_factor_of(user);
+    assert!(rows[0].enabled, "the confirmed authenticator stays on");
+    assert_eq!(rows[0].sealed_secret, first);
+}

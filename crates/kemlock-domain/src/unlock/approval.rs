@@ -2,6 +2,8 @@
 
 use crate::device::DeviceKind;
 use crate::ids::{DeviceId, UserId};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -14,15 +16,17 @@ uuid_id!(
 /// A request lives 15 minutes (design, "Retention").
 pub const REQUEST_TTL: Duration = Duration::minutes(15);
 /// An account takes at most this many requests an hour from all addresses together (design,
-/// "Limits"); past it a request is still stored and shown on the account's open devices, but the
-/// new device is told it was held back among many and the owner is mailed about it once.
+/// "Limits"), one address counting for no more than [`SOURCE_HOURLY_REQUEST_LIMIT`] of them; past
+/// it a request is still stored and shown on the account's open devices, but no locked phone rings
+/// for it, and the owner is mailed once an hour that requests are being held back.
 pub const HOURLY_REQUEST_LIMIT: usize = 30;
 /// The most requests an account stores in an hour, whoever sent them, the count and the insert
-/// made in one transaction. A request from an address the owner was answered from isn't held to
-/// it. Past it a request is answered like one for an email with no account and nothing is stored.
+/// made in one transaction. Past it an earlier request is removed to make room
+/// ([`request_to_drop`]), so a flood can't keep a new one out.
 pub const HARD_HOURLY_REQUEST_LIMIT: usize = 100;
-/// One address (a /24, or a /48 for IPv6) takes at most this many requests an hour for one account,
-/// so a few addresses can't use up the account's whole hour.
+/// The most one address (a /24, or a /48 for IPv6) counts toward [`HOURLY_REQUEST_LIMIT`]. One
+/// the owner was answered from within the hour rings and mails past the account's first few while
+/// fewer than this many of its requests are unanswered: others may share it.
 pub const SOURCE_HOURLY_REQUEST_LIMIT: usize = 3;
 /// A `kx1` public key: ML-KEM-1024 encapsulation key (1568) and X25519 public key (32).
 pub const KX1_PUBLIC_KEY_LEN: usize = 1600;
@@ -34,6 +38,29 @@ pub const SEALED_BOX_OVERHEAD: usize = 1 + 1600 + 12 + 16;
 /// key. The server can't open it; this only stops it storing a blob of the wrong shape.
 pub fn sealed_key_len_ok(len: usize) -> bool {
     (SEALED_BOX_OVERHEAD + 32..=SEALED_BOX_OVERHEAD + 64).contains(&len)
+}
+
+/// Which of an account's requests goes so that a new one can be stored in a full hour: the oldest
+/// that is over (denied or expired), else the oldest waiting one of the network that has the most
+/// waiting, so that a flood pushes out its own and not a lone request from elsewhere. An approved
+/// or used one is kept: a device is signing in with it, or it shows where the owner asks from.
+/// `None` when none may go.
+pub fn request_to_drop(held: &[AuthRequest], now: OffsetDateTime) -> Option<ApprovalId> {
+    let pending = |r: &&AuthRequest| r.state == ApprovalState::Pending;
+    let over = |r: &&AuthRequest| {
+        r.state == ApprovalState::Denied || (pending(r) && r.is_expired(now))
+    };
+    if let Some(done) = held.iter().filter(over).min_by_key(|r| r.created_at) {
+        return Some(done.id);
+    }
+    let mut waiting: HashMap<&str, usize> = HashMap::new();
+    for request in held.iter().filter(pending) {
+        *waiting.entry(request.ip.as_str()).or_default() += 1;
+    }
+    held.iter()
+        .filter(pending)
+        .max_by_key(|r| (waiting.get(r.ip.as_str()), Reverse(r.created_at)))
+        .map(|r| r.id)
 }
 
 /// An address cut to the part a person can be told: IPv4 to its /24, IPv6 to its /48. The full
@@ -200,6 +227,32 @@ mod tests {
             expires_at: NOW + REQUEST_TTL,
             client_features: None,
         }
+    }
+
+    #[test]
+    fn a_full_hour_drops_the_oldest_of_the_busiest_network() {
+        let at = |minutes: i64, ip: &str| {
+            let mut r = request();
+            r.ip = ip.to_owned();
+            r.created_at = NOW + Duration::minutes(minutes);
+            r.expires_at = r.created_at + REQUEST_TTL;
+            r
+        };
+        let lone = at(0, "198.51.100.0/24");
+        let first = at(1, "203.0.113.0/24");
+        let second = at(2, "203.0.113.0/24");
+        let now = NOW + Duration::minutes(3);
+        let held = [lone.clone(), first.clone(), second.clone()];
+        assert_eq!(request_to_drop(&held, now), Some(first.id));
+
+        // One that is over goes before any that waits, and an answered device's is kept.
+        let mut denied = at(2, "192.0.2.0/24");
+        denied.state = ApprovalState::Denied;
+        let mut used = at(0, "203.0.113.0/24");
+        used.state = ApprovalState::Consumed;
+        let held = [used.clone(), lone.clone(), first, second, denied.clone()];
+        assert_eq!(request_to_drop(&held, now), Some(denied.id));
+        assert_eq!(request_to_drop(&[used], now), None);
     }
 
     #[test]

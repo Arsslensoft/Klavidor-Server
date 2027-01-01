@@ -7,8 +7,8 @@
 use super::{FakeEnv, FakeSeal, FakeStore, FakeTokenSigner, World};
 use kemlock_app::devices::{
     AnswerApproval, ApprovalRepo, DeviceNotices, DeviceSignIn, EndSession, KeyCopies, KeyCopyRepo,
-    ListApprovals, NewDeviceNotice, PollApproval, PurgeApprovals, RecentRequest, RequestApproval,
-    SignOutDevice, UntrustDevice,
+    ListApprovals, MailClaim, NewDeviceNotice, PollApproval, PurgeApprovals, RecentRequest,
+    RequestApproval, RequestMail, SignOutDevice, UntrustDevice,
 };
 use kemlock_app::emergency::{
     ApproveDue, EmergencyAccess, EmergencyNotice, EmergencyNotices, EmergencyRepo,
@@ -17,6 +17,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_app::sso::RequireSso;
 use kemlock_domain::unlock::{
     ApprovalId, ApprovalState, AuthRequest, DeviceKeyCopy, EmergencyGrant, EmergencyState, GrantId,
+    request_to_drop,
 };
 use kemlock_domain::{DeviceId, Email, UserId};
 use std::collections::HashMap;
@@ -27,6 +28,8 @@ use time::OffsetDateTime;
 #[derive(Default)]
 struct UnlockInner {
     requests: HashMap<ApprovalId, AuthRequest>,
+    /// The mail each request sent its account's owner.
+    request_mails: HashMap<ApprovalId, RequestMail>,
     copies: HashMap<DeviceId, DeviceKeyCopy>,
     grants: HashMap<GrantId, EmergencyGrant>,
     told: HashMap<GrantId, OffsetDateTime>,
@@ -116,21 +119,41 @@ impl ApprovalRepo for FakeStore {
         request: &AuthRequest,
         since: OffsetDateTime,
         max_recent: usize,
-    ) -> Result<bool, StoreError> {
+        claim: Option<MailClaim>,
+    ) -> Result<Option<bool>, StoreError> {
         let mut g = self.unlock.lock();
-        let recent = g
+        let held: Vec<AuthRequest> = g
             .requests
             .values()
             .filter(|r| r.user == request.user && r.created_at > since)
-            .count();
-        if recent >= max_recent {
-            return Ok(false);
-        }
+            .cloned()
+            .collect();
         if g.requests.contains_key(&request.id) {
             return Err(StoreError::Duplicate);
         }
+        if held.len() >= max_recent {
+            let unmailed: Vec<AuthRequest> = held
+                .iter()
+                .filter(|r| !g.request_mails.contains_key(&r.id))
+                .cloned()
+                .collect();
+            let Some(dropped) = request_to_drop(&unmailed, request.created_at) else {
+                return Ok(None);
+            };
+            g.requests.remove(&dropped);
+        }
+        let claimed = claim.filter(|claim| {
+            let sent = held
+                .iter()
+                .filter(|r| g.request_mails.get(&r.id) == Some(&claim.mail))
+                .count();
+            sent < claim.limit
+        });
+        if let Some(claim) = claimed {
+            g.request_mails.insert(request.id, claim.mail);
+        }
         g.requests.insert(request.id, request.clone());
-        Ok(true)
+        Ok(Some(claimed.is_some()))
     }
 
     async fn request(&self, id: ApprovalId) -> Result<Option<AuthRequest>, StoreError> {
@@ -273,6 +296,15 @@ impl KeyCopyRepo for FakeStore {
     }
 }
 
+/// As the SQL store writes a grant: the box only with a confirmation.
+fn write_grant(stored: &mut EmergencyGrant, grant: &EmergencyGrant) {
+    let held = stored.sealed_key.take();
+    *stored = grant.clone();
+    if grant.state != EmergencyState::Confirmed {
+        stored.sealed_key = held;
+    }
+}
+
 impl EmergencyRepo for FakeStore {
     async fn insert_grant(&self, grant: &EmergencyGrant) -> Result<(), StoreError> {
         let mut g = self.unlock.lock();
@@ -325,7 +357,7 @@ impl EmergencyRepo for FakeStore {
         let mut g = self.unlock.lock();
         match g.grants.get_mut(&grant.id) {
             Some(stored) if stored.state == from => {
-                *stored = grant.clone();
+                write_grant(stored, grant);
                 g.forget_warnings(grant, from);
                 Ok(true)
             }
@@ -347,7 +379,7 @@ impl EmergencyRepo for FakeStore {
                 if stored.state == from
                     && version.is_none_or(|version| stored.updated_at == version) =>
             {
-                *stored = grant.clone();
+                write_grant(stored, grant);
                 g.forget_warnings(grant, from);
                 Ok(true)
             }
@@ -541,9 +573,13 @@ pub(crate) fn answer_approval(
     }
 }
 
-pub(crate) fn poll_approval(world: &World) -> PollApproval<FakeStore, FakeEnv> {
+pub(crate) fn poll_approval(
+    world: &World,
+) -> PollApproval<FakeStore, FakeStore, FakeStore, FakeEnv> {
     PollApproval {
         approvals: world.store.clone(),
+        users: world.store.clone(),
+        devices: world.store.clone(),
         env: world.env.clone(),
     }
 }

@@ -2,12 +2,14 @@ mod fakes;
 
 use fakes::*;
 use kemlock_app::admin::StepUp;
-use kemlock_app::ports::{Clock, PasswordAuth, SecretSeal, TokenSigner, TwoFactorMethod, UserRepo};
+use kemlock_app::ports::{
+    Clock, DeviceRepo, PasswordAuth, SecretSeal, TokenSigner, TwoFactorMethod, UserRepo,
+};
 use kemlock_app::{
     AppError, DeviceInfo, OpaqueFinishInput, OpaqueStartInput, SecondStepInput, SignedIn, b64url,
 };
 use kemlock_crypto::{kx1, opaque2};
-use kemlock_domain::{DeviceKind, UserId};
+use kemlock_domain::{Device, DeviceId, DeviceKind, UserId};
 use time::Duration;
 
 const EMAIL: &str = "sam@example.org";
@@ -351,6 +353,40 @@ fn known_device(id: kemlock_domain::DeviceId) -> DeviceInfo {
         kind: DeviceKind::KemlockAndroid,
         client_features: None,
     }
+}
+
+#[tokio::test]
+async fn a_device_with_no_key_on_record_counts_as_first_seen_again() {
+    let (world, user) = signed_in_world().await;
+    let id = DeviceId::random();
+    let then = world.env.now();
+    // A row that holds no key and none it registered with: nothing says this is the same device.
+    DeviceRepo::upsert(
+        &world.store,
+        &Device {
+            id,
+            user,
+            name: "Laptop".to_owned(),
+            kind: DeviceKind::KemlockAndroid,
+            dpop_jkt: None,
+            created_at: then,
+            last_seen_at: then,
+            client_features: None,
+            registered_here: false,
+        },
+    )
+    .await
+    .expect("kept");
+    world.env.clock.advance(Duration::days(1));
+
+    let device = world
+        .sessions()
+        .register_device(user, &known_device(id), "jkt-new")
+        .await
+        .expect("registered");
+    assert_eq!(device.id, id);
+    assert_eq!(device.created_at, world.env.now());
+    assert_eq!(device.created_at, device.last_seen_at, "so it is mailed");
 }
 
 #[tokio::test]

@@ -515,7 +515,8 @@ on it is refused, so a session and a password alone can't take a step off):
 | `PUT /kem/v1/account/recovery-kit` | Regenerates: replaces the kit, with `proof`. |
 | `DELETE /kem/v1/account/recovery-kit` | Removes it, with `proof`. |
 
-Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event.
+Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event, and
+mails the account's owner.
 
 ### The trusted-device copy of the root key
 
@@ -1055,6 +1056,12 @@ the box. A box opened under another context label fails. Contexts in use:
 | `"account-recovery"` | A member's root key (64 bytes) to a space's recovery key; `aad` = space id (16) ‖ account id (16) ‖ u64be(`seq` of the chain record that set the recovery key), 40 bytes, so a box can't be served for another space, another member or another recovery key |
 
 ### Emergency access: when the box is handed out
+
+Confirming a contact (`POST .../emergency/grants/{id}/confirm`, which stores the box) takes the
+`proof` an early approval takes. A session of the Android or iOS app or of the browser extension that
+sends none is still accepted, until the released ones send it; every other session (the web vault,
+the command line, the desktop) gets `403 proof-required`. A client sends `proof` only to a server
+that lists `emergency-proof`: an older one refuses the field.
 
 The server hands the `"emergency-access"` box to the contact only once the grant is approved: by
 the owner, with a fresh proof, or by an hourly timer after the contact asked. The timer approves

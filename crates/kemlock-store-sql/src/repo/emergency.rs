@@ -203,7 +203,13 @@ async fn write_grant(
         kind: NotSet,
         wait_days: NotSet,
         state: Set(grant.state.as_str().to_owned()),
-        sealed_key: Set(grant.sealed_key.clone()),
+        // The confirmation alone writes the box: a step that read the grant before a key
+        // replacement sealed a new one must not put the old one back.
+        sealed_key: if grant.state == EmergencyState::Confirmed {
+            Set(grant.sealed_key.clone())
+        } else {
+            NotSet
+        },
         recovery_initiated_at: Set(grant.recovery_initiated_at.map(utc)),
         created_at: NotSet,
         updated_at: Set(utc(grant.updated_at)),
