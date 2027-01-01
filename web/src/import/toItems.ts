@@ -225,10 +225,12 @@ export function batchToItems(
   newId: () => string = () => globalThis.crypto.randomUUID(),
   now: Date = new Date(),
   keys: ReadonlyArray<SshMaterial | undefined> = [],
+  /** The export was password-protected and opened with its password. */
+  protectedFile = false,
 ): Conversion {
   // A Klavidor export holds its items whole, and the reader then reads nothing else.
   if (batch.kemlock && batch.kemlock.length > 0) {
-    const restored = restoreItems(batch.kemlock, newId);
+    const restored = restoreItems(batch.kemlock, newId, protectedFile);
     const fit = fitting(restored.items, restored.left);
     return { items: fit, ...summary(batch, restored.left, 0) };
   }
