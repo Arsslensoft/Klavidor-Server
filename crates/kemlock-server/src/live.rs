@@ -561,6 +561,12 @@ impl SwitchMailer {
 }
 
 impl Mailer for SwitchMailer {
+    fn pinned(&self) -> Option<Arc<dyn Mailer>> {
+        Some(Arc::clone(
+            &self.current.read().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+
     fn is_set_up(&self) -> bool {
         self.current
             .read()

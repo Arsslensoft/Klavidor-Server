@@ -63,6 +63,23 @@ fn truncated(text: &str, max: usize) -> String {
     cut
 }
 
+/// A setting's value as the audit trail shows it: `(unset)` for none, cut short, and without what
+/// would read as the next entry of the list.
+fn audit_value(value: &str) -> String {
+    if value.is_empty() {
+        return "(unset)".to_owned();
+    }
+    let plain: String = value
+        .chars()
+        .map(|c| match c {
+            ';' => ',',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    truncated(&plain.replace("->", "\u{2192}"), 200)
+}
+
 fn bad(why: impl Into<String>) -> ApiError {
     ApiError(Problem::bad_request(why))
 }
@@ -1094,6 +1111,9 @@ where
             })
             .collect();
         let settings = env.settings();
+        // The other admins are told through the mail server in use before this save, so a save
+        // that changes the mail server has no say in who hears of it.
+        let mail_before = env.rt.mail.as_now();
         // What each setting was before, for the audit trail: a value may be a secret, so a secret
         // is named and never shown, as are the security reports' settings; any other is recorded as
         // it was and as it is.
@@ -1107,34 +1127,36 @@ where
             }
         }
         settings.apply(&changes).await?;
-        // This replica re-reads at once; the others at their next poll.
-        if let Some(saved) = &env.rt.settings_saved {
-            saved();
-        }
         let mut described: Vec<String> = Vec::with_capacity(changes.len());
         for key in changes.keys() {
             if audits_by_name_only(key) {
                 described.push(key.clone());
                 continue;
             }
-            let was = before.get(key).map_or("(unset)", String::as_str);
+            let was = before.get(key).map_or("", String::as_str);
             let now = settings.get(key).await.ok().flatten().unwrap_or_default();
-            let now = if now.is_empty() {
-                "(unset)"
-            } else {
-                now.as_str()
-            };
-            described.push(format!("{key}: {was} -> {now}"));
+            if was != now {
+                described.push(format!("{key}: {} -> {}", audit_value(was), audit_value(&now)));
+            }
         }
-        env.audit()
+        // Every changed setting is named: the values are cut short, never the list.
+        let target = (!described.is_empty()).then(|| described.join("; "));
+        let mut audit = env.audit();
+        audit.mail = mail_before;
+        audit
             .record(
                 &writer.actor,
                 Some(writer.ip),
                 "admin.settings.update",
-                Some(truncated(&described.join("; "), 1000)),
+                target,
                 "changed the server settings",
             )
             .await;
+        // Only now, after the others have been told, does this replica take the new settings up;
+        // the others do at their next poll.
+        if let Some(saved) = &env.rt.settings_saved {
+            saved();
+        }
         let views = settings.list().await?;
         json_ok(env.settings_response(&views))
     }

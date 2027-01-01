@@ -2381,6 +2381,54 @@ async fn the_audit_trail_records_what_a_setting_was_and_became_but_never_a_secre
     assert_eq!(target, "backup_days: 45 -> 30");
 }
 
+/// A long value that stays as it was must not push the other changes out of the record.
+#[tokio::test]
+async fn the_audit_trail_names_every_changed_setting_and_no_unchanged_one() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+    let domains = (0..100)
+        .map(|n| format!("d{n}.example.org"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"signups_domains_whitelist": domains}})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {
+                "backup_days": "30",
+                "signups_domains_whitelist": format!("{domains},attacker.example"),
+                "smtp_host": "mail.example.org",
+            }})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+    let target = rig
+        .admin
+        .events()
+        .last()
+        .and_then(|e| e.target.clone())
+        .expect("a target");
+    assert!(target.contains("signups_domains_whitelist: "), "{target}");
+    assert!(
+        target.ends_with("smtp_host: (unset) -> mail.example.org"),
+        "{target}"
+    );
+    assert!(!target.contains("backup_days"), "{target}");
+    assert!(target.len() < 600, "{target}");
+}
+
 #[tokio::test]
 async fn a_new_smtp_host_does_not_keep_the_stored_password() {
     let rig = Rig::new();
