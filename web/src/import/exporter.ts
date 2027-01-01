@@ -4,8 +4,10 @@
 // logins and notes (the other kinds have no column). A value is quoted when it needs it. Another
 // member of a space can name an item or write a note, and a spreadsheet reads a cell that starts
 // with `=`, `+`, `-` or `@` as a formula, so, unless the person turns the option off ("Protect
-// against spreadsheet formulas", on by default), those cells get a `'` in front. That changes the
-// text, which is why it is a choice. The password and the one-time code secret are never changed,
+// against spreadsheet formulas", on by default), those cells get a `'` in front, and so does such
+// a character after a `;`, a tab or a line break: a spreadsheet whose list separator is `;` starts
+// a new cell or row there, whatever the comma quoting says. That changes the text, which is why it
+// is a choice. The password and the one-time code secret are never changed,
 // since a `'` there would change the secret, and the export warning says so.
 import { isFavorite } from '@/features/vault/favorite';
 import { itemNote } from '@/features/vault/members';
@@ -30,9 +32,13 @@ export const CSV_COLUMNS = [
 /** What a spreadsheet takes for the start of a formula: `=`, `+`, `-`, `@`, a tab or a carriage return. */
 const FORMULA_START = /^[=+\-@\t\r]/;
 
-/** The text with a `'` in front when a spreadsheet would run it as a formula. */
+/** The same characters where a spreadsheet may start a cell inside the text, quotes or not. */
+const FORMULA_WITHIN = /([;\t\r\n]"*)(?=[=+\-@])/g;
+
+/** The text with a `'` wherever a spreadsheet would run what follows as a formula. */
 export function neutralise(value: string): string {
-  return FORMULA_START.test(value) ? `'${value}` : value;
+  const within = value.replace(FORMULA_WITHIN, "$1'");
+  return FORMULA_START.test(value) ? `'${within}` : within;
 }
 
 function cell(value: string): string {
