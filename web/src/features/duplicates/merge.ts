@@ -37,6 +37,9 @@ import { type MergeContext, type Relink, itemsNaming, planRelinks, undoFields } 
 
 export type { MergeContext, Relink } from './relink';
 
+/** The picks that go back to a default of their own when the kept item changes. */
+export type HandPickField = 'passwordFrom' | 'folderFrom' | 'notesFrom';
+
 export interface MergePicks {
   /** The item that stays; the others go to the Trash. */
   keepId: string;
@@ -53,6 +56,13 @@ export interface MergePicks {
    * kept item holds. A field not named here keeps the kept item's own value.
    */
   valuesFrom: Record<string, string>;
+  /** The password, folder and note the person picked themselves (`pickFrom`), apart from the defaults. */
+  byHand?: Partial<Record<HandPickField, string>>;
+}
+
+/** `picks` with `id` as the person's own pick of `field`. */
+export function pickFrom(picks: MergePicks, field: HandPickField, id: string): MergePicks {
+  return { ...picks, [field]: id, byHand: { ...picks.byHand, [field]: id } };
 }
 
 /**
@@ -141,23 +151,25 @@ const hasNote = (item: VaultItem): boolean => itemNote(item.kind, item.data) !==
 const hasPassword = (item: VaultItem): boolean => str(item.data, 'password') !== '';
 
 /**
- * `picks` with `keepId` as the item that stays. A password, folder or note pick from an item the new
- * one does not take from goes back to the default.
+ * `picks` with `keepId` as the item that stays. The password, folder and note are the defaults for
+ * that item, except what the person picked by hand from a copy that has it and that the item takes
+ * from. A default is never carried to another kept item: a blank or another's value would replace
+ * what the new one holds.
  */
 export function keeping(items: VaultItem[], picks: MergePicks, keepId: string): MergePicks {
   const kept = items.find((item) => item.id === keepId);
   if (!kept) return picks;
-  const from = (id: string, has: (item: VaultItem) => boolean): string => {
-    const source = items.find((item) => item.id === id);
-    if (source && joins(kept, source)) return id;
+  const from = (field: HandPickField, has: (item: VaultItem) => boolean): string => {
+    const source = items.find((item) => item.id === picks.byHand?.[field]);
+    if (source && joins(kept, source) && has(source)) return source.id;
     return items.find((item) => joins(kept, item) && has(item))?.id ?? keepId;
   };
   return {
     ...picks,
     keepId,
-    passwordFrom: from(picks.passwordFrom, hasPassword),
-    folderFrom: from(picks.folderFrom, hasFolder),
-    notesFrom: from(picks.notesFrom, hasNote),
+    passwordFrom: from('passwordFrom', hasPassword),
+    folderFrom: from('folderFrom', hasFolder),
+    notesFrom: from('notesFrom', hasNote),
   };
 }
 

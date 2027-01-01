@@ -34,6 +34,7 @@ import {
   giversOf,
   joins,
   keeping,
+  pickFrom,
   hasUnionMembers,
   keepInVault,
   passwordShared,
@@ -220,7 +221,7 @@ function Preview({
               `${gid}-password`,
               item.id,
               picks.passwordFrom === item.id,
-              () => setPicks({ ...picks, passwordFrom: item.id }),
+              () => setPicks(pickFrom(picks, 'passwordFrom', item.id)),
               <>
                 {password === '' ? <span>{t('merge.none')}</span> : <PasswordMask password={password} />}
                 <span className="hint">{t('dup.pick.from', { name: itemName(item) })}</span>
@@ -322,7 +323,7 @@ function Preview({
               `${gid}-folder`,
               item.id,
               picks.folderFrom === item.id,
-              () => setPicks({ ...picks, folderFrom: item.id }),
+              () => setPicks(pickFrom(picks, 'folderFrom', item.id)),
               folder === '' ? t('dup.pick.noFolder') : folder,
             ),
           )}

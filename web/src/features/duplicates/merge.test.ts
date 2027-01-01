@@ -6,6 +6,8 @@ import {
   allWebsites,
   defaultPicks,
   keepInVault,
+  pickFrom,
+  placeOf,
   mergeWrites,
   passwordShared,
   planMerge,
@@ -414,3 +416,46 @@ describe('a contact’s key from somewhere else', () => {
   });
 });
 
+describe('switching the item that stays', () => {
+  const SPACE = 'space:00000000-0000-4000-8000-0000000000bb';
+  const extra = { notes: 'my note', folder: 'Private' };
+  const mine = (updatedAt: number) =>
+    login('Bank', 'alice', 'my-own-pass', ['bank.example'], { updatedAt, ...extra });
+
+  it('brings back what only one copy has after its blank copy stayed', () => {
+    const team = login('Bank', 'alice', '', ['bank.example'], { updatedAt: 2 }, { owner: SPACE });
+    const own = mine(1);
+    const items = [team, own];
+    const start = defaultPicks(items);
+    expect(start.keepId).toBe(team.id);
+    const there = keepInVault(items, start, placeOf(own));
+    expect(there).toMatchObject({ keepId: own.id, passwordFrom: own.id, folderFrom: own.id, notesFrom: own.id });
+    expect(planMerge(items, there, NOW)?.fields).toMatchObject({ password: 'my-own-pass', note: 'my note', folder: 'Private' });
+    const back = keepInVault(items, there, placeOf(team));
+    expect(back).toMatchObject({ passwordFrom: team.id, folderFrom: team.id, notesFrom: team.id });
+    expect(keepInVault(items, back, placeOf(own))).toMatchObject({ passwordFrom: own.id, notesFrom: own.id });
+  });
+
+  it('never leaves another’s password, note or folder on the person’s item', () => {
+    const own = mine(2);
+    const team = login('Bank', 'alice', 'theirs', ['bank.example'], { updatedAt: 1, notes: 'their note', folder: 'Team' }, { owner: SPACE });
+    const items = [own, team];
+    const there = keepInVault(items, defaultPicks(items), placeOf(team));
+    expect(there).toMatchObject({ passwordFrom: team.id, folderFrom: team.id, notesFrom: team.id });
+    const back = keepInVault(items, there, placeOf(own));
+    expect(back).toMatchObject({ passwordFrom: own.id, folderFrom: own.id, notesFrom: own.id });
+    expect(planMerge(items, back, NOW)?.fields).toMatchObject({ password: 'my-own-pass', note: 'my note', folder: 'Private' });
+  });
+
+  it('keeps what the person picked by hand wherever the kept item takes it', () => {
+    const own = mine(2);
+    const team = login('Bank', 'alice', 'theirs', ['bank.example'], { updatedAt: 1 }, { owner: SPACE });
+    const items = [own, team];
+    const picked = pickFrom(defaultPicks(items), 'passwordFrom', team.id);
+    const there = keepInVault(items, picked, placeOf(team));
+    expect(keepInVault(items, there, placeOf(own)).passwordFrom).toBe(team.id);
+    // A personal pick is not carried into the space's item.
+    const personal = pickFrom(picked, 'passwordFrom', own.id);
+    expect(keepInVault(items, personal, placeOf(team)).passwordFrom).toBe(team.id);
+  });
+});

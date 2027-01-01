@@ -30,6 +30,7 @@ import {
   giversOf,
   joins,
   keeping,
+  pickFrom,
   hasUnionMembers,
   passkeyId,
   passkeysOf,
@@ -130,13 +131,9 @@ export function MergeView({
         setPicks(namePicksItem ? keeping(items, { ...picks, nameFrom: id }, id) : { ...picks, nameFrom: id });
         break;
       case 'passwordFrom':
-        setPicks({ ...picks, passwordFrom: id });
-        break;
       case 'folderFrom':
-        setPicks({ ...picks, folderFrom: id });
-        break;
       case 'notesFrom':
-        setPicks({ ...picks, notesFrom: id });
+        setPicks(pickFrom(picks, field, id));
         break;
     }
   };
