@@ -575,11 +575,24 @@ async fn refuse_reserved_ids(
 ) -> Result<(), StoreError> {
     let wanted: BTreeMap<Uuid, Owner> = drafts
         .iter()
-        .filter(|draft| draft.expected.is_none() && draft.id.0.get_version_num() == 8)
+        .filter(|draft| draft.expected.is_none())
         .map(|draft| (draft.id.0, draft.owner))
         .collect();
+    match reserved_for_another(txn, wanted).await? {
+        Some(item) => Err(StoreError::ItemTaken { item }),
+        None => Ok(()),
+    }
+}
+
+/// The first of `wanted`, an id and who would hold a new item there, that is the settings item id of
+/// another account of this server.
+pub(super) async fn reserved_for_another(
+    txn: &DatabaseTransaction,
+    mut wanted: BTreeMap<Uuid, Owner>,
+) -> Result<Option<ItemId>, StoreError> {
+    wanted.retain(|id, _| id.get_version_num() == 8);
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let accounts: Vec<Uuid> = users::Entity::find()
         .select_only()
@@ -593,10 +606,10 @@ async fn refuse_reserved_ids(
         if let Some(owner) = wanted.get(&id)
             && *owner != Owner::User(UserId(account))
         {
-            return Err(StoreError::ItemTaken { item: ItemId(id) });
+            return Ok(Some(ItemId(id)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The body of a write transaction.

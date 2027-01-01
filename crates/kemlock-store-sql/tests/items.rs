@@ -7,10 +7,11 @@
 mod common;
 
 use common::{
-    MADE_AT, draft, external, file, memory, put, put_err, tombstone, unique_email, user, user_owner,
+    MADE_AT, draft, external, file, memory, put, put_err, settings_id, tombstone, unique_email,
+    user, user_owner,
 };
 use kemlock_app::ports::{ItemStore, ServerInfo, StoreError, UserRepo};
-use kemlock_domain::{Hlc, ItemId, Owner, Revision, UserId, VersionVector};
+use kemlock_domain::{Hlc, ItemId, Owner, Revision, VersionVector};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
 use time::Duration;
@@ -712,17 +713,6 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
         .await
         .expect("changes_since_each");
     assert_eq!((each.items.len(), each.more), (3, true));
-}
-
-/// The id of `user`'s report settings item, as clients compute it.
-fn settings_id(user: UserId) -> ItemId {
-    let digest =
-        kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{}", user.0).as_bytes());
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    ItemId(uuid::Uuid::from_bytes(bytes))
 }
 
 /// No one but the account stores the item at the id its report settings take.
