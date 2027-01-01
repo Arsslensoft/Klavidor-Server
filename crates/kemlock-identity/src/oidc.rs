@@ -43,6 +43,14 @@ pub const DEFAULT_REFRESH_FLOOR: Duration = Duration::from_secs(60);
 /// How long a request to the provider may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The largest answer read from a provider: discovery documents, key sets and token answers are
+/// a few kilobytes.
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+/// How long a failed discovery is answered from memory, so that a provider that is down is asked
+/// once in a while and not by every request.
+const FAILURE_MEMORY: Duration = Duration::from_secs(15);
+
 /// How long a DNS lookup for an OIDC endpoint may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -382,8 +390,31 @@ impl<'c> AsyncHttpClient<'c> for SafeHttpClient {
         Box::pin(async move {
             let url = request.uri().to_string();
             validate_outbound_url(&url, self.allow_private).map_err(SafeHttpError::Refused)?;
-            AsyncHttpClient::call(&self.inner, request)
-                .await
+            let failed = |e: reqwest::Error| SafeHttpError::Request(Box::new(e));
+            let request = reqwest::Request::try_from(request).map_err(failed)?;
+            let mut response = self.inner.execute(request).await.map_err(failed)?;
+            let too_large = || {
+                SafeHttpError::Refused("the provider's answer is larger than 1 MiB".to_owned())
+            };
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_RESPONSE as u64)
+            {
+                return Err(too_large());
+            }
+            let mut answer = openidconnect::http::Response::builder().status(response.status());
+            for (name, value) in response.headers() {
+                answer = answer.header(name, value);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(failed)? {
+                if body.len() + chunk.len() > MAX_RESPONSE {
+                    return Err(too_large());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            answer
+                .body(body)
                 .map_err(|e| SafeHttpError::Request(Box::new(e)))
         })
     }
@@ -405,11 +436,16 @@ struct Cached {
     metadata: Arc<CoreProviderMetadata>,
 }
 
+/// The turn to discover one issuer, holding its last failure: when, and what it said.
+type Discovery = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
 /// An OpenID Connect relying party. Cheap to share; clone the `Arc` it lives in.
 pub struct OidcClient {
     http: SafeHttpClient,
     cache: Mutex<HashMap<String, Cached>>,
     ttl: Duration,
+    /// One discovery per issuer at a time. Issuers come from the settings, so there are few.
+    discoveries: Mutex<HashMap<String, Discovery>>,
     /// When each issuer's keys were last fetched again because a logout token didn't verify.
     forced: Mutex<HashMap<String, Instant>>,
     /// The least time between two such fetches for one issuer.
@@ -475,6 +511,7 @@ impl OidcClient {
             },
             cache: Mutex::new(HashMap::new()),
             ttl: DEFAULT_CACHE_TTL,
+            discoveries: Mutex::new(HashMap::new()),
             forced: Mutex::new(HashMap::new()),
             refresh_floor: DEFAULT_REFRESH_FLOOR,
         })
@@ -509,9 +546,15 @@ impl OidcClient {
     }
 
     fn cached(&self, issuer: &str) -> Option<Arc<CoreProviderMetadata>> {
+        self.cached_at(issuer).map(|(metadata, _)| metadata)
+    }
+
+    /// [`OidcClient::cached`] with when it was fetched.
+    fn cached_at(&self, issuer: &str) -> Option<(Arc<CoreProviderMetadata>, Instant)> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(issuer)?;
-        (entry.fetched.elapsed() < self.ttl).then(|| Arc::clone(&entry.metadata))
+        (entry.fetched.elapsed() < self.ttl)
+            .then(|| (Arc::clone(&entry.metadata), entry.fetched))
     }
 
     /// The provider's metadata and keys: from the cache, or discovered. `fresh` skips the cache.
@@ -524,11 +567,37 @@ impl OidcClient {
         if !fresh && let Some(metadata) = self.cached(issuer) {
             return Ok((metadata, false));
         }
+        let asked = Instant::now();
+        let turn = self
+            .discoveries
+            .lock()
+            .map_err(|_| SsoError::Provider("discovery state is unusable".to_owned()))?
+            .entry(issuer.to_owned())
+            .or_default()
+            .clone();
+        let mut failed = turn.lock().await;
+        // Whoever had the turn may have done the fetch while this one waited for it.
+        if let Some((metadata, fetched)) = self.cached_at(issuer)
+            && (!fresh || fetched >= asked)
+        {
+            return Ok((metadata, fetched >= asked));
+        }
+        if let Some((at, why)) = &*failed
+            && at.elapsed() < FAILURE_MEMORY
+        {
+            return Err(SsoError::Provider(why.clone()));
+        }
         let issuer_url = IssuerUrl::new(issuer.to_owned())
             .map_err(|e| SsoError::Provider(format!("the issuer URL is invalid: {e}")))?;
-        let metadata = CoreProviderMetadata::discover_async(issuer_url, &self.http)
-            .await
-            .map_err(|e| SsoError::Provider(format!("discovery failed: {}", describe(&e))))?;
+        let metadata = match CoreProviderMetadata::discover_async(issuer_url, &self.http).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let why = format!("discovery failed: {}", describe(&error));
+                *failed = Some((Instant::now(), why.clone()));
+                return Err(SsoError::Provider(why));
+            }
+        };
+        *failed = None;
         let metadata = Arc::new(metadata);
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
@@ -641,6 +710,9 @@ impl OidcProvider for OidcClient {
         client: &ClientConfig,
         token: &str,
     ) -> Result<LogoutClaims, SsoError> {
+        // Anyone can post a token here: one that isn't even meant for this client costs the
+        // provider nothing.
+        logout::check_addressed(token, &client.issuer, &client.client_id)?;
         let (metadata, fetched_now) = self.metadata(&client.issuer, false).await?;
         let mut payload = logout::verify_signature(token, metadata.jwks());
         let mut issuer = metadata.issuer().to_string();
@@ -666,6 +738,36 @@ impl OidcProvider for OidcClient {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// A server on this machine that answers one request with `size` bytes.
+    fn answers(size: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let url = format!("http://{}/", listener.local_addr().expect("an address"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            // No length: the answer ends when the connection does.
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![b'a'; size]);
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_not_read_into_memory() {
+        let client = OidcClient::allowing_private(true).expect("builds");
+        let get = |url: String| {
+            openidconnect::http::Request::get(url)
+                .body(Vec::new())
+                .expect("a request")
+        };
+        let small = AsyncHttpClient::call(&client.http, get(answers(64))).await;
+        assert_eq!(small.expect("read").body().len(), 64);
+        let large = AsyncHttpClient::call(&client.http, get(answers(MAX_RESPONSE + 1))).await;
+        assert!(matches!(large, Err(SafeHttpError::Refused(_))));
+    }
 
     fn ip(s: &str) -> IpAddr {
         IpAddr::from_str(s).expect("valid IP")
