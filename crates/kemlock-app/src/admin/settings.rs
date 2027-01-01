@@ -1094,8 +1094,22 @@ impl<R: SettingsRepo, S: SecretSeal, E: EnvSettings> Settings<R, S, E> {
         // A link can't be mailed without a mail server, and an account held back for one that never
         // comes can't be used: turning the setting on needs the SMTP settings the server needs to
         // make a mail server, saved with it or already set (a host and a sender, and a user name
-        // with its password or neither).
-        if verifies {
+        // with its password or neither). So does changing them while new accounts are verified:
+        // a save must not leave mail that can't send the link.
+        let mut mail_in_use = false;
+        if changes
+            .keys()
+            .any(|key| definition(key).is_some_and(|d| d.group == "smtp"))
+        {
+            mail_in_use = is_true(&self.after(changes, "signups_verify").await?)
+                && !self
+                    .get("smtp_host")
+                    .await?
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty();
+        }
+        if verifies || mail_in_use {
             self.check_mail_is_set_up(changes).await?;
         }
         // With no address the switch would be saved and nothing would happen.

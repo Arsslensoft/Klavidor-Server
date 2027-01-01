@@ -1040,8 +1040,13 @@ where
 
     /// The settings as the console shows them. `KEMLOCK_SIGNUPS_VERIFY=true` in the environment does
     /// nothing while no mail server is set up (the server logs it and holds nobody back), so it is
-    /// shown as off: the value in effect, not the one asked for.
+    /// shown as off: the value in effect, not the one asked for. Settings that name a mail server
+    /// and can't send still hold new accounts.
     fn setting_dtos(&self, views: &[kemlock_app::admin::SettingView]) -> Vec<SettingDto> {
+        let no_mail_server = !views.iter().any(|view| {
+            view.definition.key == "smtp_host"
+                && view.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        });
         views
             .iter()
             .map(|view| {
@@ -1049,6 +1054,7 @@ where
                 if view.definition.key == "signups_verify"
                     && dto.value.as_deref() == Some("true")
                     && !self.rt.mail.configured()
+                    && no_mail_server
                 {
                     dto.value = Some("false".to_owned());
                 }

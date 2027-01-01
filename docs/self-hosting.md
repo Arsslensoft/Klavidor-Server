@@ -290,7 +290,7 @@ the Klavidor API answers `email-not-confirmed` (403), and single sign-on does no
 email. The link opens a page with a Confirm button (a mail scanner that fetches the link spends nothing; the button posts the token); it works once and runs out in 24 hours; `POST /kem/v1/accounts/confirm-email/resend`
 (the sign-in screen's "send it again") mails a new one, at most one in five minutes. An account made
 from an invitation (its token was mailed to the address) or as the first admin is not held, and
-accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and mail works: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. The Klavidor API's
+accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and a mail server is named: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. Other mistakes in the mail settings, such as a missing sender or a password that no longer opens, release nobody: new accounts are held, and the log says so, until mail works. The console refuses a save that would leave the mail settings unable to send while the setting is on. The Klavidor API's
 `register/finish` answer then carries `"emailConfirmationRequired": true`; with the setting off it
 is the answer it always was.
 

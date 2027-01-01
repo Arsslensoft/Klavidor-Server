@@ -2072,6 +2072,27 @@ async fn verifying_new_accounts_can_only_be_turned_on_where_mail_can_be_sent() {
         rig.admin.saved_setting("setting.signups_verify").as_deref(),
         Some("true")
     );
+    // While it is on, a save can't leave mail that wouldn't send the link.
+    for changes in [
+        json!({"smtp_from": null}),
+        json!({"smtp_host": null}),
+        json!({"smtp_username": "vault"}),
+    ] {
+        let refused = root
+            .write(
+                "PUT",
+                "/admin/v1/settings",
+                Some(json!({"changes": changes})),
+                &token,
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refused.json()
+        );
+    }
     let off = root
         .write(
             "PUT",
