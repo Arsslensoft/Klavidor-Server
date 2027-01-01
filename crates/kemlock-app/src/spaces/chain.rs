@@ -539,6 +539,19 @@ pub fn replay_records(
     space: SpaceId,
     records: &[StoredRecord],
 ) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    replay_from(space, State::empty(), records)
+}
+
+/// [`replay_records`] from a state already reached: `records` are the ones that follow it, and with
+/// none there is nothing to answer.
+pub fn replay_from(
+    space: SpaceId,
+    mut state: State,
+    records: &[StoredRecord],
+) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
     let Some(last) = records.last() else {
         return Ok(None);
     };
@@ -548,7 +561,6 @@ pub fn replay_records(
         epoch: last.epoch,
     };
     let bytes = *space.as_bytes();
-    let mut state = State::empty();
     for row in records {
         state = state
             .apply_stored(&bytes, &row.signed())
