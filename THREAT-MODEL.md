@@ -87,7 +87,7 @@ Does not ship: `crates/kemlock-loadgen`, `perf/`, `test-vectors/`, `web/e2e/`, `
   - I7 Space item and collection mutations authorize the caller's confirmed membership and collection edit/manage rights before modifying state. Enforced: `crates/kemlock-app/src/spaces/access.rs` `load_and_authorize`, `authorize_write`.
   - I8 Space-chain appends cap bodies at 8 MiB (32 MiB only when the authenticated caller has a marked collection key to replace) and enforce minimum transfer rate (`BODY_RATE`) and chunk timeout (`CHUNK_WAIT`). Enforced: `crates/kemlock-api-kem/src/routes/space_chain.rs` `read_chain_body`, `may_send_large`.
   - I9 Uploaded attachments and `KMA1` Send files stream chunk-by-chunk through exact `KMA1` magic/header/chunk-length verification without buffering the whole file in memory. Enforced: `crates/kemlock-blob/src/kma1.rs` `StreamCheck::push`, `StreamCheck::finish`, `crates/kemlock-blob/src/store.rs` `ObjectUpload`.
-  - I10 Public Send access routes rate-limit password proofs per Send and per source IP, and enforce `max_access` limits across federated views. Enforced: `crates/kemlock-api-kem/src/routes/sends.rs` `handle_access`, `count_try`, `refuse_if_limited_elsewhere`.
+  - I10 Public Send access routes rate-limit password proofs per source IP and per Send and source IP, with a flat ceiling per Send so that one source cannot lock others out, and enforce `max_access` limits across federated views. Enforced: `crates/kemlock-api-kem/src/routes/sends.rs` `handle_access`, `count_try`, `refuse_if_limited_elsewhere`.
 - sinks: SQLite/PostgreSQL/MySQL item/space/Send writes, local/S3 blob storage writes and deletes, WebSocket live nudges.
 
 ### S3 Admin Console & Federation Admin API

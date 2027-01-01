@@ -13,8 +13,9 @@
 //! The public routes take no account. `POST /send-access/{accessId}` opens a Send and answers with
 //! ciphertext only (plus the dates and, unless hidden, the sender's email); `POST
 //! /send-access/{accessId}/file` streams a file Send's bytes. The body may carry `{"password":
-//! "<proof>"}`, the value the client derived from the password, in base64url. Wrong proofs are
-//! counted, 10 a minute per Send, then doubling delays. A Send that is off, expired, deleted, out of
+//! "<proof>"}`, the value the client derived from the password, in base64url. Proofs are counted,
+//! 10 a minute per Send and client address, then doubling delays, and 100 a minute per Send from
+//! all addresses together, until the minute ends. A Send that is off, expired, deleted, out of
 //! views or still waiting for its file is a plain 404.
 //!
 //! The key to a Send is in the link's fragment and never reaches any of these routes. Binary values
@@ -480,8 +481,12 @@ struct SendsInner<S, P, K, R, B, Q> {
     blobs: B,
     policies: Q,
     config: SendsConfig,
-    /// Password tries: 10 a minute per Send, then doubling delays (design, "Rate limits").
+    /// Password tries: 10 a minute per Send and client address, then doubling delays (design,
+    /// "Rate limits"). Per address, so that one who has the link but not the password can't lock
+    /// out the people who have both.
     password_limit: Limiter,
+    /// Password tries per Send, from every address: a flat ceiling on guessing spread over many.
+    send_ceiling: Limiter,
     /// Password proofs per client address: 30 a minute, then doubling delays, whatever the ids.
     source_limit: Limiter,
 }
@@ -502,8 +507,11 @@ impl<S, P, K, R, B, Q> std::fmt::Debug for SendsApi<S, P, K, R, B, Q> {
     }
 }
 
-/// Wrong tries allowed per Send per minute.
+/// Wrong tries one client address may make at one Send a minute.
 const PASSWORD_TRIES_PER_MINUTE: u32 = 10;
+
+/// Password tries all addresses together may make at one Send a minute.
+const PASSWORD_TRIES_PER_SEND_PER_MINUTE: u32 = 100;
 
 /// Password proofs one client address may send a minute, to any Sends.
 const PROOFS_PER_ADDRESS_PER_MINUTE: u32 = 30;
@@ -517,6 +525,7 @@ impl<S, P, K, R, B, Q> SendsApi<S, P, K, R, B, Q> {
             policies,
             config,
             password_limit: Limiter::new(PASSWORD_TRIES_PER_MINUTE, 60),
+            send_ceiling: Limiter::new(PASSWORD_TRIES_PER_SEND_PER_MINUTE, 60),
             source_limit: Limiter::new(PROOFS_PER_ADDRESS_PER_MINUTE, 60),
         }))
     }
@@ -774,10 +783,12 @@ where
     /// Counts one password try against the Send, when the request carries a proof: a 429 when it
     /// is over. A request without a proof reveals nothing and costs nothing, so it isn't counted.
     ///
-    /// Two counts. Each address (a /56 for IPv6) takes only so many proofs a minute, whatever
-    /// the ids. Then the Send itself counts the tries, keyed by its id, and only once the id
-    /// parses and names an open Send that has a password: a flood of made-up ids can't push the
-    /// counter of a real Send out of the limiter, because made-up ids are never counted there.
+    /// Three counts. Each address (a /56 for IPv6) takes only so many proofs a minute, whatever
+    /// the ids. Then the Send counts the tries of that address, and those of all addresses
+    /// together, only once the id parses and names an open Send that has a password: a flood of
+    /// made-up ids can't push the counters of a real Send out of the limiters, because made-up ids
+    /// are never counted there. Only the first of the two grows into a long wait, so the tries of
+    /// one address never keep another one out.
     async fn count_try(
         &self,
         access_id: &str,
@@ -806,14 +817,22 @@ where
         }
         self.0
             .password_limit
-            .check(&format!("send:{id}"), now)
+            .check(&format!("send:{id}:{}", ip_key(ip)), now)
+            .map_err(rate_limited)?;
+        self.0
+            .send_ceiling
+            .flat(&format!("send:{id}"), now)
             .map_err(rate_limited)
     }
 
-    /// Forgets the Send's wrong tries, after a right password.
-    fn clear_tries(&self, access_id: &str) {
+    /// Forgets the wrong tries of this address at the Send, and the Send's count of all of them,
+    /// after a right password.
+    fn clear_tries(&self, access_id: &str, ip: IpAddr) {
         if let Some(id) = parse_access_id(access_id) {
-            self.0.password_limit.clear(&format!("send:{id}"));
+            self.0
+                .password_limit
+                .clear(&format!("send:{id}:{}", ip_key(ip)));
+            self.0.send_ceiling.clear(&format!("send:{id}"));
         }
     }
 
@@ -1105,7 +1124,7 @@ where
             .await
             .map_err(|e| sends.problem(e))?;
         if proof.is_some() {
-            sends.clear_tries(&access_id);
+            sends.clear_tries(&access_id, ip);
         }
         let dto = AccessDto {
             id: access_id,
@@ -1142,7 +1161,7 @@ where
             .await
             .map_err(|e| sends.problem(e))?;
         if proof.is_some() {
-            sends.clear_tries(&access_id);
+            sends.clear_tries(&access_id, ip);
         }
         let size = downloaded.read.size;
         let mut response = Response::new(HttpBody::from_stream(downloaded.read.body));

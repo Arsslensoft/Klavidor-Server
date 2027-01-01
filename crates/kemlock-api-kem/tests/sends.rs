@@ -914,6 +914,28 @@ async fn an_update_cannot_grow_a_send_past_the_total_limit_or_on_a_full_disk() {
     rig.app.api.live.set_storage_low(false);
 }
 
+#[tokio::test]
+async fn one_addresses_wrong_passwords_do_not_lock_another_out() {
+    let rig = Rig::signed_in().await;
+    let guarded = rig
+        .make(rig.note_body(json!({"password": b64(&PROOF)})))
+        .await;
+    let access = guarded["accessId"].as_str().expect("an access id");
+    let mut guesser = rig.recipient();
+    guesser.peer = Some(std::net::SocketAddr::from(([203, 0, 113, 7], 40_000)));
+    for _ in 0..10 {
+        let wrong = open(&guesser, access, Some(b"guess")).await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let limited = open(&guesser, access, Some(b"guess")).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let mut reader = rig.recipient();
+    reader.peer = Some(std::net::SocketAddr::from(([198, 51, 100, 9], 40_000)));
+    let opened = open(&reader, access, Some(&PROOF)).await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json());
+}
+
 // ---- file Sends ----
 
 #[tokio::test]
