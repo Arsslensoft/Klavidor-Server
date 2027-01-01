@@ -1917,18 +1917,18 @@ impl<S: FedStore> Replica<S> {
                     sync.refused += 1;
                     continue;
                 }
+                let chain = matches!(vault, Owner::Space(_)) && publish::is_chain_record(&record);
                 if status == HomeStatus::Applied
                     && room
+                    && !chain
                     && (plan.applied >= MAX_HOME_RECORDS_PER_VAULT
                         || plan.per_signer.get(&signer).copied().unwrap_or(0)
                             >= self.home_record_cap)
                 {
                     tracing::warn!(%peer, "the vault holds as many home records as it may");
-                    return Err(FedError::Refused(
-                        "the vault holds as many home records as it may",
-                    ));
+                    sync.held_back = true;
+                    return Ok(());
                 }
-                let chain = publish::is_chain_record(&record);
                 let held_bytes = if chain {
                     plan.chain_bytes_per_signer
                         .get(&signer)
@@ -2001,15 +2001,20 @@ impl<S: FedStore> Replica<S> {
                     }
                     match status {
                         HomeStatus::Applied => {
-                            if room {
+                            if room && !chain {
                                 plan.applied += 1;
                                 *plan.per_signer.entry(signer).or_insert(0) += 1;
                             }
                             if let Some(key) = entity {
                                 plan.heads.insert(key, index);
                             }
-                            self.apply_home_record(&stored.record).await;
-                            sync.applied += 1;
+                            let kept = self.apply_home_record(&stored.record).await;
+                            if chain && !kept {
+                                self.store.delete_home_records(vault, &[index]).await?;
+                                sync.refused += 1;
+                            } else {
+                                sync.applied += 1;
+                            }
                         }
                         HomeStatus::Quarantined => sync.quarantined += 1,
                     }
@@ -3446,12 +3451,12 @@ mod tests {
             remote: &a,
             caller: b.server_id(),
         };
-        // The third is refused out loud, as a failed visit, and not dropped without a word.
-        let error = b
+        // The third waits. The visit goes on, so items and files are not stopped with it.
+        let sync = b
             .pull_home_records(&mut channel, a_id, vault)
             .await
-            .expect_err("the vault is full");
-        assert!(matches!(error, FedError::Refused(_)), "{error:?}");
+            .expect("the visit goes on");
+        assert!(sync.held_back);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
         assert_eq!(
             b.store
@@ -3593,7 +3598,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_chain_payload_is_taken_after_the_first() {
-        let (a, b, _, vault) = stale_world().await;
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
         let a_id = a.server_id();
         let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
         let b = b.with_home_byte_cap(size * 2);
@@ -3647,6 +3659,80 @@ mod tests {
         assert!(!sync.held_back);
         assert_eq!(sync.applied, 2 + 2 + 2);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 6);
+    }
+
+    #[tokio::test]
+    async fn a_parseable_chain_payload_on_a_personal_vault_counts_against_the_ordinary_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 1, 100 * 1024),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn chain_records_pass_the_per_signer_count() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let b = b.with_home_record_cap(1);
+        keep(
+            &a,
+            &a.identity(),
+            &of_entity(vault, a_id, 1, 1, 0),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 2, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
     }
 
     #[tokio::test]

@@ -218,17 +218,22 @@ impl<S: FedStore> Replica<S> {
 
     /// Applies a chain home record this server stored as applied: the replica keeps the record and
     /// what it committed, in order. A payload that doesn't parse is logged and left.
-    pub(crate) async fn apply_chain_home_record(&self, vault: Owner, payload: &[u8]) {
+    pub(crate) async fn apply_chain_home_record(&self, vault: Owner, payload: &[u8]) -> bool {
         let Owner::Space(space) = vault else {
-            return;
+            return false;
         };
         match ChainWire::from_payload(payload) {
-            Ok(wire) => {
-                if let Err(e) = self.store.apply_chain_record(space, &wire).await {
+            Ok(wire) => match self.store.apply_chain_record(space, &wire).await {
+                Ok(()) => true,
+                Err(e) => {
                     tracing::warn!(error = %e, seq = wire.seq, "a chain record could not be kept");
+                    false
                 }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "a chain record is not valid");
+                false
             }
-            Err(e) => tracing::warn!(error = %e, "a chain record is not valid"),
         }
     }
 }

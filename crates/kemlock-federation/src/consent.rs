@@ -529,11 +529,11 @@ impl<S: FedStore> Replica<S> {
 
     /// Applies a home record this server stored as applied. A kind this server doesn't know is
     /// kept (for relaying) and otherwise ignored.
-    pub(crate) async fn apply_home_record(&self, record: &HomeRecord) {
+    pub(crate) async fn apply_home_record(&self, record: &HomeRecord) -> bool {
         let whole;
         let record = if record.kind == crate::parts::KIND {
             let Some(joined) = self.joined_record(record).await else {
-                return;
+                return true;
             };
             whole = joined;
             &whole
@@ -541,28 +541,29 @@ impl<S: FedStore> Replica<S> {
             record
         };
         if crate::chain::is_chain_kind(&record.kind) {
-            self.apply_chain_home_record(record.vault, &record.payload)
+            return self
+                .apply_chain_home_record(record.vault, &record.payload)
                 .await;
-            return;
         }
         if crate::spaces::is_space_kind(&record.kind) {
             self.apply_space_home_record(record.vault, &record.kind, &record.payload)
                 .await;
-            return;
+            return true;
         }
         if record.kind == crate::signedflag::KIND {
             self.apply_signed_writes_record(record).await;
-            return;
+            return true;
         }
         if record.kind == members::SIGNED_OUT_KIND {
             self.apply_signed_out_record(record).await;
-            return;
+            return true;
         }
         if record.kind != members::KIND && record.kind != members::HEIR_KIND {
             tracing::debug!(kind = %record.kind, "a home record of a kind this server doesn't apply");
-            return;
+            return true;
         }
         self.apply_member_record(record).await;
+        true
     }
 
     /// Whether `user` belongs to `vault` as this server knows it: the owner of a personal vault,
