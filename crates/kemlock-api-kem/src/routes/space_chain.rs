@@ -701,34 +701,43 @@ fn chain_bytes(request: &AppendRequest) -> u64 {
 }
 
 /// Whether every record of a request only takes access away, or replaces keys that wait to be
-/// replaced. Such a request is never refused for want of room.
+/// replaced or that the same request takes from someone. Such a request is never refused for want
+/// of room. A record the chain's rules then refuse stores nothing, so its word is enough here.
 fn offboards(request: &AppendRequest, state: Option<&ChainState>) -> bool {
     let bodies: Vec<_> = request
         .records
         .iter()
         .map(|record| Record::parse(&record.entry).map(|record| record.body))
         .collect();
-    let removes = |body: &RecordBody| match body {
-        RecordBody::Remove { .. }
-        | RecordBody::Ungrant { .. }
-        | RecordBody::GroupDelete { .. }
-        | RecordBody::CollectionDelete { .. } => true,
-        RecordBody::GroupMembers { add, .. } => add.is_empty(),
-        _ => false,
-    };
-    let removing = bodies.iter().any(|body| body.as_ref().is_ok_and(removes));
+    // The keys the request's removals take from someone: the rules hold each list to exactly
+    // those.
+    let lost: Vec<KeyRef> = bodies
+        .iter()
+        .flat_map(|body| match body {
+            Ok(
+                RecordBody::Remove { replace, .. }
+                | RecordBody::Ungrant { replace, .. }
+                | RecordBody::GroupMembers { replace, .. }
+                | RecordBody::GroupDelete { replace, .. },
+            ) => replace.as_slice(),
+            _ => &[],
+        })
+        .copied()
+        .collect();
     bodies.iter().all(|body| {
         body.as_ref().is_ok_and(|body| match body {
-            RecordBody::RecoveryKeyClear | RecordBody::Fence { .. } => true,
-            RecordBody::Keys { rotate, .. } => {
-                removing
-                    || state.is_some_and(|state| {
-                        rotate
-                            .iter()
-                            .all(|commitment| state.key_marked(&commitment.key))
-                    })
-            }
-            other => removes(other),
+            RecordBody::Remove { .. }
+            | RecordBody::Ungrant { .. }
+            | RecordBody::GroupDelete { .. }
+            | RecordBody::CollectionDelete { .. }
+            | RecordBody::RecoveryKeyClear
+            | RecordBody::Fence { .. } => true,
+            RecordBody::GroupMembers { add, remove, .. } => add.is_empty() && !remove.is_empty(),
+            RecordBody::Keys { rotate, .. } => rotate.iter().all(|commitment| {
+                lost.contains(&commitment.key)
+                    || state.is_some_and(|state| state.key_marked(&commitment.key))
+            }),
+            _ => false,
         })
     })
 }
