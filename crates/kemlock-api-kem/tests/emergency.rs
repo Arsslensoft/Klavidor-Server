@@ -52,10 +52,24 @@ async fn scene() -> Scene {
     scene_on(App::new(true)).await
 }
 
+/// The grantor's phone: the apps may still confirm a contact without a proof.
+fn phone() -> Value {
+    json!({"name": "Phone", "kind": "kemlock-android"})
+}
+
+/// Registers the grantor and signs in from the phone.
+async fn register_grantor(sam: &Client) -> Session {
+    let (made, _) = register(sam, GRANTOR, None).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let signed = sign_in_reply(sam, GRANTOR, phone()).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    Session::from_tokens(&signed.json()["tokens"])
+}
+
 async fn scene_on(app: App) -> Scene {
     let sam = app.client();
     let kim = app.client();
-    let sam_session = register_and_sign_in(&sam, GRANTOR).await;
+    let sam_session = register_grantor(&sam).await;
     let kim_session = register_and_sign_in(&kim, CONTACT).await;
     Scene {
         app,
@@ -99,7 +113,7 @@ impl Scene {
 
     /// Signs both accounts in again, after the clock moved past their access tokens.
     async fn relogin(&mut self) {
-        let sam = sign_in_reply(&self.sam, GRANTOR, test_device()).await;
+        let sam = sign_in_reply(&self.sam, GRANTOR, phone()).await;
         self.sam_session = Session::from_tokens(&sam.json()["tokens"]);
         let kim = sign_in_reply(&self.kim, CONTACT, test_device()).await;
         self.kim_session = Session::from_tokens(&kim.json()["tokens"]);
@@ -770,7 +784,7 @@ async fn scene_with_files() -> Scene {
     ));
     let sam = Client::new(router.clone(), app.clock.clone(), DpopSigner::es256());
     let kim = Client::new(router, app.clock.clone(), DpopSigner::es256());
-    let sam_session = register_and_sign_in(&sam, GRANTOR).await;
+    let sam_session = register_grantor(&sam).await;
     let kim_session = register_and_sign_in(&kim, CONTACT).await;
     Scene {
         app,
@@ -1055,4 +1069,45 @@ async fn a_web_vault_session_alone_cannot_confirm_a_contact() {
         .await;
     assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
     assert_eq!(proved.json()["state"], "confirmed");
+}
+
+#[tokio::test]
+async fn only_the_apps_and_the_extension_may_confirm_a_contact_without_a_proof() {
+    let s = scene().await;
+    let id = s.invite("view", 7).await;
+    let accepted = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/accept"),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+    let confirm = format!("/kem/v1/emergency/grants/{id}/confirm");
+
+    for kind in ["kemlock-cli", "amethystora"] {
+        let other = s.app.client();
+        let signed = sign_in_reply(&other, GRANTOR, json!({"name": "Other", "kind": kind})).await;
+        let session = Session::from_tokens(&signed.json()["tokens"]);
+        let bare = s
+            .call(
+                &other,
+                &session,
+                "POST",
+                &confirm,
+                Some(json!({"sealedKey": sealed_box()})),
+            )
+            .await;
+        assert_eq!(bare.status, StatusCode::FORBIDDEN, "{kind}: {:?}", bare.json());
+        assert_eq!(bare.problem(), "proof-required");
+    }
+
+    // Clients are told that the server takes the proof.
+    let config = s.sam.get("/kem/v1/config").await.json();
+    assert!(
+        config["features"]
+            .as_array()
+            .is_some_and(|f| f.contains(&json!("emergency-proof"))),
+        "{config}"
+    );
 }

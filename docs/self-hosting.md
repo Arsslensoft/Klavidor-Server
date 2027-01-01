@@ -174,7 +174,7 @@ off in their account; a request then looks as it does for an address with no acc
 **Changes that ask again.** Turning the web vault back on for an account, making its first Recovery
 Kit and removing a single sign-on link ask for the same fresh proof. Older apps show these as
 refused: update them, or make the change in a current web vault. Confirming an emergency contact
-asks for it in the web vault; the apps and the extension don't ask yet.
+asks for it too, except in the phone apps and the browser extension, which don't send it yet.
 
 **Single sign-on links.** Each person sees and removes the provider accounts linked to theirs, and
 is told by mail when one is added. Admins can do the same from a person's page. Removing a link

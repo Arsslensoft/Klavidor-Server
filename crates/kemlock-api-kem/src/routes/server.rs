@@ -131,6 +131,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     // The passkey page seals the app's answer under its second secret too.
                     "webauthn-seal-2",
                     "approval-proof",
+                    "emergency-proof",
                     "reload-share",
                     "rotation-2",
                     "client-features",

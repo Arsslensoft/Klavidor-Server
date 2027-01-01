@@ -67,8 +67,9 @@ pub(crate) struct EmergencyConfirmRequest {
     /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
     /// version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
-    /// The fresh proof of the grantor, as an early approval takes it. A web vault session must
-    /// send it; an app or extension that sends none is let through for now.
+    /// The fresh proof of the grantor, as an early approval takes it. A session of the Android or
+    /// iOS app or of the browser extension that sends none is let through for now; any other must
+    /// send it.
     pub(crate) proof: Option<FreshProof>,
 }
 
@@ -353,9 +354,8 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
     }
 
     /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key. The
-    /// contact can come to open the vault from then on, so a web vault session takes a fresh proof
-    /// of the grantor; apps and extensions released before the proof send none and are let
-    /// through.
+    /// contact can come to open the vault from then on, so it takes a fresh proof of the grantor;
+    /// the apps and extension released before the proof send none and are let through.
     pub(crate) async fn handle_emergency_confirm(
         State(api): State<Self>,
         authed: Authed,
@@ -365,11 +365,20 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
         let id = grant_id(&id)?;
         let request: EmergencyConfirmRequest = body.json()?;
         let sealed_key = decode("sealedKey", &request.sealed_key)?;
-        let web = DeviceRepo::get(&api.store, authed.actor.device)
+        // The apps and the extension are let through without a proof until the released ones send
+        // it (`emergency-proof` tells them this server takes it). Every other session needs it.
+        let may_send_none = DeviceRepo::get(&api.store, authed.actor.device)
             .await
             .map_err(AppError::from)?
-            .is_none_or(|device| device.kind == DeviceKind::KemlockWeb);
-        if web || request.proof.is_some() {
+            .is_some_and(|device| {
+                matches!(
+                    device.kind,
+                    DeviceKind::KemlockAndroid
+                        | DeviceKind::KemlockIos
+                        | DeviceKind::KemlockBrowser
+                )
+            });
+        if !may_send_none || request.proof.is_some() {
             guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
             // What can be known to be wrong is said before the proof is spent.
             api.emergency_access()
@@ -624,7 +633,7 @@ fn doc_accept() {}
     request_body = EmergencyConfirmRequest,
     responses(
         (status = 200, description = "Confirmed; the sealed key is stored", body = EmergencyGrantDto),
-        (status = 403, description = "`proof-required`: a web vault session sent no fresh `proof`; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "`proof-required`: no fresh `proof` from a session that must send one; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

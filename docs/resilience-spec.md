@@ -297,7 +297,8 @@ A session token alone, taken from a device or a page, must not be enough to wide
 account:
 
 - Approving a new device, making the first Recovery Kit, turning the web vault or sign-in requests
-  back on, removing a single sign-on link and, in the web vault, confirming an emergency contact each
+  back on, removing a single sign-on link and confirming an emergency contact (not yet asked of the
+  phone apps and the browser extension) each
   take a fresh proof: the password, the second step or a passkey, or for an account with none of
   these a sign-in of the last 10 minutes. A proof that is wrong, expired or used is
   `403 proof-refused`.
