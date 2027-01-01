@@ -3765,7 +3765,8 @@ not the server, not a log, not a referrer.
 
 The client picks the id, as it assigns an item's revision, because the seals below bind it and the
 client seals before the server could name one. The server refuses an id that isn't a version 4 UUID
-and answers 409 for one it already holds.
+and answers 409 for one it already holds or ever held: a link names the id and not its owner, so an
+id is never given to another Send, also after its Send is gone.
 
 ### Keys
 
