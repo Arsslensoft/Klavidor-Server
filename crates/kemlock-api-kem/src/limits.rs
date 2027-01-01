@@ -248,10 +248,11 @@ async fn sizes<S: ItemStore>(
 }
 
 /// Holds items sealed again (a key replacement, a key rotation) to the limits. Each comes as its
-/// id and the length of its new ciphertext and item key together. One written about as long as it
-/// is always passes; what `owner`'s items gain beyond that counts as growth. Signatures are left
-/// out: a new one takes the old one's place and has a fixed length, and giving an item its first
-/// must not stop a key rotation.
+/// id and the length of its new ciphertext and item key together. One written as long as it is
+/// always passes; what `owner`'s items gain counts as growth. A little slack past the normal
+/// growth bound is taken only while usage stays within [`StorageLimits::lets_reseal`]. Signatures
+/// are left out: a new one takes the old one's place and has a fixed length, and giving an item
+/// its first must not stop a key rotation.
 pub(crate) async fn check_resealed<S: ItemStore>(
     store: &S,
     live: &Live,
@@ -269,13 +270,22 @@ pub(crate) async fn check_resealed<S: ItemStore>(
         let excess = stored
             .get(id)
             .filter(|old| old.owner == owner)
-            .map_or(0, |old| {
-                length.saturating_sub(old.sealed.saturating_add(GROWTH_SLACK))
-            });
+            .map_or(0, |old| length.saturating_sub(old.sealed));
         grown.saturating_add(excess)
     });
     let limits = limits_for(live, writer, charged(store, owner).await?);
-    growth_within(store, live, limits, writer, owner, grown).await
+    if grown > GROWTH_SLACK {
+        server_has_room(live)?;
+    }
+    let account = charged(store, owner).await?.unwrap_or(writer);
+    charge_low_disk(live, account, grown, false)?;
+    if grown == 0 || limits.is_unlimited() {
+        return Ok(());
+    }
+    match used(store, owner).await? {
+        Some(used) if !limits.lets_reseal(&used, grown) => Err(storage_full()),
+        _ => Ok(()),
+    }
 }
 
 /// The length of the ciphertext and item key a write gives its item; `None` for a delete.

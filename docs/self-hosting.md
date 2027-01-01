@@ -934,7 +934,9 @@ item, Send, space or file. Everything already stored can still be read, edited a
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
 again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`,
 and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault limit (a tenth of the total
-where there is no vault limit). While the disk is under its floor, an edit may make an item only a
+where there is no vault limit). Sealing items again may go a little past that, up to three times
+the vault limit and the total plus twice the vault limit; sealing them at the same length always
+passes. While the disk is under its floor, an edit may make an item only a
 few hundred bytes longer, and one account may add at most 1 MiB of such growth, signatures and
 change-log rows until the disk has room again. Deleting still works past that.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored

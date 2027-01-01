@@ -202,6 +202,23 @@ impl StorageLimits {
                 total <= limit.saturating_add(self.vault.unwrap_or(limit / 10))
             })
     }
+
+    /// Whether items sealed again may grow by `grown` bytes. Growth within
+    /// [`lets_grow`](Self::lets_grow) always passes. A little more, of the kind a re-seal can
+    /// add, passes only while usage stays within three times the vault limit and the total plus
+    /// twice the vault limit (a fifth of the total where there is no vault limit).
+    pub fn lets_reseal(&self, used: &StorageUse, grown: u64) -> bool {
+        if grown == 0 || self.lets_grow(used, grown) {
+            return true;
+        }
+        let vault = used.vault_bytes.saturating_add(grown);
+        let total = vault.saturating_add(used.file_bytes);
+        self.vault
+            .is_none_or(|limit| vault <= limit.saturating_mul(3))
+            && self.total.is_none_or(|limit| {
+                total <= limit.saturating_add(self.vault.unwrap_or(limit / 10).saturating_mul(2))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +263,24 @@ mod tests {
         };
         assert!(limits.lets_grow(&used, 100));
         assert!(!limits.lets_grow(&used, 101));
+    }
+
+    #[test]
+    fn a_reseal_may_pass_the_growth_bound_only_up_to_the_outer_one() {
+        let limits = StorageLimits {
+            total: Some(1_000),
+            vault: Some(400),
+        };
+        let used = StorageUse {
+            vault_bytes: 800,
+            file_bytes: 100,
+            ..StorageUse::default()
+        };
+        assert!(limits.lets_grow(&used, 0));
+        assert!(!limits.lets_grow(&used, 1));
+        assert!(limits.lets_reseal(&used, 400));
+        assert!(!limits.lets_reseal(&used, 401));
+        assert!(limits.lets_reseal(&used, 0));
     }
 
     #[test]

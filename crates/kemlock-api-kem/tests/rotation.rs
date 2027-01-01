@@ -1466,6 +1466,53 @@ async fn a_staged_item_cannot_grow_past_what_an_edit_could() {
 }
 
 #[tokio::test]
+async fn a_reseal_of_the_same_length_passes_and_one_past_the_outer_bound_does_not() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let id = new_item_id();
+    let item = item_json(&sam.id.0.to_string(), &id, 1);
+    let stored = sam
+        .client
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                access_token: Some(&sam.session.access_token),
+                headers: vec![("if-none-match", "*".to_owned())],
+                body: Some(item),
+                peer: Some(next_peer()),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+    // The item is 124 bytes; twice a vault of 50 is already behind, three times is 150.
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(50),
+        });
+    let staged = |ciphertext: usize| {
+        json!({"rotationId": b64(&[7u8; 16]), "toVersion": 2, "items": [{
+            "id": id,
+            "baseRevision": 1,
+            "ciphertext": b64(&vec![1; ciphertext]),
+            "itemKey": b64(&[2; 60]),
+        }]})
+    };
+    let same = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged(64)))
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{:?}", same.json());
+    let past = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged(94)))
+        .await;
+    assert_eq!(past.problem(), "storage-limit-exceeded");
+}
+
+#[tokio::test]
 async fn what_earlier_requests_staged_counts_against_the_next() {
     let rig = rig();
     let sam = rig.person().await;
