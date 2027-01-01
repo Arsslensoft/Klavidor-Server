@@ -31,12 +31,15 @@ order, each before it costs an outbound call:
 4. `409 email-proof-required` the account's own address, while the server can send mail (the mailer is
    set up at this moment, whatever `KEMLOCK_EMAIL_2FA` says) and the address isn't proven;
 5. `429` with `Retry-After`: the account's 20 a day, or the server's 10 a minute (the lowest Have I Been
-   Pwned tier), and Have I Been Pwned's own 429, passed on with its `Retry-After`.
+   Pwned tier), and Have I Been Pwned's own 429, passed on with its `Retry-After`. The server's 10 a
+   minute is a flat limit: `Retry-After` is the rest of the minute and asking again doesn't lengthen
+   it.
 
 The account's 20 a day are counted in the database (`report_quotas`), so every replica and every
 restart sees them; the server's 10 a minute are counted in the memory of each replica, so a deployment
 of several replicas allows 10 a minute from each. A lookup that Have I Been Pwned couldn't answer
-(`502`) gives the account's try back. Each lookup that is made is in the event log as
+(`502`) gives the account's try back, at most 5 times a day for an account (counted in memory). An
+address it refuses (its `400`) is not given back. Each lookup that is made is in the event log as
 `reports.breach-lookup`, with the account and no address.
 
 An answer that can't be had is `502 breach-lookup-unavailable`. A 404 from the source is `200` with an

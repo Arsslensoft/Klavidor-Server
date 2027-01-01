@@ -390,7 +390,8 @@ where
         return Err(proof_required());
     }
     // The account's day (in the store), then the server's minute (in this replica's memory); a try
-    // that goes nowhere is given back.
+    // that goes nowhere is given back. The server's minute is flat: a refusal waits for the next
+    // minute and never for longer, whoever has been asking.
     spend_daily(
         &runtime.repo,
         user.id,
@@ -399,7 +400,7 @@ where
         ACCOUNT_LOOKUPS_PER_DAY,
     )
     .await?;
-    if let Err(wait) = api.limits.breach_server.check("reports-breach:server", now) {
+    if let Err(wait) = api.limits.breach_server.flat("reports-breach:server", now) {
         refund_daily(&runtime.repo, user.id, DailyCount::BreachLookup, now).await;
         return Err(rate_limited(wait));
     }
@@ -416,9 +417,15 @@ where
     let found = match runtime.lookup.breached_account(key, &email).await {
         Ok(found) => found,
         Err(LookupError::RateLimited { retry_after }) => return Err(rate_limited(retry_after)),
+        // It reached the source, which answered about this address: the try is spent.
+        Err(LookupError::Refused) => return Err(lookup_failed()),
         Err(LookupError::Unavailable) => {
-            // Our key or their outage, not the account's doing: its try is given back.
-            refund_daily(&runtime.repo, user.id, DailyCount::BreachLookup, now).await;
+            // Our key or their outage, not the account's doing: its try is given back. Only so
+            // many a day, so that nothing makes the account's count stop counting.
+            let refunds = format!("reports-breach-refund:{}", user.id);
+            if api.limits.breach_refunds.flat(&refunds, now).is_ok() {
+                refund_daily(&runtime.repo, user.id, DailyCount::BreachLookup, now).await;
+            }
             return Err(lookup_failed());
         }
     };

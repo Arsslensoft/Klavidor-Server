@@ -95,6 +95,8 @@ pub struct Breach {
 pub enum LookupError {
     /// Have I Been Pwned asked for a pause: this many seconds.
     RateLimited { retry_after: u64 },
+    /// It was asked and would not take the address. The same address gets the same answer.
+    Refused,
     /// It couldn't be asked, or answered with something unusable (a refused key, an error, a
     /// timeout, a body too large).
     Unavailable,
