@@ -114,9 +114,19 @@ const MAX_HOME_RECORDS_PER_VAULT: u64 = 200_000;
 /// The most applied home records of one vault that one signer may have made: the bound above, as a
 /// share of it, so a server that was once the home can't take the room of the current one.
 const MAX_HOME_RECORDS_PER_SIGNER: u64 = 100_000;
-/// The most payload bytes of applied home records of one vault that one signer may have made. A
-/// space's whole chain is at most 64 MiB; the rest is its members, keys and boxes.
-const MAX_HOME_BYTES_PER_SIGNER: u64 = 256 << 20;
+/// The most payload bytes of applied home records of one vault that one signer may have made.
+/// Derived from the space limits: the chain's 64 MiB of signed records, one full key change of
+/// boxes (each member, the space key and each collection, 1,661 bytes a box), and the member,
+/// collection and group records beside them.
+const MAX_HOME_BYTES_PER_SIGNER: u64 = kemlock_crypto::space_chain::Limits::CHAIN_BYTES_U64
+    + (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
+        * (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64 + 1)
+        * (kemlock_crypto::space_chain::Limits::BOX_LEN as u64)
+    + (kemlock_crypto::space_chain::Limits::MEMBERS as u64) * 16 * 1024
+    + (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64
+        + kemlock_crypto::space_chain::Limits::GROUPS as u64)
+        * 8
+        * 1024;
 /// The most payload bytes of home records of kinds this server doesn't know that one vault keeps:
 /// they are for a newer server to read, and nothing says what they are.
 const MAX_UNKNOWN_HOME_BYTES: u64 = 16 * 1024 * 1024;
@@ -198,6 +208,9 @@ pub struct HomeSync {
     pub refused: usize,
     /// A record came from a newer epoch than ours: a promotion was missed.
     pub behind: bool,
+    /// A record was left for a later visit because the vault's home records are as large as
+    /// they may be. Items and files of the vault still sync.
+    pub held_back: bool,
 }
 
 /// The answer to a request, and a vault to pull if the request showed the peer has more.
@@ -1623,6 +1636,7 @@ impl<S: FedStore> Replica<S> {
             quarantined: 0,
             refused: 0,
             behind: false,
+            held_back: false,
         };
         let pulled = self
             .pull_home_records_into(channel, peer, vault, &mut sync)
@@ -1839,13 +1853,32 @@ impl<S: FedStore> Replica<S> {
                     ));
                 }
                 let held_bytes = plan.bytes_per_signer.get(&signer).copied().unwrap_or(0);
+                let removal = publish::is_gone(&record.payload);
+                let replaced = if room {
+                    0
+                } else if let Some(key) = &entity {
+                    match plan.heads.get(key).copied() {
+                        Some(index) => self
+                            .store
+                            .home_records(vault, index.saturating_sub(1), 1)
+                            .await?
+                            .into_iter()
+                            .find(|held| held.record.index == index)
+                            .map(|held| held.record.payload.len() as u64)
+                            .unwrap_or(0),
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
+                let net = bytes.saturating_sub(replaced);
                 if status == HomeStatus::Applied
-                    && held_bytes.saturating_add(bytes) > self.home_byte_cap
+                    && !removal
+                    && held_bytes.saturating_add(net) > self.home_byte_cap
                 {
                     tracing::warn!(%peer, "the vault's home records are as large as they may be");
-                    return Err(FedError::Refused(
-                        "the vault's home records are as large as they may be",
-                    ));
+                    sync.held_back = true;
+                    return Ok(());
                 }
                 // Stops here, so the next visit asks for this record and those behind it again.
                 if !self.takes_home_record(peer, bytes) {
@@ -1868,7 +1901,7 @@ impl<S: FedStore> Replica<S> {
                     }
                     if status == HomeStatus::Applied {
                         let held = plan.bytes_per_signer.entry(signer).or_insert(0);
-                        *held = held.saturating_add(bytes);
+                        *held = held.saturating_add(bytes).saturating_sub(replaced);
                     }
                     match status {
                         HomeStatus::Applied => {
@@ -3364,12 +3397,49 @@ mod tests {
             remote: &a,
             caller: b.server_id(),
         };
-        let error = b
+        let sync = b
             .pull_home_records(&mut channel, a_id, vault)
             .await
-            .expect_err("the vault is full");
-        assert!(matches!(error, FedError::Refused(_)), "{error:?}");
+            .expect("the visit goes on");
+        assert!(sync.held_back);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_vault_still_takes_a_removal_and_its_items() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut removal = of_entity(vault, a_id, 3, 1, 0);
+        removal.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[1; 16])),
+            (15, crate::cbor::Value::flag(true)),
+        ])
+        .encode();
+        keep(&a, &a.identity(), &removal, HomeStatus::Applied).await;
+        let item = kemlock_domain::ItemId::random();
+        a.store
+            .put(crate::testing::draft(item, vault, None, 1, 1_000))
+            .expect("an item");
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
+        let pulled = b.pull(&mut channel, a_id, vault).await.expect("items");
+        assert_eq!(pulled.counts.applied, 1);
+        assert!(b.store.get(item).is_some());
     }
 
     #[tokio::test]

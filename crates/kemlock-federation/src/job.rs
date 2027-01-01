@@ -1193,6 +1193,12 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         replica.notes().unshared.remove(&(peer.id, owner));
         run.status.home_applied = sync.applied;
         run.status.home_quarantined = sync.quarantined;
+        if sync.held_back {
+            run.status.note = Some(
+                "this vault's home records are as large as they may be here: later ones wait"
+                    .to_owned(),
+            );
+        }
         if sync.behind {
             // A promotion was missed: nothing more of this vault until its record arrives (the
             // new home announces it when it visits).
