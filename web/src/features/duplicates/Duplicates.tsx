@@ -35,6 +35,7 @@ import {
   keeping,
   hasUnionMembers,
   keepInVault,
+  passwordShared,
   placeOf,
   planMerge,
   resultName,
@@ -217,11 +218,16 @@ function Preview({
               picks.passwordFrom === item.id,
               () => setPicks({ ...picks, passwordFrom: item.id }),
               <>
-                <PasswordMask password={password} />
+                {password === '' ? <span>{t('merge.none')}</span> : <PasswordMask password={password} />}
                 <span className="hint">{t('dup.pick.from', { name: itemName(item) })}</span>
               </>,
             ),
           )}
+          {passwordShared(group.items, picks) ? (
+            <Notice tone="warn">
+              <p>{t('merge.passwordShared')}</p>
+            </Notice>
+          ) : null}
         </fieldset>
       ) : (
         <div className="same">

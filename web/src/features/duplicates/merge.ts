@@ -136,10 +136,11 @@ export function joins(kept: VaultItem, other: VaultItem): boolean {
 
 const hasFolder = (item: VaultItem): boolean => !lacks(item.data?.['folder']);
 const hasNote = (item: VaultItem): boolean => itemNote(item.kind, item.data) !== '';
+const hasPassword = (item: VaultItem): boolean => str(item.data, 'password') !== '';
 
 /**
- * `picks` with `keepId` as the item that stays. A folder or note pick from an item the new one does
- * not take from goes back to the default.
+ * `picks` with `keepId` as the item that stays. A password, folder or note pick from an item the new
+ * one does not take from goes back to the default.
  */
 export function keeping(items: VaultItem[], picks: MergePicks, keepId: string): MergePicks {
   const kept = items.find((item) => item.id === keepId);
@@ -149,13 +150,19 @@ export function keeping(items: VaultItem[], picks: MergePicks, keepId: string): 
     if (source && joins(kept, source)) return id;
     return items.find((item) => joins(kept, item) && has(item))?.id ?? keepId;
   };
-  return { ...picks, keepId, folderFrom: from(picks.folderFrom, hasFolder), notesFrom: from(picks.notesFrom, hasNote) };
+  return {
+    ...picks,
+    keepId,
+    passwordFrom: from(picks.passwordFrom, hasPassword),
+    folderFrom: from(picks.folderFrom, hasFolder),
+    notesFrom: from(picks.notesFrom, hasNote),
+  };
 }
 
 /**
  * The first pick of every field: the most recently changed item (the group is sorted that way), or
  * for a password, folder or note the first that has one, so the default never drops what only a
- * later copy held. A folder or note does not default to one the kept item does not take from.
+ * later copy held. None of them defaults to one the kept item does not take from.
  */
 export function defaultPicks(items: VaultItem[]): MergePicks {
   const first = items[0];
@@ -174,6 +181,18 @@ export function defaultPicks(items: VaultItem[]): MergePicks {
     valuesFrom: {},
   };
   return keeping(items, picks, id);
+}
+
+/**
+ * Whether the picked password is one the kept item does not take unasked: people who can't read it
+ * now will once it is written there, which the preview says beside the pick.
+ */
+export function passwordShared(items: VaultItem[], picks: MergePicks): boolean {
+  const kept = items.find((item) => item.id === picks.keepId);
+  const source = items.find((item) => item.id === picks.passwordFrom);
+  if (!kept || !source || joins(kept, source) || !hasPassword(source)) return false;
+  const password = str(source.data, 'password');
+  return !items.some((item) => joins(kept, item) && str(item.data, 'password') === password);
 }
 
 export interface MergePlan {

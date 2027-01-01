@@ -7,6 +7,7 @@ import {
   defaultPicks,
   keepInVault,
   mergeWrites,
+  passwordShared,
   planMerge,
   undoWrites,
   vaultsOf,
@@ -333,6 +334,38 @@ describe('two collections of one space', () => {
     expect(plan?.leftOut).toMatchObject({ passwords: 2, passkeys: 1, customFields: 1, websites: 1 });
     expect(vaultsOf(items)).toHaveLength(2);
     expect(keepInVault(items, defaultPicks(items), vaultsOf(items)[1] as string).keepId).toBe(admins.id);
+  });
+});
+
+describe('the default password of a space’s item', () => {
+  const SPACE = 'space:00000000-0000-4000-8000-0000000000bb';
+  const team = () => login('Bank', 'alice', '', ['bank.example'], { updatedAt: 2 }, { owner: SPACE });
+  const mine = () => login('Bank', 'alice', 'my-own-pass', ['bank.example'], { updatedAt: 1 });
+
+  it('is never a personal one', () => {
+    const items = [team(), mine()];
+    const picks = defaultPicks(items);
+    expect(picks.keepId).toBe(items[0]?.id);
+    expect(picks.passwordFrom).toBe(items[0]?.id);
+    const plan = planMerge(items, picks, NOW);
+    expect(JSON.stringify(plan?.fields)).not.toContain('my-own-pass');
+    expect(plan?.leftOut).toMatchObject({ passwords: 1 });
+    expect(passwordShared(items, picks)).toBe(false);
+  });
+
+  it('goes back to the space’s own when the space’s item is chosen to stay', () => {
+    const items = [mine(), team()];
+    const picks = defaultPicks(items);
+    expect(picks.passwordFrom).toBe(items[0]?.id);
+    const moved = keepInVault(items, picks, '00000000-0000-4000-8000-0000000000bb');
+    expect(moved.passwordFrom).toBe(items[1]?.id);
+  });
+
+  it('is a personal one only when picked, and that is said', () => {
+    const items = [team(), mine()];
+    const picks = { ...defaultPicks(items), passwordFrom: items[1]?.id ?? '' };
+    expect(passwordShared(items, picks)).toBe(true);
+    expect(planMerge(items, picks, NOW)?.fields['password']).toBe('my-own-pass');
   });
 });
 

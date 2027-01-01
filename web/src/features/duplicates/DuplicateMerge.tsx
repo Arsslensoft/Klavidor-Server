@@ -32,6 +32,7 @@ import {
   hasUnionMembers,
   passkeyId,
   passkeysOf,
+  passwordShared,
   planMerge,
   boundToSpace,
   unwritable,
@@ -313,9 +314,13 @@ export function MergeView({
                           {radioCell(
                             'passwordFrom',
                             item,
-                            <span className="mono">
-                              {'•'.repeat(Math.min(Math.max(loginOf(item).password.length, 6), 20))}
-                            </span>,
+                            loginOf(item).password === '' ? (
+                              <span className="sub">{t('merge.none')}</span>
+                            ) : (
+                              <span className="mono">
+                                {'•'.repeat(Math.min(Math.max(loginOf(item).password.length, 6), 20))}
+                              </span>
+                            ),
                           )}
                         </td>
                       ))}
@@ -423,6 +428,11 @@ export function MergeView({
                   <div className="hint">
                     {t('merge.history', { count: plan.retired })}
                   </div>
+                  {passwordShared(items, picks) ? (
+                    <Notice tone="warn">
+                      <p>{t('merge.passwordShared')}</p>
+                    </Notice>
+                  ) : null}
                 </div>
               ) : null}
               {isLogin ? (
