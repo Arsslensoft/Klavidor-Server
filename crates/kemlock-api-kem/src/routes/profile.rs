@@ -32,7 +32,7 @@ use super::attempts;
 use super::auth::opaque2_not_offered;
 use super::devices::token_response;
 use super::failover::may_use_device_key;
-use super::guard;
+use super::{guard, guard_flat};
 use super::reauth::{owner_proof, reauthenticate};
 use super::two_step::{
     can_prove, methods_on, nonce_header, proof_required, require_fresh_proof, require_proof_via_api,
@@ -807,6 +807,15 @@ where
         .map_err(AppError::from)?
         .ok_or(AppError::Unauthorized)?;
     let credential = credential_id(user.email.as_str());
+    // A start that names another address tests one password of whoever has it. Held per
+    // account, so a signed-in session can't try more of those than this.
+    if request.email.is_some() {
+        guard_flat(
+            &api.limits.email_asks,
+            &format!("email-ask:{}", authed.actor.user),
+            api.now(),
+        )?;
+    }
     attempts::begin_guess(&api, &credential, authed.ip)?;
     attempts::count_start(&api, &credential, Some(&authed.jkt)).await?;
     // So does the answer for another address, of whatever account has it: counted as a guess at

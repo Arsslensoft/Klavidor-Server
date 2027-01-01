@@ -1160,6 +1160,41 @@ async fn asking_twice_about_a_taken_address_gets_the_same_answer_as_for_a_free_o
 }
 
 #[tokio::test]
+async fn asking_about_another_address_is_held_to_a_few_starts_an_hour() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    rig.app.api.limits.email_asks.set_limit(2);
+    rig.app.api.limits.guesses.set_limit(20);
+    rig.app.api.limits.sign_in.set_limit(20);
+    let (_state, request) =
+        kemlock_crypto::opaque::client_registration_start(&NEW_PASSWORD).expect("start");
+    for n in 1..=3 {
+        let reply = sam
+            .call(
+                "POST",
+                "/kem/v1/account/credentials/start",
+                Some(json!({"request": b64(&request), "email": NEW_EMAIL})),
+            )
+            .await;
+        if n <= 2 {
+            assert_eq!(reply.status, StatusCode::OK, "{n}: {:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{n}");
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+    // A start for the account's own address is not one of those asks.
+    let own = sam
+        .call(
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&request)})),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{:?}", own.json());
+}
+
+#[tokio::test]
 async fn an_address_someone_has_is_answered_like_a_free_one_and_an_ask_can_be_taken_back() {
     let rig = rig();
     let sam = rig.person(EMAIL).await;

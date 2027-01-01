@@ -297,6 +297,10 @@ pub struct Limits {
     /// Asking to change the sign-in address: 3 an hour per account, whether or not the address is
     /// free. Each ask mails someone, and trying addresses is how an account would be probed.
     pub email_change: Limiter,
+    /// Starts that ask about another address, per signed-in account: 10 an hour. Each such
+    /// start tests one password of whoever has that address, and the change itself is already
+    /// held to 3 an hour.
+    pub email_asks: Limiter,
     /// Account lookups by email before an invitation, per caller: 10 in 10 minutes, then
     /// doubling delays. Whoever manages users in some space may look (anyone can make a space), so
     /// this slows one account harvesting which emails have accounts; inviting by email makes the
@@ -373,6 +377,7 @@ impl Default for Limits {
             device_proof: Limiter::new(240, 60),
             account_proof: Limiter::new(600, 60),
             email_change: Limiter::new(3, 3600),
+            email_asks: Limiter::new(10, 3600),
             lookup: Limiter::new(10, 600),
             breach_server: Limiter::new(SERVER_LOOKUPS_PER_MINUTE, 60),
             space_requests: Limiter::new(120, 3600),
