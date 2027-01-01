@@ -957,6 +957,58 @@ async fn a_write_authorized_before_a_removal_is_refused_by_the_store() {
 }
 
 #[tokio::test]
+async fn the_store_counts_a_groups_grant_when_it_checks_a_write() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+    let ops = GroupId::random();
+    let through_ops = |permission| CollectionGrant {
+        collection: everyone,
+        grantee: Grantee::Group(ops),
+        permission,
+    };
+    // Ana's only grant on the collection is the group's.
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            groups: vec![Group {
+                id: ops,
+                space,
+                name: name(30),
+                members: BTreeSet::from([ana.id]),
+                created_at: datetime!(2026-06-01 12:00:00 UTC),
+            }],
+            grants: vec![through_ops(CollectionPermission::Edit)],
+            grants_removed: vec![(everyone, Grantee::Member(ana.id))],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a group and its grant");
+    let first = draft(ItemId::random(), Owner::Space(space), None, 1);
+    SpaceRepo::put_item(&store, ana.id, first, everyone)
+        .await
+        .expect("the group may edit");
+
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            grants: vec![through_ops(CollectionPermission::View)],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("the grant is narrowed");
+    let second = draft(ItemId::random(), Owner::Space(space), None, 1);
+    assert!(matches!(
+        SpaceRepo::put_item(&store, ana.id, second, everyone).await,
+        Err(StoreError::Space(SpaceError::Forbidden(_)))
+    ));
+}
+
+#[tokio::test]
 async fn a_collection_that_holds_a_live_item_is_not_deleted() {
     let store = memory().await;
     let sam = person(&store, 1, "sam@example.org").await;
