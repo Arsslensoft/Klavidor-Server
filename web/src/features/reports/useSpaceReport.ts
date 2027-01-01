@@ -20,6 +20,7 @@ import { loadBundled } from './data';
 import { report } from './engine';
 import { readLocalDismissals } from './localDismissals';
 import { buildInput } from './mapper';
+import { openReportStorage } from './reportStorage';
 import { canRunSpaceReport, isSpaceAdmin, spaceReportScope } from './spaceAccess';
 import { type SpaceReport, groupSpaceReport } from './spaceReport';
 import { withSite, withoutSite } from './spaceReportMeta';
@@ -115,7 +116,17 @@ export function useSpaceReport(space: string): SpaceReportPage {
   }, [active, allowed, space, view]);
   const items = useMemo(() => new Map((scoped?.items ?? []).map((item) => [item.id, item])), [scoped]);
 
-  const ready = scoped !== undefined && bundled.data !== undefined && !vaultLoading && !settingsLoading;
+  // What this browser keeps, opened (reportStorage.ts): read again at each visit.
+  const stored = useQuery({
+    queryKey: ['reports', 'local', account],
+    enabled: account !== '',
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 0,
+    queryFn: () => openReportStorage(account, spaceDeps.crypto),
+  });
+  const kept = stored.data;
+
+  const ready = scoped !== undefined && bundled.data !== undefined && !vaultLoading && !settingsLoading && kept !== undefined;
   const input: ReportInput | undefined = useMemo(() => {
     if (!ready || !scoped || !bundled.data) return undefined;
     return buildInput(scoped.items, {
@@ -123,19 +134,20 @@ export function useSpaceReport(space: string): SpaceReportPage {
       oldPasswordDays: settings.oldPasswordDays.value,
       data: bundled.data.data,
       hidesPassword: (item) => scoped.hidden.has(item.id),
-      localDismissals: readLocalDismissals(account),
+      localDismissals: readLocalDismissals(account, kept),
     });
-  }, [account, bundled.data, ready, scoped, settings.oldPasswordDays.value]);
+  }, [account, bundled.data, kept, ready, scoped, settings.oldPasswordDays.value]);
 
   const [result, setResult] = useState<{ input: ReportInput; result: ReportResult }>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (!input) return undefined;
     let live = true;
+    const run = new AbortController();
     void (async () => {
       try {
         const estimate = await loadEstimator();
-        const next = await report(input, { estimate });
+        const next = await report(input, { estimate, signal: run.signal });
         if (live) {
           setResult({ input, result: next });
           setFailed(false);
@@ -146,6 +158,7 @@ export function useSpaceReport(space: string): SpaceReportPage {
     })();
     return () => {
       live = false;
+      run.abort();
     };
   }, [input]);
 
@@ -203,7 +216,7 @@ export function useSpaceReport(space: string): SpaceReportPage {
   );
 
   return {
-    isLoading: access.isPending || vaultLoading || settingsLoading || (allowed && (bundled.isPending || meta.isPending)),
+    isLoading: access.isPending || vaultLoading || settingsLoading || (allowed && (bundled.isPending || meta.isPending || stored.isPending)),
     name: access.data?.name ?? null,
     noAccess: access.isError || (view !== undefined && !allowed),
     failed,

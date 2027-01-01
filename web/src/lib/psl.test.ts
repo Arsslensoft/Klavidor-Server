@@ -56,3 +56,10 @@ describe('hostOfWebsite', () => {
     expect(hostOfWebsite('http://[2001:db8::1]:8080/x')).toBe('2001:db8::1');
   });
 });
+
+describe('text too long to be a host', () => {
+  it('is returned whole without looking up its suffixes', () => {
+    const long = `${'a.'.repeat(200_000)}com`;
+    expect(registrableDomain(long)).toBe(long);
+  });
+});

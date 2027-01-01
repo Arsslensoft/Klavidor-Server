@@ -13,7 +13,7 @@ import '@/styles/tools.css';
 import { useExportRule } from '@/features/vault/exportRule';
 import { useHidesSecrets, useVault, useWritableCollections } from '@/features/vault/hooks';
 import { hasSecrets } from '@/features/vault/secrets';
-import { useKeyFacts } from '@/features/vault/keyFacts';
+import { type KeyFacts, useKeyFacts } from '@/features/vault/keyFacts';
 import { tileLetter, timeAgo } from '@/features/vault/kinds';
 import { type Vaults, useVaults } from '@/features/vault/vaults';
 import { type VaultItem, itemName, loginOf } from '@/features/vault/vault';
@@ -22,22 +22,25 @@ import { canWriteItem } from '@/features/vault/writeAccess';
 import { itemNote } from '@/features/vault/members';
 import { type DuplicateGroup, WHY_LABEL, findDuplicates } from './detect';
 import { dismissedGroups } from './dismissed';
-import { ownerName } from './Duplicates';
+import { placeName } from './Duplicates';
 import {
   type MergeContext,
   type MergePicks,
   defaultPicks,
+  giversOf,
   joins,
   keeping,
+  pickFrom,
   hasUnionMembers,
   passkeyId,
   passkeysOf,
+  passwordShared,
   planMerge,
   boundToSpace,
   unwritable,
   websiteKey,
 } from './merge';
-import { FIELD_LABELS, chosenFrom, fieldConflicts, showValue } from './mergeFill';
+import { FIELD_LABELS, chosenFrom, fieldConflicts, lacks, showValue } from './mergeFill';
 import { sameLabel } from './sameLabel';
 import { LeftOutList } from './LeftOutList';
 import { type Merged, useMergeActions } from './useMerge';
@@ -54,6 +57,7 @@ function folder(item: VaultItem): string {
 export function MergeView({
   group,
   vaults,
+  facts,
   context,
   onMerge,
   onDismiss,
@@ -64,6 +68,8 @@ export function MergeView({
 }: {
   group: DuplicateGroup;
   vaults: Vaults;
+  /** The fingerprints of keys, worked out in this browser. */
+  facts?: ReadonlyMap<string, KeyFacts> | undefined;
   /** The whole vault and what the person may write: what a merge rewrites besides the copies. */
   context?: MergeContext | undefined;
   onMerge: (picks: MergePicks) => void;
@@ -79,6 +85,7 @@ export function MergeView({
   const items = group.items;
   const isLogin = group.kind === 'login';
   const mine = t('dup.owner.me');
+  const where = (item: VaultItem) => placeName(item, items, vaults, mine, context?.collectionName);
   // Copies in two vaults: a login's name pick also picks the item that stays; any other kind picks
   // the name on its own and the vault the kept item stays in on a row of its own.
   const namePicksItem = !group.crossOwner || isLogin;
@@ -124,13 +131,9 @@ export function MergeView({
         setPicks(namePicksItem ? keeping(items, { ...picks, nameFrom: id }, id) : { ...picks, nameFrom: id });
         break;
       case 'passwordFrom':
-        setPicks({ ...picks, passwordFrom: id });
-        break;
       case 'folderFrom':
-        setPicks({ ...picks, folderFrom: id });
-        break;
       case 'notesFrom':
-        setPicks({ ...picks, notesFrom: id });
+        setPicks(pickFrom(picks, field, id));
         break;
     }
   };
@@ -206,7 +209,7 @@ export function MergeView({
                         <span>
                           <span>{itemName(item)}</span>
                           <span className="sub">
-                            {[ownerName(item.owner, vaults, mine), timeAgo(item.data?.['updatedAt'])]
+                            {[where(item), timeAgo(item.data?.['updatedAt'])]
                               .filter((part) => part !== '')
                               .join(' · ')}
                           </span>
@@ -235,7 +238,7 @@ export function MergeView({
                             checked={picks.keepId === item.id}
                             onChange={() => setPicks(keeping(items, picks, item.id))}
                           />
-                          <span>{ownerName(item.owner, vaults, mine)}</span>
+                          <span>{where(item)}</span>
                         </label>
                       </td>
                     ))}
@@ -253,9 +256,13 @@ export function MergeView({
                   const label = FIELD_LABELS[conflict.key];
                   if (!label) return null;
                   // The first holder of the chosen value carries the radio when several hold it.
-                  const givers = new Set(carried.map((item) => item.id));
+                  const givers = plan ? giversOf(conflict.key, plan.kept, items) : undefined;
                   const chosen = chosenFrom(conflict, picks.valuesFrom, picks.keepId, givers);
                   const holder = conflict.options.find((option) => option.from.includes(chosen))?.from[0];
+                  // The kept item holds none and takes none unasked: keeping it so is a choice of its own.
+                  const mayKeepNone =
+                    lacks(plan?.kept.data?.[conflict.key]) &&
+                    !conflict.options.some((option) => option.from.some((id) => givers?.has(id)));
                   return (
                     <tr key={conflict.key}>
                       <th scope="row">{t(label)}</th>
@@ -273,7 +280,22 @@ export function MergeView({
                                     setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: item.id } })
                                   }
                                 />
-                                <span className="mono">{showValue(conflict.key, option.value)}</span>
+                                <span className="mono">
+                                  {(conflict.key === 'public' ? facts?.get(item.id)?.fingerprint : undefined) ??
+                                    showValue(conflict.key, option.value)}
+                                </span>
+                              </label>
+                            ) : mayKeepNone && item.id === picks.keepId ? (
+                              <label className="pick-opt">
+                                <input
+                                  type="radio"
+                                  name={`m-${conflict.key}`}
+                                  checked={holder === undefined}
+                                  onChange={() =>
+                                    setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: item.id } })
+                                  }
+                                />
+                                <span>{t('merge.none')}</span>
                               </label>
                             ) : (
                               <span className="sub">{t('merge.none')}</span>
@@ -312,9 +334,13 @@ export function MergeView({
                           {radioCell(
                             'passwordFrom',
                             item,
-                            <span className="mono">
-                              {'•'.repeat(Math.min(Math.max(loginOf(item).password.length, 6), 20))}
-                            </span>,
+                            loginOf(item).password === '' ? (
+                              <span className="sub">{t('merge.none')}</span>
+                            ) : (
+                              <span className="mono">
+                                {'•'.repeat(Math.min(Math.max(loginOf(item).password.length, 6), 20))}
+                              </span>
+                            ),
                           )}
                         </td>
                       ))}
@@ -410,7 +436,7 @@ export function MergeView({
                 <div className="grow">
                   <div>{keptName}</div>
                   <div className="hint">
-                    {[group.crossOwner ? ownerName(plan.kept.owner, vaults, mine) : '', keptFolder || t('dup.pick.noFolder')]
+                    {[group.crossOwner ? where(plan.kept) : '', keptFolder || t('dup.pick.noFolder')]
                       .filter((part) => part !== '')
                       .join(' · ')}
                   </div>
@@ -422,6 +448,11 @@ export function MergeView({
                   <div className="hint">
                     {t('merge.history', { count: plan.retired })}
                   </div>
+                  {passwordShared(items, picks) ? (
+                    <Notice tone="warn">
+                      <p>{t('merge.passwordShared')}</p>
+                    </Notice>
+                  ) : null}
                 </div>
               ) : null}
               {isLogin ? (
@@ -491,6 +522,8 @@ export default function DuplicateMerge() {
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
       staysInSpace: exportRule.stays,
       checkingSpaces: exportRule.checking,
+      collectionName: (item) =>
+        writable?.find((entry) => entry.collectionId === item.collectionId)?.collectionName,
     }),
     [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );
@@ -543,6 +576,7 @@ export default function DuplicateMerge() {
       key={group.id}
       group={group}
       vaults={vaults}
+      facts={facts}
       context={context}
       pending={merge.isPending}
       error={failure ? describeError(failure) : undefined}

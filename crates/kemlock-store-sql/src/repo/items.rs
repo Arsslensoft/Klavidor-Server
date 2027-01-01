@@ -21,7 +21,8 @@ use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYT
 use kemlock_app::quota::StorageUse;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
-    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, VersionVector,
+    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
+    VersionVector,
 };
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
@@ -549,6 +550,68 @@ pub(super) async fn refuse_unsigned(
     Ok(())
 }
 
+/// The id of an account's report settings item, as every client computes it from the account's id
+/// (kemlock-core docs/security-reports.md, section 7): the first 16 bytes of
+/// `SHA-256("kemlock-settings-v1|" + userId)` as a version 8 UUID.
+fn settings_item_id(user: Uuid) -> Uuid {
+    let digest = kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{user}").as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Refuses a new item at the id another account's report settings take. Anyone who knows an
+/// account's id can work that one out, and ids are unique across owners, so whoever stored an item
+/// there first would keep the account from ever saving its settings. It is taken, like any id that
+/// is some other owner's.
+///
+/// Only a new item at a version 8 id can be one, and clients seldom make those, so the accounts are
+/// read for a write that holds one and not otherwise.
+async fn refuse_reserved_ids(
+    txn: &DatabaseTransaction,
+    drafts: &[ItemDraft],
+) -> Result<(), StoreError> {
+    let wanted: BTreeMap<Uuid, Owner> = drafts
+        .iter()
+        .filter(|draft| draft.expected.is_none())
+        .map(|draft| (draft.id.0, draft.owner))
+        .collect();
+    match reserved_for_another(txn, wanted).await? {
+        Some(item) => Err(StoreError::ItemTaken { item }),
+        None => Ok(()),
+    }
+}
+
+/// The first of `wanted`, an id and who would hold a new item there, that is the settings item id of
+/// another account of this server.
+pub(super) async fn reserved_for_another(
+    txn: &DatabaseTransaction,
+    mut wanted: BTreeMap<Uuid, Owner>,
+) -> Result<Option<ItemId>, StoreError> {
+    wanted.retain(|id, _| id.get_version_num() == 8);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let accounts: Vec<Uuid> = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    for account in accounts {
+        let id = settings_item_id(account);
+        if let Some(owner) = wanted.get(&id)
+            && *owner != Owner::User(UserId(account))
+        {
+            return Ok(Some(ItemId(id)));
+        }
+    }
+    Ok(None)
+}
+
 /// The body of a write transaction.
 pub(super) async fn write_in(
     txn: &DatabaseTransaction,
@@ -557,6 +620,7 @@ pub(super) async fn write_in(
 ) -> Result<Vec<Item>, StoreError> {
     lock_meta(txn).await?;
     refuse_erased_owners(txn, &drafts).await?;
+    refuse_reserved_ids(txn, &drafts).await?;
     check_key_versions(txn, &drafts).await?;
     let meta = server_meta::Entity::find_by_id(server_meta::ROW_ID)
         .one(txn)
@@ -1086,7 +1150,16 @@ fn vector_of(rows: Vec<(Uuid, i64)>) -> Result<VersionVector, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kemlock_domain::UserId;
+
+    /// The web vault and the apps compute the same id (web/src/features/reports/settings.ts).
+    #[test]
+    fn the_settings_item_id_is_the_one_clients_compute() {
+        let user = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00aa);
+        assert_eq!(
+            settings_item_id(user).to_string(),
+            "d45fca54-7e95-850d-89c0-0fa95b581bb8"
+        );
+    }
 
     #[test]
     fn a_vector_comes_from_per_origin_maxima() {

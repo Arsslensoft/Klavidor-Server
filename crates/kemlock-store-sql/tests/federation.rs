@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{draft, memory, put, user_owner};
+use common::{draft, memory, put, settings_id, user_owner};
 use kemlock_app::federation_view::{Resolution, SiblingSet};
 use kemlock_app::ports::{Event, EventLog, ItemStore, StoreError, UserRepo};
 use kemlock_app::spaces::{EarlierPromotion, SpaceChainRepo};
@@ -1614,4 +1614,37 @@ async fn the_siblings_of_several_owners_come_as_one_set_for_each_item() {
             .expect("read")
             .is_empty()
     );
+}
+
+/// A record of a new item at another account's settings id, which a server of an earlier version
+/// may send, is left out; what follows it and the account's own item are applied.
+#[tokio::test]
+async fn a_record_at_another_accounts_settings_id_is_left_out() {
+    // `there` does not have the account, as a server with no such rule takes anything.
+    let there = memory().await;
+    let own = memory().await;
+    let here = memory().await;
+    let account = common::user(&common::unique_email("settings"));
+    UserRepo::insert(&here, &account).await.expect("insert");
+    let id = settings_id(account.id);
+    let space = Owner::Space(SpaceId::random());
+    put(&there, draft(id, space, None, 1)).await;
+    let later = ItemId::random();
+    put(&there, draft(later, space, None, 1)).await;
+
+    assert_eq!(
+        apply_all(&here, &records_of(&there, space).await).await,
+        vec![ApplyOutcome::Refused, ApplyOutcome::Applied]
+    );
+    assert_eq!(ItemStore::get(&here, id).await.expect("get"), None);
+    assert!(ItemStore::get(&here, later).await.expect("get").is_some());
+
+    let owner = Owner::User(account.id);
+    put(&own, draft(id, owner, None, 1)).await;
+    assert_eq!(
+        apply_all(&here, &records_of(&own, owner).await).await,
+        vec![ApplyOutcome::Applied]
+    );
+    let held = ItemStore::get(&here, id).await.expect("get").expect("item");
+    assert_eq!(held.owner, owner);
 }

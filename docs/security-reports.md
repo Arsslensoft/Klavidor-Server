@@ -243,6 +243,19 @@ file). Changes are audited **by name only**.
 The settings response (`GET /admin/v1/settings`) also carries `smtpConfigured` and
 `breachLookupWarning` (the lookup is on while no mail is set up), for the console's warning.
 
+## The account's settings item
+
+The report settings of an account (the leak check, the list refresh, the age of an old password) are one
+sealed item of the kind `settings`, whose id every client computes from the account's id (section 7 of
+kemlock-core's contract). Others can compute it too, and item ids are unique across owners, so the
+server keeps that id for its account: a new item there from anyone else is refused as taken, and one
+that arrives from another server is left out.
+
+An item stored there before the server did this is not removed: a space's signed list may name it, and
+other servers hold it. For such an account the settings can't be saved (the page says so), and the
+record of its chained spaces stays in each browser. Clients read an item of another owner at that id as
+no settings item.
+
 ## The bundled lists
 
 `crates/kemlock-reports/assets/reports/` holds byte-identical copies of kemlock-core's `data/reports`

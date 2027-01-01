@@ -13,6 +13,9 @@ const LINES: Record<LeftOutKind, MessageId> = {
   backupCodes: 'merge.leftOut.backupCodes',
   passkeys: 'merge.leftOut.passkeys',
   customFields: 'merge.leftOut.customFields',
+  privateKeys: 'merge.leftOut.privateKeys',
+  pins: 'merge.leftOut.pins',
+  securityCodes: 'merge.leftOut.securityCodes',
 };
 
 export function LeftOutList({ leftOut }: { leftOut: LeftOut }) {

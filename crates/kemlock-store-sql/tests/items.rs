@@ -6,9 +6,12 @@
 
 mod common;
 
-use common::{MADE_AT, draft, external, file, memory, put, put_err, tombstone, user_owner};
-use kemlock_app::ports::{ItemStore, ServerInfo, StoreError};
-use kemlock_domain::{Hlc, ItemId, Revision, VersionVector};
+use common::{
+    MADE_AT, draft, external, file, memory, put, put_err, settings_id, tombstone, unique_email,
+    user, user_owner,
+};
+use kemlock_app::ports::{ItemStore, ServerInfo, StoreError, UserRepo};
+use kemlock_domain::{Hlc, ItemId, Owner, Revision, VersionVector};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
 use time::Duration;
@@ -712,7 +715,36 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
     assert_eq!((each.items.len(), each.more), (3, true));
 }
 
+/// No one but the account stores the item at the id its report settings take.
+async fn the_settings_id_of_an_account_is_kept_for_it(store: &SqlStore) {
+    let account = user(&unique_email("settings"));
+    UserRepo::insert(store, &account).await.expect("insert");
+    let id = settings_id(account.id);
+
+    assert_eq!(
+        put_err(store, draft(id, user_owner(), None, 1)).await,
+        StoreError::ItemTaken { item: id }
+    );
+    assert_eq!(get(store, id).await, None);
+    // A batch holding it stores nothing.
+    let other = ItemId::random();
+    let owner = user_owner();
+    assert_eq!(
+        ItemStore::put_batch(
+            store,
+            vec![draft(other, owner, None, 1), draft(id, owner, None, 1)]
+        )
+        .await,
+        Err(StoreError::ItemTaken { item: id })
+    );
+    assert_eq!(get(store, other).await, None);
+
+    let stored = put(store, draft(id, Owner::User(account.id), None, 1)).await;
+    assert_eq!(get(store, id).await, Some(stored));
+}
+
 async fn run_all(store: &SqlStore) {
+    the_settings_id_of_an_account_is_kept_for_it(store).await;
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
     conflicts(store).await;

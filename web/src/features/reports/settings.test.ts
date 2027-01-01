@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { vaultItem } from '@/test/tools-fixtures';
+import { ME, SPACE, vaultItem } from '@/test/tools-fixtures';
 import { migrateOldChoice, readLeakConfirmation, writeLeakConfirmation } from './leakConfirmation';
 import { addChainedSpaces, changeSettings, defaultSettings, mergeSettings, readSettings, settingsBody, settingsItemId, settingsItemOf, withChainHead } from './settings';
 
@@ -167,10 +167,14 @@ describe('the settings item of the account', () => {
     const other = vaultItem('settings', { leakCheck: { value: true, changedAt: 9 } }, { id: 'someone-elses' });
     const mine = vaultItem('settings', { leakCheck: { value: false, changedAt: 1 } }, { id: 'mine' });
     const login = vaultItem('login', {}, { id: 'mine-too' });
-    expect(settingsItemOf([other, mine], 'mine')).toBe(mine);
-    expect(settingsItemOf([other, mine], 'missing')).toBeUndefined();
-    expect(settingsItemOf([other, mine], undefined)).toBeUndefined();
-    expect(settingsItemOf([login], 'mine-too')).toBeUndefined();
+    const account = ME.slice('user:'.length);
+    expect(settingsItemOf([other, mine], 'mine', account)).toBe(mine);
+    expect(settingsItemOf([other, mine], 'missing', account)).toBeUndefined();
+    expect(settingsItemOf([other, mine], undefined, account)).toBeUndefined();
+    expect(settingsItemOf([login], 'mine-too', account)).toBeUndefined();
+    // Under the account's own id, but a space's: its members wrote it.
+    const planted = vaultItem('settings', { oldPasswordDays: { value: 0, changedAt: 9 } }, { id: 'mine', owner: SPACE });
+    expect(settingsItemOf([planted], 'mine', account)).toBeUndefined();
   });
 });
 

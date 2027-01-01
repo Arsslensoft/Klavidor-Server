@@ -1,20 +1,13 @@
 // Device-local dismissals (docs/security-reports.md, section 6): a member without edit rights on an
 // item's collection can't write `healthIgnore` into it, so their dismissal has the same shape but
-// stays in this browser, per account, and is never synced. The engine takes the union of both.
+// stays in this browser, per account and sealed (reportStorage.ts), and is never synced. The engine
+// takes the union of both.
 import { readDismissal } from './healthIgnore';
 import type { Dismissal, FindingKind, HealthIgnore } from './types';
 
 const KEY = 'kemlock.reports.dismissals';
 
 export type DismissalStorage = Pick<Storage, 'getItem' | 'setItem'>;
-
-function browserStorage(): DismissalStorage | undefined {
-  try {
-    return window.localStorage;
-  } catch {
-    return undefined;
-  }
-}
 
 type Stored = Record<string, Record<string, unknown>>;
 
@@ -37,7 +30,7 @@ function write(account: string, stored: Stored, storage: DismissalStorage | unde
 }
 
 /** Every item's local dismissals, by item id. An entry that can't be read is left out. */
-export function readLocalDismissals(account: string, storage: DismissalStorage | undefined = browserStorage()): Map<string, HealthIgnore> {
+export function readLocalDismissals(account: string, storage: DismissalStorage | undefined): Map<string, HealthIgnore> {
   const out = new Map<string, HealthIgnore>();
   for (const [itemId, kinds] of Object.entries(read(account, storage))) {
     if (typeof kinds !== 'object' || kinds === null) continue;
@@ -56,7 +49,7 @@ export function addLocalDismissal(
   itemId: string,
   kind: FindingKind,
   entry: Dismissal,
-  storage: DismissalStorage | undefined = browserStorage(),
+  storage: DismissalStorage | undefined,
 ): void {
   const stored = read(account, storage);
   stored[itemId] = { ...(stored[itemId] ?? {}), [kind]: { at: entry.at, context: entry.context } };
@@ -67,7 +60,7 @@ export function removeLocalDismissal(
   account: string,
   itemId: string,
   kind: FindingKind,
-  storage: DismissalStorage | undefined = browserStorage(),
+  storage: DismissalStorage | undefined,
 ): void {
   const stored = read(account, storage);
   const kinds = stored[itemId];

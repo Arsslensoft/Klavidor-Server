@@ -153,6 +153,9 @@ export function isIpAddress(host: string): boolean {
   return IPV4.test(host) || host.includes(':');
 }
 
+/** The longest a host name can be. */
+export const MAX_HOST_LENGTH = 253;
+
 /** How many labels of `labels` (most specific first) are the public suffix. */
 function suffixLabels(labels: string[]): number {
   for (let i = 0; i < labels.length; i += 1) {
@@ -168,10 +171,13 @@ function suffixLabels(labels: string[]): number {
   return best;
 }
 
-/** `Mail.Example.CO.UK` -> `example.co.uk`. An IP address or a lone label is returned whole. */
+/**
+ * `Mail.Example.CO.UK` -> `example.co.uk`. An IP address or a lone label is returned whole, and so
+ * is text too long to be a host: looking up every suffix of it would cost the square of its length.
+ */
 export function registrableDomain(host: string): string {
   const lower = host.trim().toLowerCase().replace(/\.$/, '');
-  if (lower === '' || isIpAddress(lower)) return lower;
+  if (lower === '' || lower.length > MAX_HOST_LENGTH || isIpAddress(lower)) return lower;
   let ascii = lower;
   try {
     // The WHATWG URL parser applies IDNA and gives Punycode.

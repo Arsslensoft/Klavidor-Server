@@ -232,14 +232,22 @@ function checkedSettingsItem(account: string, item: VaultItem | undefined): Vaul
 /**
  * Persists and reads the account's chained space IDs in its synced, sealed `settings` item.
  *
- * - `load` fails closed (throws) when the `settings` item exists on the server but could not be
- *   opened or has an unexpected `kind`/`owner`, so a damaged or tampered item never silently reads
- *   as "no chained spaces".
+ * - `load` and `head` fail closed (throw) when the account's own `settings` item could not be
+ *   opened or has an unexpected `kind`, so a damaged or tampered item never silently reads as "no
+ *   chained spaces". An item of another owner under its id is not the account's settings and reads
+ *   as none, as if the server left it out; nothing is written over it.
  * - `remember` calls `ensureSynced` outside the write queue so concurrent `syncVault` deferred
  *   space checks and conflict retries never deadlock on `writeTail`.
  */
 export function createVaultChainedSpaceStore(deps: VaultChainedSpaceDeps): ChainedSpaceStore {
   let writeTail = Promise.resolve();
+
+  /** The account's settings item as a read takes it. */
+  function ownSettingsItem(account: string, id: string): VaultItem | undefined {
+    const item = deps.getItem(id);
+    // Asked before whether it opened: another's item must not shut the account's spaces.
+    return item && item.owner === `user:${account}` ? checkedSettingsItem(account, item) : undefined;
+  }
 
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
     const run = writeTail.then(work, work);
@@ -287,7 +295,7 @@ export function createVaultChainedSpaceStore(deps: VaultChainedSpaceDeps): Chain
     async load(account: string): Promise<ReadonlySet<string>> {
       await deps.ensureSynced(false);
       const id = await settingsItemId(account);
-      const item = checkedSettingsItem(account, deps.getItem(id));
+      const item = ownSettingsItem(account, id);
       if (!item) return new Set();
       return new Set(readSettings(item.data, id).chainedSpaces);
     },
@@ -301,7 +309,7 @@ export function createVaultChainedSpaceStore(deps: VaultChainedSpaceDeps): Chain
     async head(account: string, spaceId: string): Promise<ChainHead | undefined> {
       await deps.ensureSynced(false);
       const id = await settingsItemId(account);
-      const item = checkedSettingsItem(account, deps.getItem(id));
+      const item = ownSettingsItem(account, id);
       return item ? readSettings(item.data, id).chainHeads[spaceId] : undefined;
     },
 

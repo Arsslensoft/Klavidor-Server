@@ -11,6 +11,11 @@ const LABEL = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$/;
 const IPV4_STRICT = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const IPV4_LOOSE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
+/** A DNS label holds 63 characters and a name 253, in ASCII; no ASCII form is shorter than its text. */
+const MAX_LABEL = 63;
+/** Past this many code units no address is a host: `www.` and 253 characters, each up to two units. */
+const MAX_HOST_UNITS = 520;
+
 /** Labels of government domains, which share their suffix between services and often are public suffixes. */
 const GOVERNMENT_LABELS = new Set(['gov', 'gouv', 'govt', 'gob', 'gv', 'go', 'state', 'admin', 'mil']);
 
@@ -51,7 +56,8 @@ export function punycodeEncode(input: string): string {
   let delta = 0;
   let bias = INITIAL_BIAS;
   while (handled < points.length) {
-    const m = Math.min(...points.filter((c) => c >= n));
+    let m = Number.MAX_SAFE_INTEGER;
+    for (const c of points) if (c >= n && c < m) m = c;
     delta += (m - n) * (handled + 1);
     n = m;
     for (const c of points) {
@@ -97,12 +103,16 @@ export function normaliseWebsite(input: string): string | null {
   }
   s = s.toLowerCase();
   if (s.endsWith('.')) s = s.slice(0, -1);
+  // Before anything is encoded: encoding costs the label's length times its distinct characters,
+  // and an address in a shared item may be anything.
+  if (s.length > MAX_HOST_UNITS) return null;
   if (IPV4_STRICT.test(s)) return s;
   if (s.startsWith('www.')) s = s.slice(4);
   const labels = s.split('.');
   if (labels.length < 2) return null;
   const ascii: string[] = [];
   for (const label of labels) {
+    if (label.length > MAX_LABEL * 2 || Array.from(label).length > MAX_LABEL) return null;
     const a = Array.from(label).every((c) => (c.codePointAt(0) ?? 0) < 0x80) ? label : `xn--${punycodeEncode(label)}`;
     if (!LABEL.test(a)) return null;
     ascii.push(a);

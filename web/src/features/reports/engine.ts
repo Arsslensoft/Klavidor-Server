@@ -35,7 +35,12 @@ export interface EngineDeps {
    * vector file's `phase` header.
    */
   phase?: 1 | 2;
+  /** Stops a run that nothing waits for any more: the page was left, or the vault changed. */
+  signal?: AbortSignal;
 }
+
+/** How long a run works before it lets the page draw and answer. */
+const SLICE_MS = 50;
 
 /** A login with a password this person may see: the password checks skip every other one. */
 function checkedPassword(login: ReportLogin): string | null {
@@ -305,7 +310,15 @@ export async function report(input: ReportInput, deps: EngineDeps): Promise<Repo
   const historyOwners = new Map<string, Set<string>>();
   const passkeyDomains = new Set(input.passkeys.flatMap((passkey) => passkey.domains));
 
+  let paused = performance.now();
   for (const login of input.logins) {
+    // One strength estimate can take a while, and how many there are is not the person's choice:
+    // members of a space write logins too.
+    if (performance.now() - paused > SLICE_MS) {
+      await new Promise<void>((resume) => setTimeout(resume, 0));
+      paused = performance.now();
+    }
+    deps.signal?.throwIfAborted();
     const password = checkedPassword(login);
     if (password !== null) {
       const count = Object.hasOwn(input.pwned, password) ? (input.pwned[password] ?? 0) : 0;

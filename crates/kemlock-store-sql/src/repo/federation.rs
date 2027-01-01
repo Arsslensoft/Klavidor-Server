@@ -55,7 +55,7 @@ use sea_orm::{
     EntityTrait, IsolationLevel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -810,6 +810,19 @@ async fn apply_in(
         .chain(siblings.iter())
         .any(|held| held.format != incoming.format || held.kind != incoming.kind)
     {
+        return Ok(ApplyOutcome::Refused);
+    }
+    // A new item at another account's settings id is left out, as a client's write of it is refused.
+    // The outcome moves the peer's cursor on, so what comes after it still arrives.
+    if head.is_none()
+        && super::items::reserved_for_another(
+            txn,
+            BTreeMap::from([(record.item.0, record.owner)]),
+        )
+        .await?
+        .is_some()
+    {
+        tracing::warn!(item = %record.item.0, "a federated record names another account's settings id; left out");
         return Ok(ApplyOutcome::Refused);
     }
     let sibling_keys = keys_of(&siblings);
