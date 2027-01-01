@@ -171,10 +171,10 @@ const MAX_USED_STATES: usize = 100_000;
 /// each): far more password proofs than a person's apps make. The set has no cap of its own, so
 /// no group of accounts can fill it for everybody else.
 const USED_STATES_PER_ACCOUNT: usize = 250;
-/// How many finished second-step challenges one account may hold. Each is kept an hour or more, so
-/// this is also the most second steps one account finishes in that time: a person signs in a
-/// handful of times. That set has no cap of its own either.
-const USED_CHALLENGES_PER_ACCOUNT: usize = 60;
+/// How many second-step challenges the limiter lets one account make in five minutes.
+const CHALLENGES_PER_WINDOW: i64 = 10;
+/// The window of that limiter, in seconds.
+const CHALLENGES_WINDOW_SECS: i64 = 300;
 /// The most spent login states remembered at once from unauthenticated finishes, which anyone can
 /// fill through opaque/start and passkey options: they have a set of their own, so filling it
 /// refuses new sign-ins and nothing else (see [`crate::dpop::MAX_OPEN_JTIS`]).
@@ -532,9 +532,10 @@ impl<S, P, K> Api<S, P, K> {
         self.used_challenges.contains(challenge, now)
     }
 
-    /// Marks a two-step `Challenge` blob of `account` as consumed upon successful 2FA completion.
+    /// Marks a two-step `Challenge` blob of `account` as taken. Called before the code is
+    /// checked, so a full share refuses without spending the code or issuing a session.
     /// `Err(Full)` when the set or the account's share of it is full.
-    pub(crate) fn consume_challenge(
+    pub fn consume_challenge(
         &self,
         account: UserId,
         challenge: &[u8],
@@ -542,10 +543,30 @@ impl<S, P, K> Api<S, P, K> {
     ) -> Result<bool, Full> {
         self.used_challenges.insert_from(
             account.as_bytes(),
-            USED_CHALLENGES_PER_ACCOUNT,
+            used_challenges_per_account(self.used_challenges.ttl_secs()),
             challenge,
             now,
         )
+    }
+
+    /// Gives a challenge's place back after a wrong answer, so the same challenge can be
+    /// answered again.
+    pub(crate) fn release_challenge(&self, challenge: &[u8]) {
+        self.used_challenges.forget(challenge);
+    }
+
+    /// Takes the challenge's place before its code is checked.
+    pub(crate) fn take_challenge(
+        &self,
+        account: UserId,
+        challenge: &[u8],
+        now: i64,
+    ) -> Result<(), Problem> {
+        match self.consume_challenge(account, challenge, now) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(AppError::ChallengeExpired.into()),
+            Err(Full) => Err(Problem::overloaded()),
+        }
     }
 
     /// Raises `used_challenges`'s TTL so consumed challenges stay remembered for at least
@@ -568,6 +589,17 @@ fn challenge_replay_ttl(email_expiration_secs: u32) -> i64 {
         .saturating_mul(2)
         .saturating_add(60)
         .max(3660)
+}
+
+/// How many finished second-step challenges one account may hold: more than the challenge
+/// limiter allows over the time they are remembered, with one extra window of room.
+fn used_challenges_per_account(ttl_secs: i64) -> usize {
+    let windows =
+        ttl_secs.max(0).saturating_add(CHALLENGES_WINDOW_SECS - 1) / CHALLENGES_WINDOW_SECS;
+    let allowed = windows
+        .saturating_add(1)
+        .saturating_mul(CHALLENGES_PER_WINDOW);
+    usize::try_from(allowed).unwrap_or(usize::MAX)
 }
 
 impl<S, P, K> Deref for Api<S, P, K> {
@@ -1023,5 +1055,15 @@ mod tests {
         // Still remembered well past the old 3660s floor and up through 2 * 3600 + 59s.
         assert!(used_challenges.contains(b"challenge-blob", now + 4000));
         assert!(used_challenges.contains(b"challenge-blob", now + 2 * 3600 + 59));
+    }
+
+    #[test]
+    fn an_account_s_challenge_share_is_above_what_the_limiter_allows() {
+        // Default retention is a little over an hour; the limiter allows 120 in that hour.
+        assert!(used_challenges_per_account(3660) > 120);
+        // A day-long mailed code is remembered for two days.
+        let day = challenge_replay_ttl(86_400);
+        assert!(used_challenges_per_account(day) > 120);
+        assert!(used_challenges_per_account(day) > used_challenges_per_account(3660));
     }
 }

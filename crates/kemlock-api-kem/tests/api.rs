@@ -868,6 +868,62 @@ async fn one_account_fills_only_its_share_of_the_spent_login_states() {
 }
 
 #[tokio::test]
+async fn one_account_fills_only_its_share_of_the_spent_challenges() {
+    let app = App::new(true);
+    let (one, other) = (
+        kemlock_domain::UserId::random(),
+        kemlock_domain::UserId::random(),
+    );
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(one, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    assert!(
+        held > 120,
+        "the share is above what the challenge limiter allows in an hour"
+    );
+    assert_eq!(
+        app.api.consume_challenge(other, b"another's", app.now()),
+        Ok(true),
+        "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
+async fn a_full_challenge_share_refuses_before_the_code_is_checked() {
+    let app = App::new(true);
+    let client = app.client();
+    let secret = two_step_account(&app, &client, "sam@example.org").await;
+    let user = app
+        .store
+        .user_by_email("sam@example.org")
+        .expect("the account")
+        .id;
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(user, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    let challenge = challenge_from(&client, "sam@example.org", peer(1)).await;
+    let refused = second_step_from(&client, &challenge, &totp_now(&app, &secret), peer(1)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        refused.json()
+    );
+}
+
+#[tokio::test]
 async fn a_replayed_login_state_takes_no_turn_in_the_account_s_line() {
     let app = App::new(true);
     let client = app.client();
