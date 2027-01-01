@@ -632,18 +632,21 @@ impl SqlStore {
         // The first `limit` positions of all read so far, each with its length and its query.
         let mut first: Vec<(Uuid, i64, i64, usize)> = Vec::new();
         let mut seen = 0usize;
-        for (at, query) in queries.iter().enumerate() {
-            let rows: Vec<(Uuid, i64, i64)> = query
-                .clone()
-                .select_only()
-                .column(items::Column::Origin)
-                .column(items::Column::Seq)
-                .column_as(Expr::cust(self.ciphertext_length()), "bytes")
-                .limit(u64::from(limit) + 1)
-                .into_tuple()
-                .all(self.reader())
-                .await
-                .store()?;
+        let probes: Vec<_> = queries
+            .iter()
+            .map(|query| {
+                query
+                    .clone()
+                    .select_only()
+                    .column(items::Column::Origin)
+                    .column(items::Column::Seq)
+                    .column_as(Expr::cust(self.ciphertext_length()), "bytes")
+                    .limit(u64::from(limit) + 1)
+                    .into_tuple::<(Uuid, i64, i64)>()
+            })
+            .collect();
+        for (at, probe) in probes.into_iter().enumerate() {
+            let rows = probe.all(self.reader()).await.store()?;
             seen += rows.len();
             first.extend(
                 rows.into_iter()
