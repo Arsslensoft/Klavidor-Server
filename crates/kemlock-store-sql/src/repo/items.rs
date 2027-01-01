@@ -139,34 +139,7 @@ impl ItemStore for SqlStore {
     }
 
     async fn headers_of(&self, ids: &[ItemId]) -> Result<Vec<Item>, StoreError> {
-        let mut found = Vec::new();
-        for chunk in distinct(ids).chunks(500) {
-            let rows = items::Entity::find()
-                .select_only()
-                .columns([
-                    items::Column::Id,
-                    items::Column::OwnerType,
-                    items::Column::OwnerId,
-                    items::Column::Kind,
-                    items::Column::Format,
-                    items::Column::Revision,
-                    items::Column::KeyVersion,
-                    items::Column::DeletedAt,
-                    items::Column::UpdatedAt,
-                    items::Column::Origin,
-                    items::Column::Seq,
-                    items::Column::Hlc,
-                ])
-                .filter(items::Column::Id.is_in(chunk.to_vec()))
-                .into_model::<Header>()
-                .all(self.reader())
-                .await
-                .store()?;
-            for row in rows {
-                found.push(row.into_row().into_domain()?);
-            }
-        }
-        Ok(found)
+        headers_in(self.reader(), ids).await
     }
 
     async fn sizes_of(&self, ids: &[ItemId]) -> Result<Vec<ItemSize>, StoreError> {
@@ -733,6 +706,42 @@ pub(super) async fn refuse_unsigned(
         }
     }
     Ok(())
+}
+
+/// The items of `ids` that are stored, without their sealed values, read on `db`: the connection,
+/// or a transaction.
+pub(super) async fn headers_in<C: ConnectionTrait>(
+    db: &C,
+    ids: &[ItemId],
+) -> Result<Vec<Item>, StoreError> {
+    let mut found = Vec::new();
+    for chunk in distinct(ids).chunks(500) {
+        let rows = items::Entity::find()
+            .select_only()
+            .columns([
+                items::Column::Id,
+                items::Column::OwnerType,
+                items::Column::OwnerId,
+                items::Column::Kind,
+                items::Column::Format,
+                items::Column::Revision,
+                items::Column::KeyVersion,
+                items::Column::DeletedAt,
+                items::Column::UpdatedAt,
+                items::Column::Origin,
+                items::Column::Seq,
+                items::Column::Hlc,
+            ])
+            .filter(items::Column::Id.is_in(chunk.to_vec()))
+            .into_model::<Header>()
+            .all(db)
+            .await
+            .store()?;
+        for row in rows {
+            found.push(row.into_row().into_domain()?);
+        }
+    }
+    Ok(found)
 }
 
 /// The body of a write transaction.
