@@ -1465,6 +1465,61 @@ async fn a_staged_item_cannot_grow_past_what_an_edit_could() {
     assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
 }
 
+#[tokio::test]
+async fn what_earlier_requests_staged_counts_against_the_next() {
+    let rig = rig();
+    let sam = rig.person().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = new_item_id();
+        let item = item_json(&sam.id.0.to_string(), &id, 1);
+        let stored = sam
+            .client
+            .send(
+                "PUT",
+                &format!("/kem/v1/items/{id}"),
+                Req {
+                    access_token: Some(&sam.session.access_token),
+                    headers: vec![("if-none-match", "*".to_owned())],
+                    body: Some(item),
+                    peer: Some(next_peer()),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+        ids.push(id);
+    }
+    let staged = json!({"rotationId": b64(&[7u8; 16]), "toVersion": 2, "items": [{
+        "id": ids[0],
+        "baseRevision": 1,
+        "ciphertext": b64(&[1; 64]),
+        "itemKey": b64(&[2; 60]),
+    }]});
+    // The other item is staged already, far longer than it is stored.
+    let other = kemlock_domain::ItemId(ids[1].parse().expect("an id"));
+    *rig.repo.staged.lock().expect("lock") = vec![(other, 100_000)];
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1_000),
+        });
+    let refused = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged.clone()))
+        .await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+
+    // Staged rows are rows: a full disk takes none.
+    rig.repo.staged.lock().expect("lock").clear();
+    rig.app.api.live.set_storage_low(true);
+    let refused = sam
+        .call("PUT", "/kem/v1/account/rotation/items", Some(staged))
+        .await;
+    assert_eq!(refused.problem(), "server-storage-low");
+}
+
 /// Installs new keys for an account with an authenticator app while `change` is written right
 /// after the password and the code are spent. The install must be refused and write nothing.
 async fn an_install_around(change: impl FnOnce(&mut User) + Send + 'static) {

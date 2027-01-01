@@ -36,7 +36,8 @@ use kemlock_app::federation_view::{CopyHolder, RotationReach};
 use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_app::profile::{Credentials, NewCredentials};
 use kemlock_app::rotation::{
-    InstallRequest, Plan, Rotation, RotationError, RotationManifest, RotationStore, StagedItem,
+    InstallRequest, MAX_ROTATION_ITEMS, Plan, Rotation, RotationError, RotationManifest,
+    RotationStore, StagedItem,
 };
 use kemlock_domain::sends::SendId;
 use kemlock_domain::unlock::{GrantId, KeyProtection};
@@ -44,6 +45,7 @@ use kemlock_domain::{
     ItemId, Owner, PasskeyId, PrfWrap, Revision, SpaceId, UserId, WriteSignature,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -900,15 +902,27 @@ where
             (item.id, length)
         })
         .collect();
-    crate::limits::check_resealed(
-        &api.store,
-        &api.live,
-        Owner::User(authed.actor.user),
-        &resealed,
-    )
-    .await?;
-    let staged = rotation(&api, &repos)
-        .stage(authed.actor.user, rotation_id, request.to_version, items)
+    // Staged rows are stored beside the items: they take room on the disk, and what every
+    // request of this rotation staged is held to the limits together.
+    crate::limits::server_has_room(&api.live)?;
+    let user = authed.actor.user;
+    let _turn = crate::limits::gate(user).await;
+    let rotation = rotation(&api, &repos);
+    let mut held: BTreeMap<ItemId, u64> = rotation
+        .staged_lengths(user, rotation_id)
+        .await?
+        .into_iter()
+        .collect();
+    held.extend(resealed);
+    if held.len() > MAX_ROTATION_ITEMS {
+        return Err(Problem::bad_request(
+            "a rotation stages at most 50000 items",
+        ));
+    }
+    let held: Vec<_> = held.into_iter().collect();
+    crate::limits::check_resealed(&api.store, &api.live, Owner::User(user), &held).await?;
+    let staged = rotation
+        .stage(user, rotation_id, request.to_version, items)
         .await?;
     Ok(Json(StagedDto { staged }))
 }

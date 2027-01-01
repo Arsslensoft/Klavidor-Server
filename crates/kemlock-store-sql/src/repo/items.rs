@@ -16,10 +16,12 @@ use crate::tables::federation::{change_meta, item_siblings};
 use crate::tables::space_chain::held;
 use crate::tables::space_tables::{collections, item_collections, spaces};
 use crate::tables::{
-    changes, erased_owners, items, server_meta, signed_writes, sync_horizon, users,
+    changes, erased_owners, items, rotation_staged_items, server_meta, signed_writes,
+    sync_horizon, users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
 use kemlock_app::quota::{ItemSize, StorageUse};
+use kemlock_app::rotation::STAGING_TTL;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
@@ -1104,6 +1106,15 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
     let unkept =
         super::unkept::purge_unkept(txn, OffsetDateTime::now_utc() - super::unkept::HELD_FOR)
             .await?;
+    // And what was staged for a key rotation that can't be installed any more.
+    rotation_staged_items::Entity::delete_many()
+        .filter(
+            rotation_staged_items::Column::StagedAt
+                .lt(utc(OffsetDateTime::now_utc() - STAGING_TTL)),
+        )
+        .exec(txn)
+        .await
+        .store()?;
     let old = Condition::all()
         .add(items::Column::DeletedAt.is_not_null())
         .add(items::Column::DeletedAt.lt(utc(before)));
