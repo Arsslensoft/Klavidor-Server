@@ -823,3 +823,106 @@ async fn a_replicated_change_moves_no_item_out_of_a_collection_its_writer_may_no
         Ok(ApplyOutcome::Applied)
     );
 }
+
+/// Any server whose space this one accepted can be first to make the copy of an account, under
+/// keys of its own. Such a copy is given no place in another server's space that confirmed the
+/// account under other keys.
+#[tokio::test]
+async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_not_confirm() {
+    use kemlock_crypto::{bundle::Bundle, kx1, sig1};
+    use kemlock_domain::Owner;
+    use kemlock_domain::spaces::Confirmation;
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::members::MemberAccount;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (home, other) = (ServerId::random(), ServerId::random());
+    let (space, owner, user) = (SpaceId::random(), UserId::random(), UserId::random());
+    let bundle = |n: u8| Bundle {
+        account_id: *user.as_bytes(),
+        key_version: 1,
+        kx1_public: kx1::PublicKey::from_bytes(&[n; 1600]).expect("length"),
+        sig_public: sig1::SigningKey::from_bytes(&[n; 64])
+            .public_key()
+            .expect("public key")
+            .into(),
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    let settings = VaultFederation::federated(Owner::Space(space), home, vec![me]);
+    store.put_vault(&settings).await.expect("federated");
+
+    let template = common::user(&common::unique_email("planted"));
+    let planted = MemberAccount {
+        id: user,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: bundle(2).to_bytes(),
+        bundle_signature: template.bundle_signature.clone(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: 1,
+        created_at: AT.unix_timestamp(),
+        updated_at: AT.unix_timestamp(),
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(SpaceId::random()), other, &planted)
+        .await
+        .expect("the copy");
+
+    let confirmed = |keys: u8| {
+        let mut row = member(space, user, SpaceRole::Member, MemberState::Confirmed);
+        row.confirmation = Some(Confirmation {
+            by: owner,
+            at: AT,
+            fingerprint: bundle(keys).fingerprint().to_vec(),
+            member_key_version: 1,
+            statement: vec![3; 16],
+            signature: vec![4; 16],
+        });
+        SpaceRecord::Member(row)
+    };
+    let holds = async || {
+        SpaceRepo::load(&store, space)
+            .await
+            .expect("load")
+            .expect("the space")
+            .members
+            .iter()
+            .any(|m| m.user == user)
+    };
+    store
+        .apply_space_record(space, &confirmed(1))
+        .await
+        .expect("applied");
+    assert!(!holds().await, "the space confirmed other keys");
+    store
+        .apply_space_record(space, &confirmed(2))
+        .await
+        .expect("applied");
+    assert!(holds().await);
+}

@@ -10,7 +10,7 @@ use crate::error::StoreResult;
 use crate::repo::federation_wiring::note_once;
 use crate::store::SqlStore;
 use crate::tables::federation::vault_federation;
-use crate::tables::federation_wiring::erased_accounts;
+use crate::tables::federation_wiring::{erased_accounts, replicated_accounts};
 use crate::tables::items::owner_parts;
 use crate::tables::space_tables::{
     collection_grants, collection_keys, collections, group_members, groups, members,
@@ -18,8 +18,9 @@ use crate::tables::space_tables::{
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
-use kemlock_domain::spaces::{CollectionId, Grantee, GroupId, MemberState, SpaceState};
-use kemlock_domain::{Owner, SpaceId, UserId};
+use kemlock_crypto::bundle::Bundle;
+use kemlock_domain::spaces::{CollectionId, Grantee, GroupId, Member, MemberState, SpaceState};
+use kemlock_domain::{Owner, ServerId, SpaceId, UserId};
 use kemlock_federation::home::Policy;
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{PolicyState, SpaceMirror, SpaceRecord, SpaceSnapshot};
@@ -77,7 +78,86 @@ pub(super) async fn refuse_named_id<C: ConnectionTrait>(
     Ok(())
 }
 
+/// The fingerprint of an account's bundle, when it is one.
+fn fingerprint_of(public_bundle: &[u8]) -> Option<Vec<u8>> {
+    Bundle::from_bytes(public_bundle)
+        .ok()
+        .map(|bundle| bundle.fingerprint().to_vec())
+}
+
 impl SqlStore {
+    /// Whether the account held for `member` is a copy made on the word of some other server's
+    /// space, with other keys than `space` confirmed for them. Any server whose space this one
+    /// accepted can be first to make a copy of an account, under keys of its own.
+    async fn copy_holds_other_keys(
+        &self,
+        space: SpaceId,
+        member: &Member,
+    ) -> Result<bool, StoreError> {
+        let (Some(confirmation), MemberState::Confirmed) = (&member.confirmation, member.state)
+        else {
+            return Ok(false);
+        };
+        let Some(homed) = VaultRepo::get_vault(self, Owner::Space(space)).await? else {
+            return Ok(false);
+        };
+        let Some(copy) = replicated_accounts::Entity::find_by_id(member.user.0)
+            .one(self.writer())
+            .await
+            .store()?
+        else {
+            return Ok(false);
+        };
+        if copy.home == homed.home.0
+            || copy.origin == Some(homed.home.0)
+            || copy.home == self.origin().0
+        {
+            return Ok(false);
+        }
+        // A copy that follows the account's own vault is that server's word.
+        let personal = VaultRepo::get_vault(self, Owner::User(member.user)).await?;
+        if personal.is_some_and(|v| v.policy == Policy::Federated) {
+            return Ok(false);
+        }
+        let Some(user) = UserRepo::by_id(self, member.user).await? else {
+            return Ok(false);
+        };
+        Ok(fingerprint_of(&user.public_bundle).as_ref() != Some(&confirmation.fingerprint))
+    }
+
+    /// The same asked the other way round, when the space's place for the account is here first:
+    /// whether a copy `home` is about to make, of an account not held yet, has other keys than a
+    /// space of a third server confirmed for it.
+    pub(super) async fn other_keys_confirmed_elsewhere(
+        &self,
+        user: UserId,
+        public_bundle: &[u8],
+        home: ServerId,
+        origin: Option<ServerId>,
+    ) -> Result<bool, StoreError> {
+        let places = members::Entity::find()
+            .filter(members::Column::UserId.eq(user.0))
+            .filter(members::Column::State.eq(MemberState::Confirmed.as_str()))
+            .filter(members::Column::ConfirmedFingerprint.is_not_null())
+            .all(self.writer())
+            .await
+            .store()?;
+        let fingerprint = fingerprint_of(public_bundle);
+        for place in places {
+            if place.confirmed_fingerprint == fingerprint {
+                continue;
+            }
+            let space = Owner::Space(SpaceId(place.space_id));
+            let Some(homed) = VaultRepo::get_vault(self, space).await? else {
+                continue;
+            };
+            if homed.home != home && Some(homed.home) != origin && homed.home != self.origin() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `user` is an un-federated local account that a foreign home of `space` has no
     /// authority to enroll or grant access to.
     ///
@@ -250,6 +330,13 @@ impl SpaceMirror for SqlStore {
                 {
                     tracing::warn!(%space, user = %m.user, "rejected federated space member targeting an un-federated local account");
                     return Ok(());
+                }
+                if !state.members.iter().any(|held| held.user == m.user)
+                    && self.copy_holds_other_keys(space, m).await?
+                {
+                    tracing::warn!(%space, user = %m.user, "did not add a member whose copied account has other keys than the space confirmed");
+                    let target = m.user.0.to_string();
+                    return note_once(self.writer(), "federation.member_keys_differ", target).await;
                 }
                 changes.members.push(m.clone());
             }

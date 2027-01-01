@@ -962,6 +962,15 @@ thief's key; a person with one device has no way in at that server. The alternat
 device whose hash is not known, would lock out all the devices that weren't copied before the home
 died.
 
+**A copy made on one server's word.** Any server whose space a server accepted can be first to make
+the copy of an account there, with keys and devices of its choosing. A copy that follows neither a
+space's home nor the account's own federated vault is given no place in that space unless its bundle
+is the one the space confirmed for the member, and is not made where the space's place is already
+held under another. The admin is told by an event (`federation.member_keys_differ`). A member who
+has just replaced their keys is added once the space has confirmed the new ones. A server that makes
+the copy with the member's real, public bundle and devices of its own passes this: ruling that out
+needs the account's own server to vouch for what a space's home says, which the records do not carry.
+
 **A named id is not free.** A replica can hold a member's place in a space before, or without, the
 account it names. Registration lets the client choose the id, so no account made on a server takes
 one that the server already names: in a space's member, group, grant or key rows, as a federated

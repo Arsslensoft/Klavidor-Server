@@ -1677,6 +1677,18 @@ impl SqlStore {
                 }
             }
         }
+        // A new copy made for a space doesn't get to be someone another server's space confirmed
+        // under other keys.
+        if existing.is_none()
+            && matches!(vault, Owner::Space(_))
+            && self
+                .other_keys_confirmed_elsewhere(account.id, &account.public_bundle, home, origin)
+                .await?
+        {
+            let target = account.id.0.to_string();
+            note_once(self.writer(), "federation.member_keys_differ", target).await?;
+            return Ok(Some(refused));
+        }
         let mut user = user_of(account, existing.as_ref())?;
         // The home of the account's own vault speaks over a copy some other server made of it:
         // what that server said the keys were is not held against the home's.
