@@ -41,14 +41,13 @@ use time::format_description::well_known::Rfc3339;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-/// Requests per address an hour. The account's own limit (10 an hour) is in the use case; this one
-/// stops one address spraying requests at many accounts.
+/// Requests per address an hour: stops one address spraying requests at many accounts.
 const REQUESTS_PER_IP_PER_HOUR: u32 = 30;
 
-/// Requests per address and email an hour, whether or not the email has an account: so one address
-/// can't use up an account's 10 (and the owner's mailbox) alone, and the 429 it gets past this is
-/// the same for every email.
-const REQUESTS_PER_EMAIL_PER_IP_PER_HOUR: u32 = 3;
+/// Requests per address and email an hour, whether or not the email has an account, so the 429 past
+/// it is the same for every email. An address can be shared (an office, a carrier), so this is
+/// well above what one person asks; what an account is mailed is limited apart, in the use case.
+const REQUESTS_PER_EMAIL_PER_IP_PER_HOUR: u32 = 10;
 
 /// The limiter of this router, held in an extension so the shared `Api` state needn't know it.
 #[derive(Debug)]
@@ -751,7 +750,7 @@ where
     request_body = ApprovalRequestBody,
     responses(
         (status = 201, description = "The request exists (the same answer for an unknown email). Show `phrase` and poll", body = ApprovalRequestResponse),
-        (status = 429, description = "Ten requests an hour per account", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Ten requests an hour per address for an email, or thirty per address", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

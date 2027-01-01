@@ -399,11 +399,11 @@ fn from(app: &App, n: u8) -> Client {
 }
 
 #[tokio::test]
-async fn one_address_asks_three_times_an_hour_for_one_email_whether_or_not_it_has_an_account() {
+async fn one_address_asks_ten_times_an_hour_for_one_email_whether_or_not_it_has_an_account() {
     let (app, _open, _session) = open_device().await;
     let new_device = from(&app, 1);
     for email in [EMAIL, "nobody@example.org"] {
-        for _ in 0..3 {
+        for _ in 0..10 {
             assert_eq!(ask(&new_device, email).await.status, StatusCode::CREATED);
         }
         let refused = ask(&new_device, email).await;
@@ -418,8 +418,7 @@ async fn one_address_asks_three_times_an_hour_for_one_email_whether_or_not_it_ha
 #[tokio::test]
 async fn an_account_takes_thirty_requests_an_hour_and_past_them_still_lists_them() {
     let (app, open, session) = open_device().await;
-    // Thirty requests from ten addresses (each in a network of its own), so no address is over
-    // its own limit of three.
+    // Thirty requests from ten addresses, each in a network of its own.
     for n in 0..30u8 {
         let asked = ask(&from(&app, 1 + n / 3), EMAIL).await;
         assert_eq!(asked.status, StatusCode::CREATED, "{n}: {:?}", asked.json());
