@@ -25,7 +25,7 @@ spec:
         {{- /* New pods on each upgrade, so that a changed URL in the chart's Secret is read. Not a
                hash of the URL: whoever may read pods but not Secrets could guess the password
                from it. */}}
-        kemlock/release-revision: {{ .Release.Revision | quote }}
+        klavidor.org/release-revision: {{ .Release.Revision | quote }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
