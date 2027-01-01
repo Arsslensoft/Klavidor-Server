@@ -5,6 +5,7 @@
 mod common;
 
 use common::{draft, memory, put, user_owner};
+use kemlock_app::admin::{AdminEventRepo, EventFilter};
 use kemlock_app::federation_view::{Resolution, SiblingSet};
 use kemlock_app::ports::{Event, EventLog, ItemStore, StoreError, UserRepo};
 use kemlock_app::spaces::{EarlierPromotion, SpaceChainRepo};
@@ -749,6 +750,17 @@ async fn a_signature_is_kept_once_and_an_item_id_of_another_owner_is_refused() {
     let records = records_of(&a, owner).await;
     let outcome = ReplicaStore::apply(&b, &records[0].0, &records[0].1).await;
     assert!(matches!(outcome, Err(StoreError::Duplicate)));
+    // The admin is told once that this vault has an entry left out.
+    let again = ReplicaStore::apply(&b, &records[0].0, &records[0].1).await;
+    assert!(matches!(again, Err(StoreError::Duplicate)));
+    let filter = EventFilter {
+        action: Some("federation.item_id_taken".to_owned()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&b, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
 }
 
 /// Each vault's log has its own (origin, sequence) numbers: a record that takes the number a

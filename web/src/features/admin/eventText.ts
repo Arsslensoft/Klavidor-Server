@@ -106,6 +106,8 @@ const ACTIONS: Record<string, MessageId> = {
   [`emergency.read_file`]: 'admin.events.action.emergencyReadFile',
   // Federation
   [`federation.account_keys_differ`]: 'admin.events.action.federationKeysDiffer',
+  [`federation.collection_id_taken`]: 'admin.events.action.federationCollectionIdTaken',
+  [`federation.item_id_taken`]: 'admin.events.action.federationItemIdTaken',
   [`federation.erasure_forwarded`]: 'admin.events.action.federationErasureForwarded',
   [`federation.vault_erased`]: 'admin.events.action.federationVaultErased',
   [`federation.waiting_resumed`]: 'admin.events.action.federationResumed',

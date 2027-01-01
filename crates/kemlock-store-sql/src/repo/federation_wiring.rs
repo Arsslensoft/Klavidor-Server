@@ -367,6 +367,37 @@ fn keep_held_keys(next: &mut User, held: &User) {
 /// Notes for the admin that the home of `user`'s vault holds other keys than this server under
 /// the same version, so the ones held here stay until a higher version arrives. Once for each
 /// version held, however often the home says it.
+/// Records `action` about `target` for the admin, unless it was recorded before.
+pub(super) async fn note_once(
+    db: &impl ConnectionTrait,
+    action: &'static str,
+    target: String,
+) -> Result<(), StoreError> {
+    let noted = events::Entity::find()
+        .filter(events::Column::Action.eq(action))
+        .filter(events::Column::Target.eq(target.as_str()))
+        .count(db)
+        .await
+        .store()?;
+    if noted > 0 {
+        return Ok(());
+    }
+    events::Entity::insert(events::active_with_ip(
+        Event {
+            actor: None,
+            device: None,
+            action,
+            target: Some(target),
+            at: OffsetDateTime::now_utc(),
+        },
+        None,
+    ))
+    .exec(db)
+    .await
+    .store()?;
+    Ok(())
+}
+
 async fn note_other_keys(db: &impl ConnectionTrait, user: &User) -> Result<(), StoreError> {
     const ACTION: &str = "federation.account_keys_differ";
     let target = user.id.0.to_string();

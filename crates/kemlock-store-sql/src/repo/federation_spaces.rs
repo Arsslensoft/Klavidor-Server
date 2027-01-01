@@ -7,6 +7,7 @@
 //! of a member replaced as a set, or the removal of an entity that is gone.
 
 use crate::error::StoreResult;
+use crate::repo::federation_wiring::note_once;
 use crate::store::SqlStore;
 use crate::tables::federation::vault_federation;
 use crate::tables::federation_wiring::erased_accounts;
@@ -173,31 +174,40 @@ impl SpaceMirror for SqlStore {
         collections: &[CollectionId],
         groups: &[GroupId],
     ) -> Result<bool, StoreError> {
+        let mut taken = false;
         if !collections.is_empty() {
             let ids: Vec<Uuid> = collections.iter().map(|c| c.0).collect();
-            let taken = collections::Entity::find()
+            taken = collections::Entity::find()
                 .filter(collections::Column::Id.is_in(ids))
                 .filter(collections::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
-                .store()?;
-            if taken.is_some() {
-                return Ok(true);
-            }
+                .store()?
+                .is_some();
         }
-        if !groups.is_empty() {
+        if !taken && !groups.is_empty() {
             let ids: Vec<Uuid> = groups.iter().map(|g| g.0).collect();
-            let taken = groups::Entity::find()
+            taken = groups::Entity::find()
                 .filter(groups::Column::Id.is_in(ids))
                 .filter(groups::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
-                .store()?;
-            if taken.is_some() {
-                return Ok(true);
+                .store()?
+                .is_some();
+        }
+        if taken {
+            // The record is dropped for good, and items of that collection with it: tell the admin.
+            let noted = note_once(
+                self.writer(),
+                "federation.collection_id_taken",
+                space.0.to_string(),
+            )
+            .await;
+            if let Err(error) = noted {
+                tracing::warn!(%error, "a taken collection id was not noted");
             }
         }
-        Ok(false)
+        Ok(taken)
     }
 
     async fn apply_space_record(

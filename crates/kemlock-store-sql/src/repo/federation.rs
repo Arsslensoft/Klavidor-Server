@@ -12,7 +12,7 @@ use super::federation_forget::{
     drop_pending_offers, former_peer_key, release_copies_of, release_members_of_the_gone,
     speak_here,
 };
-use super::federation_wiring::may_edit;
+use super::federation_wiring::{may_edit, note_once};
 use crate::convert::{corrupt, from_i64, to_i64};
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
@@ -1049,6 +1049,24 @@ async fn moves_out_of_reach(
         .is_some_and(|member| may_edit(&state, member, held, made_secs)))
 }
 
+/// Tells the admin, once for a vault, that a record of it names an item id that another vault here
+/// holds: ids are one namespace, and whichever arrived first keeps it.
+async fn note_item_id_taken<C: ConnectionTrait>(
+    db: &C,
+    record: &ChangeRecord,
+) -> Result<(), StoreError> {
+    let elsewhere = items::Entity::find_by_id(record.item.0)
+        .one(db)
+        .await
+        .store()?
+        .is_some_and(|row| (row.owner_type, row.owner_id) != owner_parts(record.owner));
+    if !elsewhere {
+        return Ok(());
+    }
+    let (_, vault) = owner_parts(record.owner);
+    note_once(db, "federation.item_id_taken", vault.to_string()).await
+}
+
 pub(super) async fn is_home(
     txn: &DatabaseTransaction,
     server: ServerId,
@@ -1295,7 +1313,14 @@ impl ReplicaStore for SqlStore {
     ) -> Result<ApplyOutcome, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let result = apply_in(&txn, self.origin(), record, signature, rank).await;
-        finish(txn, result).await
+        let result = finish(txn, result).await;
+        if matches!(result, Err(StoreError::Duplicate)) {
+            // The item is left out for good while its id is taken: the admin is told.
+            if let Err(error) = note_item_id_taken(self.writer(), record).await {
+                tracing::warn!(%error, "a taken item id was not noted");
+            }
+        }
+        result
     }
 
     async fn holds_change(&self, owner: Owner, key: ChangeKey) -> Result<bool, StoreError> {

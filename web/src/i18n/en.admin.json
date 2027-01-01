@@ -240,6 +240,8 @@
   "admin.events.action.federationErasureForwarded": "Passed an account erasure on to a federated server",
   "admin.events.action.federationKeysDiffer": "Kept an account's keys: its home server holds other ones. Replace the vault key again at the home server.",
   "admin.events.action.federationVaultErased": "Erased a federated copy of a vault",
+  "admin.events.action.federationItemIdTaken": "Left out entries of a federated vault: another vault here already uses their identifiers",
+  "admin.events.action.federationCollectionIdTaken": "Left out a collection or group of a federated space: another space here already uses its identifier",
   "admin.events.action.federationResumed": "Resumed held federation changes",
   "admin.events.action.federationCancelled": "Dropped held federation changes",
   "admin.events.action.userSignOut": "Signed an account out everywhere",

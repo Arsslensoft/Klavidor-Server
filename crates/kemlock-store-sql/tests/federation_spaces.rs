@@ -4,6 +4,7 @@
 mod common;
 
 use common::{draft, memory, put};
+use kemlock_app::admin::{AdminEventRepo, EventFilter};
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{ServerInfo, StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
@@ -426,6 +427,16 @@ async fn a_collection_or_group_of_another_space_is_reported_before_a_record_name
             .await,
         Ok(false)
     );
+    // The admin is told of the clash once for the space whose record is left out.
+    let filter = EventFilter {
+        action: Some("federation.collection_id_taken".to_owned()),
+        target: Some(mine.0.to_string()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
 }
 
 #[tokio::test]
