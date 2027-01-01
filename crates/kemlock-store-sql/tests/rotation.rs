@@ -269,6 +269,49 @@ async fn rotation(store: &SqlStore) {
     );
 }
 
+/// Staged items too large to be held together are installed a piece at a time, all of them.
+async fn a_vault_of_large_items_is_installed_in_pieces(store: &SqlStore) {
+    let sam = account(store).await;
+    let owner = Owner::User(sam.id);
+    let ids: Vec<ItemId> = (0..5).map(|_| ItemId::random()).collect();
+    for id in &ids {
+        put(store, draft(*id, owner, None, 1)).await;
+    }
+    let large = ids
+        .iter()
+        .map(|id| StagedItem {
+            ciphertext: vec![0x77; 2 * 1024 * 1024],
+            ..staged(*id, 1)
+        })
+        .collect();
+    assert_eq!(
+        RotationStore::stage(
+            store,
+            sam.id,
+            ROTATION,
+            large,
+            T0,
+            T0 - time::Duration::hours(2)
+        )
+        .await,
+        Ok(5)
+    );
+    RotationStore::install(store, install_of(&sam, request()))
+        .await
+        .expect("the install");
+    for id in ids {
+        let item = ItemStore::get(store, id)
+            .await
+            .expect("read")
+            .expect("item");
+        assert_eq!(item.revision, Revision(2));
+        assert_eq!(
+            item.ciphertext.map(|sealed| sealed.len()),
+            Some(2 * 1024 * 1024)
+        );
+    }
+}
+
 async fn a_stale_account_row_writes_nothing(store: &SqlStore) {
     let sam = account(store).await;
     let id = ItemId::random();
@@ -346,6 +389,25 @@ async fn staging_is_per_attempt_and_can_be_abandoned(store: &SqlStore) {
     assert_eq!(
         RotationStore::stage(store, sam.id, [8; 16], vec![], T0, since).await,
         Ok(0)
+    );
+}
+
+/// Rows of a rotation that was never installed don't stay until the account comes back.
+async fn the_daily_purge_drops_staged_rows_that_ran_out(store: &SqlStore) {
+    let sam = account(store).await;
+    let id = ItemId::random();
+    put(store, draft(id, Owner::User(sam.id), None, 1)).await;
+    let since = T0 - time::Duration::hours(2);
+    assert_eq!(
+        RotationStore::stage(store, sam.id, ROTATION, vec![staged(id, 1)], T0, since).await,
+        Ok(1)
+    );
+    ItemStore::purge_tombstones(store, T0 - time::Duration::days(180))
+        .await
+        .expect("purged");
+    assert_eq!(
+        RotationStore::staged_lengths(store, sam.id, ROTATION, since).await,
+        Ok(vec![])
     );
 }
 
@@ -1243,9 +1305,11 @@ async fn a_new_secret_key_installs_its_records_and_copy(store: &SqlStore) {
 async fn all(store: &SqlStore) {
     a_vault_that_takes_signed_writes_only_installs_no_unsigned_item(store).await;
     rotation(store).await;
+    a_vault_of_large_items_is_installed_in_pieces(store).await;
     a_stale_account_row_writes_nothing(store).await;
     a_move_that_landed_refuses_the_install(store).await;
     staging_is_per_attempt_and_can_be_abandoned(store).await;
+    the_daily_purge_drops_staged_rows_that_ran_out(store).await;
     wraps_written_through_the_repos_are_all_seen_and_replaced(store).await;
     an_approval_that_holds_the_old_root_key_does_not_survive_the_install(store).await;
     a_grant_that_names_the_account_as_contact_goes_back_to_waiting(store).await;

@@ -11,9 +11,14 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::{Actor, AppError};
+use kemlock_domain::UserId;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, PoisonError, Weak};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 /// JSON bodies are capped at 2 MiB (design, "Limits").
@@ -96,19 +101,92 @@ impl<S: Send + Sync> FromRequest<S> for Body {
     }
 }
 
+/// How many batch bodies the server holds at once, and how many one account may.
+const BATCH_PLACES: usize = 8;
+const BATCH_PLACES_AN_ACCOUNT: usize = 2;
+/// How long a batch waits for a place before it is asked to try again.
+const BATCH_WAIT: Duration = Duration::from_millis(200);
+
+static SERVER_BATCHES: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(BATCH_PLACES)));
+static ACCOUNT_BATCHES: LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Semaphore>>>> =
+    LazyLock::new(Default::default);
+
+/// Places held for one batch body, released when the answer is done.
+struct BatchPlace {
+    _server: OwnedSemaphorePermit,
+    _account: Option<OwnedSemaphorePermit>,
+}
+
 /// Request body extractor capped at [`MAX_BATCH_BODY_BYTES`] for batch writes and manifests.
-#[derive(Debug)]
-pub struct BatchBody(pub Body);
+/// Places are taken before the body is read, and held until the answer.
+pub struct BatchBody {
+    body: Body,
+    _place: BatchPlace,
+}
+
+impl std::ops::Deref for BatchBody {
+    type Target = Body;
+
+    fn deref(&self) -> &Body {
+        &self.body
+    }
+}
+
+impl BatchBody {
+    /// Parses the body as JSON, with problem+json errors.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, Problem> {
+        self.body.json()
+    }
+}
+
+async fn take_place(slots: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Problem> {
+    match tokio::time::timeout(BATCH_WAIT, slots.acquire_owned()).await {
+        Ok(Ok(place)) => Ok(place),
+        _ => Err(rate_limited(1)),
+    }
+}
+
+fn account_batches(account: UserId) -> Arc<Semaphore> {
+    let mut held = ACCOUNT_BATCHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(slots) = held.get(&account).and_then(Weak::upgrade) {
+        slots
+    } else {
+        held.retain(|_, slots| slots.strong_count() > 0);
+        let slots = Arc::new(Semaphore::new(BATCH_PLACES_AN_ACCOUNT));
+        held.insert(account, Arc::downgrade(&slots));
+        slots
+    }
+}
+
+async fn take_batch_place(account: Option<UserId>) -> Result<BatchPlace, Problem> {
+    let server = take_place(SERVER_BATCHES.clone()).await?;
+    let account = match account {
+        Some(account) => Some(take_place(account_batches(account)).await?),
+        None => None,
+    };
+    Ok(BatchPlace {
+        _server: server,
+        _account: account,
+    })
+}
 
 impl<S: Send + Sync> FromRequest<S> for BatchBody {
     type Rejection = Problem;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Problem> {
+        let account = req.extensions().get::<UserId>().copied();
+        let place = take_batch_place(account).await?;
         let body: HttpBody = req.into_body();
-        axum::body::to_bytes(body, MAX_BATCH_BODY_BYTES)
+        let bytes = axum::body::to_bytes(body, MAX_BATCH_BODY_BYTES)
             .await
-            .map(|b| BatchBody(Body(b)))
-            .map_err(|_| Problem::payload_too_large())
+            .map_err(|_| Problem::payload_too_large())?;
+        Ok(BatchBody {
+            body: Body(bytes),
+            _place: place,
+        })
     }
 }
 
@@ -419,8 +497,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, api: &Api<S, P, K>) -> Result<Self, Problem> {
-        if let Some(authed) = parts.extensions.get::<Authed>() {
-            return Ok(authed.clone());
+        if let Some(authed) = parts.extensions.get::<Authed>().cloned() {
+            parts.extensions.insert(authed.actor.user);
+            return Ok(authed);
         }
         let token = dpop_auth_token(&parts.headers)
             .ok_or_else(|| dpop_challenge("send Authorization: DPoP <access token>"))?;
@@ -484,6 +563,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
             .map_err(|e| dpop_problem(api, e))?;
         // The device was used; the device list shows when.
         api.note_use(actor.device).await;
+        parts.extensions.insert(actor.user);
         Ok(Authed {
             actor,
             jkt,
@@ -622,5 +702,18 @@ mod tests {
             &trusted,
             None
         ));
+    }
+
+    #[tokio::test]
+    async fn an_account_holds_two_batch_bodies_at_once() {
+        let account = UserId::random();
+        let first = take_batch_place(Some(account)).await.expect("first");
+        let second = take_batch_place(Some(account)).await.expect("second");
+        let third = take_batch_place(Some(account)).await;
+        assert!(third.is_err());
+        drop(first);
+        let again = take_batch_place(Some(account)).await.expect("after one ends");
+        drop(second);
+        drop(again);
     }
 }

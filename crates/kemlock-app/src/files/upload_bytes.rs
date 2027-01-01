@@ -3,7 +3,7 @@
 //! arrived and storage accepted them as a `KMA1` file.
 
 use super::ports::{AttachmentRepo, BlobStore, BlobUpload, BodySource};
-use super::{FileError, FilesConfig, Use, own_attachment};
+use super::{FileError, FilesConfig, UploadSlots, Use, own_attachment};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, Event, EventLog, ItemStore};
 use crate::quota::check;
@@ -19,6 +19,8 @@ pub struct UploadBytes<I, R, A, B, V, C> {
     pub events: V,
     pub clock: C,
     pub config: FilesConfig,
+    /// The uploads running on this server.
+    pub slots: UploadSlots,
 }
 
 impl<I, R, A, B, V, C> UploadBytes<I, R, A, B, V, C>
@@ -55,6 +57,8 @@ where
         if attachment.is_ready() {
             return Err(FileError::AlreadyUploaded);
         }
+        // Before any byte is stored, and held until the upload below is done with.
+        let _slot = self.slots.claim(file, actor.user)?;
         // The limit may have been lowered since the upload started.
         self.config.limits.check(attachment.size)?;
         // So may the owner's quota. What the owner stores counts this file already, announced, so

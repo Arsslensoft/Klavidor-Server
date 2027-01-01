@@ -7,7 +7,10 @@ mod space_fakes;
 use fakes::{FakeEnv, FakeStore, actor};
 use file_fakes::{FakeAttachments, FakeBlobs, VecBody, kma1_bytes};
 use kemlock_app::Actor;
-use kemlock_app::files::{DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes};
+use kemlock_app::files::{
+    DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes, UploadSlots,
+};
+use kemlock_app::quota::StorageLimits;
 use kemlock_domain::spaces::{CollectionPermission, SpaceRole};
 use kemlock_domain::{Attachment, ItemId, Owner, SpaceId, UserId};
 use space_fakes::{SpaceWorld, Spaces};
@@ -84,6 +87,7 @@ impl Ctx {
             events: self.w.world.store.clone(),
             clock: self.w.world.env.clone(),
             config: FilesConfig::default(),
+            slots: UploadSlots::default(),
         }
     }
 
@@ -191,4 +195,25 @@ async fn an_outsider_and_a_removed_member_get_no_file_of_a_space() {
         c.delete().execute(&actor(c.sam), c.item, file.id).await,
         Err(FileError::KeysPending)
     );
+}
+
+#[tokio::test]
+async fn a_member_leaves_the_owner_a_tenth_of_the_storage() {
+    let c = Ctx::new().await;
+    c.w.world.store.set_charged(Owner::Space(c.space), c.sam);
+    let mut start = c.start();
+    start.config.storage = StorageLimits {
+        total: Some(100_000),
+        vault: None,
+    };
+    // A member may fill the space; the Owner can still add to their own vault while their own
+    // bytes stay within a tenth.
+    start
+        .execute(&actor(c.ana), c.item, 90_500)
+        .await
+        .expect("a member may use the space's room");
+    start
+        .execute(&actor(c.sam), ItemId::random(), 5_000)
+        .await
+        .expect("the Owner may still add to their own vault");
 }

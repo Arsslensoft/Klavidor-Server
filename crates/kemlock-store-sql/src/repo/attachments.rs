@@ -5,20 +5,21 @@ use crate::error::StoreResult;
 use crate::owner_lock::lock_owner;
 use crate::repo::items::lock_meta;
 use crate::repo::spaces::finish;
+use crate::repo::usage::total;
 use crate::store::SqlStore;
 use crate::tables::attachments::{self, PENDING, READY};
 use crate::tables::space_tables::spaces;
 use crate::tables::{erased_owners, items, users};
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::StoreError;
-use kemlock_app::quota::{QuotaRefusal, check};
+use kemlock_app::quota::{MAX_FILES_PER_ITEM, MAX_PENDING_UPLOADS, QuotaRefusal, check};
 use kemlock_domain::{Attachment, AttachmentId, Owner};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 /// Refuses (`NotFound`) a file for an account or a space that was erased while the announcement
 /// waited, as item writes are refused: the row would stay behind, where no erasure looks again. An
@@ -65,25 +66,68 @@ fn item_row() -> SelectStatement {
         .take()
 }
 
-/// What the owner's attachments announced, pending ones included, on `db`. Adds the sizes up here,
-/// not in SQL: `SUM` comes back as a different type on each backend.
+/// What the owner's attachments announced, pending ones included, on `db`. The database adds them
+/// up: an owner may have any number of rows.
 async fn bytes_of<C: ConnectionTrait>(db: &C, owner: Owner) -> Result<u64, StoreError> {
+    total(db, of_owner(owner), "size").await
+}
+
+fn of_owner(owner: Owner) -> Select<attachments::Entity> {
     let (kind, id) = match owner {
         Owner::User(user) => (Owner::TYPE_USER, user.0),
         Owner::Space(space) => (Owner::TYPE_SPACE, space.0),
     };
-    let sizes = attachments::Entity::find()
-        .select_only()
-        .column(attachments::Column::Size)
+    attachments::Entity::find()
         .filter(attachments::Column::OwnerType.eq(i16::from(kind)))
         .filter(attachments::Column::OwnerId.eq(id))
-        .into_tuple::<i64>()
-        .all(db)
+}
+
+/// Drops the owner's pending rows older than an hour. An upload that is running is younger than
+/// that: a body that stalls is broken off after two minutes.
+async fn drop_stale_pending(txn: &DatabaseTransaction, owner: Owner) -> Result<(), StoreError> {
+    let before = OffsetDateTime::now_utc() - Duration::hours(1);
+    attachments::Entity::delete_many()
+        .filter(attachments::Column::OwnerType.eq(i16::from(match owner {
+            Owner::User(_) => Owner::TYPE_USER,
+            Owner::Space(_) => Owner::TYPE_SPACE,
+        })))
+        .filter(attachments::Column::OwnerId.eq(match owner {
+            Owner::User(user) => user.0,
+            Owner::Space(space) => space.0,
+        }))
+        .filter(attachments::Column::Status.eq(PENDING))
+        .filter(attachments::Column::CreatedAt.lt(utc(before)))
+        .exec(txn)
         .await
         .store()?;
-    Ok(sizes.into_iter().fold(0u64, |total, size| {
-        total.saturating_add(u64::try_from(size).unwrap_or(0))
-    }))
+    Ok(())
+}
+
+/// Whether the owner of `attachment` has as many pending uploads, or its item as many files, as
+/// are taken.
+async fn too_many(txn: &DatabaseTransaction, attachment: &Attachment) -> Result<bool, StoreError> {
+    let mut pending = of_owner(attachment.owner)
+        .filter(attachments::Column::Status.eq(PENDING))
+        .count(txn)
+        .await
+        .store()?;
+    if pending >= MAX_PENDING_UPLOADS {
+        drop_stale_pending(txn, attachment.owner).await?;
+        pending = of_owner(attachment.owner)
+            .filter(attachments::Column::Status.eq(PENDING))
+            .count(txn)
+            .await
+            .store()?;
+    }
+    if pending >= MAX_PENDING_UPLOADS {
+        return Ok(true);
+    }
+    let of_item = attachments::Entity::find()
+        .filter(attachments::Column::ItemId.eq(attachment.item.0))
+        .count(txn)
+        .await
+        .store()?;
+    Ok(of_item >= MAX_FILES_PER_ITEM)
 }
 
 impl AttachmentRepo for SqlStore {
@@ -114,6 +158,10 @@ impl AttachmentRepo for SqlStore {
             // Erasures take this lock first too: none lands between the check and the row.
             lock_meta(&txn).await?;
             refuse_erased_owner(&txn, attachment.owner).await?;
+            // Bytes alone don't bound the rows: a file may be one byte, and never sent.
+            if too_many(&txn, attachment).await? {
+                return Ok(Err(QuotaRefusal::TooMany));
+            }
             if limit.is_some() {
                 // The owner's row is the lock across replicas on PostgreSQL and MySQL (see
                 // `owner_lock`); the gate above covers this process.

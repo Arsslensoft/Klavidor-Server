@@ -95,13 +95,13 @@ pub use ports::{
     KeyReplacement, MEMBER_CHANGED, NOT_AN_OWNER, OWNER_REQUIRED, SPACE_CHANGED, SpaceChanges,
     SpaceItemInfo, SpaceRepo,
 };
-pub use put_batch::PutSpaceBatch;
+pub use put_batch::{PutSpaceBatch, check_write_rights};
 pub use put_item::PutSpaceItem;
 pub use recovery::{
     RECOVERY_BOX_LEN, Recovered, RecoveryBox, RecoveryError, SpaceRecovery, SpaceRecoveryRepo,
     may_recover,
 };
-pub use replace_keys::{CollectionRekey, ReplaceKeys, ReplacementInput};
+pub use replace_keys::{CollectionRekey, ReplaceKeys, ReplacementInput, check_may_replace};
 pub use report_meta::{
     MAX_REPORT_META_BYTES, ReportMeta, ReportMetaError, ReportMetaRepo, SpaceReportMeta,
 };

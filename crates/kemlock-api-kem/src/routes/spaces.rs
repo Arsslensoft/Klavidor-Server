@@ -36,7 +36,7 @@ use kemlock_app::spaces::{
     EditCollectionInput, EditGroup, EditGroupInput, GetSpace, GrantAccess, InviteInput,
     InviteMember, KeyBoxFacts, KeyBoxKey, KeyBoxVerifier, ListMembers, ListSpaces, LookupAccount,
     Offboard, ReplaceKeys, ReplacementInput, ResealKeys, ResealMember, ResendInvitation,
-    RevokeGrant, SealedCollectionKey, SealedSpaceKey, SpaceRepo, SpacesError,
+    RevokeGrant, SealedCollectionKey, SealedSpaceKey, SpaceRepo, SpacesError, check_may_replace,
 };
 use kemlock_app::{Actor, AppError, b64url};
 use kemlock_domain::spaces::{
@@ -1828,7 +1828,7 @@ async fn replace_keys<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
     Path(id): Path<String>,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Json<BatchResponse>, Problem>
 where
     S: Store,
@@ -1864,6 +1864,8 @@ where
         super::write_sig::verify_writes_blocking(&env.api.store, caller.actor().user, writes)
             .await?;
     let space = space_id(&id)?;
+    // Before the limits: only who may replace the keys learns whether the space has room.
+    check_may_replace(&env.spaces, caller.actor().user, space).await?;
     let resealed: Vec<_> = writes
         .iter()
         .filter_map(|(_, write)| Some((write.id, crate::limits::length(write)?)))
@@ -1871,6 +1873,7 @@ where
     crate::limits::check_resealed(
         &env.api.store,
         &env.api.live,
+        caller.actor().user,
         Owner::Space(space),
         &resealed,
     )

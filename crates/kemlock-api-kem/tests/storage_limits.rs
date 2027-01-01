@@ -66,3 +66,191 @@ async fn a_full_disk_refuses_new_items_and_keeps_edits_and_deletes() {
     let taken = put(&client, &session, new, None).await;
     assert_eq!(taken.status, StatusCode::CREATED, "{:?}", taken.json());
 }
+
+#[tokio::test]
+async fn a_batch_that_is_too_long_or_repeats_an_item_is_refused_before_anything_is_looked_up() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    // Were the limits looked at first, each of these would be refused for the full disk.
+    app.api.live.set_storage_low(true);
+    let write = |id: &str| {
+        serde_json::json!({
+            "expectedRevision": null,
+            "item": item_json(&session.user_id, id, 1),
+        })
+    };
+    let long: Vec<Value> = (0..501).map(|_| write(&new_item_id())).collect();
+    let id = new_item_id();
+    let twice = vec![write(&id), write(&id)];
+    for writes in [long, twice] {
+        let refused = client
+            .send(
+                "POST",
+                "/kem/v1/items:batch",
+                Req {
+                    body: Some(serde_json::json!({ "writes": writes })),
+                    ..authed(&session)
+                },
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refused.json()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stranger_is_not_told_whether_an_account_has_room() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let sam = register_and_sign_in(&client, "sam@example.org").await;
+    let other = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let ana = register_and_sign_in(&other, "ana@example.org").await;
+    // Sam has no room for anything new.
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1),
+        });
+    let theirs = item_json(&sam.user_id, &new_item_id(), 1);
+    let single = put(&other, &ana, theirs.clone(), None).await;
+    assert_eq!(single.status, StatusCode::FORBIDDEN, "{:?}", single.json());
+    let batch = other
+        .send(
+            "POST",
+            "/kem/v1/items:batch",
+            Req {
+                body: Some(serde_json::json!({
+                    "writes": [{"expectedRevision": null, "item": theirs}],
+                })),
+                ..authed(&ana)
+            },
+        )
+        .await;
+    assert_eq!(batch.status, StatusCode::FORBIDDEN, "{:?}", batch.json());
+}
+
+#[tokio::test]
+async fn a_full_disk_refuses_an_edit_that_makes_an_item_much_longer() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+
+    app.api.live.set_storage_low(true);
+    let mut long = item_json(&session.user_id, &id, 2);
+    long["ciphertext"] = Value::String(b64(&[7; 4096]));
+    let refused = put(&client, &session, long.clone(), Some(1)).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+
+    app.api.live.set_storage_low(false);
+    let taken = put(&client, &session, long, Some(1)).await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
+}
+
+#[tokio::test]
+async fn deleting_an_item_the_server_never_held_is_held_like_a_new_one() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let mut gone = item_json(&session.user_id, &new_item_id(), 1);
+    gone["deleted"] = Value::Bool(true);
+    gone.as_object_mut()
+        .expect("an object")
+        .remove("ciphertext");
+    gone.as_object_mut().expect("an object").remove("itemKey");
+
+    // It would leave a row behind: not on a full disk,
+    app.api.live.set_storage_low(true);
+    let refused = put(&client, &session, gone.clone(), None).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+    app.api.live.set_storage_low(false);
+    // and not in a full vault.
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1),
+        });
+    let refused = put(&client, &session, gone, None).await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+}
+
+#[tokio::test]
+async fn repeated_small_edits_on_a_full_disk_end_in_507() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+
+    app.api.live.set_storage_low(true);
+    // Each edit stays within the slack a full disk still takes, and adds a log row.
+    let mut revision = 1u64;
+    let mut refused = None;
+    for _ in 0..5000 {
+        revision += 1;
+        let mut edit = item_json(&session.user_id, &id, revision);
+        edit["ciphertext"] = Value::String(b64(&vec![7; 64 + 200]));
+        let reply = put(&client, &session, edit, Some(revision - 1)).await;
+        if reply.status == StatusCode::INSUFFICIENT_STORAGE {
+            refused = Some(reply);
+            break;
+        }
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    }
+    let refused = refused.expect("the allowance on a full disk runs out");
+    assert_eq!(refused.problem(), "server-storage-low");
+
+    // Deleting still works once the allowance is spent.
+    let mut gone = item_json(&session.user_id, &id, revision);
+    gone["deleted"] = Value::Bool(true);
+    gone.as_object_mut()
+        .expect("an object")
+        .remove("ciphertext");
+    gone.as_object_mut().expect("an object").remove("itemKey");
+    let deleted = put(&client, &session, gone, Some(revision - 1)).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.json());
+}
+
+#[tokio::test]
+async fn an_account_at_the_log_bound_can_still_save_an_item_whose_log_is_full() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+    for revision in 2..=128 {
+        let edited = put(
+            &client,
+            &session,
+            item_json(&session.user_id, &id, revision),
+            Some(revision - 1),
+        )
+        .await;
+        assert_eq!(edited.status, StatusCode::OK, "{:?}", edited.json());
+    }
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(128 * kemlock_app::quota::CHANGE_ROW_BYTES),
+        });
+    let again = put(
+        &client,
+        &session,
+        item_json(&session.user_id, &id, 129),
+        Some(128),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+}

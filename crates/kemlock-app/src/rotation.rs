@@ -31,8 +31,8 @@ use kemlock_domain::unlock::{
     DeviceKeyCopy, EmergencyState, GrantId, KeyProtection, MAX_WRAPPED_KEY_LEN,
 };
 use kemlock_domain::{
-    ChangeId, DeviceId, Email, ItemError, ItemFormat, ItemId, KdfParams, Owner, PasskeyId, PrfWrap,
-    Revision, SpaceId, User, UserId, WriteSignature,
+    ChangeId, DeviceId, Email, Item, ItemError, ItemFormat, ItemId, KdfParams, Owner, PasskeyId,
+    PrfWrap, Revision, SpaceId, User, UserId, WriteSignature,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -674,6 +674,15 @@ where
         if items.is_empty() || items.len() > MAX_STAGE_BATCH {
             return Err(AppError::Invalid("a staging request holds 1 to 200 items").into());
         }
+        // What each staged item is checked against, without what the stored one seals.
+        let ids: Vec<ItemId> = items.iter().map(|s| s.id).collect();
+        let current: BTreeMap<ItemId, Item> = self
+            .items
+            .headers_of(&ids)
+            .await?
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
         let mut seen = BTreeSet::new();
         for staged in &items {
             if !seen.insert(staged.id) {
@@ -696,8 +705,7 @@ where
                 )
                 .into());
             }
-            let stored = self.items.get(staged.id).await?;
-            let fits = stored.is_some_and(|item| {
+            let fits = current.get(&staged.id).is_some_and(|item| {
                 item.owner == Owner::User(user)
                     && !item.is_tombstone()
                     && item.format == ItemFormat::Kem1

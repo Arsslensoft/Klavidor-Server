@@ -25,8 +25,8 @@ use crate::config::AuthConfig;
 use crate::dedup::TagStore;
 use crate::ports::{Clock, EventLog, ItemStore, Notifier};
 use kemlock_domain::spaces::{
-    Collection, CollectionId, Group, GroupId, KeyCopy, SpaceError, SpaceRole, apply_space_write,
-    check_sealed_key, check_sealed_name,
+    Collection, CollectionId, Group, GroupId, KeyCopy, SpaceError, SpaceRole, SpaceState,
+    apply_space_write, check_sealed_key, check_sealed_name,
 };
 use kemlock_domain::{Item, ItemFormat, ItemId, ItemWrite, Owner, SpaceId, UserId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,25 @@ pub struct ReplacementInput {
     pub writes: Vec<(CollectionId, ItemWrite)>,
 }
 
+/// Only a confirmed Owner or Admin replaces a space's keys.
+fn require_key_admin(state: &SpaceState, actor: UserId) -> Result<(), SpacesError> {
+    let me = state.confirmed_actor(actor)?;
+    if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
+        return Err(SpaceError::Forbidden("only an owner or admin replaces keys").into());
+    }
+    Ok(())
+}
+
+/// [`require_key_admin`] for the route, which asks before it reads anything of the space's
+/// storage.
+pub async fn check_may_replace<R: SpaceRepo>(
+    spaces: &R,
+    actor: UserId,
+    space: SpaceId,
+) -> Result<(), SpacesError> {
+    require_key_admin(&load_open(spaces, space).await?, actor)
+}
+
 fn invalid(why: &'static str) -> SpacesError {
     SpacesError::Rule(SpaceError::Invalid(why))
 }
@@ -103,10 +122,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         held: Vec<ItemId>,
     ) -> Result<Vec<Item>, SpacesError> {
         let state = load_open(&self.spaces, space).await?;
-        let me = state.confirmed_actor(actor.user)?;
-        if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
-            return Err(SpaceError::Forbidden("only an owner or admin replaces keys").into());
-        }
+        require_key_admin(&state, actor.user)?;
         let plan = state
             .replacement_plan()
             .ok_or(SpaceError::State("no key is waiting to be replaced"))?;

@@ -13,7 +13,7 @@ use common::{
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::{ItemStore, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
-use kemlock_app::quota::QuotaRefusal;
+use kemlock_app::quota::{MAX_PENDING_UPLOADS, QuotaRefusal};
 use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, Owner};
 use kemlock_store_sql::SqlStore;
 use time::Duration;
@@ -251,6 +251,50 @@ async fn racing_announces_cannot_exceed_the_quota(store: &SqlStore) {
     assert_eq!(by_id(store, off.id).await, None);
 }
 
+/// Announcements are bounded in number, whatever the files weigh.
+async fn pending_uploads_are_limited_in_number(store: &SqlStore) {
+    let owner = user_owner();
+    let now = time::OffsetDateTime::now_utc();
+    for _ in 0..MAX_PENDING_UPLOADS {
+        let mut one = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+        one.created_at = now;
+        assert_eq!(
+            AttachmentRepo::add_within_quota(store, &one, None).await,
+            Ok(Ok(()))
+        );
+    }
+    let mut more = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+    more.created_at = now;
+    assert_eq!(
+        AttachmentRepo::add_within_quota(store, &more, None).await,
+        Ok(Err(QuotaRefusal::TooMany))
+    );
+    assert_eq!(by_id(store, more.id).await, None);
+}
+
+/// Pending rows older than an hour are dropped when the cap is reached, so one member cannot
+/// keep a space from attaching files.
+async fn stale_pending_uploads_are_dropped_when_the_cap_is_reached(store: &SqlStore) {
+    let owner = user_owner();
+    let mut stale = Vec::new();
+    for _ in 0..MAX_PENDING_UPLOADS {
+        let mut one = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+        one.created_at = time::OffsetDateTime::now_utc() - Duration::hours(2);
+        add(store, &one).await;
+        stale.push(one.id);
+    }
+    let mut fresh = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+    fresh.created_at = time::OffsetDateTime::now_utc();
+    assert_eq!(
+        AttachmentRepo::add_within_quota(store, &fresh, None).await,
+        Ok(Ok(()))
+    );
+    for id in stale {
+        assert_eq!(by_id(store, id).await, None);
+    }
+    assert!(by_id(store, fresh.id).await.is_some());
+}
+
 /// A file announced as its owner's account is erased leaves no row behind.
 async fn nothing_is_announced_for_an_erased_account(store: &SqlStore) {
     let account = user(&unique_email("erased"));
@@ -284,6 +328,8 @@ async fn run_all(store: &SqlStore) {
     orphans_are_old_pending_rows_and_rows_without_an_item(store).await;
     an_owners_bytes_add_up_pending_rows_included(store).await;
     racing_announces_cannot_exceed_the_quota(store).await;
+    pending_uploads_are_limited_in_number(store).await;
+    stale_pending_uploads_are_dropped_when_the_cap_is_reached(store).await;
 }
 
 #[tokio::test]

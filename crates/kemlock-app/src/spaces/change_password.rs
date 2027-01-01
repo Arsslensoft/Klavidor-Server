@@ -356,10 +356,10 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
             .collect();
         let live: BTreeSet<ItemId> = self
             .items
-            .get_many(&ids)
+            .sizes_of(&ids)
             .await?
             .into_iter()
-            .filter(|i| !i.is_tombstone() && i.owner == Owner::Space(space))
+            .filter(|i| !i.tombstone && i.owner == Owner::Space(space))
             .map(|i| i.id)
             .collect();
         let mut out = Vec::new();

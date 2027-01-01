@@ -5,15 +5,15 @@
 use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::space_tables::members;
-use crate::tables::{attachments, items, sends};
+use crate::tables::{attachments, changes, items, sends};
 use kemlock_app::ports::StoreError;
-use kemlock_app::quota::StorageUse;
+use kemlock_app::quota::{CHANGE_ROW_BYTES, FILE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Select,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
 };
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
@@ -31,9 +31,25 @@ fn owners() -> Select<members::Entity> {
         .order_by_asc(members::Column::UserId)
 }
 
+/// `SELECT 1 FROM items WHERE items.id = changes.item_id AND items.deleted_at IS NULL`: the live
+/// item of the entry at hand is there.
+fn live_item_of_change() -> SelectStatement {
+    // Only here: with `ExprTrait` in scope, `Column::eq` would be ambiguous.
+    use sea_orm::sea_query::ExprTrait;
+    Query::select()
+        .expr(Expr::val(1))
+        .from(items::Entity)
+        .and_where(
+            Expr::col((items::Entity, items::Column::Id))
+                .equals((changes::Entity, changes::Column::ItemId)),
+        )
+        .and_where(Expr::col((items::Entity, items::Column::DeletedAt)).is_null())
+        .take()
+}
+
 /// The sum of `expression` over the rows of `query`.
-async fn total<E: EntityTrait>(
-    db: &DatabaseConnection,
+pub(super) async fn total<C: ConnectionTrait, E: EntityTrait>(
+    db: &C,
     query: Select<E>,
     expression: &str,
 ) -> Result<u64, StoreError> {
@@ -102,24 +118,26 @@ fn held_by<C: ColumnTrait>(kind: C, id: C, account: Uuid, spaces: &[Uuid]) -> Co
 }
 
 impl SqlStore {
+    /// The account that answers for `owner`; `None` for a space with no confirmed Owner.
+    pub(crate) async fn account_charged(&self, owner: Owner) -> Result<Option<Uuid>, StoreError> {
+        Ok(match owner {
+            Owner::User(user) => Some(user.0),
+            Owner::Space(space) => owners()
+                .filter(members::Column::SpaceId.eq(space.0))
+                .one(self.reader())
+                .await
+                .store()?
+                .map(|row| row.user_id),
+        })
+    }
+
     pub(crate) async fn count_storage(
         &self,
         owner: Owner,
     ) -> Result<Option<StorageUse>, StoreError> {
         let db = self.reader();
-        let account = match owner {
-            Owner::User(user) => user.0,
-            Owner::Space(space) => {
-                let first = owners()
-                    .filter(members::Column::SpaceId.eq(space.0))
-                    .one(db)
-                    .await
-                    .store()?;
-                match first {
-                    Some(row) => row.user_id,
-                    None => return Ok(None),
-                }
-            }
+        let Some(account) = self.account_charged(owner).await? else {
+            return Ok(None);
         };
         let spaces = spaces_of(db, account).await?;
         let items = total(
@@ -130,9 +148,27 @@ impl SqlStore {
                 account,
                 &spaces,
             )),
-            "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)",
+            // Everything a row keeps, and a charge for the row itself: a tombstone counts too.
+            &format!(
+                "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0) \
+                 + COALESCE(LENGTH(write_sig), 0) + {ITEM_ROW_BYTES}"
+            ),
         )
         .await?;
+        let history = changes::Entity::find()
+            .filter(held_by(
+                changes::Column::OwnerType,
+                changes::Column::OwnerId,
+                account,
+                &spaces,
+            ))
+            // The entries of a purged item stay, so that no old change of it is taken again;
+            // nothing the account does can remove them, so they don't count against it. Those of
+            // a tombstone don't count either: deleting is what the bound tells the account to do.
+            .filter(Expr::exists(live_item_of_change()))
+            .count(db)
+            .await
+            .store()?;
         let files = total(
             db,
             attachments::Entity::find().filter(held_by(
@@ -141,7 +177,8 @@ impl SqlStore {
                 account,
                 &spaces,
             )),
-            "size",
+            // Each file is charged for its row too, so that tiny files are not free.
+            &format!("size + {FILE_ROW_BYTES}"),
         )
         .await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
@@ -157,10 +194,32 @@ impl SqlStore {
             "LENGTH(meta) + LENGTH(payload) + COALESCE(file_size, 0)",
         )
         .await?;
+        let own_items = total(
+            db,
+            items::Entity::find()
+                .filter(items::Column::OwnerType.eq(i16::from(Owner::TYPE_USER)))
+                .filter(items::Column::OwnerId.eq(account)),
+            &format!(
+                "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0) \
+                 + COALESCE(LENGTH(write_sig), 0) + {ITEM_ROW_BYTES}"
+            ),
+        )
+        .await?;
+        let own_files = total(
+            db,
+            attachments::Entity::find()
+                .filter(attachments::Column::OwnerType.eq(i16::from(Owner::TYPE_USER)))
+                .filter(attachments::Column::OwnerId.eq(account)),
+            &format!("size + {FILE_ROW_BYTES}"),
+        )
+        .await?;
         let count = mine().count(db).await.store()?;
         Ok(Some(StorageUse {
             vault_bytes: items.saturating_add(text),
             file_bytes: files.saturating_add(file_sends),
+            own_vault_bytes: own_items.saturating_add(text),
+            own_file_bytes: own_files.saturating_add(file_sends),
+            history_bytes: history.saturating_mul(CHANGE_ROW_BYTES),
             sends: count,
             spaces: spaces.len() as u64,
         }))

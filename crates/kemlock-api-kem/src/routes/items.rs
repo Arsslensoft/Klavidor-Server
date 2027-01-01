@@ -8,6 +8,7 @@ use crate::dto::{
 use crate::extract::{
     Authed, BatchBody, Body, dpop_auth_token, dpop_problem, invalid_token, proof_header,
 };
+use crate::limits::gate_owners;
 use crate::problem::{Problem, rate_limited};
 use crate::routes::duplicates::{batch_with_tags, item_with_tags};
 use crate::routes::spaces::{Caller, Env, nonce_header};
@@ -24,9 +25,10 @@ use axum::{Json, Router};
 use kemlock_app::agents::{hash_token, is_runner_access_token};
 use kemlock_app::federation_view::{FederationView, NotKept, Resolution, SharedView, SiblingSet};
 use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
+use kemlock_app::put_batch::MAX_BATCH;
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
-use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError};
+use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError, check_write_rights};
 use kemlock_app::{AppError, SyncOutcome, SyncPage, b64url};
 use kemlock_domain::agents::MAX_SOCKETS_PER_RUNNER;
 use kemlock_domain::spaces::CollectionId;
@@ -162,8 +164,23 @@ where
     .await?
     .pop()
     .ok_or_else(|| Problem::bad_request("there is no item to write"))?;
-    let _turn = crate::limits::gate(actor.user).await;
-    crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
+    match (write.owner, collection) {
+        (Owner::User(_), Some(_)) => {
+            return Err(Problem::bad_request(
+                "an item of a vault has no collectionId",
+            ));
+        }
+        (Owner::Space(_), None) => {
+            return Err(Problem::bad_request(
+                "an item of a space needs a collectionId",
+            ));
+        }
+        _ => {}
+    }
+    // Before the limits: only who may write an owner learns whether it has room.
+    check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
+    let _turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
+    crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
         (Owner::User(_), Some(_)) => {
@@ -215,7 +232,7 @@ where
 async fn put_batch<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Response, Problem>
 where
     S: Store,
@@ -224,6 +241,15 @@ where
     R: SpaceRepo + Clone + 'static,
 {
     let (request, tags) = batch_with_tags(&body)?;
+    // Before anything is read for the writes: what the use cases hold too, but only after the
+    // checks here have looked each named item and owner up.
+    if request.writes.len() > MAX_BATCH {
+        return Err(AppError::Invalid("a batch holds at most 500 writes").into());
+    }
+    let mut named: BTreeSet<ItemId> = BTreeSet::new();
+    if !request.writes.iter().all(|w| named.insert(w.item.id)) {
+        return Err(AppError::Invalid("an item appears twice in the batch").into());
+    }
     let mut writes = Vec::with_capacity(request.writes.len());
     for w in request.writes {
         let collection = w.item.collection();
@@ -243,10 +269,17 @@ where
     .into_iter()
     .map(|(collection, write)| (write, collection))
     .collect();
-    let _turn = crate::limits::gate(actor.user).await;
+    // Before the limits: only who may write an owner learns whether it has room, and only such
+    // owners are summed.
+    {
+        let named: Vec<_> = writes.iter().map(|(w, c)| (w, *c)).collect();
+        check_write_rights(&env.spaces, actor.user, &named).await?;
+    }
+    let owners = writes.iter().map(|(write, _)| write.owner).collect();
+    let _turns = gate_owners(&env.api.store, actor.user, owners).await?;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
-        crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;
+        crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &incoming).await?;
     }
     // A batch of vault items alone is the plain batch; one that names a space or a collection
     // goes through the spaces' step, which stores vault and space items together.

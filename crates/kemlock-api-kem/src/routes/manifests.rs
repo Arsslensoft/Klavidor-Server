@@ -27,7 +27,7 @@ async fn put_manifest<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
     Path(owner): Path<String>,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Json<ManifestResponse>, Problem>
 where
     S: Store + ManifestRepo,

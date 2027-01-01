@@ -884,6 +884,9 @@ holds keys only.
   start the previous release. What was written since the upgrade is not in the copy. Do not roll
   an upgrade back one pod at a time: an old pod can't start beside a new one that has migrated.
 - Several replicas need PostgreSQL or MySQL, S3-compatible storage and one shared server key.
+- S3 storage: give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day
+  (`AbortIncompleteMultipartUpload`). The server gives up the parts of an upload that breaks off,
+  but a process that is killed in the middle of one can't, and such parts are in no quota.
 - A stop takes up to 65 seconds: requests in flight get 30, and what still runs after them, such
   as a change of an account's keys or a mail, the rest. The Compose files, the Helm chart, the
   systemd and Podman units and the add-ons here give the server 70; give it as long if you run it
@@ -933,10 +936,33 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
-A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
+An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
+the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
+or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
+When that number is reached, announcements older than an hour that are still waiting are dropped
+first.
+A file takes one upload at a time and an account runs at most 8; an upload that sends nothing for two
+minutes, or meets the free-space floor, is broken off. The server holds at most 8 batch bodies at
+once, and 2 of one account; a further one waits a moment and is then asked to try again.
+
+The server keeps the last 128 entries of each item's change log. The log of one account may take as
+much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
+again, except an item whose log is already full, which may still be saved. Entries of a deleted
+item do not count. The daily purge cuts leftover entries of items written more than 128 times.
+
+A space counts towards its longest-standing Owner. The Owner may still add to their own vault,
+Sends and files while those stay within a tenth of each limit, even if the spaces they answer for
+have filled the rest.
+The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
-again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
+again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`,
+and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault limit (a tenth of the total
+where there is no vault limit). Sealing items again may go a little past that, up to three times
+the vault limit and the total plus twice the vault limit; sealing them at the same length always
+passes. While the disk is under its floor, an edit may make an item only a
+few hundred bytes longer, and one account may add at most 1 MiB of such growth, signatures and
+change-log rows until the disk has room again. Deleting still works past that.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
 files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
 

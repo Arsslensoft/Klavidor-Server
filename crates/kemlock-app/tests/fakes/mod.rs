@@ -53,6 +53,8 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The account a space counts towards, where a test says.
+    charged: HashMap<Owner, UserId>,
     /// The account lookups made since they were last taken, to compare the work of two requests.
     account_reads: Vec<&'static str>,
     /// The running writes to accounts' keys that are marked.
@@ -457,6 +459,11 @@ impl FakeStore {
 
     pub(crate) fn set_purged(&self, owner: Owner, purged: VersionVector) {
         self.lock().purged.insert(owner, purged);
+    }
+
+    /// Says which account `owner`'s storage counts towards.
+    pub(crate) fn set_charged(&self, owner: Owner, account: UserId) {
+        self.lock().charged.insert(owner, account);
     }
 
     pub(crate) fn server(&self) -> ServerId {
@@ -1250,8 +1257,8 @@ impl ItemStore for FakeStore {
         &self,
         owner: Owner,
     ) -> Result<Option<kemlock_app::quota::StorageUse>, StoreError> {
-        let bytes: usize = self
-            .lock()
+        let held = self.lock();
+        let bytes: usize = held
             .items
             .values()
             .filter(|i| i.owner == owner)
@@ -1259,10 +1266,30 @@ impl ItemStore for FakeStore {
                 i.ciphertext.as_ref().map_or(0, Vec::len) + i.item_key.as_ref().map_or(0, Vec::len)
             })
             .sum();
+        let history: u64 = held
+            .items
+            .values()
+            .filter(|i| i.owner == owner && !i.is_tombstone())
+            .map(|i| i.revision.0.min(kemlock_app::quota::LOG_KEPT))
+            .sum::<u64>()
+            .saturating_mul(kemlock_app::quota::CHANGE_ROW_BYTES);
         Ok(Some(kemlock_app::quota::StorageUse {
             vault_bytes: bytes as u64,
+            own_vault_bytes: if matches!(owner, Owner::User(_)) {
+                bytes as u64
+            } else {
+                0
+            },
+            history_bytes: history,
             ..Default::default()
         }))
+    }
+
+    async fn charged_account(&self, owner: Owner) -> Result<Option<UserId>, StoreError> {
+        Ok(match owner {
+            Owner::User(user) => Some(user),
+            Owner::Space(_) => self.lock().charged.get(&owner).copied(),
+        })
     }
 
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {

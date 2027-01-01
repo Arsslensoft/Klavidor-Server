@@ -54,7 +54,7 @@ impl<I: ItemStore, V: EventLog, N: Notifier, C: Clock, U: UserRepo> PutBatch<I, 
         let ids: Vec<ItemId> = writes.iter().map(|w| w.id).collect();
         let current: HashMap<ItemId, Item> = self
             .items
-            .get_many(&ids)
+            .headers_of(&ids)
             .await?
             .into_iter()
             .map(|item| (item.id, item))

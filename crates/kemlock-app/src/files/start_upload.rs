@@ -6,7 +6,7 @@ use super::ports::{AttachmentRepo, BlobStore, PresignedUrl};
 use super::{FileError, FilesConfig, item_owner};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, ItemStore};
-use crate::quota::{QuotaRefusal, check};
+use crate::quota::{FILE_ROW_BYTES, QuotaRefusal, check};
 use crate::spaces::SpaceRepo;
 use kemlock_domain::{Attachment, ItemId, Owner};
 
@@ -33,6 +33,12 @@ pub struct Started {
 impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
     StartUpload<I, R, A, B, C>
 {
+    /// Whose storage a file of `item` would take, when `actor` may attach one: what the route
+    /// takes its turn on before it starts the upload.
+    pub async fn owner_of(&self, actor: &Actor, item: ItemId) -> Result<Owner, FileError> {
+        item_owner(&self.items, &self.spaces, actor, item).await
+    }
+
     /// `size` is the length of the `KMA1` file the client will send, which the upload must then
     /// match exactly.
     pub async fn execute(
@@ -54,9 +60,17 @@ impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
         // And what the account keeps altogether.
         if !self.config.storage.is_unlimited()
             && let Some(used) = self.items.storage_of(owner).await?
-            && !self.config.storage.takes(&used, 0, size)
         {
-            return Err(FileError::Quota(QuotaRefusal::Exceeded));
+            // The account itself may still add to its own files while those stay within a tenth.
+            let files = size.saturating_add(FILE_ROW_BYTES);
+            let fits = if owner == Owner::User(actor.user) {
+                self.config.storage.takes_own(&used, 0, files)
+            } else {
+                self.config.storage.takes(&used, 0, files)
+            };
+            if !fits {
+                return Err(FileError::Quota(QuotaRefusal::Exceeded));
+            }
         }
         let attachment = Attachment::start(
             item,

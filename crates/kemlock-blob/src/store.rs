@@ -362,6 +362,22 @@ impl std::fmt::Debug for ObjectUpload {
     }
 }
 
+/// A request that times out or is given up drops its upload half way. The parts it stored are in
+/// no count and nothing else looks for them, so they are given up from here.
+impl Drop for ObjectUpload {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.multipart.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                if let Err(e) = upload.abort().await {
+                    tracing::warn!(error = %e, "couldn't abort a multipart upload");
+                }
+            });
+        }
+    }
+}
+
 impl ObjectUpload {
     /// Writes the gathered bytes as the next part.
     async fn flush_part(&mut self) -> Result<(), BlobError> {
@@ -432,6 +448,8 @@ impl BlobUpload for ObjectUpload {
             self.discard().await;
             return Err(e);
         }
+        // Completed: there is nothing left to give up.
+        self.multipart = None;
         Ok(total)
     }
 
@@ -622,6 +640,42 @@ mod tests {
             Err(BlobError::Backend("the connection dropped".to_owned()))
         );
         assert_eq!(store.get_blob_raw(blob).await, Ok(None));
+    }
+
+    /// The files under `folder`, at any depth.
+    fn files_under(folder: &std::path::Path) -> usize {
+        std::fs::read_dir(folder)
+            .expect("the folder is read")
+            .map(|entry| entry.expect("an entry").path())
+            .map(|path| {
+                if path.is_dir() {
+                    files_under(&path)
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn an_upload_dropped_half_way_leaves_nothing() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = ObjectBlobStore::local(folder.path())
+            .expect("the store")
+            .with_part_size(8);
+        let mut upload = store.upload(BlobId::random(), 1 << 20, None);
+        upload
+            .write(Bytes::from_static(b"more than one part of bytes"))
+            .await
+            .expect("written");
+        drop(upload);
+        for _ in 0..100 {
+            if files_under(folder.path()) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(files_under(folder.path()), 0);
     }
 
     #[tokio::test]

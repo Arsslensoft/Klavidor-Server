@@ -8,7 +8,7 @@
 //! The items go through `items::write_in`, the write every item write goes through, so they get
 //! their change ids, their tags cleared and the same checks as any write.
 
-use super::items::{lock_meta, signed_only_in, write_in};
+use super::items::{headers_in, lock_meta, signed_only_in, write_in};
 use super::manifests;
 use crate::column_seal::Column as Sealed;
 use crate::convert::utc;
@@ -30,14 +30,15 @@ use kemlock_app::rotation::{
 use kemlock_domain::sends::SendId;
 use kemlock_domain::unlock::{EmergencyState, GrantId};
 use kemlock_domain::{
-    DeviceId, Email, ItemDraft, ItemFormat, ItemId, Owner, PasskeyId, PrfWrap, RecoveryKit,
+    DeviceId, Email, Item, ItemDraft, ItemFormat, ItemId, Owner, PasskeyId, PrfWrap, RecoveryKit,
     Revision, SpaceId, UserId, WriteSignature,
 };
 use kemlock_federation::home::Policy;
 use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
 };
 use std::collections::HashSet;
 use time::OffsetDateTime;
@@ -296,8 +297,76 @@ async fn staged_in<C: ConnectionTrait>(
         .store()
 }
 
-/// How many staged items the install reads and writes at a time.
+/// How long each row `rotation` staged for `user` since `since` is, its ciphertext and item key
+/// together, measured by the database: no ciphertext is read.
+async fn staged_lengths_in<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    rotation: Uuid,
+    since: OffsetDateTime,
+) -> Result<Vec<(ItemId, u64)>, StoreError> {
+    // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+    let integer = match db.get_database_backend() {
+        DbBackend::MySql => "SIGNED",
+        _ => "BIGINT",
+    };
+    let length = format!("CAST(LENGTH(ciphertext) + LENGTH(item_key) AS {integer})");
+    let mut lengths = Vec::new();
+    let mut after: Option<Uuid> = None;
+    loop {
+        let mut query = rotation_staged_items::Entity::find()
+            .filter(rotation_staged_items::Column::UserId.eq(user.0))
+            .filter(rotation_staged_items::Column::RotationId.eq(rotation))
+            .filter(rotation_staged_items::Column::StagedAt.gte(utc(since)));
+        if let Some(after) = after {
+            query = query.filter(rotation_staged_items::Column::ItemId.gt(after));
+        }
+        let rows: Vec<(Uuid, i64)> = query
+            .order_by_asc(rotation_staged_items::Column::ItemId)
+            .limit(WRITE_CHUNK as u64)
+            .select_only()
+            .column(rotation_staged_items::Column::ItemId)
+            .column_as(Expr::cust(length.clone()), "length")
+            .into_tuple()
+            .all(db)
+            .await
+            .store()?;
+        let Some(last) = rows.last() else {
+            return Ok(lengths);
+        };
+        after = Some(last.0);
+        lengths.extend(
+            rows.iter()
+                .map(|(id, length)| (ItemId(*id), u64::try_from(*length).unwrap_or(0))),
+        );
+    }
+}
+
+/// How many staged items the install reads and writes at a time, at most.
 const WRITE_CHUNK: usize = 500;
+/// How many bytes of staged items it holds at once, but never less than one item.
+const WRITE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Cuts `rows`, each with how many bytes it holds, into runs of at most [`WRITE_CHUNK`] rows and
+/// [`WRITE_BYTES`] bytes, each of at least one row.
+fn pieces(rows: &[(ItemId, u64)]) -> Vec<Vec<ItemId>> {
+    let mut pieces = Vec::new();
+    let mut piece = Vec::new();
+    let mut bytes = 0u64;
+    for (id, length) in rows {
+        let full = piece.len() == WRITE_CHUNK || bytes.saturating_add(*length) > WRITE_BYTES;
+        if full && !piece.is_empty() {
+            pieces.push(std::mem::take(&mut piece));
+            bytes = 0;
+        }
+        piece.push(*id);
+        bytes = bytes.saturating_add(*length);
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
 
 async fn finish<T>(
     txn: DatabaseTransaction,
@@ -354,36 +423,7 @@ impl RotationStore for SqlStore {
         rotation: [u8; 16],
         since: OffsetDateTime,
     ) -> Result<Vec<(ItemId, u64)>, StoreError> {
-        let mut lengths = Vec::new();
-        let mut after: Option<Uuid> = None;
-        // A chunk at a time: the ciphertexts of a whole vault are not held at once.
-        loop {
-            let mut query = rotation_staged_items::Entity::find()
-                .filter(rotation_staged_items::Column::UserId.eq(user.0))
-                .filter(rotation_staged_items::Column::RotationId.eq(Uuid::from_bytes(rotation)))
-                .filter(rotation_staged_items::Column::StagedAt.gte(utc(since)));
-            if let Some(after) = after {
-                query = query.filter(rotation_staged_items::Column::ItemId.gt(after));
-            }
-            let rows: Vec<(Uuid, Vec<u8>, Vec<u8>)> = query
-                .order_by_asc(rotation_staged_items::Column::ItemId)
-                .limit(WRITE_CHUNK as u64)
-                .select_only()
-                .column(rotation_staged_items::Column::ItemId)
-                .column(rotation_staged_items::Column::Ciphertext)
-                .column(rotation_staged_items::Column::ItemKey)
-                .into_tuple()
-                .all(self.reader())
-                .await
-                .store()?;
-            let Some(last) = rows.last() else {
-                return Ok(lengths);
-            };
-            after = Some(last.0);
-            lengths.extend(rows.iter().map(|(id, ciphertext, item_key)| {
-                (ItemId(*id), (ciphertext.len() + item_key.len()) as u64)
-            }));
-        }
+        staged_lengths_in(self.reader(), user, Uuid::from_bytes(rotation), since).await
     }
 
     async fn stage(
@@ -678,23 +718,32 @@ impl SqlStore {
             .exec(txn)
             .await)?;
 
-        // The items, through the one write every item write goes through, a chunk at a time: the
-        // ciphertexts of a large vault are not all held at once.
+        // The items, through the one write every item write goes through, a piece at a time:
+        // neither the ciphertexts of a large vault nor those staged for it are all held at once.
+        let lengths: std::collections::HashMap<ItemId, u64> =
+            staged_lengths_in(txn, user, rotation, install.staged_since)
+                .await?
+                .into_iter()
+                .collect();
+        let sized: Vec<(ItemId, u64)> = staged
+            .iter()
+            .map(|(item, _)| {
+                let item = ItemId(*item);
+                (item, lengths.get(&item).copied().unwrap_or(0))
+            })
+            .collect();
         let mut change = None;
         // A vault that takes signed writes only installs no item the account didn't sign.
         let signed_only = signed_only_in(txn, Owner::User(user)).await?;
-        for chunk in staged.chunks(WRITE_CHUNK) {
-            let ids: Vec<Uuid> = chunk.iter().map(|(item, _)| *item).collect();
-            let mut live = std::collections::HashMap::new();
-            for row in items::Entity::find()
-                .filter(items::Column::Id.is_in(ids.clone()))
-                .all(txn)
-                .await
-                .store()?
-            {
-                let id = row.id;
-                live.insert(id, row.into_domain()?);
-            }
+        for piece in pieces(&sized) {
+            // Only what the new write takes from the stored items: their sealed values stay in the
+            // database.
+            let live: std::collections::HashMap<Uuid, Item> = headers_in(txn, &piece)
+                .await?
+                .into_iter()
+                .map(|item| (item.id.0, item))
+                .collect();
+            let ids: Vec<Uuid> = piece.iter().map(|item| item.0).collect();
             let rows = rotation_staged_items::Entity::find()
                 .filter(rotation_staged_items::Column::UserId.eq(user.0))
                 .filter(rotation_staged_items::Column::RotationId.eq(rotation))
@@ -990,5 +1039,27 @@ impl SqlStore {
             change,
             reset_grants,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_install_holds_a_few_megabytes_of_staged_items_at_once() {
+        let rows = |lengths: &[u64]| -> Vec<(ItemId, u64)> {
+            lengths.iter().map(|n| (ItemId::random(), *n)).collect()
+        };
+        let sizes = |rows: &[(ItemId, u64)]| -> Vec<usize> {
+            pieces(rows).iter().map(Vec::len).collect()
+        };
+        let half = WRITE_BYTES / 2;
+        assert_eq!(sizes(&rows(&[half, half, half, half, half])), [2, 2, 1]);
+        // One longer than a piece goes alone.
+        assert_eq!(sizes(&rows(&[1, WRITE_BYTES + 1, 1])), [1, 1, 1]);
+        // Short rows are still cut by count.
+        assert_eq!(sizes(&rows(&vec![1; WRITE_CHUNK + 1])), [WRITE_CHUNK, 1]);
+        assert!(sizes(&[]).is_empty());
     }
 }
