@@ -384,8 +384,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         let held: BTreeSet<ItemId> = held.into_iter().collect();
         for id in &held {
             let live_in_replaced = by_id.get(id).is_some_and(|info| {
-                !info.deleted
-                    && info.collection.is_some_and(|c| rekeys.contains_key(&c))
+                !info.deleted && info.collection.is_some_and(|c| rekeys.contains_key(&c))
             });
             if !live_in_replaced || written.contains(id) {
                 return Err(invalid(
