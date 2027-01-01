@@ -917,7 +917,10 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
-again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
+again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`,
+and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault limit (a tenth of the total
+where there is no vault limit). While the disk is under its floor, an edit may make an item only a
+few hundred bytes longer.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
 files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
 

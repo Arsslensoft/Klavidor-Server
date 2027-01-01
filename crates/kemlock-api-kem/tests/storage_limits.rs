@@ -134,3 +134,23 @@ async fn a_stranger_is_not_told_whether_an_account_has_room() {
         .await;
     assert_eq!(batch.status, StatusCode::FORBIDDEN, "{:?}", batch.json());
 }
+
+#[tokio::test]
+async fn a_full_disk_refuses_an_edit_that_makes_an_item_much_longer() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+
+    app.api.live.set_storage_low(true);
+    let mut long = item_json(&session.user_id, &id, 2);
+    long["ciphertext"] = Value::String(b64(&[7; 4096]));
+    let refused = put(&client, &session, long.clone(), Some(1)).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+
+    app.api.live.set_storage_low(false);
+    let taken = put(&client, &session, long, Some(1)).await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
+}

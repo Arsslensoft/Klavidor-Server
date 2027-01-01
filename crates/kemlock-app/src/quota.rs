@@ -141,12 +141,19 @@ impl StorageLimits {
         fits_total && fits_vault
     }
 
-    /// Whether items stored already may grow by `grown` bytes. They may past the limit, so that
-    /// editing goes on working, up to twice the vault limit.
+    /// Whether items stored already may grow by `grown` bytes. They may past the limits, so that
+    /// editing goes on working: up to twice the vault limit, and past the total limit by no more
+    /// than the vault limit (a tenth of the total where there is no vault limit).
     pub fn lets_grow(&self, used: &StorageUse, grown: u64) -> bool {
-        grown == 0
-            || self.vault.is_none_or(|limit| {
-                used.vault_bytes.saturating_add(grown) <= limit.saturating_mul(2)
+        if grown == 0 {
+            return true;
+        }
+        let vault = used.vault_bytes.saturating_add(grown);
+        let total = vault.saturating_add(used.file_bytes);
+        self.vault
+            .is_none_or(|limit| vault <= limit.saturating_mul(2))
+            && self.total.is_none_or(|limit| {
+                total <= limit.saturating_add(self.vault.unwrap_or(limit / 10))
             })
     }
 }
@@ -178,6 +185,21 @@ mod tests {
         assert!(limits.lets_grow(&used, 400));
         assert!(!limits.lets_grow(&used, 401));
         assert!(StorageLimits::default().takes(&used, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn growth_is_held_to_the_total_limit_where_the_vault_has_none() {
+        let limits = StorageLimits {
+            total: Some(1_000),
+            vault: None,
+        };
+        let used = StorageUse {
+            vault_bytes: 600,
+            file_bytes: 400,
+            ..StorageUse::default()
+        };
+        assert!(limits.lets_grow(&used, 100));
+        assert!(!limits.lets_grow(&used, 101));
     }
 
     #[test]

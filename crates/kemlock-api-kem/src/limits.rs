@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-/// What a value sealed again may gain over the one it replaces without being counted as growth.
-const RESEAL_SLACK: u64 = 256;
+/// What a value sealed again may gain over the one it replaces without being counted as growth,
+/// and what a write may add to a stored item while the server's disk is under its floor.
+const GROWTH_SLACK: u64 = 256;
 
 /// The limits are read before the write they hold, not inside it, so the writes that add
 /// something to one account take turns (on one server process). One lock for each account that
@@ -150,6 +151,10 @@ pub(crate) async fn check_growth<S: ItemStore>(
     owner: Owner,
     grown: u64,
 ) -> Result<(), Problem> {
+    // A full disk takes no more than the little that saving an item again can add.
+    if grown > GROWTH_SLACK {
+        server_has_room(live)?;
+    }
     let limits = live.storage_limits();
     if grown == 0 || limits.is_unlimited() {
         return Ok(());
@@ -169,7 +174,7 @@ pub(crate) async fn check_resealed<S: ItemStore>(
     owner: Owner,
     items: &[(ItemId, u64)],
 ) -> Result<(), Problem> {
-    if items.is_empty() || live.storage_limits().is_unlimited() {
+    if items.is_empty() || (live.storage_limits().is_unlimited() && !live.storage_low()) {
         return Ok(());
     }
     let ids: Vec<ItemId> = items.iter().map(|(id, _)| *id).collect();
@@ -183,7 +188,7 @@ pub(crate) async fn check_resealed<S: ItemStore>(
         .collect();
     let grown = items.iter().fold(0_u64, |grown, (id, length)| {
         let excess = stored.get(id).map_or(0, |old| {
-            length.saturating_sub(old.saturating_add(RESEAL_SLACK))
+            length.saturating_sub(old.saturating_add(GROWTH_SLACK))
         });
         grown.saturating_add(excess)
     });
@@ -205,10 +210,14 @@ struct Added {
     new: u64,
     /// By how much stored items get longer.
     grown: u64,
+    /// Some stored item gets longer by more than [`GROWTH_SLACK`].
+    stretched: bool,
 }
 
-/// Holds item writes to the limits. New items must fit; a stored one may always be deleted or
-/// written no longer than it is, and may grow up to twice the vault limit. A repeated write of an
+/// Holds item writes to the limits. New items must fit and take room on the disk; a stored one may
+/// always be deleted or written no longer than it is, and may grow as
+/// [`StorageLimits::lets_grow`](kemlock_app::quota::StorageLimits::lets_grow) says, by a little
+/// even on a full disk. A repeated write of an
 /// item that exists is not new, so a lost answer can still be asked for again.
 pub(crate) async fn check_items<S: ItemStore>(
     store: &S,
@@ -245,11 +254,14 @@ pub(crate) async fn check_items<S: ItemStore>(
             .or_insert_with(|| (write.owner, Added::default()));
         match stored.get(&write.id) {
             None => added.new = added.new.saturating_add(length),
-            Some(old) => added.grown = added.grown.saturating_add(length.saturating_sub(*old)),
+            Some(old) => {
+                added.grown = added.grown.saturating_add(length.saturating_sub(*old));
+                added.stretched |= length > old.saturating_add(GROWTH_SLACK);
+            }
         }
     }
     for (owner, added) in owners.into_values() {
-        if added.new > 0 {
+        if added.new > 0 || added.stretched {
             server_has_room(live)?;
         }
         if added.new == 0 && added.grown == 0 {
