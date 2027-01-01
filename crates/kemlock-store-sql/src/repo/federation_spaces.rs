@@ -331,8 +331,12 @@ impl SpaceMirror for SqlStore {
                     tracing::warn!(%space, user = %m.user, "rejected federated space member targeting an un-federated local account");
                     return Ok(());
                 }
-                if !state.members.iter().any(|held| held.user == m.user)
-                    && self.copy_holds_other_keys(space, m).await?
+                // Asked until the account is confirmed here: an invitation comes first.
+                let confirmed = state
+                    .members
+                    .iter()
+                    .any(|held| held.user == m.user && held.state == MemberState::Confirmed);
+                if !confirmed && self.copy_holds_other_keys(space, m).await?
                 {
                     tracing::warn!(%space, user = %m.user, "did not add a member whose copied account has other keys than the space confirmed");
                     let target = m.user.0.to_string();

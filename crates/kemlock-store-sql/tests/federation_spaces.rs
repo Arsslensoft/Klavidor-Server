@@ -843,9 +843,8 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         account_id: *user.as_bytes(),
         key_version: 1,
         kx1_public: kx1::PublicKey::from_bytes(&[n; 1600]).expect("length"),
-        sig_public: sig1::SigningKey::from_bytes(&[n; 64])
-            .public_key()
-            .expect("public key")
+        sig_public: sig1::PublicKey::from_bytes(&[n; 1984])
+            .expect("length")
             .into(),
     };
     SpaceRepo::create(
@@ -906,23 +905,33 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         });
         SpaceRecord::Member(row)
     };
-    let holds = async || {
+    let held = async || {
         SpaceRepo::load(&store, space)
             .await
             .expect("load")
             .expect("the space")
             .members
             .iter()
-            .any(|m| m.user == user)
+            .find(|m| m.user == user)
+            .map(|m| m.state)
     };
+    let invited = member(space, user, SpaceRole::Member, MemberState::Invited);
+    store
+        .apply_space_record(space, &SpaceRecord::Member(invited))
+        .await
+        .expect("applied");
     store
         .apply_space_record(space, &confirmed(1))
         .await
         .expect("applied");
-    assert!(!holds().await, "the space confirmed other keys");
+    assert_eq!(
+        held().await,
+        Some(MemberState::Invited),
+        "the space confirmed other keys"
+    );
     store
         .apply_space_record(space, &confirmed(2))
         .await
         .expect("applied");
-    assert!(holds().await);
+    assert_eq!(held().await, Some(MemberState::Confirmed));
 }

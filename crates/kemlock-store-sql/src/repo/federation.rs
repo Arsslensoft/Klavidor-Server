@@ -41,7 +41,6 @@ use kemlock_domain::{Item, ItemId, Owner, Revision, ServerId, UserId, VersionVec
 use kemlock_federation::FedError;
 use kemlock_federation::change::{ChangeRecord, MAX_LINEAGE};
 use kemlock_federation::conflict::{self, Rank, Version};
-use kemlock_federation::siblings;
 use kemlock_federation::hashtree::{Leaf, leaf_digest};
 use kemlock_federation::home::{
     Policy, VaultFederation, home_index, keep_earlier, pack_held, peek_promotion, unpack_held,
@@ -50,6 +49,7 @@ use kemlock_federation::ports::{
     ApplyOutcome, ExportPage, Exported, LogSwitches, Peer, PeerRepo, PeerState, ReplicaStore,
     StoredHomeRecord, VaultRepo,
 };
+use kemlock_federation::siblings;
 use kemlock_federation::wire::{ChangeKey, pack_keys, unpack_keys};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -609,8 +609,8 @@ async fn ensure_meta(
     let lineage = derive_lineage(txn, item, siblings).await?;
     change_meta::Entity::insert(new_meta(item.owner, key, &lineage, None)?)
         .exec(txn)
-    .await
-    .store()?;
+        .await
+        .store()?;
     Ok((lineage, None))
 }
 
@@ -1003,7 +1003,6 @@ async fn apply_in(
     })
 }
 
-/// Whether this server is the home of the vault of `owner`.
 /// Whether `record`, as the item's newest version, would take an item of a space out of a
 /// collection its writer may not edit. A write made on a server asks that (`authorize_space_write`).
 /// A change the vault's home accepted has been asked there. One from any other server is asked
@@ -1067,6 +1066,7 @@ async fn note_item_id_taken<C: ConnectionTrait>(
     note_once(db, "federation.item_id_taken", vault.to_string()).await
 }
 
+/// Whether this server is the home of the vault of `owner`.
 pub(super) async fn is_home(
     txn: &DatabaseTransaction,
     server: ServerId,
