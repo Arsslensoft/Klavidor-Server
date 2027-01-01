@@ -638,7 +638,8 @@ describe('SpaceDetailView', () => {
         keysRolledBack: true,
       },
     });
-    expect(screen.getByText(/Removed members who would be back:/)).toBeInTheDocument();
+    // The address goes with the name: a name is whatever its account chose.
+    expect(screen.getByText(/Removed members who would be back: lee@example\.co \(Lee Wong\)\./)).toBeInTheDocument();
     expect(screen.getByText(/there may be more than is listed here/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: "Use the server's copy" }));
     expect(acceptRestore).toHaveBeenCalled();

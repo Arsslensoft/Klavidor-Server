@@ -24,6 +24,7 @@ export function memberChoices(t: ReturnType<typeof useT>, members: MemberViewDto
     if (!found) return user;
     const { member, own } = found;
     const shown = (alike.get(own) ?? 0) > 1 ? numbered(own, user) : own;
-    return member.addressWas ? t('space.members.choiceWas', { name: shown, was: member.addressWas }) : shown;
+    if (member.addressWas === undefined) return shown;
+    return t('space.members.choiceWas', { name: shown, was: member.addressWas || t('space.members.unknownAddress') });
   };
 }

@@ -477,26 +477,28 @@ function ChainNotice({
 }
 
 /** What a member is called in a list: the reader is "You" where their row has no name. */
-function called(t: ReturnType<typeof useT>, detail: SpaceDetail, id: string): string {
+function called(t: ReturnType<typeof useT>, detail: SpaceDetail, choose: (user: string) => string, id: string): string {
   const member = detail.members.find((m) => m.user === id);
   const unnamed = id === detail.view.me.user && !member?.name && !member?.email;
-  return unnamed ? t('space.members.you') : memberLabel(detail.members, id, t('space.members.unknownAddress'));
+  return unnamed ? t('space.members.you') : choose(id);
 }
 
 /** A space whose server's history ends before the one accepted here: review, then accept or not. */
 function RestoreNotice({
   detail,
+  choose,
   review,
   busy,
   actions,
 }: {
   detail: SpaceDetail;
+  choose: (user: string) => string;
   review: RestorePreview | null;
   busy: boolean;
   actions: SpaceActions;
 }) {
   const t = useT();
-  const names = (ids: string[]) => ids.map((id) => called(t, detail, id)).join(', ');
+  const names = (ids: string[]) => ids.map((id) => called(t, detail, choose, id)).join(', ');
   if (!review) {
     return (
       <Notice tone="error" live>
@@ -543,11 +545,13 @@ function RestoreNotice({
 /** The members a restored server brought back, or may have, while nothing is written for them. */
 function ReturnedNotice({
   detail,
+  choose,
   trust,
   busy,
   actions,
 }: {
   detail: SpaceDetail;
+  choose: (user: string) => string;
   trust: Extract<SpaceTrust, { kind: 'verified' }>;
   busy: boolean;
   actions: SpaceActions;
@@ -555,7 +559,7 @@ function ReturnedNotice({
   const t = useT();
   const unchecked = trust.unchecked ?? [];
   const removed = (trust.returned ?? []).filter((id) => !unchecked.includes(id));
-  const names = (ids: string[]) => ids.map((id) => called(t, detail, id)).join(', ');
+  const names = (ids: string[]) => ids.map((id) => called(t, detail, choose, id)).join(', ');
   return (
     <Notice tone="warn">
       {removed.length > 0 ? <p>{t('space.restore.returned.body', { names: names(removed) })}</p> : null}
@@ -783,6 +787,7 @@ export function SpaceDetailView({
       {detail.trust?.kind === 'unverified' && detail.trust.restorable ? (
         <RestoreNotice
           detail={detail}
+          choose={choose}
           review={review ?? null}
           busy={busy}
           actions={actions}
@@ -791,7 +796,7 @@ export function SpaceDetailView({
         <ChainNotice detail={detail} busy={busy} onAccept={actions.acceptFirstContact} />
       )}
       {detail.trust?.kind === 'verified' && detail.trust.returned ? (
-        <ReturnedNotice detail={detail} trust={detail.trust} busy={busy} actions={actions} />
+        <ReturnedNotice detail={detail} choose={choose} trust={detail.trust} busy={busy} actions={actions} />
       ) : null}
       {detail.compare ? (
         <CompareNotice detail={detail} busy={busy} onCompare={actions.startPin} />
@@ -959,10 +964,14 @@ export function SpaceDetailView({
                       {member.email || (member.name && !isMe) ? (
                         <div className="hint">{member.email || t('space.members.unknownAddress')}</div>
                       ) : null}
-                      {member.addressWas ? (
+                      {member.addressWas !== undefined ? (
                         <>
                           <div className="hint">
-                            <span className="tag warn">{t('space.members.addressChanged', { was: member.addressWas })}</span>
+                            <span className="tag warn">
+                              {t('space.members.addressChanged', {
+                                was: member.addressWas || t('space.members.unknownAddress'),
+                              })}
+                            </span>
                           </div>
                           {actions.acceptAddress ? (
                             <Button

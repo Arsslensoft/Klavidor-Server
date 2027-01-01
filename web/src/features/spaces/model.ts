@@ -1047,11 +1047,13 @@ export async function confirmMember(
   });
 }
 
+/** A member's address; empty for an account that comes with its id or nothing in its place. */
+const addressOf = (member: MemberViewDto) => (member.email === member.user ? '' : (member.email ?? ''));
+
 /**
  * Names and addresses are the server's word, in a space with a chain too: the chain holds account
  * ids only. The address this browser knows each account by is kept, and one that differs now is
- * said beside it until the person accepts it. An account with no address comes with its id or
- * nothing in its place, and has none to keep.
+ * said beside it until the person accepts it.
  */
 async function markChangedAddresses(deps: SpaceDeps, me: string, members: MemberViewDto[]): Promise<MemberViewDto[]> {
   const store = deps.addresses;
@@ -1061,10 +1063,12 @@ async function markChangedAddresses(deps: SpaceDeps, me: string, members: Member
   if (!known) return members;
   const first: Record<string, string> = {};
   const marked = members.map((member) => {
-    if (!member.email || member.email === member.user || member.user === me) return member;
+    if (member.user === me) return member;
+    const address = addressOf(member);
     const was = known[member.user];
-    if (was === undefined) first[member.user] = member.email;
-    else if (was !== member.email) return { ...member, addressWas: was };
+    // Leaving an address out is a change too: the name beside it may be another account's.
+    if (was !== undefined && was !== address) return { ...member, addressWas: was };
+    if (was === undefined && address) first[member.user] = address;
     return member;
   });
   if (Object.keys(first).length > 0) await store.save(me, first).catch(() => undefined);
@@ -1073,7 +1077,7 @@ async function markChangedAddresses(deps: SpaceDeps, me: string, members: Member
 
 /** The person accepted the address a member goes by now. */
 export async function acceptAddress(deps: SpaceDeps, me: string, member: MemberViewDto): Promise<void> {
-  await deps.addresses?.save(me, { [member.user]: member.email });
+  await deps.addresses?.save(me, { [member.user]: addressOf(member) });
 }
 
 /**

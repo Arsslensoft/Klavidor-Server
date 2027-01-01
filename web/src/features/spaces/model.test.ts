@@ -168,6 +168,19 @@ describe('the space list', () => {
 });
 
 describe('a member who goes by another address than before', () => {
+  it('is said when the server leaves the address out, beside a name that is another account’s', async () => {
+    const { spaceDeps, api } = deps();
+    const addresses = memoryStores().addresses;
+    await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+
+    api.members.mockResolvedValue(
+      members().map((m) => (m.user === LEE || m.user === THEO ? { ...m, email: '', name: 'Lee Wong' } : m)),
+    );
+    const loaded = await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+    expect(loaded.members.find((m) => m.user === THEO)?.addressWas).toBe('theo@example.co');
+    expect(loaded.members.find((m) => m.user === LEE)?.addressWas).toBe('lee@example.co');
+  });
+
   it('reads what is known once for a space, and keeps what is new in one go', async () => {
     const { spaceDeps } = deps();
     const stores = memoryStores();
