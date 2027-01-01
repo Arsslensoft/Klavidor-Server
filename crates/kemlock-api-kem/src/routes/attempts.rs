@@ -11,14 +11,14 @@ use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::{ip_key, ip_key_64};
 use crate::state::{Api, Crypto, Store};
 use kemlock_app::AppError;
-use kemlock_app::ports::TokenSigner;
+use kemlock_app::ports::{DeviceRepo, TokenSigner};
 use kemlock_app::second_step_guard::{
     Reservation, START_CEILING, START_WINDOW_SECS, SecondStepGuard,
 };
 use kemlock_crypto::hash;
-use kemlock_domain::unlock::truncate_ip;
 use kemlock_domain::{Email, UserId};
 use std::sync::PoisonError;
+use uuid::Uuid;
 
 /// Reserves one second-step attempt for `user` under the limit the console sets (5 in 15 minutes
 /// by default, then doubling waits, whichever challenge or address the attempt comes from). A 429
@@ -167,15 +167,19 @@ fn subject_of(credential: &str) -> String {
 }
 
 /// Counts a sign-in's first message for the address `credential` across every source, and holds it
-/// back a few seconds once the address has many unfinished ones in a day and this source never
-/// signed in to its account. The owner's own devices keep signing in at once, and nobody is refused:
-/// whatever others start, the owner's sign-in from a new place is only later.
+/// back a few seconds once the address has many unfinished ones in a day, unless `jkt`, the DPoP
+/// key that signed the request, is one a device of its account signed in with. Nobody is refused:
+/// whatever others start, the owner's sign-in from a new device is only later.
+///
+/// Only a key tells the owner apart. Where the request comes from doesn't: a stranger on the same
+/// network would be answered at once for an address whose account had signed in there, and so
+/// learn that it has one.
 ///
 /// A count that can't be kept never stops a sign-in.
 pub(crate) async fn count_start<S, P, K>(
     api: &Api<S, P, K>,
     credential: &str,
-    ip: std::net::IpAddr,
+    jkt: Option<&str>,
 ) -> Result<(), Problem>
 where
     S: Store,
@@ -201,16 +205,19 @@ where
     if count <= START_CEILING {
         return Ok(());
     }
-    if let Some(user) = user
-        && api
-            .store
-            .signed_in_from(user, &truncate_ip(ip))
+    // Timed from here, so that the wait is the same whatever the reads below take.
+    let until = tokio::time::Instant::now() + api.limits.start_wait();
+    if let Some(jkt) = jkt {
+        // Read for an address with no account too, for the same work.
+        let id = user.unwrap_or(UserId(Uuid::nil()));
+        let devices = DeviceRepo::list(&api.store, id)
             .await
-            .map_err(AppError::from)?
-    {
-        return Ok(());
+            .map_err(AppError::from)?;
+        if devices.iter().any(|d| d.dpop_jkt.as_deref() == Some(jkt)) {
+            return Ok(());
+        }
     }
-    tokio::time::sleep(api.limits.start_wait()).await;
+    tokio::time::sleep_until(until).await;
     Ok(())
 }
 

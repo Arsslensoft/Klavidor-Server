@@ -250,7 +250,8 @@ pub struct Limits {
     /// fill (see `finish_gate`). In memory, per replica.
     pub finish_gate: crate::finish_gate::PasswordGate,
     /// How long, in milliseconds, a sign-in's start is held back once its address has many
-    /// unfinished ones and the source never signed in to it. Nothing is refused for them.
+    /// unfinished ones and the request shows no key of a device of its account. Nothing is refused
+    /// for them.
     pub start_wait_ms: std::sync::atomic::AtomicU64,
     /// Second-step attempts per account, 5 in 15 minutes, then doubling delays, whichever address
     /// or challenge they come from. The limit and window the Klavidor API's second steps count

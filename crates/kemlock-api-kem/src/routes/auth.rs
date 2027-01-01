@@ -188,7 +188,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
-        attempts::count_start(&api, &credential, ip).await?;
+        attempts::count_start(&api, &credential, None).await?;
         let response = api
             .register_for(&request.email, invitation.is_some())
             .start(RegisterStartInput {
@@ -306,7 +306,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         // The login state is bound to the DPoP key that asks for it.
         let started = api
             .sign_in()
@@ -501,7 +501,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
-        attempts::count_start(&api, &credential, ip).await?;
+        attempts::count_start(&api, &credential, None).await?;
         let started = api
             .register_for(&request.email, invitation.is_some())
             .start_v2(RegisterStartInput {
@@ -610,7 +610,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         let started = api
             .sign_in()
             .start_v2(OpaqueStartInput {

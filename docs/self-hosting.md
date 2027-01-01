@@ -160,10 +160,11 @@ page is left. If the authenticator already holds a credential the options exclud
 
 **Password sign-ins that are never finished.** The server counts, per address asked for and over
 every source, the password sign-ins begun and not finished. Past 30 in a day the account's owner
-gets a mail and the admins an alert, at most once a day, and further starts from addresses that
-never signed in to the account are answered three seconds later. None of them is refused and the
-account is never locked, so nobody can keep an owner out, and the owner's own devices sign in at
-once. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
+gets a mail and the admins an alert, at most once a day, and further starts are answered three
+seconds later, unless the request is signed by the key of a device of that account. None of them
+is refused and the account is never locked, so nobody can keep an owner out, and a device that is
+still signed in signs in again at once. The network a request comes from makes no difference, so
+the wait tells nobody whether the address has an account. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
 that anyone got in. The mails need `KEMLOCK_SMTP_HOST`.
 
 **Approving a new device.** A signed-in device proves who is holding it before it approves a

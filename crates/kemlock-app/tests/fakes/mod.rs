@@ -2613,14 +2613,6 @@ impl kemlock_app::second_step_guard::SecondStepGuard for FakeStore {
         Ok(())
     }
 
-    async fn signed_in_from(&self, user: UserId, address: &str) -> Result<bool, StoreError> {
-        Ok(self.lock().sign_ins.iter().any(|entry| {
-            entry.user == Some(user)
-                && entry.ip.as_deref() == Some(address)
-                && entry.outcome == kemlock_domain::privacy::SignInOutcome::Success
-        }))
-    }
-
     async fn take_start_alerts(
         &self,
         ceiling: i64,

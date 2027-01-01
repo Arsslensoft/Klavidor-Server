@@ -808,7 +808,7 @@ where
         .ok_or(AppError::Unauthorized)?;
     let credential = credential_id(user.email.as_str());
     attempts::begin_guess(&api, &credential, authed.ip)?;
-    attempts::count_start(&api, &credential, authed.ip).await?;
+    attempts::count_start(&api, &credential, Some(&authed.jkt)).await?;
     let started = credentials(&api, &repos)
         .start_with_protocol(
             authed.actor.user,

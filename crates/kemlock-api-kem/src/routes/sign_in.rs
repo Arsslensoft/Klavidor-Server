@@ -100,7 +100,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         let started = api
             .sign_in()
             .start_both(StartBothInput {
