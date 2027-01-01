@@ -8,8 +8,29 @@
 //! tests check the copies and the writer against each other.
 
 use kemlock_app::reports::ReportList;
+use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+/// The most entries a source's answer may hold: many times what the bundled lists have.
+const MAX_ENTRIES: usize = 20_000;
+
+/// The members of a breach a row is made from.
+const BREACH_MEMBERS: [&str; 13] = [
+    "Name",
+    "Title",
+    "Domain",
+    "BreachDate",
+    "AddedDate",
+    "PwnCount",
+    "DataClasses",
+    "IsVerified",
+    "IsFabricated",
+    "IsRetired",
+    "IsSpamList",
+    "IsMalware",
+    "IsStealerLog",
+];
 
 /// Where each list comes from, and under what licence, as its file says.
 pub(crate) fn source_of(list: ReportList) -> (&'static str, &'static str) {
@@ -197,17 +218,15 @@ impl BreachesFile {
     pub(crate) fn from_hibp(json: &Value, generated: &str) -> Option<BreachesFile> {
         let breaches = json.as_array()?;
         let (source, licence) = source_of(ReportList::Breaches);
-        let mut names: Vec<String> = Vec::new();
+        let mut names: HashSet<String> = HashSet::new();
         let mut rows = Vec::new();
         for breach in breaches {
             let Some(row) = row_from_hibp(breach) else {
                 continue;
             };
-            if names.contains(&row.name) {
-                continue;
+            if names.insert(row.name.clone()) {
+                rows.push(row);
             }
-            names.push(row.name.clone());
-            rows.push(row);
         }
         Some(BreachesFile {
             generated: generated.to_owned(),
@@ -381,6 +400,164 @@ pub(crate) fn parse_sites(bytes: &[u8]) -> Option<SitesFile> {
     })
 }
 
+/// What is kept of a value of a source's answer, by where it stands. The answer is cut down to what
+/// a list is made of while it is read, so it is never held whole as a tree.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// A text, a number or a boolean; a list or an object reads as null.
+    Scalar,
+    /// The breach list's answer.
+    Breaches,
+    /// One breach.
+    Breach,
+    /// A breach's `DataClasses`: only whether it names passwords.
+    Classes,
+    /// A directory's answer, in either of its shapes.
+    Sites,
+    /// One `[domain, entry]` pair of a directory.
+    Pair,
+    /// One directory entry.
+    Site,
+}
+
+impl<'de> DeserializeSeed<'de> for Keep {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Keep {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        match self {
+            Keep::Breaches | Keep::Sites => {
+                let each = if matches!(self, Keep::Breaches) {
+                    Keep::Breach
+                } else {
+                    Keep::Pair
+                };
+                let mut out = Vec::new();
+                while let Some(value) = seq.next_element_seed(each)? {
+                    if out.len() == MAX_ENTRIES {
+                        return Err(A::Error::custom("too many entries"));
+                    }
+                    out.push(value);
+                }
+                Ok(Value::Array(out))
+            }
+            Keep::Classes => {
+                let mut out = Vec::new();
+                while let Some(class) = seq.next_element_seed(Keep::Scalar)? {
+                    if out.is_empty() && class.as_str() == Some("Passwords") {
+                        out.push(class);
+                    }
+                }
+                Ok(Value::Array(out))
+            }
+            Keep::Pair => {
+                let domain = seq.next_element_seed(Keep::Scalar)?;
+                let entry = seq.next_element_seed(Keep::Site)?;
+                let mut more = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    more = true;
+                }
+                Ok(match (domain, entry) {
+                    (Some(domain), Some(entry)) if !more => Value::Array(vec![domain, entry]),
+                    _ => Value::Null,
+                })
+            }
+            Keep::Scalar | Keep::Breach | Keep::Site => {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        match self {
+            Keep::Breach | Keep::Site => {
+                let wanted: &[&str] = if matches!(self, Keep::Breach) {
+                    &BREACH_MEMBERS
+                } else {
+                    &["documentation"]
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if wanted.contains(&key.as_str()) {
+                        let keep = if key == "DataClasses" {
+                            Keep::Classes
+                        } else {
+                            Keep::Scalar
+                        };
+                        let value = map.next_value_seed(keep)?;
+                        out.insert(key, value);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Keep::Sites => {
+                while let Some(domain) = map.next_key::<String>()? {
+                    let entry = map.next_value_seed(Keep::Site)?;
+                    if out.len() == MAX_ENTRIES && !out.contains_key(&domain) {
+                        return Err(A::Error::custom("too many entries"));
+                    }
+                    out.insert(domain, entry);
+                }
+            }
+            Keep::Scalar | Keep::Breaches | Keep::Classes | Keep::Pair => {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(Value::Null);
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// A source's answer for `list`, holding only what the list is made of. `None` when it isn't JSON
+/// or holds more than [`MAX_ENTRIES`] entries.
+fn read_upstream(list: ReportList, upstream: &[u8]) -> Option<Value> {
+    let keep = match list {
+        ReportList::Breaches => Keep::Breaches,
+        ReportList::TwoFactor | ReportList::Passkeys => Keep::Sites,
+    };
+    let mut reader = serde_json::Deserializer::from_slice(upstream);
+    let value = keep.deserialize(&mut reader).ok()?;
+    reader.end().ok()?;
+    Some(value)
+}
+
 /// The processed file for a source's answer, read on `generated`: its bytes and how many entries it
 /// holds (rows or sites). `None` when the answer is not what the source gives.
 pub(crate) fn processed(
@@ -388,7 +565,7 @@ pub(crate) fn processed(
     upstream: &[u8],
     generated: &str,
 ) -> Option<(Vec<u8>, usize)> {
-    let json: Value = serde_json::from_slice(upstream).ok()?;
+    let json = read_upstream(list, upstream)?;
     match list {
         ReportList::Breaches => {
             let file = BreachesFile::from_hibp(&json, generated)?;
@@ -520,6 +697,35 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn what_a_list_does_not_use_is_not_kept() {
+        let body = format!(
+            "[{}]",
+            breach("Alpha", r#","Description":"long","Extra":[[{"":0},{"":0}]]"#)
+        );
+        let read = read_upstream(ReportList::Breaches, body.as_bytes()).expect("reads");
+        assert!(read[0].get("Description").is_none() && read[0].get("Extra").is_none());
+        assert_eq!(read[0]["DataClasses"], serde_json::json!(["Passwords"]));
+
+        let pairs = r#"[["a.example.org",{"notes":[{"":0}],"documentation":"https://a.example"}]]"#;
+        let read = read_upstream(ReportList::TwoFactor, pairs.as_bytes()).expect("reads");
+        assert_eq!(
+            read,
+            serde_json::json!([["a.example.org", {"documentation": "https://a.example"}]])
+        );
+    }
+
+    #[test]
+    fn an_answer_with_too_many_entries_is_refused() {
+        let rows = format!("[{}]", vec!["{}"; MAX_ENTRIES + 1].join(","));
+        assert_eq!(processed(ReportList::Breaches, rows.as_bytes(), DAY), None);
+        let pairs = format!(
+            "[{}]",
+            vec![r#"["a.example.org",{}]"#; MAX_ENTRIES + 1].join(",")
+        );
+        assert_eq!(processed(ReportList::TwoFactor, pairs.as_bytes(), DAY), None);
     }
 
     #[test]

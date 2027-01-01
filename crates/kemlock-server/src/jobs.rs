@@ -365,9 +365,10 @@ async fn tell_admins_of_domains(
     }
 }
 
-/// One run of the Agent Access ephemeral slot/request purge, under its lease: deletes bounded
-/// chunks of expired enrollment/pairing/SAS slots, expired unanswered requests, and expired
-/// released requests past the 15-second transit grace window.
+/// One run of the Agent Access ephemeral slot/request purge, under its lease: deletes expired
+/// enrollment/pairing/SAS slots, expired unanswered requests, and expired released requests past
+/// the 15-second transit grace window, repeating each table until a pass finds fewer than
+/// [`PURGE_AGENTS_BATCH`] rows, with a bound on the passes of one run.
 pub async fn purge_agents_once(
     store: &SqlStore,
     env: &ServerCrypto,

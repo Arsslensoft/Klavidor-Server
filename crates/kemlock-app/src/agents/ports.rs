@@ -28,6 +28,15 @@ pub enum AgentError {
     /// An `ApproverSet` update left these active runners without their box.
     #[error("conflict: an active runner has no approver set box")]
     MissingRunnerBoxes(Vec<RunnerId>),
+    /// The account has as many paired runners as it may.
+    #[error("too many paired runners for this account")]
+    TooManyRunners,
+    /// The account has as many unexpired pairing or enrolment slots as it may.
+    #[error("too many open pairing or enrolment slots for this account")]
+    TooManySlots,
+    /// This runner has as many approver set boxes waiting as it may.
+    #[error("conflict: a runner has not taken in earlier approver sets")]
+    RunnerBacklog(RunnerId),
     #[error("expired")]
     Gone,
     #[error("too many open requests for this runner")]
@@ -118,6 +127,16 @@ pub trait AgentRepo: Send + Sync {
         user: UserId,
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<Vec<RunnerId>, StoreError>> + Send;
+
+    /// Stores the DPoP thumbprint an active approver's key signed for. `false` when this
+    /// approver on this device is not active.
+    fn bind_approver_session(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        device_id: DeviceId,
+        dpop_jkt: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Returns the active enrolled `ApproverBinding` bound to `device_id` for `user`, if any.
     fn active_approver_for_device(
@@ -462,9 +481,10 @@ pub trait AgentRepo: Send + Sync {
         runner_id: RunnerId,
     ) -> impl Future<Output = Result<Option<RunnerManifest>, StoreError>> + Send;
 
-    /// Deletes up to `batch_limit` expired rows per ephemeral table (`agent_enroll_slots`,
-    /// `agent_pairing_slots`, `agent_sas_slots`, and expired/orphaned `agent_requests`). Returns
-    /// total rows removed.
+    /// Deletes expired rows of each ephemeral table (`agent_enroll_slots`,
+    /// `agent_pairing_slots`, `agent_sas_slots`, and expired/orphaned `agent_requests`),
+    /// `batch_limit` at a time, repeating a table until a pass finds fewer than that, with a
+    /// bound on the passes of one run. Returns total rows removed.
     fn purge_expired(
         &self,
         now: OffsetDateTime,

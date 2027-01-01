@@ -107,7 +107,8 @@ where
         let user = UserRepo::by_email(&self.store, &email)
             .await
             .map_err(AppError::from)?;
-        self.settled(user.map_or(UserId(Uuid::nil()), |user| user.id))
+        // A new id each time for an unknown email: no account's writes are waited for.
+        self.settled(user.map_or_else(UserId::random, |user| user.id))
             .await?;
         Ok(())
     }

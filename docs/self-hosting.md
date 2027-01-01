@@ -952,8 +952,8 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 
 | Variable | Default | What it bounds |
 | --- | --- | --- |
-| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. |
-| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. |
+| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. Duplicate tags, "Not duplicates" answers and what Agent Access stores count as vault storage too. |
+| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. Duplicate tags, "Not duplicates" answers and what Agent Access stores count here too. |
 | `KEMLOCK_USER_SPACE_LIMIT` | `100` | Spaces. |
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
@@ -977,17 +977,18 @@ vault's bytes. That history is freed only with the space, so one space's may tak
 the Owner's limit through changes anyone else makes. The Owner may still add to their own vault,
 Sends and files while those stay within a tenth of each limit, even if the spaces they answer for
 have filled the rest.
-The limits only refuse what is new: a new item, Send, space or file. Removing someone from a space,
-taking access away and replacing keys after that are never refused. Everything already stored can
-still be read, edited and deleted, and an account that is over a limit after an upgrade goes on
-syncing. So that one item can still be saved again after a change, a full vault may grow by editing
-up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`, and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more
-than the vault limit (a tenth of the total where there is no vault limit). Everyday changes to a
-space stay within that same growth. Sealing items again may go a little past that, up to three
-times the vault limit and the total plus twice the vault limit; sealing them at the same length
-always passes. While the disk is under its floor, an edit may make an item only a few hundred
-bytes longer, and one account may add at most 1 MiB of such growth, signatures and change-log rows
-until the disk has room again. Deleting still works past that.
+The limits only refuse what is new: a new item, Send, space, file, duplicate tag, "Not duplicates"
+answer, or Agent Access record. Removing someone from a space, taking access away and replacing
+keys after that are never refused. Everything already stored can still be read, edited and deleted,
+and an account that is over a limit after an upgrade goes on syncing. So that one item can still
+be saved again after a change, a full vault may grow by editing up to twice
+`KEMLOCK_USER_VAULT_LIMIT_MIB`, and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault
+limit (a tenth of the total where there is no vault limit). Everyday changes to a space stay within
+that same growth. Sealing items again may go a little past that, up to three times the vault limit
+and the total plus twice the vault limit; sealing them at the same length always passes. While the
+disk is under its floor, an edit may make an item only a few hundred bytes longer, and one account
+may add at most 1 MiB of such growth, signatures and change-log rows until the disk has room again.
+Deleting still works past that.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
 files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
 

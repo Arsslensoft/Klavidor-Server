@@ -21,7 +21,7 @@ pub mod matching;
 pub mod ports;
 pub mod store_tags;
 
-pub use dismissals::{Dismiss, Undismiss};
+pub use dismissals::{Dismiss, DismissAnswer, Undismiss};
 pub use error::DedupError;
 pub use groups::{DuplicateReport, GetMatching, ListDuplicates};
 pub use matching::{RotateDedupKey, SetMatching};

@@ -54,6 +54,13 @@ pub const RELEASE_TRANSIT_GRACE_SECS: i64 = 15;
 /// Bounded runner notice inbox caps per runner (FIFO eviction, §6.1).
 pub const MAX_NOTICES_PER_RUNNER: usize = 200;
 pub const MAX_NOTICE_BYTES_PER_RUNNER: usize = 4 * 1024 * 1024;
+/// Maximum paired (not revoked) runners of one account.
+pub const MAX_RUNNERS_PER_USER: usize = 32;
+/// Unexpired pairing, SAS or enrolment slots one account may hold at once.
+pub const MAX_OPEN_AGENT_SLOTS_PER_USER: usize = 16;
+/// Maximum `ApproverSetBox`es a runner may have waiting to be acknowledged, and the most one
+/// inbox answer carries.
+pub const MAX_APPROVER_UPDATES_PER_RUNNER: usize = 32;
 /// Maximum queued un-acked `RunnerControl` items per runner.
 pub const MAX_CONTROLS_PER_RUNNER: usize = 64;
 /// How long an un-acked `RunnerControl` is kept. A runner refuses one issued more than 300 s ago,
@@ -104,6 +111,9 @@ pub struct ApproverBinding {
     pub approver_sig_pk: Vec<u8>,
     pub active: bool,
     pub enrolled_at: OffsetDateTime,
+    /// The DPoP thumbprint the approver key signed for: only a session with that key has the
+    /// approver role. `None` in a change of the set keeps the stored one.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A paired `klavidor-agentd` runner (or permanent revocation tombstone).
@@ -240,6 +250,8 @@ pub struct EnrollPhoneSlot {
     pub mac: [u8; 32],
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
+    /// The DPoP thumbprint of the session that asked to enrol.
+    pub dpop_jkt: Option<String>,
 }
 
 /// Per-approver `kx1` symmetric key wrap (`1,661 B`).

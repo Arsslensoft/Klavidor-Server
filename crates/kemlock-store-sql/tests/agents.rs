@@ -6,17 +6,18 @@ mod common;
 
 use common::{external, memory, unique_email, user};
 use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome};
-use kemlock_app::ports::UserRepo;
+use kemlock_app::ports::{ItemStore, UserRepo};
 use kemlock_app::rotation::{Install, InstallRequest, RotationStore};
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverKeyBox,
-    CONTROL_BOX_LEN, KEY_BOX_LEN, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
+    CONTROL_BOX_LEN, KEY_BOX_LEN, MAX_APPROVER_UPDATES_PER_RUNNER, MAX_NOTICES_PER_RUNNER,
+    MAX_OPEN_AGENT_SLOTS_PER_USER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_RUNNERS_PER_USER,
     NOTICE_BODY_CT_LEN, PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_BOX_LEN,
     REQUEST_BODY_CT_LEN, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SasPairingSlot,
     StagedRunnerTokens,
 };
 use kemlock_domain::{
-    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, User, UserId,
+    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, Owner, RunnerId, User, UserId,
 };
 use kemlock_store_sql::SqlStore;
 use time::{Duration, OffsetDateTime, macros::datetime};
@@ -50,6 +51,7 @@ fn make_approver(user: UserId, approver_id: ApproverId, device_id: DeviceId) -> 
         approver_sig_pk: vec![0xAB; 64],
         active: true,
         enrolled_at: T0,
+        dpop_jkt: Some("jkt-phone".to_owned()),
     }
 }
 
@@ -1043,6 +1045,7 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
                     mac: [3; 32],
                     created_at: T0,
                     expires_at: exp,
+                    dpop_jkt: None,
                 },
                 T0,
             )
@@ -1310,6 +1313,7 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
                 mac: [3; 32],
                 created_at: T0,
                 expires_at: T0 + Duration::seconds(180),
+                dpop_jkt: None,
             },
             T0,
         )
@@ -1782,6 +1786,348 @@ async fn a_runner_keeps_the_first_second_key(store: &SqlStore) {
     );
 }
 
+/// The approving phones change to epoch `epoch`, with a box for `runner`.
+async fn change_approvers(
+    store: &SqlStore,
+    user: UserId,
+    bindings: &[ApproverBinding],
+    runner: RunnerId,
+    epoch: u64,
+) -> Result<(), AgentError> {
+    let update = RunnerApproverUpdate {
+        user,
+        runner_id: runner,
+        approver_epoch: epoch,
+        box_bytes: vec![0x99; 128],
+        created_at: T0,
+    };
+    let state = make_account_state(user, epoch, 7);
+    store
+        .update_approver_set(user, epoch - 1, &state, bindings, &[update])
+        .await
+}
+
+async fn a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let bindings = [make_approver(u.id, approver, DeviceId::random())];
+    let state1 = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state1, &bindings)
+        .await
+        .expect("enable");
+    let slot = committed_slot(store, u.id, approver, 0xA0).await;
+    activate(store, u.id, slot, &state1.approver_set_signed, 0xA0)
+        .await
+        .expect("activate");
+    let update = |epoch: u64| change_approvers(store, u.id, &bindings, slot.1, epoch);
+    let most = u64::try_from(MAX_APPROVER_UPDATES_PER_RUNNER).expect("small");
+    for epoch in 2..=most + 1 {
+        update(epoch).await.expect("room for it");
+    }
+    assert_eq!(
+        update(most + 2).await,
+        Err(AgentError::RunnerBacklog(slot.1))
+    );
+    let inbox = store.runner_inbox(slot.1).await.expect("inbox");
+    assert_eq!(
+        inbox.approver_updates.len(),
+        MAX_APPROVER_UPDATES_PER_RUNNER
+    );
+    // What waits counts toward the account's storage.
+    let used = store
+        .storage_of(Owner::User(u.id))
+        .await
+        .expect("counted")
+        .expect("use");
+    assert_eq!(used.vault_bytes, most * 128);
+    assert!(store.ack_approver_update(slot.1, 2).await.expect("ack"));
+    update(most + 2).await.expect("room again");
+}
+
+async fn an_account_pairs_only_so_many_runners(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let bindings = [make_approver(u.id, approver, DeviceId::random())];
+    let state = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state, &bindings)
+        .await
+        .expect("enable");
+    let most = u8::try_from(MAX_RUNNERS_PER_USER).expect("small");
+    let mut first = None;
+    for seed in 0xB0..0xB0 + most {
+        let slot = committed_slot(store, u.id, approver, seed).await;
+        activate(store, u.id, slot, &state.approver_set_signed, seed)
+            .await
+            .expect("room for it");
+        store
+            .claim_pairing_slot(slot.0, "jkt", T0)
+            .await
+            .expect("claim");
+        first.get_or_insert(slot.1);
+    }
+    let seed = 0xB0 + most;
+    let slot = committed_slot(store, u.id, approver, seed).await;
+    assert_eq!(
+        activate(store, u.id, slot, &state.approver_set_signed, seed).await,
+        Err(AgentError::TooManyRunners)
+    );
+    // A revoked runner gives its place back.
+    store
+        .revoke_runner(u.id, first.expect("paired"), T0)
+        .await
+        .expect("revoke");
+    activate(store, u.id, slot, &state.approver_set_signed, seed)
+        .await
+        .expect("room again");
+}
+
+fn enroll_slot(
+    user: UserId,
+    seed: u8,
+    expires_at: OffsetDateTime,
+) -> kemlock_domain::agents::EnrollPhoneSlot {
+    kemlock_domain::agents::EnrollPhoneSlot {
+        enroll_id: [seed; 32],
+        user,
+        candidate_device_id: DeviceId::random(),
+        candidate_approver_id: ApproverId::random(),
+        entry_bytes: vec![1; 16],
+        sig: vec![2; 16],
+        mac: [3; 32],
+        created_at: T0,
+        expires_at,
+        dpop_jkt: None,
+    }
+}
+
+async fn an_account_holds_only_so_many_open_slots(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    store
+        .enable_account(
+            &make_account_state(u.id, 1, 1),
+            &[make_approver(u.id, approver, DeviceId::random())],
+        )
+        .await
+        .expect("enable");
+    let most = u8::try_from(MAX_OPEN_AGENT_SLOTS_PER_USER).expect("small");
+    let until = T0 + Duration::seconds(180);
+    for seed in 1..=most {
+        store
+            .create_enroll_slot(&enroll_slot(u.id, seed, until), T0)
+            .await
+            .expect("room for it");
+        store
+            .create_pairing_slot(
+                &PairingSlot {
+                    pairing_id: [seed.wrapping_add(0x40); 32],
+                    user: u.id,
+                    enrolling_approver_id: approver,
+                    poll_verifier: [seed; 32],
+                    phone_init_body: vec![1],
+                    phone_sig: vec![2],
+                    phone_mac: [3; 32],
+                    runner_commit_body: None,
+                    runner_sig: None,
+                    runner_mac: None,
+                    runner_id: None,
+                    runner_dpop_jkt: None,
+                    activated: false,
+                    staged_tokens: None,
+                    created_at: T0,
+                    expires_at: until,
+                },
+                T0,
+            )
+            .await
+            .expect("room for it");
+        let sas_id = [seed.wrapping_add(0x80); 32];
+        store
+            .create_sas_slot(
+                &SasPairingSlot {
+                    sas_id,
+                    poll_verifier: [seed; 32],
+                    user: None,
+                    enrolling_approver_id: None,
+                    c_phone: None,
+                    c_phone_locked: false,
+                    runner_commit_body: None,
+                    runner_sig: None,
+                    r_runner: None,
+                    runner_id: None,
+                    runner_dpop_jkt: None,
+                    phone_init_body: None,
+                    phone_sig: None,
+                    r_phone: None,
+                    activated: false,
+                    staged_tokens: None,
+                    created_at: T0,
+                    expires_at: until,
+                },
+                T0,
+            )
+            .await
+            .expect("sas slot");
+        store
+            .set_sas_phone_commit(sas_id, u.id, approver, [seed; 32], T0)
+            .await
+            .expect("room for it");
+    }
+    assert_eq!(
+        store
+            .create_enroll_slot(&enroll_slot(u.id, most + 1, until), T0)
+            .await,
+        Err(AgentError::TooManySlots)
+    );
+    assert_eq!(
+        store
+            .create_pairing_slot(
+                &PairingSlot {
+                    pairing_id: [0xF1; 32],
+                    user: u.id,
+                    enrolling_approver_id: approver,
+                    poll_verifier: [0xF2; 32],
+                    phone_init_body: vec![1],
+                    phone_sig: vec![2],
+                    phone_mac: [3; 32],
+                    runner_commit_body: None,
+                    runner_sig: None,
+                    runner_mac: None,
+                    runner_id: None,
+                    runner_dpop_jkt: None,
+                    activated: false,
+                    staged_tokens: None,
+                    created_at: T0,
+                    expires_at: until,
+                },
+                T0,
+            )
+            .await,
+        Err(AgentError::TooManySlots)
+    );
+    let extra_sas = [0xF3; 32];
+    store
+        .create_sas_slot(
+            &SasPairingSlot {
+                sas_id: extra_sas,
+                poll_verifier: [0xF4; 32],
+                user: None,
+                enrolling_approver_id: None,
+                c_phone: None,
+                c_phone_locked: false,
+                runner_commit_body: None,
+                runner_sig: None,
+                r_runner: None,
+                runner_id: None,
+                runner_dpop_jkt: None,
+                phone_init_body: None,
+                phone_sig: None,
+                r_phone: None,
+                activated: false,
+                staged_tokens: None,
+                created_at: T0,
+                expires_at: until,
+            },
+            T0,
+        )
+        .await
+        .expect("sas slot");
+    assert_eq!(
+        store
+            .set_sas_phone_commit(extra_sas, u.id, approver, [0xF5; 32], T0)
+            .await
+            .map(|_| ()),
+        Err(AgentError::TooManySlots)
+    );
+    // Expired slots give their places back.
+    let later = until + Duration::seconds(1);
+    store
+        .create_enroll_slot(&enroll_slot(u.id, 0xEE, later + Duration::seconds(180)), later)
+        .await
+        .expect("room again");
+}
+
+async fn a_purge_keeps_going_past_one_batch(store: &SqlStore) {
+    let u = setup_account(store).await;
+    store
+        .enable_account(
+            &make_account_state(u.id, 1, 1),
+            &[make_approver(u.id, ApproverId::random(), DeviceId::random())],
+        )
+        .await
+        .expect("enable");
+    let expired = T0 + Duration::seconds(5);
+    for seed in 1..=3 {
+        store
+            .create_enroll_slot(&enroll_slot(u.id, seed, expired), T0)
+            .await
+            .expect("enroll slot");
+    }
+    let gone = store
+        .purge_expired(T0 + Duration::seconds(20), 1)
+        .await
+        .expect("purge");
+    assert_eq!(gone, 3);
+}
+
+/// The DPoP thumbprint stored for the approver on `device`.
+async fn approver_key(store: &SqlStore, user: UserId, device: DeviceId) -> Option<String> {
+    store
+        .active_approver_for_device(user, device)
+        .await
+        .expect("lookup")
+        .expect("approver")
+        .dpop_jkt
+}
+
+async fn an_approver_keeps_its_key_until_it_signs_for_another(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let device = DeviceId::random();
+    let bindings = [make_approver(u.id, approver, device)];
+    let state1 = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state1, &bindings)
+        .await
+        .expect("enable");
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-phone")
+    );
+
+    // A change of the set names no key for an approver already there.
+    let mut unnamed = make_approver(u.id, approver, device);
+    unnamed.dpop_jkt = None;
+    let state2 = make_account_state(u.id, 2, 2);
+    store
+        .update_approver_set(u.id, 1, &state2, &[unnamed], &[])
+        .await
+        .expect("update");
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-phone")
+    );
+
+    assert_eq!(
+        store
+            .bind_approver_session(u.id, approver, DeviceId::random(), "jkt-other")
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        store
+            .bind_approver_session(u.id, approver, device, "jkt-new")
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-new")
+    );
+}
+
 async fn run_all(store: &SqlStore) {
     a_runner_keeps_the_first_second_key(store).await;
     sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store).await;
@@ -1789,6 +2135,10 @@ async fn run_all(store: &SqlStore) {
     cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation(store).await;
     activation_needs_the_opening_approver_set_and_every_runner_its_box(store).await;
     old_controls_spent_tokens_and_delivered_requests(store).await;
+    a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store).await;
+    an_account_pairs_only_so_many_runners(store).await;
+    an_account_holds_only_so_many_open_slots(store).await;
+    an_approver_keeps_its_key_until_it_signs_for_another(store).await;
 }
 
 #[tokio::test]
@@ -1801,6 +2151,7 @@ async fn sqlite_in_memory() {
 async fn sqlite_purges_expired_rows() {
     purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&memory().await)
         .await;
+    a_purge_keeps_going_past_one_batch(&memory().await).await;
 }
 
 #[tokio::test]
@@ -1810,6 +2161,7 @@ async fn postgres_when_configured() {
     }
     if let Some(store) = external("KEMLOCK_TEST_POSTGRES_URL").await {
         purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&store).await;
+        a_purge_keeps_going_past_one_batch(&store).await;
     }
 }
 
@@ -1820,5 +2172,6 @@ async fn mysql_when_configured() {
     }
     if let Some(store) = external("KEMLOCK_TEST_MYSQL_URL").await {
         purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_grace(&store).await;
+        a_purge_keeps_going_past_one_batch(&store).await;
     }
 }

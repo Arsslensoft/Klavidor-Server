@@ -4,12 +4,13 @@ use super::ports::{AgentError, AgentRepo, ReleaseFetchOutcome, SpentRunnerRefres
 use crate::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
-    CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot, MAX_CONTROLS_PER_RUNNER,
-    MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT,
-    MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
-    PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS,
-    RunnerApproverUpdate, RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot,
-    StagedRunnerTokens,
+    CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
+    MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER,
+    MAX_OPEN_AGENT_SLOTS_PER_USER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
+    MAX_RUNNERS_PER_USER, PairedRunner, PairingSlot, PendingAgentRequest,
+    RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
+    RunnerManifest, SasPairingSlot, StagedRunnerTokens,
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -83,6 +84,30 @@ fn require_approver_set(
             "agent access or its approver set changed since pairing started",
         )),
     }
+}
+
+/// How many full batches of one table one purge run deletes before it stops.
+const PURGE_PASSES: u32 = 32;
+
+/// Refuses a new pairing, SAS or enrolment slot past [`MAX_OPEN_AGENT_SLOTS_PER_USER`].
+fn require_slot_room(held: usize) -> Result<(), AgentError> {
+    if held >= MAX_OPEN_AGENT_SLOTS_PER_USER {
+        return Err(AgentError::TooManySlots);
+    }
+    Ok(())
+}
+
+/// Refuses a runner past [`MAX_RUNNERS_PER_USER`].
+fn require_runner_room(inner: &Inner, user: UserId) -> Result<(), AgentError> {
+    let paired = inner
+        .runners
+        .values()
+        .filter(|r| r.user == user && !r.revoked)
+        .count();
+    if paired >= MAX_RUNNERS_PER_USER {
+        return Err(AgentError::TooManyRunners);
+    }
+    Ok(())
 }
 
 fn purge_runner_state(inner: &mut Inner, runner_id: RunnerId) {
@@ -170,6 +195,23 @@ impl AgentRepo for MemoryAgentRepo {
         Ok(revoked)
     }
 
+    async fn bind_approver_session(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        device_id: DeviceId,
+        dpop_jkt: &str,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.lock();
+        let Some(binding) = inner.approvers.values_mut().find(|b| {
+            b.user == user && b.approver_id == approver_id && b.device_id == device_id && b.active
+        }) else {
+            return Ok(false);
+        };
+        binding.dpop_jkt = Some(dpop_jkt.to_owned());
+        Ok(true)
+    }
+
     async fn active_approver_for_device(
         &self,
         user: UserId,
@@ -237,6 +279,17 @@ impl AgentRepo for MemoryAgentRepo {
             missing.sort_by_key(|id| id.0);
             return Err(AgentError::MissingRunnerBoxes(missing));
         }
+        for rb in runner_boxes {
+            let waiting = inner.approver_updates.get(&rb.runner_id).map_or(0, |boxes| {
+                boxes
+                    .keys()
+                    .filter(|epoch| **epoch != rb.approver_epoch)
+                    .count()
+            });
+            if waiting >= MAX_APPROVER_UPDATES_PER_RUNNER {
+                return Err(AgentError::RunnerBacklog(rb.runner_id));
+            }
+        }
         inner
             .pairing_slots
             .retain(|_, s| s.user != user || s.activated);
@@ -250,9 +303,12 @@ impl AgentRepo for MemoryAgentRepo {
             }
         }
         for binding in next_approvers {
-            inner
-                .approvers
-                .insert((binding.user, binding.approver_id), binding.clone());
+            let mut binding = binding.clone();
+            let key = (binding.user, binding.approver_id);
+            if binding.dpop_jkt.is_none() {
+                binding.dpop_jkt = inner.approvers.get(&key).and_then(|b| b.dpop_jkt.clone());
+            }
+            inner.approvers.insert(key, binding);
         }
         for rb in runner_boxes {
             inner
@@ -274,6 +330,12 @@ impl AgentRepo for MemoryAgentRepo {
         if inner.enroll_slots.contains_key(&slot.enroll_id) {
             return Err(AgentError::Conflict("enrollment slot already exists"));
         }
+        let held = inner
+            .enroll_slots
+            .values()
+            .filter(|s| s.user == slot.user)
+            .count();
+        require_slot_room(held)?;
         inner.enroll_slots.insert(slot.enroll_id, slot.clone());
         Ok(())
     }
@@ -319,6 +381,12 @@ impl AgentRepo for MemoryAgentRepo {
         if inner.pairing_slots.contains_key(&slot.pairing_id) {
             return Err(AgentError::Conflict("pairing slot already exists"));
         }
+        let held = inner
+            .pairing_slots
+            .values()
+            .filter(|s| s.user == slot.user)
+            .count();
+        require_slot_room(held)?;
         inner.pairing_slots.insert(slot.pairing_id, slot.clone());
         Ok(())
     }
@@ -376,6 +444,7 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
         require_approver_set(&inner, user, approver_set_signed)?;
+        require_runner_room(&inner, user)?;
         inner.pairing_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(
@@ -464,13 +533,25 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<SasPairingSlot, AgentError> {
         let mut inner = self.lock();
         inner.sas_slots.retain(|_, s| s.expires_at > now);
+        {
+            let slot = inner
+                .sas_slots
+                .get(&sas_id)
+                .ok_or(AgentError::NotFound)?;
+            if slot.c_phone.is_some() || slot.c_phone_locked {
+                return Err(AgentError::Conflict("phone commitment already recorded"));
+            }
+        }
+        let held = inner
+            .sas_slots
+            .iter()
+            .filter(|(id, s)| **id != sas_id && s.user == Some(user))
+            .count();
+        require_slot_room(held)?;
         let slot = inner
             .sas_slots
             .get_mut(&sas_id)
             .ok_or(AgentError::NotFound)?;
-        if slot.c_phone.is_some() || slot.c_phone_locked {
-            return Err(AgentError::Conflict("phone commitment already recorded"));
-        }
         slot.user = Some(user);
         slot.enrolling_approver_id = Some(enrolling_approver_id);
         slot.c_phone = Some(c_phone);
@@ -574,6 +655,7 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
         require_approver_set(&inner, user, approver_set_signed)?;
+        require_runner_room(&inner, user)?;
         inner.sas_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(
@@ -1051,7 +1133,12 @@ impl AgentRepo for MemoryAgentRepo {
         let approver_updates = inner
             .approver_updates
             .get(&runner_id)
-            .map(|m| m.values().cloned().collect())
+            .map(|m| {
+                m.values()
+                    .take(MAX_APPROVER_UPDATES_PER_RUNNER)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let latest_manifest_seq = inner.manifests.get(&runner_id).map(|m| m.manifest_seq);
         Ok(RunnerInbox {
@@ -1104,72 +1191,102 @@ impl AgentRepo for MemoryAgentRepo {
         let mut inner = self.lock();
         let mut deleted: u64 = 0;
 
-        let enroll_ids: Vec<[u8; 32]> = inner
-            .enroll_slots
-            .iter()
-            .filter(|(_, s)| s.expires_at <= now)
-            .take(cap)
-            .map(|(k, _)| *k)
-            .collect();
-        for id in enroll_ids {
-            if inner.enroll_slots.remove(&id).is_some() {
-                deleted += 1;
+        for _ in 0..PURGE_PASSES {
+            let enroll_ids: Vec<[u8; 32]> = inner
+                .enroll_slots
+                .iter()
+                .filter(|(_, s)| s.expires_at <= now)
+                .take(cap)
+                .map(|(k, _)| *k)
+                .collect();
+            let found = enroll_ids.len();
+            for id in enroll_ids {
+                if inner.enroll_slots.remove(&id).is_some() {
+                    deleted += 1;
+                }
+            }
+            if found < cap {
+                break;
             }
         }
 
-        let pair_ids: Vec<[u8; 32]> = inner
-            .pairing_slots
-            .iter()
-            .filter(|(_, s)| s.expires_at <= now)
-            .take(cap)
-            .map(|(k, _)| *k)
-            .collect();
-        for id in pair_ids {
-            if inner.pairing_slots.remove(&id).is_some() {
-                deleted += 1;
+        for _ in 0..PURGE_PASSES {
+            let pair_ids: Vec<[u8; 32]> = inner
+                .pairing_slots
+                .iter()
+                .filter(|(_, s)| s.expires_at <= now)
+                .take(cap)
+                .map(|(k, _)| *k)
+                .collect();
+            let found = pair_ids.len();
+            for id in pair_ids {
+                if inner.pairing_slots.remove(&id).is_some() {
+                    deleted += 1;
+                }
+            }
+            if found < cap {
+                break;
             }
         }
 
-        let sas_ids: Vec<[u8; 32]> = inner
-            .sas_slots
-            .iter()
-            .filter(|(_, s)| s.expires_at <= now)
-            .take(cap)
-            .map(|(k, _)| *k)
-            .collect();
-        for id in sas_ids {
-            if inner.sas_slots.remove(&id).is_some() {
-                deleted += 1;
+        for _ in 0..PURGE_PASSES {
+            let sas_ids: Vec<[u8; 32]> = inner
+                .sas_slots
+                .iter()
+                .filter(|(_, s)| s.expires_at <= now)
+                .take(cap)
+                .map(|(k, _)| *k)
+                .collect();
+            let found = sas_ids.len();
+            for id in sas_ids {
+                if inner.sas_slots.remove(&id).is_some() {
+                    deleted += 1;
+                }
+            }
+            if found < cap {
+                break;
             }
         }
 
-        let req_ids: Vec<AgentRequestId> = inner
-            .requests
-            .iter()
-            .filter(|(_, r)| {
-                (r.release_box.is_none() && r.expires_at <= now)
-                    || (r.release_box.is_some() && r.expires_at < grace_cutoff)
-            })
-            .take(cap)
-            .map(|(k, _)| *k)
-            .collect();
-        for id in req_ids {
-            if inner.requests.remove(&id).is_some() {
-                deleted += 1;
+        for _ in 0..PURGE_PASSES {
+            let req_ids: Vec<AgentRequestId> = inner
+                .requests
+                .iter()
+                .filter(|(_, r)| {
+                    (r.release_box.is_none() && r.expires_at <= now)
+                        || (r.release_box.is_some() && r.expires_at < grace_cutoff)
+                })
+                .take(cap)
+                .map(|(k, _)| *k)
+                .collect();
+            let found = req_ids.len();
+            for id in req_ids {
+                if inner.requests.remove(&id).is_some() {
+                    deleted += 1;
+                }
+            }
+            if found < cap {
+                break;
             }
         }
 
         let control_cutoff = now - Duration::seconds(CONTROL_TTL_SECS);
-        let control_keys: Vec<(RunnerId, ControlId)> = inner
-            .controls
-            .iter()
-            .filter(|(_, c)| c.created_at < control_cutoff)
-            .take(cap)
-            .map(|(k, _)| *k)
-            .collect();
-        for key in control_keys {
-            if inner.controls.remove(&key).is_some() {
-                deleted += 1;
+        for _ in 0..PURGE_PASSES {
+            let control_keys: Vec<(RunnerId, ControlId)> = inner
+                .controls
+                .iter()
+                .filter(|(_, c)| c.created_at < control_cutoff)
+                .take(cap)
+                .map(|(k, _)| *k)
+                .collect();
+            let found = control_keys.len();
+            for key in control_keys {
+                if inner.controls.remove(&key).is_some() {
+                    deleted += 1;
+                }
+            }
+            if found < cap {
+                break;
             }
         }
 

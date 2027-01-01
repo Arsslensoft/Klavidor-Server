@@ -872,6 +872,54 @@ async fn the_server_wide_limit_counts_every_account_and_gives_back_the_account_t
 }
 
 #[tokio::test]
+async fn refusals_by_the_server_wide_limit_wait_for_the_next_minute_and_no_longer() {
+    let rig = rig(false);
+    rig.lookup_on();
+    let (device, session, _) = rig.plain().await;
+    let token = session.access_token.as_str();
+
+    for _ in 0..10 {
+        assert_eq!(
+            rig.look_up(&device, token, EMAIL).await.status,
+            StatusCode::OK
+        );
+    }
+    // The clock stands still: each refusal is told the rest of the minute, and asking again
+    // doesn't lengthen it.
+    for _ in 0..4 {
+        let over = rig.look_up(&device, token, EMAIL).await;
+        assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(over.json()["retryAfter"], 60);
+    }
+    rig.pass_the_minute();
+    assert_eq!(
+        rig.look_up(&device, token, EMAIL).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn tries_are_given_back_only_so_often_and_not_for_a_refused_address() {
+    let rig = rig(false);
+    rig.lookup_on();
+    let (device, session, user) = rig.plain().await;
+    let token = session.access_token.as_str();
+
+    rig.lookup.answer(Err(LookupError::Refused));
+    let refused = rig.look_up(&device, token, EMAIL).await;
+    assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(rig.repos.used(user, DailyCount::BreachLookup), 1);
+
+    rig.lookup.answer(Err(LookupError::Unavailable));
+    for _ in 0..5 {
+        rig.look_up(&device, token, EMAIL).await;
+    }
+    assert_eq!(rig.repos.used(user, DailyCount::BreachLookup), 1);
+    rig.look_up(&device, token, EMAIL).await;
+    assert_eq!(rig.repos.used(user, DailyCount::BreachLookup), 2);
+}
+
+#[tokio::test]
 async fn have_i_been_pwneds_own_limit_and_failures_are_passed_on() {
     let rig = rig(false);
     rig.lookup_on();

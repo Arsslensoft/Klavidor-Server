@@ -49,7 +49,10 @@ impl<T: TagStore, D: DismissalStore, R: SpaceRepo> ListDuplicates<T, D, R> {
         }
         let mut groups = self.tags.groups(owner, settings.version).await?;
         let dismissals = self.dismissals.list(owner).await?;
-        groups = without_dismissed(groups, &dismissals);
+        // Both sizes are the owner's doing, so the matching runs off the async workers.
+        groups = tokio::task::spawn_blocking(move || without_dismissed(groups, &dismissals))
+            .await
+            .map_err(|e| DedupError::Store(e.to_string()))?;
         if let Some(state) = &state {
             let all: Vec<_> = groups
                 .iter()

@@ -23,7 +23,7 @@
 use crate::dto::{BatchRequest, ItemDto, decode};
 use crate::extract::{Authed, Body, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
-use crate::problem::Problem;
+use crate::problem::{Problem, rate_limited};
 use crate::routes::items::parse_revision;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::rejection::QueryRejection;
@@ -35,7 +35,7 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kemlock_app::dedup::{
-    BackfillTags, DedupError, Dismiss, DismissalStore, DuplicateReport, GetMatching,
+    BackfillTags, DedupError, Dismiss, DismissAnswer, DismissalStore, DuplicateReport, GetMatching,
     ListDuplicates, SetMatching, StoreTags, TagOutcome, TagStore, Undismiss,
 };
 use kemlock_app::ports::{EventLog, ItemStore, TokenSigner};
@@ -61,6 +61,17 @@ impl From<DedupError> for Problem {
                 Problem::new(StatusCode::FORBIDDEN, "forbidden", "This isn't allowed").detail(why)
             }
             DedupError::Invalid(why) => Problem::bad_request(why),
+            DedupError::TooManyTags => Problem::new(
+                StatusCode::CONFLICT,
+                "too-many-tags",
+                "Too many duplicate tags are stored for this owner",
+            ),
+            DedupError::TooManyDismissals => Problem::new(
+                StatusCode::CONFLICT,
+                "too-many-dismissals",
+                "Too many \"Not duplicates\" answers are saved",
+            )
+            .detail("take some back before saving more"),
             DedupError::MatchingOff => Problem::new(
                 StatusCode::CONFLICT,
                 "server-matching-off",
@@ -165,7 +176,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     /// Stores the tags that came with a single write and shapes the answer: the item as before,
     /// plus `tagsStored` and `matches` when the write carried tags. The item is already written, so
     /// a store failure here leaves it without tags and is only logged.
-    pub(crate) async fn answer_with_tags<R: SpaceRepo>(
+    pub(crate) async fn answer_with_tags<R: SpaceRepo + Clone + 'static>(
         &self,
         spaces: R,
         actor: &Actor,
@@ -173,19 +184,38 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         tags: TagSet,
     ) -> Value {
         let mut answer = json!(ItemDto::from_item(item));
-        let outcome = StoreTags {
-            tags: self.store.clone(),
-            spaces,
-        }
-        .after_write(actor, item, tags)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "couldn't store an item's tags");
-            TagOutcome {
-                stored: false,
-                matches: Vec::new(),
-            }
-        });
+        let not_stored = || TagOutcome {
+            stored: false,
+            matches: Vec::new(),
+        };
+        // No tags are added on a full disk: the item waits for them, as after a failure.
+        let outcome = if self.live.storage_low() {
+            not_stored()
+        } else {
+            let store = self.store.clone();
+            let actor = *actor;
+            let item = item.clone();
+            // The turn lives in the task, so a dropped request does not start another listing
+            // while this matching is still running.
+            self.to_its_end("storing an item's tags", async move {
+                let _turn = crate::limits::dedup_turn(actor.user).await;
+                Ok(StoreTags {
+                    tags: store,
+                    spaces,
+                }
+                .after_write(&actor, &item, tags)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "couldn't store an item's tags");
+                    TagOutcome {
+                        stored: false,
+                        matches: Vec::new(),
+                    }
+                }))
+            })
+            .await
+            .unwrap_or_else(|_| not_stored())
+        };
         answer["tagsStored"] = json!(outcome.stored);
         if outcome.stored {
             answer["matches"] = json!(
@@ -201,7 +231,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
 
     /// [`answer_with_tags`](Self::answer_with_tags) for a batch: the items as before, plus `tags`
     /// (one entry per write that carried tags) when any did.
-    pub(crate) async fn answer_batch_with_tags<R: SpaceRepo>(
+    pub(crate) async fn answer_batch_with_tags<R: SpaceRepo + Clone + 'static>(
         &self,
         spaces: R,
         actor: &Actor,
@@ -218,14 +248,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             .map(|i| i.id)
             .filter(|id| tags.contains_key(id))
             .collect();
-        let outcomes = StoreTags {
-            tags: self.store.clone(),
-            spaces,
-        }
-        .after_batch(actor, items, tags)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "couldn't store a batch's tags");
+        let not_stored = || -> Vec<(ItemId, TagOutcome)> {
             ids.iter()
                 .map(|id| {
                     (
@@ -237,7 +260,30 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     )
                 })
                 .collect()
-        });
+        };
+        let outcomes: Vec<(ItemId, TagOutcome)> = if self.live.storage_low() {
+            not_stored()
+        } else {
+            let store = self.store.clone();
+            let actor = *actor;
+            let items = items.to_vec();
+            let fallback = not_stored();
+            self.to_its_end("storing a batch's tags", async move {
+                let _turn = crate::limits::dedup_turn(actor.user).await;
+                Ok(StoreTags {
+                    tags: store,
+                    spaces,
+                }
+                .after_batch(&actor, &items, tags)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "couldn't store a batch's tags");
+                    fallback
+                }))
+            })
+            .await
+            .unwrap_or_else(|_| not_stored())
+        };
         answer["tags"] = Value::Array(
             outcomes
                 .iter()
@@ -461,13 +507,27 @@ where
     })?)?;
     let request: TagsRequest = body.json()?;
     let tags = tag_set(request.tag_version, &request.tags)?;
-    let matches = BackfillTags {
-        tags: env.store.clone(),
-        items: env.store.clone(),
-        spaces: env.spaces.clone(),
+    if !tags.tags.is_empty() {
+        crate::limits::server_has_room(&env.api.live)?;
     }
-    .execute(&caller.actor(), id, expected, tags)
-    .await?;
+    let actor = caller.actor();
+    let tags_store = env.store.clone();
+    let items = env.store.clone();
+    let spaces = env.spaces.clone();
+    let matches = env
+        .api
+        .to_its_end("storing an item's tags", async move {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            BackfillTags {
+                tags: tags_store,
+                items,
+                spaces,
+            }
+            .execute(&actor, id, expected, tags)
+            .await
+            .map_err(Problem::from)
+        })
+        .await?;
     Ok(Json(MatchesResponse {
         matches: matches.iter().map(|i| i.0).collect(),
     }))
@@ -486,13 +546,27 @@ where
     Q: SpaceRepo + Clone + 'static,
 {
     let owner = owner_of(query)?;
-    let report = ListDuplicates {
-        tags: env.store.clone(),
-        dismissals: env.store.clone(),
-        spaces: env.spaces.clone(),
-    }
-    .execute(&caller.actor(), owner)
-    .await?;
+    let actor = caller.actor();
+    let tags = env.store.clone();
+    let dismissals = env.store.clone();
+    let spaces = env.spaces.clone();
+    // One at a time for an account: a listing reads and groups everything the owner tagged.
+    // The turn lives in the task, so a dropped request does not start another listing while
+    // this grouping is still running.
+    let report = env
+        .api
+        .to_its_end("listing duplicates", async move {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            ListDuplicates {
+                tags,
+                dismissals,
+                spaces,
+            }
+            .execute(&actor, owner)
+            .await
+            .map_err(Problem::from)
+        })
+        .await?;
     Ok(Json(DuplicatesResponse::of(owner, &report)))
 }
 
@@ -589,15 +663,30 @@ where
     let request: DismissRequest = body.json()?;
     let owner = parse_owner(&request.owner)?;
     let items = request.items.into_iter().map(ItemId).collect();
-    let dismissal = Dismiss {
+    let user = caller.actor().user;
+    env.api
+        .limits
+        .dedup_answers
+        .flat(&format!("dedup-answer:{user}"), env.api.now())
+        .map_err(rate_limited)?;
+    let case = Dismiss {
         tags: env.store.clone(),
         dismissals: env.store.clone(),
         items: env.store.clone(),
         spaces: env.spaces.clone(),
         clock: env.api.crypto.clone(),
-    }
-    .execute(&caller.actor(), owner, items)
-    .await?;
+    };
+    // One at a time, so the count and the limits read below still hold when it is stored.
+    let _turn = crate::limits::gate(user).await;
+    let dismissal = match case.prepare(&caller.actor(), owner, items).await? {
+        DismissAnswer::Known(known) => known,
+        DismissAnswer::New(new) => {
+            let bytes = new.items.len() as u64 * 16;
+            crate::limits::check_new_data(&env.store, &env.api.live, new.owner, bytes).await?;
+            case.save(&new).await?;
+            new
+        }
+    };
     Ok((StatusCode::CREATED, Json(DismissalDto::of(&dismissal))))
 }
 
@@ -730,7 +819,13 @@ fn doc_put_settings() {}
     post, path = "/kem/v1/duplicates/dismissals", tag = "duplicates",
     security(("dpop" = [])),
     request_body = DismissRequest,
-    responses((status = 201, description = "The saved answer", body = DismissalDto))
+    responses(
+        (status = 201, description = "The saved answer, or the same one saved before", body = DismissalDto),
+        (status = 409, description = "Server matching is off, or too many answers are saved", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 413, description = "The account's storage is full", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many answers in a minute", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
+    )
 )]
 #[allow(dead_code)]
 fn doc_post_dismissal() {}

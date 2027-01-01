@@ -179,7 +179,7 @@ where
     }
     // Before the limits: only who may write an owner learns whether it has room.
     check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
-    let _turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
+    let turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
     crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
@@ -200,6 +200,8 @@ where
                 .await?
         }
     };
+    // The item is stored: the next write needn't wait for the tags.
+    drop(turns);
     let status = if expected.is_none() {
         StatusCode::CREATED
     } else {
@@ -289,6 +291,8 @@ where
     {
         let writes = writes.into_iter().map(|(w, _)| w).collect();
         let stored = env.api.put_batch().execute(&actor, writes).await?;
+        // Stored: the next write needn't wait for the tags.
+        drop(_turns);
         if tags.is_empty() {
             return Ok(Json(BatchResponse {
                 items: stored.iter().map(ItemDto::from_item).collect(),
@@ -310,6 +314,7 @@ where
         .put_space_batch(env.spaces.clone())
         .execute(&actor, writes)
         .await?;
+    drop(_turns);
     if !tags.is_empty() {
         let mut answer = env
             .api
@@ -954,19 +959,19 @@ where
             }
         }
         let runner_key = format!("runner:{}", runner_id.0);
-        let account_key = format!("account:{user}");
+        let runners_key = format!("runners:{user}");
         env.api
             .limits
             .device_proof
             .flat(&runner_key, now_unix)
             .map_err(rate_limited)?;
-        if let Err(wait) = env.api.limits.account_proof.flat(&account_key, now_unix) {
+        if let Err(wait) = env.api.limits.runner_account.flat(&runners_key, now_unix) {
             env.api.limits.device_proof.refund(&runner_key, now_unix);
             return Err(rate_limited(wait));
         }
         env.api
             .dpop
-            .record_for_account(&pending, format!("user:{user}").as_bytes(), now_unix)
+            .record_for_account(&pending, runner_key.as_bytes(), now_unix)
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(LiveCaller::Runner {
             runner_id,

@@ -1,13 +1,14 @@
 //! What one account keeps, for the storage limits: its own vault, Sends and files, and those of
 //! each space where it is the longest-standing Owner, the chain of such a space with its sealed
-//! key copies and names among them. Sizes are summed by the database; no item, Send, file or
-//! record is read.
+//! key copies and names among them, the duplicate cleaner's tags and answers, and what Agent
+//! Access holds for it. Sizes are summed by the database; no item, Send, file or record is read.
 
 use crate::error::StoreResult;
 use crate::store::SqlStore;
+use crate::tables::agents::{approver_boxes, controls, manifests, notices, requests};
 use crate::tables::space_chain::{names, records, seals};
 use crate::tables::space_tables::members;
-use crate::tables::{attachments, changes, items, sends};
+use crate::tables::{attachments, changes, duplicate_dismissals, item_tags, items, sends};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{CHANGE_ROW_BYTES, FILE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
@@ -148,6 +149,44 @@ fn held_by<C: ColumnTrait>(kind: C, id: C, account: Uuid, spaces: &[Uuid]) -> Co
         )
 }
 
+/// What Agent Access keeps for `account`: requests, notices, controls, approver sets and
+/// capability manifests.
+async fn agent_bytes(db: &DatabaseConnection, account: Uuid) -> Result<u64, StoreError> {
+    let requests = total(
+        db,
+        requests::Entity::find().filter(requests::Column::UserId.eq(account)),
+        "LENGTH(body_ct) + LENGTH(key_boxes) + COALESCE(LENGTH(release_box), 0)",
+    )
+    .await?;
+    let notices = total(
+        db,
+        notices::Entity::find().filter(notices::Column::UserId.eq(account)),
+        "byte_size",
+    )
+    .await?;
+    let controls = total(
+        db,
+        controls::Entity::find().filter(controls::Column::UserId.eq(account)),
+        "LENGTH(control_box)",
+    )
+    .await?;
+    let approver_sets = total(
+        db,
+        approver_boxes::Entity::find().filter(approver_boxes::Column::UserId.eq(account)),
+        "LENGTH(box_bytes)",
+    )
+    .await?;
+    let manifests = total(
+        db,
+        manifests::Entity::find().filter(manifests::Column::UserId.eq(account)),
+        "LENGTH(box_bytes)",
+    )
+    .await?;
+    Ok([requests, notices, controls, approver_sets, manifests]
+        .into_iter()
+        .fold(0, u64::saturating_add))
+}
+
 impl SqlStore {
     /// The account that answers for `owner`; `None` for a space with no confirmed Owner.
     pub(crate) async fn account_charged(&self, owner: Owner) -> Result<Option<Uuid>, StoreError> {
@@ -213,6 +252,30 @@ impl SqlStore {
         )
         .await?;
         let chain = chain_bytes_of(db, &spaces).await?;
+        // What the duplicate cleaner keeps of the same vaults: tags and "Not duplicates" answers.
+        let tags = total(
+            db,
+            item_tags::Entity::find().filter(held_by(
+                item_tags::Column::OwnerType,
+                item_tags::Column::OwnerId,
+                account,
+                &spaces,
+            )),
+            "LENGTH(tag)",
+        )
+        .await?;
+        let answers = total(
+            db,
+            duplicate_dismissals::Entity::find().filter(held_by(
+                duplicate_dismissals::Column::OwnerType,
+                duplicate_dismissals::Column::OwnerId,
+                account,
+                &spaces,
+            )),
+            "LENGTH(item_ids)",
+        )
+        .await?;
+        let agents = agent_bytes(db, account).await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
         let text = total(
             db,
@@ -247,7 +310,12 @@ impl SqlStore {
         .await?;
         let count = mine().count(db).await.store()?;
         Ok(Some(StorageUse {
-            vault_bytes: items.saturating_add(text).saturating_add(chain),
+            vault_bytes: items
+                .saturating_add(text)
+                .saturating_add(chain)
+                .saturating_add(tags)
+                .saturating_add(answers)
+                .saturating_add(agents),
             file_bytes: files.saturating_add(file_sends),
             own_vault_bytes: own_items.saturating_add(text),
             own_file_bytes: own_files.saturating_add(file_sends),

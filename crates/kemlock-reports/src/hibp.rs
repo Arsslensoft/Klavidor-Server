@@ -101,6 +101,10 @@ impl Hibp {
                 .clamp(1, MAX_RETRY_SECS);
             return Err(LookupError::RateLimited { retry_after: wait });
         }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            tracing::warn!("the breach lookup's source would not take the address");
+            return Err(LookupError::Refused);
+        }
         if !status.is_success() {
             // 401 is a key the source refused: the operator wants to know, and the status says it.
             tracing::warn!(status = status.as_u16(), "the breach lookup was refused");
@@ -391,7 +395,6 @@ mod tests {
         for status in [
             StatusCode::UNAUTHORIZED,
             StatusCode::FORBIDDEN,
-            StatusCode::BAD_REQUEST,
             StatusCode::INTERNAL_SERVER_ERROR,
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
@@ -403,6 +406,16 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_address_the_source_will_not_take_is_refused() {
+        let (base, _) = mock(|_| StatusCode::BAD_REQUEST.into_response()).await;
+        let hibp = Hibp::with_base_url(base).expect("a client");
+        assert_eq!(
+            hibp.breached_account("k", "ada@example.org").await,
+            Err(LookupError::Refused)
+        );
     }
 
     #[tokio::test]

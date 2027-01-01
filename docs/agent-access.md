@@ -320,7 +320,7 @@ klavidor-agent://pair/v1?s=<url_encoded_https_server>&i=<b64u(pairing_id)>&h=<b6
 
 Parallel commit-reveal with persistent runner keys is vulnerable to a `2^32` GPU birthday MITM if the server aborts attempt 1 to harvest `runner_pk_hash`. Therefore camera-less pairing MUST use a **sequential Vaudenay SAS** with **300-second total TTL**:
 
-1. Runner opens an unauthenticated session via `POST /kem/v1/agents/pair/sas/start` (rate-limited per IP, returns `sas_id`) or phone initiates first via `POST /kem/v1/agents/pair/sas/commit`:
+1. Runner opens an unauthenticated session via `POST /kem/v1/agents/pair/sas/start` (rate-limited per IP; one IPv4 address or IPv6 /48 starts at most 10 sessions in the 300 s a session lives, since all accounts share one pool of them; returns `sas_id`) or phone initiates first via `POST /kem/v1/agents/pair/sas/commit`:
    - **Step A (Phone commits first):** Phone generates fresh 32 B CSPRNG `r_phone`, constructs `PhonePairInitBody` (with `pairing_id = sas_id`, `runner_pk_hash = zeros(32)`), signs `phone_sig`, and posts `C_phone = SHA-256("klavidor/v1/agent-pair-commit" ‖ lp(PhonePairInitBody) ‖ lp(phone_sig) ‖ r_phone)` to the server.
    - **Step B (Runner reveals after locking `C_phone`):** Runner fetches `C_phone` (server locks `C_phone` immutable!), generates fresh 32 B CSPRNG `r_runner`, builds `RunnerPairCommitBody` (committing `C_phone` in place of `sha256(PhonePairInitBody)`), signs `runner_sig`, and posts `(RunnerPairCommitBody, runner_sig, r_runner)` + DPoP proof.
    - **Step C (Phone opens `C_phone`):** Only after receiving `(RunnerPairCommitBody, runner_sig, r_runner)`, phone reveals `(PhonePairInitBody, phone_sig, r_phone)`. Runner verifies `SHA-256(... ) == C_phone` and `phone_sig`.
@@ -538,7 +538,7 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 - Runner access tokens have short TTL (`access_ttl`, default 10 min) and rotate via DPoP-bound `POST /kem/v1/agents/runner/token/refresh` checked live against the non-revoked runner table. The refresh token just replaced answers with the same new pair for 60 seconds, for the same DPoP key only, so a lost reply does not force a new pairing. Used later than that, or with another key, a replaced token revokes the runner.
 - **A runner's second key.** A refresh may carry `deviceProof`, the proof by the runner's ML-DSA-87 key over this DPoP proof and the 32 bytes of the refresh token, purpose 2 ([crypto.md](./crypto.md), "Device proofs: DPoP and the second device key"). A claim sends none. The first valid one, at the runner's home, stores the key's hash in one conditional update, and a runner does that at once by renewing right after its claim. From then on a refresh without a proof is `401 device-proof-required`, one whose signature does not verify `401 device-proof-invalid` (neither uses the token up), and one by another key `401 device-proof-mismatch`, which revokes the runner: it has to pair again. The proof is checked before the rules for a replaced token, and the rotation names the hash that was checked. The body of this route is at most 16 KiB.
 - **Strict route namespace separation:** `agent-runner` tokens are permitted **ONLY** under `/kem/v1/agents/runner/*` (and `/kem/v1/live` if multiplexed for runner wake signals). Every phone/account endpoint lives under `/kem/v1/agents/*` (outside `/runner/*`) and rejects `agent-runner` tokens (`403`).
-- **Authenticated Approver Device Binding:** Server binds each `approver_id` to its `device_id` via `approver_sig` proof-of-possession during `/enable` and `POST /approvers`. Every phone route (`/requests`, `/release`, `/control`, `/approvers`, `/manifest`, `/pair`) MUST verify `caller.device_id == active_approver.device_id` (defeating spoofed `DeviceKind` DoS attacks).
+- **Authenticated Approver Device Binding:** Server binds each `approver_id` to its `device_id` and DPoP key: via `approver_sig` proof-of-possession at `/enable`, and for an added approver the key of the session that asked to enrol it. Every phone route (`/requests`, `/release`, `/control`, `/approvers`, `/manifest`, `/pair`) MUST verify that the caller's `device_id` and DPoP key are the active approver's (a sign-in can name any device id of the account). A phone whose DPoP key changed signs for the new one with `POST /approvers/rebind` (`{approverDevicePop}`), and until then is answered `403 not-enrolled-approver`.
 
 ### 6.3 Complete Route Table
 
@@ -548,13 +548,14 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 | --- | --- |
 | `POST /kem/v1/agents/enable` | Inline OPAQUE/WebAuthn proof + initial `ApproverSetSigned` + `device_id` PoP → `204`. |
 | `POST /kem/v1/agents/disable` | Revokes all runner tokens, purges all slots/requests/inbox → `204`. |
-| `POST /kem/v1/agents/approvers/enroll` | Phone 2 uploads signed/MACed candidate `ApproverEntry` (180s TTL) → `201`. |
+| `POST /kem/v1/agents/approvers/enroll` | Phone 2 uploads signed/MACed candidate `ApproverEntry` (180s TTL) → `201`. An account holds at most 16 unexpired enrolment slots (`409 too-many-slots`). |
 | `GET /kem/v1/agents/approvers/enroll/{enrollId}` | Phone 1 fetches candidate entry for QR verification → `200`. |
-| `POST /kem/v1/agents/approvers` | Atomic CAS (`epoch == current + 1`) updating account `ApproverSetSigned` + per-runner `ApproverSetBox`es (`application/octet-stream` or multipart) → `204`. Every active runner needs a box: `409` with `missingRunnerIds` names those left out. Open pairings are dropped. |
-| `POST /kem/v1/agents/pair` | Phone opens QR pairing slot (`pollVerifier`, `PhonePairInit`) → `201`. |
+| `POST /kem/v1/agents/approvers` | Atomic CAS (`epoch == current + 1`) updating account `ApproverSetSigned` + per-runner `ApproverSetBox`es (`application/octet-stream` or multipart) → `204`. Every active runner needs a box: `409` with `missingRunnerIds` names those left out. A runner with 32 boxes unacknowledged takes no more: `409` with its `runnerId`, until it catches up or is revoked. Open pairings are dropped. |
+| `POST /kem/v1/agents/pair` | Phone opens QR pairing slot (`pollVerifier`, `PhonePairInit`) → `201`. An account holds at most 16 unexpired pairing slots (`409 too-many-slots`). |
 | `GET /kem/v1/agents/pair/{pairingId}` | Phone polls for `RunnerPairCommit` → `200`. |
-| `POST /kem/v1/agents/pair/{pairingId}/activate` | Activates paired runner, stages DPoP tokens → `204`. |
-| `POST /kem/v1/agents/pair/sas/commit` & `/reveal` & `/activate` | Sequential Vaudenay 7-word SAS camera-less pairing endpoints (300s TTL). |
+| `POST /kem/v1/agents/approvers/rebind` | `{approverDevicePop}`: an approver signs for the DPoP key of its current session → `204`. |
+| `POST /kem/v1/agents/pair/{pairingId}/activate` | Activates paired runner, stages DPoP tokens → `204`. An account has at most 32 paired runners (`409 too-many-runners`), and what Agent Access stores counts toward its storage limit. |
+| `POST /kem/v1/agents/pair/sas/commit` & `/reveal` & `/activate` | Sequential Vaudenay 7-word SAS camera-less pairing endpoints (300s TTL). An account holds at most 16 unexpired SAS slots (`409 too-many-slots`). |
 | `DELETE /kem/v1/agents/runners/{runnerId}` | Revokes runner access/refresh tokens immediately & purges inbox/requests → `204`. |
 | `GET /kem/v1/agents/requests` | Lists open pending requests for caller's bound `approver_id` (raw binary or JSON manifest + binary fetch) → `200`. |
 | `POST /kem/v1/agents/requests/{requestId}/release` | `application/octet-stream` exact **`34,397 B`** `release_box`. Atomic first-writer-wins among active bound approvers (`409` if answered/cancelled/expired) → `204`. |
@@ -575,7 +576,7 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 | `GET /kem/v1/agents/runner/requests/{requestId}` | Returns `202` (`pending`), `410` (`expired`), or `200 application/octet-stream` exact **`34,397 B`** `release_box` (atomically erased on read; the request's id is kept 7 days, so its result can be checked). |
 | `POST /kem/v1/agents/runner/requests/{requestId}/cancel` | Binary `16,412 B` `AgentNotice(cancel)` + `key_boxes`. Deletes pending request; sends silent background wake → `204`. |
 | `POST /kem/v1/agents/runner/requests/{requestId}/result` | Binary `16,412 B` `AgentNotice(result|human_required)` + `key_boxes`. Capped at 200/runner and 120/hr/runner (`429`); `requestId` must be the runner's own (`404`) → `204`. |
-| `GET /kem/v1/agents/runner/inbox` | Lists pending `controls`, `approverUpdates` (ordered chain), and latest `manifestSeq`. |
+| `GET /kem/v1/agents/runner/inbox` | Lists pending `controls`, `approverUpdates` (ordered chain, at most 32, oldest first), and latest `manifestSeq`. |
 | `DELETE /kem/v1/agents/runner/inbox/controls/{controlId}` | Acks and deletes processed `RunnerControl` → `204`. |
 | `DELETE /kem/v1/agents/runner/inbox/approvers/{approverEpoch}` | Acks and deletes processed `ApproverSetBox` → `204`. |
 | `GET /kem/v1/agents/runner/manifest` | Fetches latest `CapabilityManifestBox` (`application/octet-stream`) → `200`. |

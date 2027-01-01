@@ -20,7 +20,7 @@ use crate::extract::{
 };
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
-use crate::ratelimit::{Limiter, ip_key};
+use crate::ratelimit::{Limiter, ip_key, ip_key_48};
 use crate::state::{Api, Crypto, RunnerLiveAuth, Store};
 use axum::Json;
 use axum::Router;
@@ -60,7 +60,9 @@ use kemlock_domain::agents::{
     RUNNER_ACCESS_TTL_SECS, RUNNER_REFRESH_TOKEN_PREFIX, RunnerApproverUpdate, RunnerControlItem,
     RunnerManifest, SAS_TTL_SECS, SasPairingSlot, StagedRunnerTokens,
 };
-use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
+use kemlock_domain::{
+    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, Owner, RunnerId, UserId,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -93,6 +95,10 @@ const MAX_PAIR_BODY_BYTES: usize = 128 * 1024;
 const MAX_APPROVERS_BODY_BYTES: usize = 1024 * 1024;
 /// Wait advertised on `TooManyOpenRequests` / `TooManyControls`.
 const OPEN_REQUESTS_RETRY_SECS: u64 = 30;
+/// SAS slots one source may start in the time a slot lives. Every account shares one pool of them
+/// ([`MAX_GLOBAL_SAS_SLOTS`](kemlock_domain::agents::MAX_GLOBAL_SAS_SLOTS)), and starting one
+/// needs no account.
+const SAS_SLOTS_PER_SOURCE: u32 = 10;
 
 // ---- Router state & live-auth adapter ----
 
@@ -105,11 +111,17 @@ struct AgentLimits {
     result_hour: Limiter,
     /// 1 lease-wake/hour per runner (`POST /kem/v1/agents/runner/lease-wake`).
     lease_wake: Limiter,
+    /// 60 token renewals a minute per runner: the released runner renews once for every
+    /// request that found its access token ended, and may have ten of those open.
+    refresh: Limiter,
     /// Unauthenticated pairing polling/commits per IP: flat 60/min (no exponential backoff on
     /// honest 1-second pairing polls).
     pair_open: Limiter,
     /// Unauthenticated SAS slot creation per IP: 10/min with doubling backoff.
     sas_start: Limiter,
+    /// SAS slots per IPv4 address or IPv6 /48 in a slot's lifetime, so one source holds few of
+    /// the shared pool.
+    sas_live: Limiter,
 }
 
 impl Default for AgentLimits {
@@ -119,8 +131,10 @@ impl Default for AgentLimits {
             cancel_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
             result_hour: Limiter::new(MAX_RESULTS_PER_HOUR_PER_RUNNER, 3_600),
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
+            refresh: Limiter::new(60, 60),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
+            sas_live: Limiter::new(SAS_SLOTS_PER_SOURCE, SAS_TTL_SECS),
         }
     }
 }
@@ -319,6 +333,27 @@ fn agent_problem(error: AgentError) -> Problem {
             "missingRunnerIds",
             json!(runners.iter().map(|r| r.0).collect::<Vec<Uuid>>()),
         ),
+        AgentError::TooManyRunners => Problem::new(
+            StatusCode::CONFLICT,
+            "too-many-runners",
+            "This account has as many agent runners as it may",
+        )
+        .detail("remove a runner to pair another"),
+        AgentError::TooManySlots => Problem::new(
+            StatusCode::CONFLICT,
+            "too-many-slots",
+            "This account has as many open pairing or enrolment slots as it may",
+        )
+        .detail("finish or wait for an open pairing or enrolment to expire"),
+        AgentError::RunnerBacklog(runner) => Problem::new(
+            StatusCode::CONFLICT,
+            "agent-conflict",
+            "The operation conflicts with current Agent Access state",
+        )
+        .detail(
+            "a runner hasn't taken in earlier approver changes: revoke it, or let it catch up",
+        )
+        .with("runnerId", json!(runner.0)),
         AgentError::Gone => Problem::new(
             StatusCode::GONE,
             "agent-expired",
@@ -416,6 +451,19 @@ where
     }
 }
 
+/// The calling device's approver binding, if this session has the key the approver signed for. A
+/// device id alone is not enough: any sign-in to the account can name it.
+async fn approver_of_session<A: AgentRepo>(
+    agents: &A,
+    authed: &Authed,
+) -> Result<Option<ApproverBinding>, Problem> {
+    Ok(agents
+        .active_approver_for_device(authed.actor.user, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .filter(|b| b.dpop_jkt.as_deref() == Some(authed.jkt.as_str())))
+}
+
 /// Authenticated enrolled approver phone: verifies `PhoneAuthed`, account Agent Access opt-in,
 /// and `caller.device_id` bound to an active `approver_id` (defeating spoofed `DeviceKind` DoS).
 struct EnrolledApprover {
@@ -442,11 +490,8 @@ where
         if !enabled {
             return Err(agent_problem(AgentError::NotEnabled));
         }
-        let binding = env
-            .agents
-            .active_approver_for_device(authed.actor.user, authed.actor.device)
-            .await
-            .map_err(AppError::from)?
+        let binding = approver_of_session(&env.agents, &authed)
+            .await?
             .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
         Ok(EnrolledApprover { authed, binding })
     }
@@ -542,23 +587,20 @@ where
         require_home_server(view, runner.user).await?;
 
         let runner_key = format!("runner:{}", runner.runner_id.0);
-        let account_key = format!("account:{}", runner.user);
+        let runners_key = format!("runners:{}", runner.user);
         env.api
             .limits
             .device_proof
             .flat(&runner_key, now_unix)
             .map_err(rate_limited)?;
-        if let Err(wait) = env.api.limits.account_proof.flat(&account_key, now_unix) {
+        if let Err(wait) = env.api.limits.runner_account.flat(&runners_key, now_unix) {
             env.api.limits.device_proof.refund(&runner_key, now_unix);
             return Err(rate_limited(wait));
         }
+        // A runner's proofs have a share of their own: they take no room from the owner's devices.
         env.api
             .dpop
-            .record_for_account(
-                &pending,
-                format!("user:{}", runner.user).as_bytes(),
-                now_unix,
-            )
+            .record_for_account(&pending, runner_key.as_bytes(), now_unix)
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(RunnerAuthed { runner })
     }
@@ -622,9 +664,14 @@ where
 
     async fn from_request_parts(parts: &mut Parts, env: &Env<S, P, K, A>) -> Result<Self, Problem> {
         let ip = peer_and_header(parts, &env.api);
+        let now = env.api.now();
         env.limits
             .sas_start
-            .check(&ip_key(ip), env.api.now())
+            .check(&ip_key(ip), now)
+            .map_err(rate_limited)?;
+        env.limits
+            .sas_live
+            .flat(&ip_key_48(ip), now)
             .map_err(rate_limited)?;
         Ok(SasStartGuarded)
     }
@@ -777,6 +824,7 @@ fn approver_binding_from_entry(
         approver_sig_pk: entry.approver_sig_pk.as_bytes().to_vec(),
         active: true,
         enrolled_at: OffsetDateTime::from_unix_timestamp(entry.enrolled_at).unwrap_or(now),
+        dpop_jkt: None,
     }
 }
 
@@ -890,6 +938,15 @@ impl std::fmt::Debug for DisableAgentsRequest {
             .field("has_proof", &self.proof.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Body of `POST /kem/v1/agents/approvers/rebind`.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RebindApproverRequest {
+    /// `approver_sig` proof-of-possession binding `approver_id` to `device_id` and the `dpop_jkt`
+    /// of this session, base64url.
+    pub(crate) approver_device_pop: String,
 }
 
 /// Body of `POST /kem/v1/agents/approvers/enroll`.
@@ -1342,7 +1399,10 @@ where
         approver_set_signed: signed_bytes,
         updated_at: now,
     };
-    let binding = approver_binding_from_entry(user.id, entry, now);
+    let binding = ApproverBinding {
+        dpop_jkt: Some(authed.jkt.clone()),
+        ..approver_binding_from_entry(user.id, entry, now)
+    };
     env.agents
         .enable_account(&state, &[binding])
         .await
@@ -1366,11 +1426,8 @@ where
     } else {
         body.json()?
     };
-    let is_enrolled = env
-        .agents
-        .active_approver_for_device(authed.actor.user, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
+    let is_enrolled = approver_of_session(&env.agents, &authed)
+        .await?
         .is_some();
     if !is_enrolled {
         let has_reauth =
@@ -1404,6 +1461,67 @@ where
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// An approver signs for the key of the session it uses now, after it signed in again.
+async fn rebind_approver<S, P, K, A>(
+    State(env): State<Env<S, P, K, A>>,
+    PhoneAuthed(authed): PhoneAuthed,
+    body: CappedBody<MAX_ENROLL_BODY_BYTES>,
+) -> Result<StatusCode, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    A: AgentRepo + Clone + 'static,
+{
+    let req: RebindApproverRequest = body.json()?;
+    let pop_bytes = decode("approverDevicePop", &req.approver_device_pop)?;
+    let user = authed.actor.user;
+    let current = env
+        .agents
+        .account_state(user)
+        .await
+        .map_err(AppError::from)?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| agent_problem(AgentError::NotEnabled))?;
+    let binding = env
+        .agents
+        .active_approver_for_device(user, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
+    let set = decode_stored_approver_set_body(&current.approver_set_signed)?;
+    let approver_id = binding.approver_id.0.into_bytes();
+    let entry = set
+        .active
+        .into_iter()
+        .find(|e| e.approver_id == approver_id)
+        .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
+    let account_id = user.0.into_bytes();
+    let device_id = authed.actor.device.0.into_bytes();
+    let jkt = authed.jkt.clone();
+    verify_blocking(move || {
+        verify_approver_device_pop(
+            &entry.approver_sig_pk,
+            &account_id,
+            &device_id,
+            &approver_id,
+            &jkt,
+            &pop_bytes,
+        )
+        .map_err(agent_problem)
+    })
+    .await?;
+    let bound = env
+        .agents
+        .bind_approver_session(user, binding.approver_id, authed.actor.device, &authed.jkt)
+        .await
+        .map_err(AppError::from)?;
+    if !bound {
+        return Err(agent_problem(AgentError::NotEnrolledApprover));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn enroll_approver<S, P, K, A>(
     State(env): State<Env<S, P, K, A>>,
     PhoneAuthed(authed): PhoneAuthed,
@@ -1415,6 +1533,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let enabled = env
         .agents
         .is_account_enabled(authed.actor.user)
@@ -1423,13 +1542,7 @@ where
     if !enabled {
         return Err(agent_problem(AgentError::NotEnabled));
     }
-    if env
-        .agents
-        .active_approver_for_device(authed.actor.user, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
-        .is_some()
-    {
+    if approver_of_session(&env.agents, &authed).await?.is_some() {
         return Err(agent_problem(AgentError::Conflict(
             "this device is already an active enrolled approver",
         )));
@@ -1470,6 +1583,7 @@ where
         mac: mac_bytes,
         created_at: now,
         expires_at,
+        dpop_jkt: Some(authed.jkt.clone()),
     };
     env.agents
         .create_enroll_slot(&slot, now)
@@ -1669,7 +1783,14 @@ where
     let next_bindings: Vec<ApproverBinding> = next_body
         .active
         .iter()
-        .map(|entry| approver_binding_from_entry(user, entry, now))
+        .map(|entry| {
+            let mut binding = approver_binding_from_entry(user, entry, now);
+            // Only a new approver brings a key: the session that asked to enrol it.
+            if !current_by_id.contains_key(&entry.approver_id) {
+                binding.dpop_jkt = enroll_slot.as_ref().and_then(|s| s.dpop_jkt.clone());
+            }
+            binding
+        })
         .collect();
 
     env.agents
@@ -1703,6 +1824,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let req: OpenPairRequest = body.json()?;
     let pairing_id = decode_array::<32>("pairingId", &req.pairing_id)?;
     let verifier = decode_array::<32>("pollVerifier", &req.poll_verifier)?;
@@ -1880,6 +2002,14 @@ where
         )));
     };
     let approver_set_signed = opened_approver_set(&slot.phone_init_body)?;
+    // A runner brings notices and a manifest: none is added to a full account or disk.
+    crate::limits::check_new_data(
+        &env.api.store,
+        &env.api.live,
+        Owner::User(caller.authed.actor.user),
+        1,
+    )
+    .await?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -2013,7 +2143,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{}", slot.user).as_bytes(),
+            format!("runner-pairing:{}", slot.user).as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2081,7 +2211,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{}", slot.user).as_bytes(),
+            format!("runner-pairing:{}", slot.user).as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2175,6 +2305,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let req: SasPhoneCommitRequest = body.json()?;
     let sas_id = decode_array::<32>("sasId", &req.sas_id)?;
     let c_phone = decode_array::<32>("cPhone", &req.c_phone)?;
@@ -2335,7 +2466,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{user}").as_bytes(),
+            format!("runner-pairing:{user}").as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2411,6 +2542,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let sas_id = decode_array::<32>("sasId", &sas_id_raw)?;
     let req: SasPhoneRevealRequest = body.json()?;
     let phone_init_body = decode("phoneInitBody", &req.phone_init_body)?;
@@ -2532,6 +2664,14 @@ where
         )));
     };
     let approver_set_signed = opened_approver_set(&phone_init_body)?;
+    // A runner brings notices and a manifest: none is added to a full account or disk.
+    crate::limits::check_new_data(
+        &env.api.store,
+        &env.api.live,
+        Owner::User(caller.authed.actor.user),
+        1,
+    )
+    .await?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -2613,7 +2753,7 @@ where
             .dpop
             .record_for_account(
                 &dpop.pending,
-                format!("user:{user}").as_bytes(),
+                format!("runner-pairing:{user}").as_bytes(),
                 env.api.now(),
             )
             .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2789,6 +2929,25 @@ where
         return Err(Problem::bad_request(format!(
             "CapabilityManifestBox must be 1..={MAX_MANIFEST_BOX_LEN} bytes"
         )));
+    }
+    // A manifest that takes no more room than the one it replaces always passes: narrowing what a
+    // runner may do must not wait for room.
+    let held = env
+        .agents
+        .get_manifest(runner_id)
+        .await
+        .map_err(AppError::from)?
+        .filter(|m| m.user == caller.authed.actor.user)
+        .map_or(0, |m| m.box_bytes.len());
+    let grown = body.0.len().saturating_sub(held);
+    if grown > 0 {
+        crate::limits::check_new_data(
+            &env.api.store,
+            &env.api.live,
+            Owner::User(caller.authed.actor.user),
+            grown as u64,
+        )
+        .await?;
     }
     let now = env.api.crypto.now();
     let manifest = RunnerManifest {
@@ -2986,13 +3145,14 @@ where
     }
     require_home_server(view.as_ref(), runner.user).await?;
 
+    let runner_key = format!("runner:{}", runner.runner_id.0);
+    env.limits
+        .refresh
+        .flat(&runner_key, now_unix)
+        .map_err(rate_limited)?;
     env.api
         .dpop
-        .record_for_account(
-            &dpop.pending,
-            format!("user:{}", runner.user).as_bytes(),
-            now_unix,
-        )
+        .record_for_account(&dpop.pending, runner_key.as_bytes(), now_unix)
         .map_err(|e| dpop_problem(&env.api, e))?;
 
     // Only the server the account lives on gets this far, so it is the one that enrols.
@@ -3195,6 +3355,7 @@ where
     let expires_at = OffsetDateTime::from_unix_timestamp(frame.expires_at)
         .map_err(|_| Problem::bad_request("invalid expiresAt"))?;
 
+    crate::limits::server_has_room(&env.api.live)?;
     let limiter_key = format!("runner:{}", runner.runner_id.0);
     env.limits
         .request_hour
@@ -3376,6 +3537,7 @@ where
     if !owned {
         return Err(Problem::not_found());
     }
+    crate::limits::server_has_room(&env.api.live)?;
     let notice = AgentNoticeItem {
         notice_id: NoticeId::random(),
         user: runner.user,
@@ -3597,6 +3759,10 @@ where
         .route("/kem/v1/agents/enable", post(enable_agents::<S, P, K, A>))
         .route("/kem/v1/agents/disable", post(disable_agents::<S, P, K, A>))
         .route(
+            "/kem/v1/agents/approvers/rebind",
+            post(rebind_approver::<S, P, K, A>),
+        )
+        .route(
             "/kem/v1/agents/approvers/enroll",
             post(enroll_approver::<S, P, K, A>),
         )
@@ -3764,6 +3930,20 @@ fn doc_enable() {}
 fn doc_disable() {}
 
 #[utoipa::path(
+    post, path = "/kem/v1/agents/approvers/rebind", tag = "agents",
+    security(("dpop" = [])),
+    request_body = RebindApproverRequest,
+    responses(
+        (status = 204, description = "The approver's role now belongs to this session's key"),
+        (status = 400, description = "Invalid proof-of-possession signature", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "Agent Access disabled, not an enrolled approver, or runner token rejected", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_rebind_approver() {}
+
+#[utoipa::path(
     post, path = "/kem/v1/agents/approvers/enroll", tag = "agents",
     security(("dpop" = [])),
     request_body = EnrollApproverRequest,
@@ -3771,7 +3951,8 @@ fn doc_disable() {}
         (status = 201, description = "Candidate approver entry staged (180s TTL)", body = EnrollApproverResponse),
         (status = 400, description = "Malformed entry or invalid self-signature", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Agent Access disabled or runner token rejected", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Device already enrolled, slot exists, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Device already enrolled, slot exists, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -3814,7 +3995,8 @@ fn doc_update_approvers() {}
         (status = 201, description = "QR pairing slot opened", body = OpenPairResponse),
         (status = 400, description = "Malformed PhonePairInit or expired QR", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Not an active enrolled approver", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Stale ApproverSetSigned, slot exists, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Stale ApproverSetSigned, slot exists, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -3922,7 +4104,8 @@ fn doc_sas_start() {}
     responses(
         (status = 204, description = "Phone commitment C_phone recorded (Step A)"),
         (status = 404, description = "SAS session missing or expired", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "C_phone already locked/committed or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "C_phone already locked/committed, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -3988,6 +4171,7 @@ fn doc_sas_runner_commit() {}
         (status = 400, description = "Opening does not match C_phone or invalid signature", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Caller is not the enrolling approver that committed C_phone", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "Runner has not committed yet, stale ApproverSetSigned, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -4276,6 +4460,7 @@ fn doc_runner_lease_wake() {}
     paths(
         doc_enable,
         doc_disable,
+        doc_rebind_approver,
         doc_enroll_approver,
         doc_get_enroll_candidate,
         doc_update_approvers,

@@ -25,7 +25,6 @@ use crate::two_step::StepFilter;
 use kemlock_crypto::sign_in as session;
 use kemlock_domain::{Device, DeviceKind, Email, User, UserId, UserResilience};
 use subtle::ConstantTimeEq;
-use uuid::Uuid;
 
 #[derive(Debug)]
 /// `sso` is the Require SSO check: an account that a space requires to use single sign-on gets no
@@ -193,7 +192,8 @@ where
             Ok(email) => self.users.by_email(&email).await?,
             Err(_) => None,
         };
-        let id = user.as_ref().map_or(UserId(Uuid::nil()), |user| user.id);
+        // An id no account has, new each time, so there is nothing to find under it.
+        let id = user.as_ref().map_or_else(UserId::random, |user| user.id);
         let resilience = self.users.resilience(id).await?;
         Ok(Found { user, resilience })
     }

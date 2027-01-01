@@ -11,7 +11,7 @@ use kemlock_app::quota::{
 use kemlock_domain::spaces::{MemberState, SpaceRole, SpaceState};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// What a value sealed again may gain over the one it replaces without being counted as growth,
@@ -69,6 +69,22 @@ async fn lock_of(
             gates.insert(account, Arc::downgrade(&lock));
             lock
         }
+    };
+    lock.lock_owned().await
+}
+
+/// One listing or tag upload of an account runs at a time. Each account has its own turn, so
+/// one account's reading does not hold up another's writes.
+pub(crate) async fn dedup_turn(user: UserId) -> OwnedMutexGuard<()> {
+    static TURNS: LazyLock<StdMutex<HashMap<UserId, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| StdMutex::new(HashMap::new()));
+    let lock = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, lock| Arc::strong_count(lock) > 1);
+        turns
+            .entry(user)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     };
     lock.lock_owned().await
 }
@@ -283,6 +299,25 @@ pub(crate) fn check_chain_share(live: &Live, kept: u64, added: u64) -> Result<()
         ));
     }
     Ok(())
+}
+
+/// Refuses `vault` new bytes of what is kept beside `owner`'s items (a "Not duplicates" answer, an
+/// agent runner's data) that the limits don't take, or any on a full disk.
+pub(crate) async fn check_new_data<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    owner: Owner,
+    vault: u64,
+) -> Result<(), Problem> {
+    server_has_room(live)?;
+    let limits = live.storage_limits();
+    if limits.is_unlimited() {
+        return Ok(());
+    }
+    match used(store, owner).await? {
+        Some(used) if !limits.takes(&used, vault, 0) => Err(storage_full()),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a growth of `owner`'s stored items and text Sends that an edit would be refused.
@@ -611,5 +646,26 @@ mod tests {
         assert!(tokio::time::timeout(soon, gate(writer)).await.is_ok());
         drop(turn);
         assert!(tokio::time::timeout(soon, gate_writer(writer)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_account_does_not_hold_another_accounts_duplicate_turn() {
+        let a = UserId::random();
+        let b = UserId::random();
+        let held = dedup_turn(a).await;
+        let other = tokio::time::timeout(Duration::from_millis(200), dedup_turn(b)).await;
+        assert!(other.is_ok(), "another account waited on this one's turn");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn one_account_takes_its_duplicate_turn_alone() {
+        let a = UserId::random();
+        let held = dedup_turn(a).await;
+        let same = tokio::time::timeout(Duration::from_millis(50), dedup_turn(a)).await;
+        assert!(same.is_err(), "the same account took two turns at once");
+        drop(held);
+        let again = tokio::time::timeout(Duration::from_millis(200), dedup_turn(a)).await;
+        assert!(again.is_ok());
     }
 }

@@ -93,6 +93,7 @@ pub(crate) mod approvers {
         pub approver_sig_pk: Vec<u8>,
         pub active: bool,
         pub enrolled_at: TimeDateTimeWithTimeZone,
+        pub dpop_jkt: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -146,6 +147,7 @@ pub(crate) mod enroll_slots {
         pub mac: Vec<u8>,
         pub created_at: TimeDateTimeWithTimeZone,
         pub expires_at: TimeDateTimeWithTimeZone,
+        pub dpop_jkt: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

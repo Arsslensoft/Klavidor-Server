@@ -361,6 +361,10 @@ pub(crate) fn check_secret_key_copy(sealed: &[u8]) -> Result<(), AppError> {
 }
 
 pub(crate) fn check_keys(input: &RegisterInput) -> Result<(), AppError> {
+    // The client picks the account's id. The nil one stands for "no account" in places.
+    if input.user.0.is_nil() {
+        return Err(AppError::Invalid("the account id can't be all zeros"));
+    }
     // Exactly the defaults and a 16-byte salt. Prelogin answers an unknown email with these, so a
     // registered account that differed would be told apart from an unknown one by its answer.
     if !input.kdf.is_account_default() {
@@ -444,7 +448,10 @@ mod tests {
     }
 
     fn input() -> RegisterInput {
-        let user = UserId::random();
+        input_for(UserId::random())
+    }
+
+    fn input_for(user: UserId) -> RegisterInput {
         let (public_bundle, bundle_signature) =
             signed_bundle(user, &sig1::SigningKey::from_bytes(&[8; 64]));
         RegisterInput {
@@ -467,6 +474,8 @@ mod tests {
     #[test]
     fn a_well_formed_input_passes() {
         assert_eq!(check_keys(&input()), Ok(()));
+        // Well made in every other way, and still not an id an account may have.
+        assert!(check_keys(&input_for(UserId(uuid::Uuid::nil()))).is_err());
 
         let user = UserId::random();
         let signing = kemlock_crypto::sig2::SigningKey::from_bytes(&[7; 64]);

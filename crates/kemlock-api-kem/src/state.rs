@@ -294,6 +294,10 @@ pub struct Limits {
     /// one account's memory share can grow to (`dpop::MAX_ACCOUNT_JTIS`) however many devices it
     /// has, and there is no global cap left for a group of accounts to fill.
     pub account_proof: Limiter,
+    /// The requests all of an account's agent runners may make together, apart from the account's
+    /// own: a runner can't use up what its owner needs to stop it. 600 a minute, so two busy
+    /// runners do not refuse each other's uploads.
+    pub runner_account: Limiter,
     /// Asking to change the sign-in address: 3 an hour per account, whether or not the address is
     /// free. Each ask mails someone, and trying addresses is how an account would be probed.
     pub email_change: Limiter,
@@ -312,6 +316,10 @@ pub struct Limits {
     /// minute from each. (The per-account daily counts of the reports are in the store; see
     /// `ReportQuotas`.)
     pub breach_server: Limiter,
+    /// "Not duplicates" answers an account sends.
+    pub dedup_answers: Limiter,
+    /// The breach lookups an account gets back in a day because the source could not be asked.
+    pub breach_refunds: Limiter,
     /// Change-password requests made or cleared by one account: 120 an hour. Each new request
     /// nudges the item's editors, so this bounds what one manager can make their phones do.
     pub space_requests: Limiter,
@@ -388,10 +396,13 @@ impl Default for Limits {
             challenges: Limiter::new(10, 300),
             device_proof: Limiter::new(240, 60),
             account_proof: Limiter::new(600, 60),
+            runner_account: Limiter::new(600, 60),
             email_change: Limiter::new(3, 3600),
             email_asks: Limiter::new(10, 3600),
             lookup: Limiter::new(10, 600),
             breach_server: Limiter::new(SERVER_LOOKUPS_PER_MINUTE, 60),
+            breach_refunds: Limiter::new(5, 86_400),
+            dedup_answers: Limiter::new(120, 60),
             space_requests: Limiter::new(120, 3600),
             invite: Limiter::new(30, 600),
             invite_target: Limiter::new(10, 86_400),
