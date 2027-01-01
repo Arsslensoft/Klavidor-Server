@@ -1,5 +1,7 @@
 // A stand-in for Klavidor's WebSocket route, for testing proxies: it answers an upgrade on
-// /kem/v1/live with one text frame, "sync now", and the plain GET /alive with 200. Node only, no packages.
+// /kem/v1/live with one text frame, "sync now", and the plain GET /alive with 200. The frame says
+// something else when the proxy sent no X-Forwarded-For or passed on the client's made-up one
+// (client.mjs). Node only, no packages.
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 
@@ -31,7 +33,10 @@ server.on('upgrade', (req, socket) => {
       '',
     ].join('\r\n'),
   );
-  const payload = Buffer.from('sync now');
+  const forwarded = req.headers['x-forwarded-for'] ?? '';
+  const honest = forwarded !== '' && !forwarded.includes('203.0.113.9');
+  // One short frame: the length must stay under 126 bytes.
+  const payload = Buffer.from(honest ? 'sync now' : `X-Forwarded-For was "${forwarded}"`.slice(0, 120));
   socket.write(Buffer.concat([Buffer.from([0x81, payload.length]), payload]));
   socket.on('error', () => {});
 });

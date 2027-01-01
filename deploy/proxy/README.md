@@ -2,8 +2,8 @@
 
 Klavidor serves the API, the web vault and its WebSocket route (`/kem/v1/live`) on one port, 8080.
 A proxy forwards one upstream. Each example here is tested in CI (`.github/workflows/proxy.yml`):
-it opens a WebSocket through the proxy to a stand-in upstream and expects the stand-in's message
-back.
+it opens a WebSocket through the proxy to a stand-in upstream, claiming a made-up client address,
+and expects the stand-in's message back, which comes only when that address did not reach it.
 
 | Proxy | What it needs |
 |---|---|
@@ -22,9 +22,10 @@ KEMLOCK_TRUSTED_PROXIES=<the proxy's address>
 
 Klavidor reads every `X-Forwarded-For` line and takes the right-most address that is not a trusted
 proxy, so a proxy may add its own line or extend the client's. Still, have the outermost proxy
-drop any such header the client sent, so the only addresses in it are the ones your proxies wrote
-(HAProxy: `http-request del-header X-Forwarded-For` before `option forwardfor`, as the example
-does).
+drop any such header the client sent, so the only addresses in it are the ones your proxies wrote,
+as the examples do (nginx: `proxy_set_header X-Forwarded-For $remote_addr`, in every location that
+sets a header of its own; HAProxy: `http-request del-header X-Forwarded-For` before
+`option forwardfor`).
 
 `KEMLOCK_DOMAIN` must be the public address clients use, because DPoP proofs are checked against it.
 The examples terminate TLS at the proxy; where a file says `listen 80` or `bind :80`, add your
