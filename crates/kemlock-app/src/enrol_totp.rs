@@ -4,7 +4,9 @@
 
 use crate::error::AppError;
 use crate::platform::Platform;
-use crate::ports::{SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo, UserRepo, Zeroizing};
+use crate::ports::{
+    SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo, TwoFactorWrite, UserRepo, Zeroizing,
+};
 use crate::sealed::{PURPOSE_TOTP, seal_bound};
 use kemlock_domain::UserId;
 
@@ -44,22 +46,22 @@ impl<U: UserRepo, F: TwoFactorRepo, S: SecretSeal, E: Platform> EnrolTotp<U, F, 
             .by_id(user)
             .await?
             .ok_or(AppError::Unauthorized)?;
-        let existing = self.two_factor.list(user).await?;
-        if existing
-            .iter()
-            .any(|t| t.method == TwoFactorMethod::Totp && t.enabled)
-        {
-            return Err(AppError::Duplicate);
-        }
         // Wiped when this call ends, like every opened copy of it.
         let secret = Zeroizing::new(self.env.bytes::<SECRET_LEN>());
+        let enrolment = TwoFactor {
+            user,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: seal_bound(&self.seal, PURPOSE_TOTP, user, &secret[..]),
+            enabled: false,
+            created_at: self.env.now(),
+        };
+        // Looked at and written in one step: an authenticator confirmed meanwhile stays on.
         self.two_factor
-            .put(&TwoFactor {
-                user,
-                method: TwoFactorMethod::Totp,
-                sealed_secret: seal_bound(&self.seal, PURPOSE_TOTP, user, &secret[..]),
-                enabled: false,
-                created_at: self.env.now(),
+            .update_method(user, TwoFactorMethod::Totp, move |held| {
+                if held.is_some_and(|row| row.enabled) {
+                    return Err(AppError::Duplicate);
+                }
+                Ok((TwoFactorWrite::Put(enrolment), ()))
             })
             .await?;
         let secret = base32(&secret[..]);
