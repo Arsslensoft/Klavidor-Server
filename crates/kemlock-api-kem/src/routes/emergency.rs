@@ -8,8 +8,8 @@
 //! store).
 
 use super::guard;
-use super::two_step::{ProofRequest, require_proof_via_api};
-use crate::dto::decode;
+use super::two_step::{ProofRequest, require_fresh_proof, require_proof_via_api};
+use crate::dto::{FreshProof, decode};
 use crate::extract::{Authed, Body};
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
@@ -20,14 +20,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use kemlock_app::b64url;
 use kemlock_app::emergency::{
     ContactKeys, EmergencyAccess, EmergencyOverview, EmergencyRepo, GrantView, KeyRelease,
 };
 use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
-use kemlock_app::ports::{TokenSigner, UserRepo};
+use kemlock_app::ports::{DeviceRepo, TokenSigner, UserRepo};
+use kemlock_app::{AppError, b64url};
 use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, EmergencyState, GrantId};
-use kemlock_domain::{Email, Item, VersionVector};
+use kemlock_domain::{DeviceKind, Email, Item, VersionVector};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -67,6 +67,9 @@ pub(crate) struct EmergencyConfirmRequest {
     /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
     /// version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
+    /// The fresh proof of the grantor, as an early approval takes it. A web vault session must
+    /// send it; an app or extension that sends none is let through for now.
+    pub(crate) proof: Option<FreshProof>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -349,7 +352,10 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
         Ok(Json(EmergencyGrantDto::from_grant(&grant, None)))
     }
 
-    /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key.
+    /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key. The
+    /// contact can come to open the vault from then on, so a web vault session takes a fresh proof
+    /// of the grantor; apps and extensions released before the proof send none and are let
+    /// through.
     pub(crate) async fn handle_emergency_confirm(
         State(api): State<Self>,
         authed: Authed,
@@ -358,12 +364,25 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
     ) -> Result<Json<EmergencyGrantDto>, Problem> {
         let id = grant_id(&id)?;
         let request: EmergencyConfirmRequest = body.json()?;
+        let sealed_key = decode("sealedKey", &request.sealed_key)?;
+        let web = DeviceRepo::get(&api.store, authed.actor.device)
+            .await
+            .map_err(AppError::from)?
+            .is_none_or(|device| device.kind == DeviceKind::KemlockWeb);
+        if web || request.proof.is_some() {
+            guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
+            // What can be known to be wrong is said before the proof is spent.
+            api.emergency_access()
+                .check_confirm(&authed.actor, id, &sealed_key)
+                .await?;
+            require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
+        }
         let grant = api
             .emergency_access()
             .confirm_at(
                 &authed.actor,
                 id,
-                decode("sealedKey", &request.sealed_key)?,
+                sealed_key,
                 // A client that doesn't say made the box for the keys its session saw.
                 request.key_version.or(Some(authed.key_version)),
             )
@@ -605,6 +624,7 @@ fn doc_accept() {}
     request_body = EmergencyConfirmRequest,
     responses(
         (status = 200, description = "Confirmed; the sealed key is stored", body = EmergencyGrantDto),
+        (status = 403, description = "`proof-required`: a web vault session sent no fresh `proof`; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

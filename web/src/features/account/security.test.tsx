@@ -538,6 +538,25 @@ describe('EmergencyCard', () => {
     expect(props.emergency.actions.confirm).toHaveBeenCalled();
   });
 
+  it('confirms a contact only with a fresh proof where one is asked', async () => {
+    const text = '11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 11111 22222';
+    const props = security(
+      {},
+      {
+        confirmProof: { keyOnly: false },
+        trustedContacts: [viewOf()],
+        confirming: { view: viewOf(), fingerprint: { text, bytes: new Uint8Array(64), consistent: true } },
+      },
+    );
+    const user = userEvent.setup();
+    await typeGroups(user, text);
+    const matches = screen.getByRole('button', { name: 'It matches' });
+    expect(matches).toBeDisabled();
+    await user.type(screen.getByRole('textbox', { name: /code/i }), ' 123456 ');
+    await user.click(matches);
+    expect(props.emergency.actions.confirm).toHaveBeenCalledWith('123456');
+  });
+
   it('lets the owner refuse or approve a running request, with the days left', async () => {
     const props = security(
       {},

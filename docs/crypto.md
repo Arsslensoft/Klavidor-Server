@@ -1054,6 +1054,10 @@ the box. A box opened under another context label fails. Contexts in use:
 
 ### Emergency access: when the box is handed out
 
+Confirming a contact (`POST .../emergency/grants/{id}/confirm`, which stores the box) takes the
+`proof` an early approval takes, from a web vault session. A client that sends none is still
+accepted from an app or the extension, until the released ones send it.
+
 The server hands the `"emergency-access"` box to the contact only once the grant is approved: by
 the owner, with a fresh proof, or by an hourly timer after the contact asked. The timer approves
 only when both are true:

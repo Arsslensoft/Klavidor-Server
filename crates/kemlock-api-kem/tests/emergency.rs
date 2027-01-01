@@ -1008,3 +1008,51 @@ async fn the_grantor_is_told_when_a_contact_is_confirmed() {
         .collect();
     assert_eq!(told, vec![(GRANTOR.to_owned(), CONTACT.to_owned())]);
 }
+
+#[tokio::test]
+async fn a_web_vault_session_alone_cannot_confirm_a_contact() {
+    let s = scene().await;
+    let id = s.invite("view", 7).await;
+    let accepted = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/accept"),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+    let browser = s.app.client();
+    let signed = sign_in_reply(
+        &browser,
+        GRANTOR,
+        json!({"name": "Browser", "kind": "kemlock-web"}),
+    )
+    .await;
+    let session = Session::from_tokens(&signed.json()["tokens"]);
+    let confirm = format!("/kem/v1/emergency/grants/{id}/confirm");
+
+    let bare = s
+        .call(
+            &browser,
+            &session,
+            "POST",
+            &confirm,
+            Some(json!({"sealedKey": sealed_box()})),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "proof-required");
+
+    let proof = password_proof(&browser, GRANTOR).await;
+    let proved = s
+        .call(
+            &browser,
+            &session,
+            "POST",
+            &confirm,
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
+        )
+        .await;
+    assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
+    assert_eq!(proved.json()["state"], "confirmed");
+}

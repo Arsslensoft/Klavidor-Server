@@ -181,6 +181,20 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         self.confirm_at(actor, id, sealed_key, None).await
     }
 
+    /// What [`confirm_at`](Self::confirm_at) would refuse, said before anything one-time is spent
+    /// on the grantor's fresh proof.
+    pub async fn check_confirm(
+        &self,
+        actor: &Actor,
+        id: GrantId,
+        sealed_key: &[u8],
+    ) -> Result<(), AppError> {
+        let mut grant = self.owned(actor, id).await?;
+        grant
+            .confirm(sealed_key.to_vec(), self.env.now())
+            .map_err(grant_error)
+    }
+
     /// [`confirm`](EmergencyAccess::confirm) with a box of the root key at `key_version`: refused
     /// (`StaleKeyVersion`) when the grantor has replaced their keys since. A client that doesn't
     /// say passes `None`.

@@ -89,12 +89,19 @@ export function createEmergencyApi(http: Http) {
       http.request<EmergencyGrantDto>({ method: 'POST', path: grants, body }),
     revoke: (id: string) => http.send({ method: 'DELETE', path: `${grants}/${id}` }),
     accept: (id: string) => post(id, 'accept'),
-    /** `keyVersion`: the key version of the root key in the box; a box for another is a `409 key-version-stale`. Absent is accepted. */
-    confirm: (id: string, sealedKey: string, keyVersion?: number) =>
+    /**
+     * `keyVersion`: the key version of the root key in the box; a box for another is a `409 key-version-stale`. Absent is accepted.
+     * `proof`: a fresh proof of the owner, which the web vault's session must send.
+     */
+    confirm: (id: string, sealedKey: string, keyVersion?: number, proof?: Proof) =>
       http.request<EmergencyGrantDto>({
         method: 'POST',
         path: `${grants}/${id}/confirm`,
-        body: keyVersion === undefined ? { sealedKey } : { sealedKey, keyVersion },
+        body: {
+          sealedKey,
+          ...(keyVersion === undefined ? {} : { keyVersion }),
+          ...(proof === undefined ? {} : { proof }),
+        },
         timeoutMs: KEYED_CALL_MS,
       }),
     initiate: (id: string) => post(id, 'initiate'),
