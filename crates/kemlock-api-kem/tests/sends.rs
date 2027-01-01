@@ -936,6 +936,18 @@ async fn one_addresses_wrong_passwords_do_not_lock_another_out() {
     assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json());
 }
 
+#[tokio::test]
+async fn a_send_that_is_stored_is_a_conflict_before_anything_is_made() {
+    let rig = Rig::signed_in().await;
+    let body = rig.file_body(kma1_file(100).len() as u64);
+    rig.make(body.clone()).await;
+    // Even where nothing new would be taken, so the answer never comes from the insert.
+    rig.app.api.live.set_send_limit(Some(0));
+    let again = rig.call("POST", "/kem/v1/sends", Some(body)).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{:?}", again.json());
+    assert_eq!(again.problem(), "already-exists");
+}
+
 // ---- file Sends ----
 
 #[tokio::test]

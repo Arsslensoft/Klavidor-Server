@@ -880,23 +880,26 @@ where
             None => (sealed, 0),
         };
         let _turn = crate::limits::gate(authed.actor.user).await;
-        // A Send that is stored already, asked for again after a lost answer, adds nothing.
+        // A Send that is stored already, asked for again after a lost answer, adds nothing and is
+        // answered here. Going on to the insert would have it made with no limit checked, if it
+        // were deleted in between.
         let repeated = !sends
             .list()
             .load(&authed.actor, &[new.id])
             .await
             .map_err(|e| sends.problem(e))?
             .is_empty();
-        if !repeated {
-            crate::limits::check_new_send(
-                &sends.0.api.store,
-                &sends.0.api.live,
-                authed.actor.user,
-                vault,
-                file_bytes,
-            )
-            .await?;
+        if repeated {
+            return Err(sends.problem(SendsError::Duplicate));
         }
+        crate::limits::check_new_send(
+            &sends.0.api.store,
+            &sends.0.api.live,
+            authed.actor.user,
+            vault,
+            file_bytes,
+        )
+        .await?;
         let send = sends
             .create()
             .execute(
