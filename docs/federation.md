@@ -469,7 +469,9 @@ space"). The rule depends only on the set of versions, so servers
 that hold the same set choose the same head whatever order the versions arrived in.
 
 Every change is applied once: a change already in the log, held or replaced, is a duplicate, so a
-resolved sibling can't come back from a server that still sends it. A lineage is cut at 64
+resolved sibling can't come back from a server that still sends it. A server keeps the last 128
+entries of each item's log: a version older than that, sent again, is taken as a change of its own,
+which can stay beside the head and never replaces it (its revision is lower). A lineage is cut at 64
 ancestors, which can only keep a sibling that could have been dropped, never lose a version. A
 write that merges siblings must name them in its lineage before it is first sent to a peer.
 
