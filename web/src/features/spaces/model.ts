@@ -694,11 +694,7 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
     const members = [ownRow(served.me)];
     return { view: served, members, readable: false, trust, name: null, collections: [], groups: [] };
   }
-  const servedMembers = await markChangedAddresses(
-    deps,
-    signedInAccount(deps, served.me.user),
-    await membersAsked,
-  );
+  const servedMembers = await markChangedAddresses(deps, me, await membersAsked);
   // Unknown when it can't be read: a change then meets the home's own refusal.
   const held =
     trust.kind === 'verified' ? await deps.servers?.(spaceId).catch(() => null) : null;
