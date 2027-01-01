@@ -134,7 +134,7 @@ impl Seen {
 /// Whether `record` is a chain home record, or a part that carries one.
 pub(crate) fn is_chain_record(record: &HomeRecord) -> bool {
     if chain::is_chain_kind(&record.kind) {
-        return true;
+        return chain::ChainWire::from_payload(&record.payload).is_ok();
     }
     record.kind == parts::KIND
         && parts::read(&record.payload, |part| chain::is_chain_kind(&part.kind)).unwrap_or(false)

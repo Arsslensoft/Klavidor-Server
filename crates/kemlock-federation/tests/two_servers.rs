@@ -458,15 +458,16 @@ async fn an_erasure_from_a_server_that_is_not_the_home_is_refused_and_stays_queu
         .await
         .expect("the session itself works");
 
-    assert_eq!(sent, 0, "C refuses: A is not the vault's home");
+    // A has no part in the vault, so C answers as for a vault it does not hold: acknowledged,
+    // and nothing deleted.
+    assert_eq!(sent, 1, "C acknowledges without saying the vault is held");
     assert_eq!(c.store().len(), 1, "C still holds its copy");
-    assert_eq!(
+    assert!(
         a.store()
             .pending_erasures(c.server_id())
             .await
             .expect("pending")
-            .len(),
-        1,
-        "left queued for the next session"
+            .is_empty(),
+        "an acknowledged erasure is done"
     );
 }

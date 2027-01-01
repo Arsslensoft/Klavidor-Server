@@ -132,12 +132,11 @@ const FULL_KEY_CHANGE_BYTES: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS
 /// The most payload bytes of chain home records, and of the parts that carry them, one signer
 /// may keep for a vault. A chain holds at most 64 MiB of signed records; each payload also
 /// carries its signatures, boxes and sealed names. Counted apart from the vault's other home
-/// records, and large enough for every full key change a chain of that size can hold when
-/// each change takes at least one record, so a later rekey is still taken.
+/// records, and large enough for a later full key change after the first.
 const MAX_CHAIN_HOME_BYTES: u64 = kemlock_crypto::space_chain::Limits::CHAIN_BYTES_U64
     + kemlock_crypto::space_chain::Limits::CHAIN_RECORDS
         * (2 * kemlock_crypto::sig1::SIGNATURE_LEN as u64)
-    + kemlock_crypto::space_chain::Limits::CHAIN_RECORDS * FULL_KEY_CHANGE_BYTES;
+    + 4 * FULL_KEY_CHANGE_BYTES;
 const _: () = assert!(MAX_CHAIN_HOME_BYTES >= 2 * FULL_KEY_CHANGE_BYTES);
 /// The most payload bytes of home records of kinds this server doesn't know that one vault keeps:
 /// they are for a newer server to read, and nothing says what they are.
@@ -2592,7 +2591,7 @@ mod tests {
                 issued_at: now,
                 envelope: Signed {
                     body: revocation.to_body(),
-                    signature: vec![0; 1],
+                    signature: vec![0; kemlock_crypto::sig1::SIGNATURE_LEN],
                 }
                 .encode(),
             })
@@ -3570,17 +3569,24 @@ mod tests {
     }
 
     fn of_chain(vault: Owner, signer: ServerId, count: u64, seq: u64, fill: usize) -> HomeRecord {
+        let wire = crate::chain::ChainWire {
+            seq,
+            link: [0; 32],
+            epoch: 2,
+            by: [0; 16],
+            at: 0,
+            entry: vec![0; fill],
+            signature: vec![0; kemlock_crypto::sig1::SIGNATURE_LEN],
+            cosignature: None,
+            seals: Vec::new(),
+            names: Vec::new(),
+        };
         HomeRecord {
             vault,
             index: home::home_index(2, count),
             epoch: 2,
             kind: crate::chain::KIND.to_owned(),
-            payload: crate::cbor::Value::map(vec![
-                (0, crate::cbor::Value::Uint(1)),
-                (1, crate::cbor::Value::bytes(&seq.to_be_bytes())),
-                (2, crate::cbor::Value::bytes(&vec![0; fill])),
-            ])
-            .encode(),
+            payload: wire.payload(),
             signer,
         }
     }
@@ -3641,6 +3647,47 @@ mod tests {
         assert!(!sync.held_back);
         assert_eq!(sync.applied, 2 + 2 + 2);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 6);
+    }
+
+    #[tokio::test]
+    async fn an_unparsed_chain_payload_counts_against_the_ordinary_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 3),
+                epoch: 2,
+                kind: crate::chain::KIND.to_owned(),
+                payload: crate::cbor::Value::map(vec![
+                    (0, crate::cbor::Value::Uint(1)),
+                    (1, crate::cbor::Value::bytes(&1u64.to_be_bytes())),
+                    (2, crate::cbor::Value::bytes(&vec![0; 100 * 1024])),
+                ])
+                .encode(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
     }
 
     #[tokio::test]

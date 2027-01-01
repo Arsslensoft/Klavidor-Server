@@ -122,7 +122,7 @@ mod tests {
             })
             .expect("a part");
         }
-        assert_eq!(join(&held, 3, &digest), Some(payload));
+        assert_eq!(join(&held, 3, &digest), Some(payload.clone()));
         held.insert(1, vec![0; DATA]);
         assert_eq!(join(&held, 3, &digest), None);
         held.remove(&1);

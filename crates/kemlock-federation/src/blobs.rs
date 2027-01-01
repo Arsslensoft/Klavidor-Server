@@ -598,9 +598,6 @@ impl<S: FedStore> Replica<S> {
                 })
                 .await
                 .inspect_err(|_| *broke = true)?;
-            if until.is_some_and(|until| Instant::now() >= until) {
-                return Ok(false);
-            }
             match response {
                 Response::BlobChunk {
                     vault: v,
@@ -745,7 +742,9 @@ impl<S: FedStore> Replica<S> {
             after = last.id;
             let n = page.len();
             for row in page {
-                if self.may_give_way_to_home(home, row.id).await? {
+                // Only a row another server listed. A row whose origin was never kept may be
+                // a local upload, and gives way only after the hung-id or byte check.
+                if self.listed_by_other(home, row.id).await? {
                     out.push(row);
                 }
             }
@@ -2347,6 +2346,42 @@ mod tests {
         let held = me.store.attachments();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].blob, truth.blob);
+    }
+
+    #[tokio::test]
+    async fn a_row_with_no_origin_stays_when_the_home_needs_the_room() {
+        let (me, home, _, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let me = me.with_attachment_quota(|_| Some(10));
+        let held_blob = BlobId::random();
+        me.store.put_attachment_without_origin(Attachment {
+            id: AttachmentId(uuid::Uuid::from_bytes([1; 16])),
+            item,
+            owner: vault,
+            blob: held_blob,
+            size: 8,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        let fresh = entry(item, 2, 8);
+        let mut channel = Canned(vec![
+            listing(vault, vec![fresh.clone()]),
+            Response::BlobChunk {
+                vault,
+                blob: fresh.blob,
+                size: 8,
+                offset: 0,
+                data: vec![1; 8],
+            },
+        ]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!(report.rows, 0);
+        let rows = me.store.attachments();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].blob, held_blob);
     }
 
     /// Storage that holds nothing and takes anything.

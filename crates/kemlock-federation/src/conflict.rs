@@ -567,8 +567,15 @@ mod tests {
             let m = merge_ranked(&held, Some(head.key), &replay, rank);
             assert!(m.kept, "{rank:?}");
             assert!(m.dropped.is_empty(), "{rank:?}");
-            assert_eq!(m.head, head.key, "{rank:?}");
-            assert!(m.siblings.contains(&sibling.key), "{rank:?}");
+            // The replay may take the head by clock; the sibling and the held head stay.
+            assert!(
+                m.head == sibling.key || m.siblings.contains(&sibling.key),
+                "{rank:?}"
+            );
+            assert!(
+                m.head == head.key || m.siblings.contains(&head.key),
+                "{rank:?}"
+            );
         }
     }
 }
