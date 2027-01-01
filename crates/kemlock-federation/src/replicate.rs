@@ -830,11 +830,14 @@ impl<S: FedStore> Replica<S> {
                 let settings = self.authorize(peer, *vault).await?;
                 self.meter_export(peer, 0, now)?;
                 if settings.home == peer {
-                    self.notes()
-                        .taken
-                        .entry((peer, *vault))
-                        .or_default()
-                        .merge(since);
+                    let mut notes = self.notes();
+                    let taken = notes.taken.entry((peer, *vault)).or_default();
+                    taken.merge(since);
+                    // Origins are the peer's to make up: never more of them than one cursor
+                    // names, or what is kept would grow with every request.
+                    if taken.iter().count() > VersionVector::MAX_ORIGINS {
+                        *taken = since.clone();
+                    }
                 }
                 let page = self
                     .store
@@ -2616,6 +2619,30 @@ mod tests {
             t.b.serve(t.a.server_id(), &nudge(VersionVector::default()), NOW)
                 .await;
         assert_eq!(served.pull, Some(t.vault));
+    }
+
+    #[tokio::test]
+    async fn what_a_home_says_it_took_stays_as_small_as_one_cursor() {
+        let t = two().await;
+        let a_id = t.a.server_id();
+        for _ in 0..3 {
+            let mut since = VersionVector::new();
+            for _ in 0..200 {
+                since.observe(&kemlock_domain::ChangeId {
+                    origin: ServerId::random(),
+                    seq: 1,
+                    hlc: kemlock_domain::Hlc::default(),
+                });
+            }
+            let pull = Request::Pull {
+                vault: t.vault,
+                since,
+                limit: 1,
+            };
+            t.b.serve(a_id, &pull, NOW).await;
+        }
+        let held = t.b.notes().taken[&(a_id, t.vault)].iter().count();
+        assert!(held <= VersionVector::MAX_ORIGINS, "{held}");
     }
 
     #[tokio::test]
