@@ -241,6 +241,7 @@ impl SendSync for SqlStore {
             from,
             from_home,
             copied_from.map(ServerId),
+            was_home,
             vault.as_ref().and_then(promotion_issued_at),
             OffsetDateTime::now_utc(),
         );

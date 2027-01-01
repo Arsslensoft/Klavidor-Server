@@ -17,7 +17,9 @@
 use crate::blobs::{MAX_FETCH, ON_DEMAND_THRESHOLD};
 use crate::cbor::{Fields, Value};
 use crate::error::{FedError, Result};
+use crate::home::former_home_still_counts;
 use crate::message::{MAX_PAGES_PER_VISIT, Request, Response};
+use crate::ports::VaultRepo;
 use crate::replicate::{Channel, FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{
@@ -328,7 +330,8 @@ pub fn promotion_issued_at(vault: &crate::home::VaultFederation) -> Option<Offse
 /// revision and a Send made here keeps its row; in both, the Send is never reopened. The server
 /// a copy came from, once it is not the home, may take a full revision that is newer than the
 /// row held and not after `former_full_until` (the promotion that replaced it); after that time
-/// it may only close the Send further: switch it off, or end it sooner. A revision time later
+/// it may only close the Send further: switch it off, or end it sooner. A server that was the
+/// home and still counts (`was_home`) may also close a Send further. A revision time later
 /// than `now` is stored as `now`.
 pub fn revised(
     held: &SendRecord,
@@ -336,6 +339,7 @@ pub fn revised(
     from: ServerId,
     from_home: bool,
     copied_from: Option<ServerId>,
+    was_home: bool,
     former_full_until: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Option<SendRecord> {
@@ -351,14 +355,17 @@ pub fn revised(
         }
         return closed_further(held, offered, now);
     }
-    if copied_from != Some(from) || !newer {
-        return None;
+    if copied_from == Some(from) && newer {
+        if former_full_until.is_some_and(|until| offered.revised_at <= until) {
+            let next = taken(held, offered, now);
+            return (next != *held).then_some(next);
+        }
+        return closed_further(held, offered, now);
     }
-    if former_full_until.is_some_and(|until| offered.revised_at <= until) {
-        let next = taken(held, offered, now);
-        return (next != *held).then_some(next);
+    if was_home && newer {
+        return closed_further(held, offered, now);
     }
-    closed_further(held, offered, now)
+    None
 }
 
 /// What a peer's Send would add to what an account keeps here, as the account's own use counts it.
@@ -537,7 +544,13 @@ impl<S: FedStore> Replica<S> {
         let peers = self.store.list_peers().await?;
         let asker = peers.iter().find(|p| p.id == peer);
         let reads_format = asker.is_some_and(|p| p.advertises(SEND_FORMAT_CAPABILITY));
-        let tell_all = as_home && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
+        let former = self
+            .store
+            .get_vault(vault)
+            .await?
+            .is_some_and(|v| former_home_still_counts(&v, self.server_id(), now));
+        let tell_all = (as_home || former)
+            && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
         let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
@@ -618,6 +631,11 @@ impl<S: FedStore> Replica<S> {
             return Ok(SendReport::default());
         };
         let from_home = settings.home == peer;
+        let now = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .max(0)
+            .unsigned_abs();
+        let from_former = former_home_still_counts(&settings, peer, now);
         let mut report = SendReport::default();
         let mut seen: HashSet<SendId> = HashSet::new();
         // What this peer's copies already are here, to hold the vault to its share of rows.
@@ -659,10 +677,10 @@ impl<S: FedStore> Replica<S> {
                 if entry.owner != owner {
                     return Err(FedError::Malformed("a Send names another owner"));
                 }
-                // Only the home's word deletes a Send that was made here. From any other server
-                // the entry says no more than a list that leaves the Send out.
+                // The home's word, or a former home that still counts, deletes a Send. From any
+                // other server the entry says no more than a list that leaves the Send out.
                 if is_removal(entry) {
-                    if from_home
+                    if (from_home || from_former)
                         && let Some(gone) = self.store.forget_send(owner, entry.id).await?
                     {
                         if let Some(file) = gone.file {
@@ -2303,5 +2321,52 @@ mod tests {
             .await
             .expect("sync");
         assert!(t.b.store.send(send.id).expect("held").password.is_none());
+    }
+
+    async fn promote_to(
+        from: &Replica<MemoryStore>,
+        others: &[&Replica<MemoryStore>],
+        vault: Owner,
+        new_home: ServerId,
+    ) {
+        let promotion = from.promote(vault, NOW).await.expect("promote");
+        for target in others {
+            let mut channel = Direct {
+                remote: *target,
+                caller: new_home,
+            };
+            from.announce(&mut channel, promotion.clone())
+                .await
+                .expect_err("held for admin");
+            target.accept_demotion(vault).await.expect("admin accepts");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_former_home_still_closes_a_send_after_a_second_promotion() {
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+        visit(&a, &c, c_id, a_id, vault).await;
+
+        promote_to(&b, &[&a, &c], vault, b_id).await;
+        let mut off = send.clone();
+        off.disabled = true;
+        off.revised_at += time::Duration::hours(1);
+        b.store.put_send(off);
+        // C is promoted before it or A visited B.
+        promote_to(&c, &[&a, &b], vault, c_id).await;
+
+        visit(&b, &c, c_id, b_id, vault).await;
+        assert!(c.store.send(send.id).expect("held").disabled);
+        visit(&b, &a, a_id, b_id, vault).await;
+        assert!(a.store.send(send.id).expect("held").disabled);
+
+        b.store.remove_send(send.id);
+        let report = visit(&b, &c, c_id, b_id, vault).await;
+        assert_eq!(report.removed, 1);
+        assert!(c.store.send(send.id).is_none());
     }
 }

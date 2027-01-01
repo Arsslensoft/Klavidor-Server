@@ -2208,6 +2208,7 @@ impl SendSync for MemoryStore {
             from,
             from_home,
             copied_from,
+            was_home,
             vault.as_ref().and_then(promotion_issued_at),
             OffsetDateTime::now_utc(),
         );
