@@ -119,6 +119,7 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
     /// account is not used: that row is left alone and this account gets a device with a new id,
     /// which the tokens name. A changed DPoP key ends the device's old refresh tokens, and the
     /// device counts as first seen now, as a new one does: an id alone is no proof of the device.
+    /// So does one with no key on record to compare with.
     pub async fn register_device(
         &self,
         user: UserId,
@@ -146,7 +147,7 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                     Some(held) => Some(held.clone()),
                     None => self.devices.registered_key(id).await?,
                 };
-                let another_key = last.is_some_and(|old| old != jkt);
+                let another_key = last.is_none_or(|old| old != jkt);
                 let created_at = if another_key { now } else { d.created_at };
                 Device {
                     name: Device::clean_name(&info.name),
