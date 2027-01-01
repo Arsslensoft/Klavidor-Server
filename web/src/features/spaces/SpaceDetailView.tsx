@@ -33,6 +33,7 @@ import {
   memberLabel,
   memberName,
 } from './model';
+import { memberChoice } from './memberChoice';
 import { type Done, succeeded, useAsk } from './outcome';
 import { SpaceStructure, type StructureActions } from './SpaceStructure';
 
@@ -188,11 +189,14 @@ function InviteForm({
 
 function RoleEditor({
   member,
+  who,
   busy,
   onSave,
   onCancel,
 }: {
   member: MemberViewDto;
+  /** The account the role is for, with its address. */
+  who: string;
   busy: boolean;
   onSave: (role: SpaceRole, custom: CustomPermission[]) => Promise<boolean>;
   onCancel: () => void;
@@ -203,6 +207,7 @@ function RoleEditor({
   const [custom, setCustom] = useState<string[]>(member.custom);
   return (
     <div className="panel-body" role="group" aria-label={t('space.role.edit', { name })}>
+      <p className="hint">{t('space.members.account', { who })}</p>
       <SelectInput
         label={t('space.role.for', { name })}
         value={role}
@@ -1067,6 +1072,7 @@ export function SpaceDetailView({
                 <RoleEditor
                   key={member.user}
                   member={member}
+                  who={memberChoice(t, members, member.user)}
                   busy={busy}
                   onCancel={() => setEditing(null)}
                   onSave={async (role, custom) => {
@@ -1111,6 +1117,9 @@ export function SpaceDetailView({
         error={offboarding.tried && error ? t(error.id, error.values) : undefined}
         onConfirm={() => void offboarding.confirm()}
       >
+        {offboard?.member ? (
+          <p>{t('space.members.account', { who: memberChoice(t, members, offboard.member.user) })}</p>
+        ) : null}
         <p>{t(OFFBOARD[offboard?.kind ?? 'remove'].body)}</p>
       </ConfirmDialog>
     </>

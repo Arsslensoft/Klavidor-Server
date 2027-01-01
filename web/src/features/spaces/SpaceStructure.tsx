@@ -9,13 +9,12 @@ import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { CheckList, SelectInput, TextInput } from '../account/controls';
 import type { Described } from '../account/errors';
+import { memberChoice } from './memberChoice';
 import {
   type SpaceDetail,
   canCreateCollections,
   canManageGroups,
   canManageUsers,
-  memberLabel,
-  memberName,
 } from './model';
 import { type Done, succeeded, useAsk } from './outcome';
 
@@ -193,7 +192,7 @@ function GroupsCard({
   // An erased account is offered only where it is already in the group being edited.
   const people = detail.members
     .filter((m) => m.state !== 'revoked' && (!m.erased || (editing?.members.includes(m.user) ?? false)))
-    .map((m) => ({ value: m.user, label: memberName(m, t('space.members.unknownAddress')) }));
+    .map((m) => ({ value: m.user, label: memberChoice(t, detail.members, m.user) }));
   const removal = useAsk<{ id: string; title: string }>((target) => actions.deleteGroup(target.id));
 
   async function submit(event: FormEvent) {
@@ -329,12 +328,12 @@ function GrantsCard({
     if (kind === 'group') {
       return detail.groups.find((g) => g.id === id)?.title ?? t('space.group.locked');
     }
-    return memberLabel(detail.members, id ?? value, t('space.members.unknownAddress'));
+    return memberChoice(t, detail.members, id ?? value);
   };
   const granteeOptions = [
     ...detail.members
       .filter((m) => !m.erased && (m.state === 'confirmed' || m.state === 'accepted' || m.state === 'invited'))
-      .map((m) => ({ value: `user:${m.user}`, label: memberName(m, t('space.members.unknownAddress')) })),
+      .map((m) => ({ value: `user:${m.user}`, label: memberChoice(t, detail.members, m.user) })),
     ...detail.groups.map((g) => ({
       value: `group:${g.id}`,
       label: t('space.grants.groupLabel', { name: g.title ?? t('space.group.locked') }),
