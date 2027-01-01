@@ -15,7 +15,7 @@ use crate::ports::{
     UserRepo,
 };
 use crate::privacy::ensure_not_pending;
-use crate::register::MAX_NAME_LEN;
+use crate::register::clean_name;
 use crate::sealed::{Challenge, PURPOSE_CHALLENGE, SsoOrigin};
 use crate::session::{DeviceInfo, Sessions};
 use crate::sign_in::{SecondStep, SignedIn};
@@ -513,7 +513,7 @@ where
         let name = claims
             .name
             .as_deref()
-            .map(|n| n.trim().chars().take(MAX_NAME_LEN).collect::<String>())
+            .map(clean_name)
             .filter(|n| !n.is_empty());
         User {
             id: UserId(random_uuid(env)),
