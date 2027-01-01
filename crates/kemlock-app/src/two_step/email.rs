@@ -193,10 +193,22 @@ where
         Ok(())
     }
 
-    /// Takes the method off.
-    pub async fn email_disable(&self, user: UserId) -> Result<(), AppError> {
-        self.two_factor.remove(user, TwoFactorMethod::Email).await?;
-        Ok(())
+    /// Takes the method off: the enrolment made at `enrolled`, the one the owner's proof was
+    /// asked for. `NotFound` when that one is gone.
+    pub async fn email_disable(
+        &self,
+        user: UserId,
+        enrolled: OffsetDateTime,
+    ) -> Result<(), AppError> {
+        let removed = self
+            .two_factor
+            .remove_enrolment(user, TwoFactorMethod::Email, enrolled)
+            .await?;
+        if removed {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 
     /// Sends a new code to the address the account set up, for a sign-in that chose the method.

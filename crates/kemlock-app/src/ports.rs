@@ -1579,6 +1579,22 @@ pub trait TwoFactorRepo: Send + Sync {
         user: UserId,
         method: TwoFactorMethod,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Removes the account's `method` only while it is still the enrolment made at `enrolled`,
+    /// and says whether it did: a proof asked to take one off must not take off another that was
+    /// set up meanwhile.
+    fn remove_enrolment(
+        &self,
+        user: UserId,
+        method: TwoFactorMethod,
+        enrolled: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.update_method(user, method, move |held| {
+            Ok(match held {
+                Some(row) if row.created_at == enrolled => (TwoFactorWrite::Remove, true),
+                _ => (TwoFactorWrite::Keep, false),
+            })
+        })
+    }
 }
 
 /// Checks two-step codes.

@@ -314,7 +314,19 @@ async fn a_method_that_is_on_is_not_begun_again() {
         fx.steps().email_address(user).await,
         Ok(Some("new@example.org".to_owned()))
     );
-    fx.steps().email_disable(user).await.expect("off");
+    // Another enrolment than the one the proof was asked for stays.
+    let enrolled = fx.world.store.two_factor_of(user)[0].created_at;
+    assert_eq!(
+        fx.steps()
+            .email_disable(user, enrolled - time::Duration::seconds(1))
+            .await,
+        Err(AppError::NotFound)
+    );
+    assert_eq!(fx.world.store.two_factor_of(user).len(), 1);
+    fx.steps()
+        .email_disable(user, enrolled)
+        .await
+        .expect("off");
     assert!(fx.world.store.two_factor_of(user).is_empty());
 }
 

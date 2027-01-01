@@ -419,6 +419,26 @@ where
     Ok(())
 }
 
+/// When the account's `method` that is on was set up; `NotFound` when it isn't on.
+pub(crate) async fn enrolled_at<S, P, K>(
+    api: &Api<S, P, K>,
+    user: kemlock_domain::UserId,
+    method: TwoFactorMethod,
+) -> Result<time::OffsetDateTime, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    TwoFactorRepo::list(&api.store, user)
+        .await
+        .map_err(AppError::from)?
+        .into_iter()
+        .find(|row| row.enabled && row.method == method)
+        .map(|row| row.created_at)
+        .ok_or_else(|| AppError::NotFound.into())
+}
+
 /// The methods that are on, and whether `own` is one of them.
 pub(crate) async fn methods_on<S, P, K>(
     api: &Api<S, P, K>,
@@ -1252,6 +1272,9 @@ where
 {
     limit_setup(&api, &authed, "email-setup")?;
     let request: ProofRequest = body.json()?;
+    // Nothing to turn off is said before the proof is spent, and the proof takes off the
+    // enrolment that is on now, not one set up while it is checked.
+    let enrolled = enrolled_at(&api, authed.actor.user, TwoFactorMethod::Email).await?;
     require_proof(
         &api,
         &authed,
@@ -1261,7 +1284,7 @@ where
     )
     .await?;
     two_step_of(&api, &runtime)
-        .email_disable(authed.actor.user)
+        .email_disable(authed.actor.user, enrolled)
         .await?;
     announce_change(&api, &authed, "email", false).await;
     Ok(StatusCode::NO_CONTENT)
@@ -1455,7 +1478,10 @@ fn doc_proof_request() {}
     delete, path = "/kem/v1/account/two-factor/email", tag = "account",
     security(("dpop" = [])),
     request_body = ProofRequest,
-    responses((status = 204, description = "The method is off"))
+    responses(
+        (status = 204, description = "The method is off"),
+        (status = 404, description = "The email method is not on", body = ProblemDoc, content_type = "application/problem+json"),
+    )
 )]
 #[allow(dead_code)]
 fn doc_email_off() {}
