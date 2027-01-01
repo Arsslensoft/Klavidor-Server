@@ -284,6 +284,9 @@ pub struct Limits {
     /// one account's memory share can grow to (`dpop::MAX_ACCOUNT_JTIS`) however many devices it
     /// has, and there is no global cap left for a group of accounts to fill.
     pub account_proof: Limiter,
+    /// The requests all of an account's agent runners may make together, apart from the account's
+    /// own: a runner can't use up what its owner needs to stop it.
+    pub runner_account: Limiter,
     /// Asking to change the sign-in address: 3 an hour per account, whether or not the address is
     /// free. Each ask mails someone, and trying addresses is how an account would be probed.
     pub email_change: Limiter,
@@ -360,6 +363,7 @@ impl Default for Limits {
             challenges: Limiter::new(10, 300),
             device_proof: Limiter::new(240, 60),
             account_proof: Limiter::new(600, 60),
+            runner_account: Limiter::new(300, 60),
             email_change: Limiter::new(3, 3600),
             lookup: Limiter::new(10, 600),
             breach_server: Limiter::new(SERVER_LOOKUPS_PER_MINUTE, 60),

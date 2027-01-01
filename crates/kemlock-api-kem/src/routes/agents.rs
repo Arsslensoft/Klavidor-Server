@@ -553,13 +553,13 @@ where
         require_home_server(view, runner.user).await?;
 
         let runner_key = format!("runner:{}", runner.runner_id.0);
-        let account_key = format!("account:{}", runner.user);
+        let runners_key = format!("runners:{}", runner.user);
         env.api
             .limits
             .device_proof
             .flat(&runner_key, now_unix)
             .map_err(rate_limited)?;
-        if let Err(wait) = env.api.limits.account_proof.flat(&account_key, now_unix) {
+        if let Err(wait) = env.api.limits.runner_account.flat(&runners_key, now_unix) {
             env.api.limits.device_proof.refund(&runner_key, now_unix);
             return Err(rate_limited(wait));
         }

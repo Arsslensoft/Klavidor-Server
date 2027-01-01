@@ -1312,6 +1312,34 @@ async fn one_runner_renews_only_so_often() {
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
+#[tokio::test]
+async fn runners_do_not_use_up_their_owners_request_budget() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-budget@example.org").await;
+    let runner = h.eddsa_client();
+    let rc = RunnerCrypto::generate(0x24);
+    let (_, access, _) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x24).await;
+    h.app.api.limits.runner_account.set_limit(3);
+    let mut answered = Vec::new();
+    for _ in 0..4 {
+        answered.push(
+            runner
+                .get_authed("/kem/v1/agents/runner/inbox", &access)
+                .await
+                .status,
+        );
+    }
+    assert_eq!(answered[3], StatusCode::TOO_MANY_REQUESTS);
+    // The phone still gets through, and can take the runners' access away.
+    let owner = phone
+        .get_authed("/kem/v1/agents/requests", &sess.access_token)
+        .await;
+    assert_eq!(owner.status, StatusCode::OK, "{:?}", owner.json());
+}
+
 /// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
 async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
     const PATH: &str = "/kem/v1/agents/runner/token/refresh";
