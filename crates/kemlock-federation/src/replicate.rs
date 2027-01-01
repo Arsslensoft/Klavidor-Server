@@ -114,19 +114,31 @@ const MAX_HOME_RECORDS_PER_VAULT: u64 = 200_000;
 /// The most applied home records of one vault that one signer may have made: the bound above, as a
 /// share of it, so a server that was once the home can't take the room of the current one.
 const MAX_HOME_RECORDS_PER_SIGNER: u64 = 100_000;
-/// The most payload bytes of applied home records of one vault that one signer may have made.
-/// Derived from the space limits: the chain's 64 MiB of signed records, one full key change of
-/// boxes (each member, the space key and each collection, 1,661 bytes a box), and the member,
-/// collection and group records beside them.
-const MAX_HOME_BYTES_PER_SIGNER: u64 = kemlock_crypto::space_chain::Limits::CHAIN_BYTES_U64
-    + (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
-        * (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64 + 1)
-        * (kemlock_crypto::space_chain::Limits::BOX_LEN as u64)
-    + (kemlock_crypto::space_chain::Limits::MEMBERS as u64) * 16 * 1024
+/// The most payload bytes of applied home records of one vault that one signer may have made,
+/// chain records left out. Derived from the space limits: the member, collection and group
+/// records a space may hold.
+const MAX_HOME_BYTES_PER_SIGNER: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
+    * 16
+    * 1024
     + (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64
         + kemlock_crypto::space_chain::Limits::GROUPS as u64)
         * 8
         * 1024;
+/// Boxes of one full key change of the largest space: each member, the space key and each
+/// collection.
+const FULL_KEY_CHANGE_BYTES: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
+    * (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64 + 1)
+    * (kemlock_crypto::space_chain::Limits::BOX_LEN as u64);
+/// The most payload bytes of chain home records, and of the parts that carry them, one signer
+/// may keep for a vault. A chain holds at most 64 MiB of signed records; each payload also
+/// carries its signatures, boxes and sealed names. Counted apart from the vault's other home
+/// records, and large enough for every full key change a chain of that size can hold when
+/// each change takes at least one record, so a later rekey is still taken.
+const MAX_CHAIN_HOME_BYTES: u64 = kemlock_crypto::space_chain::Limits::CHAIN_BYTES_U64
+    + kemlock_crypto::space_chain::Limits::CHAIN_RECORDS
+        * (2 * kemlock_crypto::sig1::SIGNATURE_LEN as u64)
+    + kemlock_crypto::space_chain::Limits::CHAIN_RECORDS * FULL_KEY_CHANGE_BYTES;
+const _: () = assert!(MAX_CHAIN_HOME_BYTES >= 2 * FULL_KEY_CHANGE_BYTES);
 /// The most payload bytes of home records of kinds this server doesn't know that one vault keeps:
 /// they are for a newer server to read, and nothing says what they are.
 const MAX_UNKNOWN_HOME_BYTES: u64 = 16 * 1024 * 1024;
@@ -235,8 +247,10 @@ pub struct Replica<S> {
     /// The most applied home records of a vault one signer may have made
     /// ([`MAX_HOME_RECORDS_PER_SIGNER`]).
     home_record_cap: u64,
-    /// The most payload bytes of those ([`MAX_HOME_BYTES_PER_SIGNER`]).
+    /// The most payload bytes of those, chain records left out ([`MAX_HOME_BYTES_PER_SIGNER`]).
     home_byte_cap: u64,
+    /// The most payload bytes of chain records and their parts ([`MAX_CHAIN_HOME_BYTES`]).
+    chain_byte_cap: u64,
     /// The bytes of home records taken from each peer in the hour that started at the instant,
     /// with room here and without.
     home_taken: Mutex<HashMap<ServerId, (Instant, u64)>>,
@@ -418,6 +432,7 @@ impl<S: FedStore> Replica<S> {
             work_limits: WorkLimits::default(),
             home_record_cap: MAX_HOME_RECORDS_PER_SIGNER,
             home_byte_cap: MAX_HOME_BYTES_PER_SIGNER,
+            chain_byte_cap: MAX_CHAIN_HOME_BYTES,
             home_taken: Mutex::default(),
             home_taken_low: Mutex::default(),
             joined: Mutex::default(),
@@ -678,6 +693,13 @@ impl<S: FedStore> Replica<S> {
     #[cfg(test)]
     fn with_home_byte_cap(mut self, cap: u64) -> Replica<S> {
         self.home_byte_cap = cap;
+        self
+    }
+
+    /// Lowers the chain home record bytes one signer keeps, to test the bound.
+    #[cfg(test)]
+    fn with_chain_byte_cap(mut self, cap: u64) -> Replica<S> {
+        self.chain_byte_cap = cap;
         self
     }
 
@@ -1914,7 +1936,20 @@ impl<S: FedStore> Replica<S> {
                         "the vault holds as many home records as it may",
                     ));
                 }
-                let held_bytes = plan.bytes_per_signer.get(&signer).copied().unwrap_or(0);
+                let chain = publish::is_chain_record(&record);
+                let held_bytes = if chain {
+                    plan.chain_bytes_per_signer
+                        .get(&signer)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    plan.bytes_per_signer.get(&signer).copied().unwrap_or(0)
+                };
+                let byte_cap = if chain {
+                    self.chain_byte_cap
+                } else {
+                    self.home_byte_cap
+                };
                 let removal = publish::is_gone(&record.payload);
                 let replaced = if room {
                     0
@@ -1939,7 +1974,7 @@ impl<S: FedStore> Replica<S> {
                 let replacing_removal = removal && !room;
                 if status == HomeStatus::Applied
                     && !replacing_removal
-                    && held_bytes.saturating_add(net) > self.home_byte_cap
+                    && held_bytes.saturating_add(net) > byte_cap
                 {
                     tracing::warn!(%peer, "the vault's home records are as large as they may be");
                     sync.held_back = true;
@@ -1965,7 +2000,11 @@ impl<S: FedStore> Replica<S> {
                         plan.unknown_bytes = plan.unknown_bytes.saturating_add(bytes);
                     }
                     if status == HomeStatus::Applied {
-                        let held = plan.bytes_per_signer.entry(signer).or_insert(0);
+                        let held = if chain {
+                            plan.chain_bytes_per_signer.entry(signer).or_insert(0)
+                        } else {
+                            plan.bytes_per_signer.entry(signer).or_insert(0)
+                        };
                         *held = held.saturating_add(bytes).saturating_sub(replaced);
                     }
                     match status {
@@ -3535,6 +3574,80 @@ mod tests {
             .expect("the visit goes on");
         assert!(sync.held_back);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    fn of_chain(vault: Owner, signer: ServerId, count: u64, seq: u64, fill: usize) -> HomeRecord {
+        HomeRecord {
+            vault,
+            index: home::home_index(2, count),
+            epoch: 2,
+            kind: crate::chain::KIND.to_owned(),
+            payload: crate::cbor::Value::map(vec![
+                (0, crate::cbor::Value::Uint(1)),
+                (1, crate::cbor::Value::bytes(&seq.to_be_bytes())),
+                (2, crate::cbor::Value::bytes(&vec![0; fill])),
+            ])
+            .encode(),
+            signer,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_chain_payload_is_taken_after_the_first() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        // Two chain payloads as large as one home record, standing for two key changes.
+        let fill = 100 * 1024;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 1, fill),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 4, 2, fill),
+            HomeStatus::Applied,
+        )
+        .await;
+        let whole = of_chain(vault, a_id, 5, 3, crate::parts::DATA + 1).payload;
+        let cut = crate::parts::split(crate::chain::KIND, &3u64.to_be_bytes(), &whole)
+            .expect("parts");
+        for (i, part) in cut.into_iter().enumerate() {
+            keep(
+                &a,
+                &a.identity(),
+                &HomeRecord {
+                    vault,
+                    index: home::home_index(2, 5 + i as u64),
+                    epoch: 2,
+                    kind: crate::parts::KIND.to_owned(),
+                    payload: part,
+                    signer: a_id,
+                },
+                HomeStatus::Applied,
+            )
+            .await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 2 + 2 + 2);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 6);
     }
 
     #[tokio::test]

@@ -86,8 +86,10 @@ pub(crate) struct HomePlan {
     pub(crate) heads: HashMap<(String, Vec<u8>), u64>,
     /// How many applied records each signer made that stay.
     pub(crate) per_signer: HashMap<ServerId, u64>,
-    /// What the payloads of those add up to, by signer.
+    /// What the payloads of those add up to, by signer, chain records left out.
     pub(crate) bytes_per_signer: HashMap<ServerId, u64>,
+    /// What the payloads of chain records, and of the parts that carry them, add up to.
+    pub(crate) chain_bytes_per_signer: HashMap<ServerId, u64>,
     /// How many applied records stay.
     pub(crate) applied: u64,
     /// The payload bytes of the records held, of any status, whose kind this server doesn't know.
@@ -106,6 +108,8 @@ struct Seen {
     entity: Option<(String, Vec<u8>)>,
     bytes: u64,
     known: bool,
+    /// A chain record, or a part that carries one.
+    chain: bool,
 }
 
 impl Seen {
@@ -122,8 +126,18 @@ impl Seen {
                 .map(|key| (record.kind.clone(), key)),
             bytes: record.payload.len() as u64,
             known: is_known(record),
+            chain: is_chain_record(record),
         }
     }
+}
+
+/// Whether `record` is a chain home record, or a part that carries one.
+pub(crate) fn is_chain_record(record: &HomeRecord) -> bool {
+    if chain::is_chain_kind(&record.kind) {
+        return true;
+    }
+    record.kind == parts::KIND
+        && parts::read(&record.payload, |part| chain::is_chain_kind(&part.kind)).unwrap_or(false)
 }
 
 /// Whether this server knows what to do with `record`: its kind, or for a part the kind of the
@@ -164,6 +178,7 @@ fn plan_of(records: &[Seen]) -> HomePlan {
         heads: HashMap::new(),
         per_signer: HashMap::new(),
         bytes_per_signer: HashMap::new(),
+        chain_bytes_per_signer: HashMap::new(),
         applied: 0,
         unknown_bytes: 0,
         superseded: Vec::new(),
@@ -183,8 +198,14 @@ fn plan_of(records: &[Seen]) -> HomePlan {
         }
         if record.applied {
             *plan.per_signer.entry(record.signer).or_insert(0) += 1;
-            let bytes = plan.bytes_per_signer.entry(record.signer).or_insert(0);
-            *bytes = bytes.saturating_add(record.bytes);
+            let held = if record.chain {
+                plan.chain_bytes_per_signer
+                    .entry(record.signer)
+                    .or_insert(0)
+            } else {
+                plan.bytes_per_signer.entry(record.signer).or_insert(0)
+            };
+            *held = held.saturating_add(record.bytes);
             plan.applied += 1;
         }
     }
