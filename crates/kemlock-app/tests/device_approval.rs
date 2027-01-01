@@ -262,13 +262,90 @@ async fn all_addresses_take_thirty_an_hour_and_the_rest_are_stored_held_back_and
         .await
         .expect("answered like any other");
     assert_eq!(notices.new_devices().len(), NOTICES_PER_HOUR + 1);
-    // Nor do they wake its devices, which find them at their next sync.
-    assert_eq!(notices.nudged().len(), HOURLY_REQUEST_LIMIT);
-    // And only the first few ring a locked phone.
+    // The account's open devices look at once all the same: the held back one may be the owner's.
+    assert_eq!(notices.nudged().len(), HOURLY_REQUEST_LIMIT + 2);
+    // Only the first few ring a locked phone.
     assert_eq!(notices.rung(), NOTICES_PER_HOUR);
     let listed = list_approvals(&world).execute(&open).await.expect("lists");
     assert_eq!(listed.len(), HOURLY_REQUEST_LIMIT + 2);
     assert!(listed.iter().any(|p| p.id == held.id));
+}
+
+#[tokio::test]
+async fn one_address_asking_many_times_holds_nobody_else_back() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    for i in 0..40u8 {
+        use_case
+            .execute(input(EMAIL, public_key(i)))
+            .await
+            .expect("accepted");
+    }
+    let elsewhere = use_case
+        .execute(input_from(EMAIL, public_key(100), 1))
+        .await
+        .expect("accepted");
+    assert!(!elsewhere.held_back);
+    assert!(
+        notices
+            .new_devices()
+            .iter()
+            .all(|n| !n.device_name.contains("held back"))
+    );
+}
+
+#[tokio::test]
+async fn while_requests_are_held_back_the_owner_is_mailed_of_it_once_an_hour() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    // Spaced so that the hour holds just about as many as it takes, all the way through.
+    for i in 0..60u8 {
+        world.env.clock.advance(Duration::seconds(119));
+        use_case
+            .execute(input_from(EMAIL, public_key(i), i))
+            .await
+            .expect("accepted");
+    }
+    let throttled = notices
+        .new_devices()
+        .iter()
+        .filter(|n| n.device_name.contains("held back"))
+        .count();
+    assert_eq!(throttled, 1);
+}
+
+#[tokio::test]
+async fn approved_addresses_together_ring_only_so_often() {
+    let (world, _, _) = account().await;
+    let notices = FakeNotices::default();
+    let use_case = request_approval(&world, &notices);
+    for n in 150..153u8 {
+        let asked = use_case
+            .execute(input_from(EMAIL, public_key(n), n))
+            .await
+            .expect("accepted");
+        let mut stored = world.store.auth_request(asked.id).expect("stored");
+        stored
+            .approve(sealed_box(), world.env.now(), world.env.now())
+            .expect("pending");
+        assert!(
+            ApprovalRepo::save_request(&world.store, &stored, ApprovalState::Pending)
+                .await
+                .expect("saved")
+        );
+    }
+    // Each of the three addresses may ring past the first few, but the account has a limit too.
+    for n in 0..9u8 {
+        use_case
+            .execute(input_from(EMAIL, public_key(n), 150 + n % 3))
+            .await
+            .expect("accepted");
+    }
+    let most = NOTICES_PER_HOUR + SOURCE_HOURLY_REQUEST_LIMIT;
+    assert_eq!(notices.new_devices().len(), most);
+    assert_eq!(notices.rung(), most);
 }
 
 #[tokio::test]

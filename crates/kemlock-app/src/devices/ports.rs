@@ -18,6 +18,22 @@ pub struct RecentRequest {
     pub state: ApprovalState,
 }
 
+/// A mail a request may send the account's owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMail {
+    /// A new device asks.
+    NewRequest,
+    /// Requests are being held back.
+    Throttled,
+}
+
+/// A request asking to send `mail`, of which the account takes at most `limit` an hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailClaim {
+    pub mail: RequestMail,
+    pub limit: usize,
+}
+
 /// Pending device approvals (`auth_requests`).
 pub trait ApprovalRepo: Send + Sync {
     /// Stores a new request.
@@ -29,14 +45,19 @@ pub trait ApprovalRepo: Send + Sync {
     /// Stores a new request. When the account has `max_recent` or more made after `since`, one of
     /// them is removed to make room
     /// ([`request_to_drop`](kemlock_domain::unlock::request_to_drop)), all in one transaction, so
-    /// racing requests can't pass the limit together. `false` when none may go, and nothing is
+    /// racing requests can't pass the limit together. `None` when none may go, and nothing is
     /// written.
+    ///
+    /// With `claim`, the answer says whether the mail may go: fewer than its limit of the requests
+    /// made after `since` sent one of that kind. The request is then kept as one that did, in the
+    /// same transaction, and is never the one removed to make room.
     fn insert_request_within(
         &self,
         request: &AuthRequest,
         since: OffsetDateTime,
         max_recent: usize,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+        claim: Option<MailClaim>,
+    ) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send;
 
     fn request(
         &self,

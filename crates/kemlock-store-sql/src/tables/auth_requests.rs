@@ -1,6 +1,7 @@
 //! `auth_requests`: pending and answered device approvals, as `kemlock_domain::unlock::AuthRequest`.
 
 use crate::convert::{corrupt, utc};
+use kemlock_app::devices::RequestMail;
 use kemlock_app::ports::StoreError;
 use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest};
 use kemlock_domain::{Device, DeviceId, DeviceKind, UserId};
@@ -33,6 +34,8 @@ pub struct Model {
     pub approver_stamp: Option<Uuid>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub expires_at: TimeDateTimeWithTimeZone,
+    /// The mail this request sent the owner, `new` or `throttled`; NULL when it sent none.
+    pub mail: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -46,6 +49,13 @@ pub(crate) fn state_str(state: ApprovalState) -> &'static str {
         ApprovalState::Approved => "approved",
         ApprovalState::Denied => "denied",
         ApprovalState::Consumed => "consumed",
+    }
+}
+
+pub(crate) fn mail_str(mail: RequestMail) -> &'static str {
+    match mail {
+        RequestMail::NewRequest => "new",
+        RequestMail::Throttled => "throttled",
     }
 }
 
@@ -134,6 +144,7 @@ pub(crate) fn active(request: &AuthRequest) -> ActiveModel {
         approver_stamp: Set(request.approver_stamp),
         created_at: Set(utc(request.created_at)),
         expires_at: Set(utc(request.expires_at)),
+        mail: Set(None),
     }
 }
 
@@ -197,6 +208,7 @@ mod tests {
             approver_stamp: Some(Uuid::new_v4()),
             created_at: datetime!(2026-01-02 03:04:05 UTC),
             expires_at: datetime!(2026-01-02 03:19:05 UTC),
+            mail: None,
         };
         let request = model.clone().into_domain().expect("valid row");
         assert_eq!(request.state, ApprovalState::Approved);

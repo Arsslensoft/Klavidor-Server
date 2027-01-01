@@ -7,8 +7,8 @@
 use super::{FakeEnv, FakeSeal, FakeStore, FakeTokenSigner, World};
 use kemlock_app::devices::{
     AnswerApproval, ApprovalRepo, DeviceNotices, DeviceSignIn, EndSession, KeyCopies, KeyCopyRepo,
-    ListApprovals, NewDeviceNotice, PollApproval, PurgeApprovals, RecentRequest, RequestApproval,
-    SignOutDevice, UntrustDevice,
+    ListApprovals, MailClaim, NewDeviceNotice, PollApproval, PurgeApprovals, RecentRequest,
+    RequestApproval, RequestMail, SignOutDevice, UntrustDevice,
 };
 use kemlock_app::emergency::{
     ApproveDue, EmergencyAccess, EmergencyNotice, EmergencyNotices, EmergencyRepo,
@@ -28,6 +28,8 @@ use time::OffsetDateTime;
 #[derive(Default)]
 struct UnlockInner {
     requests: HashMap<ApprovalId, AuthRequest>,
+    /// The mail each request sent its account's owner.
+    request_mails: HashMap<ApprovalId, RequestMail>,
     copies: HashMap<DeviceId, DeviceKeyCopy>,
     grants: HashMap<GrantId, EmergencyGrant>,
     told: HashMap<GrantId, OffsetDateTime>,
@@ -117,7 +119,8 @@ impl ApprovalRepo for FakeStore {
         request: &AuthRequest,
         since: OffsetDateTime,
         max_recent: usize,
-    ) -> Result<bool, StoreError> {
+        claim: Option<MailClaim>,
+    ) -> Result<Option<bool>, StoreError> {
         let mut g = self.unlock.lock();
         let held: Vec<AuthRequest> = g
             .requests
@@ -129,13 +132,28 @@ impl ApprovalRepo for FakeStore {
             return Err(StoreError::Duplicate);
         }
         if held.len() >= max_recent {
-            let Some(dropped) = request_to_drop(&held, request.created_at) else {
-                return Ok(false);
+            let unmailed: Vec<AuthRequest> = held
+                .iter()
+                .filter(|r| !g.request_mails.contains_key(&r.id))
+                .cloned()
+                .collect();
+            let Some(dropped) = request_to_drop(&unmailed, request.created_at) else {
+                return Ok(None);
             };
             g.requests.remove(&dropped);
         }
+        let claimed = claim.filter(|claim| {
+            let sent = held
+                .iter()
+                .filter(|r| g.request_mails.get(&r.id) == Some(&claim.mail))
+                .count();
+            sent < claim.limit
+        });
+        if let Some(claim) = claimed {
+            g.request_mails.insert(request.id, claim.mail);
+        }
         g.requests.insert(request.id, request.clone());
-        Ok(true)
+        Ok(Some(claimed.is_some()))
     }
 
     async fn request(&self, id: ApprovalId) -> Result<Option<AuthRequest>, StoreError> {

@@ -4,8 +4,8 @@ use crate::convert::utc;
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, lock_account_row};
 use crate::store::SqlStore;
-use crate::tables::auth_requests::{self, state_str};
-use kemlock_app::devices::{ApprovalRepo, RecentRequest};
+use crate::tables::auth_requests::{self, mail_str, state_str};
+use kemlock_app::devices::{ApprovalRepo, MailClaim, RecentRequest};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::UserId;
 use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest, request_to_drop};
@@ -30,7 +30,8 @@ impl ApprovalRepo for SqlStore {
         request: &AuthRequest,
         since: OffsetDateTime,
         max_recent: usize,
-    ) -> Result<bool, StoreError> {
+        claim: Option<MailClaim>,
+    ) -> Result<Option<bool>, StoreError> {
         let txn = begin_locked(self, request.user).await?;
         let of_the_hour = auth_requests::Entity::find()
             .filter(auth_requests::Column::UserId.eq(request.user.0))
@@ -38,6 +39,8 @@ impl ApprovalRepo for SqlStore {
         let recent = of_the_hour.clone().count(&txn).await.store()?;
         if usize::try_from(recent).unwrap_or(usize::MAX) >= max_recent {
             let held = of_the_hour
+                .clone()
+                .filter(auth_requests::Column::Mail.is_null())
                 .all(&txn)
                 .await
                 .store()?
@@ -46,19 +49,34 @@ impl ApprovalRepo for SqlStore {
                 .collect::<Result<Vec<_>, _>>()?;
             let Some(dropped) = request_to_drop(&held, request.created_at) else {
                 txn.rollback().await.store()?;
-                return Ok(false);
+                return Ok(None);
             };
             auth_requests::Entity::delete_by_id(dropped.0)
                 .exec(&txn)
                 .await
                 .store()?;
         }
-        auth_requests::Entity::insert(auth_requests::active(request))
+        let mail = match claim {
+            Some(claim) => {
+                let sent = of_the_hour
+                    .filter(auth_requests::Column::Mail.eq(mail_str(claim.mail)))
+                    .count(&txn)
+                    .await
+                    .store()?;
+                (usize::try_from(sent).unwrap_or(usize::MAX) < claim.limit)
+                    .then(|| mail_str(claim.mail).to_owned())
+            }
+            None => None,
+        };
+        let mails = mail.is_some();
+        let mut row = auth_requests::active(request);
+        row.mail = Set(mail);
+        auth_requests::Entity::insert(row)
             .exec(&txn)
             .await
             .store()?;
         txn.commit().await.store()?;
-        Ok(true)
+        Ok(Some(mails))
     }
 
     async fn request(&self, id: ApprovalId) -> Result<Option<AuthRequest>, StoreError> {
@@ -106,6 +124,7 @@ impl ApprovalRepo for SqlStore {
             jkt: NotSet,
             ip: NotSet,
             client_features: NotSet,
+            mail: NotSet,
             state: Set(state_str(request.state).to_owned()),
             sealed_key: Set(request.sealed_key.clone()),
             answered_at: Set(request.answered_at.map(utc)),
