@@ -81,6 +81,8 @@ export interface MemberViewDto extends MemberDto {
   needsReconfirmation: boolean;
   /** Set by the client: the chain lists the member and the account is gone (`overlayChain`). */
   erased?: boolean;
+  /** Set by the client: the address this browser knew the account by, where it differs now. */
+  addressWas?: string;
 }
 
 export interface CollectionDto {

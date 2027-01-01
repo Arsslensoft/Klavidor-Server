@@ -69,6 +69,8 @@ export interface SpaceActions extends StructureActions {
   startConfirm: (member: MemberViewDto) => void;
   /** Compares a member's fingerprint without confirming them, so their confirmations are trusted here. */
   startPin?: (member: MemberViewDto) => void;
+  /** The person accepts that a member goes by another address than this browser knew. */
+  acceptAddress?: (member: MemberViewDto) => void;
   /** An owner or admin seals the space's keys again, signed, so no box is left that nobody signed. */
   reseal?: () => Done;
   cancelConfirm: () => void;
@@ -950,6 +952,23 @@ export function SpaceDetailView({
                       {/* Never an empty line: an address that isn't known says so. */}
                       {member.email || (member.name && !isMe) ? (
                         <div className="hint">{member.email || t('space.members.unknownAddress')}</div>
+                      ) : null}
+                      {member.addressWas ? (
+                        <>
+                          <div className="hint">
+                            <span className="tag warn">{t('space.members.addressChanged', { was: member.addressWas })}</span>
+                          </div>
+                          {actions.acceptAddress ? (
+                            <Button
+                              size="small"
+                              aria-label={t('space.members.addressAcceptFor', { name })}
+                              isDisabled={busy}
+                              onPress={() => actions.acceptAddress?.(member)}
+                            >
+                              {t('space.members.addressAccept')}
+                            </Button>
+                          ) : null}
+                        </>
                       ) : null}
                     </td>
                     <td>

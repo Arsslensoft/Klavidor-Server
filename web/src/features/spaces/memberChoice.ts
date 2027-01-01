@@ -17,5 +17,6 @@ export function memberChoice(t: ReturnType<typeof useT>, members: MemberViewDto[
   const member = members.find((m) => m.user === user);
   if (!member) return user;
   const own = label(member);
-  return members.some((other) => other.user !== user && label(other) === own) ? numbered(own, user) : own;
+  const shown = members.some((other) => other.user !== user && label(other) === own) ? numbered(own, user) : own;
+  return member.addressWas ? t('space.members.choiceWas', { name: shown, was: member.addressWas }) : shown;
 }

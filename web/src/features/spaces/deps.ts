@@ -81,6 +81,7 @@ export const spaceDeps: SpaceDeps = {
         : Promise.reject(new Error('chained space sync not ready')),
   },
   pins: stores.pins,
+  addresses: stores.addresses,
   // The key boxes it accepted, which is how a box sealed before keys were signed is flagged once.
   boxes: defaultBoxStore(spaceCrypto),
   // The account signed in here: what this browser keeps is keyed by it, not by what the server says.

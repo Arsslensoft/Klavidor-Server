@@ -27,6 +27,7 @@ import { createRestoreSteps } from './restoreSteps';
 import { RestoreRefused, type RestorePreview, acceptRestoredChain, keepReturned, restorePreview } from './restore';
 import { refreshSpaces } from './refresh';
 import {
+  acceptAddress,
   type SpaceDetail as Detail,
   AlreadyInSpace,
   ChainConflict,
@@ -446,6 +447,12 @@ export default function SpaceDetail() {
         accept: () => void change(() => api.accept(spaceId, 'me')),
         startConfirm: (member) => void startConfirm(member),
         startPin: (member) => void startConfirm(member, 'pin'),
+        acceptAddress: (member) => {
+          if (!detail) return;
+          void change(() =>
+            acceptAddress(spaceDeps, signedInAccount(spaceDeps, detail.view.me.user), member).then(() => true),
+          );
+        },
         reseal: async () => !!detail && (await worked(() => resealKeys(spaceDeps, detail))),
         cancelConfirm: () => setConfirming(null),
         confirm: () => {

@@ -42,7 +42,7 @@ import {
 import type { AcceptedList } from '@/manifest/keeper';
 import type { WriteVerdict } from '@/manifest/writes';
 import { type Fingerprint, fingerprintBytes } from '@/sharing/bundle';
-import type { AnchorStore, PinStore, RestoreStore, SignedFloor } from '@/spaces/anchors';
+import type { AddressStore, AnchorStore, PinStore, RestoreStore, SignedFloor } from '@/spaces/anchors';
 import type { ChainedSpaceStore } from '@/spaces/chainedSync';
 import type { SpaceCrypto } from '@/spaces/crypto';
 import { openSpaceKeys } from './keys';
@@ -77,6 +77,8 @@ export interface SpaceDeps {
   chainedSpaces?: ChainedSpaceStore;
   /** Where it keeps the members whose fingerprint a person compared here. */
   pins?: PinStore;
+  /** Where it keeps the address it knows each account by. */
+  addresses?: AddressStore;
   /** What it keeps for restored servers (`ChainDeps`). */
   restores?: RestoreStore;
   atHome?: (spaceId: string) => Promise<boolean>;
@@ -692,7 +694,11 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
     const members = [ownRow(served.me)];
     return { view: served, members, readable: false, trust, name: null, collections: [], groups: [] };
   }
-  const servedMembers = await membersAsked;
+  const servedMembers = await markChangedAddresses(
+    deps,
+    signedInAccount(deps, served.me.user),
+    await membersAsked,
+  );
   // Unknown when it can't be read: a change then meets the home's own refusal.
   const held =
     trust.kind === 'verified' ? await deps.servers?.(spaceId).catch(() => null) : null;
@@ -1043,6 +1049,35 @@ export async function confirmMember(
     sealedSpaceKeySignature: encodeB64(sealedSpaceKey.signature),
     collectionKeys,
   });
+}
+
+/**
+ * Names and addresses are the server's word, in a space with a chain too: the chain holds account
+ * ids only. The address this browser knows each account by is kept, and one that differs now is
+ * said beside it until the person accepts it. An account with no address comes with its id or
+ * nothing in its place, and has none to keep.
+ */
+async function markChangedAddresses(deps: SpaceDeps, me: string, members: MemberViewDto[]): Promise<MemberViewDto[]> {
+  const store = deps.addresses;
+  if (!store) return members;
+  return Promise.all(
+    members.map(async (member) => {
+      if (!member.email || member.email === member.user || member.user === me) return member;
+      try {
+        const known = await store.load(me, member.user);
+        if (known === undefined) await store.save(me, member.user, member.email);
+        else if (known !== member.email) return { ...member, addressWas: known };
+      } catch {
+        // What can't be read or kept is no reason to hide the space.
+      }
+      return member;
+    }),
+  );
+}
+
+/** The person accepted the address a member goes by now. */
+export async function acceptAddress(deps: SpaceDeps, me: string, member: MemberViewDto): Promise<void> {
+  await deps.addresses?.save(me, member.user, member.email);
 }
 
 /**

@@ -110,6 +110,15 @@ export interface BundlePinStore {
   save(account: string, writer: string, version: number, fingerprint: string): Promise<void>;
 }
 
+/**
+ * The address each account had when this browser first saw it in a space, or when the person last
+ * accepted a new one. Addresses are the server's word; this is how a changed one is noticed.
+ */
+export interface AddressStore {
+  load(account: string, member: string): Promise<string | undefined>;
+  save(account: string, member: string, address: string): Promise<void>;
+}
+
 /** The members a person compared the fingerprint of, here. A pin is a fingerprint, 12 groups of 5 digits. */
 export interface PinStore {
   /** The fingerprint pinned for a member, if any. */
@@ -162,6 +171,7 @@ const canaryKey = (account: string) => `canary/${account}`;
 const SEEN_PREFIX = 'seen/';
 const seenKey = (account: string, space: string) => `${SEEN_PREFIX}${account}/${space}`;
 const pinKey = (account: string, member: string) => `pin/${account}/${member}`;
+const addressKey = (account: string, member: string) => `address/${account}/${member}`;
 const floorKey = (account: string, owner: string) => `floor/${account}/${owner}`;
 const restoreKey = (account: string, space: string) => `restore/${account}/${space}`;
 const bundleKey = (account: string, writer: string, version: number) =>
@@ -306,6 +316,7 @@ export function parseAnchor(text: string): ChainAnchor {
 
 /** The anchors and pins in memory: for tests, and the fallback when IndexedDB can't be used. */
 export function memoryStores(): {
+  addresses: AddressStore;
   anchors: AnchorStore;
   pins: PinStore;
   floors: FloorStore;
@@ -317,8 +328,17 @@ export function memoryStores(): {
   const bundles = new Map<string, string>();
   const anchors = new Map<string, ChainAnchor>();
   const pins = new Map<string, string>();
+  const addresses = new Map<string, string>();
   const seen = new Set<string>();
   return {
+    addresses: {
+      async load(account, member) {
+        return addresses.get(addressKey(account, member));
+      },
+      async save(account, member, address) {
+        addresses.set(addressKey(account, member), address);
+      },
+    },
     anchors: {
       async load(account, space) {
         return anchors.get(anchorKey(account, space));
@@ -428,7 +448,14 @@ function open(factory: IDBFactory): Promise<IDBDatabase> {
 export function indexedDbStores(
   seal: LocalSeal,
   factory: IDBFactory = indexedDB,
-): { anchors: AnchorStore; pins: PinStore; floors: FloorStore; bundles: BundlePinStore; restores: RestoreStore } {
+): {
+  addresses: AddressStore;
+  anchors: AnchorStore;
+  pins: PinStore;
+  floors: FloorStore;
+  bundles: BundlePinStore;
+  restores: RestoreStore;
+} {
   async function withStore<T>(
     name: string,
     mode: IDBTransactionMode,
@@ -555,6 +582,10 @@ export function indexedDbStores(
     load: (account, member) => read(PINS, pinKey(account, member)),
     save: (account, member, fingerprint) => write(PINS, pinKey(account, member), fingerprint),
   };
+  const addresses: AddressStore = {
+    load: (account, member) => read(PINS, addressKey(account, member)),
+    save: (account, member, address) => write(PINS, addressKey(account, member), address),
+  };
   const floors: FloorStore = {
     async load(account, owner) {
       const text = await read(ANCHORS, floorKey(account, owner));
@@ -569,7 +600,7 @@ export function indexedDbStores(
       if ((await read(ANCHORS, key)) === undefined) await write(ANCHORS, key, fingerprint);
     },
   };
-  return { anchors, pins, floors, bundles, restores };
+  return { addresses, anchors, pins, floors, bundles, restores };
 }
 
 /**
@@ -618,6 +649,7 @@ registerLocalStore({
 
 /** The stores the app uses: IndexedDB where there is one, memory otherwise. */
 export function defaultStores(seal: LocalSeal): {
+  addresses: AddressStore;
   anchors: AnchorStore;
   pins: PinStore;
   floors: FloorStore;
