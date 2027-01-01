@@ -135,13 +135,8 @@ async fn used<S: ItemStore>(store: &S, owner: Owner) -> Result<Option<StorageUse
 }
 
 /// The limits `writer`'s writes are held to, when `account` is charged for them.
-fn limits_for(live: &Live, writer: UserId, account: Option<UserId>) -> StorageLimits {
-    let limits = live.storage_limits();
-    if account.is_some_and(|account| account != writer) {
-        limits.for_member()
-    } else {
-        limits
-    }
+fn limits_for(live: &Live, _writer: UserId, _account: Option<UserId>) -> StorageLimits {
+    live.storage_limits()
 }
 
 /// Refuses a space past `KEMLOCK_USER_SPACE_LIMIT`, or any on a full disk.
@@ -188,7 +183,7 @@ pub(crate) async fn check_new_send<S: ItemStore>(
             "You have as many Sends as this server allows. Delete one to make another.",
         ));
     }
-    if !limits.takes(&used, vault, file) {
+    if !limits.takes_own(&used, vault, file) {
         return Err(storage_full());
     }
     Ok(())
@@ -229,7 +224,15 @@ async fn growth_within<S: ItemStore>(
         return Ok(());
     }
     match used(store, owner).await? {
-        Some(used) if !limits.lets_grow(&used, grown) => Err(storage_full()),
+        Some(used)
+            if !(if owner == Owner::User(writer) {
+                limits.lets_grow_own(&used, grown)
+            } else {
+                limits.lets_grow(&used, grown)
+            }) =>
+        {
+            Err(storage_full())
+        }
         _ => Ok(()),
     }
 }
@@ -442,10 +445,13 @@ pub(crate) async fn check_items<S: ItemStore>(
             continue;
         };
         let fits_history = added.history == 0 || limits.keeps_history(&used, added.history);
-        if !limits.takes(&used, added.new, 0)
-            || !limits.lets_grow(&used, added.grown)
-            || !fits_history
-        {
+        let own = owner == Owner::User(writer);
+        let fits = if own {
+            limits.takes_own(&used, added.new, 0) && limits.lets_grow_own(&used, added.grown)
+        } else {
+            limits.takes(&used, added.new, 0) && limits.lets_grow(&used, added.grown)
+        };
+        if !fits || !fits_history {
             return Err(storage_full());
         }
     }

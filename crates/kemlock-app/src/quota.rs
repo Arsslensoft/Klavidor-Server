@@ -129,6 +129,10 @@ pub struct StorageUse {
     pub vault_bytes: u64,
     /// Attachments and file Sends.
     pub file_bytes: u64,
+    /// The account's own vault and text Sends, without the spaces it answers for.
+    pub own_vault_bytes: u64,
+    /// The account's own files and file Sends, without the spaces it answers for.
+    pub own_file_bytes: u64,
     /// The change log of its items, [`CHANGE_ROW_BYTES`] for each entry kept. Not part of the
     /// vault: it is held to a bound of its own ([`StorageLimits::keeps_history`]).
     pub history_bytes: u64,
@@ -168,6 +172,22 @@ impl StorageLimits {
         fits_total && fits_vault
     }
 
+    /// Whether the account itself may add to its own vault, Sends and files. Combined usage may
+    /// already be past a limit because of its spaces; the account may still add while its own
+    /// bytes stay within a tenth of each limit.
+    pub fn takes_own(&self, used: &StorageUse, vault: u64, files: u64) -> bool {
+        if self.takes(used, vault, files) {
+            return true;
+        }
+        let own_vault = used.own_vault_bytes.saturating_add(vault);
+        let own_total = own_vault
+            .saturating_add(used.own_file_bytes)
+            .saturating_add(files);
+        let fits_vault = vault == 0 || self.vault.is_none_or(|limit| own_vault <= limit / 10);
+        let fits_total = self.total.is_none_or(|limit| own_total <= limit / 10);
+        fits_vault && fits_total
+    }
+
     /// The limits for a write by someone other than the account charged for it: a member filling
     /// a space leaves its Owner a tenth of each limit for their own things.
     pub fn for_member(self) -> StorageLimits {
@@ -201,6 +221,20 @@ impl StorageLimits {
             && self.total.is_none_or(|limit| {
                 total <= limit.saturating_add(self.vault.unwrap_or(limit / 10))
             })
+    }
+
+    /// Whether the account's own stored items may grow by `grown` bytes. Combined usage may
+    /// already be past the growth bound because of its spaces; the account may still edit its
+    /// own items while its own vault stays within a tenth of each limit.
+    pub fn lets_grow_own(&self, used: &StorageUse, grown: u64) -> bool {
+        if self.lets_grow(used, grown) {
+            return true;
+        }
+        let own = used.own_vault_bytes.saturating_add(grown);
+        self.vault.is_none_or(|limit| own <= limit / 10)
+            && self
+                .total
+                .is_none_or(|limit| own.saturating_add(used.own_file_bytes) <= limit / 10)
     }
 
     /// Whether items sealed again may grow by `grown` bytes. Growth within
@@ -311,6 +345,25 @@ mod tests {
                 vault: None
             }
         );
+    }
+
+    #[test]
+    fn the_account_may_still_fill_a_tenth_of_its_own_vault() {
+        let limits = StorageLimits {
+            total: Some(1_000),
+            vault: Some(1_000),
+        };
+        let used = StorageUse {
+            vault_bytes: 1_800,
+            own_vault_bytes: 50,
+            ..StorageUse::default()
+        };
+        assert!(!limits.takes(&used, 1, 0));
+        assert!(limits.takes_own(&used, 50, 0));
+        assert!(!limits.takes_own(&used, 51, 0));
+        assert!(!limits.lets_grow(&used, 1));
+        assert!(limits.lets_grow_own(&used, 50));
+        assert!(!limits.lets_grow_own(&used, 51));
     }
 
     #[test]

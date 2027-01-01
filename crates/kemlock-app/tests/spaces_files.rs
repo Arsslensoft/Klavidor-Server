@@ -10,7 +10,7 @@ use kemlock_app::Actor;
 use kemlock_app::files::{
     DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes, UploadSlots,
 };
-use kemlock_app::quota::{QuotaRefusal, StorageLimits};
+use kemlock_app::quota::StorageLimits;
 use kemlock_domain::spaces::{CollectionPermission, SpaceRole};
 use kemlock_domain::{Attachment, ItemId, Owner, SpaceId, UserId};
 use space_fakes::{SpaceWorld, Spaces};
@@ -206,12 +206,14 @@ async fn a_member_leaves_the_owner_a_tenth_of_the_storage() {
         total: Some(100_000),
         vault: None,
     };
-    assert!(matches!(
-        start.execute(&actor(c.ana), c.item, 90_500).await,
-        Err(FileError::Quota(QuotaRefusal::Exceeded))
-    ));
+    // A member may fill the space; the Owner can still add to their own vault while their own
+    // bytes stay within a tenth.
     start
-        .execute(&actor(c.sam), c.item, 90_500)
+        .execute(&actor(c.ana), c.item, 90_500)
         .await
-        .expect("the Owner may use their own room");
+        .expect("a member may use the space's room");
+    start
+        .execute(&actor(c.sam), ItemId::random(), 5_000)
+        .await
+        .expect("the Owner may still add to their own vault");
 }

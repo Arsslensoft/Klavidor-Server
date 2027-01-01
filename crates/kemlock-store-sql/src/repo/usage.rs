@@ -191,10 +191,31 @@ impl SqlStore {
             "LENGTH(meta) + LENGTH(payload) + COALESCE(file_size, 0)",
         )
         .await?;
+        let own_items = total(
+            db,
+            items::Entity::find()
+                .filter(items::Column::OwnerType.eq(i16::from(Owner::TYPE_USER)))
+                .filter(items::Column::OwnerId.eq(account)),
+            &format!(
+                "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0) \
+                 + COALESCE(LENGTH(write_sig), 0) + {ITEM_ROW_BYTES}"
+            ),
+        )
+        .await?;
+        let own_files = total(
+            db,
+            attachments::Entity::find()
+                .filter(attachments::Column::OwnerType.eq(i16::from(Owner::TYPE_USER)))
+                .filter(attachments::Column::OwnerId.eq(account)),
+            &format!("size + {FILE_ROW_BYTES}"),
+        )
+        .await?;
         let count = mine().count(db).await.store()?;
         Ok(Some(StorageUse {
             vault_bytes: items.saturating_add(text),
             file_bytes: files.saturating_add(file_sends),
+            own_vault_bytes: own_items.saturating_add(text),
+            own_file_bytes: own_files.saturating_add(file_sends),
             history_bytes: history.saturating_mul(CHANGE_ROW_BYTES),
             sends: count,
             spaces: spaces.len() as u64,

@@ -61,14 +61,14 @@ impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
         if !self.config.storage.is_unlimited()
             && let Some(used) = self.items.storage_of(owner).await?
         {
-            // A member filling a space leaves its Owner room for their own things.
-            let account = self.items.charged_account(owner).await?;
-            let storage = if account.is_some_and(|account| account != actor.user) {
-                self.config.storage.for_member()
+            // The account itself may still add to its own files while those stay within a tenth.
+            let files = size.saturating_add(FILE_ROW_BYTES);
+            let fits = if owner == Owner::User(actor.user) {
+                self.config.storage.takes_own(&used, 0, files)
             } else {
-                self.config.storage
+                self.config.storage.takes(&used, 0, files)
             };
-            if !storage.takes(&used, 0, size.saturating_add(FILE_ROW_BYTES)) {
+            if !fits {
                 return Err(FileError::Quota(QuotaRefusal::Exceeded));
             }
         }

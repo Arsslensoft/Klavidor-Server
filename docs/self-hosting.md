@@ -928,8 +928,9 @@ The server keeps the last 128 entries of each item's change log. The log of one 
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
 again.
 
-A space counts towards its longest-standing Owner. What anyone else writes there is held to nine
-tenths of each limit, so that members can't take the room that Owner needs for their own things.
+A space counts towards its longest-standing Owner. The Owner may still add to their own vault,
+Sends and files while those stay within a tenth of each limit, even if the spaces they answer for
+have filled the rest.
 The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved

@@ -1268,6 +1268,11 @@ impl ItemStore for FakeStore {
             .sum();
         Ok(Some(kemlock_app::quota::StorageUse {
             vault_bytes: bytes as u64,
+            own_vault_bytes: if matches!(owner, Owner::User(_)) {
+                bytes as u64
+            } else {
+                0
+            },
             ..Default::default()
         }))
     }

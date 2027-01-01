@@ -1890,6 +1890,7 @@ async fn storage_is_counted_to_the_account_that_answers_for_it() {
         (counted.vault_bytes, counted.spaces),
         (200 + 2 * ITEM_ROW_BYTES, 1)
     );
+    assert_eq!(counted.own_vault_bytes, 100 + ITEM_ROW_BYTES);
     // The space is charged to the same account, and a member is charged nothing for it.
     let of_space = store
         .storage_of(Owner::Space(space))
