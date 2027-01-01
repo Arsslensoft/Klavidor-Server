@@ -28,6 +28,9 @@ pub enum AgentError {
     /// An `ApproverSet` update left these active runners without their box.
     #[error("conflict: an active runner has no approver set box")]
     MissingRunnerBoxes(Vec<RunnerId>),
+    /// This runner has as many approver set boxes waiting as it may.
+    #[error("conflict: a runner has not taken in earlier approver sets")]
+    RunnerBacklog(RunnerId),
     #[error("expired")]
     Gone,
     #[error("too many open requests for this runner")]

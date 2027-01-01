@@ -15,7 +15,8 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverNotice,
     ApproverPendingRequest, CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
-    MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER,
+    MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
+    MAX_NOTICE_BYTES_PER_RUNNER,
     MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
     MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot, PendingAgentRequest,
     RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
@@ -808,6 +809,21 @@ impl AgentRepo for SqlStore {
                 .collect();
             if !missing.is_empty() {
                 return Err(AgentError::MissingRunnerBoxes(missing));
+            }
+
+            // A runner that doesn't take its boxes in doesn't get more stored for it.
+            for rb in runner_boxes {
+                let epoch_i64 = u64_to_i64(rb.approver_epoch, "approver box epoch")?;
+                let waiting = db_agent(
+                    approver_boxes::Entity::find()
+                        .filter(approver_boxes::Column::RunnerId.eq(rb.runner_id.0))
+                        .filter(approver_boxes::Column::ApproverEpoch.ne(epoch_i64))
+                        .count(&txn)
+                        .await,
+                )?;
+                if waiting >= MAX_APPROVER_UPDATES_PER_RUNNER as u64 {
+                    return Err(AgentError::RunnerBacklog(rb.runner_id));
+                }
             }
 
             // Slots opened with the old set can't be activated any more.
@@ -2343,6 +2359,8 @@ impl AgentRepo for SqlStore {
             approver_boxes::Entity::find()
                 .filter(approver_boxes::Column::RunnerId.eq(runner_id.0))
                 .order_by_asc(approver_boxes::Column::ApproverEpoch)
+                // The oldest first: the runner takes them in order, and gets the rest next time.
+                .limit(MAX_APPROVER_UPDATES_PER_RUNNER as u64)
                 .all(reader)
                 .await
                 .store()

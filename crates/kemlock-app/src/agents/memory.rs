@@ -4,8 +4,9 @@ use super::ports::{AgentError, AgentRepo, ReleaseFetchOutcome, SpentRunnerRefres
 use crate::ports::StoreError;
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
-    CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot, MAX_CONTROLS_PER_RUNNER,
-    MAX_GLOBAL_SAS_SLOTS, MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT,
+    CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
+    MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT,
     MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
     PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS,
     RunnerApproverUpdate, RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot,
@@ -236,6 +237,17 @@ impl AgentRepo for MemoryAgentRepo {
         if !missing.is_empty() {
             missing.sort_by_key(|id| id.0);
             return Err(AgentError::MissingRunnerBoxes(missing));
+        }
+        for rb in runner_boxes {
+            let waiting = inner.approver_updates.get(&rb.runner_id).map_or(0, |boxes| {
+                boxes
+                    .keys()
+                    .filter(|epoch| **epoch != rb.approver_epoch)
+                    .count()
+            });
+            if waiting >= MAX_APPROVER_UPDATES_PER_RUNNER {
+                return Err(AgentError::RunnerBacklog(rb.runner_id));
+            }
         }
         inner
             .pairing_slots
@@ -1051,7 +1063,12 @@ impl AgentRepo for MemoryAgentRepo {
         let approver_updates = inner
             .approver_updates
             .get(&runner_id)
-            .map(|m| m.values().cloned().collect())
+            .map(|m| {
+                m.values()
+                    .take(MAX_APPROVER_UPDATES_PER_RUNNER)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let latest_manifest_seq = inner.manifests.get(&runner_id).map(|m| m.manifest_seq);
         Ok(RunnerInbox {

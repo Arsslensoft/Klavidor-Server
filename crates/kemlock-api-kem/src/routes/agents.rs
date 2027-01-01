@@ -330,6 +330,15 @@ fn agent_problem(error: AgentError) -> Problem {
             "missingRunnerIds",
             json!(runners.iter().map(|r| r.0).collect::<Vec<Uuid>>()),
         ),
+        AgentError::RunnerBacklog(runner) => Problem::new(
+            StatusCode::CONFLICT,
+            "agent-conflict",
+            "The operation conflicts with current Agent Access state",
+        )
+        .detail(
+            "a runner hasn't taken in earlier approver changes: revoke it, or let it catch up",
+        )
+        .with("runnerId", json!(runner.0)),
         AgentError::Gone => Problem::new(
             StatusCode::GONE,
             "agent-expired",

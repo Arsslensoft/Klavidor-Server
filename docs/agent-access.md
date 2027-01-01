@@ -550,7 +550,7 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 | `POST /kem/v1/agents/disable` | Revokes all runner tokens, purges all slots/requests/inbox → `204`. |
 | `POST /kem/v1/agents/approvers/enroll` | Phone 2 uploads signed/MACed candidate `ApproverEntry` (180s TTL) → `201`. |
 | `GET /kem/v1/agents/approvers/enroll/{enrollId}` | Phone 1 fetches candidate entry for QR verification → `200`. |
-| `POST /kem/v1/agents/approvers` | Atomic CAS (`epoch == current + 1`) updating account `ApproverSetSigned` + per-runner `ApproverSetBox`es (`application/octet-stream` or multipart) → `204`. Every active runner needs a box: `409` with `missingRunnerIds` names those left out. Open pairings are dropped. |
+| `POST /kem/v1/agents/approvers` | Atomic CAS (`epoch == current + 1`) updating account `ApproverSetSigned` + per-runner `ApproverSetBox`es (`application/octet-stream` or multipart) → `204`. Every active runner needs a box: `409` with `missingRunnerIds` names those left out. A runner with 32 boxes unacknowledged takes no more: `409` with its `runnerId`, until it catches up or is revoked. Open pairings are dropped. |
 | `POST /kem/v1/agents/pair` | Phone opens QR pairing slot (`pollVerifier`, `PhonePairInit`) → `201`. |
 | `GET /kem/v1/agents/pair/{pairingId}` | Phone polls for `RunnerPairCommit` → `200`. |
 | `POST /kem/v1/agents/pair/{pairingId}/activate` | Activates paired runner, stages DPoP tokens → `204`. |
@@ -575,7 +575,7 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 | `GET /kem/v1/agents/runner/requests/{requestId}` | Returns `202` (`pending`), `410` (`expired`), or `200 application/octet-stream` exact **`34,397 B`** `release_box` (atomically erased on read; the request's id is kept 7 days, so its result can be checked). |
 | `POST /kem/v1/agents/runner/requests/{requestId}/cancel` | Binary `16,412 B` `AgentNotice(cancel)` + `key_boxes`. Deletes pending request; sends silent background wake → `204`. |
 | `POST /kem/v1/agents/runner/requests/{requestId}/result` | Binary `16,412 B` `AgentNotice(result|human_required)` + `key_boxes`. Capped at 200/runner and 120/hr/runner (`429`); `requestId` must be the runner's own (`404`) → `204`. |
-| `GET /kem/v1/agents/runner/inbox` | Lists pending `controls`, `approverUpdates` (ordered chain), and latest `manifestSeq`. |
+| `GET /kem/v1/agents/runner/inbox` | Lists pending `controls`, `approverUpdates` (ordered chain, at most 32, oldest first), and latest `manifestSeq`. |
 | `DELETE /kem/v1/agents/runner/inbox/controls/{controlId}` | Acks and deletes processed `RunnerControl` → `204`. |
 | `DELETE /kem/v1/agents/runner/inbox/approvers/{approverEpoch}` | Acks and deletes processed `ApproverSetBox` → `204`. |
 | `GET /kem/v1/agents/runner/manifest` | Fetches latest `CapabilityManifestBox` (`application/octet-stream`) → `200`. |

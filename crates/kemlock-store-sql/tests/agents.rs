@@ -10,7 +10,8 @@ use kemlock_app::ports::UserRepo;
 use kemlock_app::rotation::{Install, InstallRequest, RotationStore};
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverKeyBox,
-    CONTROL_BOX_LEN, KEY_BOX_LEN, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
+    CONTROL_BOX_LEN, KEY_BOX_LEN, MAX_APPROVER_UPDATES_PER_RUNNER, MAX_NOTICES_PER_RUNNER,
+    MAX_OPEN_REQUESTS_PER_RUNNER,
     NOTICE_BODY_CT_LEN, PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_BOX_LEN,
     REQUEST_BODY_CT_LEN, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SasPairingSlot,
     StagedRunnerTokens,
@@ -1782,6 +1783,58 @@ async fn a_runner_keeps_the_first_second_key(store: &SqlStore) {
     );
 }
 
+/// The approving phones change to epoch `epoch`, with a box for `runner`.
+async fn change_approvers(
+    store: &SqlStore,
+    user: UserId,
+    bindings: &[ApproverBinding],
+    runner: RunnerId,
+    epoch: u64,
+) -> Result<(), AgentError> {
+    let update = RunnerApproverUpdate {
+        user,
+        runner_id: runner,
+        approver_epoch: epoch,
+        box_bytes: vec![0x99; 128],
+        created_at: T0,
+    };
+    let state = make_account_state(user, epoch, 7);
+    store
+        .update_approver_set(user, epoch - 1, &state, bindings, &[update])
+        .await
+}
+
+async fn a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let bindings = [make_approver(u.id, approver, DeviceId::random())];
+    let state1 = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state1, &bindings)
+        .await
+        .expect("enable");
+    let slot = committed_slot(store, u.id, approver, 0xA0).await;
+    activate(store, u.id, slot, &state1.approver_set_signed, 0xA0)
+        .await
+        .expect("activate");
+    let update = |epoch: u64| change_approvers(store, u.id, &bindings, slot.1, epoch);
+    let most = u64::try_from(MAX_APPROVER_UPDATES_PER_RUNNER).expect("small");
+    for epoch in 2..=most + 1 {
+        update(epoch).await.expect("room for it");
+    }
+    assert_eq!(
+        update(most + 2).await,
+        Err(AgentError::RunnerBacklog(slot.1))
+    );
+    let inbox = store.runner_inbox(slot.1).await.expect("inbox");
+    assert_eq!(
+        inbox.approver_updates.len(),
+        MAX_APPROVER_UPDATES_PER_RUNNER
+    );
+    assert!(store.ack_approver_update(slot.1, 2).await.expect("ack"));
+    update(most + 2).await.expect("room again");
+}
+
 async fn run_all(store: &SqlStore) {
     a_runner_keeps_the_first_second_key(store).await;
     sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store).await;
@@ -1789,6 +1842,7 @@ async fn run_all(store: &SqlStore) {
     cross_tenant_controls_manifests_composite_pk_cap_and_revoked_at_preservation(store).await;
     activation_needs_the_opening_approver_set_and_every_runner_its_box(store).await;
     old_controls_spent_tokens_and_delivered_requests(store).await;
+    a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store).await;
 }
 
 #[tokio::test]
