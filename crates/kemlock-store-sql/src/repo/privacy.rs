@@ -76,7 +76,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use time::OffsetDateTime;
 
@@ -446,6 +446,56 @@ async fn mark_erased(
     }
 }
 
+/// Deletes the lineage rows of the owner's changes, which are keyed by (origin, seq). The log has
+/// a row for every write ever accepted, so its keys are read a page at a time, never all at once.
+async fn delete_change_meta(
+    txn: &DatabaseTransaction,
+    owner_type: i16,
+    owner_id: Uuid,
+) -> Result<(), StoreError> {
+    let mut after: Option<(Uuid, i64)> = None;
+    loop {
+        let mut query = changes::Entity::find()
+            .select_only()
+            .column(changes::Column::Origin)
+            .column(changes::Column::Seq)
+            .filter(changes::Column::OwnerType.eq(owner_type))
+            .filter(changes::Column::OwnerId.eq(owner_id));
+        if let Some((origin, seq)) = after {
+            query = query.filter(
+                Condition::any()
+                    .add(changes::Column::Origin.gt(origin))
+                    .add(
+                        Condition::all()
+                            .add(changes::Column::Origin.eq(origin))
+                            .add(changes::Column::Seq.gt(seq)),
+                    ),
+            );
+        }
+        let page: Vec<(Uuid, i64)> = query
+            .order_by_asc(changes::Column::Origin)
+            .order_by_asc(changes::Column::Seq)
+            .limit(CHUNK as u64)
+            .into_tuple()
+            .all(txn)
+            .await
+            .store()?;
+        after = page.last().copied();
+        if after.is_none() {
+            return Ok(());
+        }
+        for run in page.chunk_by(|a, b| a.0 == b.0) {
+            let seqs: Vec<i64> = run.iter().map(|(_, seq)| *seq).collect();
+            change_meta::Entity::delete_many()
+                .filter(change_meta::Column::Origin.eq(run[0].0))
+                .filter(change_meta::Column::Seq.is_in(seqs))
+                .exec(txn)
+                .await
+                .store()?;
+        }
+    }
+}
+
 /// Deletes the rows of one owner (a person's vault or a space's items): attachments, items, the
 /// change log and what hangs on it, and the federation rows. Files that need deleting are added to
 /// `out`.
@@ -479,27 +529,7 @@ pub(super) async fn delete_owner_data(
         .await
         .store()?;
 
-    // The lineage rows of the owner's changes are keyed by (origin, seq).
-    let log = changes::Entity::find()
-        .filter(changes::Column::OwnerType.eq(owner_type))
-        .filter(changes::Column::OwnerId.eq(owner_id))
-        .all(txn)
-        .await
-        .store()?;
-    let mut by_origin: HashMap<Uuid, Vec<i64>> = HashMap::new();
-    for change in &log {
-        by_origin.entry(change.origin).or_default().push(change.seq);
-    }
-    for (origin, seqs) in by_origin {
-        for chunk in seqs.chunks(CHUNK) {
-            change_meta::Entity::delete_many()
-                .filter(change_meta::Column::Origin.eq(origin))
-                .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
-                .exec(txn)
-                .await
-                .store()?;
-        }
-    }
+    delete_change_meta(txn, owner_type, owner_id).await?;
 
     let removed = items::Entity::delete_many()
         .filter(items::Column::OwnerType.eq(owner_type))

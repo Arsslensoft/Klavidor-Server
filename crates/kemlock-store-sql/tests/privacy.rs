@@ -1013,6 +1013,49 @@ async fn raw(url: &str, sql: String) -> i64 {
         .unwrap_or_default()
 }
 
+/// The change log has no bound, so its keys are read a page at a time: every page's lineage rows
+/// have to go, and no other account's.
+#[tokio::test]
+async fn erasing_a_long_change_log_takes_every_lineage_row_of_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let url = file_url(&dir.path().join("kemlock.db"));
+    let store = SqlStore::connect(&url).await.expect("a store");
+    let ada = person(&store, 1, &unique_email("ada"), "Ada Lovelace").await;
+    let bob = person(&store, 2, &unique_email("bob"), "Bob Barker").await;
+    // More than one page of 500.
+    for _ in 0..501 {
+        put(
+            &store,
+            draft(ItemId::random(), Owner::User(ada.user.id), None, 1),
+        )
+        .await;
+    }
+    put(
+        &store,
+        draft(ItemId::random(), Owner::User(bob.user.id), None, 1),
+    )
+    .await;
+    raw(
+        &url,
+        "INSERT INTO change_meta (origin, seq, lineage) SELECT origin, seq, x'00' FROM changes"
+            .to_owned(),
+    )
+    .await;
+    let count = || {
+        raw(
+            &url,
+            "SELECT COUNT(*) AS n FROM change_meta".to_owned(),
+        )
+    };
+    assert_eq!(count().await, 502);
+
+    AccountEraser::erase_user(&store, &ada.user)
+        .await
+        .expect("the erasure works");
+
+    assert_eq!(count().await, 1);
+}
+
 /// Nothing else removes these: no foreign key reaches them.
 #[tokio::test]
 async fn erasing_an_account_takes_its_space_records_and_duplicate_tags() {
