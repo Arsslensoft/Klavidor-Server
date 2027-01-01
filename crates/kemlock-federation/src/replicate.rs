@@ -265,6 +265,8 @@ pub struct Replica<S> {
     /// The bytes of files fetched at their first use from each peer in the hour that started at
     /// the instant.
     opened: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    /// The same, per peer and vault owner.
+    opened_owner: Mutex<HashMap<(ServerId, Owner), (Instant, u64)>>,
     /// A shorter first-use deadline, for tests.
     first_use_limit: Option<std::time::Duration>,
 }
@@ -282,6 +284,9 @@ const TAKE_BACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 
 /// The most bytes of files fetched from one peer in an hour because someone opened them. Counted
 /// apart from what copying takes, so downloads can't use up the replication job's share.
 const FIRST_USE_PER_HOUR: u64 = 4 << 30;
+/// The most of that one vault owner may take from one peer in an hour, so one account opening
+/// its own large files can't use up the peer's share.
+const FIRST_USE_PER_OWNER: u64 = 1 << 30;
 
 type LargestFile = Box<dyn Fn() -> u64 + Send + Sync>;
 type AttachmentQuota = Box<dyn Fn(Owner) -> Option<u64> + Send + Sync>;
@@ -313,6 +318,33 @@ fn reserve_hour(
 ) -> bool {
     let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
     let entry = held.entry(peer).or_insert((Instant::now(), 0));
+    if entry.0.elapsed() >= TAKE_BACK_WINDOW {
+        *entry = (Instant::now(), 0);
+    }
+    let used = entry.1.saturating_add(bytes);
+    if used > budget {
+        return false;
+    }
+    entry.1 = used;
+    true
+}
+
+fn refund_hour(held: &Mutex<HashMap<ServerId, (Instant, u64)>>, peer: ServerId, bytes: u64) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = held.get_mut(&peer) {
+        entry.1 = entry.1.saturating_sub(bytes);
+    }
+}
+
+fn reserve_hour_owner(
+    held: &Mutex<HashMap<(ServerId, Owner), (Instant, u64)>>,
+    peer: ServerId,
+    owner: Owner,
+    bytes: u64,
+    budget: u64,
+) -> bool {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = held.entry((peer, owner)).or_insert((Instant::now(), 0));
     if entry.0.elapsed() >= TAKE_BACK_WINDOW {
         *entry = (Instant::now(), 0);
     }
@@ -400,6 +432,7 @@ impl<S: FedStore> Replica<S> {
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
             opened: Mutex::default(),
+            opened_owner: Mutex::default(),
             first_use_limit: None,
         }
     }
@@ -587,14 +620,26 @@ impl<S: FedStore> Replica<S> {
     }
 
     /// [`reserve_taken`](Self::reserve_taken) for a file fetched because someone opened it.
-    pub(crate) fn reserve_opened(&self, peer: ServerId, bytes: u64) -> bool {
-        reserve_hour(&self.opened, peer, bytes, FIRST_USE_PER_HOUR)
+    /// Counted per peer, and per peer and vault owner.
+    pub(crate) fn reserve_opened(&self, peer: ServerId, owner: Owner, bytes: u64) -> bool {
+        if !reserve_hour(&self.opened, peer, bytes, FIRST_USE_PER_HOUR) {
+            return false;
+        }
+        if !reserve_hour_owner(&self.opened_owner, peer, owner, bytes, FIRST_USE_PER_OWNER) {
+            refund_hour(&self.opened, peer, bytes);
+            return false;
+        }
+        true
     }
 
     /// Gives back what [`reserve_opened`](Self::reserve_opened) counted and was never sent.
-    pub(crate) fn refund_opened(&self, peer: ServerId, bytes: u64) {
-        let mut held = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = held.get_mut(&peer) {
+    pub(crate) fn refund_opened(&self, peer: ServerId, owner: Owner, bytes: u64) {
+        refund_hour(&self.opened, peer, bytes);
+        let mut held = self
+            .opened_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = held.get_mut(&(peer, owner)) {
             entry.1 = entry.1.saturating_sub(bytes);
         }
     }

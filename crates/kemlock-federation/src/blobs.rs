@@ -445,6 +445,7 @@ impl<S: FedStore> Replica<S> {
     ) -> Result<bool> {
         self.fetch_file_until(channel, vault, blob, size, Some(until), None)
             .await
+            .map(|(done, _)| done)
     }
 
     /// As [`fetch_blob`](Self::fetch_blob), for the file of an attachment or a Send.
@@ -460,6 +461,19 @@ impl<S: FedStore> Replica<S> {
             .map(|_| ())
     }
 
+    /// How many bytes of the file came, beside [`fetch_file_until`](Self::fetch_file_until).
+    pub(crate) async fn fetch_file_progress<C: Channel>(
+        &self,
+        channel: &mut C,
+        vault: Owner,
+        blob: BlobId,
+        size: u64,
+        until: Option<Instant>,
+    ) -> Result<(bool, u64)> {
+        self.fetch_file_until(channel, vault, blob, size, until, None)
+            .await
+    }
+
     /// As [`fetch_file`](Self::fetch_file), giving up when `until` (if any) has passed, between
     /// two chunks: false then, with nothing stored. With `keep`, what arrived from that peer is
     /// set aside, and the next call for the same file goes on where this one stopped: a large
@@ -472,7 +486,7 @@ impl<S: FedStore> Replica<S> {
         size: u64,
         until: Option<Instant>,
         keep: Option<ServerId>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, u64)> {
         let files = self
             .files
             .as_ref()
@@ -518,6 +532,7 @@ impl<S: FedStore> Replica<S> {
                     .map_err(|e| blob_error(&e))?,
             },
             stopped => {
+                let got = file.received.saturating_sub(before);
                 let goes_on = broke || matches!(stopped, Ok(false));
                 match key {
                     Some(key) if goes_on && file.received > 0 => {
@@ -530,10 +545,10 @@ impl<S: FedStore> Replica<S> {
                         }
                     }
                 }
-                return stopped;
+                return stopped.map(|done| (done, got));
             }
         }
-        Ok(true)
+        Ok((true, file.received.saturating_sub(before)))
     }
 
     /// Gives up the files half fetched from `peer`, and those nothing has gone on with for an
@@ -1079,11 +1094,11 @@ impl<S: FedStore> Replica<S> {
                 let broke = watched.broke;
                 // Where no part is kept, what didn't arrive whole isn't on the disk and isn't
                 // counted. Where one is, the fetch itself gives back what didn't come.
-                if !resume && !matches!(fetched, Ok(true)) {
+                if !resume && !matches!(fetched, Ok((true, _))) {
                     self.refund_taken(peer, entry.size);
                 }
                 match fetched {
-                    Ok(true) => {
+                    Ok((true, _)) => {
                         report.fetched += 1;
                         if let Some(row) = &new_row {
                             if self.add_listed(row, peer, &mut report, &mut usage).await? {
@@ -1096,7 +1111,7 @@ impl<S: FedStore> Replica<S> {
                             }
                         }
                     }
-                    Ok(false) => {
+                    Ok((false, _)) => {
                         // Out of time for it: it is fetched when someone first opens it.
                         if let Some(row) = &new_row
                             && self.add_listed(row, peer, &mut report, &mut usage).await?
