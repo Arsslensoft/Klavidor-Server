@@ -18,6 +18,7 @@ import { lazyPage } from './lazyPage';
 import { configQuery } from './services';
 import type { Session } from './session';
 import { NotFound, PendingScreen, RouteError } from './states';
+import { queryState } from './vaultQuery';
 
 export interface RouterContext {
   queryClient: QueryClient;
@@ -38,6 +39,8 @@ declare module '@tanstack/react-router' {
   interface HistoryState {
     /** The account was just deleted here, and the sign-in page says so. Not in the address: a link could say it too. */
     deleted?: boolean;
+    /** The number of the vault search that goes with this entry (app/vaultQuery.ts). */
+    vaultQuery?: number;
   }
 }
 interface SignInSearch extends NextSearch {
@@ -296,6 +299,11 @@ const main = createRoute({
   getParentRoute: () => vaultLayout,
   path: '/vault',
   validateSearch: (search): VaultSearch => vaultSearch.parse(search),
+  // The search is typed into the page, not the address: a link that still carries one loses it there.
+  beforeLoad: ({ search }) => {
+    const { q, ...filters } = search;
+    if (q !== undefined) throw redirect({ to: '/vault', search: filters, state: queryState(q), replace: true });
+  },
   component: lazyPage(() => import('@/features/vault/Main')),
 });
 const newItem = createRoute({

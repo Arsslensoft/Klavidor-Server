@@ -1,6 +1,6 @@
 // The small decisions behind the vault shell's header search and sidebar, kept apart from React.
 
-/** What the vault list's address holds: the header search must keep all but `q` and `page`. */
+/** What the vault list's address holds. The typed search is not in it (vaultQuery.ts). */
 export interface VaultListSearch {
   kind?: string | undefined;
   q?: string | undefined;
@@ -9,19 +9,19 @@ export interface VaultListSearch {
 }
 
 /**
- * The list's search after the person types `q` in the header: the filters (`kind`, `fav`) stay, the
- * page starts over, and an empty box removes `q`.
+ * The list's address after the person types in the header's search: the filters (`kind`, `fav`) stay
+ * and the page starts over.
  */
-export function withQuery(previous: VaultListSearch, q: string): VaultListSearch {
+export function forNewSearch(previous: VaultListSearch): VaultListSearch {
   const kept = { ...previous };
   delete kept.q;
   delete kept.page;
-  return q === '' ? kept : { ...kept, q };
+  return kept;
 }
 
 /**
  * Whether a sidebar kind link ("All items", "Logins", "Notes") is the page being shown: the list
- * itself, with that kind. The search box (`q`), the page and the favourites filter do not matter.
+ * itself, with that kind. The search box, the page and the favourites filter do not matter.
  */
 export function isKindActive(pathname: string, shownKind: unknown, kind: string | undefined): boolean {
   if (pathname !== '/vault') return false;

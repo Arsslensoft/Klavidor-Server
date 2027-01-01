@@ -3,6 +3,7 @@
 // The Vault filter (All vaults, Personal, a space) combines with the type.
 import { Link, getRouteApi, useNavigate } from '@tanstack/react-router';
 import { useCallback, useId, useMemo, useState } from 'react';
+import { useVaultQuery } from '@/app/vaultQuery';
 import { useT } from '@/i18n';
 import { ErrorText } from '@/ui/ErrorText';
 import { Button, buttonClass } from '@/ui/Button';
@@ -263,7 +264,8 @@ export function ItemListView({
 
 export default function Main() {
   const navigate = useNavigate();
-  const { kind: rawKind, q = '', page = 1, fav } = route.useSearch();
+  const { kind: rawKind, page = 1, fav } = route.useSearch();
+  const { q, state } = useVaultQuery();
   const kind = listKind(rawKind);
   const { active, isLoading, error, refetch } = useListedVault();
   const vaults = useVaults(active);
@@ -281,7 +283,7 @@ export default function Main() {
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pages);
   const rows = filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
-  const search = { q: q || undefined, fav };
+  const search = { fav };
 
   return (
     <>
@@ -294,7 +296,7 @@ export default function Main() {
         onVault={(next) => {
           setVault(next);
           // The new filter starts at the first page.
-          if (current > 1) void navigate({ to: '/vault', search: { kind, ...search } });
+          if (current > 1) void navigate({ to: '/vault', search: { kind, ...search }, state });
         }}
         vaults={vaults}
         rows={rows}
@@ -302,8 +304,8 @@ export default function Main() {
         hasItems={active.length > 0}
         page={current}
         pages={pages}
-        onKind={(next) => void navigate({ to: '/vault', search: { kind: next, ...search } })}
-        onPage={(next) => void navigate({ to: '/vault', search: { kind, ...search, page: next } })}
+        onKind={(next) => void navigate({ to: '/vault', search: { kind: next, ...search }, state })}
+        onPage={(next) => void navigate({ to: '/vault', search: { kind, ...search, page: next }, state })}
         facts={facts}
         hidesSecrets={hidesSecrets}
         isLoading={isLoading}
