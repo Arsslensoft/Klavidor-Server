@@ -696,13 +696,6 @@ impl<S: FedStore> Replica<S> {
         self
     }
 
-    /// Lowers the chain home record bytes one signer keeps, to test the bound.
-    #[cfg(test)]
-    fn with_chain_byte_cap(mut self, cap: u64) -> Replica<S> {
-        self.chain_byte_cap = cap;
-        self
-    }
-
     /// Shortens the first-use fetch deadline, to test a slow peer.
     #[cfg(test)]
     pub(crate) fn with_first_use_limit(mut self, limit: std::time::Duration) -> Replica<S> {
