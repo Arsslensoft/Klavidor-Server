@@ -66,3 +66,39 @@ async fn a_full_disk_refuses_new_items_and_keeps_edits_and_deletes() {
     let taken = put(&client, &session, new, None).await;
     assert_eq!(taken.status, StatusCode::CREATED, "{:?}", taken.json());
 }
+
+#[tokio::test]
+async fn a_batch_that_is_too_long_or_repeats_an_item_is_refused_before_anything_is_looked_up() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    // Were the limits looked at first, each of these would be refused for the full disk.
+    app.api.live.set_storage_low(true);
+    let write = |id: &str| {
+        serde_json::json!({
+            "expectedRevision": null,
+            "item": item_json(&session.user_id, id, 1),
+        })
+    };
+    let long: Vec<Value> = (0..501).map(|_| write(&new_item_id())).collect();
+    let id = new_item_id();
+    let twice = vec![write(&id), write(&id)];
+    for writes in [long, twice] {
+        let refused = client
+            .send(
+                "POST",
+                "/kem/v1/items:batch",
+                Req {
+                    body: Some(serde_json::json!({ "writes": writes })),
+                    ..authed(&session)
+                },
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refused.json()
+        );
+    }
+}

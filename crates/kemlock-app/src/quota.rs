@@ -7,6 +7,42 @@
 //! bytes arrive, so a quota lowered in between is held to there. A file Send is checked once,
 //! when it is made.
 
+use kemlock_domain::{Item, ItemId, Owner};
+
+/// What an item is and how much it stores, without what it seals: what the limits compare a write
+/// with. Reading it costs the same however large the item is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemSize {
+    pub id: ItemId,
+    pub owner: Owner,
+    /// The ciphertext and item key together.
+    pub sealed: u64,
+    /// The stored write signature; 0 for an item written unsigned.
+    pub signature: u64,
+    pub tombstone: bool,
+}
+
+impl ItemSize {
+    pub fn of(item: &Item) -> Self {
+        ItemSize {
+            id: item.id,
+            owner: item.owner,
+            sealed: item.size() as u64,
+            // `writer (16) ‖ u32be(key version) ‖ signature`, as `WriteSignature::to_stored`.
+            signature: item
+                .signature
+                .as_ref()
+                .map_or(0, |s| (20 + s.signature.len()) as u64),
+            tombstone: item.is_tombstone(),
+        }
+    }
+
+    /// The bytes the item's row stores.
+    pub fn bytes(&self) -> u64 {
+        self.sealed.saturating_add(self.signature)
+    }
+}
+
 /// Why a quota refuses a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaRefusal {

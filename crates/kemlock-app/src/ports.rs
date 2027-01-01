@@ -4,12 +4,13 @@
 //! `async fn` and use cases stay `Send` for axum. Every method is cancel-safe: a dropped future
 //! leaves the store as it was or as it would have been after the call.
 
-use crate::quota::StorageUse;
+use crate::quota::{ItemSize, StorageUse};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Device, DeviceId, Email, Item, ItemDraft, ItemId, OpaqueEpoch, OpaqueEpochStatus,
     Owner, Revision, Role, SecretKeyCopy, ServerId, User, UserId, UserResilience, VersionVector,
 };
+use std::collections::HashSet;
 use std::future::Future;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -991,7 +992,60 @@ pub trait ItemStore: Send + Sync {
         async { Ok(None) }
     }
 
+    /// [`get_many`](Self::get_many) without what the items seal: `ciphertext`, `item_key` and
+    /// `signature` are `None`. Each item once, however often its id is named. For the checks that
+    /// compare a write with the stored item, which must not hold the vault in memory to do so.
+    ///
+    /// The default asks one at a time; an adapter overrides it to ask once and read no sealed
+    /// column.
+    fn headers_of(
+        &self,
+        ids: &[ItemId],
+    ) -> impl Future<Output = Result<Vec<Item>, StoreError>> + Send {
+        async move {
+            let mut found = Vec::new();
+            let mut asked = HashSet::new();
+            for id in ids {
+                if !asked.insert(*id) {
+                    continue;
+                }
+                if let Some(mut item) = self.get(*id).await? {
+                    item.ciphertext = None;
+                    item.item_key = None;
+                    item.signature = None;
+                    found.push(item);
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    /// What each of these items stores, in any order; ids that name nothing are left out, and one
+    /// named twice comes once.
+    ///
+    /// The default asks one at a time; an adapter overrides it to ask once for the lengths alone.
+    fn sizes_of(
+        &self,
+        ids: &[ItemId],
+    ) -> impl Future<Output = Result<Vec<ItemSize>, StoreError>> + Send {
+        async move {
+            let mut found = Vec::new();
+            let mut asked = HashSet::new();
+            for id in ids {
+                if !asked.insert(*id) {
+                    continue;
+                }
+                if let Some(item) = self.get(*id).await? {
+                    found.push(ItemSize::of(&item));
+                }
+            }
+            Ok(found)
+        }
+    }
+
     /// The items with these ids that exist, in any order; ids that name nothing are left out.
+    /// Every item is held whole: a caller that doesn't need what they seal asks
+    /// [`headers_of`](Self::headers_of) or [`sizes_of`](Self::sizes_of).
     ///
     /// The default asks one at a time; an adapter overrides it to ask once.
     fn get_many(

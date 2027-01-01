@@ -133,16 +133,12 @@ pub(crate) async fn check_resealed<S: ItemStore>(
     }
     let ids: Vec<ItemId> = items.iter().map(|(id, _)| *id).collect();
     let stored: HashMap<ItemId, u64> = store
-        .get_many(&ids)
+        .sizes_of(&ids)
         .await
         .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))?
         .into_iter()
         .filter(|item| item.owner == owner)
-        .map(|item| {
-            let length = item.ciphertext.as_ref().map_or(0, Vec::len)
-                + item.item_key.as_ref().map_or(0, Vec::len);
-            (item.id, length as u64)
-        })
+        .map(|item| (item.id, item.sealed))
         .collect();
     let grown = items.iter().fold(0_u64, |grown, (id, length)| {
         let excess = stored.get(id).map_or(0, |old| {
@@ -190,16 +186,13 @@ pub(crate) async fn check_items<S: ItemStore>(
     if ids.is_empty() {
         return Ok(());
     }
+    // Lengths alone: a request may name every item of the vault.
     let stored: HashMap<ItemId, u64> = store
-        .get_many(&ids)
+        .sizes_of(&ids)
         .await
         .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))?
         .into_iter()
-        .map(|item| {
-            let length = item.ciphertext.as_ref().map_or(0, Vec::len)
-                + item.item_key.as_ref().map_or(0, Vec::len);
-            (item.id, length as u64)
-        })
+        .map(|item| (item.id, item.sealed))
         .collect();
     let mut owners: BTreeMap<[u8; 17], (Owner, Added)> = BTreeMap::new();
     for write in writes {

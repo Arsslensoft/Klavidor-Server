@@ -18,7 +18,7 @@ use crate::tables::{
     changes, erased_owners, items, server_meta, signed_writes, sync_horizon, users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
-use kemlock_app::quota::StorageUse;
+use kemlock_app::quota::{ItemSize, StorageUse};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, VersionVector,
@@ -27,7 +27,7 @@ use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
@@ -39,6 +39,54 @@ const MAX_BATCH: usize = 500;
 /// The most distinct cursors one `changes_since_each` query ORs together. SQLite refuses an
 /// expression nested more than 1,000 deep and an OR chain nests once per branch.
 const GROUPS_PER_QUERY: usize = 100;
+
+/// `ids` as the database takes them, each once.
+fn distinct(ids: &[ItemId]) -> Vec<Uuid> {
+    ids.iter()
+        .map(|id| id.0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A row of `items` without its sealed columns.
+#[derive(FromQueryResult)]
+struct Header {
+    id: Uuid,
+    owner_type: i16,
+    owner_id: Uuid,
+    kind: String,
+    format: String,
+    revision: i64,
+    key_version: i64,
+    deleted_at: Option<OffsetDateTime>,
+    updated_at: OffsetDateTime,
+    origin: Uuid,
+    seq: i64,
+    hlc: i64,
+}
+
+impl Header {
+    fn into_row(self) -> items::Model {
+        items::Model {
+            id: self.id,
+            owner_type: self.owner_type,
+            owner_id: self.owner_id,
+            kind: self.kind,
+            format: self.format,
+            revision: self.revision,
+            key_version: self.key_version,
+            ciphertext: None,
+            item_key: None,
+            deleted_at: self.deleted_at,
+            updated_at: self.updated_at,
+            origin: self.origin,
+            seq: self.seq,
+            hlc: self.hlc,
+            write_sig: None,
+        }
+    }
+}
 
 impl ItemStore for SqlStore {
     async fn storage_of(&self, owner: Owner) -> Result<Option<StorageUse>, StoreError> {
@@ -69,6 +117,78 @@ impl ItemStore for SqlStore {
                 .store()?;
             for row in rows {
                 found.push(row.into_domain()?);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn headers_of(&self, ids: &[ItemId]) -> Result<Vec<Item>, StoreError> {
+        let mut found = Vec::new();
+        for chunk in distinct(ids).chunks(500) {
+            let rows = items::Entity::find()
+                .select_only()
+                .columns([
+                    items::Column::Id,
+                    items::Column::OwnerType,
+                    items::Column::OwnerId,
+                    items::Column::Kind,
+                    items::Column::Format,
+                    items::Column::Revision,
+                    items::Column::KeyVersion,
+                    items::Column::DeletedAt,
+                    items::Column::UpdatedAt,
+                    items::Column::Origin,
+                    items::Column::Seq,
+                    items::Column::Hlc,
+                ])
+                .filter(items::Column::Id.is_in(chunk.to_vec()))
+                .into_model::<Header>()
+                .all(self.reader())
+                .await
+                .store()?;
+            for row in rows {
+                found.push(row.into_row().into_domain()?);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn sizes_of(&self, ids: &[ItemId]) -> Result<Vec<ItemSize>, StoreError> {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        let integer = match self.reader().get_database_backend() {
+            DbBackend::MySql => "SIGNED",
+            _ => "BIGINT",
+        };
+        let length = |expression: &str| Expr::cust(format!("CAST({expression} AS {integer})"));
+        let mut found = Vec::new();
+        for chunk in distinct(ids).chunks(500) {
+            let rows: Vec<(Uuid, i16, Uuid, i64, i64, Option<OffsetDateTime>)> =
+                items::Entity::find()
+                    .select_only()
+                    .column(items::Column::Id)
+                    .column(items::Column::OwnerType)
+                    .column(items::Column::OwnerId)
+                    .column_as(
+                        length(
+                            "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)",
+                        ),
+                        "sealed",
+                    )
+                    .column_as(length("COALESCE(LENGTH(write_sig), 0)"), "signature")
+                    .column(items::Column::DeletedAt)
+                    .filter(items::Column::Id.is_in(chunk.to_vec()))
+                    .into_tuple()
+                    .all(self.reader())
+                    .await
+                    .store()?;
+            for (id, owner_type, owner_id, sealed, signature, deleted_at) in rows {
+                found.push(ItemSize {
+                    id: ItemId(id),
+                    owner: items::owner_from(owner_type, owner_id)?,
+                    sealed: from_i64(sealed, "sealed length")?,
+                    signature: from_i64(signature, "signature length")?,
+                    tombstone: deleted_at.is_some(),
+                });
             }
         }
         Ok(found)

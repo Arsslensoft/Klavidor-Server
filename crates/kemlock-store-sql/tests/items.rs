@@ -71,6 +71,38 @@ async fn get_many_reads_the_items_that_exist(store: &SqlStore) {
     );
 }
 
+async fn headers_and_sizes_leave_the_sealed_values(store: &SqlStore) {
+    let owner = user_owner();
+    let (a, b, missing) = (ItemId::random(), ItemId::random(), ItemId::random());
+    let first = put(store, draft(a, owner, None, 1)).await;
+    put(store, draft(b, owner, None, 1)).await;
+    put(store, tombstone(b, owner, Some(1), 2, MADE_AT)).await;
+
+    // Named twice, and in more than one statement's worth of ids: each item comes once.
+    let mut ids = vec![a, missing, b];
+    ids.extend((0..600).map(|_| ItemId::random()));
+    ids.extend([a, b]);
+    let headers = ItemStore::headers_of(store, &ids).await.expect("headers_of");
+    assert_eq!(headers.len(), 2);
+    let header = headers.iter().find(|i| i.id == a).expect("the live item");
+    let mut expected = first;
+    expected.ciphertext = None;
+    expected.item_key = None;
+    assert_eq!(*header, expected);
+
+    let mut sizes = ItemStore::sizes_of(store, &ids).await.expect("sizes_of");
+    sizes.sort_by_key(|s| s.tombstone);
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(
+        (sizes[0].id, sizes[0].owner, sizes[0].sealed, sizes[0].tombstone),
+        (a, owner, 100, false)
+    );
+    assert_eq!(
+        (sizes[1].id, sizes[1].sealed, sizes[1].tombstone),
+        (b, 0, true)
+    );
+}
+
 async fn conflicts(store: &SqlStore) {
     let owner = user_owner();
     let id = ItemId::random();
@@ -715,6 +747,7 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
 async fn run_all(store: &SqlStore) {
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
+    headers_and_sizes_leave_the_sealed_values(store).await;
     conflicts(store).await;
     batches(store).await;
     sequence_has_no_gaps(store).await;

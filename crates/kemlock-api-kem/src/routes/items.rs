@@ -24,6 +24,7 @@ use axum::{Json, Router};
 use kemlock_app::agents::{hash_token, is_runner_access_token};
 use kemlock_app::federation_view::{FederationView, NotKept, Resolution, SharedView, SiblingSet};
 use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
+use kemlock_app::put_batch::MAX_BATCH;
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
 use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError};
@@ -224,6 +225,15 @@ where
     R: SpaceRepo + Clone + 'static,
 {
     let (request, tags) = batch_with_tags(&body)?;
+    // Before anything is read for the writes: what the use cases hold too, but only after the
+    // checks here have looked each named item and owner up.
+    if request.writes.len() > MAX_BATCH {
+        return Err(AppError::Invalid("a batch holds at most 500 writes").into());
+    }
+    let mut named: BTreeSet<ItemId> = BTreeSet::new();
+    if !request.writes.iter().all(|w| named.insert(w.item.id)) {
+        return Err(AppError::Invalid("an item appears twice in the batch").into());
+    }
     let mut writes = Vec::with_capacity(request.writes.len());
     for w in request.writes {
         let collection = w.item.collection();

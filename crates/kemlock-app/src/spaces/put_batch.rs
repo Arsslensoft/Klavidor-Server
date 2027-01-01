@@ -72,7 +72,7 @@ impl<R: SpaceRepo, I: ItemStore, V: EventLog + UserRepo, N: Notifier, C: Clock>
         let ids: Vec<ItemId> = writes.iter().map(|(w, _)| w.id).collect();
         let current: HashMap<ItemId, Item> = self
             .items
-            .get_many(&ids)
+            .headers_of(&ids)
             .await?
             .into_iter()
             .map(|item| (item.id, item))
