@@ -167,12 +167,13 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> AccountErasure for T
 
 /// The most spent login states remembered at once, like the DPoP proof ids.
 const MAX_USED_STATES: usize = 100_000;
-/// How many of the spent login states one account may hold (kept about six minutes each), so that
-/// it takes 400 of them to fill the set: far more password proofs than a person's apps make.
-const USED_STATES_PER_ACCOUNT: usize = MAX_USED_STATES / 400;
+/// How many spent login states of a signed-in caller one account may hold (kept about six minutes
+/// each): far more password proofs than a person's apps make. The set has no cap of its own, so
+/// no group of accounts can fill it for everybody else.
+const USED_STATES_PER_ACCOUNT: usize = 250;
 /// How many finished second-step challenges one account may hold. Each is kept an hour or more, so
 /// this is also the most second steps one account finishes in that time: a person signs in a
-/// handful of times, and it takes well over a thousand accounts to fill the set.
+/// handful of times. That set has no cap of its own either.
 const USED_CHALLENGES_PER_ACCOUNT: usize = 60;
 /// The most spent login states remembered at once from unauthenticated finishes, which anyone can
 /// fill through opaque/start and passkey options: they have a set of their own, so filling it
@@ -598,9 +599,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             dpop,
             limits: Limits::default(),
             live,
-            used_states: TimedSet::new(states_ttl, MAX_USED_STATES),
+            used_states: TimedSet::new(states_ttl, usize::MAX),
             used_states_open: TimedSet::new(states_ttl, MAX_OPEN_USED_STATES),
-            used_challenges: TimedSet::new(states_ttl.max(3660), MAX_USED_STATES),
+            used_challenges: TimedSet::new(states_ttl.max(3660), usize::MAX),
             live_sockets: crate::live::LiveSockets::default(),
             recorded_use: TimedSet::new(USE_GRANULARITY.whole_seconds(), MAX_USED_STATES),
             resent_invitations: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),
@@ -973,12 +974,6 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn it_takes_hundreds_of_accounts_to_fill_the_sets_of_spent_states_and_challenges() {
-        const { assert!(MAX_USED_STATES / USED_STATES_PER_ACCOUNT >= 400) };
-        const { assert!(MAX_USED_STATES / USED_CHALLENGES_PER_ACCOUNT >= 1000) };
-    }
 
     #[test]
     fn it_takes_hundreds_of_sources_to_fill_the_set_of_open_login_states() {
