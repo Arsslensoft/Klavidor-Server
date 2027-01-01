@@ -197,7 +197,7 @@ async function restore(deps: PersistenceDeps, isLate: () => boolean): Promise<vo
       }
       return;
     }
-    session.unlocked();
+    session.unlocked({ restored: true });
   } finally {
     stopWatching();
   }

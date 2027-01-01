@@ -2,7 +2,7 @@
 // that comes back for one of them opens nothing unless the provider asked the person to sign in
 // again (features/auth/SsoReturn.tsx): a session left at the provider is no unlock. The marks are
 // kept beyond the tab, as this browser's trusted copy of the key is, and are not secret.
-const PREFIX = 'kemlock.locked.';
+const PREFIX = 'klavidor.locked.';
 
 /** What stands in where the browser blocks storage: it lasts as long as the page. */
 const held = new Set<string>();

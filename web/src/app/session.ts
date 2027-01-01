@@ -385,9 +385,13 @@ export function createSession(options: SessionOptions = {}) {
       });
       set(next);
     },
-    unlocked(): void {
+    /**
+     * `restored` is a reload taking back the keys the tab held: nobody unlocked anything, so a lock
+     * made in another tab still stands.
+     */
+    unlocked({ restored = false }: { restored?: boolean } = {}): void {
       if (state.status === 'signed-out') return;
-      clearLockMark(state.userId);
+      if (!restored) clearLockMark(state.userId);
       set({ ...state, status: 'unlocked' });
     },
     /**
