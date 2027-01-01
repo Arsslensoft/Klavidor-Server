@@ -111,7 +111,8 @@ struct AgentLimits {
     result_hour: Limiter,
     /// 1 lease-wake/hour per runner (`POST /kem/v1/agents/runner/lease-wake`).
     lease_wake: Limiter,
-    /// 10 token renewals a minute per runner: an honest one renews about every ten minutes.
+    /// 60 token renewals a minute per runner: the released runner renews once for every
+    /// request that found its access token ended, and may have ten of those open.
     refresh: Limiter,
     /// Unauthenticated pairing polling/commits per IP: flat 60/min (no exponential backoff on
     /// honest 1-second pairing polls).
@@ -130,7 +131,7 @@ impl Default for AgentLimits {
             cancel_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
             result_hour: Limiter::new(MAX_RESULTS_PER_HOUR_PER_RUNNER, 3_600),
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
-            refresh: Limiter::new(10, 60),
+            refresh: Limiter::new(60, 60),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
             sas_live: Limiter::new(SAS_SLOTS_PER_SOURCE, SAS_TTL_SECS),

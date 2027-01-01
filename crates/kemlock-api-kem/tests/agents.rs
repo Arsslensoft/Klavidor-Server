@@ -1300,7 +1300,7 @@ async fn one_runner_renews_only_so_often() {
     let rc = RunnerCrypto::generate(0x23);
     let (_, _, mut refresh) =
         pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x23).await;
-    for _ in 0..10 {
+    for _ in 0..60 {
         let renewed = refresh_runner(&runner, &refresh, None).await;
         assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
         refresh = renewed.json()["refreshToken"]
