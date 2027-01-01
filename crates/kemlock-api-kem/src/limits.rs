@@ -102,6 +102,25 @@ pub(crate) async fn check_new_send<S: ItemStore>(
     Ok(())
 }
 
+/// Refuses `vault` new bytes of what is kept beside `owner`'s items (a "Not duplicates" answer, an
+/// agent runner's data) that the limits don't take, or any on a full disk.
+pub(crate) async fn check_new_data<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    owner: Owner,
+    vault: u64,
+) -> Result<(), Problem> {
+    server_has_room(live)?;
+    let limits = live.storage_limits();
+    if limits.is_unlimited() {
+        return Ok(());
+    }
+    match used(store, owner).await? {
+        Some(used) if !limits.takes(&used, vault, 0) => Err(storage_full()),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses a growth of `owner`'s stored items and text Sends that an edit would be refused.
 pub(crate) async fn check_growth<S: ItemStore>(
     store: &S,

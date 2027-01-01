@@ -438,6 +438,37 @@ async fn a_not_duplicates_answer_hides_a_group_until_it_is_taken_back() {
 }
 
 #[tokio::test]
+async fn a_new_answer_is_held_to_the_disk_floor_and_the_storage_limit() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    assert_eq!(sam.matching(true).await.status, StatusCode::OK);
+    let (a, b) = (new_item_id(), new_item_id());
+    sam.create(&a, Some((&[1], 1))).await;
+    sam.create(&b, Some((&[1], 1))).await;
+    let answer = json!({ "owner": sam.owner(), "items": [a, b] });
+
+    rig.app.api.live.set_storage_low(true);
+    let low = sam.post("/kem/v1/duplicates/dismissals", answer.clone()).await;
+    assert_eq!(low.status, StatusCode::INSUFFICIENT_STORAGE);
+    rig.app.api.live.set_storage_low(false);
+
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1),
+        });
+    let full = sam.post("/kem/v1/duplicates/dismissals", answer).await;
+    assert_eq!(full.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        sam.groups().await["groups"].as_array().map(Vec::len),
+        Some(1),
+        "nothing was saved"
+    );
+}
+
+#[tokio::test]
 async fn deleting_the_tags_turns_matching_off() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org").await;

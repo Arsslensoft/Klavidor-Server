@@ -6,12 +6,13 @@ mod space_fakes;
 
 use fakes::{FakeEnv, FakeStore, actor, write};
 use kemlock_app::dedup::{
-    BackfillTags, DedupError, Dismiss, DuplicateReport, GetMatching, ListDuplicates,
-    RotateDedupKey, SetMatching, StoreTags, Undismiss,
+    BackfillTags, DedupError, Dismiss, DismissalStore, DuplicateReport, GetMatching,
+    ListDuplicates, RotateDedupKey, SetMatching, StoreTags, Undismiss,
 };
 use kemlock_app::spaces::CreateCollectionInput;
+use kemlock_domain::dedup::MAX_DISMISSALS_PER_OWNER;
 use kemlock_domain::spaces::{CollectionId, CollectionPermission, SpaceRole};
-use kemlock_domain::{DedupTag, Item, ItemId, Owner, Revision, TagSet, UserId};
+use kemlock_domain::{DedupTag, Dismissal, Item, ItemId, Owner, Revision, TagSet, UserId};
 use space_fakes::{SpaceWorld, Spaces, key_for, name};
 use std::collections::HashMap;
 
@@ -390,6 +391,41 @@ async fn a_not_duplicates_answer_hides_the_group_until_a_new_item_joins() {
     assert_eq!(
         s.undismiss().execute(&actor(sam), answer.id).await,
         Err(DedupError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn the_same_answer_is_kept_once_and_an_owner_keeps_only_so_many() {
+    let s = Scene::new();
+    let sam = s.user("sam@example.org").await;
+    s.turn_on(sam).await;
+    let a = s.put_tagged(sam, 1, &[1]).await;
+    let b = s.put_tagged(sam, 1, &[1]).await;
+    let owner = Owner::User(sam);
+    let first = s
+        .dismiss()
+        .execute(&actor(sam), owner, vec![a.id, b.id])
+        .await
+        .expect("saved");
+    let again = s
+        .dismiss()
+        .execute(&actor(sam), owner, vec![b.id, a.id])
+        .await
+        .expect("saved");
+    assert_eq!(again.id, first.id);
+    assert_eq!(s.store().list(owner).await.expect("listed").len(), 1);
+
+    for _ in 1..MAX_DISMISSALS_PER_OWNER {
+        let other = Dismissal::new(owner, [ItemId::random(), ItemId::random()], sam, first.at)
+            .expect("two items");
+        s.store().add(&other).await.expect("kept");
+    }
+    let c = s.put_tagged(sam, 1, &[1]).await;
+    assert_eq!(
+        s.dismiss()
+            .execute(&actor(sam), owner, vec![a.id, c.id])
+            .await,
+        Err(DedupError::TooManyDismissals)
     );
 }
 

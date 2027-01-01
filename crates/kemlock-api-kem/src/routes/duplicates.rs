@@ -23,7 +23,7 @@
 use crate::dto::{BatchRequest, ItemDto, decode};
 use crate::extract::{Authed, Body, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
-use crate::problem::Problem;
+use crate::problem::{Problem, rate_limited};
 use crate::routes::items::parse_revision;
 use crate::state::{Api, Crypto, Store};
 use axum::extract::rejection::QueryRejection;
@@ -35,7 +35,7 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kemlock_app::dedup::{
-    BackfillTags, DedupError, Dismiss, DismissalStore, DuplicateReport, GetMatching,
+    BackfillTags, DedupError, Dismiss, DismissAnswer, DismissalStore, DuplicateReport, GetMatching,
     ListDuplicates, SetMatching, StoreTags, TagOutcome, TagStore, Undismiss,
 };
 use kemlock_app::ports::{EventLog, ItemStore, TokenSigner};
@@ -61,6 +61,12 @@ impl From<DedupError> for Problem {
                 Problem::new(StatusCode::FORBIDDEN, "forbidden", "This isn't allowed").detail(why)
             }
             DedupError::Invalid(why) => Problem::bad_request(why),
+            DedupError::TooManyDismissals => Problem::new(
+                StatusCode::CONFLICT,
+                "too-many-dismissals",
+                "Too many \"Not duplicates\" answers are saved",
+            )
+            .detail("take some back before saving more"),
             DedupError::MatchingOff => Problem::new(
                 StatusCode::CONFLICT,
                 "server-matching-off",
@@ -589,15 +595,30 @@ where
     let request: DismissRequest = body.json()?;
     let owner = parse_owner(&request.owner)?;
     let items = request.items.into_iter().map(ItemId).collect();
-    let dismissal = Dismiss {
+    let user = caller.actor().user;
+    env.api
+        .limits
+        .dedup_answers
+        .flat(&format!("dedup-answer:{user}"), env.api.now())
+        .map_err(rate_limited)?;
+    let case = Dismiss {
         tags: env.store.clone(),
         dismissals: env.store.clone(),
         items: env.store.clone(),
         spaces: env.spaces.clone(),
         clock: env.api.crypto.clone(),
-    }
-    .execute(&caller.actor(), owner, items)
-    .await?;
+    };
+    // One at a time, so the count and the limits read below still hold when it is stored.
+    let _turn = crate::limits::gate(user).await;
+    let dismissal = match case.prepare(&caller.actor(), owner, items).await? {
+        DismissAnswer::Known(known) => known,
+        DismissAnswer::New(new) => {
+            let bytes = new.items.len() as u64 * 16;
+            crate::limits::check_new_data(&env.store, &env.api.live, new.owner, bytes).await?;
+            case.save(&new).await?;
+            new
+        }
+    };
     Ok((StatusCode::CREATED, Json(DismissalDto::of(&dismissal))))
 }
 
@@ -730,7 +751,13 @@ fn doc_put_settings() {}
     post, path = "/kem/v1/duplicates/dismissals", tag = "duplicates",
     security(("dpop" = [])),
     request_body = DismissRequest,
-    responses((status = 201, description = "The saved answer", body = DismissalDto))
+    responses(
+        (status = 201, description = "The saved answer, or the same one saved before", body = DismissalDto),
+        (status = 409, description = "Server matching is off, or too many answers are saved", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 413, description = "The account's storage is full", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many answers in a minute", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
+    )
 )]
 #[allow(dead_code)]
 fn doc_post_dismissal() {}

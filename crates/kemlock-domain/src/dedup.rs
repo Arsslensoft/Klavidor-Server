@@ -20,6 +20,10 @@ pub const TAG_LEN: usize = 32;
 pub const MAX_TAGS_PER_ITEM: usize = 64;
 /// The most items one "Not duplicates" answer may name.
 pub const MAX_DISMISSED_ITEMS: usize = 500;
+/// The most "Not duplicates" answers an owner keeps.
+pub const MAX_DISMISSALS_PER_OWNER: usize = 5_000;
+/// The most item ids all of an owner's answers name together.
+pub const MAX_DISMISSED_IDS_PER_OWNER: usize = 100_000;
 /// The first dedup key version of an owner.
 pub const FIRST_VERSION: u32 = 1;
 

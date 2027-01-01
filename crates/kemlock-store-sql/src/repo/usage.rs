@@ -1,11 +1,11 @@
 //! What one account keeps, for the storage limits: its own vault, Sends and files, and those of
-//! each space where it is the longest-standing Owner. Sizes are summed by the database; no item,
+//! each space where it is the longest-standing Owner, with the duplicate cleaner's tags and answers. Sizes are summed by the database; no item,
 //! Send or file is read.
 
 use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::space_tables::members;
-use crate::tables::{attachments, items, sends};
+use crate::tables::{attachments, duplicate_dismissals, item_tags, items, sends};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::StorageUse;
 use kemlock_domain::Owner;
@@ -144,6 +144,29 @@ impl SqlStore {
             "size",
         )
         .await?;
+        // What the duplicate cleaner keeps of the same vaults: tags and "Not duplicates" answers.
+        let tags = total(
+            db,
+            item_tags::Entity::find().filter(held_by(
+                item_tags::Column::OwnerType,
+                item_tags::Column::OwnerId,
+                account,
+                &spaces,
+            )),
+            "LENGTH(tag)",
+        )
+        .await?;
+        let answers = total(
+            db,
+            duplicate_dismissals::Entity::find().filter(held_by(
+                duplicate_dismissals::Column::OwnerType,
+                duplicate_dismissals::Column::OwnerId,
+                account,
+                &spaces,
+            )),
+            "LENGTH(item_ids)",
+        )
+        .await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
         let text = total(
             db,
@@ -159,7 +182,10 @@ impl SqlStore {
         .await?;
         let count = mine().count(db).await.store()?;
         Ok(Some(StorageUse {
-            vault_bytes: items.saturating_add(text),
+            vault_bytes: items
+                .saturating_add(text)
+                .saturating_add(tags)
+                .saturating_add(answers),
             file_bytes: files.saturating_add(file_sends),
             sends: count,
             spaces: spaces.len() as u64,

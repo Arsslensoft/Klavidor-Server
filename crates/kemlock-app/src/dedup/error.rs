@@ -17,6 +17,9 @@ pub enum DedupError {
     /// The request breaks a rule; the text says which.
     #[error("{0}")]
     Invalid(&'static str),
+    /// The owner has as many "Not duplicates" answers saved as it may.
+    #[error("too many saved answers")]
+    TooManyDismissals,
     /// Server matching is off for the owner, so there is nothing to upload or group.
     #[error("server matching is off for this owner")]
     MatchingOff,
