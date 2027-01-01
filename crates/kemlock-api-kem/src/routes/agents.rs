@@ -20,7 +20,7 @@ use crate::extract::{
 };
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
-use crate::ratelimit::{Limiter, ip_key};
+use crate::ratelimit::{Limiter, ip_key, ip_key_48};
 use crate::state::{Api, Crypto, RunnerLiveAuth, Store};
 use axum::Json;
 use axum::Router;
@@ -93,6 +93,10 @@ const MAX_PAIR_BODY_BYTES: usize = 128 * 1024;
 const MAX_APPROVERS_BODY_BYTES: usize = 1024 * 1024;
 /// Wait advertised on `TooManyOpenRequests` / `TooManyControls`.
 const OPEN_REQUESTS_RETRY_SECS: u64 = 30;
+/// SAS slots one source may start in the time a slot lives. Every account shares one pool of them
+/// ([`MAX_GLOBAL_SAS_SLOTS`](kemlock_domain::agents::MAX_GLOBAL_SAS_SLOTS)), and starting one
+/// needs no account.
+const SAS_SLOTS_PER_SOURCE: u32 = 10;
 
 // ---- Router state & live-auth adapter ----
 
@@ -110,6 +114,9 @@ struct AgentLimits {
     pair_open: Limiter,
     /// Unauthenticated SAS slot creation per IP: 10/min with doubling backoff.
     sas_start: Limiter,
+    /// SAS slots per IPv4 address or IPv6 /48 in a slot's lifetime, so one source holds few of
+    /// the shared pool.
+    sas_live: Limiter,
 }
 
 impl Default for AgentLimits {
@@ -121,6 +128,7 @@ impl Default for AgentLimits {
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
+            sas_live: Limiter::new(SAS_SLOTS_PER_SOURCE, SAS_TTL_SECS),
         }
     }
 }
@@ -622,9 +630,14 @@ where
 
     async fn from_request_parts(parts: &mut Parts, env: &Env<S, P, K, A>) -> Result<Self, Problem> {
         let ip = peer_and_header(parts, &env.api);
+        let now = env.api.now();
         env.limits
             .sas_start
-            .check(&ip_key(ip), env.api.now())
+            .check(&ip_key(ip), now)
+            .map_err(rate_limited)?;
+        env.limits
+            .sas_live
+            .flat(&ip_key_48(ip), now)
             .map_err(rate_limited)?;
         Ok(SasStartGuarded)
     }

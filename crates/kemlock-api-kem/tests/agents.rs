@@ -1405,6 +1405,33 @@ async fn a_runner_with_a_second_key_must_prove_it() {
 }
 
 #[tokio::test]
+async fn one_source_starts_only_a_few_sas_slots_in_a_slots_lifetime() {
+    let h = AgentHarness::new(true);
+    let runner = h.eddsa_client();
+    let mut answered = Vec::new();
+    for n in 0..11 {
+        // Past the minute's limit of starts, well inside the life of the first slot.
+        if n == 10 {
+            h.app.clock.advance(time::Duration::seconds(61));
+        }
+        let reply = runner
+            .send(
+                "POST",
+                "/kem/v1/agents/pair/sas/start",
+                Req {
+                    no_proof: true,
+                    body: Some(json!({})),
+                    ..Req::default()
+                },
+            )
+            .await;
+        answered.push(reply.status);
+    }
+    assert!(answered[..10].iter().all(|s| *s == StatusCode::CREATED));
+    assert_eq!(answered[10], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn vaudenay_seven_word_sas_pairing_enforces_sequential_commit_reveal() {
     let h = AgentHarness::new(true);
     let phone = h.client();

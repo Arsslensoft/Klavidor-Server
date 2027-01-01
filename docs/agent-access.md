@@ -320,7 +320,7 @@ klavidor-agent://pair/v1?s=<url_encoded_https_server>&i=<b64u(pairing_id)>&h=<b6
 
 Parallel commit-reveal with persistent runner keys is vulnerable to a `2^32` GPU birthday MITM if the server aborts attempt 1 to harvest `runner_pk_hash`. Therefore camera-less pairing MUST use a **sequential Vaudenay SAS** with **300-second total TTL**:
 
-1. Runner opens an unauthenticated session via `POST /kem/v1/agents/pair/sas/start` (rate-limited per IP, returns `sas_id`) or phone initiates first via `POST /kem/v1/agents/pair/sas/commit`:
+1. Runner opens an unauthenticated session via `POST /kem/v1/agents/pair/sas/start` (rate-limited per IP; one IPv4 address or IPv6 /48 starts at most 10 sessions in the 300 s a session lives, since all accounts share one pool of them; returns `sas_id`) or phone initiates first via `POST /kem/v1/agents/pair/sas/commit`:
    - **Step A (Phone commits first):** Phone generates fresh 32 B CSPRNG `r_phone`, constructs `PhonePairInitBody` (with `pairing_id = sas_id`, `runner_pk_hash = zeros(32)`), signs `phone_sig`, and posts `C_phone = SHA-256("klavidor/v1/agent-pair-commit" ‖ lp(PhonePairInitBody) ‖ lp(phone_sig) ‖ r_phone)` to the server.
    - **Step B (Runner reveals after locking `C_phone`):** Runner fetches `C_phone` (server locks `C_phone` immutable!), generates fresh 32 B CSPRNG `r_runner`, builds `RunnerPairCommitBody` (committing `C_phone` in place of `sha256(PhonePairInitBody)`), signs `runner_sig`, and posts `(RunnerPairCommitBody, runner_sig, r_runner)` + DPoP proof.
    - **Step C (Phone opens `C_phone`):** Only after receiving `(RunnerPairCommitBody, runner_sig, r_runner)`, phone reveals `(PhonePairInitBody, phone_sig, r_phone)`. Runner verifies `SHA-256(... ) == C_phone` and `phone_sig`.
