@@ -52,11 +52,12 @@ use kemlock_federation::home::{Policy, VaultFederation};
 use kemlock_federation::insight::{MismatchRecord, PeerSecurityRecord, VaultInfo};
 use kemlock_federation::members::{self, MemberAccount, MemberDevice, SignedOutDevice};
 use kemlock_federation::ports::{Peer, ReplicaStore, VaultRepo};
+use kemlock_federation::siblings;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
@@ -67,6 +68,14 @@ const PROMOTION_SETTING: &str = "setting.federation_promotion";
 /// Set once the stored member records of the kinds added since have been applied.
 const RECORDS_REPLAYED_SETTING: &str = "federation_member_records_replayed";
 const PROMOTION_ENV: &str = "KEMLOCK_FEDERATION_PROMOTION";
+
+/// The most ciphertext of versions beside heads read for one answer, well above what an answer
+/// holds (the sync route lists 2 MiB of them); the first item is read whatever its size.
+const SIBLING_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// The most such versions read for one answer.
+const SIBLING_READ_VERSIONS: usize = 4096;
+/// How many items' versions one query asks for.
+const SIBLING_ITEMS_AT_ONCE: usize = 500;
 
 fn now_secs() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
@@ -253,6 +262,61 @@ fn other_keys_at_one_version(held: &User, account: &MemberAccount) -> bool {
     account.key_version == held.key_version
         && !held.public_bundle.is_empty()
         && account.public_bundle != held.public_bundle
+}
+
+impl SqlStore {
+    /// The items among the versions `which` selects whose versions an answer has use for: the
+    /// account's own vault's first, then each space's, by item, until the budget is spent. Only
+    /// lengths are read, so nothing is loaded that won't be answered with.
+    async fn sibling_sets_to_read(&self, which: Condition) -> Result<Vec<Uuid>, StoreError> {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        let size = match self.reader().get_database_backend() {
+            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
+            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
+        };
+        let rows: Vec<(i16, Uuid, i64)> = item_siblings::Entity::find()
+            .filter(which)
+            .select_only()
+            .column(item_siblings::Column::OwnerType)
+            .column(item_siblings::Column::ItemId)
+            .column_as(Expr::cust(size), "bytes")
+            // A vault of an account sorts before every space, as the answer lists them.
+            .order_by_asc(item_siblings::Column::OwnerType)
+            .order_by_asc(item_siblings::Column::OwnerId)
+            .order_by_asc(item_siblings::Column::ItemId)
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        let mut sets: Vec<(Uuid, usize, u64)> = Vec::new();
+        for (_, item, bytes) in rows {
+            let bytes = u64::try_from(bytes).unwrap_or(0);
+            match sets.last_mut() {
+                Some((last, count, total)) if *last == item => {
+                    *count += 1;
+                    *total = total.saturating_add(bytes);
+                }
+                _ => sets.push((item, 1, bytes)),
+            }
+        }
+        let (mut read, mut versions, mut total) = (Vec::new(), 0usize, 0u64);
+        for (item, count, bytes) in sets {
+            // The answer lists no set of more versions than that.
+            if count > siblings::MAX_SIBLINGS {
+                continue;
+            }
+            if !read.is_empty()
+                && (versions + count > SIBLING_READ_VERSIONS
+                    || total.saturating_add(bytes) > SIBLING_READ_BYTES)
+            {
+                continue;
+            }
+            versions += count;
+            total = total.saturating_add(bytes);
+            read.push(item);
+        }
+        Ok(read)
+    }
 }
 
 /// Whether `member` could edit in `collection` when they made a change at `made_secs`.
@@ -904,17 +968,23 @@ impl FedAdminRepo for SqlStore {
                     .add(item_siblings::Column::OwnerId.eq(owner_id)),
             );
         }
-        item_siblings::Entity::find()
-            .filter(any)
-            .order_by_asc(item_siblings::Column::ItemId)
-            .order_by_asc(item_siblings::Column::Origin)
-            .order_by_asc(item_siblings::Column::Seq)
-            .all(self.reader())
-            .await
-            .store()?
-            .into_iter()
-            .map(item_siblings::Model::into_item)
-            .collect()
+        let items = self.sibling_sets_to_read(any.clone()).await?;
+        let mut versions = Vec::new();
+        for chunk in items.chunks(SIBLING_ITEMS_AT_ONCE) {
+            let rows = item_siblings::Entity::find()
+                .filter(any.clone())
+                .filter(item_siblings::Column::ItemId.is_in(chunk.iter().copied()))
+                .order_by_asc(item_siblings::Column::ItemId)
+                .order_by_asc(item_siblings::Column::Origin)
+                .order_by_asc(item_siblings::Column::Seq)
+                .all(self.reader())
+                .await
+                .store()?;
+            for row in rows {
+                versions.push(row.into_item()?);
+            }
+        }
+        Ok(versions)
     }
 
     async fn items_with_siblings(&self, owner: Owner) -> Result<Vec<ItemId>, StoreError> {
