@@ -207,7 +207,7 @@ impl StorageLimits {
 
     /// Whether `added` more bytes of change log fit. The log of one account may take as much as
     /// the vault limit (the total limit where there is no vault limit); past that a stored item
-    /// can't be written again, though it can still be deleted.
+    /// whose log is not yet full can't be written again, though it can still be deleted.
     pub fn keeps_history(&self, used: &StorageUse, added: u64) -> bool {
         self.vault
             .or(self.total)
