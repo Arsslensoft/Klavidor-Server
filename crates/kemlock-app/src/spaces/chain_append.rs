@@ -10,7 +10,7 @@
 //! commitments cover) and appends all of the request or none of it, deriving the server's own
 //! tables from the chain in the same transaction (S2).
 
-use super::append_gate::{Admission, admit};
+use super::append_gate::Admission;
 use super::chain::{
     AppendOutcome, ChainAppend, ChainHead, ChainUsage, HomeGate, PendingChange, PendingExternal,
     SpaceChainRepo, StoredName, StoredRecord, StoredSeal,
@@ -199,14 +199,16 @@ where
     N: Notifier,
 {
     /// Appends `request`'s records, all or none, and returns the new head. A request is 1 to 16
-    /// records, in order, all signed and sent by `actor`.
+    /// records, in order, all signed and sent by `actor`. `admission` is `actor`'s place
+    /// ([`admit`](super::append_gate::admit)), which a caller takes before it reads any state.
     pub async fn execute(
         &self,
+        admission: &Admission,
         actor: &Actor,
         space: SpaceId,
         request: AppendRequest,
     ) -> Result<ChainHead, AppendError> {
-        self.run(actor, space, request, None).await
+        self.run(admission, actor, space, request, None).await
     }
 
     /// Answers a queued outside change: the request is verified like any append, must record
@@ -215,6 +217,7 @@ where
     /// or Admin answers.
     pub async fn answer(
         &self,
+        admission: &Admission,
         actor: &Actor,
         space: SpaceId,
         pending: Uuid,
@@ -237,11 +240,13 @@ where
             .pending_external_one(space, pending)
             .await?
             .ok_or(AppendError::NotFound)?;
-        self.run(actor, space, request, Some(&queued)).await
+        self.run(admission, actor, space, request, Some(&queued))
+            .await
     }
 
     async fn run(
         &self,
+        admission: &Admission,
         actor: &Actor,
         space: SpaceId,
         request: AppendRequest,
@@ -260,9 +265,6 @@ where
             ));
         }
         let space_bytes = *space.as_bytes();
-        // Before any state is read: a request that waits holds none.
-        let admission = admit(actor.user).await?;
-
         // The verified state at the stored head: a store keeps it, so this applies only the new
         // records and doesn't replay the chain (which one member could make long).
         let (head, before) = match self.spaces.chain_state(space).await? {
@@ -519,7 +521,7 @@ where
         }
 
         let orphaned = self
-            .left_without_editor(&admission, space, Arc::clone(&before), Arc::clone(&state))
+            .left_without_editor(admission, space, Arc::clone(&before), Arc::clone(&state))
             .await?;
         if !orphaned.is_empty() {
             return Err(AppendError::NoEditorLeft(orphaned));

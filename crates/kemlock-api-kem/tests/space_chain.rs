@@ -220,6 +220,30 @@ async fn a_recovery_box_for_another_key_version_is_a_409_with_the_current_one() 
 }
 
 #[tokio::test]
+async fn an_append_that_waits_for_its_turn_reads_no_state() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+
+    // Another append of the account holds its turn.
+    let turn = kemlock_app::spaces::append_gate::admit(sam.id)
+        .await
+        .expect("admitted");
+    let read = rig.spaces.state_reads();
+    let path = uri(space);
+    let mut send = std::pin::pin!(sam.post(&path, request(&[&set_key])));
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut send).await;
+    assert!(waited.is_err(), "the request waits for its turn");
+    assert_eq!(rig.spaces.state_reads(), read);
+
+    drop(turn);
+    let reply = send.await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
 async fn a_create_record_makes_the_space_and_the_chain_serves_it_back() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org", 1).await;

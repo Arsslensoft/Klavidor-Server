@@ -1,7 +1,7 @@
 //! Who may append to a chain now. An append reads a space's whole state and may copy it, so one
 //! runs at a time for an account and a few on the server. It takes its place before it reads any
 //! state, and the place is held by whatever still works on the state, which a request that is given
-//! up doesn't stop.
+//! up doesn't stop. The places are the server's own: one set for the process.
 
 use super::chain_append::AppendError;
 use kemlock_domain::UserId;
@@ -22,7 +22,7 @@ static GATE: LazyLock<AppendGate> =
 
 /// Waits for `account`'s turn and a place on the server. Past a small number of waiters the append
 /// is refused ([`AppendError::Busy`]) instead.
-pub(super) async fn admit(account: UserId) -> Result<Admission, AppendError> {
+pub async fn admit(account: UserId) -> Result<Admission, AppendError> {
     GATE.admit(account).await
 }
 
