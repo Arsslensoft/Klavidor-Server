@@ -16,7 +16,7 @@ use kemlock_domain::spaces::{
     SpaceRole, SpaceState,
 };
 use kemlock_domain::{ItemDraft, ItemId, SpaceId, UserId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -240,6 +240,10 @@ pub struct ChainUsage {
     pub by_member_hour: u64,
     /// Records the member signed in the last day.
     pub by_member_day: u64,
+    /// The entry bytes of the records of the last hour.
+    pub by_member_hour_bytes: u64,
+    /// The entry bytes of the records of the last day.
+    pub by_member_day_bytes: u64,
 }
 
 /// A promotion before the current one, for a chain that hasn't named it in a `fence` yet.
@@ -256,6 +260,9 @@ pub struct EarlierPromotion {
 /// What federation says about this server and a space, when the space is federated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeGate {
+    /// Whether the space is copied to other servers now. One that no longer is keeps a gate only
+    /// for the `fence`s its chain hasn't taken.
+    pub federated: bool,
     /// Whether this server is the space's home. Only the home accepts records.
     pub is_home: bool,
     /// The space's current federation epoch.
@@ -339,11 +346,15 @@ pub trait SpaceChainRepo: Send + Sync {
             let mut usage = ChainUsage::default();
             for row in self.chain_records(space, 0).await? {
                 if row.by == member {
+                    let bytes = u64::try_from(row.entry.len()).unwrap_or(u64::MAX);
                     if row.at >= since_hour {
                         usage.by_member_hour = usage.by_member_hour.saturating_add(1);
+                        usage.by_member_hour_bytes =
+                            usage.by_member_hour_bytes.saturating_add(bytes);
                     }
                     if row.at >= since_day {
                         usage.by_member_day = usage.by_member_day.saturating_add(1);
+                        usage.by_member_day_bytes = usage.by_member_day_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -527,6 +538,19 @@ pub fn replay_records(
     space: SpaceId,
     records: &[StoredRecord],
 ) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    replay_from(space, State::empty(), records)
+}
+
+/// [`replay_records`] from a state already reached: `records` are the ones that follow it, and with
+/// none there is nothing to answer.
+pub fn replay_from(
+    space: SpaceId,
+    mut state: State,
+    records: &[StoredRecord],
+) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
     let Some(last) = records.last() else {
         return Ok(None);
     };
@@ -536,14 +560,35 @@ pub fn replay_records(
         epoch: last.epoch,
     };
     let bytes = *space.as_bytes();
-    let mut state = State::empty();
     for row in records {
         state = state
             .apply_stored(&bytes, &row.signed())
             .map_err(|e| StoreError::Backend(format!("a stored record no longer applies: {e}")))?
             .state;
+        drop_replaced_keys(&mut state);
     }
     Ok(Some((head, Arc::new(state))))
+}
+
+/// Drops what `state` holds of key versions that were replaced. A record is judged by the current
+/// version of each key alone and the server asks about no other, so the state it keeps of a space
+/// doesn't grow with every replacement. The records still say it all.
+pub fn drop_replaced_keys(state: &mut State) {
+    let current: BTreeMap<KeyRef, u32> = state
+        .keys()
+        .into_iter()
+        .filter_map(|key| Some((key, state.key_version(&key)?)))
+        .collect();
+    let kept = |key: &KeyRef, version: &u32| current.get(key) == Some(version);
+    state
+        .seals
+        .retain(|(key, version, _), _| kept(key, version));
+    state
+        .commitments
+        .retain(|(key, version, _), _| kept(key, version));
+    state
+        .key_checks
+        .retain(|(key, version), _| kept(key, version));
 }
 
 /// Refuses a change that a chained space takes only as a record.

@@ -9,7 +9,7 @@ use chain_kit::{Chain, Person, Step};
 use common::memory;
 use kemlock_app::spaces::{
     AppendOutcome, ChainAppend, ChainHead, SpaceChainRepo, SpaceChanges, StoredRecord,
-    chain_confirmed, confirmed_of, replay_state,
+    chain_confirmed, confirmed_of, drop_replaced_keys, replay_state,
 };
 use kemlock_crypto::space_chain::{KeyRef, Record, Role, State};
 use kemlock_domain::{SpaceId, UserId};
@@ -58,6 +58,7 @@ async fn append(
         .apply(&SPACE, &step.record)
         .expect("the record verifies");
     *state = applied.state.clone();
+    drop_replaced_keys(state);
     let record = Record::parse(&step.record.entry).expect("a record");
     let space = SpaceId(Uuid::from_bytes(SPACE));
     let outcome = store
@@ -82,7 +83,7 @@ async fn append(
                 held: Vec::new(),
                 writes: Vec::new(),
                 answers: None,
-                state: keep.then(|| Arc::new(applied.state)),
+                state: keep.then(|| Arc::new(state.clone())),
             },
         )
         .await
@@ -147,4 +148,20 @@ async fn an_append_that_kept_nothing_is_replayed_and_still_equals_the_replay() {
         head = Some(append(&store, &mut state, head, step, i % 3 != 1).await);
         assert_state_is_the_replay(&store, None).await;
     }
+}
+
+#[tokio::test]
+async fn readers_that_find_nothing_kept_share_one_replay() {
+    let store = memory().await;
+    let space = SpaceId(Uuid::from_bytes(SPACE));
+    let mut state = State::empty();
+    let mut head = None;
+    for step in steps() {
+        head = Some(append(&store, &mut state, head, &step, false).await);
+    }
+    let (first, second) = tokio::join!(store.chain_state(space), store.chain_state(space));
+    let (_, first) = first.expect("a state").expect("a chain");
+    let (_, second) = second.expect("a state").expect("a chain");
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(*first, state);
 }

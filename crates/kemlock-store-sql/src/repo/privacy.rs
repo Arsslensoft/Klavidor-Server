@@ -9,6 +9,7 @@ use super::federation::holds_uncovered;
 use super::federation_forget::{keep_copy, own_home, rehome_copy, shared_elsewhere};
 use super::items::lock_meta;
 use super::spaces::finish;
+use super::space_chain::CHAIN_MOVED;
 use crate::column_seal::Columns;
 use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
@@ -61,9 +62,10 @@ use kemlock_app::privacy::{
     TwoFactorInfo,
 };
 use kemlock_app::spaces::{
-    DeletedSpace, HOME_ELSEWHERE, HOME_UNSETTLED, NOT_AN_OWNER, OWNER_REQUIRED, SpaceRemoval,
-    SpaceRepo,
+    ChainHead, DeletedSpace, HOME_ELSEWHERE, HOME_UNSETTLED, NOT_AN_OWNER, OWNER_REQUIRED,
+    SpaceChainRepo, SpaceRemoval, SpaceRepo,
 };
+use kemlock_crypto::space_chain::State;
 use kemlock_domain::privacy::{Retention, SignInEntry, StoredEvent, stored_ip};
 use kemlock_domain::spaces::{Member, MemberState, SpaceRole};
 use kemlock_domain::{BlobId, Device, Item, Owner, ServerId, SpaceId, User, UserId, VersionVector};
@@ -78,6 +80,7 @@ use sea_orm::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use time::OffsetDateTime;
 
 /// How long past its link's expiry a held signup is kept before the retention job erases it.
@@ -1758,9 +1761,23 @@ impl SpaceRemoval for SqlStore {
         space: SpaceId,
         as_owner: Option<UserId>,
     ) -> Result<DeletedSpace, StoreError> {
-        let txn = self.writer().begin().await.store()?;
-        let outcome = self.remove_space_in(&txn, space, as_owner).await;
-        finish(txn, outcome, "a failed space deletion").await
+        let mut again = 0;
+        loop {
+            // The chain is read before the transaction: replaying it inside one would hold every
+            // other write for as long.
+            let chain = match as_owner {
+                Some(_) => SpaceChainRepo::chain_state(self, space).await?,
+                None => None,
+            };
+            let txn = self.writer().begin().await.store()?;
+            let outcome = self
+                .remove_space_in(&txn, space, as_owner, chain.as_ref())
+                .await;
+            match finish(txn, outcome, "a failed space deletion").await {
+                Err(StoreError::Backend(why)) if why == CHAIN_MOVED && again < 3 => again += 1,
+                done => return done,
+            }
+        }
     }
 }
 
@@ -1771,6 +1788,7 @@ impl SqlStore {
         txn: &DatabaseTransaction,
         space: SpaceId,
         as_owner: Option<UserId>,
+        chain: Option<&(ChainHead, Arc<State>)>,
     ) -> Result<DeletedSpace, StoreError> {
         // Always first, before any space row: every other write takes the two in this order.
         lock_meta(txn).await?;
@@ -1795,7 +1813,7 @@ impl SqlStore {
                     && m.role == SpaceRole::Owner.as_str()
                     && m.state == MemberState::Confirmed.as_str()
             });
-            let chain_says = self.chain_confirmed_in(txn, space).await?;
+            let chain_says = self.chain_confirmed_in(txn, space, chain).await?;
             if !row_says || chain_says.is_some_and(|confirmed| !confirmed.contains(&user)) {
                 return Err(StoreError::Backend(NOT_AN_OWNER.to_owned()));
             }

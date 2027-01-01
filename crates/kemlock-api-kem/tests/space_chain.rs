@@ -220,6 +220,30 @@ async fn a_recovery_box_for_another_key_version_is_a_409_with_the_current_one() 
 }
 
 #[tokio::test]
+async fn an_append_that_waits_for_its_turn_reads_no_state() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+
+    // Another append of the account holds its turn.
+    let turn = kemlock_app::spaces::append_gate::admit(sam.id)
+        .await
+        .expect("admitted");
+    let read = rig.spaces.state_reads();
+    let path = uri(space);
+    let mut send = std::pin::pin!(sam.post(&path, request(&[&set_key])));
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut send).await;
+    assert!(waited.is_err(), "the request waits for its turn");
+    assert_eq!(rig.spaces.state_reads(), read);
+
+    drop(turn);
+    let reply = send.await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
 async fn a_create_record_makes_the_space_and_the_chain_serves_it_back() {
     let rig = Rig::new();
     let sam = rig.person("sam@example.org", 1).await;
@@ -1311,6 +1335,196 @@ async fn a_key_replacement_cannot_hold_an_item_of_a_collection_it_does_not_rotat
     assert_eq!(ok.status, StatusCode::CREATED, "{:?}", ok.json());
 }
 
+#[tokio::test]
+async fn only_a_member_with_edit_replaces_the_key_of_a_collection_that_holds_items() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    // Ana is an Admin, who holds the collection's key and may only view it.
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Admin);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    ana.accept(space).await;
+    let confirm = chain.confirm(&sam.person, &ana.person);
+    let space_key = chain.seal_space_key(&sam.person, &ana.person);
+    let grant = chain.record(
+        &sam.person,
+        Body::Grant {
+            collection: *collection.as_bytes(),
+            grantee: Grantee::User(ana.person.id),
+            permission: CollectionPerm::View,
+        },
+    );
+    let key = chain.seal_collection_key(&sam.person, *collection.as_bytes(), &ana.person);
+    let reply = sam
+        .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    let item = sam.put_item(space, collection, 1).await;
+    assert_eq!(item.status, StatusCode::CREATED, "{:?}", item.json());
+    let id = item.json()["id"].clone();
+
+    let head = chain.head;
+    let keys = chain.rotate_collection(
+        &ana.person,
+        *collection.as_bytes(),
+        2,
+        &[&sam.person, &ana.person],
+    );
+    // Naming every item held changes nothing: it is still a replacement by someone who can't
+    // write them again.
+    for held in [json!([]), json!([id])] {
+        let mut body = request(&[&keys]);
+        body["held"] = held;
+        let refused = ana.post(&uri(space), body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            refused.json()
+        );
+        assert_eq!(refused.json()["reason"], "not allowed");
+    }
+
+    // Sam, who may edit it, replaces the same key.
+    chain.head = head;
+    let keys = chain.rotate_collection(
+        &sam.person,
+        *collection.as_bytes(),
+        2,
+        &[&sam.person, &ana.person],
+    );
+    let reply = sam.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    // The state handed over to be kept holds no replaced version.
+    let kept = rig.spaces.appended_state().expect("a state");
+    assert!(
+        kept.seals
+            .keys()
+            .all(|(key, version, _)| kept.key_version(key) == Some(*version))
+    );
+}
+
+#[tokio::test]
+async fn a_marked_key_with_no_editor_left_is_still_replaced() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let lee = rig.person("lee@example.org", 3).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    let id = *collection.as_bytes();
+    // Ana, an Admin, and Lee may only view it.
+    for (who, role) in [(&ana, Role::Admin), (&lee, Role::Member)] {
+        let invite = chain.invite(&sam.person, who.person.id, role);
+        let reply = sam.post(&uri(space), request(&[&invite])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        who.accept(space).await;
+        let confirm = chain.confirm(&sam.person, &who.person);
+        let space_key = chain.seal_space_key(&sam.person, &who.person);
+        let grant = chain.record(
+            &sam.person,
+            Body::Grant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                permission: CollectionPerm::View,
+            },
+        );
+        let key = chain.seal_collection_key(&sam.person, id, &who.person);
+        let reply = sam
+            .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+    made_item(&sam, space, collection).await;
+
+    // Lee's access ends, which marks the key; then Sam, the only editor, gives up theirs.
+    for who in [&lee, &sam] {
+        let ungrant = chain.record(
+            &sam.person,
+            Body::Ungrant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                replace: vec![KeyRef::Collection(id)],
+            },
+        );
+        let reply = sam.post(&uri(space), request(&[&ungrant])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+
+    let keys = chain.rotate_collection(&ana.person, id, 2, &[&ana.person]);
+    let reply = ana.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn a_viewer_does_not_replace_a_marked_key_while_an_admin_is_entitled() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let lee = rig.person("lee@example.org", 3).await;
+    let pat = rig.person("pat@example.org", 4).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    let id = *collection.as_bytes();
+    // Pat may edit. Ana, an Admin, and Lee may only view.
+    for (who, role, permission) in [
+        (&pat, Role::Member, CollectionPerm::Edit),
+        (&ana, Role::Admin, CollectionPerm::View),
+        (&lee, Role::Member, CollectionPerm::View),
+    ] {
+        let invite = chain.invite(&sam.person, who.person.id, role);
+        let reply = sam.post(&uri(space), request(&[&invite])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        who.accept(space).await;
+        let confirm = chain.confirm(&sam.person, &who.person);
+        let space_key = chain.seal_space_key(&sam.person, &who.person);
+        let grant = chain.record(
+            &sam.person,
+            Body::Grant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                permission,
+            },
+        );
+        let key = chain.seal_collection_key(&sam.person, id, &who.person);
+        let reply = sam
+            .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+    made_item(&sam, space, collection).await;
+
+    // Pat's access ends, which marks the key; then Sam, the last editor, gives up theirs.
+    for who in [&pat, &sam] {
+        let ungrant = chain.record(
+            &sam.person,
+            Body::Ungrant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                replace: vec![KeyRef::Collection(id)],
+            },
+        );
+        let reply = sam.post(&uri(space), request(&[&ungrant])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+
+    let head = chain.head;
+    let keys = chain.rotate_collection(&lee.person, id, 2, &[&ana.person, &lee.person]);
+    let refused = lee.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.json()["reason"], "not allowed");
+
+    chain.head = head;
+    let keys = chain.rotate_collection(&ana.person, id, 2, &[&ana.person, &lee.person]);
+    let reply = ana.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
 // ---- a key replacement carries its re-written items ----
 
 /// The body of a re-written item, as the key-replacement route takes it.
@@ -1933,6 +2147,7 @@ async fn an_account_past_its_record_quota_is_told_to_wait() {
     rig.spaces.set_usage(ChainUsage {
         by_member_hour: 0,
         by_member_day: 4_096,
+        ..ChainUsage::default()
     });
     let reply = sam.post(&uri(space), request(&[&invite])).await;
     assert_eq!(
@@ -1951,8 +2166,37 @@ async fn an_account_past_its_record_quota_is_told_to_wait() {
     rig.spaces.set_usage(ChainUsage {
         by_member_hour: 1_024,
         by_member_day: 0,
+        ..ChainUsage::default()
     });
     let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn a_record_turns_require_sso_on_only_where_sso_is_set_up() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let policies = Policies {
+        require_sso: true,
+        ..Policies::default()
+    };
+    let turn_on = chain.record(&sam.person, Body::Policies { policies });
+
+    let refused = sam.post(&uri(space), request(&[&turn_on])).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
+    assert!(problem_type(&refused).ends_with("sso-not-set-up"));
+    assert_eq!(
+        sam.get(&uri(space)).await.json().as_array().map(Vec::len),
+        Some(1)
+    );
+
+    rig.app.store.set_sso(kemlock_app::sso::SsoSettings::new(
+        "https://idp.test",
+        "kemlock",
+        time::OffsetDateTime::UNIX_EPOCH,
+    ));
+    let reply = sam.post(&uri(space), request(&[&turn_on])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }
 

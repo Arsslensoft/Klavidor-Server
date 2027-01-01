@@ -50,7 +50,7 @@ pub use model::{
     SpaceRole, SsoIdentity, SsoSession, SsoSettings, VerifiedDomain,
 };
 pub use open::SsoOpen;
-pub use policy::{RequireSso, SignInMethod, blocking_space};
+pub use policy::{RequireSso, SignInMethod, blocking_space, ensure_sso_set_up};
 pub use ports::{
     GroupSync, MembershipFacts, NoSpaces, OidcProvider, SpaceMembership, SsoIdentityRepo, SsoRepos,
     SsoSettingsRepo, TxtLookup, VerifiedDomainRepo,

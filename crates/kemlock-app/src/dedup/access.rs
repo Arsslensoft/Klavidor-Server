@@ -57,9 +57,10 @@ pub(crate) async fn visible<R: SpaceRepo>(
     items: &[ItemId],
 ) -> Result<BTreeSet<ItemId>, DedupError> {
     let placed = spaces.item_collections(items).await?;
+    let rights = state.access_of(actor);
     Ok(placed
         .into_iter()
-        .filter(|(_, collection)| state.access(actor, *collection).is_some())
+        .filter(|(_, collection)| rights.contains_key(collection))
         .map(|(item, _)| item)
         .collect())
 }

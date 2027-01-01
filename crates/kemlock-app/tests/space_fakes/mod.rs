@@ -17,7 +17,9 @@ use kemlock_app::spaces::{
     PutSpaceItem, RecoveryBox, ReplaceKeys, ResealKeys, RevokeGrant, SPACE_CHANGED,
     SealedCollectionKey, SealedSpaceKey, SpaceChainRepo, SpaceChanges, SpaceFacts, SpaceItemInfo,
     SpaceRecoveryRepo, SpaceRemoval, SpaceRepo, SpacesError, StoredRecord, StoredSeal, SyncOwners,
+    replay_state,
 };
+use kemlock_crypto::space_chain::State;
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee,
     Group, GroupId, KeyCopy, Member, MemberState, SEALED_KEY_LEN, Space, SpaceError, SpaceRole,
@@ -50,6 +52,10 @@ struct Inner {
     manifest_counters: BTreeMap<SpaceId, u64>,
     /// What `chain_usage` answers, when a test sets it, in place of counting the chain.
     usage: Option<kemlock_app::spaces::ChainUsage>,
+    /// How often the state of a chain was asked for.
+    state_reads: usize,
+    /// The state the last append handed over to be kept.
+    appended: Option<std::sync::Arc<State>>,
     /// The files of a space's items, as a test says: what deleting the space leaves to delete.
     blobs: BTreeMap<SpaceId, Vec<BlobId>>,
 }
@@ -197,6 +203,16 @@ impl<I> FakeSpaces<I> {
     /// Makes `chain_usage` answer `usage`, whoever asks: a chain too long to build in a test.
     pub(crate) fn set_usage(&self, usage: kemlock_app::spaces::ChainUsage) {
         self.lock().usage = Some(usage);
+    }
+
+    /// How often the state of a chain was asked for.
+    pub(crate) fn state_reads(&self) -> usize {
+        self.lock().state_reads
+    }
+
+    /// The state the last append handed over to be kept.
+    pub(crate) fn appended_state(&self) -> Option<std::sync::Arc<State>> {
+        self.lock().appended.clone()
     }
 
     /// Says which files `space`'s items hold.
@@ -1039,6 +1055,14 @@ impl SpaceWorld {
 }
 
 impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
+    async fn chain_state(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<(ChainHead, std::sync::Arc<State>)>, StoreError> {
+        self.lock().state_reads += 1;
+        replay_state(self, space).await
+    }
+
     async fn chain_usage(
         &self,
         space: SpaceId,
@@ -1058,8 +1082,11 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .flatten()
             .filter(|r| r.by == member)
         {
+            let bytes = u64::try_from(r.entry.len()).expect("a record's length");
             usage.by_member_hour += u64::from(r.at >= since_hour);
             usage.by_member_day += u64::from(r.at >= since_day);
+            usage.by_member_hour_bytes += if r.at >= since_hour { bytes } else { 0 };
+            usage.by_member_day_bytes += if r.at >= since_day { bytes } else { 0 };
         }
         Ok(usage)
     }
@@ -1105,6 +1132,7 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
         space: SpaceId,
         append: ChainAppend,
     ) -> Result<AppendOutcome, StoreError> {
+        self.lock().appended.clone_from(&append.state);
         // The lock is let go before the item store is awaited.
         let (last, drafts, collections) = {
             let mut g = self.lock();

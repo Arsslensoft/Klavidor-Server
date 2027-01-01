@@ -1550,7 +1550,7 @@ async fn a_moved_spaces_gate_lists_the_promotions_it_kept() {
         .await
         .expect("read")
         .expect("federated");
-    assert!(gate.is_home);
+    assert!(gate.federated && gate.is_home);
     assert_eq!(gate.epoch, 3);
     assert_eq!(gate.promotion, Some(kemlock_crypto::hash::sha256(&back)));
     assert_eq!(
@@ -1561,6 +1561,18 @@ async fn a_moved_spaces_gate_lists_the_promotions_it_kept() {
             promotion: kemlock_crypto::hash::sha256(&there),
         }]
     );
+
+    // Copying stops: the promotions stay, for a chain that hasn't taken its `fence`s.
+    settings.policy = kemlock_federation::home::Policy::Local;
+    settings.replicas = Vec::new();
+    store.put_vault(&settings).await.expect("put");
+    let kept = store
+        .chain_home_gate(space)
+        .await
+        .expect("read")
+        .expect("promoted once");
+    assert!(!kept.federated);
+    assert_eq!((kept.epoch, kept.earlier.len()), (3, 1));
 }
 
 #[tokio::test]

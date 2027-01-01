@@ -24,6 +24,9 @@ pub enum PoliciesError {
     /// The person is in a space that allows them in no other.
     #[error("a space the account belongs to allows its members in no other space")]
     OtherSpaceSingle,
+    /// "Require SSO" was to be turned on where single sign-on isn't set up.
+    #[error("single sign-on isn't set up")]
+    SsoNotSetUp,
     /// The database failed; the message is for logs only.
     #[error("store failure: {0}")]
     Store(String),

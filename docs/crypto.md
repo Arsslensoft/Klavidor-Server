@@ -3099,7 +3099,8 @@ Why the less obvious rows:
 - An Admin can't lower, take away or widen an Owner's grant, even through a group (rule 1).
 - Whoever makes a new key version learns the key, so a `keys` record for a collection is signed only
   by a member entitled to it. A plain member entitled to a marked collection may replace its key, so
-  a collection no Owner or Admin can open never stays paused for good.
+  a collection no Owner or Admin can open never stays paused for good. While the collection holds
+  items and someone has edit on it, the server takes it only from a member with edit (A18).
 - A `seal` shares a key only with members the chain already entitles, so a holder can fulfil an
   entitlement but never make one.
 
@@ -3447,7 +3448,10 @@ The server refuses a record unless all of these hold:
   one takes only the `fence` for its own epoch plus one, whose `promotion` is the hash of the
   promotion record of that epoch and whose `home` is that record's new home (for the current epoch,
   the server itself). When the chain reaches the federation epoch, the home takes records of it. A
-  space that moved twice with no `fence` between therefore takes two, in order.
+  space that moved twice with no `fence` between therefore takes two, in order. A `fence` is taken
+  for a promotion only: a space no server was promoted for takes none, and one that stopped being
+  copied after a promotion takes only the `fence`s still due. Where no server was ever promoted and
+  the chain is nevertheless ahead, its records are taken.
 - A5. `by` is the authenticated account, for every record of the request.
 - A6. `at` is within 10 minutes of the server's clock. Clients don't check it.
 - A7. The record passes every rule of its kind, "Removal and replacement", "Limits" and
@@ -3484,6 +3488,28 @@ The server refuses a record unless all of these hold:
   refused whole (`429` `space-chain-quota`). Owners and Admins are not asked for the hour, because
   they do the bulk work (invites, confirms, seals) and are who removes a member who sends too many.
   The day is asked of everyone, so a stolen Owner or Admin key can't fill a chain either.
+  The record bytes are counted the same way: an account that is no Owner or Admin signs at most
+  4 MiB of them in an hour and 8 MiB in a day, and an Owner or an Admin at most 32 MiB in a day.
+- A15. The records don't add grants past what the server takes: at most 100,000 in a space, and at
+  most 10,000,000 members reached, where each grant to a member counts one and each grant to a group
+  counts the group's members (`422`, **invalid**). It is asked only of a record that adds to either,
+  so a space past them can still be changed and cut back. Only the server applies it.
+- A16. The server applies one request of an account at a time, and a few requests at once; the others
+  wait for their turn, and past a few that wait the server refuses (`429` `rate-limited`). A request
+  reads the chain only once it has its turn.
+- A17. A `create` or `policies` record turns `requireSso` on only where single sign-on is set up and
+  enabled on the server (`409` `sso-not-set-up`), as the policies route of a space without a chain
+  does: the policy closes the password to the members.
+- A18. While a confirmed member has edit on a collection that holds a live item, a `keys` record that
+  replaces its key is signed by such a member (`422`, **not allowed**), whether the key is marked or
+  not: what stays under the old version opens no more, and only they can write it again. The chain
+  alone lets any member entitled to a marked key replace it. With no editor left and live items, the
+  server takes that record from an Owner or an Admin, and from another member only when no Owner or
+  Admin is entitled to the key.
+- A19. A bundle a `create`, `confirm` or `rekey` carries has a `kx1` key that can be sealed to: a
+  trial encapsulation refuses an invalid ML-KEM key and a low-order X25519 half (`422`, **bad
+  bundle**). The server asks the same of a bundle when an account registers, enrols or rotates its
+  keys. The chain's own rules don't, so a chain stored before this verifies as before.
 
 **Items**
 

@@ -39,6 +39,7 @@ use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use kemlock_app::authenticate::Actor;
 use kemlock_app::ports::TokenSigner;
+use kemlock_app::spaces::append_gate;
 use kemlock_app::spaces::{
     AppendChain, AppendError, AppendRequest, ChainHead, ChainReadError, GetChain, GetChainSeals,
     NameIn, PendingChange, PendingChanges, PendingExternal, SealIn, SpaceChainRepo, SpaceRepo,
@@ -487,6 +488,7 @@ impl From<AppendError> for Problem {
             ),
             AppendError::Invalid(why) => bad(why),
             AppendError::JoinRefused(refusal) => Problem::from(refusal),
+            AppendError::Busy => crate::problem::rate_limited(5),
             AppendError::Quota(why) => Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "space-chain-quota",
@@ -655,28 +657,31 @@ where
     if request.writes.is_empty() {
         return Ok(());
     }
-    let Some((_, state)) = env
-        .spaces
-        .chain_state(space)
-        .await
-        .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
-    else {
-        return Err(Problem::not_found());
-    };
-    let me = *actor.as_bytes();
-    if state.confirmed(&me).is_none() {
-        return Err(Problem::not_found());
-    }
-    for (collection, _) in &request.writes {
-        if !state
-            .access(&me, collection.0.as_bytes())
-            .is_some_and(|rights| rights.edit)
-        {
-            return Err(refused(
-                Reason::NotAllowed,
-                None,
-                "only a member with edit on a collection re-writes its items".to_owned(),
-            ));
+    // The state is let go before the signatures are checked, which may wait for a place.
+    {
+        let Some((_, state)) = env
+            .spaces
+            .chain_state(space)
+            .await
+            .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
+        else {
+            return Err(Problem::not_found());
+        };
+        let me = *actor.as_bytes();
+        if state.confirmed(&me).is_none() {
+            return Err(Problem::not_found());
+        }
+        for (collection, _) in &request.writes {
+            if !state
+                .access(&me, collection.0.as_bytes())
+                .is_some_and(|rights| rights.edit)
+            {
+                return Err(refused(
+                    Reason::NotAllowed,
+                    None,
+                    "only a member with edit on a collection re-writes its items".to_owned(),
+                ));
+            }
         }
     }
     // The writes go to the blocking task and come back, so none is copied.
@@ -704,6 +709,9 @@ where
     R: SpaceRepo + SpaceChainRepo + Clone + 'static,
 {
     let mut request = read_request(body)?;
+    // The caller's place among the appends, taken before any state is read: a request that waits
+    // holds none.
+    let admission = append_gate::admit(actor.user).await?;
     check_rewrites(env, actor.user, space, &mut request).await?;
     let resealed: Vec<_> = request
         .writes
@@ -721,12 +729,12 @@ where
     // For a large body: the marked collection keys the caller may replace now, to tell afterwards
     // whether the request replaced one.
     let mut may_replace = BTreeSet::new();
-    let before = env.spaces.chain_state(space).await;
     let mut people = BTreeSet::new();
-    if let Ok(Some((_, state))) = &before {
+    // The state is let go at the end of the block: the append reads and copies its own.
+    if let Ok(Some((_, state))) = env.spaces.chain_state(space).await {
         people.extend(state.members.keys().copied());
         if body.large.is_some() {
-            may_replace = replaceable_marked(state, actor.user.as_bytes());
+            may_replace = replaceable_marked(&state, actor.user.as_bytes());
         }
     }
     let rotates = request
@@ -761,8 +769,12 @@ where
         crate::limits::check_new_space(&env.api.store, &env.api.live, actor.user).await?;
     }
     let head = match pending {
-        None => append.execute(actor, space, request).await?,
-        Some(pending) => append.answer(actor, space, pending, request).await?,
+        None => append.execute(&admission, actor, space, request).await?,
+        Some(pending) => {
+            append
+                .answer(&admission, actor, space, pending, request)
+                .await?
+        }
     };
     *replaced = rotates;
     // Who is in the space, what each may open and its keys may be other than before: everyone in it
@@ -770,6 +782,8 @@ where
     if let Ok(Some((_, state))) = env.spaces.chain_state(space).await {
         people.extend(state.members.keys().copied());
     }
+    // Before the mail, which may take long and needs no place.
+    drop(admission);
     for person in people {
         env.api
             .hub
