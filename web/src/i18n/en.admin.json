@@ -198,6 +198,7 @@
   "admin.events.action.sendUpdate": "Edited a Send",
   "admin.events.action.sendUpload": "Added a file to a Send",
   "admin.events.action.spaceSsoInvite": "Invited someone to a space through an SSO group",
+  "admin.events.action.spaceLookup": "Checked whether an email has an account",
   "admin.events.action.spaceAccept": "Joined a space",
   "admin.events.action.spaceConfirm": "Confirmed a space member",
   "admin.events.action.spaceRole": "Changed a space member's role",

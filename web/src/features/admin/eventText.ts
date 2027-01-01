@@ -70,6 +70,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`space.delete`]: 'admin.events.action.spaceDelete',
   [`space.member.invite`]: 'admin.events.action.spaceInvite',
   [`space.member.sso-invite`]: 'admin.events.action.spaceSsoInvite',
+  [`space.member.lookup`]: 'admin.events.action.spaceLookup',
   [`space.member.accept`]: 'admin.events.action.spaceAccept',
   [`space.member.confirm`]: 'admin.events.action.spaceConfirm',
   [`space.member.role`]: 'admin.events.action.spaceRole',

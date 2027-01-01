@@ -1202,6 +1202,8 @@ where
     let found = LookupAccount {
         spaces: env.spaces.clone(),
         users: env.api.store.clone(),
+        events: env.api.store.clone(),
+        clock: env.api.crypto.clone(),
     }
     .execute(&actor, space_id(&id)?, &query.email)
     .await?

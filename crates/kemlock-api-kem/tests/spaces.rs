@@ -1989,6 +1989,14 @@ async fn looking_up_an_unknown_email_is_404_no_account() {
     let unknown = sam.get(&lookup_uri(space, "nobody@example.org")).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.problem(), "no-account");
+    // It is in the event log, without the address asked about.
+    let events = rig.app.store.events();
+    let looked = events
+        .iter()
+        .find(|e| e.action == "space.member.lookup")
+        .expect("the lookup is recorded");
+    assert_eq!(looked.actor, Some(sam.id));
+    assert_eq!(looked.target, Some(space.to_string()));
     let not_an_email = sam.get(&lookup_uri(space, "nope")).await;
     assert_eq!(not_an_email.status, StatusCode::BAD_REQUEST);
     let missing = sam.get(&format!("/kem/v1/spaces/{space}/lookup")).await;
