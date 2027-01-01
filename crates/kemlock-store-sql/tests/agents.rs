@@ -6,18 +6,18 @@ mod common;
 
 use common::{external, memory, unique_email, user};
 use kemlock_app::agents::{AgentError, AgentRepo, ReleaseFetchOutcome};
-use kemlock_app::ports::UserRepo;
+use kemlock_app::ports::{ItemStore, UserRepo};
 use kemlock_app::rotation::{Install, InstallRequest, RotationStore};
 use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverKeyBox,
     CONTROL_BOX_LEN, KEY_BOX_LEN, MAX_APPROVER_UPDATES_PER_RUNNER, MAX_NOTICES_PER_RUNNER,
-    MAX_OPEN_REQUESTS_PER_RUNNER,
+    MAX_OPEN_REQUESTS_PER_RUNNER, MAX_RUNNERS_PER_USER,
     NOTICE_BODY_CT_LEN, PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_BOX_LEN,
     REQUEST_BODY_CT_LEN, RunnerApproverUpdate, RunnerControlItem, RunnerManifest, SasPairingSlot,
     StagedRunnerTokens,
 };
 use kemlock_domain::{
-    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, User, UserId,
+    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, Owner, RunnerId, User, UserId,
 };
 use kemlock_store_sql::SqlStore;
 use time::{Duration, OffsetDateTime, macros::datetime};
@@ -1831,8 +1831,49 @@ async fn a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store: &S
         inbox.approver_updates.len(),
         MAX_APPROVER_UPDATES_PER_RUNNER
     );
+    // What waits counts toward the account's storage.
+    let used = store
+        .storage_of(Owner::User(u.id))
+        .await
+        .expect("counted")
+        .expect("use");
+    assert_eq!(used.vault_bytes, most * 128);
     assert!(store.ack_approver_update(slot.1, 2).await.expect("ack"));
     update(most + 2).await.expect("room again");
+}
+
+async fn an_account_pairs_only_so_many_runners(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let bindings = [make_approver(u.id, approver, DeviceId::random())];
+    let state = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state, &bindings)
+        .await
+        .expect("enable");
+    let most = u8::try_from(MAX_RUNNERS_PER_USER).expect("small");
+    let mut first = None;
+    for seed in 0xB0..0xB0 + most {
+        let slot = committed_slot(store, u.id, approver, seed).await;
+        activate(store, u.id, slot, &state.approver_set_signed, seed)
+            .await
+            .expect("room for it");
+        first.get_or_insert(slot.1);
+    }
+    let seed = 0xB0 + most;
+    let slot = committed_slot(store, u.id, approver, seed).await;
+    assert_eq!(
+        activate(store, u.id, slot, &state.approver_set_signed, seed).await,
+        Err(AgentError::TooManyRunners)
+    );
+    // A revoked runner gives its place back.
+    store
+        .revoke_runner(u.id, first.expect("paired"), T0)
+        .await
+        .expect("revoke");
+    activate(store, u.id, slot, &state.approver_set_signed, seed)
+        .await
+        .expect("room again");
 }
 
 async fn run_all(store: &SqlStore) {
@@ -1843,6 +1884,7 @@ async fn run_all(store: &SqlStore) {
     activation_needs_the_opening_approver_set_and_every_runner_its_box(store).await;
     old_controls_spent_tokens_and_delivered_requests(store).await;
     a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store).await;
+    an_account_pairs_only_so_many_runners(store).await;
 }
 
 #[tokio::test]

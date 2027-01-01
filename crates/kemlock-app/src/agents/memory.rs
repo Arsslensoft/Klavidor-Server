@@ -6,7 +6,7 @@ use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
     CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
     MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
-    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT, MAX_RUNNERS_PER_USER,
     MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
     PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS,
     RunnerApproverUpdate, RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot,
@@ -84,6 +84,19 @@ fn require_approver_set(
             "agent access or its approver set changed since pairing started",
         )),
     }
+}
+
+/// Refuses a runner past [`MAX_RUNNERS_PER_USER`].
+fn require_runner_room(inner: &Inner, user: UserId) -> Result<(), AgentError> {
+    let paired = inner
+        .runners
+        .values()
+        .filter(|r| r.user == user && !r.revoked)
+        .count();
+    if paired >= MAX_RUNNERS_PER_USER {
+        return Err(AgentError::TooManyRunners);
+    }
+    Ok(())
 }
 
 fn purge_runner_state(inner: &mut Inner, runner_id: RunnerId) {
@@ -388,6 +401,7 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
         require_approver_set(&inner, user, approver_set_signed)?;
+        require_runner_room(&inner, user)?;
         inner.pairing_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(
@@ -586,6 +600,7 @@ impl AgentRepo for MemoryAgentRepo {
     ) -> Result<(), AgentError> {
         let mut inner = self.lock();
         require_approver_set(&inner, user, approver_set_signed)?;
+        require_runner_room(&inner, user)?;
         inner.sas_slots.retain(|_, s| s.expires_at > now);
         if inner.runners.contains_key(&runner.runner_id) {
             return Err(AgentError::Conflict(

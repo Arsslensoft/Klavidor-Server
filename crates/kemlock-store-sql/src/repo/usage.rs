@@ -1,9 +1,11 @@
 //! What one account keeps, for the storage limits: its own vault, Sends and files, and those of
-//! each space where it is the longest-standing Owner, with the duplicate cleaner's tags and answers. Sizes are summed by the database; no item,
+//! each space where it is the longest-standing Owner, with the duplicate cleaner's tags and answers
+//! and what Agent Access holds for it. Sizes are summed by the database; no item,
 //! Send or file is read.
 
 use crate::error::StoreResult;
 use crate::store::SqlStore;
+use crate::tables::agents::{approver_boxes, controls, manifests, notices, requests};
 use crate::tables::space_tables::members;
 use crate::tables::{attachments, duplicate_dismissals, item_tags, items, sends};
 use kemlock_app::ports::StoreError;
@@ -101,6 +103,44 @@ fn held_by<C: ColumnTrait>(kind: C, id: C, account: Uuid, spaces: &[Uuid]) -> Co
         )
 }
 
+/// What Agent Access keeps for `account`: requests, notices, controls, approver sets and
+/// capability manifests.
+async fn agent_bytes(db: &DatabaseConnection, account: Uuid) -> Result<u64, StoreError> {
+    let requests = total(
+        db,
+        requests::Entity::find().filter(requests::Column::UserId.eq(account)),
+        "LENGTH(body_ct) + LENGTH(key_boxes) + COALESCE(LENGTH(release_box), 0)",
+    )
+    .await?;
+    let notices = total(
+        db,
+        notices::Entity::find().filter(notices::Column::UserId.eq(account)),
+        "byte_size",
+    )
+    .await?;
+    let controls = total(
+        db,
+        controls::Entity::find().filter(controls::Column::UserId.eq(account)),
+        "LENGTH(control_box)",
+    )
+    .await?;
+    let approver_sets = total(
+        db,
+        approver_boxes::Entity::find().filter(approver_boxes::Column::UserId.eq(account)),
+        "LENGTH(box_bytes)",
+    )
+    .await?;
+    let manifests = total(
+        db,
+        manifests::Entity::find().filter(manifests::Column::UserId.eq(account)),
+        "LENGTH(box_bytes)",
+    )
+    .await?;
+    Ok([requests, notices, controls, approver_sets, manifests]
+        .into_iter()
+        .fold(0, u64::saturating_add))
+}
+
 impl SqlStore {
     pub(crate) async fn count_storage(
         &self,
@@ -167,6 +207,7 @@ impl SqlStore {
             "LENGTH(item_ids)",
         )
         .await?;
+        let agents = agent_bytes(db, account).await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
         let text = total(
             db,
@@ -185,7 +226,8 @@ impl SqlStore {
             vault_bytes: items
                 .saturating_add(text)
                 .saturating_add(tags)
-                .saturating_add(answers),
+                .saturating_add(answers)
+                .saturating_add(agents),
             file_bytes: files.saturating_add(file_sends),
             sends: count,
             spaces: spaces.len() as u64,

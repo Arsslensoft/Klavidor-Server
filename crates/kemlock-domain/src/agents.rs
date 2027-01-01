@@ -54,6 +54,8 @@ pub const RELEASE_TRANSIT_GRACE_SECS: i64 = 15;
 /// Bounded runner notice inbox caps per runner (FIFO eviction, §6.1).
 pub const MAX_NOTICES_PER_RUNNER: usize = 200;
 pub const MAX_NOTICE_BYTES_PER_RUNNER: usize = 4 * 1024 * 1024;
+/// Maximum paired (not revoked) runners of one account.
+pub const MAX_RUNNERS_PER_USER: usize = 32;
 /// Maximum `ApproverSetBox`es a runner may have waiting to be acknowledged, and the most one
 /// inbox answer carries.
 pub const MAX_APPROVER_UPDATES_PER_RUNNER: usize = 32;

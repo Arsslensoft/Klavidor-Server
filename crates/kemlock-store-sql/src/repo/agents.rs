@@ -16,7 +16,7 @@ use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverNotice,
     ApproverPendingRequest, CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
     MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
-    MAX_NOTICE_BYTES_PER_RUNNER,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_RUNNERS_PER_USER,
     MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
     MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot, PendingAgentRequest,
     RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
@@ -348,6 +348,22 @@ async fn require_approver_set_in(
             "agent access or its approver set changed since pairing started",
         )),
     }
+}
+
+/// Refuses a runner past [`MAX_RUNNERS_PER_USER`]. Called with the account's row locked, so two
+/// activations can't both take the last place.
+async fn require_runner_room_in(txn: &DatabaseTransaction, user: UserId) -> Result<(), AgentError> {
+    let paired = db_agent(
+        runners::Entity::find()
+            .filter(runners::Column::UserId.eq(user.0))
+            .filter(runners::Column::Revoked.eq(false))
+            .count(txn)
+            .await,
+    )?;
+    if paired >= MAX_RUNNERS_PER_USER as u64 {
+        return Err(AgentError::TooManyRunners);
+    }
+    Ok(())
 }
 
 /// Requests that still await an answer or a fetch. A row whose release was fetched is only kept so
@@ -1110,6 +1126,7 @@ impl AgentRepo for SqlStore {
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
             require_approver_set_in(&txn, user, approver_set_signed).await?;
+            require_runner_room_in(&txn, user).await?;
             if runner_tombstone_exists(&txn, runner.runner_id).await? {
                 return Err(AgentError::Conflict(
                     "runner_id is already registered or permanently revoked",
@@ -1522,6 +1539,7 @@ impl AgentRepo for SqlStore {
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
             require_approver_set_in(&txn, user, approver_set_signed).await?;
+            require_runner_room_in(&txn, user).await?;
             if runner_tombstone_exists(&txn, runner.runner_id).await? {
                 return Err(AgentError::Conflict(
                     "runner_id is already registered or permanently revoked",

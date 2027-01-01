@@ -553,7 +553,7 @@ Runners authenticate strictly per `kemlock-api-kem/src/dpop.rs`:
 | `POST /kem/v1/agents/approvers` | Atomic CAS (`epoch == current + 1`) updating account `ApproverSetSigned` + per-runner `ApproverSetBox`es (`application/octet-stream` or multipart) → `204`. Every active runner needs a box: `409` with `missingRunnerIds` names those left out. A runner with 32 boxes unacknowledged takes no more: `409` with its `runnerId`, until it catches up or is revoked. Open pairings are dropped. |
 | `POST /kem/v1/agents/pair` | Phone opens QR pairing slot (`pollVerifier`, `PhonePairInit`) → `201`. |
 | `GET /kem/v1/agents/pair/{pairingId}` | Phone polls for `RunnerPairCommit` → `200`. |
-| `POST /kem/v1/agents/pair/{pairingId}/activate` | Activates paired runner, stages DPoP tokens → `204`. |
+| `POST /kem/v1/agents/pair/{pairingId}/activate` | Activates paired runner, stages DPoP tokens → `204`. An account has at most 32 paired runners (`409 too-many-runners`), and what Agent Access stores counts toward its storage limit. |
 | `POST /kem/v1/agents/pair/sas/commit` & `/reveal` & `/activate` | Sequential Vaudenay 7-word SAS camera-less pairing endpoints (300s TTL). |
 | `DELETE /kem/v1/agents/runners/{runnerId}` | Revokes runner access/refresh tokens immediately & purges inbox/requests → `204`. |
 | `GET /kem/v1/agents/requests` | Lists open pending requests for caller's bound `approver_id` (raw binary or JSON manifest + binary fetch) → `200`. |

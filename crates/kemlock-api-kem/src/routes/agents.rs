@@ -60,7 +60,9 @@ use kemlock_domain::agents::{
     RUNNER_ACCESS_TTL_SECS, RUNNER_REFRESH_TOKEN_PREFIX, RunnerApproverUpdate, RunnerControlItem,
     RunnerManifest, SAS_TTL_SECS, SasPairingSlot, StagedRunnerTokens,
 };
-use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
+use kemlock_domain::{
+    AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, Owner, RunnerId, UserId,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -330,6 +332,12 @@ fn agent_problem(error: AgentError) -> Problem {
             "missingRunnerIds",
             json!(runners.iter().map(|r| r.0).collect::<Vec<Uuid>>()),
         ),
+        AgentError::TooManyRunners => Problem::new(
+            StatusCode::CONFLICT,
+            "too-many-runners",
+            "This account has as many agent runners as it may",
+        )
+        .detail("remove a runner to pair another"),
         AgentError::RunnerBacklog(runner) => Problem::new(
             StatusCode::CONFLICT,
             "agent-conflict",
@@ -1902,6 +1910,14 @@ where
         )));
     };
     let approver_set_signed = opened_approver_set(&slot.phone_init_body)?;
+    // A runner brings notices and a manifest: none is added to a full account or disk.
+    crate::limits::check_new_data(
+        &env.api.store,
+        &env.api.live,
+        Owner::User(caller.authed.actor.user),
+        1,
+    )
+    .await?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -2554,6 +2570,14 @@ where
         )));
     };
     let approver_set_signed = opened_approver_set(&phone_init_body)?;
+    // A runner brings notices and a manifest: none is added to a full account or disk.
+    crate::limits::check_new_data(
+        &env.api.store,
+        &env.api.live,
+        Owner::User(caller.authed.actor.user),
+        1,
+    )
+    .await?;
     let generated = generate_runner_tokens(&env.api.crypto);
     let runner = PairedRunner {
         runner_id,
@@ -2811,6 +2835,25 @@ where
         return Err(Problem::bad_request(format!(
             "CapabilityManifestBox must be 1..={MAX_MANIFEST_BOX_LEN} bytes"
         )));
+    }
+    // A manifest that takes no more room than the one it replaces always passes: narrowing what a
+    // runner may do must not wait for room.
+    let held = env
+        .agents
+        .get_manifest(runner_id)
+        .await
+        .map_err(AppError::from)?
+        .filter(|m| m.user == caller.authed.actor.user)
+        .map_or(0, |m| m.box_bytes.len());
+    let grown = body.0.len().saturating_sub(held);
+    if grown > 0 {
+        crate::limits::check_new_data(
+            &env.api.store,
+            &env.api.live,
+            Owner::User(caller.authed.actor.user),
+            grown as u64,
+        )
+        .await?;
     }
     let now = env.api.crypto.now();
     let manifest = RunnerManifest {
@@ -3218,6 +3261,7 @@ where
     let expires_at = OffsetDateTime::from_unix_timestamp(frame.expires_at)
         .map_err(|_| Problem::bad_request("invalid expiresAt"))?;
 
+    crate::limits::server_has_room(&env.api.live)?;
     let limiter_key = format!("runner:{}", runner.runner_id.0);
     env.limits
         .request_hour
@@ -3399,6 +3443,7 @@ where
     if !owned {
         return Err(Problem::not_found());
     }
+    crate::limits::server_has_room(&env.api.live)?;
     let notice = AgentNoticeItem {
         notice_id: NoticeId::random(),
         user: runner.user,
