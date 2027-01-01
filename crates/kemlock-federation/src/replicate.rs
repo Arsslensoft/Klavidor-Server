@@ -1145,7 +1145,10 @@ impl<S: FedStore> Replica<S> {
             // The record's date is its signer's word, so, as for an account's replaced keys, it
             // is also held against the origin's other changes: a later number can't be dated
             // before an earlier one.
-            if let Some((seq, hlc)) = self.store.newest_change_of(record.change.origin).await?
+            if let Some((seq, hlc)) = self
+                .store
+                .newest_change_of(record.owner, record.change.origin)
+                .await?
                 && record.change.seq > seq
                 && record
                     .change

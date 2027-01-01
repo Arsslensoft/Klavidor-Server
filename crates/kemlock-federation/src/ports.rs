@@ -424,13 +424,15 @@ pub trait ReplicaStore: Send + Sync {
         async { Ok(false) }
     }
 
-    /// The newest change of `origin` this server holds, by sequence number: that number and the HLC
-    /// time the change carries. An origin's later changes are never older than its earlier ones, so
-    /// this is what a change that claims to be a past one is held against.
+    /// The newest change of `origin` this server holds in `owner`, by sequence number: that
+    /// number and the HLC time the change carries. An origin's later changes in one vault are
+    /// never older than its earlier ones there, so this is what a change that claims to be a
+    /// past one is held against. Each vault's log has its own numbers.
     ///
     /// The default holds none, for a store that can't say.
     fn newest_change_of(
         &self,
+        _owner: Owner,
         _origin: ServerId,
     ) -> impl Future<Output = std::result::Result<Option<(u64, Hlc)>, StoreError>> + Send {
         async { Ok(None) }

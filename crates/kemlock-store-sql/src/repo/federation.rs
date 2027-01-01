@@ -1334,9 +1334,13 @@ impl ReplicaStore for SqlStore {
 
     async fn newest_change_of(
         &self,
+        owner: Owner,
         origin: ServerId,
     ) -> Result<Option<(u64, kemlock_domain::Hlc)>, StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
         changes::Entity::find()
+            .filter(changes::Column::OwnerType.eq(owner_type))
+            .filter(changes::Column::OwnerId.eq(owner_id))
             .filter(changes::Column::Origin.eq(origin.0))
             .order_by_desc(changes::Column::Seq)
             .order_by_desc(changes::Column::Hlc)

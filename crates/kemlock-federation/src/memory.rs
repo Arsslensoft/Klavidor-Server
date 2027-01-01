@@ -980,12 +980,16 @@ impl ReplicaStore for MemoryStore {
             .any(|e| e.owner == owner && e.key == key))
     }
 
-    async fn newest_change_of(&self, origin: ServerId) -> Result<Option<(u64, Hlc)>, StoreError> {
+    async fn newest_change_of(
+        &self,
+        owner: Owner,
+        origin: ServerId,
+    ) -> Result<Option<(u64, Hlc)>, StoreError> {
         Ok(self
             .lock()
             .log
             .iter()
-            .filter(|e| e.key.origin == origin)
+            .filter(|e| e.owner == owner && e.key.origin == origin)
             .max_by_key(|e| e.key.seq)
             .map(|e| (e.key.seq, e.hlc)))
     }

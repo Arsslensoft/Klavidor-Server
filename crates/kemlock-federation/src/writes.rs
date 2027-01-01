@@ -239,7 +239,9 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
 /// Whether `record`'s date contradicts its origin: a later sequence number than a change this
 /// server holds from it, and an earlier time. An origin's own changes are never so.
 async fn backdated<S: ReplicaStore>(store: &S, record: &ChangeRecord) -> Result<bool> {
-    let newest = store.newest_change_of(record.change.origin).await?;
+    let newest = store
+        .newest_change_of(record.owner, record.change.origin)
+        .await?;
     Ok(newest.is_some_and(|(seq, hlc)| {
         record.change.seq > seq
             && record
@@ -680,7 +682,7 @@ mod tests {
         store
             .put(crate::testing::draft(
                 ItemId::random(),
-                Owner::User(writer),
+                space,
                 None,
                 1,
                 1_800_000_000_000,
@@ -699,6 +701,29 @@ mod tests {
         ));
         // A member who is still in the space is not held to it.
         store.set_members(space, vec![writer]);
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
+    }
+
+    #[tokio::test]
+    async fn a_change_in_another_vault_is_not_the_newest_of_this_one() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        // A later number in another vault of the same origin is not this vault's newest.
+        store
+            .put(crate::testing::draft(
+                ItemId::random(),
+                Owner::User(writer),
+                None,
+                1,
+                1_800_000_000_000,
+            ))
+            .expect("a change of another vault");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = store.server_id();
+        record.change.seq = 2;
         assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
     }
 

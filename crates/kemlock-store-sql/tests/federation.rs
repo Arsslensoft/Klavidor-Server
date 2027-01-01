@@ -798,6 +798,33 @@ async fn the_same_origin_and_sequence_number_names_a_change_in_each_vault() {
     }
 }
 
+/// The newest change of an origin is looked up in one vault: a later number in another vault
+/// of the same origin is not this vault's newest.
+#[tokio::test]
+async fn the_newest_change_of_an_origin_is_found_in_its_own_vault() {
+    let store = memory().await;
+    let (ours, theirs) = (user_owner(), user_owner());
+    put(&store, draft(ItemId::random(), ours, None, 1)).await;
+    put(&store, draft(ItemId::random(), theirs, None, 1)).await;
+    put(&store, draft(ItemId::random(), theirs, None, 1)).await;
+    let origin = ReplicaStore::server_id(&store);
+    let ours_newest = ReplicaStore::newest_change_of(&store, ours, origin)
+        .await
+        .expect("ours")
+        .expect("a change");
+    let theirs_newest = ReplicaStore::newest_change_of(&store, theirs, origin)
+        .await
+        .expect("theirs")
+        .expect("a change");
+    assert!(theirs_newest.0 > ours_newest.0);
+    assert_eq!(
+        ReplicaStore::newest_change_of(&store, ours, origin)
+            .await
+            .expect("ours again"),
+        Some(ours_newest)
+    );
+}
+
 /// A peer's record with an HLC time at the top of the range used to raise `last_hlc` to it, and
 /// the next local write then took a time the column can't hold: every write failed, across
 /// restarts. The clock stops at the limit now, and the start-up repair sets it back.
