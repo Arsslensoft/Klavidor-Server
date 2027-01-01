@@ -4,7 +4,7 @@
 
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::load_state;
+use super::support::load_state_for;
 use crate::authenticate::Actor;
 use crate::ports::UserRepo;
 use kemlock_domain::spaces::SpaceError;
@@ -36,7 +36,7 @@ impl<R: SpaceRepo, U: UserRepo> LookupAccount<R, U> {
         space: SpaceId,
         email: &str,
     ) -> Result<Option<AccountLookup>, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.authorize_manage_users(actor.user)?;
         let email = Email::parse(email)
             .map_err(|_| SpacesError::Rule(SpaceError::Invalid("not an email address")))?;

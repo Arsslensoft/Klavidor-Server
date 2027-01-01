@@ -1138,6 +1138,173 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
     assert_eq!(SpaceRepo::copy_acts_in(&store, space, user).await, Ok(false));
 }
 
+/// A copy whose keys the space did not confirm is refused the space and a batch write. Matching
+/// keys are served.
+#[tokio::test]
+async fn a_withheld_copy_neither_reads_nor_writes_the_space() {
+    use kemlock_app::ports::{Clock, Notifier};
+    use kemlock_app::spaces::{GetSpace, PutSpaceBatch, SpacesError};
+    use kemlock_app::{Actor, AuthConfig};
+    use kemlock_crypto::{bundle::Bundle, kx1, sig1};
+    use kemlock_domain::spaces::Confirmation;
+    use kemlock_domain::{
+        ChangeId, DeviceId, ItemFormat, ItemKind, ItemWrite, Owner, Revision, Sealed,
+    };
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::members::MemberAccount;
+
+    #[derive(Clone, Copy)]
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now(&self) -> OffsetDateTime {
+            AT
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct Silent;
+    impl Notifier for Silent {
+        async fn sync_now(&self, _owner: Owner, _change: ChangeId) {}
+    }
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let home = ServerId::random();
+    let other = ServerId::random();
+    let (space, owner, user) = (SpaceId::random(), UserId::random(), UserId::random());
+    let collection = CollectionId::random();
+    let bundle = |n: u8, version: u32| Bundle {
+        account_id: *user.as_bytes(),
+        key_version: version,
+        kx1_public: kx1::PublicKey::from_bytes(&[n; 1600]).expect("length"),
+        sig_public: sig1::PublicKey::from_bytes(&[n; 1984])
+            .expect("length")
+            .into(),
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![
+                member(space, owner, SpaceRole::Owner, MemberState::Confirmed),
+                {
+                    let mut row = member(space, user, SpaceRole::Member, MemberState::Confirmed);
+                    row.confirmation = Some(Confirmation {
+                        by: owner,
+                        at: AT,
+                        fingerprint: bundle(1, 1).fingerprint().to_vec(),
+                        member_key_version: 1,
+                        statement: vec![3; 16],
+                        signature: vec![4; 16],
+                    });
+                    row
+                },
+            ],
+            collections: vec![Collection {
+                id: collection,
+                space,
+                parent: None,
+                name: vec![2; 40],
+                key_version: 1,
+                stale_since: None,
+                created_at: AT,
+            }],
+            grants: vec![CollectionGrant {
+                collection,
+                grantee: Grantee::Member(user),
+                permission: CollectionPermission::Edit,
+            }],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+
+    let template = common::user(&common::unique_email("withheld"));
+    let account = |n: u8, version: u32| MemberAccount {
+        id: user,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: bundle(n, version).to_bytes(),
+        bundle_signature: template.bundle_signature.clone(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: version,
+        created_at: AT.unix_timestamp(),
+        updated_at: AT.unix_timestamp(),
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(space), other, &account(2, 1))
+        .await
+        .expect("the copy");
+
+    let actor = Actor {
+        user,
+        device: DeviceId::random(),
+        admin: false,
+    };
+    let get = GetSpace {
+        spaces: store.clone(),
+        users: store.clone(),
+    };
+    let batch = PutSpaceBatch {
+        spaces: store.clone(),
+        items: store.clone(),
+        events: store.clone(),
+        push: Silent,
+        clock: FixedClock,
+        config: AuthConfig::default(),
+    };
+    let write = ItemWrite {
+        id: ItemId::random(),
+        owner: Owner::Space(space),
+        kind: ItemKind::try_from("login".to_owned()).expect("kind"),
+        format: ItemFormat::Kem1,
+        expected: None,
+        revision: Revision(1),
+        key_version: 1,
+        sealed: Some(Sealed {
+            ciphertext: vec![0xaa; 64],
+            item_key: vec![0xbb; kemlock_domain::item::ITEM_KEY_LEN],
+        }),
+        signature: None,
+    };
+    assert_eq!(get.execute(&actor, space).await, Err(SpacesError::NotFound));
+    assert!(matches!(
+        batch
+            .execute(&actor, vec![(write.clone(), Some(collection))])
+            .await,
+        Err(SpacesError::NotFound)
+    ));
+
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("matching keys");
+    get.execute(&actor, space).await.expect("the space");
+    batch
+        .execute(&actor, vec![(write, Some(collection))])
+        .await
+        .expect("the write");
+}
+
 /// Two servers that both publish the same account must list a device with the same thumbprint
 /// before that device signs in here.
 #[tokio::test]

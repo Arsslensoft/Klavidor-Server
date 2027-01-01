@@ -28,7 +28,7 @@
 
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::{load_state, record};
+use super::support::{load_state_for, record};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog, ItemStore, StoreError};
 use kemlock_domain::spaces::{CollectionId, SpaceError, SpaceRole, SpaceState};
@@ -253,7 +253,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         space: SpaceId,
         item: ItemId,
     ) -> Result<Requested, ChangePasswordError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.confirmed_actor(actor.user)?;
         let collection = self.collection_of(&state, space, item).await?;
         authorize_ask(&state, actor.user, collection)?;
@@ -303,7 +303,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         space: SpaceId,
         item: ItemId,
     ) -> Result<bool, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.confirmed_actor(actor.user)?;
         match self.collection_of(&state, space, item).await {
             Ok(collection) => authorize_clear(&state, actor.user, collection)?,
@@ -340,7 +340,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         actor: &Actor,
         space: SpaceId,
     ) -> Result<Vec<ChangePasswordRequest>, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         let privileged = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
         let all = self.requests.requests_of(space).await?;

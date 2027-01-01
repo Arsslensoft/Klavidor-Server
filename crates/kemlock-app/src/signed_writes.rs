@@ -70,6 +70,9 @@ impl<I: ItemStore, R: crate::spaces::SpaceRepo, V: EventLog, C: Clock> SetSigned
             Owner::User(_) => Err(AppError::Forbidden),
             Owner::Space(space) => {
                 let state = self.spaces.load(space).await?.ok_or(AppError::NotFound)?;
+                if !self.spaces.copy_acts_in(space, actor.user).await? {
+                    return Err(AppError::NotFound);
+                }
                 let member = state
                     .confirmed_actor(actor.user)
                     .map_err(|_| AppError::NotFound)?;

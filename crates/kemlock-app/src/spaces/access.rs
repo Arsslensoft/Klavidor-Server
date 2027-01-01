@@ -58,7 +58,7 @@ impl SpaceAccess {
     ) -> Result<SpaceState, SpacesError> {
         let state = load_state(spaces, space).await?;
         if !spaces.copy_acts_in(space, actor).await? {
-            return Err(SpaceError::NotAMember.into());
+            return Err(SpacesError::NotFound);
         }
         Self::authorize_write(&state, actor, collection, key_version)?;
         Ok(state)

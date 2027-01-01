@@ -44,13 +44,15 @@ pub(crate) struct KeyChanges {
 }
 
 /// Loads a space a use case is about to change. A space with a chain changes only by records of
-/// its chain, so this refuses it (`409`, with the route to use).
+/// its chain, so this refuses it (`409`, with the route to use). A copied account that may not
+/// act in the space is told the space is not there.
 pub(crate) async fn load_open<R: SpaceRepo>(
     spaces: &R,
     id: SpaceId,
+    actor: UserId,
 ) -> Result<SpaceState, SpacesError> {
     super::chain::ensure_unchained(spaces, id).await?;
-    load_state(spaces, id).await
+    load_state_for(spaces, id, actor).await
 }
 
 pub(crate) async fn load_state<R: SpaceRepo>(
@@ -58,6 +60,20 @@ pub(crate) async fn load_state<R: SpaceRepo>(
     id: SpaceId,
 ) -> Result<SpaceState, SpacesError> {
     spaces.load(id).await?.ok_or(SpacesError::NotFound)
+}
+
+/// Loads a space for a signed-in person. A copy that may not act there reads as absent, as for
+/// someone who is not in the space.
+pub(crate) async fn load_state_for<R: SpaceRepo>(
+    spaces: &R,
+    id: SpaceId,
+    actor: UserId,
+) -> Result<SpaceState, SpacesError> {
+    let state = load_state(spaces, id).await?;
+    if !spaces.copy_acts_in(id, actor).await? {
+        return Err(SpacesError::NotFound);
+    }
+    Ok(state)
 }
 
 /// Records an event; a failure to record is logged, never returned, as in the item use cases.

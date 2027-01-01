@@ -10,7 +10,7 @@
 use super::access::SpaceAccess;
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::load_state;
+use super::support::load_state_for;
 use crate::authenticate::Actor;
 use crate::config::AuthConfig;
 use crate::error::AppError;
@@ -113,7 +113,7 @@ impl<R: SpaceRepo, I: ItemStore, V: EventLog + UserRepo, N: Notifier, C: Clock>
                     let collection = collection
                         .ok_or(SpaceError::Invalid("an item of a space needs a collection"))?;
                     if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(space) {
-                        slot.insert(load_state(&self.spaces, space).await?);
+                        slot.insert(load_state_for(&self.spaces, space, actor.user).await?);
                     }
                     let state = &states[&space];
                     let key_version = write.sealed.as_ref().map(|_| write.key_version);

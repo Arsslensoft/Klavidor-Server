@@ -70,7 +70,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> CreateCollection<R,
         input: CreateCollectionInput,
     ) -> Result<Collection, SpacesError> {
         check_sealed_name(&input.name)?;
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_create_collection(actor.user)?;
         state.ensure_keys_open()?;
         // Collection ids are unique across spaces: another space's id is taken too.
@@ -176,7 +176,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> EditCollection<R, V, C> {
         collection: CollectionId,
         input: EditCollectionInput,
     ) -> Result<Collection, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let mut edited = state
             .authorize_manage_collection(actor.user, collection)?
             .clone();
@@ -225,7 +225,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> DeleteCollection<R, V, C> {
         space: SpaceId,
         collection: CollectionId,
     ) -> Result<(), SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_collection(actor.user, collection)?;
         if state
             .collections

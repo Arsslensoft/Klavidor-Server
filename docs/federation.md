@@ -980,8 +980,10 @@ the person's own vault federated here, or its current bundle is the one the spac
 with a chain, the member's bundle in the chain; without one, the row's confirmation. No
 confirmation means no. The copy's origin does not count. The admin is told by an event
 (`federation.member_keys_differ`) when a place is withheld. A copy that later holds the keys the
-space has on record gets its place without a new member record. A server that makes the copy with
-the member's real, public bundle and devices of its own still passes this where the keys match:
+space has on record gets its place without a new member record. While the place is withheld, the
+copy neither reads the space nor writes in it: every route that asks for the signed-in person's
+place asks this too. A server that makes the copy with the member's real, public bundle and
+devices of its own still passes this where the keys match:
 ruling that out needs the account's own server to vouch for what a space's home says, which the
 records do not carry. When two servers both publish a `member-account` of the same person, a
 device-key sign-in and a token refresh ask that each of those servers lists the device with the

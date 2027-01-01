@@ -4,7 +4,7 @@
 use super::authority;
 use super::error::SpacesError;
 use super::ports::{SpaceChanges, SpaceRepo};
-use super::support::{load_open, load_state, record};
+use super::support::{load_open, record};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog, UserRepo};
 use kemlock_domain::spaces::{
@@ -48,7 +48,7 @@ impl<R: SpaceRepo, U: UserRepo, V: EventLog, C: Clock> InviteMember<R, U, V, C> 
     ) -> Result<Member, SpacesError> {
         let email = Email::parse_new(&input.email)
             .map_err(|_| SpacesError::Rule(SpaceError::Invalid("not an email address")))?;
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         // Who may invite is settled before the address is looked at, so that only someone who may
         // invite learns whether it has an account (see `LookupAccount`).
         state.authorize_manage_users(actor.user)?;
@@ -111,7 +111,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> AcceptInvitation<R, V, C> {
     /// The invitee accepts: they wait to be confirmed and hold no key. Accepting twice is fine.
     /// Declining is [`Offboard::remove`](super::Offboard::remove) on oneself.
     pub async fn execute(&self, actor: &Actor, space: SpaceId) -> Result<Member, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = super::support::load_state_for(&self.spaces, space, actor.user).await?;
         let mut member = state
             .member(actor.user)
             .cloned()
@@ -163,7 +163,7 @@ impl<R: SpaceRepo> ResendInvitation<R> {
         space: SpaceId,
         target: UserId,
     ) -> Result<Member, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = super::support::load_state_for(&self.spaces, space, actor.user).await?;
         Ok(state.authorize_resend(actor.user, target)?.clone())
     }
 }

@@ -69,7 +69,7 @@ impl<R: SpaceRepo, U: UserRepo, F: BundleFingerprints, V: EventLog, C: Clock, K:
     ) -> Result<Member, SpacesError> {
         check_confirmation_parts(&input.statement, &input.signature)?;
         check_sealed_key(&input.sealed_space_key)?;
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let user = self
             .users
             .by_id(member)

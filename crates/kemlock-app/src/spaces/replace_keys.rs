@@ -102,7 +102,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         input: ReplacementInput,
         held: Vec<ItemId>,
     ) -> Result<Vec<Item>, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
             return Err(SpaceError::Forbidden("only an owner or admin replaces keys").into());

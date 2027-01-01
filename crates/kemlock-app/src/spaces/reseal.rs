@@ -55,7 +55,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> ResealKeys<R, V, C,
         space: SpaceId,
         members: Vec<ResealMember>,
     ) -> Result<usize, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
             return Err(SpaceError::Forbidden("only an owner or admin re-seals keys").into());

@@ -9,7 +9,7 @@
 
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::{load_state, record};
+use super::support::{load_state_for, record};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog, StoreError};
 use kemlock_domain::SpaceId;
@@ -91,7 +91,7 @@ impl<R: SpaceRepo, M: ReportMetaRepo, V: EventLog, C: Clock> SpaceReportMeta<R, 
         actor: &Actor,
         space: SpaceId,
     ) -> Result<Option<ReportMeta>, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.confirmed_actor(actor.user)?;
         Ok(self.meta.report_meta(space).await?)
     }
@@ -106,7 +106,7 @@ impl<R: SpaceRepo, M: ReportMetaRepo, V: EventLog, C: Clock> SpaceReportMeta<R, 
         key_version: u32,
         expected: u64,
     ) -> Result<ReportMeta, ReportMetaError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
             return Err(SpaceError::Forbidden(
