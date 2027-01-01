@@ -103,6 +103,9 @@ pub(crate) mod peer_held_rotations {
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub server: Uuid,
+        /// SHA-256 of the identity key the rotation replaces, in hex.
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub old_fingerprint: String,
         /// SHA-256 of the new identity key, in hex.
         #[sea_orm(primary_key, auto_increment = false)]
         pub fingerprint: String,

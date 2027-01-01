@@ -1825,21 +1825,20 @@ impl KeyStore for MemoryStore {
         held: &crate::keyrecs::HeldRotation,
     ) -> Result<bool, StoreError> {
         let mut extras = self.extras();
-        if extras
-            .held_rotations
-            .iter()
-            .any(|h| h.server == held.server && h.fingerprint == held.fingerprint)
-        {
-            return Ok(true);
-        }
         let replaced = crate::keyrecs::rotation_old_key(&held.envelope);
-        let waiting = extras
+        let of_the_same_key: Vec<&crate::keyrecs::HeldRotation> = extras
             .held_rotations
             .iter()
             .filter(|h| h.server == held.server)
             .filter(|h| crate::keyrecs::rotation_old_key(&h.envelope) == replaced)
-            .count();
-        if waiting >= crate::keyrecs::MAX_HELD_ROTATIONS {
+            .collect();
+        if of_the_same_key
+            .iter()
+            .any(|h| h.fingerprint == held.fingerprint)
+        {
+            return Ok(true);
+        }
+        if of_the_same_key.len() >= crate::keyrecs::MAX_HELD_ROTATIONS {
             return Ok(false);
         }
         extras.held_rotations.push(held.clone());
@@ -1859,10 +1858,13 @@ impl KeyStore for MemoryStore {
         &self,
         server: ServerId,
         fingerprint: &str,
+        old_key: &[u8],
     ) -> Result<(), StoreError> {
-        self.extras()
-            .held_rotations
-            .retain(|h| h.server != server || h.fingerprint != fingerprint);
+        self.extras().held_rotations.retain(|h| {
+            h.server != server
+                || h.fingerprint != fingerprint
+                || crate::keyrecs::rotation_old_key(&h.envelope).as_deref() != Some(old_key)
+        });
         Ok(())
     }
 

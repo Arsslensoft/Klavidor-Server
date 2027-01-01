@@ -344,9 +344,10 @@ pub trait KeyStore: Send + Sync {
         }
     }
 
-    /// Keeps a rotation for the admin. True when it is held (a repeat of one already held is), false
-    /// when [`MAX_HELD_ROTATIONS`] of that server that replace the same key already wait (see
-    /// [`rotation_old_key`]): what one key signed takes no room from another's.
+    /// Keeps a rotation for the admin. A rotation is known by its server, the key it replaces (see
+    /// [`rotation_old_key`]) and the new one. True when it is held (a repeat of one already held
+    /// is), false when [`MAX_HELD_ROTATIONS`] of that server that replace the same key already
+    /// wait. What one key signed neither takes room from another's nor stands in for it.
     fn put_held_rotation(&self, _held: &HeldRotation) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
@@ -361,11 +362,12 @@ pub trait KeyStore: Send + Sync {
         ready(Ok(()))
     }
 
-    /// Drops the rotation held for `server` whose new key has `fingerprint`.
+    /// Drops the rotation held for `server` from `old_key` to the key with `fingerprint`.
     fn drop_held_rotation(
         &self,
         _server: ServerId,
         _fingerprint: &str,
+        _old_key: &[u8],
     ) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
@@ -758,7 +760,7 @@ impl<S: FedStore> Replica<S> {
                     // other vaults were told of, are not this record's to remove.
                     for waiting in &pinning {
                         self.store
-                            .drop_held_rotation(server, &waiting.fingerprint)
+                            .drop_held_rotation(server, &waiting.fingerprint, &waiting.old_key)
                             .await?;
                         if peer.is_none() {
                             self.store
@@ -903,8 +905,15 @@ impl<S: FedStore> Replica<S> {
 
     /// The rotations that wait for the admin to confirm.
     pub async fn held_rotations(&self) -> Result<Vec<HeldRotationView>> {
-        let mut out = Vec::new();
+        let mut out: Vec<HeldRotationView> = Vec::new();
         for held in self.store.held_rotations().await? {
+            // The admin confirms a new key: rotations of several keys to it are one entry.
+            if out
+                .iter()
+                .any(|v| v.server == held.server && v.fingerprint == held.fingerprint)
+            {
+                continue;
+            }
             let Ok(signed) = Signed::decode(&held.envelope) else {
                 continue;
             };
@@ -928,16 +937,17 @@ impl<S: FedStore> Replica<S> {
     }
 
     /// The admin confirms the rotation held for `server` (the one whose new key has `fingerprint`,
-    /// or the only one that waits): the new key is pinned now, and the other rotations held for the
+    /// or the only new key that waits): the key is pinned now, and the other rotations held for the
     /// server are dropped (for a server that isn't paired, those that replace the same key: another
-    /// vault's key for it is its own). `Refused` when none waits, or several do and none is named.
+    /// vault's key for it is its own). Rotations of several keys can bring that one new key: each
+    /// is applied. `Refused` when none waits, or several new keys do and none is named.
     pub async fn accept_held_rotation(
         &self,
         server: ServerId,
         fingerprint: Option<&str>,
         now: u64,
     ) -> Result<KeyRecordOutcome> {
-        let mut waiting: Vec<HeldRotation> = self
+        let waiting: Vec<HeldRotation> = self
             .store
             .held_rotations()
             .await?
@@ -945,23 +955,42 @@ impl<S: FedStore> Replica<S> {
             .filter(|h| h.server == server)
             .filter(|h| fingerprint.is_none_or(|f| h.fingerprint.eq_ignore_ascii_case(f)))
             .collect();
-        if waiting.len() > 1 {
+        let Some(first) = waiting.first() else {
+            return Err(FedError::Refused("no rotation waits for this server"));
+        };
+        if waiting.iter().any(|h| h.fingerprint != first.fingerprint) {
             return Err(FedError::Refused(
                 "several rotations wait for this server: name the key",
             ));
         }
-        let held = waiting
-            .pop()
-            .ok_or(FedError::Refused("no rotation waits for this server"))?;
-        let outcome = self.take_key_record(&held.envelope, now, true).await?;
+        // One that no longer fits what is held doesn't stop the others.
+        let mut applied = None;
+        let mut refused = None;
+        for held in &waiting {
+            match self.take_key_record(&held.envelope, now, true).await {
+                Ok(outcome) => {
+                    if applied != Some(KeyRecordOutcome::Applied) {
+                        applied = Some(outcome);
+                    }
+                }
+                Err(error @ FedError::Store(_)) => return Err(error),
+                Err(error) => refused = refused.or(Some(error)),
+            }
+        }
+        let Some(outcome) = applied else {
+            return Err(refused.unwrap_or(FedError::Refused("no rotation waits for this server")));
+        };
         if self.store.get_peer(server).await?.is_some() {
             self.store.drop_held_rotations(server).await?;
         } else {
-            let replaced = rotation_old_key(&held.envelope);
+            let replaced: Vec<Vec<u8>> = waiting
+                .iter()
+                .filter_map(|h| rotation_old_key(&h.envelope))
+                .collect();
             for other in self.waiting_rotations(server).await? {
-                if Some(&other.old_key) == replaced.as_ref() {
+                if replaced.contains(&other.old_key) {
                     self.store
-                        .drop_held_rotation(server, &other.fingerprint)
+                        .drop_held_rotation(server, &other.fingerprint, &other.old_key)
                         .await?;
                 }
             }
@@ -2070,6 +2099,34 @@ mod tests {
             c.held_rotations().await.expect("list").len(),
             MAX_HELD_ROTATIONS
         );
+    }
+
+    #[tokio::test]
+    async fn another_keys_rotation_to_the_same_new_key_does_not_stand_in_for_the_real_one() {
+        use crate::relay::OriginKeys;
+        let p = pair().await;
+        let other = next(&p.old, 8);
+        let c = told_of_two_keys(&p, &other).await;
+        let new = next(&p.old, 5);
+        // The other key's rotation to the real new key arrives first.
+        for old in [&other, &p.old] {
+            let (_, rotation) = rotation_record(old, &new, NOW).expect("a record");
+            assert_eq!(
+                c.accept_key_record(&rotation.encode(), NOW).await,
+                Ok(KeyRecordOutcome::Held)
+            );
+        }
+        assert_eq!(c.store.held_rotations().await.expect("list").len(), 2);
+        assert_eq!(c.held_rotations().await.expect("list").len(), 1);
+
+        assert_eq!(
+            c.accept_held_rotation(p.old.server, None, NOW).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        let keys = c.store.learned_keys().await.expect("keys");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| k.key == new.public.as_bytes().to_vec()));
+        assert!(c.held_rotations().await.expect("list").is_empty());
     }
 
     #[tokio::test]

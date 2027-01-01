@@ -15,7 +15,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::ServerId;
 use kemlock_federation::keyrecs::{
     HeldRotation, KeyStore, MAX_HELD_ROTATIONS, MAX_KEPT_RECORDS, PastKey, PendingAddresses,
-    StoredKeyRecord, rotation_old_key, still_kept,
+    StoredKeyRecord, fingerprint_of, rotation_old_key, still_kept,
 };
 use kemlock_federation::relay::{LearnedKey, OriginKeys};
 use sea_orm::ActiveValue::Set;
@@ -26,6 +26,13 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Tr
 /// kind's own name, and those before it under this and their time.
 fn earlier_prefix(kind: &str) -> &'static str {
     if kind == "revocation" { "v:" } else { "r:" }
+}
+
+/// What a held rotation is filed under for the key it replaces.
+fn replaced_fingerprint(envelope: &[u8]) -> String {
+    rotation_old_key(envelope)
+        .map(|key| fingerprint_of(&key))
+        .unwrap_or_default()
 }
 
 /// The record kind a `kind` column stands for.
@@ -281,29 +288,32 @@ impl KeyStore for SqlStore {
     }
 
     async fn put_held_rotation(&self, held: &HeldRotation) -> Result<bool, StoreError> {
-        let already =
-            peer_held_rotations::Entity::find_by_id((held.server.0, held.fingerprint.clone()))
-                .one(self.writer())
-                .await
-                .store()?
-                .is_some();
+        let replaced = replaced_fingerprint(&held.envelope);
+        let already = peer_held_rotations::Entity::find_by_id((
+            held.server.0,
+            replaced.clone(),
+            held.fingerprint.clone(),
+        ))
+        .one(self.writer())
+        .await
+        .store()?
+        .is_some();
         if already {
             return Ok(true);
         }
-        let replaced = rotation_old_key(&held.envelope);
         let waiting = peer_held_rotations::Entity::find()
             .filter(peer_held_rotations::Column::Server.eq(held.server.0))
+            .filter(peer_held_rotations::Column::OldFingerprint.eq(replaced.clone()))
             .all(self.writer())
             .await
             .store()?
-            .into_iter()
-            .filter(|row| rotation_old_key(&row.envelope) == replaced)
-            .count();
+            .len();
         if waiting >= MAX_HELD_ROTATIONS {
             return Ok(false);
         }
         peer_held_rotations::Entity::insert(peer_held_rotations::ActiveModel {
             server: Set(held.server.0),
+            old_fingerprint: Set(replaced),
             fingerprint: Set(held.fingerprint.clone()),
             issued_at: Set(to_i64(held.issued_at, "rotation time")?),
             received_at: Set(to_i64(held.received_at, "rotation receipt time")?),
@@ -320,6 +330,7 @@ impl KeyStore for SqlStore {
             .order_by_asc(peer_held_rotations::Column::ReceivedAt)
             .order_by_asc(peer_held_rotations::Column::Server)
             .order_by_asc(peer_held_rotations::Column::Fingerprint)
+            .order_by_asc(peer_held_rotations::Column::OldFingerprint)
             .all(self.reader())
             .await
             .store()?
@@ -349,8 +360,13 @@ impl KeyStore for SqlStore {
         &self,
         server: ServerId,
         fingerprint: &str,
+        old_key: &[u8],
     ) -> Result<(), StoreError> {
-        peer_held_rotations::Entity::delete_by_id((server.0, fingerprint.to_owned()))
+        peer_held_rotations::Entity::delete_by_id((
+            server.0,
+            fingerprint_of(old_key),
+            fingerprint.to_owned(),
+        ))
             .exec(self.writer())
             .await
             .store()?;

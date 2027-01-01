@@ -1211,10 +1211,13 @@ accepts it only when the old key is the one it holds for that server, `issued at
 is for the same server, verifies under its own key and carries another key. The old key may be a
 stolen one, and a thief can make a new key and sign both, so a rotation **pins nothing until this
 server's admin confirms it**, as a promotion does (unless `federation_promotion` is `auto`, which
-applies it at once): it is kept, with the SHA-256 fingerprint of the new key (at most eight for one
-server signed by the same key), and the console lists it (`GET /admin/v1/federation/rotations`). The admin compares the
+applies it at once): it is kept, with the SHA-256 fingerprint of the new key, once for each pair of
+old and new key (at most eight for one server signed by the same key, so what one key signed
+neither takes another's room nor stands in for it), and the console lists it
+(`GET /admin/v1/federation/rotations`), once for each new key. The admin compares the
 fingerprint with the peer's admin and confirms (`POST /admin/v1/federation/peers/{id}/rotation`,
-`?fingerprint=` when several wait) or refuses (`DELETE` on the same path), both with a step-up
+`?fingerprint=` when several new keys wait; every rotation to that key is then applied) or refuses
+(`DELETE` on the same path), both with a step-up
 token. Until then the old key stays pinned and the new key's sessions are refused; a revocation of
 the old key counts as before. On confirmation the receiver pins the new key and remembers the old
 one, with when it replaced it. A rotation that keeps the server's

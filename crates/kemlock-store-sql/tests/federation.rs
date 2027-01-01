@@ -1116,6 +1116,43 @@ async fn held_rotations_are_kept_once_for_each_key_up_to_a_few_and_go_with_the_p
 }
 
 #[tokio::test]
+async fn held_rotations_of_two_keys_to_the_same_new_one_are_both_kept() {
+    use kemlock_federation::identity::LocalIdentity;
+    use kemlock_federation::keyrecs::{HeldRotation, KeyStore, fingerprint_of, rotation_record};
+    use kemlock_federation::suite::Suite;
+    use kemlock_federation::testing::identity;
+    let store = memory().await;
+    let p = peer(1);
+    store.insert_peer(&p).await.expect("insert");
+    let now = 1_800_000_000;
+    let (first, second) = (
+        identity(1, now, &Suite::IMPLEMENTED),
+        identity(2, now, &Suite::IMPLEMENTED),
+    );
+    let new = identity(3, now, &Suite::IMPLEMENTED);
+    let held = |old: &LocalIdentity| {
+        let (_, rotation) = rotation_record(old, &new, now).expect("a record");
+        HeldRotation {
+            server: p.id,
+            fingerprint: fingerprint_of(new.public.as_bytes()),
+            issued_at: now,
+            received_at: now,
+            envelope: rotation.encode(),
+        }
+    };
+    let (one, other) = (held(&first), held(&second));
+    assert_eq!(store.put_held_rotation(&one).await, Ok(true));
+    assert_eq!(store.put_held_rotation(&other).await, Ok(true));
+    assert_eq!(store.held_rotations().await.expect("list").len(), 2);
+
+    store
+        .drop_held_rotation(p.id, &one.fingerprint, first.public.as_bytes())
+        .await
+        .expect("dropped");
+    assert_eq!(store.held_rotations().await, Ok(vec![other]));
+}
+
+#[tokio::test]
 async fn a_learned_key_is_kept_for_each_vault_and_replaced_only_in_its_own() {
     let store = memory().await;
     let (v1, v2) = (user_owner(), user_owner());
