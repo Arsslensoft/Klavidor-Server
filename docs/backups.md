@@ -50,8 +50,9 @@ klavidor-cli server-key rotate --yes
 
 Everything the database and the data folder keep sealed moves to the new key, in one transaction.
 The data folder's files keep their owner and mode, so the command can be run as root or as the
-server's user. Before anything changes it checks that it can write them that way. A second rotation
-on the same data folder is refused while one runs.
+server's user. Before anything changes it checks that it can write them that way. The key files must
+be plain files: one that is a symbolic link stops the command, and no setuid, execute or
+other-user bit is kept. A second rotation on the same data folder is refused while one runs.
 
 A running server says so in the database every half minute, and the rotation refuses while one has
 said so in the last three minutes. After a server was killed or lost power, wait that long, or add
