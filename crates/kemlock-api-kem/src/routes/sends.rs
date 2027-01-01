@@ -459,8 +459,12 @@ fn proof_of(body: &Body) -> Result<Option<Vec<u8>>, Problem> {
         .transpose()
 }
 
+/// How long a file Send's upload may send nothing before it is given up, so a phone that
+/// changes network does not keep the Send's place.
+const STALL: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The request body as the use case reads it: chunk by chunk, never whole. It stops when the disk
-/// goes under its floor while the body is still arriving.
+/// goes under its floor while the body is still arriving, and when nothing arrives for [`STALL`].
 struct RequestBody {
     stream: BodyDataStream,
     live: Live,
@@ -475,11 +479,12 @@ impl BodySource for RequestBody {
             return Err(BodyError);
         }
         loop {
-            match self.stream.next().await {
-                Some(Ok(chunk)) if chunk.is_empty() => {}
-                Some(Ok(chunk)) => return Ok(Some(chunk)),
-                Some(Err(_)) => return Err(BodyError),
-                None => return Ok(None),
+            match tokio::time::timeout(STALL, self.stream.next()).await {
+                Err(_) => return Err(BodyError),
+                Ok(Some(Ok(chunk))) if chunk.is_empty() => {}
+                Ok(Some(Ok(chunk))) => return Ok(Some(chunk)),
+                Ok(Some(Err(_))) => return Err(BodyError),
+                Ok(None) => return Ok(None),
             }
         }
     }
@@ -1517,6 +1522,18 @@ mod tests {
         live.set_storage_low(true);
         assert!(body.next_chunk().await.is_err());
         assert!(body.out_of_room);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_sends_nothing_is_broken_off() {
+        let live = Live::new(true);
+        let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let mut body = RequestBody {
+            stream: HttpBody::from_stream(pending).into_data_stream(),
+            live,
+            out_of_room: false,
+        };
+        assert!(body.next_chunk().await.is_err());
     }
 
     #[test]
