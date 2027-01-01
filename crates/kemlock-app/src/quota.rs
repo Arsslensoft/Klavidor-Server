@@ -16,6 +16,16 @@ pub const ITEM_ROW_BYTES: u64 = 512;
 /// What the limits charge for one kept entry of the change log.
 pub const CHANGE_ROW_BYTES: u64 = 256;
 
+/// What the storage limits charge for a file besides its bytes: the row, and the least a file
+/// takes on a disk or in a bucket.
+pub const FILE_ROW_BYTES: u64 = 4096;
+
+/// The most files of one owner that may be announced and not yet uploaded.
+pub const MAX_PENDING_UPLOADS: u64 = 100;
+
+/// The most files one item holds.
+pub const MAX_FILES_PER_ITEM: u64 = 1000;
+
 /// What an item is and how much it stores, without what it seals: what the limits compare a write
 /// with. Reading it costs the same however large the item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +69,8 @@ pub enum QuotaRefusal {
     Reached,
     /// Some is left, but not enough for this file.
     Exceeded,
+    /// As many files as are taken: [`MAX_PENDING_UPLOADS`] or [`MAX_FILES_PER_ITEM`].
+    TooMany,
 }
 
 impl QuotaRefusal {
@@ -70,6 +82,10 @@ impl QuotaRefusal {
                 "No room is left for attachments. Remove one you no longer need, then try again"
             }
             QuotaRefusal::Exceeded => "This file is larger than the room left for attachments",
+            QuotaRefusal::TooMany => {
+                "Too many files are waiting to be uploaded, or this item holds as many as it can. \
+                 Remove one, or try again later"
+            }
         }
     }
 
@@ -81,6 +97,7 @@ impl QuotaRefusal {
                 "No room is left for files in Sends. Remove a Send you no longer need, then try again"
             }
             QuotaRefusal::Exceeded => "This file is larger than the room left for files in Sends",
+            QuotaRefusal::TooMany => "This server takes no more files in Sends",
         }
     }
 }

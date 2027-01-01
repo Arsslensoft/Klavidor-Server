@@ -6,7 +6,7 @@ use super::ports::{AttachmentRepo, BlobStore, PresignedUrl};
 use super::{FileError, FilesConfig, item_owner};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, ItemStore};
-use crate::quota::{QuotaRefusal, check};
+use crate::quota::{FILE_ROW_BYTES, QuotaRefusal, check};
 use crate::spaces::SpaceRepo;
 use kemlock_domain::{Attachment, ItemId, Owner};
 
@@ -68,7 +68,7 @@ impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
             } else {
                 self.config.storage
             };
-            if !storage.takes(&used, 0, size) {
+            if !storage.takes(&used, 0, size.saturating_add(FILE_ROW_BYTES)) {
                 return Err(FileError::Quota(QuotaRefusal::Exceeded));
             }
         }

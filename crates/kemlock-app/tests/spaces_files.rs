@@ -204,11 +204,11 @@ async fn a_member_leaves_the_owner_a_tenth_of_the_storage() {
         vault: None,
     };
     assert!(matches!(
-        start.execute(&actor(c.ana), c.item, 95_000).await,
+        start.execute(&actor(c.ana), c.item, 90_500).await,
         Err(FileError::Quota(QuotaRefusal::Exceeded))
     ));
     start
-        .execute(&actor(c.sam), c.item, 95_000)
+        .execute(&actor(c.sam), c.item, 90_500)
         .await
         .expect("the Owner may use their own room");
 }

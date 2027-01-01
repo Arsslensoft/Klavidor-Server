@@ -7,13 +7,13 @@ use crate::store::SqlStore;
 use crate::tables::space_tables::members;
 use crate::tables::{attachments, changes, items, sends};
 use kemlock_app::ports::StoreError;
-use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
+use kemlock_app::quota::{CHANGE_ROW_BYTES, FILE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Select,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
 };
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
@@ -32,8 +32,8 @@ fn owners() -> Select<members::Entity> {
 }
 
 /// The sum of `expression` over the rows of `query`.
-async fn total<E: EntityTrait>(
-    db: &DatabaseConnection,
+pub(super) async fn total<C: ConnectionTrait, E: EntityTrait>(
+    db: &C,
     query: Select<E>,
     expression: &str,
 ) -> Result<u64, StoreError> {
@@ -157,7 +157,8 @@ impl SqlStore {
                 account,
                 &spaces,
             )),
-            "size",
+            // Each file is charged for its row too, so that tiny files are not free.
+            &format!("size + {FILE_ROW_BYTES}"),
         )
         .await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));

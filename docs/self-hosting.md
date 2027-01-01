@@ -915,7 +915,8 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
 An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
-the mark a deleted item leaves until it is purged.
+the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
+or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
 
 The server keeps the last 128 entries of each item's change log. The log of one account may take as
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written

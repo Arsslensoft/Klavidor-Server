@@ -231,7 +231,7 @@ impl BodySource for RequestBody {
 pub(crate) fn quota_problem(refusal: QuotaRefusal, message: &'static str) -> Problem {
     match refusal {
         QuotaRefusal::Disabled => Problem::new(StatusCode::FORBIDDEN, "storage-disabled", message),
-        QuotaRefusal::Reached => Problem::new(
+        QuotaRefusal::Reached | QuotaRefusal::TooMany => Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "storage-limit-reached",
             message,
