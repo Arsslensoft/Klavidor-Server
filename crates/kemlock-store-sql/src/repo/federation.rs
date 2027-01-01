@@ -41,6 +41,7 @@ use kemlock_domain::{Item, ItemId, Owner, Revision, ServerId, UserId, VersionVec
 use kemlock_federation::FedError;
 use kemlock_federation::change::{ChangeRecord, MAX_LINEAGE};
 use kemlock_federation::conflict::{self, Rank, Version};
+use kemlock_federation::siblings;
 use kemlock_federation::hashtree::{Leaf, leaf_digest};
 use kemlock_federation::home::{
     Policy, VaultFederation, home_index, keep_earlier, pack_held, peek_promotion, unpack_held,
@@ -901,6 +902,8 @@ async fn apply_in(
     if matches!(record.owner, Owner::User(_)) && !is_home(txn, server, record.owner).await? {
         new_siblings.extend(lost.iter().cloned());
     }
+    siblings::bound(&mut new_siblings);
+    let kept_keys = keys_of(&new_siblings);
 
     let head_row = items::active(&new_head)?;
     if head.is_some() {
@@ -916,12 +919,20 @@ async fn apply_in(
     } else {
         items::Entity::insert(head_row).exec(txn).await.store()?;
     }
-    item_siblings::Entity::delete_many()
-        .filter(item_siblings::Column::ItemId.eq(record.item.0))
-        .exec(txn)
-        .await
-        .store()?;
+    // A version is never rewritten: only the rows that go and those that are new are touched.
+    for gone in sibling_keys.difference(&kept_keys) {
+        item_siblings::Entity::delete_many()
+            .filter(item_siblings::Column::ItemId.eq(record.item.0))
+            .filter(item_siblings::Column::Origin.eq(gone.origin.0))
+            .filter(item_siblings::Column::Seq.eq(to_i64(gone.seq, "sequence number")?))
+            .exec(txn)
+            .await
+            .store()?;
+    }
     for sibling in &new_siblings {
+        if sibling_keys.contains(&ChangeKey::of(&sibling.change)) {
+            continue;
+        }
         item_siblings::Entity::insert(item_siblings::active(sibling)?)
             .exec(txn)
             .await
@@ -985,7 +996,7 @@ async fn apply_in(
     }
     Ok(if merge.head == key {
         ApplyOutcome::Applied
-    } else if unkept {
+    } else if unkept || !kept_keys.contains(&key) {
         ApplyOutcome::Duplicate
     } else {
         ApplyOutcome::Sibling

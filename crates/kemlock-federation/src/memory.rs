@@ -930,7 +930,11 @@ impl ReplicaStore for MemoryStore {
         let head = by_key.remove(&m.head).ok_or_else(|| {
             StoreError::Backend("a merge named a version it was not given".to_owned())
         })?;
-        let siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        let mut siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        crate::siblings::bound(&mut siblings);
+        let beside = siblings
+            .iter()
+            .any(|sibling| ChangeKey::of(&sibling.change) == key);
         st.heads.insert(record.item, head);
         if siblings.is_empty() {
             st.siblings.remove(&record.item);
@@ -958,7 +962,7 @@ impl ReplicaStore for MemoryStore {
         }
         let outcome = if m.head == key {
             ApplyOutcome::Applied
-        } else if unkept {
+        } else if unkept || !beside {
             // In the log, so it is not taken again, and not held.
             ApplyOutcome::Duplicate
         } else {

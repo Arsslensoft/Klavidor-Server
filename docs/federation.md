@@ -474,6 +474,13 @@ siblings, and a client accepts a head beside them only as `docs/crypto.md` says 
 space"). The rule depends only on the set of versions, so servers
 that hold the same set choose the same head whatever order the versions arrived in.
 
+Nothing replaces a version a server signs again and again as new changes of its own, so what is
+held beside a head is bounded: for each item 64 versions, 16 of them accepted by one server, and
+8 MiB of ciphertext from one server (its first is held whatever its size). Past a bound the versions
+that rank highest stay and the others are in the log as applied. A server that holds more already is
+cut down when the item next changes. An answer to a sync reads at most 16 MiB and 4096 such
+versions, and an item left out comes round once those before it are resolved.
+
 Every change is applied once: a change already in the log, held or replaced, is a duplicate, so a
 resolved sibling can't come back from a server that still sends it. The log, and with it what an
 (origin, sequence number) names, is kept for each vault: a record of one vault that takes the number

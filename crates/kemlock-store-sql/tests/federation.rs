@@ -1598,6 +1598,56 @@ async fn a_moved_spaces_gate_lists_the_promotions_it_kept() {
     );
 }
 
+/// A server can sign one version again and again as new changes of its own. Only so many are held
+/// beside the head, each is applied once, and another server's versions still find room.
+#[tokio::test]
+async fn the_versions_one_origin_leaves_beside_a_head_are_bounded() {
+    let a = memory().await;
+    let b = memory().await;
+    let owner = user_owner();
+    let id = ItemId::random();
+    put(&a, draft(id, owner, None, 1)).await;
+    let (first, signature) = records_of(&a, owner).await.remove(0);
+    let again = |seq: u64, millis: u64| {
+        let mut record = first.clone();
+        record.change.seq = seq;
+        record.change.hlc = Hlc::from_parts(millis, 0);
+        record
+    };
+    for seq in 2..40u64 {
+        ReplicaStore::apply(&b, &again(seq, 1_000_000 + seq), &signature)
+            .await
+            .expect("apply");
+    }
+    let held = ReplicaStore::siblings(&b, owner, id).await.expect("siblings");
+    assert_eq!(held.len(), 16);
+    assert!(
+        held.iter().all(|version| version.change.seq >= 22),
+        "the highest ranked stay"
+    );
+    // One that finds no room is in the log: it is not taken again.
+    let old = again(100, 1);
+    assert_eq!(
+        ReplicaStore::apply(&b, &old, &signature).await,
+        Ok(ApplyOutcome::Duplicate)
+    );
+    assert_eq!(
+        ReplicaStore::holds_change(&b, owner, old.key()).await,
+        Ok(true)
+    );
+    // Another server's version is held beside them.
+    let mut theirs = again(1, 2);
+    theirs.change.origin = ServerId::random();
+    assert_eq!(
+        ReplicaStore::apply(&b, &theirs, &signature).await,
+        Ok(ApplyOutcome::Sibling)
+    );
+    let read = FedAdminRepo::siblings_of_owners(&b, &[owner])
+        .await
+        .expect("read");
+    assert_eq!(read.len(), 17);
+}
+
 #[tokio::test]
 async fn the_siblings_of_several_owners_come_as_one_set_for_each_item() {
     let here = memory().await;
