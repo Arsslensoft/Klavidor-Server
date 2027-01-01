@@ -337,6 +337,10 @@ pub struct Limits {
     /// The same rows over every source: 600 an hour, which bounds what strangers can make the
     /// log hold.
     pub nameless_rows_all: Limiter,
+    /// `GET /config` per address: 120 a minute. Clients read it before they sign in, and a
+    /// device whose home is gone reads a vault's servers from a replica with no session, so
+    /// the route stays open; the limit only stops a flood of those reads.
+    pub config: Limiter,
 }
 
 impl Limits {
@@ -387,6 +391,7 @@ impl Default for Limits {
             emergency_initiate: Limiter::new(3, 86_400),
             nameless_rows: Limiter::new(100, 3600),
             nameless_rows_all: Limiter::new(600, 3600),
+            config: Limiter::new(120, 60),
         }
     }
 }

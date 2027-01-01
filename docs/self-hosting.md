@@ -491,7 +491,7 @@ anywhere). The right password is only ever later, and no number of guesses from 
 refuses it.
 
 Rate limits and replay checks. Each replica keeps these in its own memory: the per-address limits
-(sign-in starts, DPoP proofs, registration, device-approval requests), the per-address-and-account
+(sign-in starts, DPoP proofs, registration, device-approval requests, `/config`), the per-address-and-account
 limit on wrong passwords, and the replay sets of DPoP proofs and spent login states. With several
 replicas behind one load balancer every per-address limit therefore multiplies by the number of
 replicas (a client that spreads its tries over all of them gets that many), and a proof or login

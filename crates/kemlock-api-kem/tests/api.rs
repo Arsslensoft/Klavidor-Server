@@ -41,6 +41,22 @@ async fn config_describes_the_server_and_setup() {
 }
 
 #[tokio::test]
+async fn config_is_held_to_a_rate_per_address() {
+    let app = App::new(false);
+    app.api.limits.config.set_limit(2);
+    let client = app.client();
+    for n in 1..=3 {
+        let reply = client.get("/kem/v1/config").await;
+        if n <= 2 {
+            assert_eq!(reply.status, StatusCode::OK, "{n}: {:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{n}");
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+}
+
+#[tokio::test]
 async fn config_offers_the_licence_and_the_source_without_signing_in() {
     // AGPL-3.0 section 13: every user of the server is offered the source of the version running.
     let app = App::new(false);
