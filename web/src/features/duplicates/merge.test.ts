@@ -401,6 +401,21 @@ describe('a contact’s key from somewhere else', () => {
     expect(plan?.fields['checkedAt']).toBeUndefined();
   });
 
+  it('brings where the key was found only with the key', () => {
+    const kept = vaultItem('contact', { ...bob, updatedAt: 2 });
+    const other = vaultItem(
+      'contact',
+      { ...bob, updatedAt: 1, public: 'THEIRS', source: 'directory', sourceEmail: 'other@b.example' },
+      { owner: SPACE },
+    );
+    const items = [kept, other];
+    const unasked = planMerge(items, defaultPicks(items), NOW);
+    expect(unasked?.fields['source']).toBeUndefined();
+    expect(unasked?.fields['sourceEmail']).toBeUndefined();
+    const picked = planMerge(items, { ...defaultPicks(items), valuesFrom: { public: other.id } }, NOW);
+    expect(picked?.fields).toMatchObject({ public: 'THEIRS', source: 'directory', sourceEmail: 'other@b.example' });
+  });
+
   it('never brings check marks beside a different key the contact already holds', () => {
     const kept = vaultItem('contact', { ...bob, updatedAt: 2, public: 'MINE' });
     const other = vaultItem('contact', { ...bob, updatedAt: 1, public: 'OTHER', checkedFingerprint: 'AB' });

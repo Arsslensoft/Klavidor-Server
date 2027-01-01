@@ -63,6 +63,9 @@ const SETTLED = new Set([
 /** What says the person checked a contact's key. It speaks of one key, and of their own check. */
 const CHECK_MARKS = ['checkedAt', 'checkedFingerprint', 'checkedAddresses'] as const;
 
+/** What says where a contact's key was found. */
+const KEY_ORIGIN = ['source', 'sourceEmail'] as const;
+
 /** Whether `donor`'s `member` of the kept item is a check mark that is not the kept item's to take. */
 export function foreignMark(member: string, kept: VaultItem, donor: VaultItem): boolean {
   return kept.kind === 'contact' && (CHECK_MARKS as readonly string[]).includes(member) && donor.owner !== kept.owner;
@@ -78,7 +81,7 @@ export function asksFirst(key: string, kept: VaultItem, donor: VaultItem): boole
 
 /** Members that describe another and go with it: a private key's `protected` flag, a key's source. */
 export const GOES_WITH: Record<string, Record<string, readonly string[]>> = {
-  contact: { public: ['source', 'checkedAt', 'checkedFingerprint', 'checkedAddresses'] },
+  contact: { public: ['source', 'sourceEmail', 'checkedAt', 'checkedFingerprint', 'checkedAddresses'] },
   'pgp-key': { private: ['protected'] },
 };
 
@@ -86,8 +89,8 @@ export const GOES_WITH: Record<string, Record<string, readonly string[]>> = {
  * The members the kept item lacks, each from the newest copy that has it (`others` come newest
  * first), as the fields to write to the kept item. A key's private half brings its `protected` flag,
  * a contact's public key its source and checks, so a value never lands beside another's description.
- * A contact takes no key from another place unasked, and no check marks but its own owner's, for the
- * key it ends up with.
+ * A contact takes no key from another place unasked, where it was found only with the key, and no
+ * check marks but its own owner's, for the key it ends up with.
  */
 export function fillMissing(kept: VaultItem, others: readonly VaultItem[]): ItemData {
   const own = kept.data ?? {};
@@ -100,6 +103,8 @@ export function fillMissing(kept: VaultItem, others: readonly VaultItem[]): Item
       // Check marks are filled below, beside the key they are about.
       if (kept.kind === 'contact' && (CHECK_MARKS as readonly string[]).includes(key)) continue;
       if (asksFirst(key, kept, donor)) continue;
+      // It speaks of the donor's key, which is not taken here.
+      if (kept.kind === 'contact' && (KEY_ORIGIN as readonly string[]).includes(key) && donor.owner !== kept.owner) continue;
       fields[key] = value;
       for (const also of GOES_WITH[kept.kind]?.[key] ?? []) {
         const extra = foreignMark(also, kept, donor) ? undefined : donor.data?.[also];
