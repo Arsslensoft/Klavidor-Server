@@ -1100,14 +1100,17 @@ impl<S: FedStore> Replica<S> {
     // ---- catching up ----
 
     /// How this server ranks the versions of `vault`: by revision from the first time every server
-    /// of its set advertises it, and by revision from then on.
+    /// of its set advertises it, and by revision from then on. An owner that takes signed writes
+    /// only is ranked by revision whatever a server of its set advertises: what a peer says of
+    /// itself can't turn that owner's rollback protection off.
     pub(crate) async fn rank_of(&self, vault: Owner) -> Result<Rank> {
         if self.store.revision_ranked(vault).await? {
             return Ok(Rank::Revision);
         }
-        if self
-            .vault_advertises(vault, writes::SIGNED_WRITES_CAPABILITY)
-            .await?
+        if self.store.owner_signed_only(vault).await?
+            || self
+                .vault_advertises(vault, writes::SIGNED_WRITES_CAPABILITY)
+                .await?
         {
             self.store.pin_revision_ranking(vault).await?;
             return Ok(Rank::Revision);
@@ -2175,6 +2178,23 @@ mod tests {
                 .expect("cursor")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_signed_only_owner_is_ranked_by_revision_whatever_a_peer_advertises() {
+        let t = two().await;
+        let a = t.a.server_id();
+        let address = vec!["https://a.example.org".to_owned()];
+        t.b.store
+            .update_peer_descriptor(a, "A", &address, &[])
+            .await
+            .expect("update");
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Clock);
+        t.b.store
+            .set_owner_signed_only(t.vault, true)
+            .await
+            .expect("signed only");
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
     }
 
     #[tokio::test]

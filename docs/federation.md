@@ -469,7 +469,10 @@ concurrent edits of one revision are still ordered by clock. A server that doesn
 the ranking is part of what every server of a set must be upgraded for. A server ranks
 a vault by revision from the first time every server of its set says it does, and keeps doing so:
 a server that later leaves the capability out of its own descriptor does not turn rollback
-protection off for the others.) It
+protection off for the others. An owner that takes signed writes only is ranked by revision
+from the start, whatever a server of its set says of itself. For any other owner, a server of the
+set that never said it ranks by revision keeps the vault on the clock, and that includes a
+hostile one.) It
 is what devices sync. The others are **siblings**, kept until a write
 supersedes them; the next Klavidor app to sync merges them with its field-level merge and writes a
 version whose lineage names every one. A space's item is no different: its members are served the
