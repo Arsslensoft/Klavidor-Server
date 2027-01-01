@@ -1686,6 +1686,11 @@ impl<S: FedStore> Replica<S> {
                     record,
                     status,
                 };
+                // The signed-only flag is stored before its record: a record kept as applied is
+                // not fetched again, so a flag that failed to store after it would stay off.
+                if status == HomeStatus::Applied && stored.record.kind == crate::signedflag::KIND {
+                    self.apply_signed_writes_record(&stored.record).await?;
+                }
                 if release {
                     // Should the put below fail, the record is no longer held and the cursor is
                     // still behind it, so the next visit fetches it again.
@@ -1728,6 +1733,8 @@ impl<S: FedStore> Replica<S> {
             .await?
             .ok_or(FedError::UnknownVault)?;
         let record = PromotionRecord::build(&current, self.server_id(), now)?;
+        // As the new home this server says the flag to the others: it must hold it first.
+        self.restore_signed_writes(vault).await?;
         let signed = record.sign(&self.identity().signing)?.encode();
         let mut next = home::apply_promotion(&current, &record)?;
         next.promotion = Some(signed.clone());
@@ -3465,6 +3472,31 @@ mod tests {
             t.a.serve(t.b.server_id(), &Request::Summary { vault: t.vault }, NOW)
                 .await;
         assert!(matches!(served.response, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_signed_only_flag_that_failed_to_store_is_fetched_again() {
+        let t = two().await;
+        let a = t.a.server_id();
+        t.a.store.set_signed_only(t.vault, true);
+        assert_eq!(t.a.publish_signed_writes(t.vault).await, Ok(true));
+        let mut b_from_a = Direct {
+            remote: &t.a,
+            caller: t.b.server_id(),
+        };
+        t.b.store.set_flag_unwritable(true);
+        assert!(
+            t.b.pull_home_records(&mut b_from_a, a, t.vault)
+                .await
+                .is_err()
+        );
+        t.b.store.set_flag_unwritable(false);
+        let pulled =
+            t.b.pull_home_records(&mut b_from_a, a, t.vault)
+                .await
+                .expect("pulls again");
+        assert_eq!(pulled.applied, 1);
+        assert_eq!(t.b.store.owner_signed_only(t.vault).await, Ok(true));
     }
 
     #[tokio::test]

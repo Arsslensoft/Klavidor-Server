@@ -750,6 +750,9 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         if let Err(e) = self.replica.replay_member_records().await {
             tracing::warn!(error = %e, "stored member records couldn't be applied: tried again at the next start");
         }
+        if let Err(e) = self.replica.restore_signed_writes_flags().await {
+            tracing::warn!(error = %e, "the signed-only flags couldn't be checked: tried again at the next start");
+        }
         let mut every = tokio::time::interval(TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

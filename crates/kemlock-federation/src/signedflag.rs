@@ -16,7 +16,8 @@
 
 use crate::cbor::Value;
 use crate::error::{FedError, Result};
-use crate::home::HomeRecord;
+use crate::home::{HomeRecord, Policy};
+use crate::publish::whole_records;
 use crate::replicate::{FedStore, Replica};
 use kemlock_domain::Owner;
 
@@ -76,14 +77,15 @@ impl<S: FedStore> Replica<S> {
             .await
     }
 
-    /// Applies a `signed-writes` home record this server stored as applied. The home speaks only
-    /// for its own vault: a record that names another owner is ignored.
-    pub(crate) async fn apply_signed_writes_record(&self, record: &HomeRecord) {
+    /// Applies a `signed-writes` home record this server stored, or is about to store, as applied.
+    /// The home speaks only for its own vault: a record that names another owner is ignored, as is
+    /// one that doesn't read. An error is the store's: the flag is not set.
+    pub(crate) async fn apply_signed_writes_record(&self, record: &HomeRecord) -> Result<()> {
         let (owner, required) = match read(&record.payload) {
             Ok(read) => read,
             Err(e) => {
                 tracing::warn!(error = %e, "a signed-writes record is not valid");
-                return;
+                return Ok(());
             }
         };
         if owner != record.vault {
@@ -91,11 +93,46 @@ impl<S: FedStore> Replica<S> {
                 vault = ?record.vault,
                 "a signed-writes record for another owner was refused"
             );
-            return;
+            return Ok(());
         }
-        if let Err(e) = self.store.set_owner_signed_only(owner, required).await {
-            tracing::warn!(error = %e, "the signed-only flag could not be stored");
+        self.store.set_owner_signed_only(owner, required).await?;
+        Ok(())
+    }
+
+    /// Turns the flag of `vault` on when the newest record another server sent asks for it and it
+    /// is off: a record is not sent again, so a flag that was never stored would stay off. It is
+    /// only ever turned on here.
+    pub(crate) async fn restore_signed_writes(&self, vault: Owner) -> Result<()> {
+        if self.store.owner_signed_only(vault).await? {
+            return Ok(());
         }
+        let records = self.held_home_records(vault).await?;
+        let newest = whole_records(&records)
+            .into_iter()
+            .rev()
+            .find(|record| record.kind == KIND);
+        // What this server signed itself says nothing its own flag doesn't.
+        if let Some(record) = newest.filter(|record| record.signer != self.server_id()) {
+            self.apply_signed_writes_record(&record).await?;
+        }
+        Ok(())
+    }
+
+    /// [`restore_signed_writes`](Self::restore_signed_writes) for every vault this server holds a
+    /// copy of.
+    pub(crate) async fn restore_signed_writes_flags(&self) -> Result<()> {
+        let me = self.server_id();
+        let mut failed = Ok(());
+        for settings in self.store.list_vaults().await? {
+            if settings.policy == Policy::Federated
+                && settings.home != me
+                && let Err(e) = self.restore_signed_writes(settings.owner).await
+            {
+                // One vault that can't be read doesn't hold back the others.
+                failed = Err(e);
+            }
+        }
+        failed
     }
 }
 
@@ -103,7 +140,7 @@ impl<S: FedStore> Replica<S> {
 mod tests {
     use super::*;
     use crate::memory::MemoryStore;
-    use crate::ports::{HomeStatus, ReplicaStore, VaultRepo};
+    use crate::ports::{HomeStatus, ReplicaStore, StoredHomeRecord, VaultRepo};
     use crate::suite::Suite;
     use crate::testing::identity;
     use kemlock_domain::{ServerId, UserId};
@@ -188,6 +225,31 @@ mod tests {
             .expect("a record");
         assert_eq!(last.status, HomeStatus::Applied);
         assert_eq!(read(&last.record.payload), Ok((owner, false)));
+    }
+
+    #[tokio::test]
+    async fn a_flag_lost_after_its_record_was_kept_is_turned_on_again() {
+        let b = replica(2);
+        let owner = Owner::User(UserId::random());
+        let home = ServerId::random();
+        b.store
+            .put_home_record(&StoredHomeRecord {
+                signed: Vec::new(),
+                record: HomeRecord {
+                    vault: owner,
+                    index: crate::home::home_index(1, 1),
+                    epoch: 1,
+                    kind: KIND.to_owned(),
+                    payload: payload(owner, true),
+                    signer: home,
+                },
+                status: HomeStatus::Applied,
+            })
+            .await
+            .expect("kept");
+        assert!(!b.store.owner_signed_only(owner).await.expect("flag"));
+        b.restore_signed_writes(owner).await.expect("restored");
+        assert!(b.store.owner_signed_only(owner).await.expect("flag"));
     }
 
     #[tokio::test]

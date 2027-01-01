@@ -411,7 +411,9 @@ record checks, before it applies it:
 reaches the replicas as a home record of kind `signed-writes`, deterministic CBOR `{0: 1, 1: owner (17
 bytes), 2: 1 or 0}`, made once when the flag is set and again when it is cleared (an owner that never
 asked has none). A replica applies it under the epoch fence like every home record, and only for the
-vault whose home sent it. A server that doesn't know the kind keeps it for relaying and ignores it, so
+vault whose home sent it. It stores the flag before it keeps the record, so a failed store has the
+record fetched again, and at its start, and before it promotes itself, it turns on a flag that the
+newest record of another server asks for and it does not hold. A server that doesn't know the kind keeps it for relaying and ignores it, so
 it is safe to publish before every server is upgraded, and such a server just doesn't hold the flag.
 
 **Mixed versions.** A server that doesn't know field 15 refuses the record and, with it, the batch it came

@@ -218,6 +218,8 @@ struct Extras {
     offers: BTreeMap<Owner, crate::extra::StoredOffer>,
     /// The owners that accept signed `kem1` writes only.
     signed_only: HashSet<Owner>,
+    /// Whether storing that flag fails.
+    flag_unwritable: bool,
     /// The owners pinned to ranking by revision.
     rank_pins: HashSet<Owner>,
 }
@@ -329,6 +331,11 @@ impl MemoryStore {
 
     fn extras(&self) -> MutexGuard<'_, Extras> {
         self.extras.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes storing an owner's signed-only flag fail, or work again.
+    pub fn set_flag_unwritable(&self, unwritable: bool) {
+        self.extras().flag_unwritable = unwritable;
     }
 
     /// Makes reading `vault`'s home records fail.
@@ -948,6 +955,9 @@ impl ReplicaStore for MemoryStore {
     }
 
     async fn set_owner_signed_only(&self, owner: Owner, required: bool) -> Result<(), StoreError> {
+        if self.extras().flag_unwritable {
+            return Err(StoreError::Backend("the flag can't be stored".to_owned()));
+        }
         self.set_signed_only(owner, required);
         Ok(())
     }

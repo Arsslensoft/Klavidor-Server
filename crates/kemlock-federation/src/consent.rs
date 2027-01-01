@@ -543,7 +543,9 @@ impl<S: FedStore> Replica<S> {
             return;
         }
         if record.kind == crate::signedflag::KIND {
-            self.apply_signed_writes_record(record).await;
+            if let Err(e) = self.apply_signed_writes_record(record).await {
+                tracing::warn!(error = %e, "the signed-only flag could not be stored");
+            }
             return;
         }
         if record.kind == members::SIGNED_OUT_KIND {
