@@ -53,6 +53,8 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The account a space counts towards, where a test says.
+    charged: HashMap<Owner, UserId>,
     /// The account lookups made since they were last taken, to compare the work of two requests.
     account_reads: Vec<&'static str>,
     /// The running writes to accounts' keys that are marked.
@@ -457,6 +459,11 @@ impl FakeStore {
 
     pub(crate) fn set_purged(&self, owner: Owner, purged: VersionVector) {
         self.lock().purged.insert(owner, purged);
+    }
+
+    /// Says which account `owner`'s storage counts towards.
+    pub(crate) fn set_charged(&self, owner: Owner, account: UserId) {
+        self.lock().charged.insert(owner, account);
     }
 
     pub(crate) fn server(&self) -> ServerId {
@@ -1263,6 +1270,13 @@ impl ItemStore for FakeStore {
             vault_bytes: bytes as u64,
             ..Default::default()
         }))
+    }
+
+    async fn charged_account(&self, owner: Owner) -> Result<Option<UserId>, StoreError> {
+        Ok(match owner {
+            Owner::User(user) => Some(user),
+            Owner::Space(_) => self.lock().charged.get(&owner).copied(),
+        })
     }
 
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {

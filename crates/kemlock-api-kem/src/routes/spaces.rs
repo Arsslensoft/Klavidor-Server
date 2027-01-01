@@ -1873,6 +1873,7 @@ where
     crate::limits::check_resealed(
         &env.api.store,
         &env.api.live,
+        caller.actor().user,
         Owner::Space(space),
         &resealed,
     )

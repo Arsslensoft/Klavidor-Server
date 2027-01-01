@@ -180,7 +180,7 @@ where
     // Before the limits: only who may write an owner learns whether it has room.
     check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
     let _turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
-    crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
+    crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
         (Owner::User(_), Some(_)) => {
@@ -279,7 +279,8 @@ where
     let _turns = gate_owners(&env.api.store, actor.user, owners).await?;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
-        crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;
+        crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &incoming)
+            .await?;
     }
     // A batch of vault items alone is the plain batch; one that names a space or a collection
     // goes through the spaces' step, which stores vault and space items together.

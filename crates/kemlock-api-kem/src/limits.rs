@@ -5,7 +5,9 @@ use crate::problem::Problem;
 use axum::http::StatusCode;
 use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, StorageUse};
+use kemlock_app::quota::{
+    CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, StorageLimits, StorageUse,
+};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
@@ -94,6 +96,16 @@ async fn used<S: ItemStore>(store: &S, owner: Owner) -> Result<Option<StorageUse
         .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))
 }
 
+/// The limits `writer`'s writes are held to, when `account` is charged for them.
+fn limits_for(live: &Live, writer: UserId, account: Option<UserId>) -> StorageLimits {
+    let limits = live.storage_limits();
+    if account.is_some_and(|account| account != writer) {
+        limits.for_member()
+    } else {
+        limits
+    }
+}
+
 /// Refuses a space past `KEMLOCK_USER_SPACE_LIMIT`, or any on a full disk.
 pub(crate) async fn check_new_space<S: ItemStore>(
     store: &S,
@@ -151,11 +163,21 @@ pub(crate) async fn check_growth<S: ItemStore>(
     owner: Owner,
     grown: u64,
 ) -> Result<(), Problem> {
+    growth_within(store, live, live.storage_limits(), owner, grown).await
+}
+
+/// [`check_growth`] against `limits`.
+async fn growth_within<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    limits: StorageLimits,
+    owner: Owner,
+    grown: u64,
+) -> Result<(), Problem> {
     // A full disk takes no more than the little that saving an item again can add.
     if grown > GROWTH_SLACK {
         server_has_room(live)?;
     }
-    let limits = live.storage_limits();
     if grown == 0 || limits.is_unlimited() {
         return Ok(());
     }
@@ -197,6 +219,7 @@ fn room_of(old: &ItemSize) -> u64 {
 pub(crate) async fn check_resealed<S: ItemStore>(
     store: &S,
     live: &Live,
+    writer: UserId,
     owner: Owner,
     items: &[(ItemId, u64)],
 ) -> Result<(), Problem> {
@@ -212,7 +235,8 @@ pub(crate) async fn check_resealed<S: ItemStore>(
             .map_or(0, |old| length.saturating_sub(room_of(old)));
         grown.saturating_add(excess)
     });
-    check_growth(store, live, owner, grown).await
+    let limits = limits_for(live, writer, charged(store, owner).await?);
+    growth_within(store, live, limits, owner, grown).await
 }
 
 /// The stored length a write gives its item: ciphertext, item key and signature together; `None`
@@ -244,6 +268,15 @@ struct Added {
     history: u64,
 }
 
+impl Added {
+    fn add(&mut self, other: &Added) {
+        self.new = self.new.saturating_add(other.new);
+        self.grown = self.grown.saturating_add(other.grown);
+        self.stretched |= other.stretched;
+        self.history = self.history.saturating_add(other.history);
+    }
+}
+
 /// Holds item writes to the limits. New items must fit and take room on the disk, and so does a
 /// deletion of an item the server doesn't hold, which stores a tombstone. A stored item may always
 /// be deleted or written no longer than it is, and may grow as
@@ -253,6 +286,7 @@ struct Added {
 pub(crate) async fn check_items<S: ItemStore>(
     store: &S,
     live: &Live,
+    writer: UserId,
     writes: &[&ItemWrite],
 ) -> Result<(), Problem> {
     let limits = live.storage_limits();
@@ -294,7 +328,18 @@ pub(crate) async fn check_items<S: ItemStore>(
             }
         }
     }
+    // Spaces that count towards one account are added up together.
+    let mut accounts: BTreeMap<[u8; 17], (Owner, Option<UserId>, Added)> = BTreeMap::new();
     for (owner, added) in owners.into_values() {
+        let account = charged(store, owner).await?;
+        accounts
+            .entry(account.map_or(owner, Owner::User).to_bytes())
+            .or_insert_with(|| (owner, account, Added::default()))
+            .2
+            .add(&added);
+    }
+    for (owner, account, added) in accounts.into_values() {
+        let limits = limits_for(live, writer, account);
         if added.new > 0 || added.stretched {
             server_has_room(live)?;
         }

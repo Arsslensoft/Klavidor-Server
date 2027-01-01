@@ -151,6 +151,16 @@ impl StorageLimits {
         fits_total && fits_vault
     }
 
+    /// The limits for a write by someone other than the account charged for it: a member filling
+    /// a space leaves its Owner a tenth of each limit for their own things.
+    pub fn for_member(self) -> StorageLimits {
+        let less = |limit: Option<u64>| limit.map(|limit| limit - limit / 10);
+        StorageLimits {
+            total: less(self.total),
+            vault: less(self.vault),
+        }
+    }
+
     /// Whether `added` more bytes of change log fit. The log of one account may take as much as
     /// the vault limit (the total limit where there is no vault limit); past that a stored item
     /// can't be written again, though it can still be deleted.
@@ -234,6 +244,21 @@ mod tests {
         assert!(limits.keeps_history(&used, 100));
         assert!(!limits.keeps_history(&used, 101));
         assert!(StorageLimits::default().keeps_history(&used, u64::MAX));
+    }
+
+    #[test]
+    fn a_member_is_held_to_nine_tenths() {
+        let limits = StorageLimits {
+            total: Some(1_000),
+            vault: None,
+        };
+        assert_eq!(
+            limits.for_member(),
+            StorageLimits {
+                total: Some(900),
+                vault: None
+            }
+        );
     }
 
     #[test]

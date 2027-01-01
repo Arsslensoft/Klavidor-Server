@@ -921,7 +921,9 @@ The server keeps the last 128 entries of each item's change log. The log of one 
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
 again.
 
-A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
+A space counts towards its longest-standing Owner. What anyone else writes there is held to nine
+tenths of each limit, so that members can't take the room that Owner needs for their own things.
+The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
 again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`,

@@ -920,7 +920,8 @@ where
         ));
     }
     let held: Vec<_> = held.into_iter().collect();
-    crate::limits::check_resealed(&api.store, &api.live, Owner::User(user), &held).await?;
+    crate::limits::check_resealed(&api.store, &api.live, user, Owner::User(user), &held)
+        .await?;
     let staged = rotation
         .stage(user, rotation_id, request.to_version, items)
         .await?;
@@ -1033,8 +1034,8 @@ where
             let _turn = crate::limits::gate(user).await;
             if !api.live.storage_limits().is_unlimited() {
                 let staged = rotation.staged_lengths(user, request.rotation).await?;
-                crate::limits::check_resealed(&api.store, &api.live, Owner::User(user), &staged)
-                    .await?;
+                let owner = Owner::User(user);
+                crate::limits::check_resealed(&api.store, &api.live, user, owner, &staged).await?;
             }
             // The account as it is when the password is checked: the install writes only while the
             // row is still this one.

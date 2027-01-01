@@ -8,6 +8,7 @@ use fakes::{FakeEnv, FakeStore, actor};
 use file_fakes::{FakeAttachments, FakeBlobs, VecBody, kma1_bytes};
 use kemlock_app::Actor;
 use kemlock_app::files::{DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes};
+use kemlock_app::quota::{QuotaRefusal, StorageLimits};
 use kemlock_domain::spaces::{CollectionPermission, SpaceRole};
 use kemlock_domain::{Attachment, ItemId, Owner, SpaceId, UserId};
 use space_fakes::{SpaceWorld, Spaces};
@@ -191,4 +192,23 @@ async fn an_outsider_and_a_removed_member_get_no_file_of_a_space() {
         c.delete().execute(&actor(c.sam), c.item, file.id).await,
         Err(FileError::KeysPending)
     );
+}
+
+#[tokio::test]
+async fn a_member_leaves_the_owner_a_tenth_of_the_storage() {
+    let c = Ctx::new().await;
+    c.w.world.store.set_charged(Owner::Space(c.space), c.sam);
+    let mut start = c.start();
+    start.config.storage = StorageLimits {
+        total: Some(100_000),
+        vault: None,
+    };
+    assert!(matches!(
+        start.execute(&actor(c.ana), c.item, 95_000).await,
+        Err(FileError::Quota(QuotaRefusal::Exceeded))
+    ));
+    start
+        .execute(&actor(c.sam), c.item, 95_000)
+        .await
+        .expect("the Owner may use their own room");
 }
