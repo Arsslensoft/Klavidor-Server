@@ -1994,26 +1994,40 @@ impl SqlStore {
             }
             None => false,
         };
-        // A copy that was planted with other keys takes the bundle a space here has confirmed,
-        // even at the same version: that is the copy catching up, not a roll-back.
-        if let (Owner::Space(space), Some(_)) = (vault, &existing)
+        // A copy that was planted with other keys takes the bundle the space has on record,
+        // at the held version or a higher one. An older bundle is a roll-back, even when a
+        // stale confirmation still names it. A chained space is matched against the chain.
+        if let (Owner::Space(space), Some(current)) = (vault, &existing)
+            && account.key_version >= current.key_version
             && user.public_bundle != account.public_bundle
-            && let Some(place) = crate::tables::space_tables::members::Entity::find_by_id((
-                space.0,
-                account.id.0,
-            ))
-            .one(self.writer())
-            .await
-            .store()?
             && let Ok(bundle) = kemlock_crypto::bundle::Bundle::from_bytes(&account.public_bundle)
-            && place.confirmed_fingerprint.as_deref() == Some(bundle.fingerprint().as_slice())
         {
-            user.kdf = account.kdf.clone();
-            user.wrapped_root_key = account.wrapped_root_key.clone();
-            user.public_bundle = account.public_bundle.clone();
-            user.bundle_signature = account.bundle_signature.clone();
-            user.sealed_private_keys = account.sealed_private_keys.clone();
-            user.key_version = account.key_version;
+            let fingerprint = bundle.fingerprint();
+            let on_record = if let Some((_, state)) =
+                kemlock_app::spaces::SpaceChainRepo::chain_state(self, space).await?
+            {
+                state
+                    .members
+                    .get(account.id.0.as_bytes())
+                    .and_then(|member| member.bundle.as_ref())
+                    .is_some_and(|held| held.fingerprint() == fingerprint)
+            } else {
+                crate::tables::space_tables::members::Entity::find_by_id((space.0, account.id.0))
+                    .one(self.writer())
+                    .await
+                    .store()?
+                    .is_some_and(|place| {
+                        place.confirmed_fingerprint.as_deref() == Some(fingerprint.as_slice())
+                    })
+            };
+            if on_record {
+                user.kdf = account.kdf.clone();
+                user.wrapped_root_key = account.wrapped_root_key.clone();
+                user.public_bundle = account.public_bundle.clone();
+                user.bundle_signature = account.bundle_signature.clone();
+                user.sealed_private_keys = account.sealed_private_keys.clone();
+                user.key_version = account.key_version;
+            }
         }
         // The address. A space's record writes none: the account's own server does.
         if matches!(vault, Owner::Space(_)) || user.email.is_reserved() {

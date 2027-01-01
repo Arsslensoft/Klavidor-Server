@@ -1616,3 +1616,74 @@ async fn a_chained_space_checks_a_writer_against_the_chain_not_the_copy() {
         Ok(None)
     );
 }
+
+#[tokio::test]
+async fn a_chained_copy_keeps_the_chain_keys_when_an_older_bundle_arrives() {
+    use kemlock_app::ports::UserRepo;
+    use kemlock_app::spaces::SpaceRepo;
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::home::VaultFederation;
+    use kemlock_federation::members::MemberAccount;
+    use kemlock_federation::ports::VaultRepo;
+
+    let store = memory().await;
+    let space = SpaceId(Uuid::new_v4());
+    let (sam, ana) = (UserId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let sam_keys = Person::new(*sam.0.as_bytes(), 1);
+    let ana_keys = Person::new(*ana.0.as_bytes(), 2);
+    let mut real = Real::new(space);
+    let ana_now = ana_keys.rotated(7, 2);
+    let steps = [
+        real.chain.create(&sam_keys, *Uuid::new_v4().as_bytes()),
+        real.chain.invite(&sam_keys, ana_keys.id, sc::Role::Member),
+        real.chain.confirm(&sam_keys, &ana_keys),
+        real.chain.rekey(&ana_keys, &ana_now),
+    ];
+    real.store(&store, &steps).await;
+
+    let me = kemlock_app::ports::ServerInfo::server_id(&store);
+    let home = kemlock_domain::ServerId::random();
+    let other = kemlock_domain::ServerId::random();
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+
+    let template = common::user(&common::unique_email("chain-catch-up"));
+    let account = |person: &Person, version: u32| MemberAccount {
+        id: ana,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: person.bytes(),
+        bundle_signature: person.self_signature(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: version,
+        created_at: NOW.unix_timestamp(),
+        updated_at: NOW.unix_timestamp(),
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(space), other, &account(&ana_now, 2))
+        .await
+        .expect("the chain keys");
+    assert_eq!(SpaceRepo::copy_acts_in(&store, space, ana).await, Ok(true));
+
+    store
+        .apply_member_account(Owner::Space(space), other, &account(&ana_keys, 1))
+        .await
+        .expect("older");
+    let held = UserRepo::by_id(&store, ana)
+        .await
+        .expect("read")
+        .expect("the copy");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(held.public_bundle, ana_now.bytes());
+    assert_eq!(SpaceRepo::copy_acts_in(&store, space, ana).await, Ok(true));
+}

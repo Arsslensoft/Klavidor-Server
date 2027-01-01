@@ -1090,6 +1090,17 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .await
         .expect("replaced");
     assert_eq!(acts(&store, space, user).await, Ok(false));
+    // An older bundle that still matches the confirmation does not roll the held keys back.
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("older");
+    let held = UserRepo::by_id(&store, user)
+        .await
+        .expect("read")
+        .expect("the copy");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // A member without a confirmation: no place.
     let bare = member(space, user, SpaceRole::Member, MemberState::Confirmed);
