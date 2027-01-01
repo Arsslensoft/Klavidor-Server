@@ -1388,13 +1388,21 @@ export function isOnlyOwner(detail: Pick<SpaceDetail, 'view' | 'members'>): bool
   );
 }
 
+/** Whether a restore brought back members nobody has decided about yet. */
+export function sealingHeld(detail: SpaceDetail): boolean {
+  if (detail.trust?.kind !== 'verified') return false;
+  return (detail.trust.returned?.length ?? 0) > 0 || spaceWritesHeld(detail.view.space.id);
+}
+
 /**
  * Shares the keys this account holds with the members who are awaiting them ("Using the state",
  * "Sealing"): a member confirmed by someone who didn't hold a key waits for the next holder to
  * open the space. Makes no record when no one awaits a key this browser holds. Says whether it did.
+ * Nothing is sealed while a restored server's returned members wait to be removed or kept: they are
+ * among those who would be sealed to.
  */
 export async function sealPending(deps: SpaceDeps, detail: SpaceDetail): Promise<boolean> {
-  if (detail.trust?.kind !== 'verified' || !detail.readable) return false;
+  if (detail.trust?.kind !== 'verified' || !detail.readable || sealingHeld(detail)) return false;
   const { appended } = await appendChange(deps, detail, { action: 'seal' });
   return appended;
 }

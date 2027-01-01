@@ -62,6 +62,7 @@ import {
   resealItems,
   revokeGrant,
   sealPending,
+  sealingHeld,
   setGroupMembers,
   setPolicies,
   memberName,
@@ -222,7 +223,9 @@ export default function SpaceDetail() {
   // who holds keys, so a reader of a space is never asked anything.
   const sealedAt = useRef('');
   useEffect(() => {
-    if (!detail || detail.trust?.kind !== 'verified' || !detail.readable || detail.moved) return;
+    // Not marked as done while a restore holds it: it runs again once the returned members are
+    // removed or kept, which need not move the chain's head.
+    if (!detail || detail.trust?.kind !== 'verified' || !detail.readable || detail.moved || sealingHeld(detail)) return;
     const head = detail.trust.view.head;
     const at = `${spaceId}:${head?.seq ?? ''}:${head?.link ?? ''}`;
     if (sealedAt.current === at) return;

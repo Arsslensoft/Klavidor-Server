@@ -911,6 +911,16 @@ describe('changing a space that has a chain', () => {
     // A space with no chain, or one that isn't checked, is left alone.
     expect(await sealPending(spaceDeps, detail())).toBe(false);
   });
+
+  it('shares no key while a restore’s returned members wait to be removed or kept', async () => {
+    const { spaceDeps, api, crypto, loaded } = chainedDeps();
+    crypto.built = { ok: true, records: [{ entry: 'ZW50cnk', signature: 'c2ln' }], seals: [], names: [] };
+    if (loaded.trust?.kind !== 'verified') throw new Error('fixture');
+    const returned = { ...loaded, trust: { ...loaded.trust, returned: [LEE] } };
+    expect(await sealPending(spaceDeps, returned)).toBe(false);
+    expect(crypto.changes).toEqual([]);
+    expect(api.appendChain).not.toHaveBeenCalled();
+  });
 });
 
 /** The signed manifest of the space as it lists `items`: each with its revision and ciphertext hash. */
