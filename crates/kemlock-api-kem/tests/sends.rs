@@ -878,6 +878,42 @@ async fn made_up_access_ids_do_not_reset_a_sends_count_and_an_address_has_its_ow
     assert!(limited, "the address was never limited");
 }
 
+#[tokio::test]
+async fn an_update_cannot_grow_a_send_past_the_total_limit_or_on_a_full_disk() {
+    let rig = Rig::signed_in().await;
+    let made = rig.make(rig.note_body(json!({}))).await;
+    let uri = format!("/kem/v1/sends/{}", made["id"].as_str().expect("an id"));
+    let edit = |payload: &str, disabled: bool| {
+        json!({
+            "meta": made["meta"],
+            "payload": payload,
+            "disabled": disabled,
+            "deletionAt": rig.deletion(),
+        })
+    };
+    let kept = made["payload"].as_str().expect("a payload").to_owned();
+    let longer = b64(&[3; 4000]);
+
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(1000),
+            vault: None,
+        });
+    let refused = rig.call("PUT", &uri, Some(edit(&longer, false))).await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+
+    rig.app.api.live.set_storage_limits(Default::default());
+    rig.app.api.live.set_storage_low(true);
+    let refused = rig.call("PUT", &uri, Some(edit(&longer, false))).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+    // Switching it off adds nothing, so it still works.
+    let off = rig.call("PUT", &uri, Some(edit(&kept, true))).await;
+    assert_eq!(off.status, StatusCode::OK, "{:?}", off.json());
+    rig.app.api.live.set_storage_low(false);
+}
+
 // ---- file Sends ----
 
 #[tokio::test]

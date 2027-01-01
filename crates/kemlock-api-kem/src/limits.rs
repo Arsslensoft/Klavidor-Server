@@ -119,6 +119,32 @@ pub(crate) async fn check_growth<S: ItemStore>(
     }
 }
 
+/// Refuses an edit that makes a text Send longer than the limits or the disk take. Hold the
+/// account's [`gate`] from reading the stored Send until the edit is written. An edit that adds
+/// nothing, such as switching a Send off, always passes.
+pub(crate) async fn check_send_growth<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    user: UserId,
+    grown: u64,
+) -> Result<(), Problem> {
+    if grown == 0 {
+        return Ok(());
+    }
+    server_has_room(live)?;
+    let limits = live.storage_limits();
+    if limits.is_unlimited() {
+        return Ok(());
+    }
+    match used(store, Owner::User(user)).await? {
+        // As an item, up to twice the vault limit; and never past the total one.
+        Some(used) if !limits.lets_grow(&used, grown) || !limits.takes(&used, 0, grown) => {
+            Err(storage_full())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Holds items sealed again (a key replacement, a key rotation) to the limits. Each comes as its
 /// id and the length of its new ciphertext and item key together. One written about as long as it
 /// is always passes; what `owner`'s items gain beyond that counts as growth.

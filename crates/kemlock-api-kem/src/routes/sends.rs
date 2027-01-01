@@ -52,7 +52,7 @@ use kemlock_crypto::{kma1, send as format};
 use kemlock_domain::sends::{
     NewSend, SendFileFormat, SendFormat, SendId, SendKind, SendOptions, SendRecord,
 };
-use kemlock_domain::{Owner, UserId};
+use kemlock_domain::UserId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::IpAddr;
@@ -1010,6 +1010,9 @@ where
         sends
             .refuse_change_to_copy(view, authed.actor.user, id)
             .await?;
+        // Held from the read to the write, as making a Send does: updates sent together can't
+        // each be measured against the same usage.
+        let _turn = crate::limits::gate(authed.actor.user).await;
         let stored = sends
             .list()
             .load(&authed.actor, &[id])
@@ -1019,10 +1022,10 @@ where
             let kept = input.payload.as_ref().unwrap_or(&stored.payload);
             let grown = ((input.meta.len() + kept.len()) as u64)
                 .saturating_sub((stored.meta.len() + stored.payload.len()) as u64);
-            crate::limits::check_growth(
+            crate::limits::check_send_growth(
                 &sends.0.api.store,
                 &sends.0.api.live,
-                Owner::User(authed.actor.user),
+                authed.actor.user,
                 grown,
             )
             .await?;
