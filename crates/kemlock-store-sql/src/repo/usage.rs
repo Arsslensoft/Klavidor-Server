@@ -10,7 +10,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{CHANGE_ROW_BYTES, FILE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
@@ -29,6 +29,20 @@ fn owners() -> Select<members::Entity> {
         .filter(members::Column::State.eq(MemberState::Confirmed.as_str()))
         .order_by_asc(members::Column::InvitedAt)
         .order_by_asc(members::Column::UserId)
+}
+
+/// `SELECT 1 FROM items WHERE items.id = changes.item_id`: the item of the entry at hand is there.
+fn item_of_change() -> SelectStatement {
+    // Only here: with `ExprTrait` in scope, `Column::eq` would be ambiguous.
+    use sea_orm::sea_query::ExprTrait;
+    Query::select()
+        .expr(Expr::val(1))
+        .from(items::Entity)
+        .and_where(
+            Expr::col((items::Entity, items::Column::Id))
+                .equals((changes::Entity, changes::Column::ItemId)),
+        )
+        .take()
 }
 
 /// The sum of `expression` over the rows of `query`.
@@ -146,6 +160,9 @@ impl SqlStore {
                 account,
                 &spaces,
             ))
+            // The entries of a purged item stay, so that no old change of it is taken again;
+            // nothing the account does can remove them, so they don't count against it.
+            .filter(Expr::exists(item_of_change()))
             .count(db)
             .await
             .store()?;
