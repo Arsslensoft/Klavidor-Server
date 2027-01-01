@@ -74,7 +74,10 @@ pub(crate) fn read<T>(payload: &[u8], with: impl FnOnce(Part<'_>) -> T) -> Optio
     let index = u32::try_from(f.uint(3).ok()?).ok()?;
     let total = u32::try_from(f.uint(4).ok()?).ok()?;
     let kind = f.text(2).ok()?;
-    if f.uint(0).ok()? != 1 || total > MAX_PARTS || index >= total || kind == KIND {
+    // A payload that fits one record is never cut, so a single part is not a part: else every
+    // small record could be the last of a payload, and each would be joined.
+    if f.uint(0).ok()? != 1 || !(2..=MAX_PARTS).contains(&total) || index >= total || kind == KIND
+    {
         return None;
     }
     Some(with(Part {
@@ -124,5 +127,8 @@ mod tests {
         assert_eq!(join(&held, 3, &digest), None);
         held.remove(&1);
         assert_eq!(join(&held, 3, &digest), None);
+        // A payload that fits one record is not cut, and a lone part is read as none.
+        let lone = split("space-chain", &[1; 8], &payload[..10]).expect("one part");
+        assert_eq!(read(&lone[0], |_| ()), None);
     }
 }

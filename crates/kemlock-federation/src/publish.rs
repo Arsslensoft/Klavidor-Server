@@ -10,11 +10,15 @@
 //! make two records with one index.
 
 use crate::cbor::Value;
+use crate::chain;
 use crate::error::{FedError, Result};
 use crate::home::{HomeRecord, MAX_PAYLOAD, Policy, VaultFederation, home_index, index_seq};
+use crate::members;
 use crate::parts;
 use crate::ports::{HomeStatus, StoredHomeRecord};
 use crate::replicate::{FedStore, Replica};
+use crate::signedflag;
+use crate::spaces;
 use kemlock_domain::{Owner, ServerId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -51,8 +55,10 @@ pub(crate) fn whole_records(records: &[StoredHomeRecord]) -> Vec<HomeRecord> {
 /// The parts held of a payload too large for one record, by their number, and whether all of them are of the current epoch.
 type CutPayload = (BTreeMap<u32, Vec<u8>>, bool);
 
-/// How many home records one read of a vault's records asks for.
-const SURVEY_PAGE: u32 = 500;
+/// How far before a payload's parts the join still looks, beyond twice their number.
+const JOIN_SLACK: u64 = 256;
+/// How many home records one read of a vault's records asks for: at most 16 MiB of payloads.
+const SURVEY_PAGE: u32 = 64;
 
 /// The map key that marks a payload as "this entity is gone".
 pub(crate) const GONE_KEY: u64 = 15;
@@ -80,49 +86,105 @@ pub(crate) struct HomePlan {
     pub(crate) heads: HashMap<(String, Vec<u8>), u64>,
     /// How many applied records each signer made that stay.
     pub(crate) per_signer: HashMap<ServerId, u64>,
+    /// What the payloads of those add up to, by signer.
+    pub(crate) bytes_per_signer: HashMap<ServerId, u64>,
     /// How many applied records stay.
     pub(crate) applied: u64,
+    /// The payload bytes of the records held, of any status, whose kind this server doesn't know.
+    pub(crate) unknown_bytes: u64,
     /// The applied records a newer one of the same entity replaces. A signer's newest record is
     /// never among them: the cursor of what a server sent us is the index of its newest record.
     pub(crate) superseded: Vec<u64>,
 }
 
+/// What a plan needs of one record, so that no payload is held while it is made.
+struct Seen {
+    index: u64,
+    signer: ServerId,
+    applied: bool,
+    /// The kind and entity, for an applied record that names one.
+    entity: Option<(String, Vec<u8>)>,
+    bytes: u64,
+    known: bool,
+}
+
+impl Seen {
+    fn of(stored: &StoredHomeRecord) -> Seen {
+        let record = &stored.record;
+        let applied = stored.status == HomeStatus::Applied;
+        Seen {
+            index: record.index,
+            signer: record.signer,
+            applied,
+            entity: applied
+                .then(|| entity_key(&record.payload))
+                .flatten()
+                .map(|key| (record.kind.clone(), key)),
+            bytes: record.payload.len() as u64,
+            known: is_known(record),
+        }
+    }
+}
+
+/// Whether this server knows what to do with `record`: its kind, or for a part the kind of the
+/// whole.
+pub(crate) fn is_known(record: &HomeRecord) -> bool {
+    let known = |kind: &str| {
+        matches!(
+            kind,
+            members::KIND | members::HEIR_KIND | members::SIGNED_OUT_KIND | signedflag::KIND
+        ) || chain::is_chain_kind(kind)
+            || spaces::is_space_kind(kind)
+    };
+    if record.kind == parts::KIND {
+        parts::read(&record.payload, |part| known(&part.kind)).unwrap_or(false)
+    } else {
+        known(&record.kind)
+    }
+}
+
 /// Works out which of `records` (in index order) stay. Quarantined records are left out of all of
 /// it: the vault's admins redo or drop them, and they have their own bound.
 pub(crate) fn plan_home_records(records: &[StoredHomeRecord]) -> HomePlan {
+    plan_of(&records.iter().map(Seen::of).collect::<Vec<_>>())
+}
+
+fn plan_of(records: &[Seen]) -> HomePlan {
     let mut heads: HashMap<(String, Vec<u8>), u64> = HashMap::new();
     let mut newest: HashMap<ServerId, u64> = HashMap::new();
-    for stored in records {
-        let record = &stored.record;
+    for record in records {
         let last = newest.entry(record.signer).or_insert(0);
         *last = (*last).max(record.index);
-        if stored.status == HomeStatus::Applied
-            && let Some(key) = entity_key(&record.payload)
-        {
-            let head = heads.entry((record.kind.clone(), key)).or_insert(0);
+        if let Some(entity) = &record.entity {
+            let head = heads.entry(entity.clone()).or_insert(0);
             *head = (*head).max(record.index);
         }
     }
     let mut plan = HomePlan {
         heads: HashMap::new(),
         per_signer: HashMap::new(),
+        bytes_per_signer: HashMap::new(),
         applied: 0,
+        unknown_bytes: 0,
         superseded: Vec::new(),
     };
-    for stored in records {
-        let record = &stored.record;
-        if stored.status != HomeStatus::Applied {
-            continue;
-        }
-        let replaced = entity_key(&record.payload).is_some_and(|key| {
-            heads
-                .get(&(record.kind.clone(), key))
-                .is_some_and(|head| *head > record.index)
-        }) && newest.get(&record.signer) != Some(&record.index);
+    for record in records {
+        let replaced = record
+            .entity
+            .as_ref()
+            .is_some_and(|entity| heads.get(entity).is_some_and(|head| *head > record.index))
+            && newest.get(&record.signer) != Some(&record.index);
         if replaced {
             plan.superseded.push(record.index);
-        } else {
+            continue;
+        }
+        if !record.known {
+            plan.unknown_bytes = plan.unknown_bytes.saturating_add(record.bytes);
+        }
+        if record.applied {
             *plan.per_signer.entry(record.signer).or_insert(0) += 1;
+            let bytes = plan.bytes_per_signer.entry(record.signer).or_insert(0);
+            *bytes = bytes.saturating_add(record.bytes);
             plan.applied += 1;
         }
     }
@@ -228,6 +290,57 @@ impl<S: FedStore> Replica<S> {
             held.retain(|stored| !gone.contains(&stored.record.index));
         }
         Ok((held, plan))
+    }
+
+    /// [`survey_home_records`](Self::survey_home_records) for a caller that wants the plan only:
+    /// the records are read a page at a time and not kept.
+    pub(crate) async fn plan_of_home_records(&self, vault: Owner) -> Result<HomePlan> {
+        let mut seen = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = self.store.home_records(vault, after, SURVEY_PAGE).await?;
+            let more = page.len() == SURVEY_PAGE as usize;
+            after = page.last().map_or(after, |last| last.record.index);
+            seen.extend(page.iter().map(Seen::of));
+            if !more {
+                break;
+            }
+        }
+        let plan = plan_of(&seen);
+        if !plan.superseded.is_empty() {
+            self.store
+                .delete_home_records(vault, &plan.superseded)
+                .await?;
+        }
+        Ok(plan)
+    }
+
+    /// The applied records of `vault` of the kinds `wanted` takes, in index order, with what was
+    /// cut into parts put together. Only those are held while the rest is read.
+    pub(crate) async fn whole_records_of(
+        &self,
+        vault: Owner,
+        wanted: impl Fn(&str) -> bool + Send,
+    ) -> Result<Vec<HomeRecord>> {
+        let mut kept = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = self.store.home_records(vault, after, SURVEY_PAGE).await?;
+            let more = page.len() == SURVEY_PAGE as usize;
+            after = page.last().map_or(after, |last| last.record.index);
+            kept.extend(page.into_iter().filter(|stored| {
+                stored.status == HomeStatus::Applied
+                    && if stored.record.kind == parts::KIND {
+                        parts::read(&stored.record.payload, |part| wanted(&part.kind))
+                            .unwrap_or(false)
+                    } else {
+                        wanted(&stored.record.kind)
+                    }
+            }));
+            if !more {
+                return Ok(whole_records(&kept));
+            }
+        }
     }
 
     /// Starts publishing for `vault`, or `None` unless this server is the home of a federated
@@ -370,21 +483,42 @@ impl<S: FedStore> Replica<S> {
         let (kind, total, digest) = parts::read(&last.payload, |part| {
             (part.index + 1 == part.total).then_some((part.kind, part.total, part.digest))
         })??;
-        let records = match self.held_home_records(last.vault).await {
-            Ok(records) => records,
-            Err(e) => {
-                tracing::warn!(error = %e, "the parts of a home record could not be read");
-                return None;
-            }
-        };
+        // The parts are written one after the other, so they stand just before the last, with
+        // room for records another pass wrote between them. Nothing further back is read.
+        let span = u64::from(total) * 2 + JOIN_SLACK;
+        if !self.reserve_join(last.signer, span) {
+            tracing::warn!(signer = %last.signer, "a server's records asked for too much joining: the whole was not applied");
+            return None;
+        }
+        let mut after = last.index.saturating_sub(span);
         let mut held = BTreeMap::new();
-        for stored in records {
-            if stored.status == HomeStatus::Applied && stored.record.kind == parts::KIND {
-                parts::read(&stored.record.payload, |part| {
-                    if part.digest == digest {
-                        held.insert(part.index, part.data.to_vec());
-                    }
-                });
+        while after < last.index {
+            let page = match self
+                .store
+                .home_records(last.vault, after, SURVEY_PAGE)
+                .await
+            {
+                Ok(page) => page,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the parts of a home record could not be read");
+                    return None;
+                }
+            };
+            let Some(end) = page.last().map(|stored| stored.record.index) else {
+                break;
+            };
+            after = end;
+            for stored in page {
+                if stored.record.index <= last.index
+                    && stored.status == HomeStatus::Applied
+                    && stored.record.kind == parts::KIND
+                {
+                    parts::read(&stored.record.payload, |part| {
+                        if part.digest == digest {
+                            held.insert(part.index, part.data.to_vec());
+                        }
+                    });
+                }
             }
         }
         let Some(payload) = parts::join(&held, total, &digest) else {

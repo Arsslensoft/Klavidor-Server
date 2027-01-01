@@ -119,6 +119,14 @@ fn carried_account(record: &HomeRecord) -> Option<MemberAccount> {
     }
 }
 
+/// Whether a record of `kind` says something about a member's account.
+pub(crate) fn is_member_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        members::KIND | members::HEIR_KIND | members::SIGNED_OUT_KIND
+    )
+}
+
 /// Of a space's records about one user, in index order: the newest account record, and the
 /// signed-out lists that still say something. A list `home`, the space's home now, signed always
 /// does. One a former home signed is overtaken by an account record made after it, which names
@@ -591,8 +599,8 @@ impl<S: FedStore> Replica<S> {
         }
         // The servers this space has a record of the account by. A space whose home was never
         // that of the member has none, so it can't touch the copy.
-        let records = match self.held_home_records(record.vault).await {
-            Ok(records) => whole_records(&records),
+        let records = match self.whole_records_of(record.vault, is_member_kind).await {
+            Ok(records) => records,
             Err(e) => {
                 tracing::warn!(error = %e, "the records of a space could not be read");
                 return false;
@@ -665,8 +673,8 @@ impl<S: FedStore> Replica<S> {
             if !matches!(settings.owner, Owner::Space(_)) || settings.policy != Policy::Federated {
                 continue;
             }
-            let records = match self.held_home_records(settings.owner).await {
-                Ok(records) => whole_records(&records),
+            let records = match self.whole_records_of(settings.owner, is_member_kind).await {
+                Ok(records) => records,
                 // One space that can't be read doesn't hold back the others.
                 Err(e) => {
                     tracing::warn!(error = %e, "the records of a space could not be read");
@@ -676,11 +684,7 @@ impl<S: FedStore> Replica<S> {
             };
             let mut by_user: HashMap<Vec<u8>, Vec<&HomeRecord>> = HashMap::new();
             for record in &records {
-                if matches!(
-                    record.kind.as_str(),
-                    members::KIND | members::HEIR_KIND | members::SIGNED_OUT_KIND
-                ) && let Some(key) = entity_key(&record.payload)
-                {
+                if let Some(key) = entity_key(&record.payload) {
                     by_user.entry(key).or_default().push(record);
                 }
             }
@@ -746,8 +750,10 @@ impl<S: FedStore> Replica<S> {
                 continue;
             }
             // Not read is not "lists nothing": nothing goes until every vault can be read.
-            let records = match self.held_home_records(settings.owner).await {
-                Ok(records) => whole_records(&records),
+            let listing =
+                |kind: &str| kind == members::KIND || kind == crate::spaces::KIND_MEMBER;
+            let records = match self.whole_records_of(settings.owner, listing).await {
+                Ok(records) => records,
                 Err(e) => {
                     tracing::warn!(error = %e, "the records of a vault could not be read");
                     return false;

@@ -112,6 +112,21 @@ const MAX_HOME_RECORDS_PER_VAULT: u64 = 200_000;
 /// The most applied home records of one vault that one signer may have made: the bound above, as a
 /// share of it, so a server that was once the home can't take the room of the current one.
 const MAX_HOME_RECORDS_PER_SIGNER: u64 = 100_000;
+/// The most payload bytes of applied home records of one vault that one signer may have made. A
+/// space's whole chain is at most 64 MiB; the rest is its members, keys and boxes.
+const MAX_HOME_BYTES_PER_SIGNER: u64 = 256 << 20;
+/// The most payload bytes of home records of kinds this server doesn't know that one vault keeps:
+/// they are for a newer server to read, and nothing says what they are.
+const MAX_UNKNOWN_HOME_BYTES: u64 = 16 * 1024 * 1024;
+/// The most payload bytes of home records taken from one peer in an hour. The rest is pulled
+/// after it, so a large state arrives over several hours.
+const HOME_BYTES_PER_HOUR: u64 = 512 << 20;
+/// With no room here for peers' data, the largest home record still taken, and how much of such
+/// records an hour: removals, sign-outs and role changes are small and must still arrive.
+const LOW_ROOM_RECORD: u64 = 64 * 1024;
+const LOW_ROOM_BYTES_PER_HOUR: u64 = 4 * 1024 * 1024;
+/// The most records read in an hour to join the parts of one server's payloads.
+const JOIN_READS_PER_HOUR: u64 = 2_000_000;
 
 /// Sends a request to a peer and returns its response.
 pub trait Channel: Send {
@@ -205,6 +220,14 @@ pub struct Replica<S> {
     /// The most applied home records of a vault one signer may have made
     /// ([`MAX_HOME_RECORDS_PER_SIGNER`]).
     home_record_cap: u64,
+    /// The most payload bytes of those ([`MAX_HOME_BYTES_PER_SIGNER`]).
+    home_byte_cap: u64,
+    /// The bytes of home records taken from each peer in the hour that started at the instant,
+    /// with room here and without.
+    home_taken: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    home_taken_low: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    /// The records read to join parts, by the server that signed the last.
+    joined: Mutex<HashMap<ServerId, (Instant, u64)>>,
     notes: Mutex<Notes>,
     /// Files half fetched from a peer, to go on with.
     partials: Mutex<HashMap<(ServerId, Owner, BlobId), Partial>>,
@@ -344,6 +367,10 @@ impl<S: FedStore> Replica<S> {
             work: WorkMeter::default(),
             work_limits: WorkLimits::default(),
             home_record_cap: MAX_HOME_RECORDS_PER_SIGNER,
+            home_byte_cap: MAX_HOME_BYTES_PER_SIGNER,
+            home_taken: Mutex::default(),
+            home_taken_low: Mutex::default(),
+            joined: Mutex::default(),
             notes: Mutex::default(),
             partials: Mutex::default(),
             compared: Mutex::default(),
@@ -514,6 +541,22 @@ impl<S: FedStore> Replica<S> {
         reserve_hour(&self.taken_back, peer, bytes, self.take_back_budget)
     }
 
+    /// Counts a home record of `bytes` about to be taken from `peer`, or says it is not to be
+    /// taken now: it and those behind it are asked for again later.
+    fn takes_home_record(&self, peer: ServerId, bytes: u64) -> bool {
+        if self.may_store_peer_data() {
+            reserve_hour(&self.home_taken, peer, bytes, HOME_BYTES_PER_HOUR)
+        } else {
+            bytes <= LOW_ROOM_RECORD
+                && reserve_hour(&self.home_taken_low, peer, bytes, LOW_ROOM_BYTES_PER_HOUR)
+        }
+    }
+
+    /// Counts the records about to be read to join a payload `signer` cut into parts.
+    pub(crate) fn reserve_join(&self, signer: ServerId, records: u64) -> bool {
+        reserve_hour(&self.joined, signer, records, JOIN_READS_PER_HOUR)
+    }
+
     /// [`reserve_taken`](Self::reserve_taken) for a file fetched because someone opened it.
     pub(crate) fn reserve_opened(&self, peer: ServerId, bytes: u64) -> bool {
         reserve_hour(&self.opened, peer, bytes, FIRST_USE_PER_HOUR)
@@ -554,6 +597,13 @@ impl<S: FedStore> Replica<S> {
     #[cfg(test)]
     fn with_home_record_cap(mut self, cap: u64) -> Replica<S> {
         self.home_record_cap = cap;
+        self
+    }
+
+    /// Lowers the home record bytes one signer keeps, to test the bound.
+    #[cfg(test)]
+    fn with_home_byte_cap(mut self, cap: u64) -> Replica<S> {
+        self.home_byte_cap = cap;
         self
     }
 
@@ -1557,7 +1607,7 @@ impl<S: FedStore> Replica<S> {
             after = after.max(self.store.last_home_index_of(vault, me, epoch).await?);
         }
         // What the vault holds, with the records a newer one of the same entity replaces dropped.
-        let (_, mut plan) = self.survey_home_records(vault).await?;
+        let mut plan = self.plan_of_home_records(vault).await?;
         // A visit reads a bounded number of pages, and picks up where it stopped at the next.
         for _ in 0..MAX_PAGES_PER_VISIT {
             let response = channel
@@ -1723,6 +1773,13 @@ impl<S: FedStore> Replica<S> {
                     .is_none_or(|key| !plan.heads.contains_key(key));
                 let signer = record.signer;
                 let index = record.index;
+                let bytes = record.payload.len() as u64;
+                let known = publish::is_known(&record);
+                if !known && plan.unknown_bytes.saturating_add(bytes) > MAX_UNKNOWN_HOME_BYTES {
+                    tracing::warn!(%peer, "a home record of an unknown kind was dropped: the vault holds as many as it may");
+                    sync.refused += 1;
+                    continue;
+                }
                 if status == HomeStatus::Applied
                     && room
                     && (plan.applied >= MAX_HOME_RECORDS_PER_VAULT
@@ -1733,6 +1790,20 @@ impl<S: FedStore> Replica<S> {
                     return Err(FedError::Refused(
                         "the vault holds as many home records as it may",
                     ));
+                }
+                let held_bytes = plan.bytes_per_signer.get(&signer).copied().unwrap_or(0);
+                if status == HomeStatus::Applied
+                    && held_bytes.saturating_add(bytes) > self.home_byte_cap
+                {
+                    tracing::warn!(%peer, "the vault's home records are as large as they may be");
+                    return Err(FedError::Refused(
+                        "the vault's home records are as large as they may be",
+                    ));
+                }
+                // Stops here, so the next visit asks for this record and those behind it again.
+                if !self.takes_home_record(peer, bytes) {
+                    tracing::info!(%peer, "home records are waiting: too much for now");
+                    return Ok(());
                 }
                 let stored = StoredHomeRecord {
                     signed: envelope,
@@ -1745,6 +1816,13 @@ impl<S: FedStore> Replica<S> {
                     self.store.delete_home_records(vault, &[index]).await?;
                 }
                 if self.store.put_home_record(&stored).await? {
+                    if !known {
+                        plan.unknown_bytes = plan.unknown_bytes.saturating_add(bytes);
+                    }
+                    if status == HomeStatus::Applied {
+                        let held = plan.bytes_per_signer.entry(signer).or_insert(0);
+                        *held = held.saturating_add(bytes);
+                    }
                     match status {
                         HomeStatus::Applied => {
                             if room {
@@ -3177,6 +3255,68 @@ mod tests {
             .encode(),
             signer,
         }
+    }
+
+    #[tokio::test]
+    async fn a_vault_keeps_no_more_bytes_of_home_records_than_its_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=3 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let error = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect_err("the vault is full");
+        assert!(matches!(error, FedError::Refused(_)), "{error:?}");
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn with_no_room_here_only_small_home_records_are_taken() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let room = Arc::new(AtomicBool::new(false));
+        let asked = room.clone();
+        let b = b.with_room(move || asked.load(Ordering::SeqCst));
+        let mut large = of_entity(vault, a_id, 2, 2, 0);
+        large.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[2; 16])),
+            (2, crate::cbor::Value::bytes(&vec![0; 100 * 1024])),
+        ])
+        .encode();
+        for record in [
+            of_entity(vault, a_id, 1, 1, 0),
+            large,
+            of_entity(vault, a_id, 3, 3, 0),
+        ] {
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        // The large one waits, and what stands behind it with it.
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert_eq!(sync.applied, 1);
+        room.store(true, Ordering::SeqCst);
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert_eq!(sync.applied, 2);
     }
 
     #[tokio::test]

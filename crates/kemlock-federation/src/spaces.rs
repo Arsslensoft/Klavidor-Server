@@ -30,9 +30,9 @@
 //! now).
 
 use crate::cbor::{Fields, Value};
-use crate::consent::about_member;
+use crate::consent::{about_member, is_member_kind};
 use crate::error::{FedError, Result};
-use crate::publish::{GONE_KEY, Publisher, whole_records};
+use crate::publish::{GONE_KEY, Publisher};
 use crate::replicate::{FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::policies::{MasterPasswordPolicy, SpacePolicies, TimeoutAction};
@@ -869,12 +869,11 @@ impl<S: FedStore> Replica<S> {
     async fn reapply_member_account(&self, vault: Owner, user: UserId) {
         let (Ok(Some(settings)), Ok(records)) = (
             self.store.get_vault(vault).await,
-            self.store.home_records(vault, 0, u32::MAX).await,
+            self.whole_records_of(vault, is_member_kind).await,
         ) else {
             return;
         };
         let key = user.0.as_bytes();
-        let records = whole_records(&records);
         let (account, signed_out) = about_member(
             records.iter().filter(|record| {
                 crate::publish::entity_key(&record.payload).as_deref() == Some(key.as_slice())

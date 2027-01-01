@@ -534,7 +534,11 @@ records of kind `part`, each a deterministic CBOR map: `{0: 1, 1: the first 16 b
 SHA-256(lp(kind) ‖ entity) then the part's number (u32, big endian), 2: the whole record's kind,
 3: the part's number from 0, 4: how many parts, 5: SHA-256 of the whole payload, 6: at most 200 KiB
 of it}`. A receiver that applies the last part joins the parts it holds, checks the digest and
-applies the whole as a record of that kind. An older server keeps the parts and ignores them.
+applies the whole as a record of that kind. An older server keeps the parts and ignores them. A
+payload is cut only when it doesn't fit one record, so there are always at least two parts, and a
+lone one is read as none. The receiver looks for the parts among the records just before the last,
+not in everything it holds, and stops joining for a signer whose records ask it to read too much in
+an hour.
 
 **After a change of home** the new home makes a record of everything again under its own epoch,
 "gone" records included: a replica only quarantines what an earlier home signed, so one added after
@@ -773,6 +777,12 @@ at a later visit, or when it is first opened). While this server's disk is under
 `KEMLOCK_STORAGE_FREE_FLOOR_MIB`, no items or files are copied from its peers; copying goes on from
 where it stopped once there is room. Give the servers of a vault the same file, attachment and
 storage limits: a replica with a smaller one lacks the files above it.
+
+Home records are bounded too. One signer's records of a vault add up to at most 256 MiB, records of
+kinds a server doesn't know to 16 MiB per vault (a later one of those is dropped and counted), and
+at most 512 MiB of records an hour are taken from one peer; the rest waits for the next visit. Under
+the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
+removals and sign-outs still arrive: a larger record waits, and what stands behind it with it.
 
 Nothing signs a listing: an entry's id, size and file are the word of the server that lists it. So
 an entry of size 0 is no file and is left out; where this server fetches the file at once, the row
