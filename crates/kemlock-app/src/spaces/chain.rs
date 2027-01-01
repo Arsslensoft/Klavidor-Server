@@ -260,6 +260,9 @@ pub struct EarlierPromotion {
 /// What federation says about this server and a space, when the space is federated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeGate {
+    /// Whether the space is copied to other servers now. One that no longer is keeps a gate only
+    /// for the `fence`s its chain hasn't taken.
+    pub federated: bool,
     /// Whether this server is the space's home. Only the home accepts records.
     pub is_home: bool,
     /// The space's current federation epoch.

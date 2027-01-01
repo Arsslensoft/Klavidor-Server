@@ -1155,12 +1155,29 @@ fn id_of_collection(id: kemlock_domain::spaces::CollectionId) -> sc::Id {
 }
 
 /// A4: only the home accepts records, and after a promotion only the `fence`s that name the
-/// promotions the chain hasn't taken yet, oldest first, then records of the current epoch.
+/// promotions the chain hasn't taken yet, oldest first, then records of the current epoch. A `fence`
+/// is taken for a promotion only: where there was none, one would put the chain ahead of the space.
 fn check_home(gate: Option<&HomeGate>, state: &sc::State, rec: &Record) -> Result<(), AppendError> {
-    let Some(gate) = gate else {
-        return Ok(());
-    };
     let bad = |detail: &'static str| refuse(Some(rec.seq), Reason::BadEpoch, detail);
+    let is_fence = matches!(rec.body, Body::Fence { .. });
+    let no_promotion = "a fence follows a promotion of the home";
+    let Some(gate) = gate else {
+        return if is_fence {
+            Err(bad(no_promotion))
+        } else {
+            Ok(())
+        };
+    };
+    let behind = "after a promotion this server takes only the fence that names the next \
+                  promotion and its home, signed by an Owner";
+    // A space that was promoted and isn't copied now: any record, and the `fence`s still due.
+    if !gate.federated {
+        return if !is_fence || (state.epoch < gate.epoch && takes_fence(gate, state.epoch, rec)) {
+            Ok(())
+        } else {
+            Err(bad(no_promotion))
+        };
+    }
     if !gate.is_home {
         return Err(bad("only the home of the space accepts records"));
     }
@@ -1173,15 +1190,16 @@ fn check_home(gate: Option<&HomeGate>, state: &sc::State, rec: &Record) -> Resul
             ))
         };
     }
-    let is_fence = matches!(rec.body, Body::Fence { .. });
     match state.epoch.cmp(&gate.epoch) {
         std::cmp::Ordering::Equal if !is_fence => Ok(()),
-        std::cmp::Ordering::Equal => Err(bad("a fence follows a promotion of the home")),
+        std::cmp::Ordering::Equal => Err(bad(no_promotion)),
         std::cmp::Ordering::Less if takes_fence(gate, state.epoch, rec) => Ok(()),
-        std::cmp::Ordering::Less => Err(bad(
-            "after a promotion this server takes only the fence that names the next promotion \
-             and its home, signed by an Owner",
-        )),
+        std::cmp::Ordering::Less => Err(bad(behind)),
+        // No server was ever promoted, so a `fence` taken before one was asked for put the chain
+        // ahead: its records are taken, or the space could never change again.
+        std::cmp::Ordering::Greater if !is_fence && gate.promotion.is_none() && gate.epoch == 1 => {
+            Ok(())
+        }
         std::cmp::Ordering::Greater => Err(bad(
             "the chain's epoch is ahead of the space's federation epoch",
         )),
@@ -1239,6 +1257,7 @@ mod tests {
     }
 
     const GATE: HomeGate = HomeGate {
+        federated: true,
         is_home: true,
         epoch: 2,
         server: [7; 16],
@@ -1299,6 +1318,48 @@ mod tests {
     #[test]
     fn a_space_that_isnt_federated_has_no_gate() {
         assert!(check_home(None, &state_at(1), &rec(Body::RecoveryKeyClear, 1)).is_ok());
+        // Nothing was promoted, so there is no `fence` to take.
+        let fake = rec(fence([7; 16], [8; 32]), 2);
+        assert_eq!(
+            reason(check_home(None, &state_at(1), &fake)),
+            Some(Reason::BadEpoch)
+        );
+    }
+
+    #[test]
+    fn a_space_no_longer_copied_takes_the_fences_still_due_and_no_other() {
+        let local = HomeGate {
+            federated: false,
+            ..GATE
+        };
+        let due = rec(fence([7; 16], [8; 32]), 2);
+        assert!(check_home(Some(&local), &state_at(1), &due).is_ok());
+        assert!(check_home(Some(&local), &state_at(1), &rec(Body::RecoveryKeyClear, 1)).is_ok());
+        for (state, bad) in [
+            (state_at(1), rec(fence([7; 16], [9; 32]), 2)),
+            (state_at(2), rec(fence([7; 16], [8; 32]), 3)),
+        ] {
+            assert_eq!(
+                reason(check_home(Some(&local), &state, &bad)),
+                Some(Reason::BadEpoch)
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_ahead_of_a_space_never_promoted_still_takes_records() {
+        let gate = HomeGate {
+            epoch: 1,
+            promotion: None,
+            ..GATE
+        };
+        let record = rec(Body::RecoveryKeyClear, 2);
+        assert!(check_home(Some(&gate), &state_at(2), &record).is_ok());
+        let another = rec(fence([7; 16], [8; 32]), 3);
+        assert_eq!(
+            reason(check_home(Some(&gate), &state_at(2), &another)),
+            Some(Reason::BadEpoch)
+        );
     }
 
     #[test]

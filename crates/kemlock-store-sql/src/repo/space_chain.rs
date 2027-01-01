@@ -450,7 +450,10 @@ impl SpaceChainRepo for SqlStore {
         let Some(vault) = VaultRepo::get_vault(self, Owner::Space(space)).await? else {
             return Ok(None);
         };
-        if vault.policy != Policy::Federated {
+        // A space no server was ever promoted for, and that isn't copied, has no gate. One that
+        // was promoted keeps it after copying stops: its chain may still wait for the `fence`.
+        let federated = vault.policy == Policy::Federated;
+        if !federated && vault.promotion.is_none() {
             return Ok(None);
         }
         let me = ReplicaStore::server_id(self);
@@ -465,6 +468,7 @@ impl SpaceChainRepo for SqlStore {
             });
         }
         Ok(Some(HomeGate {
+            federated,
             is_home: vault.home == me,
             epoch: u32::try_from(vault.epoch).unwrap_or(u32::MAX),
             server: *me.as_bytes(),

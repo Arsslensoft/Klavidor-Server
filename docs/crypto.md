@@ -3448,7 +3448,10 @@ The server refuses a record unless all of these hold:
   one takes only the `fence` for its own epoch plus one, whose `promotion` is the hash of the
   promotion record of that epoch and whose `home` is that record's new home (for the current epoch,
   the server itself). When the chain reaches the federation epoch, the home takes records of it. A
-  space that moved twice with no `fence` between therefore takes two, in order.
+  space that moved twice with no `fence` between therefore takes two, in order. A `fence` is taken
+  for a promotion only: a space no server was promoted for takes none, and one that stopped being
+  copied after a promotion takes only the `fence`s still due. Where no server was ever promoted and
+  the chain is nevertheless ahead, its records are taken.
 - A5. `by` is the authenticated account, for every record of the request.
 - A6. `at` is within 10 minutes of the server's clock. Clients don't check it.
 - A7. The record passes every rule of its kind, "Removal and replacement", "Limits" and
