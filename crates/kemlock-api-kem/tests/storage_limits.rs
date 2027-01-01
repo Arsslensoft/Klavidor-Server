@@ -182,3 +182,41 @@ async fn deleting_an_item_the_server_never_held_is_held_like_a_new_one() {
     let refused = put(&client, &session, gone, None).await;
     assert_eq!(refused.problem(), "storage-limit-exceeded");
 }
+
+#[tokio::test]
+async fn repeated_small_edits_on_a_full_disk_end_in_507() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+
+    app.api.live.set_storage_low(true);
+    // Each edit stays within the slack a full disk still takes, and adds a log row.
+    let mut revision = 1u64;
+    let mut refused = None;
+    for _ in 0..5000 {
+        revision += 1;
+        let mut edit = item_json(&session.user_id, &id, revision);
+        edit["ciphertext"] = Value::String(b64(&vec![7; 64 + 200]));
+        let reply = put(&client, &session, edit, Some(revision - 1)).await;
+        if reply.status == StatusCode::INSUFFICIENT_STORAGE {
+            refused = Some(reply);
+            break;
+        }
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    }
+    let refused = refused.expect("the allowance on a full disk runs out");
+    assert_eq!(refused.problem(), "server-storage-low");
+
+    // Deleting still works once the allowance is spent.
+    let mut gone = item_json(&session.user_id, &id, revision);
+    gone["deleted"] = Value::Bool(true);
+    gone.as_object_mut()
+        .expect("an object")
+        .remove("ciphertext");
+    gone.as_object_mut().expect("an object").remove("itemKey");
+    let deleted = put(&client, &session, gone, Some(revision - 1)).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.json());
+}

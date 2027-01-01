@@ -15,6 +15,14 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 /// and what a write may add to a stored item while the server's disk is under its floor.
 const GROWTH_SLACK: u64 = 256;
 
+/// What one charged account may still add while the disk is under its floor: growth, signatures
+/// and change-log rows together. An ordinary person's edits never meet it.
+const LOW_DISK_ALLOWANCE: u64 = 1024 * 1024;
+
+/// Bytes each charged account has added since the disk went low. Forgotten when it has room.
+static LOW_DISK_ADDED: LazyLock<std::sync::Mutex<HashMap<UserId, u64>>> =
+    LazyLock::new(Default::default);
+
 /// The limits are read before the write they hold, not inside it, so the writes that add
 /// something to one account take turns (on one server process). One lock for each account that
 /// has a write running or waiting.
@@ -78,11 +86,43 @@ pub(crate) fn storage_full() -> Problem {
 /// 507 `server-storage-low`, while the server's disk is under its floor.
 pub(crate) fn server_has_room(live: &Live) -> Result<(), Problem> {
     if live.storage_low() {
-        return Err(Problem::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "server-storage-low",
-            "This server is almost out of space. Tell the person who runs it.",
-        ));
+        return Err(low_disk());
+    }
+    Ok(())
+}
+
+fn low_disk() -> Problem {
+    Problem::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "server-storage-low",
+        "This server is almost out of space. Tell the person who runs it.",
+    )
+}
+
+/// Forgets the sums kept while the disk was low, once it has room again.
+fn forget_low_disk(live: &Live) {
+    if !live.storage_low() {
+        LOW_DISK_ADDED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// Adds `bytes` to what `account` has written since the disk went low. A deletion may go on
+/// past the allowance; anything else is refused with 507 once the sum would pass it.
+fn charge_low_disk(live: &Live, account: UserId, bytes: u64, deletion: bool) -> Result<(), Problem> {
+    forget_low_disk(live);
+    if !live.storage_low() || bytes == 0 {
+        return Ok(());
+    }
+    let mut added = LOW_DISK_ADDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let sum = added.entry(account).or_insert(0);
+    *sum = sum.saturating_add(bytes);
+    if *sum > LOW_DISK_ALLOWANCE && !deletion {
+        return Err(low_disk());
     }
     Ok(())
 }
@@ -161,7 +201,13 @@ pub(crate) async fn check_growth<S: ItemStore>(
     owner: Owner,
     grown: u64,
 ) -> Result<(), Problem> {
-    growth_within(store, live, live.storage_limits(), owner, grown).await
+    let writer = match owner {
+        Owner::User(user) => user,
+        Owner::Space(_) => charged(store, owner)
+            .await?
+            .unwrap_or(UserId(uuid::Uuid::nil())),
+    };
+    growth_within(store, live, live.storage_limits(), writer, owner, grown).await
 }
 
 /// [`check_growth`] against `limits`.
@@ -169,6 +215,7 @@ async fn growth_within<S: ItemStore>(
     store: &S,
     live: &Live,
     limits: StorageLimits,
+    writer: UserId,
     owner: Owner,
     grown: u64,
 ) -> Result<(), Problem> {
@@ -176,6 +223,8 @@ async fn growth_within<S: ItemStore>(
     if grown > GROWTH_SLACK {
         server_has_room(live)?;
     }
+    let account = charged(store, owner).await?.unwrap_or(writer);
+    charge_low_disk(live, account, grown, false)?;
     if grown == 0 || limits.is_unlimited() {
         return Ok(());
     }
@@ -211,6 +260,7 @@ pub(crate) async fn check_resealed<S: ItemStore>(
     items: &[(ItemId, u64)],
 ) -> Result<(), Problem> {
     if items.is_empty() || (live.storage_limits().is_unlimited() && !live.storage_low()) {
+        forget_low_disk(live);
         return Ok(());
     }
     let ids: Vec<ItemId> = items.iter().map(|(id, _)| *id).collect();
@@ -225,7 +275,7 @@ pub(crate) async fn check_resealed<S: ItemStore>(
         grown.saturating_add(excess)
     });
     let limits = limits_for(live, writer, charged(store, owner).await?);
-    growth_within(store, live, limits, owner, grown).await
+    growth_within(store, live, limits, writer, owner, grown).await
 }
 
 /// The length of the ciphertext and item key a write gives its item; `None` for a delete.
@@ -244,7 +294,6 @@ fn signature_length(write: &ItemWrite) -> u64 {
 }
 
 /// What a set of writes adds to one owner.
-#[derive(Default)]
 struct Added {
     /// Bytes of items that don't exist yet, or were deleted.
     new: u64,
@@ -254,6 +303,23 @@ struct Added {
     stretched: bool,
     /// Bytes of change log that writes over stored items add.
     history: u64,
+    /// Bytes this set adds while the disk is under its floor: growth, signatures and log rows.
+    low: u64,
+    /// Every write in the set deletes a stored item.
+    deletes_only: bool,
+}
+
+impl Default for Added {
+    fn default() -> Self {
+        Added {
+            new: 0,
+            grown: 0,
+            stretched: false,
+            history: 0,
+            low: 0,
+            deletes_only: true,
+        }
+    }
 }
 
 impl Added {
@@ -262,6 +328,8 @@ impl Added {
         self.grown = self.grown.saturating_add(other.grown);
         self.stretched |= other.stretched;
         self.history = self.history.saturating_add(other.history);
+        self.low = self.low.saturating_add(other.low);
+        self.deletes_only &= other.deletes_only;
     }
 }
 
@@ -279,6 +347,7 @@ pub(crate) async fn check_items<S: ItemStore>(
 ) -> Result<(), Problem> {
     let limits = live.storage_limits();
     if writes.is_empty() || (limits.is_unlimited() && !live.storage_low()) {
+        forget_low_disk(live);
         return Ok(());
     }
     // Lengths alone: a request may name every item of the vault.
@@ -302,18 +371,33 @@ pub(crate) async fn check_items<S: ItemStore>(
         if old.is_some_and(|old| write.sealed.is_some() || old.tombstone) {
             added.history = added.history.saturating_add(CHANGE_ROW_BYTES);
         }
+        if write.sealed.is_some() {
+            added.deletes_only = false;
+        }
         match old {
             None => {
                 added.new = added
                     .new
                     .saturating_add(bytes.saturating_add(ITEM_ROW_BYTES));
             }
-            Some(_) if write.sealed.is_none() => {}
+            Some(old) if write.sealed.is_none() => {
+                // A deletion still writes a signature and a log row, which count on a full disk.
+                added.low = added.low.saturating_add(
+                    signature_length(write)
+                        .saturating_sub(old.signature)
+                        .saturating_add(CHANGE_ROW_BYTES),
+                );
+            }
             Some(old) if old.tombstone => {
                 added.new = added.new.saturating_add(bytes.saturating_sub(old.bytes()));
             }
             Some(old) => {
                 added.grown = added.grown.saturating_add(bytes.saturating_sub(old.bytes()));
+                added.low = added.low.saturating_add(
+                    bytes
+                        .saturating_sub(old.bytes())
+                        .saturating_add(CHANGE_ROW_BYTES),
+                );
                 // A signature doesn't count here: its length is fixed, and an item written
                 // unsigned may get its first on a full disk.
                 added.stretched |= sealed > old.sealed.saturating_add(GROWTH_SLACK);
@@ -335,6 +419,12 @@ pub(crate) async fn check_items<S: ItemStore>(
         if added.new > 0 || added.stretched {
             server_has_room(live)?;
         }
+        charge_low_disk(
+            live,
+            account.unwrap_or(writer),
+            added.low,
+            added.deletes_only,
+        )?;
         if added.new == 0 && added.grown == 0 && added.history == 0 {
             continue;
         }
