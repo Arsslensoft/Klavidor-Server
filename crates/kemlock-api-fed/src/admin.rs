@@ -377,6 +377,14 @@ struct AcknowledgementBody {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfirmBody {
     fingerprint_matches: bool,
+    /// The `identityKey` of the waiting pairing whose words were compared, hex.
+    identity_key: String,
+    /// The server is the admin's own: no acknowledgements then, when the operator names agree.
+    #[serde(default)]
+    own_server: bool,
+    /// The server is the one already known here under this id, with another key.
+    #[serde(default)]
+    same_server: bool,
     acknowledgement: Option<AcknowledgementBody>,
 }
 
@@ -430,8 +438,11 @@ struct AwaitingDto {
     addresses: Vec<String>,
     /// The six words both admins compare.
     fingerprint: Vec<String>,
-    /// The peer isn't known to be this operator's: the three acknowledgements are needed.
+    /// The peer's operator name isn't this server's: it can't be confirmed as the admin's own.
     other_organisation: bool,
+    /// Present when this server knows the id under another key, or vaults here name it: how many
+    /// vaults do. Confirming then needs `sameServer`.
+    known_id_vaults: Option<usize>,
     /// The peer's `sig1` identity key from its descriptor, hex: what this pairing would pin.
     identity_key: String,
     /// `"typed"` when the admin here typed the code, `"showed"` when they showed it.
@@ -984,7 +995,11 @@ fn record_dto(stored: &StoredHomeRecord) -> HomeRecordDto {
     }
 }
 
-fn awaiting_dto(awaiting: &AwaitingPeer, our_operator: &str) -> AwaitingDto {
+fn awaiting_dto(
+    awaiting: &AwaitingPeer,
+    our_operator: &str,
+    known_id_vaults: Option<usize>,
+) -> AwaitingDto {
     let d = &awaiting.descriptor.descriptor;
     AwaitingDto {
         peer_id: d.server,
@@ -992,6 +1007,7 @@ fn awaiting_dto(awaiting: &AwaitingPeer, our_operator: &str) -> AwaitingDto {
         addresses: d.addresses.clone(),
         fingerprint: awaiting.words(),
         other_organisation: other_organisation(our_operator, &d.operator),
+        known_id_vaults,
         identity_key: hex::encode(d.identity_key.as_bytes()),
         side: match awaiting.side {
             Side::Typed => "typed",
@@ -999,6 +1015,22 @@ fn awaiting_dto(awaiting: &AwaitingPeer, our_operator: &str) -> AwaitingDto {
         },
         since: awaiting.since,
     }
+}
+
+/// Every pairing that waits for the admin, with what each one's id has here.
+async fn awaiting_dtos<S, C>(state: &AdminState<S, C>) -> Result<Vec<AwaitingDto>, ApiError>
+where
+    S: FedStore + Leases,
+    C: Connector,
+{
+    let operator = our_operator(state);
+    let pairings = state.federation.pairings();
+    let mut out = Vec::new();
+    for awaiting in pairings.awaiting(unix_now()) {
+        let in_use = pairings.id_in_use(&awaiting).await?;
+        out.push(awaiting_dto(&awaiting, &operator, in_use));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1039,7 +1071,6 @@ where
 {
     let identity = state.federation.replica().identity();
     let d = &identity.descriptor.descriptor;
-    let operator = d.operator.clone();
     let profile = state.federation.profile();
     let server = ServerDto {
         server_id: identity.server,
@@ -1063,13 +1094,7 @@ where
             .iter()
             .map(peer_dto)
             .collect(),
-        pairings: state
-            .federation
-            .pairings()
-            .awaiting(unix_now())
-            .iter()
-            .map(|a| awaiting_dto(a, &operator))
-            .collect(),
+        pairings: awaiting_dtos(&state).await?,
         vaults: state
             .federation
             .vaults()
@@ -1156,7 +1181,8 @@ where
         .pairings()
         .start(&request.address, &request.code, unix_now())
         .await?;
-    Ok(Json(awaiting_dto(&awaiting, &our_operator(&state))))
+    let in_use = state.federation.pairings().id_in_use(&awaiting).await?;
+    Ok(Json(awaiting_dto(&awaiting, &our_operator(&state), in_use)))
 }
 
 async fn pairings<S, C>(
@@ -1167,16 +1193,7 @@ where
     S: FedStore + Leases + 'static,
     C: Connector + 'static,
 {
-    let operator = our_operator(&state);
-    Ok(Json(
-        state
-            .federation
-            .pairings()
-            .awaiting(unix_now())
-            .iter()
-            .map(|a| awaiting_dto(a, &operator))
-            .collect(),
-    ))
+    Ok(Json(awaiting_dtos(&state).await?))
 }
 
 async fn confirm_pairing<S, C>(
@@ -1203,6 +1220,10 @@ where
     let now = unix_now();
     let confirmation = Confirmation {
         fingerprint_matches: request.fingerprint_matches,
+        // A key that doesn't read matches no waiting pairing.
+        identity_key: hex::decode(&request.identity_key).unwrap_or_default(),
+        own_server: request.own_server,
+        same_server: request.same_server,
         acknowledgement: request.acknowledgement.map(|a| Acknowledgement {
             metadata: a.metadata,
             deletion: a.deletion,

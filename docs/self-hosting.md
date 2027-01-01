@@ -46,9 +46,10 @@ in any more. Devices sign in again after the move, and keys are added again. The
 the admin console, which all start with `KEMLOCK_`.
 
 `KEMLOCK_OPERATOR_NAME` is who runs this server, at most 128 bytes, read from the environment. It names
-you in the data-processing summary, and a paired server shows it: a server whose name differs from its
-peer's is shown as run by another organization, and its admin acknowledges what that means when pairing.
-Two servers with no name are taken to have the same operator.
+you in the data-processing summary, and a paired server shows it. The name is each server's own word, so
+when pairing, the admin acknowledges what sharing data with another organization means, unless they say
+the other server is their own; that choice is offered only when both carry the same name. Two servers
+with no name are taken to be run by different operators.
 
 `KEMLOCK_MAX_DEVICES_PER_ACCOUNT` (default 64, `max_devices_per_account` in `kemlock.toml`, 0 for no
 limit) is how many devices one account may have. A device never expires, so at the limit a new

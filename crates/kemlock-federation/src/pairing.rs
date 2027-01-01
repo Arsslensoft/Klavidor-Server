@@ -29,7 +29,7 @@ pub const VERSION: u64 = 1;
 pub const CHANNEL_ID: &[u8] = b"kemlock/v1/fed/pair";
 /// The code's length in characters.
 pub const CODE_CHARS: usize = 12;
-/// How long a code is good for, in seconds. An admin console enforces it; one attempt burns it.
+/// How long a code is good for, in seconds. An admin console enforces it; it does one pairing.
 pub const CODE_LIFETIME_SECS: u64 = 600;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -60,8 +60,7 @@ impl rand_core::TryRng for SystemRng {
 impl rand_core::TryCryptoRng for SystemRng {}
 
 /// The one-time pairing code: 12 characters of Crockford's base32 (60 bits), shown as
-/// `XXXX-XXXX-XXXX`. It is not `Clone`, and the responder takes it by value, so a code can be
-/// used for one run.
+/// `XXXX-XXXX-XXXX`. It is not `Clone`: a code belongs to whoever made it.
 pub struct PairingCode(Zeroizing<String>);
 
 impl fmt::Debug for PairingCode {
@@ -409,8 +408,8 @@ impl fmt::Debug for PendingPairing {
 }
 
 /// Whether `message` is a well-formed message 1 from another server: what [`respond`] reads before
-/// it uses the code. The hub checks it first, so a message that could not be an attempt at the code
-/// (not CBOR, a missing field, our own id) doesn't use the code up.
+/// it answers. The hub checks it first, so a message that could not be an attempt at the code (not
+/// CBOR, a missing field, our own id) is refused before it reads the initiator's id.
 pub fn check_first_message(message: &[u8], local: ServerId) -> Result<()> {
     if message.len() > MAX_MESSAGE {
         return Err(FedError::Pairing);
@@ -441,8 +440,8 @@ pub fn respond(
 }
 
 /// [`respond`], leaving the code with the caller: it fails only on a message that can't be read
-/// (nothing about the code can make it fail), so a caller that gets an error puts the code back,
-/// and a request that was no attempt at it doesn't use it up. Once it answers, the code is spent.
+/// (nothing about the code can make it fail). An answer shows nothing about the sender, so the hub
+/// keeps the code until a message 3 opens. Each run lets its sender try one guess at it.
 pub fn respond_keeping(
     code: &PairingCode,
     local: &LocalIdentity,

@@ -281,6 +281,7 @@ async fn two_servers_pair_through_their_admin_routes() {
         "the key the pairing would pin"
     );
     assert_eq!(awaiting["side"], "typed");
+    assert_eq!(awaiting["knownIdVaults"], Value::Null, "an id nothing here depends on");
     assert_eq!(awaiting["fingerprint"].as_array().expect("words").len(), 6);
 
     // B sees A waiting with the same six words.
@@ -298,17 +299,32 @@ async fn two_servers_pair_through_their_admin_routes() {
         &a.app,
         Method::POST,
         &a_path,
-        Some(json!({"fingerprintMatches": true})),
+        Some(json!({"fingerprintMatches": true, "identityKey": awaiting["identityKey"]})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // A confirmation of another key than the one waiting pins nothing.
     let ack = json!({"metadata": true, "deletion": true, "crossBorder": true, "by": "admin"});
+    let other = hex::encode(a.replica.identity().public.as_bytes());
+    let (status, _) = admin(
+        &a.app,
+        Method::POST,
+        &a_path,
+        Some(json!({"fingerprintMatches": true, "identityKey": other, "acknowledgement": ack})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
     let (status, peer) = admin(
         &a.app,
         Method::POST,
         &a_path,
-        Some(json!({"fingerprintMatches": true, "acknowledgement": ack})),
+        Some(json!({
+            "fingerprintMatches": true,
+            "identityKey": awaiting["identityKey"],
+            "acknowledgement": ack,
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{peer}");
@@ -323,7 +339,11 @@ async fn two_servers_pair_through_their_admin_routes() {
         &b.app,
         Method::POST,
         &b_path,
-        Some(json!({"fingerprintMatches": true, "acknowledgement": ack})),
+        Some(json!({
+            "fingerprintMatches": true,
+            "identityKey": theirs[0]["identityKey"],
+            "acknowledgement": ack,
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -371,7 +391,7 @@ async fn two_servers_pair_through_their_admin_routes() {
 }
 
 #[tokio::test]
-async fn a_wrong_code_is_a_bare_400_and_uses_the_code_up() {
+async fn a_wrong_code_is_a_bare_400_and_leaves_the_code_for_its_admin() {
     let b = env(2, Arc::new(Dead));
     let a = env(1, Arc::new(Loop(b.pairings.clone())));
     let (_, code) = admin(
@@ -393,17 +413,17 @@ async fn a_wrong_code_is_a_bare_400_and_uses_the_code_up() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(problem["type"], "urn:kemlock:problem:pairing-failed");
     assert!(problem.get("detail").is_none());
-    // The one attempt is gone: the right code no longer works.
-    let (status, _) = admin(
+    let (_, awaiting) = admin(&b.app, Method::GET, "/admin/v1/federation/pairings", None).await;
+    assert_eq!(awaiting, json!([]));
+    // Somebody's guess doesn't use the code up: the admin who has it can still pair.
+    let (status, answer) = admin(
         &a.app,
         Method::POST,
         "/admin/v1/federation/pairing",
         Some(json!({"address": "http://b.example.org", "code": code["code"]})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (_, awaiting) = admin(&b.app, Method::GET, "/admin/v1/federation/pairings", None).await;
-    assert_eq!(awaiting, json!([]));
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
 #[tokio::test]
@@ -611,7 +631,7 @@ async fn every_federation_write_asks_for_a_step_up_token() {
         (
             Method::POST,
             format!("{base}/pairings/{id}/confirm"),
-            Some(json!({"fingerprintMatches": true, "acknowledgement": ack})),
+            Some(json!({"fingerprintMatches": true, "identityKey": "00", "acknowledgement": ack})),
         ),
         (Method::DELETE, format!("{base}/pairings/{id}"), None),
         (
@@ -1099,7 +1119,11 @@ async fn pairing_again_forgets_that_the_peer_did_not_answer() {
         let (status, answer) = admin(&a.app, Method::POST, pairing, Some(typed)).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         let path = format!("/admin/v1/federation/pairings/{}/confirm", b_id.0);
-        let agreed = json!({"fingerprintMatches": true, "acknowledgement": ack});
+        let agreed = json!({
+            "fingerprintMatches": true,
+            "identityKey": answer["identityKey"],
+            "acknowledgement": ack,
+        });
         let (status, answer) = admin(&a.app, Method::POST, &path, Some(agreed)).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
     };

@@ -13,6 +13,7 @@ import { isApiError } from './errors';
 import type { FeatureCall } from './client';
 import type { SignInLinksDto } from './signInLinks';
 import {
+  b64ToHex,
   type WireAwaiting,
   type WireConfirm,
   type WireConsistency,
@@ -671,6 +672,8 @@ export interface PairingSession {
   shareable: ShareableVault[];
   /** The six words as the server worked them out, for when a key is missing to work them out here. */
   words?: string | null;
+  /** Present when the server knows the peer's id already, not with this key: the vaults naming it. */
+  knownIdVaults?: number;
 }
 
 /** The code this server shows (kept by the page: the server does not repeat it), and the pairing that waits. */
@@ -686,7 +689,13 @@ export const ALL_ACKNOWLEDGEMENTS: PairingAck[] = ['metadata', 'no-delete', 'cro
 
 export interface PairingConfirm {
   wordsMatch: boolean;
-  /** Every acknowledgement a peer run by another organisation needs. */
+  /** The peer's identity key as it was shown, unpadded base64url. */
+  identityKey: string;
+  /** The admin says the peer is their own server. */
+  ownServer?: boolean;
+  /** The admin says the peer is the server already known under its id, with a new key. */
+  sameServer?: boolean;
+  /** Every acknowledgement a peer the admin doesn't call their own needs. */
   acknowledged: PairingAck[];
   /** Vaults (`user:<uuid>` or `space:<uuid>`) to make federated, with the new peer as replica. */
   offer: string[];
@@ -1231,7 +1240,12 @@ export function createAdminApi(api: AdminTransport) {
      * .../vaults/{owner} { policy: "federated", replicas: [peer] }`). Answers the new peer.
      */
     confirmPairing: async (id: string, confirm: PairingConfirm, grant?: string): Promise<Peer> => {
-      const body: WireConfirm = { fingerprintMatches: confirm.wordsMatch };
+      const body: WireConfirm = {
+        fingerprintMatches: confirm.wordsMatch,
+        identityKey: b64ToHex(confirm.identityKey),
+        ...(confirm.ownServer ? { ownServer: true } : {}),
+        ...(confirm.sameServer ? { sameServer: true } : {}),
+      };
       if (ALL_ACKNOWLEDGEMENTS.every((ack) => confirm.acknowledged.includes(ack))) {
         const me = await get<AdminMe>('/me');
         body.acknowledgement = { metadata: true, deletion: true, crossBorder: true, by: me.userId };

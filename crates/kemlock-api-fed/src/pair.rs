@@ -5,12 +5,11 @@
 //! - `POST /fed/v1/pair/finish?initiator=<server id>`: message 3 in, 204 out.
 //!
 //! The code is the authentication, so the routes are open, and they say as little as they can: any
-//! refusal is the same bare 400, so a wrong code teaches the other side nothing. A code is good for
-//! one attempt: it is used up when an answer is sent. A message 1 that can't be read (not the CBOR map
-//! with its four fields, a key share that is no key, or naming this server as the initiator) is
-//! refused and leaves the code waiting, so junk can't use it up. A message 3 that doesn't open
-//! leaves the pairing in progress as it was. Bodies are capped at 64 KiB and the routes answer 429 past 20 requests a minute from
-//! one source address (an IPv6 one by its /64) and past 300 across all of them, so one host can't
+//! refusal is the same bare 400, so a wrong code teaches the other side nothing. One run gives its
+//! sender one guess at the code. A code does one pairing: it is used up when a message 3 opens, which
+//! shows its sender knew it, so nobody who doesn't can use it up before the other admin types it. A
+//! message 3 that doesn't open leaves the run as it was. Bodies are capped at 64 KiB and the routes
+//! answer 429 past 20 requests a minute from one source address (an IPv6 one by its /64) and past 300 across all of them, so one host can't
 //! use up the limit of the admin who is pairing.
 
 use axum::Router;

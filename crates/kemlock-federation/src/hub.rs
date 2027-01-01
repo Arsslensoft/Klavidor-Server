@@ -26,11 +26,14 @@ use crate::ports::{Peer, PeerState};
 use crate::replicate::{FedStore, Replica};
 use kemlock_app::federation_view::BoxFut;
 use kemlock_domain::ServerId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The most pairings in progress at once, per side.
+/// The most pairings waiting for the admin at once.
 const MAX_PENDING: usize = 8;
+/// The most runs at a code that wait for their message 3; the oldest makes room. Anyone can start
+/// one, so this is far above what can be started between the two messages of an honest run.
+const MAX_RUNS: usize = 512;
 
 /// How the typing side reaches the showing side. The network implementation is [`HttpLink`]; the
 /// gate test hands the messages straight to the other server.
@@ -123,14 +126,40 @@ impl AwaitingPeer {
 pub struct Confirmation {
     /// The admin compared the six words with the other admin's and they match.
     pub fingerprint_matches: bool,
-    /// Needed when the peer isn't known to be this operator's: the three acknowledgements.
+    /// The identity key of the pairing whose words were compared. Another one waiting by now under
+    /// the same id is not confirmed in its place.
+    pub identity_key: Vec<u8>,
+    /// The admin says the server is their own. It counts only when both carry the same operator
+    /// name, which by itself is no more than the peer's word.
+    pub own_server: bool,
+    /// The admin says this is the server already known here under this id, now with another key
+    /// (see [`Pairings::id_in_use`]).
+    pub same_server: bool,
+    /// Needed unless the server is the admin's own: the three acknowledgements.
     pub acknowledgement: Option<Acknowledgement>,
+}
+
+/// A code that waits to complete a pairing.
+struct ShownCode {
+    code: PairingCode,
+    expires: u64,
+    /// Tells this code's runs from another's.
+    serial: u64,
+}
+
+/// A run at a code, between message 2 and message 3.
+struct Run {
+    initiator: ServerId,
+    pending: PendingPairing,
+    expires: u64,
+    code: u64,
 }
 
 #[derive(Default)]
 struct HubState {
-    code: Option<(PairingCode, u64)>,
-    responding: HashMap<ServerId, (PendingPairing, u64)>,
+    code: Option<ShownCode>,
+    codes_made: u64,
+    runs: VecDeque<Run>,
     awaiting: HashMap<ServerId, AwaitingPeer>,
 }
 
@@ -166,7 +195,14 @@ impl<S: FedStore> Pairings<S> {
         let code = PairingCode::generate();
         let shown = code.display();
         let expires = now + CODE_LIFETIME_SECS;
-        self.state().code = Some((code, expires));
+        let mut state = self.state();
+        state.codes_made += 1;
+        let serial = state.codes_made;
+        state.code = Some(ShownCode {
+            code,
+            expires,
+            serial,
+        });
         (shown, expires)
     }
 
@@ -175,57 +211,61 @@ impl<S: FedStore> Pairings<S> {
         self.state()
             .code
             .as_ref()
-            .is_some_and(|(_, expires)| *expires > now)
+            .is_some_and(|shown| shown.expires > now)
     }
 
-    /// Message 1 from the typing side: uses up the code (right or wrong, it is good for one
-    /// attempt) and answers with message 2.
+    /// Message 1 from the typing side: answers with message 2. The code stays, since nothing shows
+    /// yet that the sender knows it: anyone can send a message 1, and must not be able to use up
+    /// the code before the other admin types it. One run gives one guess at the code.
     pub fn respond(&self, message: &[u8], now: u64) -> Result<Vec<u8>> {
-        // A message that couldn't be an attempt at the code is refused before the code is touched:
-        // anyone can send one, and the code is good for a single attempt.
         check_first_message(message, self.replica.server_id())?;
         let initiator = initiator_of(message)?;
-        let (code, expires) = {
-            let mut state = self.state();
-            match state.code.take() {
-                Some((code, expires)) if expires > now => (code, expires),
-                _ => return Err(FedError::Pairing),
-            }
-        };
         let identity = self.replica.identity();
-        // A message the code can't be told apart on (it can't be read at all) gets the code back:
-        // otherwise anyone who can send a request could use up the code before the admin types it.
-        let (pending, reply) = match respond_keeping(&code, &identity, message) {
-            Ok(answered) => answered,
-            Err(e) => {
-                self.state().code.get_or_insert((code, expires));
-                return Err(e);
-            }
-        };
-        let mut state = self.state();
-        state.responding.retain(|_, (_, expires)| *expires > now);
-        if state.responding.len() >= MAX_PENDING {
-            return Err(FedError::Pairing);
+        let mut guard = self.state();
+        let state: &mut HubState = &mut guard;
+        let shown = state
+            .code
+            .as_ref()
+            .filter(|shown| shown.expires > now)
+            .ok_or(FedError::Pairing)?;
+        let (pending, reply) = respond_keeping(&shown.code, &identity, message)?;
+        let code = shown.serial;
+        state.runs.retain(|run| run.expires > now);
+        if state.runs.len() >= MAX_RUNS {
+            state.runs.pop_front();
         }
-        state
-            .responding
-            .insert(initiator, (pending, now + CODE_LIFETIME_SECS));
+        state.runs.push_back(Run {
+            initiator,
+            pending,
+            expires: now + CODE_LIFETIME_SECS,
+            code,
+        });
         Ok(reply)
     }
 
-    /// Message 3 from the typing side: if it opens, the exchange succeeded and the peer waits for
-    /// the admin's confirmation.
+    /// Message 3 from the typing side: if it opens, its sender knew the code, which has then done
+    /// its one pairing, and the peer waits for the admin's confirmation.
     pub fn finish(&self, initiator: ServerId, message: &[u8], now: u64) -> Result<()> {
-        // The pairing stays until a message 3 opens: the initiator's id is no secret, and a junk
-        // message in its name must not cancel the pairing its admin is in the middle of.
         let paired = {
-            let state = self.state();
-            match state.responding.get(&initiator) {
-                Some((pending, expires)) if *expires > now => pending.finish(message, now)?,
-                _ => return Err(FedError::Pairing),
+            let mut guard = self.state();
+            let state: &mut HubState = &mut guard;
+            // A run stays until a message 3 opens it, and every run under the id is tried: the id
+            // is no secret, so neither junk nor another run in its name cancels a pairing.
+            let (paired, code) = state
+                .runs
+                .iter()
+                .filter(|run| run.initiator == initiator && run.expires > now)
+                .find_map(|run| {
+                    let paired = run.pending.finish(message, now).ok()?;
+                    Some((paired, run.code))
+                })
+                .ok_or(FedError::Pairing)?;
+            state.runs.retain(|run| run.code != code);
+            if state.code.as_ref().is_some_and(|shown| shown.serial == code) {
+                state.code = None;
             }
+            paired
         };
-        self.state().responding.remove(&initiator);
         self.hold(AwaitingPeer {
             descriptor: paired.descriptor,
             fingerprint: paired.fingerprint,
@@ -237,6 +277,18 @@ impl<S: FedStore> Pairings<S> {
 
     fn hold(&self, awaiting: AwaitingPeer) -> Result<()> {
         let mut state = self.state();
+        // Waiting pairings go by server id, which anyone can claim: one that came in over the
+        // network never takes the place of one under another key, which its admin may be reading
+        // the words of. One this server's admin typed may.
+        if awaiting.side == Side::Showed
+            && state.awaiting.get(&awaiting.server()).is_some_and(|held| {
+                held.since.saturating_add(CODE_LIFETIME_SECS) > awaiting.since
+                    && held.descriptor.descriptor.identity_key
+                        != awaiting.descriptor.descriptor.identity_key
+            })
+        {
+            return Err(FedError::Pairing);
+        }
         if state.awaiting.len() >= MAX_PENDING {
             return Err(FedError::Pairing);
         }
@@ -290,8 +342,42 @@ impl<S: FedStore> Pairings<S> {
         self.state().awaiting.remove(&peer).is_some()
     }
 
+    /// Whether the id of `awaiting` is one this server knows under another key, or one that
+    /// vaults here name without this key to show for it; then how many vaults name it. An id is
+    /// only a claim, and confirming such a pairing hands the new key what the id has here.
+    /// `None` for an id nothing here depends on, or known with this very key.
+    pub async fn id_in_use(&self, awaiting: &AwaitingPeer) -> Result<Option<usize>> {
+        let id = awaiting.server();
+        let offered = awaiting.descriptor.descriptor.identity_key.as_bytes();
+        let store = self.replica.store();
+        let row = store.get_peer(id).await?;
+        if row.as_ref().is_some_and(|p| p.identity_key[..] == offered[..]) {
+            return Ok(None);
+        }
+        let learned: Vec<_> = store
+            .learned_keys()
+            .await?
+            .into_iter()
+            .filter(|l| l.server == id)
+            .collect();
+        let named: Vec<_> = store
+            .list_vaults()
+            .await?
+            .into_iter()
+            .filter(|v| v.holds(id) || v.home_history.iter().any(|(_, home)| *home == id))
+            .collect();
+        // A key a peer vouched for speaks for that vault only.
+        let other_key = row.is_some() || learned.iter().any(|l| l.key[..] != offered[..]);
+        let vouched = named.iter().all(|vault| {
+            learned
+                .iter()
+                .any(|l| l.vault == vault.owner && l.key[..] == offered[..])
+        });
+        Ok((other_key || !vouched).then_some(named.len()))
+    }
+
     /// The admin compared the words and confirms: pins the peer's identity key and records the
-    /// acknowledgements. A peer run by another operator needs all three.
+    /// acknowledgements. Every peer needs all three, unless the admin says it is their own.
     pub async fn confirm(
         &self,
         peer: ServerId,
@@ -310,6 +396,12 @@ impl<S: FedStore> Pairings<S> {
                 "the fingerprints differ: someone is between the two servers",
             ));
         }
+        let offered = awaiting.descriptor.descriptor.identity_key.as_bytes();
+        if confirmation.identity_key[..] != offered[..] {
+            return Err(FedError::Refused(
+                "another pairing waits under this id than the one shown: compare the words again",
+            ));
+        }
         let ours = self
             .replica
             .identity()
@@ -317,8 +409,9 @@ impl<S: FedStore> Pairings<S> {
             .descriptor
             .operator
             .clone();
-        let foreign = other_organisation(&ours, &awaiting.descriptor.descriptor.operator);
-        if foreign
+        let own = confirmation.own_server
+            && !other_organisation(&ours, &awaiting.descriptor.descriptor.operator);
+        if !own
             && !confirmation
                 .acknowledgement
                 .as_ref()
@@ -329,6 +422,16 @@ impl<S: FedStore> Pairings<S> {
             ));
         }
         let mut pinned = self.replica.peer_of(&awaiting.descriptor, now)?;
+        if self
+            .replica
+            .revoked_keys(pinned.id)
+            .await?
+            .contains(&pinned.identity_key)
+        {
+            return Err(FedError::Refused(
+                "this server's key was revoked: it needs a new one before it can pair",
+            ));
+        }
         // A server pairs again over its own row: the same key, or one this server no longer
         // trusts. A live peer's id under another key is refused, so that pairing with one server
         // can never hand it what another one holds here.
@@ -338,6 +441,11 @@ impl<S: FedStore> Pairings<S> {
         {
             return Err(FedError::Refused(
                 "a paired server has this id under another key: revoke it, then pair again",
+            ));
+        }
+        if !confirmation.same_server && self.id_in_use(&awaiting).await?.is_some() {
+            return Err(FedError::Refused(
+                "this server's id is already known here under another key or by vaults: confirm that it is the same server",
             ));
         }
         if let Some(address) = &awaiting.address
@@ -375,10 +483,13 @@ fn initiator_of(message: &[u8]) -> Result<ServerId> {
 mod tests {
     use super::*;
     use crate::extra::FedAdminRepo as _;
+    use crate::home::VaultFederation;
+    use crate::identity::{DescriptorParams, LocalIdentity};
     use crate::memory::MemoryStore;
-    use crate::ports::PeerRepo as _;
+    use crate::ports::{PeerRepo as _, VaultRepo as _};
     use crate::suite::Suite;
     use crate::testing::identity;
+    use kemlock_domain::{Owner, UserId};
 
     const NOW: u64 = 1_800_000_000;
 
@@ -455,9 +566,13 @@ mod tests {
         }
     }
 
-    fn confirmation() -> Confirmation {
+    /// A confirmation of the pairing whose words were compared, with the server of `identity`.
+    fn confirmation(identity: &LocalIdentity) -> Confirmation {
         Confirmation {
             fingerprint_matches: true,
+            identity_key: identity.public.as_bytes().to_vec(),
+            own_server: false,
+            same_server: false,
             acknowledgement: Some(Acknowledgement {
                 metadata: true,
                 deletion: true,
@@ -529,7 +644,7 @@ mod tests {
         let awaiting = typer.start(typed, &code, NOW).await.expect("paired");
         assert_eq!(awaiting.server(), b_id);
         typer
-            .confirm(b_id, confirmation(), NOW)
+            .confirm(b_id, confirmation(&b.identity()), NOW)
             .await
             .expect("confirmed");
         let trusted = a.store().trusted_addresses(b_id).await.expect("trusted");
@@ -542,7 +657,7 @@ mod tests {
 
         // B only showed the code: it typed no address, so nothing is trusted for A.
         shower
-            .confirm(a_id, confirmation(), NOW)
+            .confirm(a_id, confirmation(&a.identity()), NOW)
             .await
             .expect("confirmed");
         let trusted = b.store().trusted_addresses(a_id).await.expect("trusted");
@@ -571,7 +686,7 @@ mod tests {
             let (code, _) = shower.new_code(NOW);
             typer.start(typed, &code, NOW).await.expect("exchanged");
             typer
-                .confirm(b_id, confirmation(), NOW)
+                .confirm(b_id, confirmation(&b.identity()), NOW)
                 .await
                 .unwrap_or_else(|e| panic!("round {round}: {e}"));
             a.store()
@@ -595,7 +710,9 @@ mod tests {
             .expect("rewritten");
         let (code, _) = shower.new_code(NOW);
         typer.start(typed, &code, NOW).await.expect("exchanged");
-        let refused = typer.confirm(b_id, confirmation(), NOW).await;
+        let refused = typer
+            .confirm(b_id, confirmation(&b.identity()), NOW)
+            .await;
         assert!(matches!(refused, Err(FedError::Refused(_))), "{refused:?}");
         let after = a
             .store()
@@ -638,5 +755,155 @@ mod tests {
             .expect("the code was not used up");
         assert_eq!(awaiting.server(), b_id);
         assert!(!shower.code_waiting(NOW), "a real attempt uses it");
+    }
+
+    type Server = Arc<Replica<MemoryStore>>;
+
+    fn server(identity: LocalIdentity) -> Server {
+        let id = identity.server;
+        Arc::new(Replica::new(MemoryStore::new(id), Arc::new(identity)))
+    }
+
+    /// The identity of seed `seed`, under the server id and the operator name given.
+    fn claiming(seed: u8, id: ServerId, operator: &str) -> LocalIdentity {
+        let fresh = identity(seed, NOW, &Suite::IMPLEMENTED);
+        LocalIdentity::new(
+            id,
+            fresh.signing.clone(),
+            fresh.kems.clone(),
+            DescriptorParams {
+                suites: Suite::IMPLEMENTED.to_vec(),
+                addresses: fresh.descriptor.descriptor.addresses.clone(),
+                operator: operator.to_owned(),
+                not_before: NOW,
+                not_after: NOW + crate::descriptor::VALIDITY_SECS,
+            },
+        )
+        .expect("an identity")
+    }
+
+    /// A run at the shower's code by `who`, who doesn't know it.
+    fn guess(shower: &Pairings<MemoryStore>, who: &LocalIdentity) {
+        let (_, first) = PairingInitiator::start(&PairingCode::generate(), who).expect("message 1");
+        shower.respond(&first, NOW).expect("answered");
+    }
+
+    #[tokio::test]
+    async fn a_stranger_cannot_use_up_the_code_or_take_over_a_run() {
+        let a = server(identity(1, NOW, &Suite::IMPLEMENTED));
+        let b = server(identity(2, NOW, &Suite::IMPLEMENTED));
+        let shower = Arc::new(Pairings::new(b.clone(), Arc::new(Nobody)));
+        let (code, _) = shower.new_code(NOW);
+        let stranger = identity(3, NOW, &Suite::IMPLEMENTED);
+        guess(&shower, &stranger);
+        assert!(shower.code_waiting(NOW));
+
+        // Between the two messages of the honest run, a stranger starts one under the same id.
+        let (initiator, first) = PairingInitiator::start(
+            &PairingCode::parse(&code).expect("a code"),
+            &a.identity(),
+        )
+        .expect("message 1");
+        let second = shower.respond(&first, NOW).expect("message 2");
+        guess(&shower, &claiming(3, a.server_id(), "Mallory"));
+        let (_, third) = initiator.finish(&second, NOW).expect("message 3");
+        assert_eq!(shower.finish(a.server_id(), &third, NOW), Ok(()));
+
+        // The code has done its one pairing.
+        assert!(!shower.code_waiting(NOW));
+        assert_eq!(
+            shower.finish(a.server_id(), &third, NOW),
+            Err(FedError::Pairing)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_key_whose_words_were_compared_is_pinned() {
+        let a = server(identity(1, NOW, &Suite::IMPLEMENTED));
+        let b = server(identity(2, NOW, &Suite::IMPLEMENTED));
+        let b_id = b.server_id();
+        let other = server(claiming(3, b_id, "Mallory"));
+        let shower = Arc::new(Pairings::new(b.clone(), Arc::new(Nobody)));
+        let typer = Pairings::new(a.clone(), Arc::new(Loop(shower.clone())));
+        let (code, _) = shower.new_code(NOW);
+        typer
+            .start("https://s2.example.org", &code, NOW)
+            .await
+            .expect("exchanged");
+
+        // Another server takes a code of this admin's and claims the same id: it doesn't take the
+        // place of the pairing whose words are on the screen.
+        let (code, _) = typer.new_code(NOW);
+        let (initiator, first) = PairingInitiator::start(
+            &PairingCode::parse(&code).expect("a code"),
+            &other.identity(),
+        )
+        .expect("message 1");
+        let second = typer.respond(&first, NOW).expect("message 2");
+        let (_, third) = initiator.finish(&second, NOW).expect("message 3");
+        assert_eq!(typer.finish(b_id, &third, NOW), Err(FedError::Pairing));
+
+        // Nor is a confirmation of one key taken for another.
+        let refused = typer
+            .confirm(b_id, confirmation(&other.identity()), NOW)
+            .await;
+        assert!(matches!(refused, Err(FedError::Refused(_))), "{refused:?}");
+        typer
+            .confirm(b_id, confirmation(&b.identity()), NOW)
+            .await
+            .expect("the one compared");
+    }
+
+    #[tokio::test]
+    async fn an_id_that_vaults_name_is_not_taken_without_saying_it_is_the_same_server() {
+        let a = server(identity(1, NOW, &Suite::IMPLEMENTED));
+        let b = server(identity(2, NOW, &Suite::IMPLEMENTED));
+        let b_id = b.server_id();
+        // A holds a vault of a server it never paired with, whose id B's now claims.
+        a.store()
+            .put_vault(&VaultFederation::federated(
+                Owner::User(UserId::random()),
+                b_id,
+                vec![a.server_id()],
+            ))
+            .await
+            .expect("settings");
+        let shower = Arc::new(Pairings::new(b.clone(), Arc::new(Nobody)));
+        let typer = Pairings::new(a.clone(), Arc::new(Loop(shower.clone())));
+        let (code, _) = shower.new_code(NOW);
+        let awaiting = typer
+            .start("https://s2.example.org", &code, NOW)
+            .await
+            .expect("exchanged");
+        assert_eq!(typer.id_in_use(&awaiting).await, Ok(Some(1)));
+
+        let mut confirm = confirmation(&b.identity());
+        let refused = typer.confirm(b_id, confirm.clone(), NOW).await;
+        assert!(matches!(refused, Err(FedError::Refused(_))), "{refused:?}");
+        confirm.same_server = true;
+        typer.confirm(b_id, confirm, NOW).await.expect("confirmed");
+        assert_eq!(typer.id_in_use(&awaiting).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_copied_operator_name_does_not_stand_in_for_the_acknowledgements() {
+        let a = server(claiming(1, ServerId::random(), "Example Co"));
+        let b = server(claiming(2, ServerId::random(), "Example Co"));
+        let b_id = b.server_id();
+        let shower = Arc::new(Pairings::new(b.clone(), Arc::new(Nobody)));
+        let typer = Pairings::new(a.clone(), Arc::new(Loop(shower.clone())));
+        let (code, _) = shower.new_code(NOW);
+        typer
+            .start("https://s2.example.org", &code, NOW)
+            .await
+            .expect("exchanged");
+
+        let mut confirm = confirmation(&b.identity());
+        confirm.acknowledgement = None;
+        let refused = typer.confirm(b_id, confirm.clone(), NOW).await;
+        assert!(matches!(refused, Err(FedError::Refused(_))), "{refused:?}");
+        // The admin says in so many words that the server is theirs.
+        confirm.own_server = true;
+        typer.confirm(b_id, confirm, NOW).await.expect("confirmed");
     }
 }

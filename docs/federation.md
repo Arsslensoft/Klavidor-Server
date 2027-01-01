@@ -623,8 +623,8 @@ Two admins pair their servers once. One console shows a one-time code; the other
 
 **The code** is 12 characters of Crockford's base32 (`0-9 A-Z` without `I L O U`; 60 bits),
 shown as `XXXX-XXXX-XXXX`. When typed, dashes and spaces are ignored, case doesn't matter and
-`O`, `I`, `L` read as `0`, `1`, `1`. It is good for one attempt and 10 minutes; the responder takes
-it by value, so one run uses it up.
+`O`, `I`, `L` read as `0`, `1`, `1`. It does one pairing and is good for 10 minutes; each run gives
+its sender one guess at it ("Pairing over HTTP").
 
 **CPace** (draft-irtf-cfrg-cpace) with the ristretto255 + SHA-512 suite (domain separator
 `CPaceRistretto255`), initiator-responder mode, through the `pakery-cpace` 0.6 crate, which is
@@ -676,6 +676,15 @@ words       = the first 12 bytes as six big-endian u16, each as a proquint, join
 
 `id₁` and its identity key are those of the server with the lower id, so both sides get the same
 words. That is 96 bits.
+
+**What a server id says.** Nothing binds an id to a key: a descriptor is signed by the key it
+carries, and anyone can put another server's id in one. So the confirmation names the identity key
+whose words the admin compared, and a waiting pairing that came in over the network never takes the
+place of one under the same id with another key. A key whose revocation is held is not pinned. When
+the id is known here under another key (a peer's, paired or not, or a learned one), or vaults here
+name it (as home, as replica or in their home history) and hold no copy of the offered key for it,
+the console says how many vaults do and the confirmation needs `sameServer: true`: the admin's word
+that it is the same server with a new key.
 
 **Pairing again.** Confirming a pairing with a server this one already holds writes over it in one
 step: the key, the descriptor and the state are the new ones, and the earlier pairing's key history,
@@ -1441,21 +1450,25 @@ too, and logs how many.
 
 The three pairing messages travel between the two servers as plain HTTP bodies, authenticated by
 the code alone: `POST /fed/v1/pair/start` (message 1 in, message 2 out) and
-`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is good for one attempt
-and 10 minutes, kept in memory. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a version
-other than 1, the receiver's own id as the initiator), and one whose key share the receiver can't
-read, is refused without using the code up: nothing about the code can make a message 1 fail, so
-the receiver keeps the code. The code is used up when an answer (message 2) is sent, right code or
-wrong. A message 3 that doesn't open leaves the pairing it names as it was, so junk sent in the
-initiator's name (its server id is no secret) can't cancel the pairing its admin is in the middle
-of; the pairing ends when a message 3 opens or after the 10 minutes. The two routes answer 429 past 20 requests a minute
+`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is kept in memory for 10
+minutes. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a
+version other than 1, the receiver's own id as the initiator), and one whose key share the receiver
+can't read, is refused. One that is answered does not use the code up, since nothing shows yet that
+its sender knows it and anyone can send one: the code is used up when a message 3 opens, which only
+the holder of the code can make. Each answered message 1 starts a run that lasts 10 minutes (at most
+512 are kept, the oldest making room) and gives its sender one guess at the 60 bits. A message 3 is
+tried against every run under its initiator id, and one that opens none leaves them as they were, so
+neither junk nor another run in that name (a server id is no secret) cancels the pairing its admin
+is in the middle of. The two routes answer 429 past 20 requests a minute
 from one source address (the address the server's request layer settled, which honours a trusted
 proxy; an IPv6 address counts by its /64) and past 300 a minute from all of them together, so one
 host can't use up the limit of the admin who is pairing. After a successful exchange each side holds the other's verified
 descriptor and the fingerprint but pins nothing: its admin compares the six words and confirms
-(`POST /admin/v1/federation/pairings/{peer}/confirm`), and for a peer whose operator is not this
-server's the admin also acknowledges the three points of "Peers run by other organisations", which
-the server keeps as the record of the data sharing.
+(`POST /admin/v1/federation/pairings/{peer}/confirm` with `fingerprintMatches`, the `identityKey`
+compared, and `sameServer` where it is needed), and the admin acknowledges the three points of "Peers
+run by other organisations", which the server keeps as the record of the data sharing. An operator
+name is the peer's own claim, so the three are asked of every peer, unless the admin says the server
+is their own (`ownServer: true`), which counts only when both carry the same operator name.
 
 ## The replication job
 
