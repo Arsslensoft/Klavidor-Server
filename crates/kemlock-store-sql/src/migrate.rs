@@ -428,9 +428,10 @@ async fn pre_migration_copy(db: &DatabaseConnection) -> Result<(), StoreError> {
             folder.display()
         ))
     };
-    std::fs::create_dir_all(folder).map_err(|e| failed("make the folder", e))?;
+    create_copy_folder(folder).map_err(|e| failed("make the folder", e))?;
     remove_partial_copies(folder);
     let partial = folder.join(format!("pre-{version}.sqlite3.partial"));
+    create_empty_copy(&partial).map_err(|e| failed("make the copy", e))?;
     let literal = partial.to_string_lossy().replace('\'', "''");
     db.execute_unprepared(&format!("VACUUM INTO '{literal}'"))
         .await
@@ -472,6 +473,32 @@ async fn pre_migration_copy(db: &DatabaseConnection) -> Result<(), StoreError> {
     set_copy_mark(db, &format!("{version} {applied}")).await?;
     tracing::info!(copy = %target.display(), pending = pending.len(), "copied the database before migrating");
     Ok(())
+}
+
+/// Makes the folder of the copies, when it isn't there, for its owner only.
+fn create_copy_folder(folder: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(folder)
+}
+
+/// Makes the empty file SQLite then writes the copy into (`VACUUM INTO` takes one). SQLite would
+/// make it readable by whoever the umask allows, and a file opened before a later change of mode
+/// stays readable to the one who opened it.
+fn create_empty_copy(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(drop)
 }
 
 /// Removes copies that were never finished (each is as large as the database).
@@ -656,6 +683,22 @@ mod tests {
         pre_migration_copy(&db).await.expect("copies again");
         assert_ne!(std::fs::read(&copy).expect("the copy"), made);
         assert_eq!(files(), 4);
+    }
+
+    /// The copy holds the whole database: it is private before the first byte is in it.
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_and_its_folder_are_made_for_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("backups");
+        create_copy_folder(&folder).expect("made");
+        let partial = folder.join("pre-1.0.0.sqlite3.partial");
+        create_empty_copy(&partial).expect("made");
+        let mode = |path: &Path| std::fs::metadata(path).expect("there").permissions().mode();
+        assert_eq!(mode(&folder) & 0o077, 0);
+        assert_eq!(mode(&partial) & 0o077, 0);
+        assert!(create_empty_copy(&partial).is_err(), "never over a file");
     }
 
     fn touch_old(path: &Path, days: u64) {
