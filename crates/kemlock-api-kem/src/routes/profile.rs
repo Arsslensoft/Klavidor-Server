@@ -809,6 +809,14 @@ where
     let credential = credential_id(user.email.as_str());
     attempts::begin_guess(&api, &credential, authed.ip)?;
     attempts::count_start(&api, &credential, Some(&authed.jkt)).await?;
+    // So does the answer for another address, of whatever account has it: counted as a guess at
+    // that one too, as a registration's start is, whether or not an account has it. Nothing gives
+    // it back: the finish proves this account's password, not that one's.
+    let asked = request.email.as_deref().map(credential_id);
+    if let Some(asked) = &asked {
+        attempts::begin_guess(&api, asked, authed.ip)?;
+        attempts::count_start(&api, asked, Some(&authed.jkt)).await?;
+    }
     let started = credentials(&api, &repos)
         .start_with_protocol(
             authed.actor.user,
@@ -819,6 +827,9 @@ where
         )
         .await;
     attempts::settle_guess(&api, &credential, authed.ip, &started);
+    if let Some(asked) = &asked {
+        attempts::settle_guess(&api, asked, authed.ip, &started);
+    }
     let started = started?;
     Ok(Json(CredentialsStartResponse {
         response: kemlock_app::b64url::encode(&started.response),

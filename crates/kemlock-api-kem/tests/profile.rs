@@ -1133,6 +1133,33 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn asking_twice_about_a_taken_address_gets_the_same_answer_as_for_a_free_one() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    let other = rig.client();
+    let (reply, _id) = register(&other, "kim@example.org", None).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    let (_state, request) =
+        kemlock_crypto::opaque::client_registration_start(&NEW_PASSWORD).expect("start");
+    for email in ["kim@example.org", NEW_EMAIL] {
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let reply = sam
+                .call(
+                    "POST",
+                    "/kem/v1/account/credentials/start",
+                    Some(json!({"request": b64(&request), "email": email})),
+                )
+                .await;
+            assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+            answers.push(reply.json()["response"].clone());
+        }
+        assert_eq!(answers[0], answers[1], "{email}");
+    }
+}
+
+#[tokio::test]
 async fn an_address_someone_has_is_answered_like_a_free_one_and_an_ask_can_be_taken_back() {
     let rig = rig();
     let sam = rig.person(EMAIL).await;
