@@ -894,11 +894,7 @@ where
     let resealed: Vec<_> = items
         .iter()
         .map(|item| {
-            let signature = item
-                .signature
-                .as_ref()
-                .map_or(0, |s| s.to_stored().len());
-            let length = (item.ciphertext.len() + item.item_key.len() + signature) as u64;
+            let length = (item.ciphertext.len() + item.item_key.len()) as u64;
             (item.id, length)
         })
         .collect();

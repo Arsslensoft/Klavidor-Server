@@ -363,10 +363,7 @@ impl RotationStore for SqlStore {
             _ => "BIGINT",
         };
         // The database measures the rows: no ciphertext is read.
-        let length = format!(
-            "CAST(LENGTH(ciphertext) + LENGTH(item_key) + COALESCE(LENGTH(write_sig), 0) \
-             AS {integer})"
-        );
+        let length = format!("CAST(LENGTH(ciphertext) + LENGTH(item_key) AS {integer})");
         loop {
             let mut query = rotation_staged_items::Entity::find()
                 .filter(rotation_staged_items::Column::UserId.eq(user.0))

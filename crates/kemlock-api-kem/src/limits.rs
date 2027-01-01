@@ -200,22 +200,11 @@ async fn sizes<S: ItemStore>(
         .collect())
 }
 
-/// How long `old` may be written without growing by more than a write of it adds: the slack, and
-/// what the longer of the two signature forms takes over the shorter for an item signed already.
-fn room_of(old: &ItemSize) -> u64 {
-    let longer_signature = if old.signature > 0 {
-        (WriteSignature::STORED_V2_LEN - WriteSignature::STORED_LEN) as u64
-    } else {
-        0
-    };
-    old.bytes()
-        .saturating_add(GROWTH_SLACK)
-        .saturating_add(longer_signature)
-}
-
 /// Holds items sealed again (a key replacement, a key rotation) to the limits. Each comes as its
-/// id and what it would store: ciphertext, item key and signature together. One written about as long as it
-/// is always passes; what `owner`'s items gain beyond that counts as growth.
+/// id and the length of its new ciphertext and item key together. One written about as long as it
+/// is always passes; what `owner`'s items gain beyond that counts as growth. Signatures are left
+/// out: a new one takes the old one's place and has a fixed length, and giving an item its first
+/// must not stop a key rotation.
 pub(crate) async fn check_resealed<S: ItemStore>(
     store: &S,
     live: &Live,
@@ -232,20 +221,21 @@ pub(crate) async fn check_resealed<S: ItemStore>(
         let excess = stored
             .get(id)
             .filter(|old| old.owner == owner)
-            .map_or(0, |old| length.saturating_sub(room_of(old)));
+            .map_or(0, |old| {
+                length.saturating_sub(old.sealed.saturating_add(GROWTH_SLACK))
+            });
         grown.saturating_add(excess)
     });
     let limits = limits_for(live, writer, charged(store, owner).await?);
     growth_within(store, live, limits, owner, grown).await
 }
 
-/// The stored length a write gives its item: ciphertext, item key and signature together; `None`
-/// for a delete.
+/// The length of the ciphertext and item key a write gives its item; `None` for a delete.
 pub(crate) fn length(write: &ItemWrite) -> Option<u64> {
-    write.sealed.as_ref().map(|s| {
-        let sealed = (s.ciphertext.len() + s.item_key.len()) as u64;
-        sealed.saturating_add(signature_length(write))
-    })
+    write
+        .sealed
+        .as_ref()
+        .map(|s| (s.ciphertext.len() + s.item_key.len()) as u64)
 }
 
 /// What a write's signature takes as stored; 0 unsigned.
@@ -306,7 +296,9 @@ pub(crate) async fn check_items<S: ItemStore>(
         let (_, added) = owners
             .entry(write.owner.to_bytes())
             .or_insert_with(|| (write.owner, Added::default()));
-        let bytes = length(write).unwrap_or_else(|| signature_length(write));
+        // What the row comes to hold.
+        let sealed = length(write).unwrap_or(0);
+        let bytes = sealed.saturating_add(signature_length(write));
         // Every write over a row stays in the change log; the first deletion of a live item is
         // not held to it, so that deleting always works.
         if old.is_some_and(|old| write.sealed.is_some() || old.tombstone) {
@@ -324,7 +316,9 @@ pub(crate) async fn check_items<S: ItemStore>(
             }
             Some(old) => {
                 added.grown = added.grown.saturating_add(bytes.saturating_sub(old.bytes()));
-                added.stretched |= bytes > room_of(old);
+                // A signature doesn't count here: its length is fixed, and an item written
+                // unsigned may get its first on a full disk.
+                added.stretched |= sealed > old.sealed.saturating_add(GROWTH_SLACK);
             }
         }
     }
