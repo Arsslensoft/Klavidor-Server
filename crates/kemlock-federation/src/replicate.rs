@@ -1934,8 +1934,11 @@ impl<S: FedStore> Replica<S> {
                     0
                 };
                 let net = bytes.saturating_sub(replaced);
+                // A removal skips the byte bound only when it replaces a record already
+                // held. A gone payload for a new entity counts like any other record.
+                let replacing_removal = removal && !room;
                 if status == HomeStatus::Applied
-                    && !removal
+                    && !replacing_removal
                     && held_bytes.saturating_add(net) > self.home_byte_cap
                 {
                     tracing::warn!(%peer, "the vault's home records are as large as they may be");
@@ -3502,6 +3505,36 @@ mod tests {
         let pulled = b.pull(&mut channel, a_id, vault).await.expect("items");
         assert_eq!(pulled.counts.applied, 1);
         assert!(b.store.get(item).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_gone_payload_that_replaces_nothing_counts_against_the_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut gone = of_entity(vault, a_id, 3, 9, 0);
+        gone.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[9; 16])),
+            (15, crate::cbor::Value::flag(true)),
+        ])
+        .encode();
+        keep(&a, &a.identity(), &gone, HomeStatus::Applied).await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
     }
 
     #[tokio::test]
