@@ -7,6 +7,7 @@
 pub(crate) mod account_bundles;
 pub(crate) mod admin;
 pub(crate) mod agents;
+pub(crate) mod attachment_origins;
 pub(crate) mod attachments;
 pub(crate) mod auth_requests;
 pub(crate) mod blob_deletions;

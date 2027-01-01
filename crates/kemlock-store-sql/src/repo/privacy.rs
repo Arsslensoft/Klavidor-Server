@@ -14,6 +14,7 @@ use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
 use crate::tables::admin::user_state;
+use crate::tables::attachment_origins;
 use crate::tables::attachments;
 use crate::tables::blob_deletions;
 use crate::tables::change_password_requests;
@@ -470,6 +471,12 @@ pub(super) async fn delete_owner_data(
     attachments::Entity::delete_many()
         .filter(attachments::Column::OwnerType.eq(owner_type))
         .filter(attachments::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
+    attachment_origins::Entity::delete_many()
+        .filter(attachment_origins::Column::OwnerType.eq(owner_type))
+        .filter(attachment_origins::Column::OwnerId.eq(owner_id))
         .exec(txn)
         .await
         .store()?;
