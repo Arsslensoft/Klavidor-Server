@@ -786,6 +786,24 @@ impl FedAdminRepo for SqlStore {
                 return Ok(OfferWrite::SpokenForHere);
             }
         }
+        // A local account that took the id after the offer came in: accepting would put the
+        // offered vault's items where this server serves that account. An account that began
+        // here and moved away still has its federation row, and a copy has its replica row.
+        if let Owner::User(user) = vault.owner
+            && users::Entity::find_by_id(user.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_some()
+            && replicated_accounts::Entity::find_by_id(user.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_none()
+            && now.is_none()
+        {
+            return Ok(OfferWrite::SpokenForHere);
+        }
         write_vault(&txn, vault).await?;
         write_offer(&txn, accepted).await?;
         // The admin accepting a person's own vault lets a copy they erased come back.
