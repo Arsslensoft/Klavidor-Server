@@ -170,6 +170,12 @@ pub trait SpaceMirror: Send + Sync {
     ) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
+
+    /// Applies again the collection, group and key records of spaces that were left out because
+    /// an id was taken. The default does nothing.
+    fn reapply_taken_space_records(&self) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
 }
 
 // ---- encoding ----

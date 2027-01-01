@@ -1745,7 +1745,11 @@ impl SpaceRemoval for SqlStore {
     ) -> Result<DeletedSpace, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = self.remove_space_in(&txn, space, as_owner).await;
-        finish(txn, outcome, "a failed space deletion").await
+        let deleted = finish(txn, outcome, "a failed space deletion").await?;
+        if let Err(error) = self.reapply_taken_space_records().await {
+            tracing::warn!(%error, "space records left out for a taken id could not be applied again");
+        }
+        Ok(deleted)
     }
 }
 

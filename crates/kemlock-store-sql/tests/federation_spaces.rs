@@ -440,6 +440,106 @@ async fn a_collection_or_group_of_another_space_is_reported_before_a_record_name
     assert_eq!(notes.events.len(), 1);
 }
 
+/// A collection record left out because another space held its id is applied again once that
+/// space is gone.
+#[tokio::test]
+async fn a_collection_left_out_for_a_taken_id_appears_when_the_other_space_goes() {
+    use kemlock_app::spaces::SpaceRemoval;
+    use kemlock_federation::home::HomeRecord;
+    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::spaces::encode_collection;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (mine, theirs) = (SpaceId::random(), SpaceId::random());
+    let owner = UserId::random();
+    let home = ServerId::random();
+    let space = |id: SpaceId| Space {
+        id,
+        name: vec![1; 40],
+        key_version: 1,
+        keys_pending_since: None,
+        created_at: AT,
+        updated_at: AT,
+    };
+    let collection = Collection {
+        id: CollectionId::random(),
+        space: theirs,
+        parent: None,
+        name: vec![2; 40],
+        key_version: 1,
+        stale_since: None,
+        created_at: AT,
+    };
+    for id in [mine, theirs] {
+        SpaceRepo::create(
+            &store,
+            SpaceChanges {
+                space: Some(space(id)),
+                members: vec![member(id, owner, SpaceRole::Owner, MemberState::Confirmed)],
+                collections: if id == theirs {
+                    vec![collection.clone()]
+                } else {
+                    Vec::new()
+                },
+                ..SpaceChanges::new(id)
+            },
+        )
+        .await
+        .expect("a space");
+    }
+    store
+        .put_vault(&VaultFederation::federated(
+            kemlock_domain::Owner::Space(mine),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+    store
+        .put_vault(&VaultFederation::federated(
+            kemlock_domain::Owner::Space(theirs),
+            me,
+            vec![home],
+        ))
+        .await
+        .expect("federated");
+    let mut wanted = collection.clone();
+    wanted.space = mine;
+    store
+        .put_home_record(&StoredHomeRecord {
+            signed: vec![1; 8],
+            record: HomeRecord {
+                vault: kemlock_domain::Owner::Space(mine),
+                index: 1,
+                epoch: 1,
+                kind: "space-collection".to_owned(),
+                payload: encode_collection(&wanted, &[]),
+                signer: home,
+            },
+            status: HomeStatus::Applied,
+        })
+        .await
+        .expect("record");
+    assert_eq!(
+        store.ids_held_elsewhere(mine, &[collection.id], &[]).await,
+        Ok(true)
+    );
+    store
+        .remove_space(theirs, Some(owner))
+        .await
+        .expect("removed");
+    store
+        .reapply_taken_space_records()
+        .await
+        .expect("reapplied");
+    let held = SpaceRepo::load(&store, mine)
+        .await
+        .expect("load")
+        .expect("the space");
+    assert!(held.collections.iter().any(|c| c.id == collection.id));
+}
+
 #[tokio::test]
 async fn a_held_record_only_touches_the_items_of_its_own_space() {
     let replica = memory().await;

@@ -247,28 +247,28 @@ impl SpaceMirror for SqlStore {
         collections: &[CollectionId],
         groups: &[GroupId],
     ) -> Result<bool, StoreError> {
-        let mut taken = false;
+        let mut holder = None;
         if !collections.is_empty() {
             let ids: Vec<Uuid> = collections.iter().map(|c| c.0).collect();
-            taken = collections::Entity::find()
+            holder = collections::Entity::find()
                 .filter(collections::Column::Id.is_in(ids))
                 .filter(collections::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
                 .store()?
-                .is_some();
+                .map(|row| SpaceId(row.space_id));
         }
-        if !taken && !groups.is_empty() {
+        if holder.is_none() && !groups.is_empty() {
             let ids: Vec<Uuid> = groups.iter().map(|g| g.0).collect();
-            taken = groups::Entity::find()
+            holder = groups::Entity::find()
                 .filter(groups::Column::Id.is_in(ids))
                 .filter(groups::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
                 .store()?
-                .is_some();
+                .map(|row| SpaceId(row.space_id));
         }
-        if taken {
+        if let Some(held_by) = holder {
             // The record is dropped for good, and items of that collection with it: tell the admin.
             let noted = note_once(
                 self.writer(),
@@ -279,8 +279,19 @@ impl SpaceMirror for SqlStore {
             if let Err(error) = noted {
                 tracing::warn!(%error, "a taken collection id was not noted");
             }
+            if let Some(homed) = VaultRepo::get_vault(self, Owner::Space(held_by)).await? {
+                let noted = note_once(
+                    self.writer(),
+                    "federation.collection_id_held_by",
+                    homed.home.0.to_string(),
+                )
+                .await;
+                if let Err(error) = noted {
+                    tracing::warn!(%error, "the server holding a taken collection id was not noted");
+                }
+            }
         }
-        Ok(taken)
+        Ok(holder.is_some())
     }
 
     async fn apply_space_record(
@@ -397,6 +408,74 @@ impl SpaceMirror for SqlStore {
         {
             tracing::warn!(%space, %user, "a copied account's place in the space is withheld");
             self.note_place_withheld(user).await?;
+        }
+        Ok(())
+    }
+
+    async fn reapply_taken_space_records(&self) -> Result<(), StoreError> {
+        SqlStore::reapply_taken_space_records(self).await
+    }
+}
+
+impl SqlStore {
+    /// Applies again the latest collection, group and key records of spaces whose records were
+    /// left out because an id was taken. The refused records are still in `home_records`.
+    pub async fn reapply_taken_space_records(&self) -> Result<(), StoreError> {
+        use crate::tables::events;
+        use kemlock_federation::ports::{HomeStatus, ReplicaStore};
+        use kemlock_federation::spaces::{KIND_COLLECTION, KIND_GROUP, KIND_KEYS};
+
+        let noted = events::Entity::find()
+            .filter(events::Column::Action.eq("federation.collection_id_taken"))
+            .all(self.reader())
+            .await
+            .store()?;
+        for event in noted {
+            let Some(target) = event.target else {
+                continue;
+            };
+            let Ok(id) = Uuid::parse_str(&target) else {
+                continue;
+            };
+            let space = SpaceId(id);
+            if SpaceRepo::load(self, space).await?.is_none() {
+                continue;
+            }
+            let records = ReplicaStore::home_records(self, Owner::Space(space), 0, u32::MAX).await?;
+            for stored in records {
+                if stored.status != HomeStatus::Applied {
+                    continue;
+                }
+                if !matches!(
+                    stored.record.kind.as_str(),
+                    KIND_COLLECTION | KIND_GROUP | KIND_KEYS
+                ) {
+                    continue;
+                }
+                let Ok(Some(record)) = SpaceRecord::from_record(
+                    space,
+                    &stored.record.kind,
+                    &stored.record.payload,
+                ) else {
+                    continue;
+                };
+                let (collections, groups) = match &record {
+                    SpaceRecord::Collection { collection, .. } => (vec![collection.id], Vec::new()),
+                    SpaceRecord::CollectionGone(id) => (vec![*id], Vec::new()),
+                    SpaceRecord::Group(group) => (Vec::new(), vec![group.id]),
+                    SpaceRecord::GroupGone(id) => (Vec::new(), vec![*id]),
+                    SpaceRecord::Keys { copies, .. } => {
+                        (copies.iter().map(|c| c.collection).collect(), Vec::new())
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                if SpaceMirror::ids_held_elsewhere(self, space, &collections, &groups).await? {
+                    continue;
+                }
+                if let Err(error) = SpaceMirror::apply_space_record(self, space, &record).await {
+                    tracing::warn!(%error, %space, "a space record left out for a taken id could not be applied again");
+                }
+            }
         }
         Ok(())
     }
