@@ -10,7 +10,7 @@ import { queryClient, session } from './services';
 beforeEach(() => queryClient.clear());
 
 describe('locking the vault', () => {
-  it('drops the decrypted spaces and Sends too, and keeps the config and placement', async () => {
+  it('drops the decrypted spaces and Sends too, and what the server said of the account, but keeps the config', async () => {
     session.signedIn({ email: 'sam@example.co', userId: 'u', deviceId: 'd', admin: false });
     session.unlocked();
     queryClient.setQueryData(['vault'], []);
@@ -25,7 +25,8 @@ describe('locking the vault', () => {
       expect(queryClient.getQueryData(key), key.join('/')).toBeUndefined();
     }
     expect(queryClient.getQueryData(['config'])).toEqual({ setup: 'complete' });
-    expect(queryClient.getQueryData(['placement'])).toEqual({ ready: true });
+    // It names the account's devices and spaces: the next one to sign in here must not see it.
+    expect(queryClient.getQueryData(['placement'])).toBeUndefined();
     session.end();
   });
 
@@ -97,8 +98,10 @@ describe('forgetting what a session decrypted', () => {
   it('drops the cached data and keeps the config routing needs', () => {
     queryClient.setQueryData(['vault'], [{ id: 'previous user item' }]);
     queryClient.setQueryData(['devices', 'list'], []);
+    queryClient.setQueryData(['placement'], { devices: ['the previous user’s'] });
     queryClient.setQueryData(['config'], { setup: 'complete' });
     forgetEndedSession();
+    expect(queryClient.getQueryData(['placement'])).toBeUndefined();
     expect(queryClient.getQueryData(['vault'])).toBeUndefined();
     expect(queryClient.getQueryData(['devices', 'list'])).toBeUndefined();
     expect(queryClient.getQueryData(['config'])).toEqual({ setup: 'complete' });

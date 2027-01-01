@@ -12,8 +12,8 @@ import { deviceKeys, queryClient, session } from './services';
 /** How long signing out waits for the server before switching to background retries. */
 export const SERVER_SIGN_OUT_MS = 3000;
 
-/** Cached answers that hold no secret and that routing needs before anyone is signed in. */
-const KEPT_QUERIES = new Set(['config', 'placement']);
+/** Cached answers about the server, not an account, that routing needs before anyone is signed in. */
+const KEPT_QUERIES = new Set(['config']);
 
 /** Drops every cached answer that may hold decrypted data (items, spaces, Sends, settings). */
 function forgetCachedData(): void {
