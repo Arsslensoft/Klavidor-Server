@@ -1136,6 +1136,11 @@ where
             }
         }
         settings.apply(&changes).await?;
+        // This replica takes the new settings up at once; the others do at their next poll.
+        // The alert below still goes through the sender pinned before the save.
+        if let Some(saved) = &env.rt.settings_saved {
+            saved();
+        }
         let mut described: Vec<String> = Vec::with_capacity(changes.len());
         for key in changes.keys() {
             if audits_by_name_only(key) {
@@ -1161,11 +1166,6 @@ where
                 "changed the server settings",
             )
             .await;
-        // Only now, after the others have been told, does this replica take the new settings up;
-        // the others do at their next poll.
-        if let Some(saved) = &env.rt.settings_saved {
-            saved();
-        }
         let views = settings.list().await?;
         json_ok(env.settings_response(&views))
     }

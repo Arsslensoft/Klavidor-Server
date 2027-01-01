@@ -2005,6 +2005,34 @@ async fn the_server_is_told_when_settings_are_saved_and_only_then() {
     assert_eq!(rig.settings_saves.load(Ordering::SeqCst), 1);
 }
 
+/// The replica takes the save up before it waits on the mail server the other admins are told
+/// through, so a dead server can't hold the new settings back.
+#[tokio::test]
+async fn a_settings_save_takes_effect_before_the_other_admins_are_mailed() {
+    use std::sync::atomic::Ordering;
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let _other = rig.admin("second@kemlock.test").await;
+    let token = root.step_up(&rig).await;
+    let before = rig.mail.sent().len() as u32;
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"backup_days": "45"}})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+    assert_eq!(rig.settings_saves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.mails_when_saved.load(Ordering::SeqCst),
+        before,
+        "the save waited until the other admins had been mailed"
+    );
+    assert!(rig.mail.sent().len() as u32 > before);
+}
+
 #[tokio::test]
 async fn verifying_new_accounts_can_only_be_turned_on_where_mail_can_be_sent() {
     let rig = Rig::new();

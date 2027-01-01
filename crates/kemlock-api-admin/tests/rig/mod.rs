@@ -48,6 +48,8 @@ pub(crate) struct Rig {
     pub(crate) mail: FakeMailer,
     /// How many times the server was told settings were saved.
     pub(crate) settings_saves: Arc<AtomicU32>,
+    /// How many mails had gone out when the server was last told settings were saved.
+    pub(crate) mails_when_saved: Arc<AtomicU32>,
     /// The passkeys the step-up checks against.
     pub(crate) passkeys: FakePasskeys,
     /// The mail to the people of the server (the admins' own goes to `mail`).
@@ -105,6 +107,9 @@ impl Rig {
             .collect();
         let settings_saves = Arc::new(AtomicU32::new(0));
         let saved = settings_saves.clone();
+        let mails_when_saved = Arc::new(AtomicU32::new(0));
+        let told = mails_when_saved.clone();
+        let mailed = mail.clone();
         let passkeys = FakePasskeys::default();
         let stepper = PasskeyStepUp {
             passkeys: passkeys.clone(),
@@ -130,6 +135,7 @@ impl Rig {
             clock: app.clock.clone(),
         }))
         .on_settings_saved(move || {
+            told.store(mailed.sent().len() as u32, Ordering::SeqCst);
             saved.fetch_add(1, Ordering::SeqCst);
         })
         .with_sso_allow_private(sso_allow_private);
@@ -149,6 +155,7 @@ impl Rig {
             dns,
             mail,
             settings_saves,
+            mails_when_saved,
             passkeys,
             notices,
         }
