@@ -30,6 +30,7 @@
 //!   with the space's "Require SSO" policy, which `policies::SetPolicies` sets.
 
 pub mod access;
+pub mod append_gate;
 pub mod authority;
 pub mod chain;
 pub mod chain_append;

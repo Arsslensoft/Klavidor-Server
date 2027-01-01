@@ -3495,7 +3495,8 @@ The server refuses a record unless all of these hold:
   counts the group's members (`422`, **invalid**). It is asked only of a record that adds to either,
   so a space past them can still be changed and cut back. Only the server applies it.
 - A16. The server applies one request of an account at a time, and a few requests at once; the others
-  wait for their turn.
+  wait for their turn, and past a few that wait the server refuses (`429` `rate-limited`). A request
+  reads the chain only once it has its turn.
 - A17. A `create` or `policies` record turns `requireSso` on only where single sign-on is set up and
   enabled on the server (`409` `sso-not-set-up`), as the policies route of a space without a chain
   does: the policy closes the password to the members.

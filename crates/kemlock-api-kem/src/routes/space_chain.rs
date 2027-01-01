@@ -487,6 +487,7 @@ impl From<AppendError> for Problem {
             ),
             AppendError::Invalid(why) => bad(why),
             AppendError::JoinRefused(refusal) => Problem::from(refusal),
+            AppendError::Busy => crate::problem::rate_limited(5),
             AppendError::Quota(why) => Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "space-chain-quota",

@@ -10,6 +10,7 @@
 //! commitments cover) and appends all of the request or none of it, deriving the server's own
 //! tables from the chain in the same transaction (S2).
 
+use super::append_gate::{Admission, admit};
 use super::chain::{
     AppendOutcome, ChainAppend, ChainHead, ChainUsage, HomeGate, PendingChange, PendingExternal,
     SpaceChainRepo, StoredName, StoredRecord, StoredSeal,
@@ -35,9 +36,8 @@ use kemlock_domain::spaces::{CollectionId, MAX_GRANTS, MemberState, SpaceRole, a
 use kemlock_domain::{
     ItemDraft, ItemFormat, ItemId, ItemLimits, ItemWrite, Owner, SpaceId, UserId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use tokio::sync::{OwnedMutexGuard, Semaphore};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// A sealed key a request carries: the box of the commitment of record `seq` for `member`.
@@ -89,6 +89,8 @@ pub enum AppendError {
     },
     /// The request itself is wrong (`400`).
     Invalid(&'static str),
+    /// Too many appends wait for their turn already (`429`).
+    Busy,
     /// The member has signed as many records lately as one member may (`429`).
     Quota(&'static str),
     /// A `confirm` would bring in a member the space's policies (or those of a space they are in)
@@ -159,25 +161,6 @@ const DAY: u64 = 86_400;
 /// each of its members. It is every collection granted to every member once, and it bounds the work
 /// of reading who may open what, which every record and many routes do.
 const GRANT_REACH: u64 = (Limits::COLLECTIONS * Limits::MEMBERS) as u64;
-
-/// How many appends are applied at once on this server. Each one keeps a copy or two of its space's
-/// state and a core busy, so the rest wait.
-static APPLYING: Semaphore = Semaphore::const_new(4);
-
-/// The accounts with an append running or waiting, and the lock each one's next append waits on.
-static TURNS: LazyLock<Mutex<HashMap<UserId, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
-
-/// Waits until no other append of `account` is running, so that one account can't keep every place
-/// of [`APPLYING`], or a copy of a state for each request it sends at once.
-async fn turn_of(account: UserId) -> OwnedMutexGuard<()> {
-    let turn = {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
-        Arc::clone(turns.entry(account).or_default())
-    };
-    turn.lock_owned().await
-}
 
 /// One record of a request that passed, without the state it led to: a state is large, and only the
 /// one before the request and the last one are needed.
@@ -277,11 +260,8 @@ where
             ));
         }
         let space_bytes = *space.as_bytes();
-        let _turn = turn_of(actor.user).await;
-        let _slot = APPLYING
-            .acquire()
-            .await
-            .map_err(|e| AppendError::Store(e.to_string()))?;
+        // Before any state is read: a request that waits holds none.
+        let admission = admit(actor.user).await?;
 
         // The verified state at the stored head: a store keeps it, so this applies only the new
         // records and doesn't replay the chain (which one member could make long).
@@ -426,18 +406,18 @@ where
             let (applied, over) = {
                 let state = Arc::clone(&state);
                 let signed = signed.clone();
-                tokio::task::spawn_blocking(move || {
-                    state.apply(&space_bytes, &signed).map(|applied| {
-                        let over = over_limits(&state, &applied.state);
-                        (applied, over)
+                admission
+                    .run(move || {
+                        state.apply(&space_bytes, &signed).map(|applied| {
+                            let over = over_limits(&state, &applied.state);
+                            (applied, over)
+                        })
                     })
-                })
-                .await
-                .map_err(|e| AppendError::Store(format!("applying a record: {e}")))?
-                .map_err(|error| AppendError::Refused {
-                    error,
-                    detail: None,
-                })?
+                    .await?
+                    .map_err(|error| AppendError::Refused {
+                        error,
+                        detail: None,
+                    })?
             };
             if let Some(why) = over {
                 return Err(refuse(at, Reason::Invalid, why));
@@ -539,7 +519,7 @@ where
         }
 
         let orphaned = self
-            .left_without_editor(space, Arc::clone(&before), Arc::clone(&state))
+            .left_without_editor(&admission, space, Arc::clone(&before), Arc::clone(&state))
             .await?;
         if !orphaned.is_empty() {
             return Err(AppendError::NoEditorLeft(orphaned));
@@ -676,13 +656,14 @@ where
     /// first, so asking would keep in a member who must go.
     async fn left_without_editor(
         &self,
+        admission: &Admission,
         space: SpaceId,
         before: Arc<sc::State>,
         after: Arc<sc::State>,
     ) -> Result<Vec<CollectionId>, AppendError> {
-        let lost = tokio::task::spawn_blocking(move || lost_editors(&before, &after))
-            .await
-            .map_err(|e| AppendError::Store(format!("comparing two states: {e}")))?;
+        let lost = admission
+            .run(move || lost_editors(&before, &after))
+            .await?;
         if lost.is_empty() {
             return Ok(Vec::new());
         }
@@ -1427,21 +1408,6 @@ mod tests {
             reason(check_home(Some(&GATE), &fresh, &first)),
             Some(Reason::BadEpoch)
         );
-    }
-
-    #[tokio::test]
-    async fn one_account_appends_one_request_at_a_time() {
-        let account = UserId::random();
-        let wait = std::time::Duration::from_millis(20);
-        let first = turn_of(account).await;
-        assert!(
-            tokio::time::timeout(wait, turn_of(account)).await.is_err(),
-            "the second waits for the first"
-        );
-        let other = turn_of(UserId::random()).await;
-        drop(first);
-        drop(turn_of(account).await);
-        drop(other);
     }
 
     #[test]
