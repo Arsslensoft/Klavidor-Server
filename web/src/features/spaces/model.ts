@@ -1056,24 +1056,24 @@ export async function confirmMember(
 async function markChangedAddresses(deps: SpaceDeps, me: string, members: MemberViewDto[]): Promise<MemberViewDto[]> {
   const store = deps.addresses;
   if (!store) return members;
-  return Promise.all(
-    members.map(async (member) => {
-      if (!member.email || member.email === member.user || member.user === me) return member;
-      try {
-        const known = await store.load(me, member.user);
-        if (known === undefined) await store.save(me, member.user, member.email);
-        else if (known !== member.email) return { ...member, addressWas: known };
-      } catch {
-        // What can't be read or kept is no reason to hide the space.
-      }
-      return member;
-    }),
-  );
+  // What can't be read or kept is no reason to hide the space.
+  const known = await store.load(me).catch(() => null);
+  if (!known) return members;
+  const first: Record<string, string> = {};
+  const marked = members.map((member) => {
+    if (!member.email || member.email === member.user || member.user === me) return member;
+    const was = known[member.user];
+    if (was === undefined) first[member.user] = member.email;
+    else if (was !== member.email) return { ...member, addressWas: was };
+    return member;
+  });
+  if (Object.keys(first).length > 0) await store.save(me, first).catch(() => undefined);
+  return marked;
 }
 
 /** The person accepted the address a member goes by now. */
 export async function acceptAddress(deps: SpaceDeps, me: string, member: MemberViewDto): Promise<void> {
-  await deps.addresses?.save(me, member.user, member.email);
+  await deps.addresses?.save(me, { [member.user]: member.email });
 }
 
 /**

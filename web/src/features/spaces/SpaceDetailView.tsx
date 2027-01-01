@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import type {
   CollectionPermission,
   CustomPermission,
@@ -33,7 +33,7 @@ import {
   memberLabel,
   memberName,
 } from './model';
-import { memberChoice } from './memberChoice';
+import { memberChoices } from './memberChoice';
 import { type Done, succeeded, useAsk } from './outcome';
 import { SpaceStructure, type StructureActions } from './SpaceStructure';
 
@@ -670,13 +670,19 @@ export function SpaceDetailView({
   onReport,
 }: SpaceDetailViewProps) {
   const t = useT();
-  // An erased account leaves no name or address: the chain keeps its id alone.
-  const detail = loaded && {
-    ...loaded,
-    members: loaded.members.map((m) =>
-      m.erased ? { ...m, name: t('space.members.erased', { id: m.user.slice(0, 8) }) } : m,
-    ),
-  };
+  // An erased account leaves no name or address: the chain keeps its id alone. Made once for what
+  // was loaded: what is worked out from the list is kept as long as it is.
+  const detail = useMemo(
+    () =>
+      loaded && {
+        ...loaded,
+        members: loaded.members.map((m) =>
+          m.erased ? { ...m, name: t('space.members.erased', { id: m.user.slice(0, 8) }) } : m,
+        ),
+      },
+    [loaded, t],
+  );
+  const choose = useMemo(() => memberChoices(t, detail?.members ?? []), [t, detail]);
   const [inviting, setInviting] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const offboarding = useAsk<NonNullable<Offboard>>((target) =>
@@ -1091,7 +1097,7 @@ export function SpaceDetailView({
                 <RoleEditor
                   key={member.user}
                   member={member}
-                  who={memberChoice(t, members, member.user)}
+                  who={choose(member.user)}
                   busy={busy}
                   onCancel={() => setEditing(null)}
                   onSave={async (role, custom) => {
@@ -1137,7 +1143,7 @@ export function SpaceDetailView({
         onConfirm={() => void offboarding.confirm()}
       >
         {offboard?.member ? (
-          <p>{t('space.members.account', { who: memberChoice(t, members, offboard.member.user) })}</p>
+          <p>{t('space.members.account', { who: choose(offboard.member.user) })}</p>
         ) : null}
         <p>{t(OFFBOARD[offboard?.kind ?? 'remove'].body)}</p>
       </ConfirmDialog>

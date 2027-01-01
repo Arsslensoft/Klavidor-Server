@@ -1,6 +1,6 @@
 // A space's collections, groups and grants: who can open what. Each card is a list with a small
 // form under it, shown only to people whose role lets them change it.
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import type { CollectionPermission } from '@/api/spaces';
 import { COLLECTION_PERMISSIONS } from '@/api/spaces';
 import { useT } from '@/i18n';
@@ -9,7 +9,7 @@ import { Button } from '@/ui/Button';
 import { ConfirmDialog } from '@/ui/ConfirmDialog';
 import { CheckList, SelectInput, TextInput } from '../account/controls';
 import type { Described } from '../account/errors';
-import { memberChoice } from './memberChoice';
+import { memberChoices } from './memberChoice';
 import {
   type SpaceDetail,
   canCreateCollections,
@@ -189,10 +189,11 @@ function GroupsCard({
   const [chosen, setChosen] = useState<string[]>([]);
   const [editing, setEditing] = useState<{ id: string; members: string[] } | null>(null);
   const can = canManageGroups(detail.view.me);
+  const choose = useMemo(() => memberChoices(t, detail.members), [t, detail.members]);
   // An erased account is offered only where it is already in the group being edited.
   const people = detail.members
     .filter((m) => m.state !== 'revoked' && (!m.erased || (editing?.members.includes(m.user) ?? false)))
-    .map((m) => ({ value: m.user, label: memberChoice(t, detail.members, m.user) }));
+    .map((m) => ({ value: m.user, label: choose(m.user) }));
   const removal = useAsk<{ id: string; title: string }>((target) => actions.deleteGroup(target.id));
 
   async function submit(event: FormEvent) {
@@ -321,6 +322,7 @@ function GrantsCard({
   const [grantee, setGrantee] = useState('');
   const [permission, setPermission] = useState<CollectionPermission>('view');
   const can = canManageUsers(detail.view.me);
+  const choose = useMemo(() => memberChoices(t, detail.members), [t, detail.members]);
   const collectionTitle = (id: string) =>
     detail.collections.find((c) => c.id === id)?.title ?? t('space.collection.locked');
   const granteeLabel = (value: string) => {
@@ -328,12 +330,12 @@ function GrantsCard({
     if (kind === 'group') {
       return detail.groups.find((g) => g.id === id)?.title ?? t('space.group.locked');
     }
-    return memberChoice(t, detail.members, id ?? value);
+    return choose(id ?? value);
   };
   const granteeOptions = [
     ...detail.members
       .filter((m) => !m.erased && (m.state === 'confirmed' || m.state === 'accepted' || m.state === 'invited'))
-      .map((m) => ({ value: `user:${m.user}`, label: memberChoice(t, detail.members, m.user) })),
+      .map((m) => ({ value: `user:${m.user}`, label: choose(m.user) })),
     ...detail.groups.map((g) => ({
       value: `group:${g.id}`,
       label: t('space.grants.groupLabel', { name: g.title ?? t('space.group.locked') }),

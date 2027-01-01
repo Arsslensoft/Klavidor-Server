@@ -168,6 +168,16 @@ describe('the space list', () => {
 });
 
 describe('a member who goes by another address than before', () => {
+  it('reads what is known once for a space, and keeps what is new in one go', async () => {
+    const { spaceDeps } = deps();
+    const stores = memoryStores();
+    const load = vi.spyOn(stores.addresses, 'load');
+    const save = vi.spyOn(stores.addresses, 'save');
+    await loadSpaceDetail({ ...spaceDeps, addresses: stores.addresses }, SPACE);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledExactlyOnceWith(ME, { [THEO]: 'theo@example.co', [LEE]: 'lee@example.co' });
+  });
+
   it('is said beside the new one until the person accepts it', async () => {
     const { spaceDeps, api } = deps();
     const addresses = memoryStores().addresses;
