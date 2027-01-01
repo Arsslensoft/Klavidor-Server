@@ -736,9 +736,20 @@ async fn wrong_passwords_from_many_addresses_only_slow_the_account_and_the_right
         "held back about a second: {:?}",
         started.elapsed()
     );
-    // And a right password clears the slowdown.
+    // A right password leaves the slowdown as it was: a stranger watching it end would learn that
+    // the address has an account and that its password was just typed.
     let started = std::time::Instant::now();
-    let again = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(51)).await;
+    let wrong_again = sign_in_from(&client, "sam@example.org", &wrong, peer(51)).await;
+    assert_eq!(wrong_again.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "still held back: {:?}",
+        started.elapsed()
+    );
+    // It runs out by time.
+    app.clock.advance(Duration::seconds(5));
+    let started = std::time::Instant::now();
+    let again = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(52)).await;
     assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
 }

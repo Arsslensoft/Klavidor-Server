@@ -237,7 +237,8 @@ pub struct Limits {
     pub guesses: Limiter,
     /// What every source's wrong passwords add up to for one account: 10 in 15 minutes, then
     /// doubling slowdowns of at most a few seconds. It never refuses a right password; the hard
-    /// limit is `account`, per account and source.
+    /// limit is `account`, per account and source. It runs out by time only, so nobody can tell
+    /// from it that the owner signed in.
     pub account_slow: Limiter,
     /// What every source's password checks add up to for one account: 100 an hour, then doubling
     /// waits. Past it every password check for the account is held back a few seconds (at most),

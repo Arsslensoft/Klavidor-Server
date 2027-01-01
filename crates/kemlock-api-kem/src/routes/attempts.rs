@@ -370,11 +370,14 @@ where
     })
 }
 
-/// Ends a password attempt: a right password clears the source's count and the account's
-/// slowdown and is given back to the account's cap; a wrong one stays counted against its source
-/// (it was reserved) and the cap, and adds to the account's slowdown. Either way the attempt's
-/// turn at the account's gate ends. A right password also finishes one of the account's counted
-/// sign-in starts.
+/// Ends a password attempt: a right password clears the source's count; a wrong one stays
+/// counted against its source (it was reserved) and the cap, and adds to the account's slowdown.
+/// Either way the attempt's turn at the account's gate ends. A right password also finishes one of
+/// the account's counted sign-in starts.
+///
+/// The account's slowdown, which every source's wrong passwords add up to, runs out by time only.
+/// Were a right password to clear it, a stranger watching it end would learn that the address has
+/// an account and that its owner has just typed the password.
 pub(crate) async fn end_password_attempt<S, P, K, T>(
     api: &Api<S, P, K>,
     attempt: &PasswordAttempt,
@@ -389,7 +392,6 @@ pub(crate) async fn end_password_attempt<S, P, K, T>(
         Ok(_) => {
             api.limits.account.clear(&attempt.source);
             api.limits.guesses.clear(&attempt.source);
-            api.limits.account_slow.clear(&attempt.account);
             give_back_cap(api, attempt, now);
         }
         Err(AppError::Unauthorized) => api.limits.account_slow.fail(&attempt.account, now),
