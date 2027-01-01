@@ -170,12 +170,11 @@ impl SendRepo for FakeSends {
         }
     }
 
-    async fn count_send_view(&self, id: SendId, at: OffsetDateTime) -> Result<bool, StoreError> {
+    async fn count_send_view(&self, id: SendId, _at: OffsetDateTime) -> Result<bool, StoreError> {
         let mut rows = self.lock();
         match rows.get_mut(&id) {
             Some(send) if !send.is_exhausted() => {
                 send.access_count += 1;
-                send.revised_at = at;
                 Ok(true)
             }
             _ => Ok(false),

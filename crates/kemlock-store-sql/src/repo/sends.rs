@@ -260,11 +260,13 @@ impl SendRepo for SqlStore {
 
     /// One statement that counts only below the limit: two openers racing for the last view
     /// can't both win, and any number of openers of an unlimited Send all do.
-    async fn count_send_view(&self, id: SendId, at: OffsetDateTime) -> Result<bool, StoreError> {
+    ///
+    /// The revision time is left alone: it orders the owner's edits between servers, and a view
+    /// must not make a replica's copy look newer than an edit made at the home.
+    async fn count_send_view(&self, id: SendId, _at: OffsetDateTime) -> Result<bool, StoreError> {
         let (one_more, below_limit) = view_expressions();
         let result = sends::Entity::update_many()
             .col_expr(sends::Column::AccessCount, one_more)
-            .col_expr(sends::Column::RevisedAt, Expr::value(utc(at)))
             .filter(sends::Column::Id.eq(id.0))
             .filter(below_limit)
             .exec(self.writer())

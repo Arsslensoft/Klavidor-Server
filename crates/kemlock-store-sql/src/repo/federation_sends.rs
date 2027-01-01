@@ -160,7 +160,10 @@ impl SendSync for SqlStore {
             .store()?
             .map(|mark| mark.from_server);
         let may_revise = copied_from == Some(from.0) || from_home;
-        let newer = may_revise && send.revised_at > held.revised_at;
+        // A copy holds what its home holds, whatever its own revision time says: older versions
+        // moved it at every view. A Send made here takes only a later revision.
+        let behind = from_home && copied_from.is_some() && send.revised_at != held.revised_at;
+        let newer = may_revise && (send.revised_at > held.revised_at || behind);
         let mut more_views = send.access_count > held.access_count;
         if more_views && !may_revise && !was_home && held.max_access.is_some() {
             tracing::warn!(%from, send = ?send.id, "a server that opens no limited Send reports more views of one: not taken");

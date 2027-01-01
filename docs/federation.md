@@ -794,7 +794,9 @@ a Send with no view limit, and for a limited one only from the vault's home, fro
 came from, and for 7 days after a promotion from a server that was the home, since no other server
 opens it. It takes a newer revision (the
 options and the password, never the owner, key or file) only from the server the copy came from or
-from the vault's current home, which a promotion moves. Any other server's revision, or any
+from the vault's current home, which a promotion moves. A view is not a revision: counting one
+leaves the revision time alone, and a copy takes what the home holds even where its own time is
+later, as a view once made it. Any other server's revision, or any
 revision of a Send made here by a server that isn't its home, changes nothing: a server in the
 vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica
 deletes the copies it made that the home no longer holds (the owner deleted the Send there) and

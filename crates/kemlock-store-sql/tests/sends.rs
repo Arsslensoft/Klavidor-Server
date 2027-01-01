@@ -256,7 +256,7 @@ async fn views_stop_at_the_limit(store: &SqlStore) {
         .expect("read")
         .expect("there");
     assert_eq!(stored.access_count, 2);
-    assert_eq!(stored.revised_at, at);
+    assert_eq!(stored.revised_at, MADE, "a view is not a change");
 
     for _ in 0..5 {
         assert_eq!(

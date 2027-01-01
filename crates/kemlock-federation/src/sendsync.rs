@@ -890,6 +890,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_homes_edit_reaches_a_copy_that_carries_a_later_time() {
+        let t = pair().await;
+        let mut send = t.send(None);
+        send.max_access = None;
+        t.a.store.put_send(send.clone());
+        t.sync().await.expect("sync");
+        // The replica's copy looks later than the edit, as a view once made it.
+        let mut viewed = send.clone();
+        viewed.revised_at += time::Duration::hours(2);
+        t.b.store.put_send(viewed);
+        let mut off = send.clone();
+        off.disabled = true;
+        off.revised_at += time::Duration::hours(1);
+        t.a.store.put_send(off.clone());
+        assert_eq!(t.sync().await.expect("sync").updated, 1);
+        assert!(t.b.store.send(send.id).expect("held").disabled);
+    }
+
+    #[tokio::test]
     async fn another_peer_cannot_rewrite_a_copy_or_a_send_made_at_the_replica() {
         use crate::home::VaultFederation;
         use crate::ports::VaultRepo as _;

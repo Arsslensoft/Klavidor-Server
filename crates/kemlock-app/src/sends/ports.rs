@@ -146,7 +146,8 @@ pub trait SendRepo: Send + Sync {
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Counts one view, in one conditional statement, so two openers racing for the last view
-    /// can't both win. `false` when the view limit was already used up or the Send is gone.
+    /// can't both win. `false` when the view limit was already used up or the Send is gone. Never
+    /// moves the revision time: a view is not a change of the owner's.
     fn count_send_view(
         &self,
         id: SendId,
