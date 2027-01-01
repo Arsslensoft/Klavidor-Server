@@ -878,6 +878,128 @@ async fn made_up_access_ids_do_not_reset_a_sends_count_and_an_address_has_its_ow
     assert!(limited, "the address was never limited");
 }
 
+#[tokio::test]
+async fn an_update_cannot_grow_a_send_past_the_total_limit_or_on_a_full_disk() {
+    let rig = Rig::signed_in().await;
+    let made = rig.make(rig.note_body(json!({}))).await;
+    let uri = format!("/kem/v1/sends/{}", made["id"].as_str().expect("an id"));
+    let edit = |payload: &str, disabled: bool| {
+        json!({
+            "meta": made["meta"],
+            "payload": payload,
+            "disabled": disabled,
+            "deletionAt": rig.deletion(),
+        })
+    };
+    let kept = made["payload"].as_str().expect("a payload").to_owned();
+    let longer = b64(&[3; 4000]);
+
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(1000),
+            vault: None,
+        });
+    let refused = rig.call("PUT", &uri, Some(edit(&longer, false))).await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+
+    rig.app.api.live.set_storage_limits(Default::default());
+    rig.app.api.live.set_storage_low(true);
+    let refused = rig.call("PUT", &uri, Some(edit(&longer, false))).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+    // Switching it off adds nothing, so it still works.
+    let off = rig.call("PUT", &uri, Some(edit(&kept, true))).await;
+    assert_eq!(off.status, StatusCode::OK, "{:?}", off.json());
+    rig.app.api.live.set_storage_low(false);
+}
+
+#[tokio::test]
+async fn one_addresses_wrong_passwords_do_not_lock_another_out() {
+    let rig = Rig::signed_in().await;
+    let guarded = rig
+        .make(rig.note_body(json!({"password": b64(&PROOF)})))
+        .await;
+    let access = guarded["accessId"].as_str().expect("an access id");
+    let mut guesser = rig.recipient();
+    guesser.peer = Some(std::net::SocketAddr::from(([203, 0, 113, 7], 40_000)));
+    for _ in 0..10 {
+        let wrong = open(&guesser, access, Some(b"guess")).await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let limited = open(&guesser, access, Some(b"guess")).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let mut reader = rig.recipient();
+    reader.peer = Some(std::net::SocketAddr::from(([198, 51, 100, 9], 40_000)));
+    let opened = open(&reader, access, Some(&PROOF)).await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json());
+}
+
+#[tokio::test]
+async fn many_56s_of_one_48_leave_another_address_able_to_open() {
+    let rig = Rig::signed_in().await;
+    let guarded = rig
+        .make(rig.note_body(json!({"password": b64(&PROOF)})))
+        .await;
+    let access = guarded["accessId"].as_str().expect("an access id");
+    // One host with a /48 can use many /56s. They count as one source.
+    for n in 0..10u16 {
+        let mut guesser = rig.recipient();
+        guesser.peer = Some(std::net::SocketAddr::from((
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, n << 8, 0, 0, 0, 1),
+            40_000,
+        )));
+        let wrong = open(&guesser, access, Some(b"guess")).await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "try {n}");
+    }
+    let mut same = rig.recipient();
+    same.peer = Some(std::net::SocketAddr::from((
+        std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 0x0a00, 0, 0, 0, 1),
+        40_000,
+    )));
+    let limited = open(&same, access, Some(b"guess")).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let mut reader = rig.recipient();
+    reader.peer = Some(std::net::SocketAddr::from(([198, 51, 100, 9], 40_000)));
+    let opened = open(&reader, access, Some(&PROOF)).await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json());
+}
+
+#[tokio::test]
+async fn a_send_that_is_stored_is_a_conflict_before_anything_is_made() {
+    let rig = Rig::signed_in().await;
+    let body = rig.file_body(kma1_file(100).len() as u64);
+    rig.make(body.clone()).await;
+    // Even where nothing new would be taken, so the answer never comes from the insert.
+    rig.app.api.live.set_send_limit(Some(0));
+    let again = rig.call("POST", "/kem/v1/sends", Some(body)).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{:?}", again.json());
+    assert_eq!(again.problem(), "already-exists");
+}
+
+#[tokio::test]
+async fn the_id_of_a_deleted_send_is_not_given_out_again() {
+    let rig = Rig::signed_in().await;
+    let body = rig.note_body(json!({}));
+    let made = rig.make(body.clone()).await;
+    let uri = format!("/kem/v1/sends/{}", made["id"].as_str().expect("an id"));
+    let deleted = rig.call("DELETE", &uri, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    let (client, session) = rig.stranger().await;
+    let request = Req {
+        access_token: Some(&session.access_token),
+        body: Some(body.clone()),
+        ..Req::default()
+    };
+    let theirs = client.send("POST", "/kem/v1/sends", request).await;
+    assert_eq!(theirs.status, StatusCode::CONFLICT, "{:?}", theirs.json());
+    let again = rig.call("POST", "/kem/v1/sends", Some(body)).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{:?}", again.json());
+}
+
 // ---- file Sends ----
 
 #[tokio::test]

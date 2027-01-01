@@ -159,10 +159,10 @@ impl SendRepo for FakeSends {
         Ok(())
     }
 
-    async fn mark_send_file_ready(&self, id: SendId) -> Result<bool, StoreError> {
+    async fn mark_send_file_ready(&self, id: SendId, blob: BlobId) -> Result<bool, StoreError> {
         let mut rows = self.lock();
         match rows.get_mut(&id).and_then(|s| s.file.as_mut()) {
-            Some(file) if !file.ready => {
+            Some(file) if !file.ready && file.blob == blob => {
                 file.ready = true;
                 Ok(true)
             }
@@ -170,12 +170,11 @@ impl SendRepo for FakeSends {
         }
     }
 
-    async fn count_send_view(&self, id: SendId, at: OffsetDateTime) -> Result<bool, StoreError> {
+    async fn count_send_view(&self, id: SendId, _at: OffsetDateTime) -> Result<bool, StoreError> {
         let mut rows = self.lock();
         match rows.get_mut(&id) {
             Some(send) if !send.is_exhausted() => {
                 send.access_count += 1;
-                send.revised_at = at;
                 Ok(true)
             }
             _ => Ok(false),

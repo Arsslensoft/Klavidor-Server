@@ -4,16 +4,17 @@ use crate::convert::{from_i64, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
-use crate::tables::sends::{self, untouched};
+use crate::tables::sends::{self, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
 use kemlock_app::sends::SendRepo;
-use kemlock_domain::UserId;
-use kemlock_domain::sends::{SendId, SendRecord};
+use kemlock_domain::sends::{MAX_ACCESS_COUNT, SendId, SendRecord};
+use kemlock_domain::{BlobId, UserId};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use time::OffsetDateTime;
@@ -41,10 +42,89 @@ async fn file_send_total_in<C: ConnectionTrait>(
         })
 }
 
+/// Records that `send` has its id, before its row is added: `Duplicate` when the id was ever
+/// stored here, also by a Send that is gone.
+async fn take_id<C: ConnectionTrait>(conn: &C, send: &SendRecord) -> Result<(), StoreError> {
+    used::Entity::insert(used::ActiveModel {
+        send_id: Set(send.id.0),
+        owner_id: Set(send.owner.0),
+        removed_at: Set(None),
+        deleted: Set(false),
+    })
+    .exec(conn)
+    .await
+    .store()?;
+    Ok(())
+}
+
+/// Why a Send's row goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// Its date came, or it never got its file.
+    Purged,
+    /// Its owner deleted it here.
+    ByOwner,
+    /// The vault's home says it is gone.
+    SaidByHome,
+}
+
+impl SqlStore {
+    /// Takes a Send's row out, and says so on the record of its id: when it went, so that this
+    /// server, as the home, can say it, and whether it was deleted for good.
+    pub(crate) async fn take_out_send(&self, id: SendId, why: Gone) -> Result<(), StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        let Some(owner) = sends::Entity::find_by_id(id.0)
+            .select_only()
+            .column(sends::Column::OwnerId)
+            .into_tuple::<Uuid>()
+            .one(&txn)
+            .await
+            .store()?
+        else {
+            return Ok(());
+        };
+        sends::Entity::delete_by_id(id.0)
+            .exec(&txn)
+            .await
+            .store()?;
+        let removed_at = Some(utc(OffsetDateTime::now_utc()));
+        let deleted = why != Gone::Purged;
+        // A Send restored from a backup may have no record yet.
+        let recorded = used::Entity::find_by_id(id.0).one(&txn).await.store()?;
+        match recorded {
+            None => {
+                let record = used::ActiveModel {
+                    send_id: Set(id.0),
+                    owner_id: Set(owner),
+                    removed_at: Set(removed_at),
+                    deleted: Set(deleted),
+                };
+                used::Entity::insert(record).exec(&txn).await.store()?;
+            }
+            Some(recorded) => {
+                let record = used::ActiveModel {
+                    removed_at: Set(removed_at.or(recorded.removed_at)),
+                    deleted: Set(deleted || recorded.deleted),
+                    ..Default::default()
+                };
+                used::Entity::update_many()
+                    .set(record)
+                    .filter(used::Column::SendId.eq(id.0))
+                    .exec(&txn)
+                    .await
+                    .store()?;
+            }
+        }
+        txn.commit().await.store()?;
+        Ok(())
+    }
+}
+
 impl SendRepo for SqlStore {
     async fn add_send(&self, send: &SendRecord) -> Result<(), StoreError> {
         // A Send's sealed key is a wrap of the owner's root key: written under the owner's lock.
         let txn = begin_locked(self, send.owner).await?;
+        take_id(&txn, send).await?;
         sends::Entity::insert(sends::active(send)?)
             .exec(&txn)
             .await
@@ -78,6 +158,7 @@ impl SendRepo for SqlStore {
                     return Ok(Err(refusal));
                 }
             }
+            take_id(&txn, send).await?;
             sends::Entity::insert(sends::active(send)?)
                 .exec(&txn)
                 .await
@@ -227,7 +308,7 @@ impl SendRepo for SqlStore {
 
     /// One conditional update: of two uploads of one file finishing together, exactly one sees a
     /// row change.
-    async fn mark_send_file_ready(&self, id: SendId) -> Result<bool, StoreError> {
+    async fn mark_send_file_ready(&self, id: SendId, blob: BlobId) -> Result<bool, StoreError> {
         let row = sends::ActiveModel {
             file_ready: Set(true),
             ..untouched()
@@ -235,7 +316,7 @@ impl SendRepo for SqlStore {
         let result = sends::Entity::update_many()
             .set(row)
             .filter(sends::Column::Id.eq(id.0))
-            .filter(sends::Column::FileBlobId.is_not_null())
+            .filter(sends::Column::FileBlobId.eq(blob.to_uuid()))
             .filter(sends::Column::FileReady.eq(false))
             .exec(self.writer())
             .await
@@ -245,25 +326,42 @@ impl SendRepo for SqlStore {
 
     /// One statement that counts only below the limit: two openers racing for the last view
     /// can't both win, and any number of openers of an unlimited Send all do.
-    async fn count_send_view(&self, id: SendId, at: OffsetDateTime) -> Result<bool, StoreError> {
+    ///
+    /// The revision time is left alone: it orders the owner's edits between servers, and a view
+    /// must not make a replica's copy look newer than an edit made at the home.
+    async fn count_send_view(&self, id: SendId, _at: OffsetDateTime) -> Result<bool, StoreError> {
         let (one_more, below_limit) = view_expressions();
         let result = sends::Entity::update_many()
             .col_expr(sends::Column::AccessCount, one_more)
-            .col_expr(sends::Column::RevisedAt, Expr::value(utc(at)))
             .filter(sends::Column::Id.eq(id.0))
+            .filter(sends::Column::AccessCount.lt(i64::from(MAX_ACCESS_COUNT)))
             .filter(below_limit)
             .exec(self.writer())
             .await
             .store()?;
-        Ok(result.rows_affected == 1)
+        if result.rows_affected == 1 {
+            return Ok(true);
+        }
+        // At the most it holds the count stays, and a Send with no view limit still opens.
+        let full = sends::Entity::find()
+            .select_only()
+            .column(sends::Column::Id)
+            .filter(sends::Column::Id.eq(id.0))
+            .filter(sends::Column::MaxAccess.is_null())
+            .filter(sends::Column::AccessCount.gte(i64::from(MAX_ACCESS_COUNT)))
+            .into_tuple::<Uuid>()
+            .one(self.writer())
+            .await
+            .store()?;
+        Ok(full.is_some())
     }
 
     async fn remove_send(&self, id: SendId) -> Result<(), StoreError> {
-        sends::Entity::delete_by_id(id.0)
-            .exec(self.writer())
-            .await
-            .store()?;
-        Ok(())
+        self.take_out_send(id, Gone::Purged).await
+    }
+
+    async fn remove_send_for_good(&self, id: SendId) -> Result<(), StoreError> {
+        self.take_out_send(id, Gone::ByOwner).await
     }
 
     async fn sends_to_delete(
@@ -279,17 +377,25 @@ impl SendRepo for SqlStore {
         let due = Condition::any()
             .add(sends::Column::DeletionAt.lte(utc(now)))
             .add(abandoned);
-        sends::Entity::find()
+        let rows = sends::Entity::find()
             .filter(due)
             .order_by_asc(sends::Column::CreatedAt)
             .order_by_asc(sends::Column::Id)
             .limit(u64::from(limit))
             .all(self.reader())
             .await
-            .store()?
+            .store()?;
+        // A row that can't be read is left where it is: it must not keep every other account's
+        // Sends from being deleted.
+        Ok(rows
             .into_iter()
-            .map(sends::Model::into_domain)
-            .collect()
+            .filter_map(|row| {
+                let id = row.id;
+                row.into_domain()
+                    .inspect_err(|e| tracing::warn!(send = %id, error = %e, "unreadable Send"))
+                    .ok()
+            })
+            .collect())
     }
 }
 

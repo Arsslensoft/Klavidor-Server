@@ -10,7 +10,9 @@ use common::{external, memory, unique_email, user};
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::quota::QuotaRefusal;
 use kemlock_app::sends::SendRepo;
-use kemlock_domain::sends::{SendFile, SendFileFormat, SendId, SendKind, SendPassword, SendRecord};
+use kemlock_domain::sends::{
+    MAX_ACCESS_COUNT, SendFile, SendFileFormat, SendId, SendKind, SendPassword, SendRecord,
+};
 use kemlock_domain::{BlobId, UserId};
 use kemlock_store_sql::SqlStore;
 use time::macros::datetime;
@@ -195,12 +197,18 @@ async fn a_file_becomes_ready_once(store: &SqlStore) {
     let owner = owner(store).await;
     let send = file_send(owner, false);
     SendRepo::add_send(store, &send).await.expect("stored");
+    let blob = send.file.expect("a file").blob;
+    // Bytes stored under another name don't open the Send.
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, send.id).await,
+        SendRepo::mark_send_file_ready(store, send.id, BlobId::random()).await,
+        Ok(false)
+    );
+    assert_eq!(
+        SendRepo::mark_send_file_ready(store, send.id, blob).await,
         Ok(true)
     );
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, send.id).await,
+        SendRepo::mark_send_file_ready(store, send.id, blob).await,
         Ok(false)
     );
     let stored = SendRepo::send_by_id(store, send.id)
@@ -213,11 +221,11 @@ async fn a_file_becomes_ready_once(store: &SqlStore) {
     let text = note(owner);
     SendRepo::add_send(store, &text).await.expect("stored");
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, text.id).await,
+        SendRepo::mark_send_file_ready(store, text.id, BlobId::random()).await,
         Ok(false)
     );
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, SendId::random()).await,
+        SendRepo::mark_send_file_ready(store, SendId::random(), BlobId::random()).await,
         Ok(false)
     );
 }
@@ -250,7 +258,27 @@ async fn views_stop_at_the_limit(store: &SqlStore) {
         .expect("read")
         .expect("there");
     assert_eq!(stored.access_count, 2);
-    assert_eq!(stored.revised_at, at);
+    assert_eq!(stored.revised_at, MADE, "a view is not a change");
+
+    // A count at the most a Send holds stays there, and a Send with no view limit still opens.
+    let full = SendRecord {
+        access_count: MAX_ACCESS_COUNT,
+        ..note(owner)
+    };
+    let used_up = SendRecord {
+        access_count: MAX_ACCESS_COUNT,
+        max_access: Some(MAX_ACCESS_COUNT),
+        ..note(owner)
+    };
+    for (send, opens) in [(&full, true), (&used_up, false)] {
+        SendRepo::add_send(store, send).await.expect("stored");
+        assert_eq!(
+            SendRepo::count_send_view(store, send.id, at).await,
+            Ok(opens)
+        );
+        let held = SendRepo::send_by_id(store, send.id).await.expect("read");
+        assert_eq!(held.map(|s| s.access_count), Some(MAX_ACCESS_COUNT));
+    }
 
     for _ in 0..5 {
         assert_eq!(

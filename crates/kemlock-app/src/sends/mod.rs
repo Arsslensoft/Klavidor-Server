@@ -10,7 +10,7 @@
 //! **Password.** A Send with a password keeps a salted HMAC-SHA-256 of a value the client derived
 //! from it (a client-side stretch of the password bound to the Send's key), so the server never
 //! sees the password and a copy of the database can't be replayed as an access. Wrong tries are
-//! counted by the API layer, 10 a minute per Send.
+//! counted by the API layer, 10 a minute per Send and client address.
 //!
 //! **View count.** A note counts a view when it is opened. A file Send's description can be read
 //! as often as the recipient likes; the download counts, so a Send limited to one view can still

@@ -31,6 +31,8 @@ use kemlock_app::federation_view::{
 };
 use kemlock_app::notices::SignInHint;
 use kemlock_app::ports::{Event, EventLog, ItemStore, ServerInfo, StoreError, UserRepo, Zeroizing};
+use kemlock_app::quota::check;
+use kemlock_app::sends::SendRepo;
 use kemlock_app::spaces::SpaceRepo;
 use kemlock_crypto::seal::ServerSeal;
 use kemlock_domain::sends::SendId;
@@ -43,7 +45,7 @@ use kemlock_federation::message::OfferState;
 use kemlock_federation::net::Http;
 use kemlock_federation::outbox::Withholding;
 use kemlock_federation::ports::{PeerRepo, PeerState, ReplicaStore, VaultRepo};
-use kemlock_federation::sendsync::SendSync;
+use kemlock_federation::sendsync::{SendCost, SendSync};
 use kemlock_federation::writes::ROTATION_CAPABILITY;
 use kemlock_federation::{
     Connector, FedAdminRepo, Federation, HealthConfig, HttpLink, MemberStore, PairingLink,
@@ -357,7 +359,8 @@ where
                 let live = server.live.clone();
                 move || !live.storage_low()
             })
-            .with_account_room(account_room(store.clone(), server.live))
+            .with_account_room(account_room(store.clone(), server.live.clone()))
+            .with_send_room(send_room(store.clone(), server.live))
             .with_on_arrival(server.on_arrival),
     );
     let (connector, link) = make(&replica)?;
@@ -436,6 +439,59 @@ fn account_room(
             }
         })
     }
+}
+
+/// Whether the account that answers for an owner may keep a Send a peer lists, by the rules a
+/// Send made or edited here is held to: the limit on files in Sends, the number of Sends and the
+/// storage limits. Where they can't be counted the Send is not taken, and a later visit asks again.
+fn send_room(
+    store: SqlStore,
+    live: Live,
+) -> impl Fn(Owner, SendCost) -> BoxFut<'static, bool> + Send + Sync + 'static {
+    move |owner, cost| -> BoxFut<'static, bool> {
+        let (store, live) = (store.clone(), live.clone());
+        Box::pin(async move {
+            takes_send(&store, &live, owner, cost)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "couldn't count what an account keeps");
+                    false
+                })
+        })
+    }
+}
+
+async fn takes_send(
+    store: &SqlStore,
+    live: &Live,
+    owner: Owner,
+    cost: SendCost,
+) -> Result<bool, StoreError> {
+    let Owner::User(user) = owner else {
+        return Ok(false);
+    };
+    let quota = live.send_limit();
+    if cost.upload > 0 && quota.is_some() {
+        let used = store.file_send_total(user).await?;
+        if check(quota, used, cost.upload).is_err() {
+            return Ok(false);
+        }
+    }
+    let (limits, most) = (live.storage_limits(), live.send_count_limit());
+    if limits.is_unlimited() && (most.is_none() || !cost.new) {
+        return Ok(true);
+    }
+    let Some(used) = store.storage_of(owner).await? else {
+        return Ok(true);
+    };
+    Ok(if cost.new {
+        most.is_none_or(|most| used.sends < most)
+            && limits.takes(&used, cost.vault_bytes, cost.file_bytes)
+    } else {
+        // As an edit here: past the vault limit up to twice it, never past the total one.
+        limits.lets_grow(&used, cost.vault_bytes)
+            && limits.takes(&used, 0, cost.vault_bytes.saturating_add(cost.file_bytes))
+    })
 }
 
 /// The kind of database `url` names (`postgres`, `sqlite`, `mysql`): what the console shows beside
@@ -1296,6 +1352,36 @@ mod tests {
             view.sign_in_hint(UserId::random()).await,
             Ok(SignInHint::ThisServer)
         );
+    }
+
+    #[tokio::test]
+    async fn a_send_of_a_peer_is_held_to_the_limits_of_an_account() {
+        let store = SqlStore::connect("sqlite::memory:").await.expect("a store");
+        let live = Live::new(true);
+        let room = send_room(store, live.clone());
+        let owner = Owner::User(UserId::random());
+        let note = SendCost {
+            new: true,
+            vault_bytes: 11,
+            ..SendCost::default()
+        };
+        let file = SendCost {
+            new: true,
+            file_bytes: 11,
+            upload: 10,
+            ..SendCost::default()
+        };
+        assert!(room(owner, note).await && room(owner, file).await);
+        live.set_storage_limits(StorageLimits {
+            total: None,
+            vault: Some(10),
+        });
+        assert!(!room(owner, note).await);
+        assert!(room(owner, file).await);
+        live.set_storage_limits(StorageLimits::default());
+        live.set_send_limit(Some(9));
+        assert!(!room(owner, file).await);
+        assert!(room(owner, note).await);
     }
 
     #[tokio::test]

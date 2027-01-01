@@ -39,6 +39,9 @@ pub const MAX_SEALED_KEY_LEN: usize = 2048;
 pub const MAX_PAYLOAD_LEN: usize = 256 * 1024;
 /// The longest value a client may send as a Send's password proof.
 pub const MAX_PASSWORD_PROOF_LEN: usize = 1024;
+/// The most views a Send's count holds. No Send is really opened this often, and it keeps the
+/// count far from the end of its type.
+pub const MAX_ACCESS_COUNT: u32 = 1_000_000_000;
 /// The size of a stored password hash.
 pub const PASSWORD_HASH_LEN: usize = 32;
 /// The size of a password salt.

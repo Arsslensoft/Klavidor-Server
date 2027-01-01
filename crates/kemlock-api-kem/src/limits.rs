@@ -258,6 +258,29 @@ async fn growth_within<S: ItemStore>(
     }
 }
 
+/// Refuses an edit that makes a text Send longer than the limits or the disk take. Hold the
+/// account's [`gate`] from reading the stored Send until the edit is written. An edit that adds
+/// nothing, such as switching a Send off, always passes.
+pub(crate) async fn check_send_growth<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    user: UserId,
+    grown: u64,
+) -> Result<(), Problem> {
+    if grown == 0 {
+        return Ok(());
+    }
+    growth_within(
+        store,
+        live,
+        live.storage_limits(),
+        user,
+        Owner::User(user),
+        grown,
+    )
+    .await
+}
+
 async fn sizes<S: ItemStore>(
     store: &S,
     ids: &[ItemId],

@@ -3765,7 +3765,8 @@ not the server, not a log, not a referrer.
 
 The client picks the id, as it assigns an item's revision, because the seals below bind it and the
 client seals before the server could name one. The server refuses an id that isn't a version 4 UUID
-and answers 409 for one it already holds.
+and answers 409 for one it already holds or ever held: a link names the id and not its owner, so an
+id is never given to another Send, also after its Send is gone.
 
 ### Keys
 
@@ -3886,9 +3887,10 @@ what it is sent:
 The proof is the `password` field, base64url of 32 bytes, when a Send is made or its password
 changed and on every access. The server never sees the password. It keeps a random 32-byte salt and
 `HMAC-SHA-256(salt, "kemlock/v1/send-password" ‖ proof)`, compares in constant time and counts wrong
-tries per Send (10 a minute, then doubling delays). The proof salt comes from `K`, so a copy of the
-database alone can't test guesses: it needs the link as well, and then each guess costs an
-Argon2id. A Send with no password is format 1: whoever has the link can open it.
+tries per Send and client address (10 a minute, then doubling delays), with a ceiling for each Send
+from all addresses together (100 a minute, until the minute ends). The proof salt comes from `K`, so
+a copy of the database alone can't test guesses: it needs the link as well, and then each guess costs
+an Argon2id. A Send with no password is format 1: whoever has the link can open it.
 
 ### Sending an item
 

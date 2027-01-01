@@ -13,9 +13,10 @@
 //! The public routes take no account. `POST /send-access/{accessId}` opens a Send and answers with
 //! ciphertext only (plus the dates and, unless hidden, the sender's email); `POST
 //! /send-access/{accessId}/file` streams a file Send's bytes. The body may carry `{"password":
-//! "<proof>"}`, the value the client derived from the password, in base64url. Wrong proofs are
-//! counted, 10 a minute per Send, then doubling delays. A Send that is off, expired, deleted, out of
-//! views or still waiting for its file is a plain 404.
+//! "<proof>"}`, the value the client derived from the password, in base64url. Proofs are counted,
+//! 10 a minute per Send and client address (an IPv6 /48), then doubling delays, and 100 a minute
+//! per Send from all addresses together, until the minute ends. A Send that is off, expired,
+//! deleted, out of views or still waiting for its file is a plain 404.
 //!
 //! The key to a Send is in the link's fragment and never reaches any of these routes. Binary values
 //! are base64url without padding, ids are UUIDs and times are Unix seconds.
@@ -29,7 +30,7 @@ use crate::dto::decode;
 use crate::extract::{Authed, Body, ClientIp, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
-use crate::ratelimit::{Limiter, ip_key};
+use crate::ratelimit::{Limiter, ip_key_48};
 use crate::state::{Api, Crypto, Store};
 use axum::body::{Body as HttpBody, BodyDataStream, Bytes};
 use axum::extract::rejection::QueryRejection;
@@ -41,6 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use kemlock_app::admin::Live;
 use kemlock_app::files::{BlobStore, BodyError, BodySource};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::sends::{
@@ -49,14 +51,15 @@ use kemlock_app::sends::{
     UploadSendFile, access_id, parse_access_id,
 };
 use kemlock_crypto::{kma1, send as format};
+use kemlock_domain::UserId;
 use kemlock_domain::sends::{
     NewSend, SendFileFormat, SendFormat, SendId, SendKind, SendOptions, SendRecord,
 };
-use kemlock_domain::{Owner, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use time::OffsetDateTime;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -456,17 +459,32 @@ fn proof_of(body: &Body) -> Result<Option<Vec<u8>>, Problem> {
         .transpose()
 }
 
-/// The request body as the use case reads it: chunk by chunk, never whole.
-struct RequestBody(BodyDataStream);
+/// How long a file Send's upload may send nothing before it is given up, so a phone that
+/// changes network does not keep the Send's place.
+const STALL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The request body as the use case reads it: chunk by chunk, never whole. It stops when the disk
+/// goes under its floor while the body is still arriving, and when nothing arrives for [`STALL`].
+struct RequestBody {
+    stream: BodyDataStream,
+    live: Live,
+    /// Set when the floor stopped it.
+    out_of_room: bool,
+}
 
 impl BodySource for RequestBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+        if self.live.storage_low() {
+            self.out_of_room = true;
+            return Err(BodyError);
+        }
         loop {
-            match self.0.next().await {
-                Some(Ok(chunk)) if chunk.is_empty() => {}
-                Some(Ok(chunk)) => return Ok(Some(chunk)),
-                Some(Err(_)) => return Err(BodyError),
-                None => return Ok(None),
+            match tokio::time::timeout(STALL, self.stream.next()).await {
+                Err(_) => return Err(BodyError),
+                Ok(Some(Ok(chunk))) if chunk.is_empty() => {}
+                Ok(Some(Ok(chunk))) => return Ok(Some(chunk)),
+                Ok(Some(Err(_))) => return Err(BodyError),
+                Ok(None) => return Ok(None),
             }
         }
     }
@@ -474,16 +492,69 @@ impl BodySource for RequestBody {
 
 // ---- state ----
 
+/// Uploads of file Sends one account may have under way at once.
+const UPLOADS_PER_ACCOUNT: usize = 4;
+
+/// The uploads under way on this server process: one for a Send and a few for an account. Each
+/// writes a copy of its own as it arrives, and the quotas count a file once.
+#[derive(Debug, Default)]
+struct Uploads(Mutex<HashSet<(UserId, SendId)>>);
+
+/// One upload's place among them, free again when dropped.
+struct Upload<'a> {
+    uploads: &'a Uploads,
+    key: (UserId, SendId),
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        self.uploads.lock().remove(&self.key);
+    }
+}
+
+impl Uploads {
+    fn lock(&self) -> MutexGuard<'_, HashSet<(UserId, SendId)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keyed by the account too, so nobody else's request takes the owner's place.
+    fn claim(&self, user: UserId, id: SendId) -> Result<Upload<'_>, Problem> {
+        let mut under_way = self.lock();
+        if under_way.contains(&(user, id)) {
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                "upload-in-progress",
+                "This file is being uploaded already",
+            ));
+        }
+        if under_way.iter().filter(|(owner, _)| *owner == user).count() >= UPLOADS_PER_ACCOUNT {
+            return Err(rate_limited(30));
+        }
+        under_way.insert((user, id));
+        Ok(Upload {
+            uploads: self,
+            key: (user, id),
+        })
+    }
+}
+
 struct SendsInner<S, P, K, R, B, Q> {
     api: Api<S, P, K>,
     sends: R,
     blobs: B,
     policies: Q,
     config: SendsConfig,
-    /// Password tries: 10 a minute per Send, then doubling delays (design, "Rate limits").
+    /// Password tries: 10 a minute per Send and client address (an IPv6 /48), then doubling
+    /// delays (design, "Rate limits"). Per address, so that one who has the link but not the
+    /// password can't lock out the people who have both.
     password_limit: Limiter,
-    /// Password proofs per client address: 30 a minute, then doubling delays, whatever the ids.
+    /// Password tries per Send, from every address: a flat ceiling on guessing spread over many.
+    send_ceiling: Limiter,
+    /// Password proofs per client address (an IPv6 /48): 30 a minute, then doubling delays,
+    /// whatever the ids.
     source_limit: Limiter,
+    /// File uploads under way.
+    uploads: Uploads,
 }
 
 /// The state of the Send routes: the API's own state, the Send repository, blob storage, the
@@ -502,8 +573,11 @@ impl<S, P, K, R, B, Q> std::fmt::Debug for SendsApi<S, P, K, R, B, Q> {
     }
 }
 
-/// Wrong tries allowed per Send per minute.
+/// Wrong tries one client address may make at one Send a minute.
 const PASSWORD_TRIES_PER_MINUTE: u32 = 10;
+
+/// Password tries all addresses together may make at one Send a minute.
+const PASSWORD_TRIES_PER_SEND_PER_MINUTE: u32 = 100;
 
 /// Password proofs one client address may send a minute, to any Sends.
 const PROOFS_PER_ADDRESS_PER_MINUTE: u32 = 30;
@@ -517,7 +591,9 @@ impl<S, P, K, R, B, Q> SendsApi<S, P, K, R, B, Q> {
             policies,
             config,
             password_limit: Limiter::new(PASSWORD_TRIES_PER_MINUTE, 60),
+            send_ceiling: Limiter::new(PASSWORD_TRIES_PER_SEND_PER_MINUTE, 60),
             source_limit: Limiter::new(PROOFS_PER_ADDRESS_PER_MINUTE, 60),
+            uploads: Uploads::default(),
         }))
     }
 }
@@ -774,10 +850,14 @@ where
     /// Counts one password try against the Send, when the request carries a proof: a 429 when it
     /// is over. A request without a proof reveals nothing and costs nothing, so it isn't counted.
     ///
-    /// Two counts. Each address (a /56 for IPv6) takes only so many proofs a minute, whatever
-    /// the ids. Then the Send itself counts the tries, keyed by its id, and only once the id
-    /// parses and names an open Send that has a password: a flood of made-up ids can't push the
-    /// counter of a real Send out of the limiter, because made-up ids are never counted there.
+    /// Three counts. Each address (a /48 for IPv6) takes only so many proofs a minute, whatever
+    /// the ids. Then the Send counts the tries of that address, and those of all addresses
+    /// together, only once the id parses and names an open Send that has a password: a flood of
+    /// made-up ids can't push the counters of a real Send out of the limiters, because made-up ids
+    /// are never counted there. The ceiling is asked before the address's own try is counted, so
+    /// a recipient refused by the ceiling does not also run into a doubling wait. Only the
+    /// address count grows into a long wait, so the tries of one address never keep another one
+    /// out.
     async fn count_try(
         &self,
         access_id: &str,
@@ -790,7 +870,7 @@ where
         let now = self.0.api.now();
         self.0
             .source_limit
-            .check(&ip_key(ip), now)
+            .check(&ip_key_48(ip), now)
             .map_err(rate_limited)?;
         let Some(id) = parse_access_id(access_id) else {
             return Ok(());
@@ -805,15 +885,29 @@ where
             return Ok(());
         }
         self.0
+            .send_ceiling
+            .flat_blocked(&format!("send:{id}"), now)
+            .map_err(rate_limited)?;
+        self.0
             .password_limit
-            .check(&format!("send:{id}"), now)
+            .check(&format!("send:{id}:{}", ip_key_48(ip)), now)
+            .map_err(rate_limited)?;
+        self.0
+            .send_ceiling
+            .flat(&format!("send:{id}"), now)
             .map_err(rate_limited)
     }
 
-    /// Forgets the Send's wrong tries, after a right password.
-    fn clear_tries(&self, access_id: &str) {
+    /// Forgets the wrong tries of this address at the Send, and gives back one try of the Send's
+    /// ceiling, after a right password. The ceiling itself stays.
+    fn clear_tries(&self, access_id: &str, ip: IpAddr) {
         if let Some(id) = parse_access_id(access_id) {
-            self.0.password_limit.clear(&format!("send:{id}"));
+            self.0
+                .password_limit
+                .clear(&format!("send:{id}:{}", ip_key_48(ip)));
+            self.0
+                .send_ceiling
+                .refund(&format!("send:{id}"), self.0.api.now());
         }
     }
 
@@ -861,23 +955,26 @@ where
             None => (sealed, 0),
         };
         let _turn = crate::limits::gate(authed.actor.user).await;
-        // A Send that is stored already, asked for again after a lost answer, adds nothing.
+        // A Send that is stored already, asked for again after a lost answer, adds nothing and is
+        // answered here. Going on to the insert would have it made with no limit checked, if it
+        // were deleted in between.
         let repeated = !sends
             .list()
             .load(&authed.actor, &[new.id])
             .await
             .map_err(|e| sends.problem(e))?
             .is_empty();
-        if !repeated {
-            crate::limits::check_new_send(
-                &sends.0.api.store,
-                &sends.0.api.live,
-                authed.actor.user,
-                vault,
-                file_bytes,
-            )
-            .await?;
+        if repeated {
+            return Err(sends.problem(SendsError::Duplicate));
         }
+        crate::limits::check_new_send(
+            &sends.0.api.store,
+            &sends.0.api.live,
+            authed.actor.user,
+            vault,
+            file_bytes,
+        )
+        .await?;
         let send = sends
             .create()
             .execute(
@@ -1010,6 +1107,9 @@ where
         sends
             .refuse_change_to_copy(view, authed.actor.user, id)
             .await?;
+        // Held from the read to the write, as making a Send does: updates sent together can't
+        // each be measured against the same usage.
+        let _turn = crate::limits::gate(authed.actor.user).await;
         let stored = sends
             .list()
             .load(&authed.actor, &[id])
@@ -1019,10 +1119,10 @@ where
             let kept = input.payload.as_ref().unwrap_or(&stored.payload);
             let grown = ((input.meta.len() + kept.len()) as u64)
                 .saturating_sub((stored.meta.len() + stored.payload.len()) as u64);
-            crate::limits::check_growth(
+            crate::limits::check_send_growth(
                 &sends.0.api.store,
                 &sends.0.api.live,
-                Owner::User(authed.actor.user),
+                authed.actor.user,
                 grown,
             )
             .await?;
@@ -1076,12 +1176,20 @@ where
             .await?;
         let length = content_length(&headers)?;
         crate::limits::server_has_room(&sends.0.api.live)?;
-        let mut source = RequestBody(body.into_data_stream());
-        let send = sends
+        let _place = sends.0.uploads.claim(authed.actor.user, id)?;
+        let mut source = RequestBody {
+            stream: body.into_data_stream(),
+            live: sends.0.api.live.clone(),
+            out_of_room: false,
+        };
+        let stored = sends
             .upload()
             .execute(&authed.actor, id, length, &mut source)
-            .await
-            .map_err(|e| sends.problem(e))?;
+            .await;
+        if stored.is_err() && source.out_of_room {
+            crate::limits::server_has_room(&sends.0.api.live)?;
+        }
+        let send = stored.map_err(|e| sends.problem(e))?;
         Ok(Json(SendDto::of(&send)))
     }
 
@@ -1102,7 +1210,7 @@ where
             .await
             .map_err(|e| sends.problem(e))?;
         if proof.is_some() {
-            sends.clear_tries(&access_id);
+            sends.clear_tries(&access_id, ip);
         }
         let dto = AccessDto {
             id: access_id,
@@ -1139,7 +1247,7 @@ where
             .await
             .map_err(|e| sends.problem(e))?;
         if proof.is_some() {
-            sends.clear_tries(&access_id);
+            sends.clear_tries(&access_id, ip);
         }
         let size = downloaded.read.size;
         let mut response = Response::new(HttpBody::from_stream(downloaded.read.body));
@@ -1294,7 +1402,9 @@ fn doc_delete() {}
     responses(
         (status = 200, description = "Stored; the Send is open", body = SendDto),
         (status = 400, description = "The body isn't the size announced", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Uploaded already", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`already-uploaded`, or `upload-in-progress`: another request is sending this file", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "The account has as many uploads under way as the server takes", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "`server-storage-low`, also when the disk filled while the body arrived", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 411, description = "No Content-Length", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 415, description = "Not a KMA1 file", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1381,6 +1491,49 @@ mod tests {
             content_length(&chunked).expect_err("refused").status,
             StatusCode::LENGTH_REQUIRED
         );
+    }
+
+    #[test]
+    fn one_upload_of_a_send_at_a_time_and_a_few_for_an_account() {
+        let uploads = Uploads::default();
+        let (user, id) = (UserId::random(), SendId::random());
+        let first = uploads.claim(user, id).expect("the first");
+        assert!(uploads.claim(user, id).is_err());
+        // Another account's request doesn't take the owner's place.
+        let other = uploads
+            .claim(UserId::random(), id)
+            .expect("another account");
+        let more: Vec<_> = (1..UPLOADS_PER_ACCOUNT)
+            .map(|_| uploads.claim(user, SendId::random()).expect("a few"))
+            .collect();
+        assert!(uploads.claim(user, SendId::random()).is_err());
+        drop((first, other, more));
+        assert!(uploads.claim(user, id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_body_stops_once_the_disk_is_under_its_floor() {
+        let live = Live::new(true);
+        let mut body = RequestBody {
+            stream: HttpBody::from("some bytes").into_data_stream(),
+            live: live.clone(),
+            out_of_room: false,
+        };
+        live.set_storage_low(true);
+        assert!(body.next_chunk().await.is_err());
+        assert!(body.out_of_room);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_sends_nothing_is_broken_off() {
+        let live = Live::new(true);
+        let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let mut body = RequestBody {
+            stream: HttpBody::from_stream(pending).into_data_stream(),
+            live,
+            out_of_room: false,
+        };
+        assert!(body.next_chunk().await.is_err());
     }
 
     #[test]

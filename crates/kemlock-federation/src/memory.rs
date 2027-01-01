@@ -16,7 +16,9 @@ use crate::ports::{
     ReplicaStore, StoredHomeRecord, VaultRepo,
 };
 use crate::relay::{LearnedKey, OriginKeys};
-use crate::sendsync::{SendApply, SendSync};
+use crate::sendsync::{
+    REMOVALS_KEPT, SendApply, SendSync, full_revision_until, revised, with_removals,
+};
 use crate::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
 use crate::tagsync::{ItemTags, TagSync};
 use crate::wire::ChangeKey;
@@ -153,6 +155,29 @@ pub struct MemoryStore {
     extras: Arc<Mutex<Extras>>,
 }
 
+/// What stays of a Send's id: see the SQL store's `used_send_ids`.
+#[derive(Clone, Copy, Debug)]
+struct UsedId {
+    owner: UserId,
+    removed_at: Option<OffsetDateTime>,
+    deleted: bool,
+}
+
+impl UsedId {
+    fn of(owner: UserId) -> Self {
+        Self {
+            owner,
+            removed_at: None,
+            deleted: false,
+        }
+    }
+
+    /// Whether no row may be added for `send` under this id.
+    fn refuses(&self, send: &SendRecord) -> bool {
+        self.deleted || self.owner != send.owner
+    }
+}
+
 /// What the in-memory store keeps beside the items and the peers.
 #[derive(Debug, Default)]
 struct Extras {
@@ -169,6 +194,8 @@ struct Extras {
     mismatches: HashMap<ServerId, MismatchRecord>,
     sends: BTreeMap<SendId, SendRecord>,
     send_marks: HashMap<SendId, ServerId>,
+    /// Every Send id stored here: it outlives the row.
+    used_send_ids: HashMap<SendId, UsedId>,
     withheld: HashMap<(ServerId, Owner), Withheld>,
     /// The members `member_ids` answers with, by vault.
     members: HashMap<Owner, Vec<UserId>>,
@@ -2040,7 +2067,12 @@ impl EventSync for MemoryStore {
 impl MemoryStore {
     /// Adds a Send as the owner made it here.
     pub fn put_send(&self, send: SendRecord) {
-        self.extras().sends.insert(send.id, send);
+        let mut extras = self.extras();
+        extras
+            .used_send_ids
+            .entry(send.id)
+            .or_insert_with(|| UsedId::of(send.owner));
+        extras.sends.insert(send.id, send);
     }
 
     /// A Send held here, copied or made here.
@@ -2076,6 +2108,39 @@ impl SendSync for MemoryStore {
             .collect())
     }
 
+    async fn sends_after_as_home(
+        &self,
+        owner: Owner,
+        after: SendId,
+        limit: u32,
+        deleted_only: bool,
+    ) -> Result<Vec<SendRecord>, StoreError> {
+        let Owner::User(user) = owner else {
+            return Ok(Vec::new());
+        };
+        let most = usize::try_from(limit).unwrap_or(usize::MAX);
+        let since = OffsetDateTime::now_utc() - REMOVALS_KEPT;
+        let extras = self.extras();
+        let rows = extras
+            .sends
+            .values()
+            .filter(|s| s.owner == user && s.id > after && s.file.is_none_or(|f| f.ready))
+            .take(most)
+            .cloned()
+            .collect();
+        let mut gone: Vec<(SendId, OffsetDateTime)> = extras
+            .used_send_ids
+            .iter()
+            .filter(|(id, used)| {
+                used.owner == user && **id > after && (!deleted_only || used.deleted)
+            })
+            .filter_map(|(id, used)| Some((*id, used.removed_at.filter(|at| *at >= since)?)))
+            .collect();
+        gone.sort_by_key(|(id, _)| *id);
+        gone.truncate(most);
+        Ok(with_removals(rows, user, gone, limit))
+    }
+
     async fn send_of_blob(&self, blob: BlobId) -> Result<Option<SendRecord>, StoreError> {
         Ok(self
             .extras()
@@ -2089,6 +2154,14 @@ impl SendSync for MemoryStore {
         Ok(self.send(id))
     }
 
+    async fn refuses_new_send(&self, send: &SendRecord) -> Result<bool, StoreError> {
+        Ok(self
+            .extras()
+            .used_send_ids
+            .get(&send.id)
+            .is_some_and(|used| used.refuses(send)))
+    }
+
     async fn apply_replicated_send(
         &self,
         from: ServerId,
@@ -2100,23 +2173,40 @@ impl SendSync for MemoryStore {
             .unix_timestamp()
             .max(0)
             .unsigned_abs();
-        let (from_home, was_home) = self
+        let vault = self
             .lock()
             .vaults
             .get(&Owner::User(send.owner))
             .filter(|v| v.policy == Policy::Federated)
-            .map_or((false, false), |v| {
-                (
-                    v.home == from,
-                    crate::home::former_home_still_counts(v, from, now),
-                )
-            });
+            .cloned();
+        let (from_home, was_home) = vault.as_ref().map_or((false, false), |v| {
+            (
+                v.home == from,
+                crate::home::former_home_still_counts(v, from, now),
+            )
+        });
+        let full_until = match vault.as_ref() {
+            Some(vault) => {
+                let earlier = self
+                    .earlier_promotions(vault.owner)
+                    .await
+                    .unwrap_or_default();
+                full_revision_until(vault, &earlier, from)
+            }
+            None => None,
+        };
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
-            if !from_home {
+            let taken = extras.used_send_ids.get(&send.id);
+            if !from_home || taken.is_some_and(|used| used.refuses(send)) {
                 return Ok(SendApply::Unchanged);
             }
+            extras
+                .used_send_ids
+                .entry(send.id)
+                .and_modify(|used| used.removed_at = None)
+                .or_insert_with(|| UsedId::of(send.owner));
             extras.sends.insert(send.id, send.clone());
             extras.send_marks.insert(send.id, from);
             return Ok(SendApply::Added);
@@ -2125,22 +2215,32 @@ impl SendSync for MemoryStore {
             return Ok(SendApply::Unchanged);
         }
         let may_revise = copied_from == Some(from) || from_home;
-        let newer = may_revise && send.revised_at > held.revised_at;
+        let revision = revised(
+            held,
+            send,
+            from,
+            from_home,
+            copied_from,
+            was_home,
+            full_until,
+            OffsetDateTime::now_utc(),
+        );
         // A limited Send is opened at its home only: see the SQL store.
         let more_views = send.access_count > held.access_count
             && (may_revise || was_home || held.max_access.is_none());
-        if newer {
-            let (file, count) = (held.file, held.access_count);
-            *held = SendRecord {
-                file,
-                access_count: count,
-                ..send.clone()
-            };
+        let seen = held.revised_at;
+        let mut wrote = false;
+        if let Some(next) = revision
+            && held.revised_at == seen
+        {
+            *held = next;
+            wrote = true;
         }
-        if more_views {
+        if more_views && send.access_count > held.access_count {
             held.access_count = send.access_count;
+            wrote = true;
         }
-        Ok(if newer || more_views {
+        Ok(if wrote {
             SendApply::Updated
         } else {
             SendApply::Unchanged
@@ -2170,23 +2270,68 @@ impl SendSync for MemoryStore {
         Ok(self.extras().send_marks.contains_key(&id))
     }
 
+    async fn forget_send(
+        &self,
+        owner: UserId,
+        id: SendId,
+    ) -> Result<Option<SendRecord>, StoreError> {
+        let mut extras = self.extras();
+        if extras.sends.get(&id).is_none_or(|s| s.owner != owner) {
+            return Ok(None);
+        }
+        let used = UsedId {
+            owner,
+            removed_at: Some(OffsetDateTime::now_utc()),
+            deleted: true,
+        };
+        extras.used_send_ids.insert(id, used);
+        Ok(extras.sends.remove(&id))
+    }
+
     async fn drop_replicated_send(&self, id: SendId) -> Result<Option<BlobId>, StoreError> {
         let mut extras = self.extras();
         if extras.send_marks.remove(&id).is_none() {
             return Ok(None);
         }
-        Ok(extras
-            .sends
-            .remove(&id)
-            .and_then(|s| s.file)
-            .map(|f| f.blob))
+        let gone = extras.sends.remove(&id);
+        if let Some(send) = &gone {
+            extras
+                .used_send_ids
+                .entry(id)
+                .and_modify(|used| {
+                    used.removed_at = Some(OffsetDateTime::now_utc());
+                })
+                .or_insert(UsedId {
+                    owner: send.owner,
+                    removed_at: Some(OffsetDateTime::now_utc()),
+                    deleted: false,
+                });
+        }
+        Ok(gone.and_then(|s| s.file).map(|f| f.blob))
     }
 }
 
 impl MemoryStore {
     /// Deletes a Send, as its owner did here.
     pub fn remove_send(&self, id: SendId) {
-        self.extras().sends.remove(&id);
+        self.take_send(id, true);
+    }
+
+    /// Takes a Send out because its date came. The id may be used again if the home still lists it.
+    pub fn purge_send(&self, id: SendId) {
+        self.take_send(id, false);
+    }
+
+    fn take_send(&self, id: SendId, deleted: bool) {
+        let mut extras = self.extras();
+        if let Some(send) = extras.sends.remove(&id) {
+            let used = UsedId {
+                owner: send.owner,
+                removed_at: Some(OffsetDateTime::now_utc()),
+                deleted,
+            };
+            extras.used_send_ids.insert(id, used);
+        }
     }
 }
 

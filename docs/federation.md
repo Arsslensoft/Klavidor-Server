@@ -766,7 +766,7 @@ so a Send link keeps working when the vault fails over to a replica. `Sends` pag
 Sends of the vault's owner in Send id order, 50 a page and about 1.5 MB at most; only a note, or a
 file Send whose bytes have arrived, is listed. An entry is a deterministic CBOR map: 0 Send id (16
 bytes, the access id of the link), 1 kind (0 note, 1 file), 2 meta, 3 sealed key, 4 payload (the
-sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 256 bytes for the key), 5 file
+sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 2 KiB for the key), 5 file
 (absent for a note: `{0: blob id, 1: size in bytes, 2: "kma1" or "opaque"}`), 6 password (absent
 when none: `{0: salt, 1: hash}`, 32 bytes each), 7 view limit (absent for none), 8 view count,
 9 hide email, 10 disabled, 11 expires at (absent for none), 12 deletion at, 13 created at, 14
@@ -780,8 +780,11 @@ another server in the set introduces is left out, so that a replica can't make S
 name. A replica answers `POST /kem/v1/sends` with 503 (`send-home-unavailable`, naming the home by
 its address, or by its server id when no address is known) before it stores anything. It answers the
 same to an edit, a deletion or a file upload of a Send it holds as a copy, which would never reach
-the home. A Send made on a server, while it was the home, is still changed there, and the change
-travels with the copies. A promotion moves all this to the new home.
+the home. A promotion moves all this to the new home. A Send made on a server while it was the home
+can still be changed or deleted there. Of a change whose time is not after the promotion, the new
+home takes the full revision; after that time it takes only what closes the Send further
+(switched off, an earlier expiry or deletion date), and it takes the deletion. An edit made at
+the new home is later than the promotion, so a former home cannot undo it.
 
 A replica adds a row for each Send it lacks that the home lists, with the same id and so the same
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
@@ -790,20 +793,48 @@ larger file gets its row only and is fetched from a peer the first time someone 
 MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
-visit, and the other Sends go on. A row already held takes the larger of the two view counts, so
+visit, and the other Sends go on. A Send a peer lists is held to what a Send made
+here is held to: at most 16 KiB of meta, 256 KiB of payload and a deletion date 30 days away (a
+later one is brought back to that); no row is added while the server's disk is under its free
+floor, for a file larger than this server takes, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
+storage; and a Send that got longer without room for it keeps the content held here, while the
+rest of its revision is taken. Files copied
+with their Sends count to the 2 GiB an hour taken from one peer: what a peer really sent stays
+counted, what didn't arrive is given back, and a file half copied is kept for the next visit. A
+file is left for later, without reserving, once the visit has no time left. A row already held takes the larger of the two view counts, so
 a view limit used up at one server stays used up at the others: from any server in the vault's set for
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server
 opens it. It takes a newer revision (the
-options and the password, never the owner, key or file) only from the server the copy came from or
-from the vault's current home, which a promotion moves. Any other server's revision, or any
-revision of a Send made here by a server that isn't its home, changes nothing: a server in the
-vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica
+options and the password, never the owner or file) only from the vault's current home, which a
+promotion moves. When the home's revision is not newer but differs, a copy takes it and a Send
+made here keeps its row; in both the Send is never reopened: it stays off if it is off, and the
+earlier expiry and deletion dates stay. A revision time later than now is stored as now. From the
+server a copy came from, once that is no longer the home, it takes a newer revision in full when
+its time is not after the promotion, and after that only a newer revision's switch-off and
+earlier expiry and deletion dates. For 7 days after a promotion, a server that was the home may
+also close a Send further. A view is not a revision: counting one
+leaves the revision time alone. Any other server's revision, or any
+revision of a Send made here by a server that isn't its home and is not such a former home,
+changes nothing: a server in the vault's set can't clear a password or end a Send it didn't make.
+At a visit to the Send's home, a replica
 deletes the copies it made that the home no longer holds (the owner deleted the Send there) and
-their files; a Send made at the replica itself is never deleted this way (table
-`federation_replicated_sends` records which rows are copies).
-A server lists only the Sends made on it, plus the copies it holds of other servers' Sends: never a
-copy to the server it came from, so a Send deleted at its origin can't come back. A copy is deleted
+their files (table `federation_replicated_sends` records which rows are copies). A Send made at the
+replica itself is deleted only when the home, or a former home that still counts, says so by
+name, in a removal entry.
+A server lists the Sends made on it, plus the copies it holds of other servers' Sends: never a
+copy to the server it came from, so a Send deleted at its origin can't come back. The exception is
+the vault's home, or a former home that still counts, asked by a peer that lists
+`x-kemlock-send-removals1`: it lists every Send, copies to their origin too (after a promotion,
+that is how the former home learns what the owner changed), and for 31 days a removal entry for
+each Send it no longer holds, whether it was made there or copied, by the owner's word, by its
+date, or because the server it came from no longer lists it. A
+removal entry is a note that is disabled, with empty meta, sealed key and payload, which no real
+Send is; it is believed from the home, and for 7 days after a promotion from a server that was
+the home. A copy dropped because its source no longer lists it may still come back if the home
+lists it again; one the owner or the home deleted does not. Every server keeps the id of a Send its owner deleted
+(table `used_send_ids`), so that none is handed back to it. A peer without that name in its
+descriptor is sent neither, and after a promotion it keeps serving the Sends made on it. A copy is deleted
 when the server it came from no longer lists it, whether or not another Send's file could be copied.
 A copy never takes a file another Send or an attachment already holds, and deleting one never
 deletes a file another row holds. Notes copy where file storage isn't configured; a file Send is
@@ -817,6 +848,28 @@ the whole limit, so a replica answers 503 (`send-home-unavailable`, with the hom
 "try again when the home server is back") for it, for the note and for the file's download. A Send
 with no limit is opened at any server that holds it. Its deletion and expiry dates apply everywhere.
 
+**What still does not take effect with a released server in the set.** A released server is one
+that does not list `x-kemlock-send-removals1`. Until every server of the vault is upgraded:
+
+- Former home released, new home upgraded: an edit, switch-off or deletion at the new home never
+  reaches the former home; its link stays open until the owner also closes it there, the Send's
+  date comes, or it is upgraded. A released third server takes the switch-off, but keeps a deleted
+  Send while the former home lists it.
+- New home released: nothing reaches the former home, upgraded or not. A deletion is told to
+  nobody, so upgraded third servers keep the copy while the former home lists it. The former home
+  can still replace the new home's revision there.
+- Released replica: a view there still makes the home's later switch-off, password or date look
+  older, so it is dropped until the home's edit is later than the last view. Deleting at the home
+  works.
+- Released replica: one Send with a sealed key over 256 bytes makes it refuse the whole page, so
+  no change on or after that page arrives.
+- Released replica: an extreme view count from a hostile peer still stops its purge.
+- Any version: a former home holds the promotion until its admin accepts it. Until then it
+  believes it is the home and ignores the new one's changes.
+- A Send deleted at the new home before the upgrade left no record; the former home keeps it open.
+
+A released home with an upgraded replica, and no promotion, still carries switch-off, edits and
+deletion.
 
 **Signed manifests.** The latest signed manifest of a vault's items (`docs/crypto.md`, "Signed
 manifest") travels between the servers that hold it, so a device that fails over still finds the one
@@ -1730,6 +1783,8 @@ A paired peer can ask for things that cost this server much more than they cost 
 - **Item reads.** `Pull` and `Fetch` read from a snapshot, without the write lock (it is taken only
   to fix the lineage of a change at its first export), stop reading once a page is full, and count
   what they read: 16 GiB of ciphertext an hour for one peer.
+- **Send lists.** `Sends` reads a few rows at a time, stops once its page is full, and counts what
+  it read to the same 16 GiB an hour.
 - **Hash-tree diff.** The two lists of leaves are compared by item id, in time linear in their size.
 - **CBOR.** A message decodes to at most 131,072 values (the existing limits on depth and on a count
   being no larger than the bytes left stay), so a few MiB of one-byte integers can't take hundreds of

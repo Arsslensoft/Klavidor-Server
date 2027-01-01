@@ -122,6 +122,7 @@
   "error.tooLarge": "That is more than can be sent in one step, so nothing was changed. Try with less at a time.",
   "error.tooManyRequests": "This space has too many open requests to change a password. Close some first.",
   "error.uploadBroke": "The upload broke off before the end. Try again.",
+  "error.uploadRunning": "This file is still being uploaded. Wait for it to finish.",
   "error.uploadSlow": "The upload was too slow and the server stopped waiting. Try again on a faster connection.",
 
   "state.loading": "Loading",

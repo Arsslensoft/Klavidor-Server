@@ -7,12 +7,12 @@
 mod common;
 
 use common::{external, memory, unique_email, user};
-use kemlock_app::ports::UserRepo;
+use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::sends::SendRepo;
 use kemlock_domain::sends::{SendFile, SendFileFormat, SendId, SendKind, SendRecord};
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use kemlock_federation::ports::VaultRepo;
-use kemlock_federation::sendsync::{SendApply, SendSync};
+use kemlock_federation::sendsync::{SendApply, SendSync, is_removal};
 use kemlock_store_sql::SqlStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -205,6 +205,20 @@ async fn a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store: &Sql
     assert_eq!(held.revised_at, MADE + Duration::hours(2));
     assert_eq!(held.file, copied.file, "the file never changes");
 
+    // A view counted here is not overwritten by a lower count from the home.
+    SendRepo::count_send_view(store, copied.id, MADE)
+        .await
+        .expect("view");
+    let mut stale = at_home.clone();
+    stale.access_count = 1;
+    stale.revised_at = MADE + Duration::hours(3);
+    assert_eq!(
+        store.apply_replicated_send(home, &stale).await,
+        Ok(SendApply::Updated)
+    );
+    let held = store.send_row(copied.id).await.expect("row").expect("held");
+    assert_eq!(held.access_count, 2, "the view counted here stays");
+
     // The same id under another owner is refused.
     let other = owner(store).await;
     let hijack = SendRecord {
@@ -237,6 +251,11 @@ async fn a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store: &Sql
     );
     assert_eq!(store.send_row(copied.id).await, Ok(None));
     assert_eq!(store.replicated_send_ids(vault, home).await, Ok(vec![]));
+    // Dropped, not deleted for good: the home may list it again.
+    assert_eq!(
+        store.apply_replicated_send(home, &copied).await,
+        Ok(SendApply::Added)
+    );
 }
 
 async fn only_the_server_a_copy_came_from_can_change_it(store: &SqlStore) {
@@ -431,7 +450,127 @@ async fn only_the_vault_home_can_add_a_new_replicated_send(store: &SqlStore) {
     assert_eq!(store.send_row(from_old_home.id).await, Ok(None));
 }
 
+async fn the_id_of_a_gone_send_stays_with_its_owner(store: &SqlStore) {
+    let user = owner(store).await;
+    let other = owner(store).await;
+    let first = note(user);
+    SendRepo::add_send(store, &first).await.expect("add");
+    SendRepo::remove_send(store, first.id).await.expect("gone");
+    for again in [
+        first.clone(),
+        SendRecord {
+            owner: other,
+            ..first.clone()
+        },
+    ] {
+        assert_eq!(
+            SendRepo::add_send(store, &again).await,
+            Err(StoreError::Duplicate)
+        );
+    }
+
+    // Nor does another server's home bring the id back under another account.
+    let home = ServerId::random();
+    store
+        .put_vault(&kemlock_federation::home::VaultFederation::federated(
+            Owner::User(other),
+            home,
+            vec![ServerId::random()],
+        ))
+        .await
+        .expect("settings");
+    let claimed = SendRecord {
+        owner: other,
+        ..first.clone()
+    };
+    assert_eq!(
+        store.apply_replicated_send(home, &claimed).await,
+        Ok(SendApply::Unchanged)
+    );
+    assert_eq!(store.send_row(first.id).await, Ok(None));
+}
+
+async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
+    let user = owner(store).await;
+    let vault = Owner::User(user);
+    let from = ServerId::random();
+    store
+        .put_vault(&kemlock_federation::home::VaultFederation::federated(
+            vault,
+            from,
+            vec![ServerId::random()],
+        ))
+        .await
+        .expect("settings");
+    let (kept, gone) = (note(user), note(user));
+    for send in [&kept, &gone] {
+        assert_eq!(
+            store.apply_replicated_send(from, send).await,
+            Ok(SendApply::Added)
+        );
+    }
+    SendRepo::remove_send_for_good(store, gone.id)
+        .await
+        .expect("deleted");
+
+    let nil = SendId(uuid::Uuid::nil());
+    let listed = store
+        .sends_after_as_home(vault, nil, 10, false)
+        .await
+        .expect("as the home");
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&kept), "the copy is listed as it is");
+    assert!(listed.iter().any(|s| s.id == gone.id && is_removal(s)));
+
+    // A Send made here, once deleted, is named as gone too.
+    let own = note(user);
+    SendRepo::add_send(store, &own).await.expect("own");
+    SendRepo::remove_send_for_good(store, own.id)
+        .await
+        .expect("deleted");
+    let listed = store
+        .sends_after_as_home(vault, nil, 10, false)
+        .await
+        .expect("as the home");
+    assert!(listed.iter().any(|s| s.id == own.id && is_removal(s)));
+    assert_eq!(store.sends_after(vault, nil, 10, from).await, Ok(Vec::new()));
+
+    // A purge is named while this server is the home, and not when it is only a former home.
+    let purged = note(user);
+    SendRepo::add_send(store, &purged).await.expect("purged");
+    SendRepo::remove_send(store, purged.id)
+        .await
+        .expect("date came");
+    let as_home = store
+        .sends_after_as_home(vault, nil, 10, false)
+        .await
+        .expect("as the home");
+    assert!(as_home.iter().any(|s| s.id == purged.id && is_removal(s)));
+    let as_former = store
+        .sends_after_as_home(vault, nil, 10, true)
+        .await
+        .expect("as a former home");
+    assert!(!as_former.iter().any(|s| s.id == purged.id));
+    // Deleted for good: nothing brings it back.
+    assert_eq!(
+        store.apply_replicated_send(from, &gone).await,
+        Ok(SendApply::Unchanged)
+    );
+
+    // The home's word deletes a Send of that account, and of no other.
+    let other = owner(store).await;
+    assert_eq!(store.forget_send(other, kept.id).await, Ok(None));
+    assert_eq!(store.forget_send(user, kept.id).await, Ok(Some(kept.clone())));
+    assert_eq!(store.send_row(kept.id).await, Ok(None));
+    assert_eq!(
+        store.apply_replicated_send(from, &kept).await,
+        Ok(SendApply::Unchanged)
+    );
+}
+
 async fn run_all(store: &SqlStore) {
+    the_home_says_what_became_of_its_copies(store).await;
+    the_id_of_a_gone_send_stays_with_its_owner(store).await;
     only_what_is_open_to_a_peer_is_listed_in_id_order(store).await;
     a_copy_is_not_handed_back_to_the_server_it_came_from(store).await;
     a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store).await;

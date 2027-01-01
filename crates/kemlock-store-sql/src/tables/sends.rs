@@ -89,7 +89,12 @@ impl Model {
                 .max_access
                 .map(|n| from_i64_u32(n, "send view limit"))
                 .transpose()?,
-            access_count: from_i64_u32(self.access_count, "send view count")?,
+            // A count past the type is read as the most it holds: one bad count must not make
+            // the Send unreadable.
+            access_count: from_i64_u32(
+                self.access_count.min(i64::from(u32::MAX)),
+                "send view count",
+            )?,
             hide_email: self.hide_email,
             disabled: self.disabled,
             expires_at: self.expires_at,
@@ -98,6 +103,30 @@ impl Model {
             revised_at: self.revised_at,
         })
     }
+}
+
+/// `used_send_ids`: every Send id this server has stored, and for which account. It outlives the
+/// Send, so a link that stopped working never starts opening another one.
+pub(crate) mod used {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "used_send_ids")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub send_id: Uuid,
+        pub owner_id: Uuid,
+        /// When the Send was removed here, so that this server, as the vault's home, can say it
+        /// is gone.
+        pub removed_at: Option<TimeDateTimeWithTimeZone>,
+        /// Deleted by its owner, here or at the home: no server brings it back.
+        pub deleted: bool,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
 }
 
 /// An update that touches nothing: start from it and `Set` what changes.
@@ -287,6 +316,9 @@ mod tests {
         let mut row = model_of(&sample(None, None));
         row.access_count = -1;
         assert!(row.into_domain().is_err());
+        let mut row = model_of(&sample(None, None));
+        row.access_count = i64::from(u32::MAX) + 1;
+        assert_eq!(row.into_domain().map(|s| s.access_count), Ok(u32::MAX));
         let mut row = model_of(&sample(None, None));
         row.max_access = Some(i64::from(u32::MAX) + 1);
         assert!(row.into_domain().is_err());
