@@ -925,7 +925,8 @@ impl Watched {
     /// The next piece of `rest`.
     fn piece(&mut self) -> Frame<Bytes> {
         let mut rest = self.slot.lock_rest();
-        let piece = rest.split_to(rest.len().min(BODY_PIECE));
+        let n = rest.len().min(BODY_PIECE);
+        let piece = rest.split_to(n);
         drop(rest);
         if let Some(watch) = self.request.0.bodies().get_mut(&self.id) {
             watch.taken = tokio::time::Instant::now();
