@@ -162,6 +162,8 @@ trouble. For `"type": "sync"`, any failure is logged and dropped without retry; 
 `"type": "agent_alert"`, the server performs 1 short transient retry on `429`/`5xx` before logging
 and dropping. Nothing queues across failures.
 
+The server reads at most 512 KiB of any answer and treats a longer one as a failed request.
+
 ### `DELETE /v1/installations/{id}`
 
 Erases the installation. Basic authentication, and the id in the path must match the credential.

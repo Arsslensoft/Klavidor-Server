@@ -534,11 +534,12 @@ impl ApnsSender {
             if status == 200 {
                 return Delivery::Accepted;
             }
-            let reason = response
-                .json::<Reason>()
-                .await
-                .map(|r| r.reason)
-                .unwrap_or_default();
+            let reason = match super::read_bounded(response).await {
+                Ok(Some(body)) => serde_json::from_slice::<Reason>(&body)
+                    .map(|r| r.reason)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
             if msg.retry_transient && attempt == 1 && matches!(status, 429 | 500..=599) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
