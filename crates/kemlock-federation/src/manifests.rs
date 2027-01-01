@@ -139,17 +139,22 @@ impl<S: FedStore> Replica<S> {
         let held = self.store().item_revisions(vault).await?;
         // A tombstone this server never had is nothing missing: there is no older item to show.
         // Nor is one this server can't take: it would hold back every later list of the vault for
-        // good. Clients still see that the item it lists is not served.
-        let missing = {
-            let notes = self.notes();
-            opened.entries.iter().any(|entry| {
-                let item = ItemId(Uuid::from_bytes(entry.item_id));
-                match held.get(&item) {
-                    Some(revision) => *revision < entry.revision,
-                    None => !entry.deleted && !notes.refused_items.contains(&(vault, item)),
-                }
-            })
-        };
+        // good. Clients still see that the item it lists is not served. The store is asked each
+        // time, so a mark can't outlive the other owner's item.
+        let mut missing = false;
+        for entry in &opened.entries {
+            let item = ItemId(Uuid::from_bytes(entry.item_id));
+            match held.get(&item) {
+                Some(revision) if *revision < entry.revision => missing = true,
+                Some(_) => {}
+                None if entry.deleted => {}
+                None if self.store().item_held_elsewhere(vault, item).await? => {}
+                None => missing = true,
+            }
+            if missing {
+                break;
+            }
+        }
         if missing {
             return Ok(None);
         }
@@ -410,6 +415,18 @@ mod tests {
                 4,
                 vec![entry(item), entry(ItemId::random())],
             ))
+            .await
+            .expect("stored");
+        assert!(
+            !b.sync_manifest(&mut to_a, a_id, vault, NOW)
+                .await
+                .expect("sync")
+        );
+
+        // Once that other owner's item is gone, the listed id is simply missing and the list waits.
+        b.store.drop_item(item);
+        a.store()
+            .keep_manifest(&listing(user, &key, 5, vec![entry(item)]))
             .await
             .expect("stored");
         assert!(

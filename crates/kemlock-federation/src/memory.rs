@@ -325,6 +325,13 @@ impl MemoryStore {
         self.lock().heads.get(&id).cloned()
     }
 
+    /// Drops an item's head, as an erasure of its owner would.
+    pub fn drop_item(&self, id: ItemId) {
+        let mut st = self.lock();
+        st.heads.remove(&id);
+        st.siblings.remove(&id);
+    }
+
     /// How many items have a head.
     pub fn len(&self) -> usize {
         self.lock().heads.len()
@@ -1309,6 +1316,18 @@ impl crate::extra::MemberStore for MemoryStore {
             revisions.insert(head.id, newest.unwrap_or(head.revision.0));
         }
         Ok(revisions)
+    }
+
+    async fn item_held_elsewhere(
+        &self,
+        vault: Owner,
+        item: ItemId,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .heads
+            .get(&item)
+            .is_some_and(|held| held.owner != vault))
     }
 
     async fn latest_manifest(

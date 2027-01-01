@@ -332,6 +332,16 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(HashMap::new()))
     }
 
+    /// Whether `item` is held here for an owner other than `vault`. Such an id can never be
+    /// taken for `vault`, so a signed list that names it is not waited for.
+    fn item_held_elsewhere(
+        &self,
+        _vault: Owner,
+        _item: ItemId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
     /// The published key bundle of the account `user` held here, which a manifest it signed is
     /// checked under.
     fn signer_bundle(&self, _user: UserId) -> impl Future<Output = R<Option<Vec<u8>>>> + Send {

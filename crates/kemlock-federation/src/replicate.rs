@@ -1511,9 +1511,6 @@ impl<S: FedStore> Replica<S> {
                 Ok(ApplyOutcome::Duplicate) => counts.duplicates += 1,
                 Ok(ApplyOutcome::Refused) | Err(StoreError::Duplicate) => {
                     counts.refused += 1;
-                    // Only what the store itself turned down. The checks before it refuse what a
-                    // peer can make up, and that must not excuse an item from a signed list.
-                    self.notes().refused_items.insert((vault, record.item));
                 }
                 Err(e) => return Err(e.into()),
             }

@@ -1056,6 +1056,22 @@ impl MemberStore for SqlStore {
         }
     }
 
+    async fn item_held_elsewhere(
+        &self,
+        vault: Owner,
+        item: ItemId,
+    ) -> Result<bool, StoreError> {
+        let Some(row) = items::Entity::find_by_id(item.0)
+            .one(self.reader())
+            .await
+            .store()?
+        else {
+            return Ok(false);
+        };
+        let held = items::owner_from(row.owner_type, row.owner_id)?;
+        Ok(held != vault)
+    }
+
     async fn item_revisions(&self, vault: Owner) -> Result<HashMap<ItemId, u64>, StoreError> {
         let (owner_type, owner_id) = owner_parts(vault);
         let heads: Vec<(Uuid, i64)> = items::Entity::find()
