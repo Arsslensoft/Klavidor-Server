@@ -413,7 +413,8 @@ where
             if let Body::Keys { rotate, .. } = &rec.body {
                 unwritable.extend(rotate.iter().filter_map(|commitment| match commitment.key {
                     KeyRef::Collection(id)
-                        if !state.access(&me, &id).is_some_and(|rights| rights.edit) =>
+                        if !state.access(&me, &id).is_some_and(|rights| rights.edit)
+                            && has_editor(&state, &id) =>
                     {
                         Some((CollectionId(Uuid::from_bytes(id)), rec.seq))
                     }
@@ -511,9 +512,10 @@ where
             ));
         }
 
-        // What is under the old version of a replaced key opens no more: only a member who can
-        // write the items again replaces the key of a collection that holds some. The chain lets
-        // any member entitled to a marked key sign its replacement, so this is the server's rule.
+        // What is under the old version of a replaced key opens no more: while someone can write the
+        // items again, only such a member replaces the key of a collection that holds some. The
+        // chain lets any member entitled to a marked key sign its replacement, so this is the
+        // server's rule. With no editor left the others still may, or it would stay paused.
         if !unwritable.is_empty() {
             let with_items = self.with_items(space).await?;
             if let Some((_, seq)) = unwritable
@@ -1080,23 +1082,25 @@ fn matches_pending<'a>(
     }
 }
 
+/// Whether a confirmed member may edit `collection`.
+fn has_editor(state: &sc::State, collection: &sc::Id) -> bool {
+    state
+        .access_map(collection)
+        .iter()
+        .any(|(member, rights)| rights.edit && state.confirmed(member).is_some())
+}
+
 /// The collections that had a member who may edit them in `before` and have none in `after`, and
 /// whose key wasn't marked already.
 fn lost_editors(before: &sc::State, after: &sc::State) -> BTreeSet<CollectionId> {
-    let edited = |state: &sc::State, collection: &sc::Id| {
-        state
-            .access_map(collection)
-            .iter()
-            .any(|(member, rights)| rights.edit && state.confirmed(member).is_some())
-    };
     before
         .collections
         .iter()
         .filter(|(id, info)| {
             !info.marked
                 && after.collections.contains_key(*id)
-                && !edited(after, id)
-                && edited(before, id)
+                && !has_editor(after, id)
+                && has_editor(before, id)
         })
         .map(|(id, _)| CollectionId(Uuid::from_bytes(*id)))
         .collect()

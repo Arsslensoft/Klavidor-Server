@@ -3100,7 +3100,7 @@ Why the less obvious rows:
 - Whoever makes a new key version learns the key, so a `keys` record for a collection is signed only
   by a member entitled to it. A plain member entitled to a marked collection may replace its key, so
   a collection no Owner or Admin can open never stays paused for good. While the collection holds
-  items, the server takes it only from a member with edit (A18).
+  items and someone has edit on it, the server takes it only from a member with edit (A18).
 - A `seal` shares a key only with members the chain already entitles, so a holder can fulfil an
   entitlement but never make one.
 
@@ -3499,10 +3499,11 @@ The server refuses a record unless all of these hold:
 - A17. A `create` or `policies` record turns `requireSso` on only where single sign-on is set up and
   enabled on the server (`409` `sso-not-set-up`), as the policies route of a space without a chain
   does: the policy closes the password to the members.
-- A18. A `keys` record that replaces the key of a collection holding a live item is signed by a
-  member with edit on the collection (`422`, **not allowed**), whether the key is marked or not: what
-  stays under the old version opens no more, and only such a member can write it again. The chain
-  alone lets any member entitled to a marked key replace it.
+- A18. While a confirmed member has edit on a collection that holds a live item, a `keys` record that
+  replaces its key is signed by such a member (`422`, **not allowed**), whether the key is marked or
+  not: what stays under the old version opens no more, and only they can write it again. The chain
+  alone lets any member entitled to a marked key replace it, and with no editor left so does the
+  server.
 - A19. A bundle a `create`, `confirm` or `rekey` carries has a `kx1` key that can be sealed to: a
   trial encapsulation refuses an invalid ML-KEM key and a low-order X25519 half (`422`, **bad
   bundle**). The server asks the same of a bundle when an account registers, enrols or rotates its

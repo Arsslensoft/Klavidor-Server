@@ -1375,6 +1375,57 @@ async fn only_a_member_with_edit_replaces_the_key_of_a_collection_that_holds_ite
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }
 
+#[tokio::test]
+async fn a_marked_key_with_no_editor_left_is_still_replaced() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let lee = rig.person("lee@example.org", 3).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    let id = *collection.as_bytes();
+    // Ana, an Admin, and Lee may only view it.
+    for (who, role) in [(&ana, Role::Admin), (&lee, Role::Member)] {
+        let invite = chain.invite(&sam.person, who.person.id, role);
+        let reply = sam.post(&uri(space), request(&[&invite])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        who.accept(space).await;
+        let confirm = chain.confirm(&sam.person, &who.person);
+        let space_key = chain.seal_space_key(&sam.person, &who.person);
+        let grant = chain.record(
+            &sam.person,
+            Body::Grant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                permission: CollectionPerm::View,
+            },
+        );
+        let key = chain.seal_collection_key(&sam.person, id, &who.person);
+        let reply = sam
+            .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+    made_item(&sam, space, collection).await;
+
+    // Lee's access ends, which marks the key; then Sam, the only editor, gives up theirs.
+    for who in [&lee, &sam] {
+        let ungrant = chain.record(
+            &sam.person,
+            Body::Ungrant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                replace: vec![KeyRef::Collection(id)],
+            },
+        );
+        let reply = sam.post(&uri(space), request(&[&ungrant])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+
+    let keys = chain.rotate_collection(&ana.person, id, 2, &[&ana.person]);
+    let reply = ana.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
 // ---- a key replacement carries its re-written items ----
 
 /// The body of a re-written item, as the key-replacement route takes it.
