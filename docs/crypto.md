@@ -513,7 +513,8 @@ on it is refused, so a session and a password alone can't take a step off):
 | `PUT /kem/v1/account/recovery-kit` | Regenerates: replaces the kit, with `proof`. |
 | `DELETE /kem/v1/account/recovery-kit` | Removes it, with `proof`. |
 
-Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event.
+Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event, and
+mails the account's owner.
 
 ### The trusted-device copy of the root key
 

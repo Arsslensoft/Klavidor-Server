@@ -10,7 +10,7 @@
 //!
 //! The key worker makes the kit, so the pieces never leave the browser and the server keeps only
 //! the non-secret record. The wrap is also the verifier: only the right pieces open it. Making
-//! the first kit takes a fresh proof and mails the owner. Replacing
+//! the first kit takes a fresh proof, and every change of the kit mails the owner. Replacing
 //! or removing the kit takes the same fresh proof turning a second step off does (the code mailed
 //! by `POST /kem/v1/account/two-factor/proof`, an answer of a security key or passkey, or, with mail off, a current code of the authenticator
 //! app or the recovery code), so a stolen session can't swap the kit for one it
@@ -152,6 +152,35 @@ where
     Ok(Json(KitDto::of(&view.kit, view.current)))
 }
 
+/// Mails the account's owner about a change of the kit, so that one they didn't make doesn't go
+/// unnoticed.
+async fn tell_owner<S, P, K>(
+    api: &Api<S, P, K>,
+    authed: &Authed,
+    change: SecurityChange,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    if let Some(user) = api
+        .store
+        .by_id(authed.actor.user)
+        .await
+        .map_err(AppError::from)?
+    {
+        api.background_notices()
+            .send(Notice::SecurityChange(SecurityChangeNotice {
+                to: user.email,
+                at: api.crypto.now(),
+                change,
+            }))
+            .await;
+    }
+    Ok(())
+}
+
 async fn handle_create<S, P, K, R>(
     State(api): State<Api<S, P, K>>,
     Extension(repos): Extension<Arc<Repos<R>>>,
@@ -183,20 +212,7 @@ where
             let use_case = kits(&api, &repos);
             require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
             let kit = use_case.create(authed.actor.user, new).await?;
-            if let Some(user) = api
-                .store
-                .by_id(authed.actor.user)
-                .await
-                .map_err(AppError::from)?
-            {
-                api.background_notices()
-                    .send(Notice::SecurityChange(SecurityChangeNotice {
-                        to: user.email,
-                        at: api.crypto.now(),
-                        change: SecurityChange::RecoveryKitMade,
-                    }))
-                    .await;
-            }
+            tell_owner(&api, &authed, SecurityChange::RecoveryKitMade).await?;
             api.sessions()
                 .record(
                     "account.recovery_kit_created",
@@ -247,6 +263,7 @@ where
             )
             .await?;
             let kit = use_case.regenerate(authed.actor.user, new).await?;
+            tell_owner(&api, &authed, SecurityChange::RecoveryKitReplaced).await?;
             api.sessions()
                 .record(
                     "account.recovery_kit_regenerated",
@@ -287,6 +304,7 @@ where
             )
             .await?;
             kits(&api, &repos).remove(authed.actor.user).await?;
+            tell_owner(&api, &authed, SecurityChange::RecoveryKitRemoved).await?;
             api.sessions()
                 .record(
                     "account.recovery_kit_removed",
