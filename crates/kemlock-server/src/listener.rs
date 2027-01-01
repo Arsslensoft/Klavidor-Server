@@ -558,6 +558,11 @@ pub async fn limit_proxied_client(
             None => return rate_limited(1).into_response(),
         }
     };
+    // An upgrade is not an answer going out: the socket leaves HTTP, and counting it would
+    // refuse the upgrade while the client already holds its share of answers.
+    if request.headers().contains_key(axum::http::header::UPGRADE) {
+        return next.run(request).await;
+    }
     let Some(answer) = clients.admit_answer(key) else {
         return rate_limited(1).into_response();
     };
@@ -1593,14 +1598,16 @@ mod tests {
     }
 
     /// Reads one HTTP/2 frame: length, type, flags, stream and payload.
-    async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, u32, Vec<u8>) {
+    async fn read_h2_frame(
+        stream: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<(u8, u8, u32, Vec<u8>)> {
         let mut head = [0u8; 9];
-        stream.read_exact(&mut head).await.expect("a frame");
+        stream.read_exact(&mut head).await?;
         let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
         let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).await.expect("its payload");
+        stream.read_exact(&mut payload).await?;
         let stream_id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
-        (head[3], head[4], stream_id, payload)
+        Ok((head[3], head[4], stream_id, payload))
     }
 
     async fn write_h2_frame(
@@ -1677,14 +1684,14 @@ mod tests {
                 "/move",
                 axum::routing::get(|| async {
                     Body::new(Paced {
-                        left: 24,
+                        left: 40,
                         wait: None,
                     })
                 }),
             )
             .route(
                 "/stall",
-                axum::routing::get(|| async { vec![7u8; 80 * 1024] }),
+                axum::routing::get(|| async { vec![7u8; 256 * 1024] }),
             );
         let (address, stop, task) = serve_router_for_test(
             ServeLimits {
@@ -1703,15 +1710,29 @@ mod tests {
         sent.extend_from_slice(&h2_get(3, "/move"));
         stream.write_all(&sent).await.expect("write");
 
+        let started = tokio::time::Instant::now();
         let stall = Duration::from_millis(60 * 5);
-        let deadline = tokio::time::Instant::now() + stall + Duration::from_secs(2);
+        // The stall check runs at most half a stall later. Open stream 1 after that, while
+        // stream 3 is still taking pieces: hyper holds the next piece while the window is
+        // shut, so the cancelled body is seen only once the window moves.
+        let open_stall_window = stall + Duration::from_millis(200);
+        let deadline = started + stall + Duration::from_secs(2);
         let mut stalled_let_go = false;
         let mut moved_after = 0usize;
+        let mut stall_window_opened = false;
         while tokio::time::Instant::now() < deadline {
+            if !stall_window_opened && started.elapsed() >= open_stall_window {
+                write_h2_frame(&mut stream, 8, 0, 1, &65_535u32.to_be_bytes()).await;
+                stall_window_opened = true;
+            }
             let read =
                 tokio::time::timeout(Duration::from_millis(200), read_h2_frame(&mut stream)).await;
-            let Ok((kind, flags, id, payload)) = read else {
-                continue;
+            let (kind, flags, id, payload) = match read {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(error)) => {
+                    panic!("the connection ended while another stream was moving: {error}")
+                }
+                Err(_) => continue,
             };
             match kind {
                 4 if flags & 1 == 0 => {
@@ -1723,7 +1744,8 @@ mod tests {
                 3 if id == 1 => stalled_let_go = true,
                 7 => panic!("the connection was cut while another stream was moving"),
                 0 => {
-                    // Keep the connection window open, and stream 3's; leave stream 1 shut.
+                    // Keep the connection window open, and stream 3's. Stream 1 stays shut
+                    // until the stall has passed, then it is opened above.
                     if !payload.is_empty() {
                         let inc = (payload.len() as u32).to_be_bytes();
                         write_h2_frame(&mut stream, 8, 0, 0, &inc).await;
@@ -1752,6 +1774,7 @@ mod tests {
             still.is_err() || matches!(still, Ok(Ok(n)) if n > 0),
             "the connection was cut while another stream was moving"
         );
+        drop(stream);
         finish(stop, task).await;
     }
 
@@ -1826,6 +1849,8 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&got);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        drop(stalled);
+        drop(other);
         finish(stop, task).await;
     }
 
@@ -1917,6 +1942,12 @@ mod tests {
                 .extensions_mut()
                 .insert(ConnectInfo(SocketAddr::new(ip("10.0.0.1"), 40_000)));
             request.extensions_mut().insert(ClientAddr(client));
+            if path == "/upgrade" {
+                request.headers_mut().insert(
+                    axum::http::header::UPGRADE,
+                    axum::http::HeaderValue::from_static("websocket"),
+                );
+            }
             app.clone().oneshot(request)
         };
         let client = ip("198.51.100.7");
