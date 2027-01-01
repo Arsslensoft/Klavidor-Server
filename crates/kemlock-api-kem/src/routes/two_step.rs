@@ -477,6 +477,30 @@ pub(crate) enum Adding {
     SecondStep,
 }
 
+/// When the person behind `authed` signed in, in Unix seconds. For a session that single
+/// sign-on began, the older of the token's `auth_time` and the provider sign-in's time: the
+/// token is as new as this server made it, and a provider that sent no time is the Unix
+/// epoch, which is never fresh. A session with no such row keeps the token's time.
+pub(crate) async fn signed_in_at<S, P, K>(
+    api: &Api<S, P, K>,
+    authed: &Authed,
+) -> Result<i64, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let started = DeviceRepo::sso_session_of(&api.store, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .filter(|session| session.user == authed.actor.user)
+        .map(|session| session.started_at.unix_timestamp());
+    Ok(match started {
+        Some(started) => authed.auth_time.min(started),
+        None => authed.auth_time,
+    })
+}
+
 /// What an account that can prove nothing may add without a proof, since there is none to give:
 /// only its first passkey, and only on a session that is fresh. A second step is refused until
 /// there is a passkey: with nothing the owner can prove it with, a step a stolen session added
@@ -494,13 +518,7 @@ where
     P: Crypto,
     K: TokenSigner + Clone + 'static,
 {
-    let signed_in_at = DeviceRepo::sso_session_of(&api.store, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
-        .filter(|session| session.user == authed.actor.user)
-        .map_or(authed.auth_time, |session| {
-            authed.auth_time.min(session.started_at.unix_timestamp())
-        });
+    let signed_in = signed_in_at(api, authed).await?;
     match adding {
         Adding::SecondStep => Err(Problem::new(
             StatusCode::BAD_REQUEST,
@@ -508,7 +526,7 @@ where
             "Add a passkey first",
         )
         .detail("this account has nothing to prove it with yet: add a passkey first")),
-        Adding::Passkey if api.now() - signed_in_at <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
+        Adding::Passkey if api.now() - signed_in <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
         Adding::Passkey => {
             Err(
                 Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
@@ -654,7 +672,7 @@ where
     if can_prove(api, user, &on).await? {
         return Err(proof_required());
     }
-    if api.now() - authed.auth_time > UNPROVABLE_FRESH_SECS {
+    if api.now() - signed_in_at(api, authed).await? > UNPROVABLE_FRESH_SECS {
         return Err(
             Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
                 .detail("sign in again to do this: this session is not fresh"),

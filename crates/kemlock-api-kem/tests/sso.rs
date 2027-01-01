@@ -818,6 +818,49 @@ async fn an_old_session_with_nothing_to_prove_with_changes_no_sign_in_link() {
 }
 
 #[tokio::test]
+async fn a_provider_time_that_is_old_or_missing_is_not_a_fresh_proof() {
+    for auth_time in [Some(-3600), None] {
+        let sso = sso();
+        let client = sso.device();
+        let mut said = claims("sub-1", "ada@example.org");
+        said.auth_time = auth_time.map(|ago| sso.app.crypto.now().unix_timestamp() + ago);
+        sso.provider.say(said);
+        let session = session_of(&sso.sign_in(&client, "provider-code-1").await);
+        let user = UserId(uuid::Uuid::parse_str(&session.user_id).expect("a UUID"));
+        let now = sso.app.crypto.now();
+        SsoIdentityRepo::insert_identity(
+            &sso.repos,
+            &SsoIdentity {
+                issuer: ISSUER.to_owned(),
+                subject: "sub-other".to_owned(),
+                user,
+                email: "ada@example.org".to_owned(),
+                linked_at: now,
+                last_login_at: now,
+                confirmed: true,
+            },
+        )
+        .await
+        .expect("links");
+        let other = link_id(ISSUER, "sub-other");
+        let refused = delete_as(
+            &client,
+            &session,
+            &format!("/kem/v1/account/sign-in-links/{other}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{auth_time:?}: {:?}",
+            refused.json()
+        );
+        assert_eq!(refused.problem(), "sign-in-again", "{auth_time:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_removed_link_is_not_made_again_until_the_owner_allows_it() {
     let mailbox = Mailbox::default();
     let sso = sso_on(App::mailing(true, Arc::new(mailbox.clone())));
