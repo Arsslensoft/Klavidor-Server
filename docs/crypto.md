@@ -1071,6 +1071,13 @@ nudging the devices. In the grant, `ownerTold` says whether a warning was delive
 when access can really open. The wait is enforced by the server: it is a rule about when the box is
 handed over, not something the box itself holds.
 
+**The box says nothing of who made it.** Anyone who has the contact's public bundle can seal 64
+bytes to it under this context, the server too. So a server can hand a contact a key of its own with
+items made under it, and the contact can't tell them from the grantor's: it learns nothing of the
+real vault that way, but it can show false content, such as other payment details. The web vault
+says so above what it shows. Closing this takes a box the grantor signs, which is a change of the
+format for every client.
+
 ### Device-approval phrase
 
 A new device shows five words, and the person types all five into the device approving it, so a

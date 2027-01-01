@@ -668,6 +668,7 @@
   "emergency.view.close": "Close",
   "emergency.view.inTrash": "In the Trash",
   "emergency.view.trashedItem": "They had moved this item to the Trash.",
+  "emergency.view.unsigned": "This browser can't check that the server hands over what they really kept. Check anything important before you act on it, above all where to send money.",
   "security.rotate.title": "Replace your vault key",
   "security.rotate.hint": "Makes a new vault key, so an old Recovery Kit, device copy or emergency contact's key opens nothing new. Do this if somebody may have a copy of your vault.",
   "security.rotate.start": "Replace vault key",

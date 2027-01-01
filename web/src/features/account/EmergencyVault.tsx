@@ -125,6 +125,10 @@ export function EmergencyVault({ grant, api, crypto, onClose }: EmergencyVaultPr
         {open ? <Button onPress={() => setOpenId(null)}>{t('emergency.view.back')}</Button> : null}
         <Button onPress={onClose}>{t('emergency.view.close')}</Button>
       </div>
+      {/* Nothing of theirs signs what the server hands over, so it is said on every page of it. */}
+      <Notice tone="warn">
+        <p>{t('emergency.view.unsigned')}</p>
+      </Notice>
       {vault === 'loading' ? (
         <p className="empty" role="status">
           {t('emergency.view.loading')}

@@ -91,6 +91,14 @@ describe('the grantor’s vault', () => {
     expect(screen.getByText('They had moved this item to the Trash.')).toBeInTheDocument();
   });
 
+  it('says the server’s word is all there is for what it shows', async () => {
+    const worker = fakeWorker();
+    const api = { items: vi.fn(async () => ({ items: [login], next: null })), file: vi.fn() };
+    renderWithIntl(<EmergencyVault grant={GRANT} api={api} crypto={worker.crypto} onClose={vi.fn()} />);
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Open Bank' }));
+    expect(screen.getByText(/can't check that the server hands over what they really kept/)).toBeInTheDocument();
+  });
+
   it('shows an item read-only and keeps its password hidden', async () => {
     const worker = fakeWorker();
     const api = { items: vi.fn(async () => ({ items: [login], next: null })), file: vi.fn() };
