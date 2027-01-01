@@ -13,7 +13,7 @@ type Name = (typeof NAMES)[number];
 
 /** The key the value was stored under in the clear, which also names it to the code that reads it. */
 const plainKey = (name: Name, account: string) => `kemlock.reports.${name}.${account}`;
-const sealedKey = (name: Name, account: string) => `kemlock.reports.sealed.${name}.${account}`;
+const sealedKey = (name: Name, account: string) => `klavidor.reports.sealed.${name}.${account}`;
 const labelOf = (name: Name, account: string) => `reports/${name}/${account}`;
 
 export type BrowserStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;

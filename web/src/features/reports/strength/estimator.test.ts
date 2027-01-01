@@ -81,7 +81,8 @@ describe('a password with every substitution', () => {
   const all = '4@8({[<3691!|70$5+%2';
 
   it('lists each l33t match once', () => {
-    const matches = l33tMatch('p4$$w0rd'.repeat(3), [['passwords', buildRankedDictionary(['password', 'pass', 'word'])]]);
+    // The 1 and the 7 can be read several ways, each of which finds the same words.
+    const matches = l33tMatch('p4$$w0rd17'.repeat(3), [['passwords', buildRankedDictionary(['password', 'pass', 'word'])]]);
     const keys = matches.map((match) => JSON.stringify([match.i, match.j, match.matchedWord, match.sub]));
     expect(new Set(keys).size).toBe(keys.length);
     expect(matches.some((match) => match.matchedWord === 'password')).toBe(true);

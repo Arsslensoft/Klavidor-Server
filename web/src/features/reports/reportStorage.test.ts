@@ -54,7 +54,7 @@ describe('what the Security page keeps here', () => {
     });
     const seal = fakeSeal();
     await sealReportStorage('u1', seal, storage);
-    expect([...storage.map.keys()].sort()).toEqual(['kemlock.reports.sealed.dismissals.u1', 'kemlock.reports.sealed.hits.u1']);
+    expect([...storage.map.keys()].sort()).toEqual(['klavidor.reports.sealed.dismissals.u1', 'klavidor.reports.sealed.hits.u1']);
     const open = await openReportStorage('u1', seal, storage);
     expect(readHitIds('u1', open)).toEqual(['compromisedSite:item-b@2022-01-01']);
     expect(readLocalDismissals('u1', open).get('item-a')).toEqual({ weak: { at: 2, context: '' } });
