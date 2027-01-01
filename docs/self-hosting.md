@@ -920,6 +920,8 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
 the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
 or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
+When that number is reached, announcements older than an hour that are still waiting are dropped
+first.
 A file takes one upload at a time and an account runs at most 8; an upload that sends nothing for two
 minutes, or meets the free-space floor, is broken off. The server holds at most 8 batch bodies at
 once, and 2 of one account; a further one waits a moment and is then asked to try again.

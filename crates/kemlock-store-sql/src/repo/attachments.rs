@@ -19,7 +19,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 /// Refuses (`NotFound`) a file for an account or a space that was erased while the announcement
 /// waited, as item writes are refused: the row would stay behind, where no erasure looks again. An
@@ -82,14 +82,43 @@ fn of_owner(owner: Owner) -> Select<attachments::Entity> {
         .filter(attachments::Column::OwnerId.eq(id))
 }
 
+/// Drops the owner's pending rows older than an hour. An upload that is running is younger than
+/// that: a body that stalls is broken off after two minutes.
+async fn drop_stale_pending(txn: &DatabaseTransaction, owner: Owner) -> Result<(), StoreError> {
+    let before = OffsetDateTime::now_utc() - Duration::hours(1);
+    attachments::Entity::delete_many()
+        .filter(attachments::Column::OwnerType.eq(i16::from(match owner {
+            Owner::User(_) => Owner::TYPE_USER,
+            Owner::Space(_) => Owner::TYPE_SPACE,
+        })))
+        .filter(attachments::Column::OwnerId.eq(match owner {
+            Owner::User(user) => user.0,
+            Owner::Space(space) => space.0,
+        }))
+        .filter(attachments::Column::Status.eq(PENDING))
+        .filter(attachments::Column::CreatedAt.lt(utc(before)))
+        .exec(txn)
+        .await
+        .store()?;
+    Ok(())
+}
+
 /// Whether the owner of `attachment` has as many pending uploads, or its item as many files, as
 /// are taken.
 async fn too_many(txn: &DatabaseTransaction, attachment: &Attachment) -> Result<bool, StoreError> {
-    let pending = of_owner(attachment.owner)
+    let mut pending = of_owner(attachment.owner)
         .filter(attachments::Column::Status.eq(PENDING))
         .count(txn)
         .await
         .store()?;
+    if pending >= MAX_PENDING_UPLOADS {
+        drop_stale_pending(txn, attachment.owner).await?;
+        pending = of_owner(attachment.owner)
+            .filter(attachments::Column::Status.eq(PENDING))
+            .count(txn)
+            .await
+            .store()?;
+    }
     if pending >= MAX_PENDING_UPLOADS {
         return Ok(true);
     }
