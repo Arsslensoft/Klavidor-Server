@@ -232,7 +232,7 @@ where
 async fn put_batch<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Response, Problem>
 where
     S: Store,

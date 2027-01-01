@@ -1828,7 +1828,7 @@ async fn replace_keys<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
     Path(id): Path<String>,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Json<BatchResponse>, Problem>
 where
     S: Store,

@@ -559,6 +559,7 @@ fn doc_put_item() {}
         (status = 403, description = "A space item the caller may not write; nothing was stored", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 423, description = "A space waits for its keys to be replaced; nothing was stored", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "A write was stale, or `already-exists`: another owner holds its id, so give the item a new one; nothing was stored. `itemId` names the write", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many batch bodies are held at once: wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

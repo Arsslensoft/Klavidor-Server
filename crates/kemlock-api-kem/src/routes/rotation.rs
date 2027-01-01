@@ -850,7 +850,7 @@ async fn handle_stage<S, P, K, R>(
     Extension(repos): Extension<Arc<Repos<R>>>,
     authed: Authed,
     view: MaybeView,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Json<StagedDto>, Problem>
 where
     S: Store + KeyCopyRepo,
@@ -975,7 +975,7 @@ async fn handle_install<S, P, K, R>(
     Extension(repos): Extension<Arc<Repos<R>>>,
     authed: Authed,
     view: MaybeView,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Json<RotatedDto>, Problem>
 where
     S: Store + KeyCopyRepo,

@@ -921,7 +921,8 @@ An item counts as everything stored for it, its signature too, and 512 bytes for
 the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
 or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
 A file takes one upload at a time and an account runs at most 8; an upload that sends nothing for two
-minutes, or meets the free-space floor, is broken off.
+minutes, or meets the free-space floor, is broken off. The server holds at most 8 batch bodies at
+once, and 2 of one account; a further one waits a moment and is then asked to try again.
 
 The server keeps the last 128 entries of each item's change log. The log of one account may take as
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
