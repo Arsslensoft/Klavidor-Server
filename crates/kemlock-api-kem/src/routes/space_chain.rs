@@ -898,27 +898,31 @@ where
             return Ok(Json(Vec::<WireRecordDto>::new()).into_response());
         };
         let until = head.seq;
+        let held = crate::held::account(caller.actor().user)?;
         let state = (Arc::new(chain), from);
-        return Ok(crate::stream::json_list(
-            "[".to_owned(),
-            "]",
-            state,
-            move |(chain, from)| async move {
-                let records = chain
-                    .batch_after_head(space, from, until)
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
-                let Some(last) = records.last() else {
-                    return Ok(None);
-                };
-                let following = last.seq.saturating_add(1);
-                let elements = records
-                    .iter()
-                    .map(|record| serde_json::to_string(&WireRecordDto::of(record)))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                Ok(Some((elements, (chain, following))))
-            },
+        return Ok(crate::held::hold(
+            crate::stream::json_list(
+                "[".to_owned(),
+                "]",
+                state,
+                move |(chain, from)| async move {
+                    let records = chain
+                        .batch_after_head(space, from, until)
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                    let Some(last) = records.last() else {
+                        return Ok(None);
+                    };
+                    let following = last.seq.saturating_add(1);
+                    let elements = records
+                        .iter()
+                        .map(|record| serde_json::to_string(&WireRecordDto::of(record)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some((elements, (chain, following))))
+                },
+            ),
+            held,
         ));
     };
     let page = chain.page(&caller.actor(), space, from, limit).await?;

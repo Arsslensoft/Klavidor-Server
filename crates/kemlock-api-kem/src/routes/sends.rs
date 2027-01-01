@@ -928,8 +928,9 @@ where
         // Read and written a few at a time: all of an account's Sends at once can be very large.
         let list = sends.list();
         let ids = list.ids(&actor).await.map_err(|e| sends.problem(e))?;
+        let held = crate::held::account(actor.user)?;
         let state = (Arc::new(list), Arc::new(actor), ids, 0);
-        Ok(crate::stream::json_list(
+        Ok(crate::held::hold(crate::stream::json_list(
             "[".to_owned(),
             "]",
             state,
@@ -949,7 +950,9 @@ where
                     .map_err(|e| e.to_string())?;
                 Ok(Some((elements, (list, actor, ids, end))))
             },
-        ))
+        ),
+        held,
+    ))
     }
 
     /// `GET /kem/v1/sends/{id}`.
@@ -1133,6 +1136,7 @@ where
         let proof = proof_of(&body)?;
         sends.count_try(&access_id, &proof, ip).await?;
         sends.refuse_if_limited_elsewhere(view, &access_id).await?;
+        let held = crate::held::file()?;
         let downloaded = sends
             .access()
             .download(&access_id, proof.as_deref())
@@ -1157,7 +1161,7 @@ where
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
-        Ok(response)
+        Ok(crate::held::hold(response, held))
     }
 }
 

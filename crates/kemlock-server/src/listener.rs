@@ -15,6 +15,8 @@
 //!   trusted proxies exempt, because behind a proxy every connection comes from the proxy; for
 //!   those, the same number caps the requests with a body that one forwarded client has unanswered
 //!   ([`limit_proxied_client`]);
+//! - a cap on the answers one client address has unread, so HTTP/2 streams with a shut window
+//!   cannot pin memory or open files without bound; further ones are answered 429;
 //! - a cap on all connections (4096 by default, and at most three quarters of the open-file limit);
 //! - for HTTP/2, which has no header-read timeout in hyper, pings that drop a dead peer, a bound on
 //!   the streams and header size of one connection, and a graceful end after it has had no request
@@ -79,6 +81,8 @@ pub struct ServeLimits {
     pub max_connections: usize,
     /// How many connections one address holds at once; 0 for no limit.
     pub max_connections_per_ip: usize,
+    /// How many answers one address may have unread at once; 0 for no limit.
+    pub max_answers_per_ip: usize,
     /// Addresses (or blocks of them) the per-address limit doesn't apply to: the trusted proxies.
     pub exempt: Vec<Proxy>,
 }
@@ -118,6 +122,13 @@ impl ServeLimits {
             write_timeout: WRITE_TIMEOUT,
             max_connections: within_file_limit(config.max_connections, open_file_limit()),
             max_connections_per_ip: config.max_connections_per_ip,
+            max_answers_per_ip: if config.max_connections_per_ip == 0 {
+                0
+            } else {
+                config
+                    .max_connections_per_ip
+                    .max(H2_MAX_CONCURRENT_STREAMS as usize)
+            },
             exempt: config.trusted_proxies.clone(),
         }
     }
@@ -268,6 +279,96 @@ impl Drop for Permit {
             state.total = state.total.saturating_sub(1);
         }
         self.tracker.freed.notify_one();
+    }
+}
+
+/// The answers one client address has not yet taken. HTTP/2 lets one connection hold a hundred
+/// streams, so the connection cap alone does not bound unread answers.
+#[derive(Debug)]
+struct Answers {
+    max: usize,
+    exempt: Vec<Proxy>,
+    open: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl Answers {
+    fn new(limits: &ServeLimits) -> Arc<Self> {
+        Arc::new(Answers {
+            max: limits.max_answers_per_ip,
+            exempt: limits.exempt.clone(),
+            open: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<AnswerPermit> {
+        if self.max == 0 || self.exempt.iter().any(|proxy| proxy.contains(peer)) {
+            return Some(AnswerPermit {
+                answers: None,
+                key: address_key(peer),
+            });
+        }
+        let key = address_key(peer);
+        let mut open = self.lock();
+        let count = open.entry(key).or_insert(0);
+        if *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        drop(open);
+        Some(AnswerPermit {
+            answers: Some(Arc::clone(self)),
+            key,
+        })
+    }
+}
+
+struct AnswerPermit {
+    answers: Option<Arc<Answers>>,
+    key: IpAddr,
+}
+
+impl Drop for AnswerPermit {
+    fn drop(&mut self) {
+        let Some(answers) = &self.answers else {
+            return;
+        };
+        let mut open = answers.lock();
+        if let Some(count) = open.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Holds `permit` until the body is handed over or dropped.
+struct HeldAnswer {
+    inner: Body,
+    _permit: AnswerPermit,
+}
+
+impl HttpBody for HeldAnswer {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -479,6 +580,7 @@ pub async fn serve(
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let tracker = Tracker::new(&limits);
+    let answers = Answers::new(&limits);
     let timeouts = Timeouts {
         first_request: limits.first_request_timeout,
         header_read: limits.header_read_timeout,
@@ -505,6 +607,7 @@ pub async fn serve(
                                 router.clone(),
                                 timeouts,
                                 stopping.clone(),
+                                Arc::clone(&answers),
                             ));
                         }
                         None => {
@@ -800,7 +903,7 @@ const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How many requests one HTTP/2 connection may have open at once, and how large its request
-/// headers may be.
+/// headers may be. Defined here so [`ServeLimits::from_config`] can use the stream cap.
 const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
 const H2_MAX_HEADER_LIST_SIZE: u32 = 32 * 1024;
 
@@ -815,6 +918,7 @@ async fn serve_connection(
     router: Router,
     timeouts: Timeouts,
     mut stopping: tokio::sync::watch::Receiver<bool>,
+    answers: Arc<Answers>,
 ) {
     let started = Arc::new(AtomicBool::new(false));
     let activity = Arc::new(Activity::new());
@@ -826,6 +930,7 @@ async fn serve_connection(
         let started = Arc::clone(&started);
         let activity = Arc::clone(&activity);
         let ip_releaser = ip_releaser.clone();
+        let answers = Arc::clone(&answers);
         move |mut request: axum::http::Request<hyper::body::Incoming>| {
             started.store(true, Ordering::Relaxed);
             // What `into_make_service_with_connect_info` adds, for the handlers that name the peer.
@@ -838,14 +943,28 @@ async fn serve_connection(
             }
             let router = router.clone();
             let activity = Arc::clone(&activity);
+            let answers = Arc::clone(&answers);
             async move {
                 // Held for the whole request, its answer's body included, and dropped with it if
                 // the client resets the stream and hyper drops this future or the body.
                 let in_flight = activity.enter();
-                router
-                    .oneshot(request)
-                    .await
-                    .map(|response| response.map(|body| activity.watch(body, in_flight)))
+                let Some(permit) = answers.admit(peer.ip()) else {
+                    return Ok(rate_limited(1).into_response());
+                };
+                router.oneshot(request).await.map(|response| {
+                    response.map(|body| {
+                        let body = activity.watch(body, in_flight);
+                        if body.is_end_stream() {
+                            drop(permit);
+                            body
+                        } else {
+                            Body::new(HeldAnswer {
+                                inner: body,
+                                _permit: permit,
+                            })
+                        }
+                    })
+                })
             }
         }
     });
@@ -1010,6 +1129,7 @@ mod tests {
             write_timeout: Duration::from_secs(60),
             max_connections: 0,
             max_connections_per_ip: 0,
+            max_answers_per_ip: 0,
             exempt: Vec::new(),
         }
     }
@@ -1464,6 +1584,80 @@ mod tests {
         finish(stop, task).await;
     }
 
+    async fn connect_from(local: &str, server: SocketAddr) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind(format!("{local}:0").parse().expect("an address"))
+            .expect("bind");
+        socket.connect(server).await.expect("connect")
+    }
+
+    /// Many unread HTTP/2 answers from one address are refused past the cap; another address
+    /// still gets its file.
+    #[tokio::test]
+    async fn unread_http2_answers_past_the_cap_are_refused_and_another_address_is_served() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let router = Router::new().route(
+            "/file",
+            axum::routing::get(move || {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    vec![7u8; 1024]
+                }
+            }),
+        );
+        let (address, stop, task) = serve_router_for_test(
+            ServeLimits {
+                max_answers_per_ip: 2,
+                ..limits()
+            },
+            router,
+            "0.0.0.0:0",
+        )
+        .await;
+        let server = SocketAddr::from(([127, 0, 0, 1], address.port()));
+        let mut stalled = connect_from("127.0.0.1", server).await;
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS: an initial window of nothing.
+        sent.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+        for id in [1_u32, 3, 5, 7, 9] {
+            sent.extend_from_slice(&h2_get(id, "/file"));
+        }
+        stalled.write_all(&sent).await.expect("write");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            hits.load(Ordering::Relaxed) <= 2,
+            "unread answers ran past the cap: {}",
+            hits.load(Ordering::Relaxed)
+        );
+        // The other address is answered even while the first holds its unread streams.
+        let mut other = connect_from("127.0.0.2", server).await;
+        other
+            .write_all(b"GET /file HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), other.read(&mut chunk))
+                .await
+                .expect("the other address waited")
+                .expect("read");
+            if read == 0 {
+                break;
+            }
+            got.extend_from_slice(&chunk[..read]);
+            if got.windows(12).any(|w| w == b"HTTP/1.1 200") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        finish(stop, task).await;
+    }
+
     #[tokio::test]
     async fn a_watched_answer_arrives_whole_and_is_in_flight_until_then() {
         let activity = Arc::new(Activity::new());
@@ -1529,6 +1723,7 @@ mod tests {
             write_timeout: Duration::from_secs(1),
             max_connections: 2,
             max_connections_per_ip: 1,
+            max_answers_per_ip: 0,
             exempt: Vec::new(),
         });
         let ip: IpAddr = "198.51.100.10".parse().expect("ip");

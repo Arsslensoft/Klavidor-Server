@@ -786,7 +786,10 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   answer within 20, is held to 100 streams and 32 KiB of request headers, and is ended gracefully
   once it has had no request in flight for 125 seconds. An answer that has had nothing taken from
   it for 5 minutes is let go of; the connection is dropped only when no other request on it is
-  making progress.
+  making progress. One client address may have only so many answers unread at once (at least 100,
+  or `KEMLOCK_MAX_CONNECTIONS_PER_IP` if that is higher); further ones are answered 429. A
+  signed-in account may have 16 file, Send-list or chain answers unread, and downloads hold at
+  most an eighth of the open-file limit in local files; past that the server answers 429 or 503.
 - IPv6. Klavidor listens dual-stack on `[::]` by default. Rate limits count an IPv6 client by its
   /56 (the failed-password limit per account counts by /64), so a host that rotates through the
   /64s of its site shares one count.
