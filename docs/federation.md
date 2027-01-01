@@ -385,7 +385,9 @@ record checks, before it applies it:
    for a `space:` owner the collection (field 16), which the writer must be allowed to edit: a
    confirmed member with edit on it, or one taken out since who held edit on it through the grants that
    stay with their row and whose record is dated (by its origin's HLC) no later than when they were
-   taken out plus 300 seconds, as the receiver's copy of the space says; a collection it doesn't
+   taken out plus 300 seconds, as the receiver's copy of the space says (that date is the origin's own
+   word, so such a change is also refused when its number is higher than the newest change held from
+   the origin and it is dated more than 300 seconds before that one); a collection it doesn't
    know yet is left out for now. A signed record that would become the newest version of an item and
    name another collection than the one the receiver has it in also needs its writer to be able to
    edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So

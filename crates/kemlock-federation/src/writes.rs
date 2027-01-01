@@ -167,7 +167,19 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
             .writer_may_edit(record.owner, write.writer, collection, made_secs)
             .await?
         {
-            Some(true) => {}
+            // The date that lets a member who has left write is the origin's own word.
+            Some(true) => {
+                if !store
+                    .member_ids(record.owner)
+                    .await?
+                    .contains(&write.writer)
+                    && backdated(store, record).await?
+                {
+                    return Ok(Verdict::Refuse(
+                        "a change of a removed member that its origin dated before its own earlier change",
+                    ));
+                }
+            }
             Some(false) => {
                 return Ok(Verdict::Refuse(
                     "a change into a collection its writer may not edit",
@@ -205,15 +217,7 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
                 "a change signed with keys the account had replaced by then",
             ));
         }
-        if let Some((seq, hlc)) = store.newest_change_of(record.change.origin).await?
-            && record.change.seq > seq
-            && record
-                .change
-                .hlc
-                .millis()
-                .saturating_add(RETIRED_KEY_SLACK_SECS * 1000)
-                < hlc.millis()
-        {
+        if backdated(store, record).await? {
             return Ok(Verdict::Refuse(
                 "a change signed with replaced keys that its origin dated before its own earlier change",
             ));
@@ -230,6 +234,21 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
             Err(_) => Verdict::Refuse("a change whose writer signature does not verify"),
         },
     )
+}
+
+/// Whether `record`'s date contradicts its origin: a later sequence number than a change this
+/// server holds from it, and an earlier time. An origin's own changes are never so.
+async fn backdated<S: ReplicaStore>(store: &S, record: &ChangeRecord) -> Result<bool> {
+    let newest = store.newest_change_of(record.change.origin).await?;
+    Ok(newest.is_some_and(|(seq, hlc)| {
+        record.change.seq > seq
+            && record
+                .change
+                .hlc
+                .millis()
+                .saturating_add(RETIRED_KEY_SLACK_SECS * 1000)
+                < hlc.millis()
+    }))
 }
 
 #[cfg(test)]
@@ -649,6 +668,38 @@ mod tests {
         assert!(verdict_is_refusal(
             judge(&held(1_699_000_000), &record).await
         ));
+    }
+
+    #[tokio::test]
+    async fn a_removed_member_writes_nothing_their_origin_dated_before_its_own_earlier_change() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        store
+            .put(crate::testing::draft(
+                ItemId::random(),
+                Owner::User(writer),
+                None,
+                1,
+                1_800_000_000_000,
+            ))
+            .expect("an earlier change");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = store.server_id();
+        // A change numbered before the one held can be older than it.
+        record.change.seq = 1;
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
+        // One numbered after it can't.
+        record.change.seq = 2;
+        assert!(matches!(
+            judge(&store, &record).await,
+            Ok(Verdict::Refuse(_))
+        ));
+        // A member who is still in the space is not held to it.
+        store.set_members(space, vec![writer]);
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
     }
 
     #[tokio::test]
