@@ -42,6 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use kemlock_app::admin::Live;
 use kemlock_app::files::{BlobStore, BodyError, BodySource};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::sends::{
@@ -56,8 +57,9 @@ use kemlock_domain::sends::{
 use kemlock_domain::UserId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use time::OffsetDateTime;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -457,13 +459,23 @@ fn proof_of(body: &Body) -> Result<Option<Vec<u8>>, Problem> {
         .transpose()
 }
 
-/// The request body as the use case reads it: chunk by chunk, never whole.
-struct RequestBody(BodyDataStream);
+/// The request body as the use case reads it: chunk by chunk, never whole. It stops when the disk
+/// goes under its floor while the body is still arriving.
+struct RequestBody {
+    stream: BodyDataStream,
+    live: Live,
+    /// Set when the floor stopped it.
+    out_of_room: bool,
+}
 
 impl BodySource for RequestBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+        if self.live.storage_low() {
+            self.out_of_room = true;
+            return Err(BodyError);
+        }
         loop {
-            match self.0.next().await {
+            match self.stream.next().await {
                 Some(Ok(chunk)) if chunk.is_empty() => {}
                 Some(Ok(chunk)) => return Ok(Some(chunk)),
                 Some(Err(_)) => return Err(BodyError),
@@ -474,6 +486,52 @@ impl BodySource for RequestBody {
 }
 
 // ---- state ----
+
+/// Uploads of file Sends one account may have under way at once.
+const UPLOADS_PER_ACCOUNT: usize = 4;
+
+/// The uploads under way on this server process: one for a Send and a few for an account. Each
+/// writes a copy of its own as it arrives, and the quotas count a file once.
+#[derive(Debug, Default)]
+struct Uploads(Mutex<HashSet<(UserId, SendId)>>);
+
+/// One upload's place among them, free again when dropped.
+struct Upload<'a> {
+    uploads: &'a Uploads,
+    key: (UserId, SendId),
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        self.uploads.lock().remove(&self.key);
+    }
+}
+
+impl Uploads {
+    fn lock(&self) -> MutexGuard<'_, HashSet<(UserId, SendId)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keyed by the account too, so nobody else's request takes the owner's place.
+    fn claim(&self, user: UserId, id: SendId) -> Result<Upload<'_>, Problem> {
+        let mut under_way = self.lock();
+        if under_way.contains(&(user, id)) {
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                "upload-in-progress",
+                "This file is being uploaded already",
+            ));
+        }
+        if under_way.iter().filter(|(owner, _)| *owner == user).count() >= UPLOADS_PER_ACCOUNT {
+            return Err(rate_limited(30));
+        }
+        under_way.insert((user, id));
+        Ok(Upload {
+            uploads: self,
+            key: (user, id),
+        })
+    }
+}
 
 struct SendsInner<S, P, K, R, B, Q> {
     api: Api<S, P, K>,
@@ -489,6 +547,8 @@ struct SendsInner<S, P, K, R, B, Q> {
     send_ceiling: Limiter,
     /// Password proofs per client address: 30 a minute, then doubling delays, whatever the ids.
     source_limit: Limiter,
+    /// File uploads under way.
+    uploads: Uploads,
 }
 
 /// The state of the Send routes: the API's own state, the Send repository, blob storage, the
@@ -527,6 +587,7 @@ impl<S, P, K, R, B, Q> SendsApi<S, P, K, R, B, Q> {
             password_limit: Limiter::new(PASSWORD_TRIES_PER_MINUTE, 60),
             send_ceiling: Limiter::new(PASSWORD_TRIES_PER_SEND_PER_MINUTE, 60),
             source_limit: Limiter::new(PROOFS_PER_ADDRESS_PER_MINUTE, 60),
+            uploads: Uploads::default(),
         }))
     }
 }
@@ -1101,12 +1162,20 @@ where
             .await?;
         let length = content_length(&headers)?;
         crate::limits::server_has_room(&sends.0.api.live)?;
-        let mut source = RequestBody(body.into_data_stream());
-        let send = sends
+        let _place = sends.0.uploads.claim(authed.actor.user, id)?;
+        let mut source = RequestBody {
+            stream: body.into_data_stream(),
+            live: sends.0.api.live.clone(),
+            out_of_room: false,
+        };
+        let stored = sends
             .upload()
             .execute(&authed.actor, id, length, &mut source)
-            .await
-            .map_err(|e| sends.problem(e))?;
+            .await;
+        if stored.is_err() && source.out_of_room {
+            crate::limits::server_has_room(&sends.0.api.live)?;
+        }
+        let send = stored.map_err(|e| sends.problem(e))?;
         Ok(Json(SendDto::of(&send)))
     }
 
@@ -1319,7 +1388,9 @@ fn doc_delete() {}
     responses(
         (status = 200, description = "Stored; the Send is open", body = SendDto),
         (status = 400, description = "The body isn't the size announced", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Uploaded already", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`already-uploaded`, or `upload-in-progress`: another request is sending this file", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "The account has as many uploads under way as the server takes", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "`server-storage-low`, also when the disk filled while the body arrived", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 411, description = "No Content-Length", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 415, description = "Not a KMA1 file", body = ProblemDoc, content_type = "application/problem+json"),
     )
@@ -1406,6 +1477,37 @@ mod tests {
             content_length(&chunked).expect_err("refused").status,
             StatusCode::LENGTH_REQUIRED
         );
+    }
+
+    #[test]
+    fn one_upload_of_a_send_at_a_time_and_a_few_for_an_account() {
+        let uploads = Uploads::default();
+        let (user, id) = (UserId::random(), SendId::random());
+        let first = uploads.claim(user, id).expect("the first");
+        assert!(uploads.claim(user, id).is_err());
+        // Another account's request doesn't take the owner's place.
+        let other = uploads
+            .claim(UserId::random(), id)
+            .expect("another account");
+        let more: Vec<_> = (1..UPLOADS_PER_ACCOUNT)
+            .map(|_| uploads.claim(user, SendId::random()).expect("a few"))
+            .collect();
+        assert!(uploads.claim(user, SendId::random()).is_err());
+        drop((first, other, more));
+        assert!(uploads.claim(user, id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_body_stops_once_the_disk_is_under_its_floor() {
+        let live = Live::new(true);
+        let mut body = RequestBody {
+            stream: HttpBody::from("some bytes").into_data_stream(),
+            live: live.clone(),
+            out_of_room: false,
+        };
+        live.set_storage_low(true);
+        assert!(body.next_chunk().await.is_err());
+        assert!(body.out_of_room);
     }
 
     #[test]
