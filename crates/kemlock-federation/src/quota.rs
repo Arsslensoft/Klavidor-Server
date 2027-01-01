@@ -170,7 +170,7 @@ struct Work {
 
 /// How many questions that add up every item of one vault a peer may ask in a window: two a
 /// second. A visit asks at most four, and visits come no closer than the job's five seconds.
-pub const POLLS_PER_WINDOW: u32 = 2 * WINDOW_SECS as u32;
+pub const POLLS_PER_WINDOW: u32 = 7_200;
 
 /// The work each peer asked for, by peer and (for scans and polls) vault.
 #[derive(Debug, Default)]
