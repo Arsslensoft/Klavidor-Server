@@ -917,6 +917,8 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
 the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
 or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
+A file takes one upload at a time and an account runs at most 8; an upload that sends nothing for two
+minutes, or meets the free-space floor, is broken off.
 
 The server keeps the last 128 entries of each item's change log. The log of one account may take as
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written

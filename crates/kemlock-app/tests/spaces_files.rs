@@ -7,7 +7,9 @@ mod space_fakes;
 use fakes::{FakeEnv, FakeStore, actor};
 use file_fakes::{FakeAttachments, FakeBlobs, VecBody, kma1_bytes};
 use kemlock_app::Actor;
-use kemlock_app::files::{DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes};
+use kemlock_app::files::{
+    DeleteFile, Download, FileError, FilesConfig, StartUpload, UploadBytes, UploadSlots,
+};
 use kemlock_app::quota::{QuotaRefusal, StorageLimits};
 use kemlock_domain::spaces::{CollectionPermission, SpaceRole};
 use kemlock_domain::{Attachment, ItemId, Owner, SpaceId, UserId};
@@ -85,6 +87,7 @@ impl Ctx {
             events: self.w.world.store.clone(),
             clock: self.w.world.env.clone(),
             config: FilesConfig::default(),
+            slots: UploadSlots::default(),
         }
     }
 

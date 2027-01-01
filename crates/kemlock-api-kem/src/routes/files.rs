@@ -17,7 +17,7 @@
 use crate::dto::rfc3339;
 use crate::extract::{Authed, Body, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
-use crate::problem::Problem;
+use crate::problem::{Problem, rate_limited};
 use crate::routes::emergency::grant_id;
 use crate::state::{Api, Crypto, Store};
 use axum::body::{Body as HttpBody, BodyDataStream, Bytes};
@@ -30,10 +30,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use kemlock_app::admin::Live;
 use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::files::{
     AttachmentRepo, BlobRead, BlobStore, BodyError, BodySource, DeleteFile, Download, FileError,
-    FilesConfig, FinishUpload, StartUpload, UploadBytes, space_files,
+    FilesConfig, FinishUpload, StartUpload, UploadBytes, UploadSlots, space_files,
 };
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::quota::QuotaRefusal;
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -137,6 +139,7 @@ struct FilesInner<S, P, K, B, A, R> {
     blobs: B,
     attachments: A,
     config: FilesConfig,
+    slots: UploadSlots,
 }
 
 /// The state of the file routes: the API's own state, blob storage, the attachment repository
@@ -169,6 +172,7 @@ impl<S, P, K, B, A, R> FilesApi<S, P, K, B, A, R> {
             blobs,
             attachments,
             config,
+            slots: UploadSlots::default(),
         }))
     }
 
@@ -223,6 +227,27 @@ impl BodySource for RequestBody {
                 None => return Ok(None),
             }
         }
+    }
+}
+
+/// How long an upload may send nothing before it is broken off.
+const STALL: Duration = Duration::from_secs(120);
+
+/// An upload's body, broken off when the client stops sending or the server's disk fills while the
+/// bytes come in.
+struct GuardedBody<'a> {
+    body: RequestBody,
+    live: &'a Live,
+}
+
+impl BodySource for GuardedBody<'_> {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+        if self.live.storage_low() {
+            return Err(BodyError);
+        }
+        tokio::time::timeout(STALL, self.body.next_chunk())
+            .await
+            .map_err(|_| BodyError)?
     }
 }
 
@@ -346,6 +371,7 @@ where
             events: self.0.api.store.clone(),
             clock: self.0.api.crypto.clone(),
             config: self.config(),
+            slots: self.0.slots.clone(),
         }
     }
 
@@ -423,6 +449,12 @@ where
                 "already-uploaded",
                 "The file was uploaded already",
             ),
+            FileError::UploadRunning => Problem::new(
+                StatusCode::CONFLICT,
+                "upload-in-progress",
+                "The file is being uploaded already",
+            ),
+            FileError::TooManyUploads => rate_limited(10),
             FileError::Interrupted => Problem::new(
                 StatusCode::BAD_REQUEST,
                 "upload-interrupted",
@@ -505,12 +537,19 @@ where
         let (item, file) = (parse_item(&item)?, parse_file(&file)?);
         let length = content_length(&headers)?;
         crate::limits::server_has_room(&files.0.api.live)?;
-        let mut source = RequestBody(body.into_data_stream());
-        let attachment = files
+        let mut source = GuardedBody {
+            body: RequestBody(body.into_data_stream()),
+            live: &files.0.api.live,
+        };
+        let uploaded = files
             .upload()
             .execute(&authed.actor, item, file, length, &mut source)
-            .await
-            .map_err(|e| files.problem(e))?;
+            .await;
+        // Broken off because the disk filled: said as such.
+        if matches!(uploaded, Err(FileError::Interrupted)) {
+            crate::limits::server_has_room(&files.0.api.live)?;
+        }
+        let attachment = uploaded.map_err(|e| files.problem(e))?;
         Ok(Json(FileDto::of(&attachment)).into_response())
     }
 
@@ -719,10 +758,12 @@ fn doc_start() {}
         (status = 200, description = "Stored", body = FileDto),
         (status = 400, description = "The body isn't the size announced", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "A space item the caller may no longer edit", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Uploaded already", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Uploaded already, or another upload of the file is running", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 411, description = "No Content-Length", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 415, description = "Not a KMA1 file", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 423, description = "The item's space or collection waits for new keys", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many uploads of this account are running", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
