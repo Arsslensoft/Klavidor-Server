@@ -54,6 +54,8 @@ struct Inner {
     usage: Option<kemlock_app::spaces::ChainUsage>,
     /// How often the state of a chain was asked for.
     state_reads: usize,
+    /// The state the last append handed over to be kept.
+    appended: Option<std::sync::Arc<State>>,
     /// The files of a space's items, as a test says: what deleting the space leaves to delete.
     blobs: BTreeMap<SpaceId, Vec<BlobId>>,
 }
@@ -206,6 +208,11 @@ impl<I> FakeSpaces<I> {
     /// How often the state of a chain was asked for.
     pub(crate) fn state_reads(&self) -> usize {
         self.lock().state_reads
+    }
+
+    /// The state the last append handed over to be kept.
+    pub(crate) fn appended_state(&self) -> Option<std::sync::Arc<State>> {
+        self.lock().appended.clone()
     }
 
     /// Says which files `space`'s items hold.
@@ -1125,6 +1132,7 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
         space: SpaceId,
         append: ChainAppend,
     ) -> Result<AppendOutcome, StoreError> {
+        self.lock().appended.clone_from(&append.state);
         // The lock is let go before the item store is awaited.
         let (last, drafts, collections) = {
             let mut g = self.lock();

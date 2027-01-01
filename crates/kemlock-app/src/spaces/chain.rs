@@ -16,7 +16,7 @@ use kemlock_domain::spaces::{
     SpaceRole, SpaceState,
 };
 use kemlock_domain::{ItemDraft, ItemId, SpaceId, UserId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -354,8 +354,7 @@ pub trait SpaceChainRepo: Send + Sync {
                     }
                     if row.at >= since_day {
                         usage.by_member_day = usage.by_member_day.saturating_add(1);
-                        usage.by_member_day_bytes =
-                            usage.by_member_day_bytes.saturating_add(bytes);
+                        usage.by_member_day_bytes = usage.by_member_day_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -566,8 +565,30 @@ pub fn replay_from(
             .apply_stored(&bytes, &row.signed())
             .map_err(|e| StoreError::Backend(format!("a stored record no longer applies: {e}")))?
             .state;
+        drop_replaced_keys(&mut state);
     }
     Ok(Some((head, Arc::new(state))))
+}
+
+/// Drops what `state` holds of key versions that were replaced. A record is judged by the current
+/// version of each key alone and the server asks about no other, so the state it keeps of a space
+/// doesn't grow with every replacement. The records still say it all.
+pub fn drop_replaced_keys(state: &mut State) {
+    let current: BTreeMap<KeyRef, u32> = state
+        .keys()
+        .into_iter()
+        .filter_map(|key| Some((key, state.key_version(&key)?)))
+        .collect();
+    let kept = |key: &KeyRef, version: &u32| current.get(key) == Some(version);
+    state
+        .seals
+        .retain(|(key, version, _), _| kept(key, version));
+    state
+        .commitments
+        .retain(|(key, version, _), _| kept(key, version));
+    state
+        .key_checks
+        .retain(|(key, version), _| kept(key, version));
 }
 
 /// Refuses a change that a chained space takes only as a record.

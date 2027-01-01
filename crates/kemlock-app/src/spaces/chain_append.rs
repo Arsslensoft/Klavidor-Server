@@ -13,7 +13,7 @@
 use super::append_gate::Admission;
 use super::chain::{
     AppendOutcome, ChainAppend, ChainHead, ChainUsage, HomeGate, PendingChange, PendingExternal,
-    SpaceChainRepo, StoredName, StoredRecord, StoredSeal,
+    SpaceChainRepo, StoredName, StoredRecord, StoredSeal, drop_replaced_keys,
 };
 use super::chain_project::{
     Batch, custom_of, id_of, permission_of, policies_of, project, role_of, user_of,
@@ -410,7 +410,8 @@ where
                 let signed = signed.clone();
                 admission
                     .run(move || {
-                        state.apply(&space_bytes, &signed).map(|applied| {
+                        state.apply(&space_bytes, &signed).map(|mut applied| {
+                            drop_replaced_keys(&mut applied.state);
                             let over = over_limits(&state, &applied.state);
                             (applied, over)
                         })

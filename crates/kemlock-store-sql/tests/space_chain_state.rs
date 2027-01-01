@@ -9,7 +9,7 @@ use chain_kit::{Chain, Person, Step};
 use common::memory;
 use kemlock_app::spaces::{
     AppendOutcome, ChainAppend, ChainHead, SpaceChainRepo, SpaceChanges, StoredRecord,
-    chain_confirmed, confirmed_of, replay_state,
+    chain_confirmed, confirmed_of, drop_replaced_keys, replay_state,
 };
 use kemlock_crypto::space_chain::{KeyRef, Record, Role, State};
 use kemlock_domain::{SpaceId, UserId};
@@ -58,6 +58,7 @@ async fn append(
         .apply(&SPACE, &step.record)
         .expect("the record verifies");
     *state = applied.state.clone();
+    drop_replaced_keys(state);
     let record = Record::parse(&step.record.entry).expect("a record");
     let space = SpaceId(Uuid::from_bytes(SPACE));
     let outcome = store
@@ -82,7 +83,7 @@ async fn append(
                 held: Vec::new(),
                 writes: Vec::new(),
                 answers: None,
-                state: keep.then(|| Arc::new(applied.state)),
+                state: keep.then(|| Arc::new(state.clone())),
             },
         )
         .await
