@@ -2088,3 +2088,50 @@ async fn a_write_that_lands_after_a_deletion_leaves_nothing() {
     assert_eq!(store.report_meta(space).await, Ok(None));
     assert_eq!(store.count_requests(space).await, Ok(0));
 }
+
+#[tokio::test]
+async fn a_space_whose_chain_cannot_be_replayed_leaves_the_others_syncing() {
+    use kemlock_app::spaces::sync_owners::owners_of;
+    use kemlock_app::spaces::{ChainAppend, SpaceChainRepo, StoredRecord};
+
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let (broken, _) = make_space(&store, sam.id).await;
+    let (whole, _) = make_space(&store, sam.id).await;
+    let record = StoredRecord {
+        seq: 0,
+        link: [1; 32],
+        epoch: 1,
+        by: sam.id,
+        at: 0,
+        entry: vec![0],
+        signature: vec![0],
+        cosignature: None,
+    };
+    store
+        .chain_append(
+            broken,
+            ChainAppend {
+                expected: None,
+                records: vec![record],
+                seals: Vec::new(),
+                names: Vec::new(),
+                changes: SpaceChanges::new(broken),
+                creating: false,
+                held: Vec::new(),
+                writes: Vec::new(),
+                answers: None,
+                state: None,
+            },
+        )
+        .await
+        .expect("stored, though it is no record");
+
+    assert!(
+        SpaceRepo::chain_confirmed_members(&store, broken)
+            .await
+            .is_err()
+    );
+    let owners = owners_of(&store, sam.id).await.expect("the rest syncs");
+    assert_eq!(owners, vec![Owner::User(sam.id), Owner::Space(whole)]);
+}

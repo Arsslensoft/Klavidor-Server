@@ -148,3 +148,47 @@ async fn an_append_that_kept_nothing_is_replayed_and_still_equals_the_replay() {
         assert_state_is_the_replay(&store, None).await;
     }
 }
+
+#[tokio::test]
+async fn a_replica_keeps_only_records_that_verify() {
+    use kemlock_federation::spaces::SpaceMirror;
+
+    let home = memory().await;
+    let replica = memory().await;
+    let space = SpaceId(Uuid::from_bytes(SPACE));
+    let mut state = State::empty();
+    let mut head = None;
+    for step in steps().iter().take(3) {
+        head = Some(append(&home, &mut state, head, step, true).await);
+    }
+    let wires = home.chain_records_after(space, None).await.expect("wires");
+    assert_eq!(wires.len(), 3);
+
+    let mut forged = wires[0].clone();
+    forged.signature[0] ^= 1;
+    assert!(replica.apply_chain_record(space, &forged).await.is_err());
+    assert_eq!(replica.chain_head(space).await.expect("a head"), None);
+
+    replica
+        .apply_chain_record(space, &wires[0])
+        .await
+        .expect("the first record");
+    // What the wire says must be what the signed entry says.
+    let mut renamed = wires[1].clone();
+    renamed.by = [5; 16];
+    assert!(replica.apply_chain_record(space, &renamed).await.is_err());
+    let mut relinked = wires[1].clone();
+    relinked.link = [5; 32];
+    assert!(replica.apply_chain_record(space, &relinked).await.is_err());
+
+    for wire in &wires[1..] {
+        replica
+            .apply_chain_record(space, wire)
+            .await
+            .expect("a record of the home's");
+    }
+    assert_eq!(
+        replica.chain_state(space).await.expect("a state"),
+        home.chain_state(space).await.expect("a state")
+    );
+}

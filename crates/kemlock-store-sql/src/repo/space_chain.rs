@@ -1014,18 +1014,28 @@ impl SqlStore {
         Ok(out)
     }
 
-    /// Keeps a chain record a replica took from the home, when it is the next in the chain. The
-    /// replica's other tables come from the space home records, so nothing is derived here.
+    /// Keeps a chain record a replica took from the home, when it is the next in the chain and
+    /// verifies on top of the records held: signatures, cosignature, link, rules and authority,
+    /// as the home's own append checks it. What is stored is replayed as verified from then on,
+    /// so nothing else may get in. The replica's other tables come from the space home records,
+    /// so nothing is derived here.
     pub(crate) async fn keep_chain_wire(
         &self,
         space: SpaceId,
         wire: &ChainWire,
     ) -> Result<(), StoreError> {
+        let (next, state) = match self.chain_state(space).await? {
+            Some((head, state)) => (head.seq.saturating_add(1), state),
+            None => (0, Arc::new(State::empty())),
+        };
+        if wire.seq != next {
+            return Ok(());
+        }
+        let applied = verify_wire(space, &state, wire)?;
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
-            let next = head_in(&txn, space).await?.map_or(0, |h| h.seq + 1);
-            if wire.seq != next {
-                return Ok::<(), StoreError>(());
+            if head_in(&txn, space).await?.map_or(0, |h| h.seq + 1) != next {
+                return Ok::<bool, StoreError>(false);
             }
             let seq = to_i64(wire.seq, "seq")?;
             records::Entity::insert(records::ActiveModel {
@@ -1069,10 +1079,19 @@ impl SqlStore {
                 .await
                 .store()?;
             }
-            Ok(())
+            Ok(true)
         }
         .await;
         let kept = finish(txn, outcome, "a failed chain record from the home").await;
+        if matches!(kept, Ok(true)) {
+            let head = ChainHead {
+                seq: wire.seq,
+                link: applied.link,
+                epoch: wire.epoch,
+            };
+            self.chain_states()
+                .put(space, head, Arc::new(applied.state));
+        }
         // A record that sets the space's policies sets what this replica enforces too: derived from
         // the chain, never from a policies record of the home's own that no chain record backs.
         let sets_policies = sc::Record::parse(&wire.entry)
@@ -1080,8 +1099,34 @@ impl SqlStore {
         if kept.is_ok() && sets_policies {
             self.project_policies_of(space).await?;
         }
-        kept
+        kept.map(|_| ())
     }
+}
+
+/// Verifies a wire record as the next one after `state`, and that what the wire says about it is
+/// what the signed entry says.
+fn verify_wire(space: SpaceId, state: &State, wire: &ChainWire) -> Result<sc::Applied, StoreError> {
+    let refused = |why: String| {
+        StoreError::Backend(format!("a chain record from the home was refused: {why}"))
+    };
+    let signed = sc::SignedRecord {
+        entry: wire.entry.clone(),
+        signature: wire.signature.clone(),
+        cosignature: wire.cosignature.clone(),
+    };
+    let applied = state
+        .apply(space.as_bytes(), &signed)
+        .map_err(|e| refused(e.to_string()))?;
+    let record = sc::Record::parse(&wire.entry).map_err(|e| refused(e.to_string()))?;
+    if wire.seq != record.seq
+        || wire.epoch != record.epoch
+        || wire.by != record.by
+        || wire.at != record.at
+        || wire.link != applied.link
+    {
+        return Err(refused("it doesn't say what its entry says".into()));
+    }
+    Ok(applied)
 }
 
 #[cfg(test)]
