@@ -385,18 +385,19 @@ impl UserRepo for SqlStore {
 
     /// The account that holds `email` here: never a space copy, which holds no address.
     async fn by_email(&self, email: &Email) -> Result<Option<User>, StoreError> {
-        let Some(row) = users::Entity::find()
+        let row = users::Entity::find()
             .filter(users::Column::Email.eq(email.as_str()))
             .one(self.reader())
             .await
-            .store()?
-        else {
-            return Ok(None);
-        };
-        if is_space_copy(self.reader(), self.origin(), row.id).await? {
-            return Ok(None);
+            .store()?;
+        // Asked for an address with no account too, under an id nothing has: sign-in answers alike
+        // for both, and one query more for an account would tell them apart by time.
+        let id = row.as_ref().map_or_else(Uuid::nil, |row| row.id);
+        let copy = is_space_copy(self.reader(), self.origin(), id).await?;
+        match row {
+            Some(row) if !copy => row.into_domain(self.columns()).map(Some),
+            _ => Ok(None),
         }
-        row.into_domain(self.columns()).map(Some)
     }
 
     async fn bundle_at(
