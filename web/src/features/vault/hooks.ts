@@ -27,6 +27,7 @@ import { findShownItem, isHiddenKind } from './kinds';
 import { type KindCounts, countByKind } from './listFilters';
 import { vaultFilterStore } from './vaultFilter';
 import { canWriteItem } from './writeAccess';
+import { type ConvertRequest, type Conversion, applyConversion, undoConversion } from './convertSave';
 import { signedOnlyOf } from './signedOnly';
 import { type AdminFieldDef, type CustomFieldDefinitions, NO_DEFINITIONS, createCustomFieldsApi } from '@/api/customFields';
 import { createItemFilesApi } from '@/api/itemFiles';
@@ -727,7 +728,20 @@ export function useVaultActions() {
     onSuccess: publish,
     onError: afterFailure,
   });
-  return { save, saveMany, trash, restore, remove, empty, link, move, readBack };
+  // A change of type and its undo (convertSave.ts): each one batch, where one request can carry it.
+  const convert = useMutation({
+    mutationFn: ({ request, writable }: { request: ConvertRequest; writable: (item: VaultItem) => boolean }) =>
+      applyConversion({ vault: deps, store: vaultStore, refresh: readBack, writable }, request),
+    onSuccess: publish,
+    onError: afterFailure,
+  });
+  const unconvert = useMutation({
+    mutationFn: ({ conversion, writable }: { conversion: Conversion; writable: (item: VaultItem) => boolean }) =>
+      undoConversion({ vault: deps, store: vaultStore, refresh: readBack, writable }, conversion),
+    onSuccess: publish,
+    onError: afterFailure,
+  });
+  return { save, saveMany, trash, restore, remove, empty, link, move, convert, unconvert, readBack };
 }
 
 export const unlistedKey = ['vault-unlisted'] as const;

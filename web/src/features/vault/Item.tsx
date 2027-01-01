@@ -19,6 +19,9 @@ import { canManageCollection } from '@/features/reports/spaceAccess';
 import { useAskChangePassword, useSpaceAccess, useSpaceRequests } from '@/features/reports/useSpaceRequests';
 import '@/styles/item.css';
 import { useBackToList } from './backNav';
+import { ChangeTypeDialog } from './ChangeTypeDialog';
+import { canConvert } from './convert';
+import { useTypeHeld } from './convertRule';
 import { readCustomFields, resolveAdminFields } from './customFields';
 import { CustomFieldRows } from './details/CustomFieldRows';
 import { AttachmentsCard } from './details/FileDetails';
@@ -37,6 +40,7 @@ import { MoveDialog } from './MoveDialog';
 import { passkeySite } from './move';
 import { newSecret } from './safeCode';
 import { ServerHolds } from './ServerHolds';
+import { TypeChanged } from './TypeChanged';
 import { canCopy } from './copyDraft';
 import { hasSecrets } from './secrets';
 import { hostOfUrl, isEditable, isWebUrl, kindLabel, tileLetter, timeAgo, mediumDate } from './kinds';
@@ -75,9 +79,10 @@ export default function Item() {
   const canWrite = useCanWrite();
   const hidesSecrets = useHidesSecrets();
   const exportRule = useExportRule(item ? [item] : []);
+  const typeRule = useTypeHeld(item);
   const adminFields = useAdminFields();
   const { trash, restore, link, save } = useVaultActions();
-  const [dialog, setDialog] = useState<'server' | 'move' | null>(null);
+  const [dialog, setDialog] = useState<'server' | 'move' | 'change' | null>(null);
   const failure = trash.error ?? restore.error ?? save?.error;
   // The change-password request on a login of a space: the editors see a banner while it stands, and a
   // manager (who may ask) can ask when there is none.
@@ -160,6 +165,9 @@ export default function Item() {
       case 'server':
         setDialog('server');
         break;
+      case 'change':
+        setDialog('change');
+        break;
       case 'ask':
         if (!ask.isPending) ask.mutate(item.id);
         break;
@@ -228,12 +236,16 @@ export default function Item() {
               copy:
               !trashed && canCopy(item) && isEditable(item.kind) && !(hidden && hasSecrets(item)) && !exportRule.stays(item),
               ask: login !== undefined && managed && !trashed && request === undefined && !homeOnly,
+              // Another type would show what a space hides from this person, or let a kept safe code out.
+              change: canChange && canConvert(item) && !(hidden && hasSecrets(item)) && !exportRule.stays(item) && !typeRule.held,
               trash: canChange,
             }}
             onAction={onAction}
           />
         </div>
       </div>
+
+      <TypeChanged item={item} />
 
       {trashed ? (
         <Notice tone="warn">
@@ -418,6 +430,7 @@ export default function Item() {
 
       {dialog === 'server' ? <ServerHolds item={item} name={name} onClose={() => setDialog(null)} /> : null}
       {dialog === 'move' ? <MoveDialog item={item} name={name} onClose={() => setDialog(null)} /> : null}
+      {dialog === 'change' ? <ChangeTypeDialog item={item} onClose={() => setDialog(null)} /> : null}
     </>
   );
 }

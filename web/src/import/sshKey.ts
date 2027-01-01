@@ -103,6 +103,31 @@ export async function opensshToPkcs8(body: Uint8Array): Promise<string | undefin
   return undefined;
 }
 
+/** The strings each key type holds before the comment. */
+const BEFORE_COMMENT: Record<string, number> = { 'ssh-ed25519': 2, 'ecdsa-sha2-nistp256': 3, 'ssh-rsa': 6 };
+
+/** The comment of an unencrypted `openssh-key-v1` body; empty when there is none to read. */
+export function opensshComment(body: Uint8Array): string {
+  try {
+    if (new TextDecoder().decode(body.subarray(0, MAGIC.length)) !== MAGIC) return '';
+    const outer = new Reader(body.subarray(MAGIC.length));
+    const cipher = outer.text();
+    outer.string(); // kdf name
+    outer.string(); // kdf options
+    if (cipher !== 'none' || outer.uint32() !== 1) return '';
+    outer.string(); // public key
+    const inner = new Reader(outer.string());
+    inner.uint32();
+    inner.uint32();
+    const count = BEFORE_COMMENT[inner.text()];
+    if (count === undefined) return '';
+    for (let i = 0; i < count; i += 1) inner.string();
+    return inner.text().trim();
+  } catch {
+    return '';
+  }
+}
+
 function der(tag: number, ...parts: Uint8Array[]): Uint8Array {
   const length = parts.reduce((sum, part) => sum + part.length, 0);
   const size = length < 128 ? [length] : length < 256 ? [0x81, length] : [0x82, length >> 8, length & 0xff];

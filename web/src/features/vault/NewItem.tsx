@@ -13,6 +13,7 @@ import { Button, buttonClass } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
 import '@/styles/itemForms.css';
 import { type AttachmentEntry, serverFileIds } from './attachments';
+import { ChangeType } from './ChangeType';
 import { canCopy, copyFields, copySeed } from './copyDraft';
 import { useExportRule } from './exportRule';
 import { KindForm } from './forms';
@@ -45,6 +46,16 @@ const TITLES: Record<KnownKind, MessageId> = {
 };
 
 export default function NewItem() {
+  const { itemId } = useParams({ strict: false }) as { itemId?: string };
+  const search = useSearch({ strict: false }) as { changeOf?: string; to?: string };
+  // Change type has its own page: the form it opens is filled from an item and replaces it.
+  if (itemId === undefined && search.changeOf !== undefined) {
+    return <ChangeType key={`${search.changeOf}-${search.to}`} sourceId={search.changeOf} to={search.to} />;
+  }
+  return <ItemFormPage />;
+}
+
+function ItemFormPage() {
   const t = useT();
   const navigate = useNavigate();
   const router = useRouter();

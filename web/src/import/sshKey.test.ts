@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { fromB64, toB64 } from '@/features/vault/forms/keyMaterial';
-import { readImportedSshKey } from './sshKey';
+import { opensshComment, readImportedSshKey } from './sshKey';
 
 function word(n: number): number[] {
   return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
@@ -47,6 +47,14 @@ describe('readImportedSshKey', () => {
     expect(read?.algorithm).toBe('ed25519');
     expect(fromB64(read?.private ?? '').slice(-32)).toEqual(seed);
     expect(read?.public).toBe(toB64(spki));
+  });
+
+  it('reads the comment a key was made with', async () => {
+    const body = async (cipher?: string) =>
+      fromB64((await ed25519(cipher)).pem.split('\n')[1] ?? '');
+    expect(opensshComment(await body())).toBe('me@host');
+    expect(opensshComment(await body('aes256-ctr'))).toBe('');
+    expect(opensshComment(Uint8Array.of(1, 2, 3))).toBe('');
   });
 
   it('gives nothing for a locked key or for other text', async () => {

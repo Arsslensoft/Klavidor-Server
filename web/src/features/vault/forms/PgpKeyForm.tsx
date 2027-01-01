@@ -16,6 +16,7 @@ import { type ItemData, type VaultItem, itemName } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
 import { pgpHalves, pgpSecretProtected } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 import type { WebPgpKeyType } from './pqCrypto';
 
@@ -67,14 +68,19 @@ export function pgpKeyDefaults(item?: VaultItem): PgpKeyValues {
 
 /**
  * The fields a PGP key form owns; undefined when the pasted armor is not an OpenPGP key. `existing`
- * is the item being edited, whose key stays as it was.
+ * is the item being edited, whose key stays as it was; `base` is what the custom fields the form
+ * opened with are read from, when no item exists yet.
  */
-export function pgpKeyFields(values: PgpKeyValues, existing?: VaultItem): ItemData | undefined {
+export function pgpKeyFields(
+  values: PgpKeyValues,
+  existing?: VaultItem,
+  base: VaultItem | undefined = existing,
+): ItemData | undefined {
   const fields: ItemData = {
     name: values.name,
     ...noteMembers('pgp-key', values.note),
     ...pinMembers('pgp-key', values.pinned),
-    ...extrasFields(values, existing),
+    ...extrasFields(values, base),
   };
   if (existing) return fields;
   if (values.generatedPrivate !== '') {
@@ -105,7 +111,7 @@ export function pgpKeyFields(values: PgpKeyValues, existing?: VaultItem): ItemDa
 export function PgpKeyForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: FormProps<PgpKeyValues>) {
   const t = useT();
   const { control, getValues, handleSubmit, setValue, setError, clearErrors } = useForm<PgpKeyValues>({
-    resolver: zodResolver(editing ? pgpKeyEditSchema : pgpKeySchema),
+    resolver: keepingResolver(zodResolver(editing ? pgpKeyEditSchema : pgpKeySchema), initial),
     defaultValues: initial,
   });
   const [busy, setBusy] = useState(false);

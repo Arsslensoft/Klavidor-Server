@@ -43,6 +43,7 @@ export function FieldsSection<T extends Pick<ExtrasValues, 'fields'>>({
       definitions={env.definitions}
       hideSecrets={env.hideSecrets}
       showProblems={Boolean(fieldState.error)}
+      errors={fieldState.error}
     />
   );
 }

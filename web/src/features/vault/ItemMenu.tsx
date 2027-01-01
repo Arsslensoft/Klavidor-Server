@@ -1,5 +1,5 @@
 // The `⋯` menu of the item page: Websites and rules (logins), Move to a space, Make a copy, What
-// the server holds, then Move to Trash in red. The page says which of them this item and this
+// the server holds, Change type, then Move to Trash in red. The page says which of them this item and this
 // person get: an item in the Trash, one that can't be read or one the person may not change has
 // fewer, down to What the server holds alone. React Aria's menu gives it the keyboard (arrows,
 // typeahead, Escape closing it with focus back on the button) and the menu roles.
@@ -15,7 +15,7 @@ import { Icon, type IconName } from '@/ui/Icon';
 import '@/styles/item.css';
 import { TRASH_DAYS } from './vault';
 
-export type ItemAction = 'websites' | 'move' | 'copy' | 'ask' | 'server' | 'trash';
+export type ItemAction = 'websites' | 'move' | 'copy' | 'ask' | 'server' | 'change' | 'trash';
 
 /** What the menu offers besides What the server holds, which is always there. */
 export interface ItemMenuEntries {
@@ -26,6 +26,8 @@ export interface ItemMenuEntries {
   copy: boolean;
   /** "Ask editors to change the password": a login of a space, for a person who manages it, with no request open. */
   ask?: boolean;
+  /** "Change type": an item this person may change, whose content another type can take. */
+  change?: boolean;
   trash: boolean;
 }
 
@@ -84,6 +86,7 @@ export function ItemMenu({
           {entries.copy ? item('copy', 'copy', t('detail.menu.copy')) : null}
           {entries.ask ? item('ask', 'key', t('reports.ask.menu')) : null}
           {item('server', 'server', t('item.server.title'))}
+          {entries.change ? item('change', 'transfer', t('convert.menu')) : null}
           {entries.trash ? <Separator className="im-sep" /> : null}
           {entries.trash ? (
             <MenuItem

@@ -164,6 +164,8 @@ describe('what a linked item lends', () => {
   it('writes websites, and keeps the rules an item had for the hosts that stay', () => {
     expect(websiteFields('a.example, b.example', {})).toEqual({ websites: ['a.example', 'b.example'] });
     expect(websiteFields('', {})).toEqual({ websites: undefined });
+    const twice = { websites: ['a.example'], uris: [{ uri: 'https://a.example/one' }, { uri: 'https://a.example/two' }] };
+    expect(websiteFields(hostsText(twice), twice)).toEqual(twice);
     const existing = { uris: [{ uri: 'https://a.example', match: 1 }, { uri: '^x$', match: 4 }] };
     expect(websiteFields('a.example, c.example', existing)).toEqual({
       websites: ['a.example', 'c.example'],

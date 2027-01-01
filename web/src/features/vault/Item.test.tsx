@@ -45,6 +45,7 @@ vi.mock('@/features/reports/useSpaceRequests', () => ({
   useAskChangePassword: () => ({ mutate: state.ask, isPending: false, isError: state.askFailed, error: state.askError }),
 }));
 vi.mock('./backNav', () => ({ useBackToList: () => state.backToList }));
+vi.mock('./convertRule', () => ({ useTypeHeld: () => ({ held: false, checking: false }) }));
 vi.mock('./exportRule', () => ({
   useExportRule: () => ({ stays: (item: VaultItem) => item.kind === 'safe-code' && state.stays, checking: false }),
   useSpaceShares: () => !state.stays,

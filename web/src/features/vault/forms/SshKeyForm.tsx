@@ -22,6 +22,7 @@ import {
   readPastedSshKey,
   sshChoiceAlgorithm,
 } from './keyMaterial';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, isPinned } from './parts';
 
 const text = (max: number) => z.string().max(max, 'error.tooLong');
@@ -60,14 +61,22 @@ export function sshKeyDefaults(item?: VaultItem): SshKeyValues {
   };
 }
 
-/** The fields an SSH key form owns. A key that exists changes only its name, notes and extras. */
-export function sshKeyFields(values: SshKeyValues, existing: VaultItem | undefined, material?: SshMaterial): ItemData {
+/**
+ * The fields an SSH key form owns. A key that exists changes only its name, notes and extras. `base`
+ * is what the custom fields the form opened with are read from, when no item exists yet.
+ */
+export function sshKeyFields(
+  values: SshKeyValues,
+  existing: VaultItem | undefined,
+  material?: SshMaterial,
+  base: VaultItem | undefined = existing,
+): ItemData {
   const fields: ItemData = {
     name: values.name,
     ...noteMembers('ssh-key', values.note),
     ...pinMembers('ssh-key', values.pinned),
     ...expiresOnFields(values.expiresOn, existing),
-    ...extrasFields(values, existing),
+    ...extrasFields(values, base),
   };
   if (!material) return fields;
   return {
@@ -88,7 +97,7 @@ type Props = Omit<FormProps<SshKeyValues>, 'onSubmit'> & {
 export function SshKeyForm({ initial, editing, onSubmit, onCancel, pending, error, submitLabel }: Props) {
   const t = useT();
   const { control, handleSubmit, setValue, setError } = useForm<SshKeyValues>({
-    resolver: zodResolver(editing ? sshKeyEditSchema : sshKeySchema),
+    resolver: keepingResolver(zodResolver(editing ? sshKeyEditSchema : sshKeySchema), initial),
     defaultValues: initial,
   });
   const [busy, setBusy] = useState(false);

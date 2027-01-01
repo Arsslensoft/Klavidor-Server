@@ -61,6 +61,22 @@ describe('a form opened from a copy', () => {
   });
 });
 
+describe('a key form filled by a change of type', () => {
+  it('keeps the custom fields it can’t edit, and what else a field holds', async () => {
+    const fields = [
+      { name: 'Same as', kind: 'linked', value: 'username' },
+      { name: 'Port', kind: 'text', value: '22', later: true },
+    ];
+    const body = btoa(String.fromCharCode(0xc5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+    const key = `-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n${body}\n-----END PGP PRIVATE KEY BLOCK-----`;
+    const prefill = item(LOGIN, 'pgp-key', { id: LOGIN, name: 'Mine', fields });
+    const { onSubmit, user } = setup({ kind: 'pgp-key', prefill, paste: { key } });
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect((onSubmit.mock.calls[0]?.[0] as FormResult).fields['fields']).toEqual(fields);
+  });
+});
+
 describe('Save of a form', () => {
   it('waits for a change when an existing item is edited, and goes back to waiting when it is undone', async () => {
     const note = item(LOGIN, 'note', { name: 'Plan', text: 't' });

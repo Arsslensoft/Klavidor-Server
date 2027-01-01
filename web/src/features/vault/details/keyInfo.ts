@@ -116,6 +116,8 @@ const PGP_ALGORITHMS: Record<number, string> = {
 interface Packet {
   tag: number;
   body: Uint8Array;
+  /** Where its header starts. */
+  start: number;
 }
 
 function packets(b: Uint8Array): Packet[] {
@@ -149,10 +151,22 @@ function packets(b: Uint8Array): Packet[] {
       at = i + 1 + size;
     }
     if (at + length > b.length) break;
-    out.push({ tag, body: b.subarray(at, at + length) });
+    out.push({ tag, body: b.subarray(at, at + length), start: i });
     i = at + length;
   }
   return out;
+}
+
+/**
+ * A binary OpenPGP export without the keys after its first (a second primary key starts another one);
+ * undefined when it isn't whole packets to its end, as one cut short is not.
+ */
+export function pgpFirstKey(bytes: Uint8Array): Uint8Array | undefined {
+  const all = packets(bytes);
+  const last = all[all.length - 1];
+  if (!last || last.body.byteOffset - bytes.byteOffset + last.body.length !== bytes.length) return undefined;
+  const second = all.filter((packet) => packet.tag === 5 || packet.tag === 6)[1];
+  return second ? bytes.subarray(0, second.start) : bytes;
 }
 
 /**
@@ -292,6 +306,23 @@ function timeOf(t: Tlv): Date | undefined {
   let year = Number(m[1]);
   if (t.tag === 0x17) year += year >= 50 ? 1900 : 2000;
   return new Date(Date.UTC(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0)));
+}
+
+/** Whether the PEM certificate holds the public key that is `spki` (base64 DER); false if that can't be told. */
+export function certifies(pem: string, spki: string): boolean {
+  try {
+    const block = pemBlocks(pem)[0];
+    const cert = block ? read(fromB64(block.body), 0)?.tlv : undefined;
+    const tbs = cert ? children(cert.value)[0] : undefined;
+    let fields = tbs ? children(tbs.value) : [];
+    if (fields[0]?.tag === 0xa0) fields = fields.slice(1);
+    // serial, signature algorithm, issuer, validity, subject, public key
+    const held = fields[5]?.value;
+    const own = read(fromB64(spki), 0)?.tlv.value;
+    return held !== undefined && own !== undefined && held.length === own.length && held.every((byte, at) => byte === own[at]);
+  } catch {
+    return false;
+  }
 }
 
 export interface CertInfo {

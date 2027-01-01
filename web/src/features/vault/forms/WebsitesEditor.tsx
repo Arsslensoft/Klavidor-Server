@@ -5,6 +5,7 @@ import { useT } from '@/i18n';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { type MatchRule, ruleLabel } from '../websites';
+import { tooLongAt } from './limits';
 import { RULE_CHOICES, type SiteRow, newSiteRow, siteProblem } from './siteRows';
 
 interface Props {
@@ -12,11 +13,14 @@ interface Props {
   onChange: (next: SiteRow[]) => void;
   /** Show what each row needs fixed (after a Save that was refused). */
   showProblems?: boolean;
+  /** What the refused Save said of the list and its rows. */
+  errors?: unknown;
 }
 
-export function WebsitesEditor({ value, onChange, showProblems }: Props) {
+export function WebsitesEditor({ value, onChange, showProblems, errors }: Props) {
   const t = useT();
   const id = useId();
+  const tooMany = tooLongAt(errors) ?? tooLongAt(errors, 'root');
   const change = (key: string, patch: Partial<Pick<SiteRow, 'uri' | 'match'>>) =>
     onChange(value.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   return (
@@ -27,7 +31,7 @@ export function WebsitesEditor({ value, onChange, showProblems }: Props) {
       <div role="group" aria-labelledby={`${id}-h`} className="cf-list">
         {value.map((row, index) => {
           const n = index + 1;
-          const problem = showProblems ? siteProblem(row) : undefined;
+          const problem = showProblems ? (siteProblem(row) ?? tooLongAt(errors, index, 'uri')) : undefined;
           const choices: MatchRule[] = row.match === 'default' ? ['default', ...RULE_CHOICES] : RULE_CHOICES;
           return (
             <div key={row.key} className="field">
@@ -79,6 +83,11 @@ export function WebsitesEditor({ value, onChange, showProblems }: Props) {
             </div>
           );
         })}
+        {tooMany ? (
+          <span className="error" role="alert">
+            {t(tooMany)}
+          </span>
+        ) : null}
         <div>
           <Button size="small" onPress={() => onChange([...value, newSiteRow()])}>
             <Icon name="plus" />

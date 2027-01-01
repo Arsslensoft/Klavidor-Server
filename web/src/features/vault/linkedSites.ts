@@ -65,9 +65,13 @@ export function hostsText(data: ItemData | null | undefined): string {
 /**
  * The `websites` member (and `uris`, when the item has rules) for the hosts typed. A rule the item
  * had for a host that is still listed keeps its match; a rule that fills on no host (a regular
- * expression, Never) stays.
+ * expression, Never) stays. With the text left as the form opened it, the members stay as they are:
+ * the box shows each host once, and two addresses on one host would become one.
  */
 export function websiteFields(text: string, existing: ItemData | null | undefined): ItemData {
+  if (text === hostsText(existing)) {
+    return Object.fromEntries(['urls', 'websites', 'uris'].flatMap((key) => (existing?.[key] === undefined ? [] : [[key, existing[key]]])));
+  }
   const hosts = parseHosts(text);
   if (!Array.isArray(existing?.['uris'])) return { websites: hosts.length > 0 ? hosts : undefined };
   const rules = readWebsites(existing);

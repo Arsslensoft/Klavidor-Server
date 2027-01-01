@@ -22,6 +22,9 @@ merged changes by their commit titles. This file keeps the summary that people r
   quantum computers. It is off (`strong_sign_in`), and can be chosen for new accounts or for everyone. Older
   apps can't sign in to an account that has it. Once an account has moved to it, going back to an older
   release stops new devices of that account from signing in.
+- The web vault can change an item's type: a note that holds recovery codes, a key, a card or a sign-in
+  becomes that item, filled in for you to check. The original goes to the Trash, links move to the new
+  item, and Undo gives the original back. A note with files is kept beside it.
 
 ### Changed
 

@@ -7,6 +7,7 @@ import { itemNote, noteMembers, pinMembers } from '../members';
 import type { ItemData, VaultItem } from '../vault';
 import { ExtrasSections } from './ExtrasSections';
 import { extrasDefaults, extrasFields, extrasShape } from './extras';
+import { keepingResolver } from './limits';
 import { Actions, type FormProps, entryBase, isPinned, orUndefined, str } from './parts';
 
 const short = z.string().trim().max(200, 'error.tooLong');
@@ -135,7 +136,7 @@ export function IdentityForm({
 }: FormProps<IdentityValues>) {
   const t = useT();
   const { control, handleSubmit } = useForm<IdentityValues>({
-    resolver: zodResolver(identitySchema),
+    resolver: keepingResolver(zodResolver(identitySchema), initial),
     defaultValues: initial,
   });
   const title = useWatch({ control, name: 'title' });
