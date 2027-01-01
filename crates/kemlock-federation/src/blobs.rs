@@ -8,8 +8,10 @@
 //!
 //! The server never reads a file: chunks are bytes of a `KMA1` file as stored, and the blob store
 //! checks the header and the length when the file is written, as it does for an upload. Nothing
-//! signs a listing: a row made from a replica's gives way to the home's, one deleted here is not
-//! taken up again, and before a server is asked to delete its copy the two are compared. A chunk of
+//! signs a listing: a row made from a replica's gives way to the home's, including when the
+//! replica hung the true file on another id, one deleted here is not taken up again, and before
+//! a server is asked to delete its copy the two are compared. The old row is dropped only after
+//! the home's file is here. A chunk of
 //! a file is read by opening the blob and skipping to the offset, so a file of N bytes fetched in
 //! 2 MiB chunks reads about N²/4 MiB from the store; that is why the first-use limit is high only
 //! for files nobody fetches in bulk.
@@ -30,6 +32,10 @@ use time::OffsetDateTime;
 pub const ON_DEMAND_THRESHOLD: u64 = 50 * 1024 * 1024;
 /// The most attachment rows one item holds here because a peer lists them.
 const MAX_LISTED_PER_ITEM: u64 = 1_000;
+/// The most rows one item takes from a replica's listing. A client names at most 100 files
+/// on an item, so a replica needs no more than that; the home's listing may still fill the
+/// item up to [`MAX_LISTED_PER_ITEM`].
+const MAX_LISTED_PER_ITEM_FROM_REPLICA: u64 = 100;
 /// The most attachment rows one vault holds here because a peer lists them.
 const MAX_LISTED_PER_VAULT: u64 = 100_000;
 /// The largest file a replica fetches into memory in one go.
@@ -610,12 +616,44 @@ impl<S: FedStore> Replica<S> {
         id: AttachmentId,
     ) -> Result<bool> {
         let home = self.store.get_vault(vault).await?.map(|v| v.home);
-        Ok(home == Some(peer)
-            && self
-                .store
-                .attachment_source(id)
-                .await?
-                .is_some_and(|from| from != peer))
+        Ok(home == Some(peer) && self.listed_by_other(peer, id).await?)
+    }
+
+    /// Whether the row of `id` was made from a listing by a server other than `peer`.
+    async fn listed_by_other(&self, peer: ServerId, id: AttachmentId) -> Result<bool> {
+        Ok(self
+            .store
+            .attachment_source(id)
+            .await?
+            .is_some_and(|from| from != peer))
+    }
+
+    /// The vault's home, when the vault is held here.
+    async fn vault_home(&self, vault: Owner) -> Result<Option<ServerId>> {
+        Ok(self.store.get_vault(vault).await?.map(|v| v.home))
+    }
+
+    /// Rows of `vault` made from a replica's listing, which the home's listing may displace.
+    async fn replica_listed_rows(&self, vault: Owner, home: ServerId) -> Result<Vec<Attachment>> {
+        let mut out = Vec::new();
+        let mut after = AttachmentId(uuid::Uuid::from_bytes([0; 16]));
+        loop {
+            let page = self.store.attachments_after(vault, after, 500).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = last.id;
+            let n = page.len();
+            for row in page {
+                if self.listed_by_other(home, row.id).await? {
+                    out.push(row);
+                }
+            }
+            if n < 500 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Removes a row made from a listing, with its file when no other row holds it.
@@ -625,6 +663,14 @@ impl<S: FedStore> Replica<S> {
             && !self.blob_in_use(row.blob).await?
         {
             files.delete(row.blob).await.map_err(|e| blob_error(&e))?;
+        }
+        Ok(())
+    }
+
+    /// Drops the rows that gave way, after the home's row is in place.
+    async fn drop_given_way(&self, rows: &[Attachment]) -> Result<()> {
+        for row in rows {
+            self.drop_listed(row).await?;
         }
         Ok(())
     }
@@ -792,7 +838,12 @@ impl<S: FedStore> Replica<S> {
                     tracing::info!(%peer, attachment = ?entry.attachment, "an empty attachment of a peer was left out");
                     continue;
                 }
+                let home = self.vault_home(vault).await?;
+                let peer_is_home = home == Some(peer);
                 let mut held = self.store.attachment(entry.attachment).await?;
+                // Rows that give way once the home's file is here: the same id listed by a
+                // replica, or another id a replica hung the true file on.
+                let mut give_way: Vec<Attachment> = Vec::new();
                 if let Some(row) = &held
                     && (row.owner != vault
                         || row.item != entry.item
@@ -811,8 +862,7 @@ impl<S: FedStore> Replica<S> {
                         continue;
                     }
                     tracing::warn!(%peer, attachment = ?entry.attachment, "a row a replica listed differs from the home's: replaced");
-                    self.drop_listed(row).await?;
-                    usage = None;
+                    give_way.push(row.clone());
                     held = None;
                 }
                 // A new row is added once its file is here, or at once when the file is left for
@@ -833,10 +883,33 @@ impl<S: FedStore> Replica<S> {
                         .await?
                         .is_empty();
                     report.gone += usize::from(gone);
-                    if gone || self.blob_in_use(entry.blob).await? {
-                        tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer was left out: its item isn't this vault's, or its file is another row's");
+                    if gone {
+                        tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer was left out: its item isn't this vault's");
                         report.skipped += 1;
                         continue;
+                    }
+                    if self.blob_in_use(entry.blob).await? {
+                        let holder = self.store.attachment_of_blob(entry.blob).await?;
+                        let displaced = match &holder {
+                            Some(row)
+                                if peer_is_home
+                                    && row.owner == vault
+                                    && give_way.iter().all(|g| g.id != row.id)
+                                    && self.listed_by_other(peer, row.id).await? =>
+                            {
+                                Some(row.clone())
+                            }
+                            Some(row) if give_way.iter().any(|g| g.id == row.id) => None,
+                            _ => {
+                                tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer was left out: its file is another row's");
+                                report.skipped += 1;
+                                continue;
+                            }
+                        };
+                        if let Some(row) = displaced {
+                            tracing::warn!(%peer, attachment = ?entry.attachment, "a replica hung the home's file on another id: the home's listing takes it");
+                            give_way.push(row);
+                        }
                     }
                     // A row is this server's disk and the owner's quota to spend: what a peer
                     // lists is held to the limits an upload here is held to.
@@ -844,16 +917,57 @@ impl<S: FedStore> Replica<S> {
                         report.too_large += 1;
                         continue;
                     }
-                    let (rows, bytes) = match usage {
+                    let (mut rows, mut bytes) = match usage {
                         Some(usage) => usage,
                         None => self.store.attachment_usage(vault).await?,
                     };
-                    usage = Some((rows, bytes));
-                    if rows >= MAX_LISTED_PER_VAULT
+                    let mut on_item = self.store.attachments_on_item(entry.item).await?;
+                    for row in &give_way {
+                        rows = rows.saturating_sub(1);
+                        bytes = bytes.saturating_sub(row.size);
+                        if row.item == entry.item {
+                            on_item = on_item.saturating_sub(1);
+                        }
+                    }
+                    let item_cap = if peer_is_home {
+                        MAX_LISTED_PER_ITEM
+                    } else {
+                        MAX_LISTED_PER_ITEM_FROM_REPLICA
+                    };
+                    let mut no_room = rows >= MAX_LISTED_PER_VAULT
                         || fits_quota(self.attachment_quota(vault), bytes, entry.size).is_err()
-                        || self.store.attachments_on_item(entry.item).await? >= MAX_LISTED_PER_ITEM
-                        || !self.account_takes(vault, entry.size).await
+                        || on_item >= item_cap
+                        || !self.account_takes(vault, entry.size).await;
+                    // On a server that isn't the home, rows a replica listed give way when the
+                    // home's entry needs the room.
+                    if no_room
+                        && peer_is_home
+                        && home.is_some_and(|h| h != self.server_id())
+                        && let Some(home_id) = home
                     {
+                        let mut listed = self.replica_listed_rows(vault, home_id).await?;
+                        listed.retain(|row| give_way.iter().all(|g| g.id != row.id));
+                        listed.sort_by_key(|row| row.item != entry.item);
+                        for row in listed {
+                            if !no_room {
+                                break;
+                            }
+                            rows = rows.saturating_sub(1);
+                            bytes = bytes.saturating_sub(row.size);
+                            if row.item == entry.item {
+                                on_item = on_item.saturating_sub(1);
+                            }
+                            give_way.push(row);
+                            no_room = rows >= MAX_LISTED_PER_VAULT
+                                || fits_quota(self.attachment_quota(vault), bytes, entry.size)
+                                    .is_err()
+                                || on_item >= item_cap
+                                || !self.account_takes(vault, entry.size).await;
+                        }
+                    }
+                    // The row is not in yet: usage is read again after it is added or given up.
+                    usage = None;
+                    if no_room {
                         tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer was left out: there is no room for it here");
                         report.no_room += 1;
                         report.skipped += 1;
@@ -875,7 +989,10 @@ impl<S: FedStore> Replica<S> {
                 };
                 if present {
                     if let Some(row) = &new_row {
-                        self.add_listed(row, peer, &mut report, &mut usage).await?;
+                        if self.add_listed(row, peer, &mut report, &mut usage).await? {
+                            self.drop_given_way(&give_way).await?;
+                            usage = None;
+                        }
                     } else if resume && self.store.attachment_source(entry.attachment).await?.is_some()
                     {
                         // The bytes here came from a peer, and this one is about to be asked to
@@ -900,8 +1017,11 @@ impl<S: FedStore> Replica<S> {
                 // The file is taken because a peer lists it: held to this server's own limit on
                 // a file, and to so many bytes an hour.
                 if entry.size > threshold.min(self.largest_file()) {
-                    if let Some(row) = &new_row {
-                        self.add_listed(row, peer, &mut report, &mut usage).await?;
+                    if let Some(row) = &new_row
+                        && self.add_listed(row, peer, &mut report, &mut usage).await?
+                    {
+                        self.drop_given_way(&give_way).await?;
+                        usage = None;
                     }
                     if resume {
                         report.too_large += 1;
@@ -912,8 +1032,11 @@ impl<S: FedStore> Replica<S> {
                 }
                 let room = self.may_store_peer_data();
                 if !room || !self.reserve_taken(peer, entry.size) {
-                    if let Some(row) = &new_row {
-                        self.add_listed(row, peer, &mut report, &mut usage).await?;
+                    if let Some(row) = &new_row
+                        && self.add_listed(row, peer, &mut report, &mut usage).await?
+                    {
+                        self.drop_given_way(&give_way).await?;
+                        usage = None;
                     }
                     report.no_room += usize::from(!room);
                     report.paused = true;
@@ -949,18 +1072,24 @@ impl<S: FedStore> Replica<S> {
                 match fetched {
                     Ok(true) => {
                         report.fetched += 1;
-                        if let Some(row) = &new_row
-                            && !self.add_listed(row, peer, &mut report, &mut usage).await?
-                            && !self.blob_in_use(row.blob).await?
-                            && let Some(files) = &self.files
-                        {
-                            files.delete(row.blob).await.map_err(|e| blob_error(&e))?;
+                        if let Some(row) = &new_row {
+                            if self.add_listed(row, peer, &mut report, &mut usage).await? {
+                                self.drop_given_way(&give_way).await?;
+                                usage = None;
+                            } else if !self.blob_in_use(row.blob).await?
+                                && let Some(files) = &self.files
+                            {
+                                files.delete(row.blob).await.map_err(|e| blob_error(&e))?;
+                            }
                         }
                     }
                     Ok(false) => {
                         // Out of time for it: it is fetched when someone first opens it.
-                        if let Some(row) = &new_row {
-                            self.add_listed(row, peer, &mut report, &mut usage).await?;
+                        if let Some(row) = &new_row
+                            && self.add_listed(row, peer, &mut report, &mut usage).await?
+                        {
+                            self.drop_given_way(&give_way).await?;
+                            usage = None;
                         }
                         report.deferred += 1;
                         report.unfinished = true;
@@ -1684,6 +1813,67 @@ mod tests {
             .expect("synced");
         assert_eq!((report.rows, report.skipped), (0, 0));
         assert!(me.store.attachments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_homes_listing_takes_a_file_a_replica_hung_on_another_id() {
+        let (me, home, other, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let truth = entry(item, 1, 5);
+        let mut hung = truth.clone();
+        hung.attachment = AttachmentId(uuid::Uuid::from_bytes([9; 16]));
+
+        let mut channel = Canned(vec![listing(vault, vec![hung.clone()])]);
+        me.sync_blobs(&mut channel, other, vault)
+            .await
+            .expect("synced");
+        assert_eq!(me.store.attachments()[0].id, hung.attachment);
+        assert_eq!(me.store.attachments()[0].blob, truth.blob);
+
+        let mut channel = Canned(vec![listing(vault, vec![truth.clone()])]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (1, 0));
+        let held = me.store.attachments();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, truth.attachment);
+        assert_eq!(held[0].blob, truth.blob);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_keeps_the_row_when_the_homes_file_does_not_come() {
+        let (me, home, other, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let truth = entry(item, 1, 5);
+        let mut planted = truth.clone();
+        planted.blob = BlobId::random();
+        planted.size = 9;
+
+        let mut channel = Canned(vec![listing(vault, vec![planted.clone()])]);
+        me.sync_blobs(&mut channel, other, vault)
+            .await
+            .expect("synced");
+        assert_eq!(me.store.attachments()[0].blob, planted.blob);
+
+        let me = me.with_blob_files(Arc::new(Absent));
+        let mut channel = Canned(vec![
+            listing(vault, vec![truth]),
+            Response::Error {
+                code: crate::message::code::REFUSED,
+                detail: NO_SUCH_FILE.to_owned(),
+            },
+        ]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.missing), (0, 1));
+        let held = me.store.attachments();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].blob, planted.blob);
+        assert_eq!(held[0].size, planted.size);
     }
 
     /// Storage that holds nothing and takes anything.
