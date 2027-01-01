@@ -145,10 +145,15 @@ pub(crate) async fn check_chain<S: ItemStore>(
     let Some(used) = used(store, owner).await? else {
         return Ok(());
     };
-    let fits = if small && limits.vault.is_some() {
-        limits.lets_grow(&used, added)
-    } else {
-        limits.takes(&used, added, 0)
+    // Without a vault limit a small one goes on as far as twice the total, as edits of items go
+    // on: members who can't free the owner's storage must still be able to keep the space going.
+    let fits = match (small, limits.vault, limits.total) {
+        (true, Some(_), _) => limits.lets_grow(&used, added),
+        (true, None, Some(total)) => {
+            let kept = used.vault_bytes.saturating_add(used.file_bytes);
+            kept.saturating_add(added) <= total.saturating_mul(2)
+        }
+        _ => limits.takes(&used, added, 0),
     };
     if fits { Ok(()) } else { Err(storage_full()) }
 }

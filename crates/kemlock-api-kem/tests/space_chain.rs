@@ -2103,3 +2103,24 @@ async fn invitations_sent_as_records_are_limited_by_caller_and_by_invitee() {
     // One inbox gets 10 of them in a day.
     assert_eq!(mailbox.sent(10).await.len(), 10);
 }
+
+/// With no limit on the vault alone, a small change still goes in past the total, as far as twice
+/// of it: a member who can't free the owner's storage keeps the space going.
+#[tokio::test]
+async fn a_small_chain_change_goes_past_a_total_limit_for_a_while() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+    let added = set_key.record.entry.len() + set_key.record.signature.len();
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(u64::try_from(added).expect("a few bytes") - 1),
+            vault: None,
+        });
+    let reply = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
