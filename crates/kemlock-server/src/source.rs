@@ -19,13 +19,13 @@
 //! the others leave, never reaches.
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The project's repository.
 pub const REPOSITORY: &str = "https://github.com/Arsslensoft/Klavidor-Server";
@@ -103,10 +103,21 @@ async fn notice() -> Response {
     plain(StatusCode::OK, NOTICE_TEXT)
 }
 
-async fn third_party(State(paths): State<Arc<Vec<PathBuf>>>) -> Response {
-    for path in paths.iter() {
+/// Where the dependencies' licence texts are looked for, and the text once it has been read.
+struct ThirdParty {
+    paths: Vec<PathBuf>,
+    /// One copy for every answer, so that a client that doesn't read costs no memory.
+    text: OnceLock<Bytes>,
+}
+
+async fn third_party(State(notices): State<Arc<ThirdParty>>) -> Response {
+    if let Some(text) = notices.text.get() {
+        return plain(StatusCode::OK, text.clone());
+    }
+    for path in &notices.paths {
         if let Ok(bytes) = tokio::fs::read(path).await {
-            return plain(StatusCode::OK, bytes);
+            let text = notices.text.get_or_init(|| Bytes::from(bytes));
+            return plain(StatusCode::OK, text.clone());
         }
     }
     plain(
@@ -122,7 +133,10 @@ pub fn router(third_party_paths: Vec<PathBuf>) -> Router {
         .route("/LICENSE.txt", get(license))
         .route("/NOTICE.txt", get(notice))
         .route("/THIRD-PARTY-NOTICES.txt", get(third_party))
-        .with_state(Arc::new(third_party_paths))
+        .with_state(Arc::new(ThirdParty {
+            paths: third_party_paths,
+            text: OnceLock::new(),
+        }))
 }
 
 #[cfg(test)]

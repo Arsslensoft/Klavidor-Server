@@ -16,13 +16,19 @@
 //! - a cap on all connections (4096 by default, and at most three quarters of the open-file limit);
 //! - for HTTP/2, which has no header-read timeout in hyper, pings that drop a dead peer, a bound on
 //!   the streams and header size of one connection, and a graceful end after it has had no request
-//!   in flight for the header-read timeout.
+//!   in flight for the header-read timeout;
+//! - for HTTP/2, where a client that keeps its flow-control window shut leaves no write pending: a
+//!   request is in flight until its answer's body has been handed over, a connection is dropped
+//!   when one of its answers has had nothing taken from it for five write timeouts (5 minutes), and
+//!   a connection that doesn't end after it was asked to is dropped that long after.
 //!
 //! A connection counts for as long as its socket lives, so a WebSocket, which leaves the HTTP
 //! connection when it upgrades, still counts: the permit lives in the socket.
 
 use crate::config::Config;
 use axum::Router;
+use axum::body::{Body, Bytes};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnectionBuilder;
 use kemlock_api_kem::ratelimit::Proxy;
@@ -31,7 +37,7 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -109,12 +115,23 @@ impl ServeLimits {
     }
 }
 
-/// The three timeouts a connection runs under.
+/// How many write timeouts an HTTP/2 answer may sit with nothing taken from it. Far longer than a
+/// slow but steady download leaves between two pieces, which share the connection's window with its
+/// other streams.
+const STALLS_PER_WRITE_TIMEOUT: u32 = 5;
+
+/// The largest piece of an answer handed to the connection at once. A longer one is cut up, so that
+/// a client that takes nothing holds the rest here, where it is seen.
+const BODY_PIECE: usize = 16 * 1024;
+
+/// The timeouts a connection runs under.
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     first_request: Duration,
     header_read: Duration,
     write: Duration,
+    /// How long an HTTP/2 answer may have nothing taken from it.
+    stall: Duration,
 }
 
 /// Which connections are open, in all and per address.
@@ -366,6 +383,9 @@ pub async fn serve(
         first_request: limits.first_request_timeout,
         header_read: limits.header_read_timeout,
         write: limits.write_timeout,
+        stall: limits
+            .write_timeout
+            .saturating_mul(STALLS_PER_WRITE_TIMEOUT),
     };
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -428,6 +448,11 @@ pub async fn serve(
 struct Activity {
     in_flight: std::sync::atomic::AtomicUsize,
     last: Mutex<tokio::time::Instant>,
+    /// Whether the connection speaks HTTP/2.
+    http2: AtomicBool,
+    /// For each answer's body not yet handed over, when a piece of it was last taken.
+    bodies: Mutex<HashMap<u64, tokio::time::Instant>>,
+    next_body: AtomicU64,
 }
 
 impl Activity {
@@ -435,7 +460,34 @@ impl Activity {
         Activity {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             last: Mutex::new(tokio::time::Instant::now()),
+            http2: AtomicBool::new(false),
+            bodies: Mutex::new(HashMap::new()),
+            next_body: AtomicU64::new(0),
         }
+    }
+
+    fn bodies(&self) -> MutexGuard<'_, HashMap<u64, tokio::time::Instant>> {
+        self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `body` with its request, `in_flight`, held until the connection has taken all of it.
+    fn watch(self: &Arc<Self>, body: Body, in_flight: InFlight) -> Body {
+        if body.is_end_stream() {
+            return body;
+        }
+        let id = self.next_body.fetch_add(1, Ordering::Relaxed);
+        self.bodies().insert(id, tokio::time::Instant::now());
+        Body::new(Watched {
+            inner: body,
+            rest: Bytes::new(),
+            id,
+            request: in_flight,
+        })
+    }
+
+    /// Whether an answer has had nothing taken from it for `limit`.
+    fn stalled_for(&self, limit: Duration) -> bool {
+        self.bodies().values().any(|taken| taken.elapsed() >= limit)
     }
 
     fn begin(&self) {
@@ -475,6 +527,68 @@ struct InFlight(Arc<Activity>);
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+/// The body of an answer on its way out: it notes when the connection takes from it.
+struct Watched {
+    inner: Body,
+    /// What is left of a piece longer than [`BODY_PIECE`].
+    rest: Bytes,
+    id: u64,
+    request: InFlight,
+}
+
+impl Watched {
+    /// The next piece of `rest`.
+    fn piece(&mut self) -> Frame<Bytes> {
+        let piece = self.rest.split_to(self.rest.len().min(BODY_PIECE));
+        if let Some(taken) = self.request.0.bodies().get_mut(&self.id) {
+            *taken = tokio::time::Instant::now();
+        }
+        Frame::data(piece)
+    }
+}
+
+impl HttpBody for Watched {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let this = self.get_mut();
+        if this.rest.is_empty() {
+            match std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => this.rest = data,
+                    Err(other) => return Poll::Ready(Some(Ok(other))),
+                },
+                end => return Poll::Ready(end),
+            }
+        }
+        Poll::Ready(Some(Ok(this.piece())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        let held = self.rest.len() as u64;
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(held));
+        }
+        hint.set_lower(hint.lower().saturating_add(held));
+        hint
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.request.0.bodies().remove(&self.id);
     }
 }
 
@@ -520,13 +634,19 @@ async fn serve_connection(
                 .extensions_mut()
                 .insert(axum::extract::ConnectInfo(peer));
             request.extensions_mut().insert(ip_releaser.clone());
+            if request.version() == axum::http::Version::HTTP_2 {
+                activity.http2.store(true, Ordering::Relaxed);
+            }
             let router = router.clone();
             let activity = Arc::clone(&activity);
             async move {
-                // Held for the whole request, and dropped with it if the client resets the
-                // stream and hyper drops this future.
-                let _in_flight = activity.enter();
-                router.oneshot(request).await
+                // Held for the whole request, its answer's body included, and dropped with it if
+                // the client resets the stream and hyper drops this future or the body.
+                let in_flight = activity.enter();
+                router
+                    .oneshot(request)
+                    .await
+                    .map(|response| response.map(|body| activity.watch(body, in_flight)))
             }
         }
     });
@@ -551,7 +671,11 @@ async fn serve_connection(
     let mut first_request = std::pin::pin!(first_request);
     let mut waiting_for_first_request = true;
     let mut asked_to_stop = false;
-    let mut idle_check = tokio::time::interval(IDLE_CHECK_EVERY);
+    let mut idle_check = tokio::time::interval(
+        IDLE_CHECK_EVERY
+            .min(timeouts.stall / 2)
+            .max(Duration::from_millis(10)),
+    );
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -573,8 +697,22 @@ async fn serve_connection(
             }
             // An HTTP/2 connection that has sat with no request for as long as an idle HTTP/1 one
             // may: ended gracefully, so a request on its way still gets its answer.
-            _ = idle_check.tick(), if !asked_to_stop && !waiting_for_first_request => {
-                if activity.idle_for(timeouts.header_read) {
+            // HTTP/1 needs no more than this and the write timeout. Over HTTP/2 a shut window
+            // leaves no write pending, and a graceful end waits for every stream.
+            _ = idle_check.tick() => {
+                let http2 = activity.http2.load(Ordering::Relaxed);
+                if http2
+                    && (activity.stalled_for(timeouts.stall)
+                        || (asked_to_stop
+                            && activity.idle_for(timeouts.header_read + timeouts.stall)))
+                {
+                    tracing::debug!(%peer, "closed a connection whose answers were not taken");
+                    break;
+                }
+                if !asked_to_stop
+                    && !waiting_for_first_request
+                    && activity.idle_for(timeouts.header_read)
+                {
                     asked_to_stop = true;
                     connection.as_mut().graceful_shutdown();
                 }
@@ -973,6 +1111,43 @@ mod tests {
         // Longer than the timeout in all (40 reads of 20 ms), but never stalled for as long.
         io.write_all(&big).await.expect("slow but steady");
         assert_eq!(drain.await.expect("the reader"), 640);
+    }
+
+    /// An HTTP/2 client that opens a stream with no room for the answer, and then only waits.
+    #[tokio::test]
+    async fn an_http2_answer_nobody_takes_ends_the_connection() {
+        let (address, stop, task) = serve_for_test(ServeLimits {
+            first_request_timeout: Duration::from_millis(300),
+            write_timeout: Duration::from_millis(60),
+            ..limits()
+        })
+        .await;
+        let mut stream = connect(address).await;
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS: an initial window of nothing.
+        sent.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+        // HEADERS on stream 1, the whole request: GET http://test/
+        sent.extend_from_slice(&[0, 0, 9, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84, 0x41, 4]);
+        sent.extend_from_slice(b"test");
+        stream.write_all(&sent).await.expect("write");
+        assert!(
+            closed_within(&mut stream, Duration::from_secs(5)).await,
+            "an answer nobody takes held the connection"
+        );
+        finish(stop, task).await;
+    }
+
+    #[tokio::test]
+    async fn a_watched_answer_arrives_whole_and_is_in_flight_until_then() {
+        let activity = Arc::new(Activity::new());
+        let text = vec![7u8; 3 * BODY_PIECE + 5];
+        let body = activity.watch(Body::from(text.clone()), activity.enter());
+        assert!(!activity.idle_for(Duration::ZERO), "in flight with its body");
+        assert_eq!(body.size_hint().exact(), Some(text.len() as u64));
+        let read = axum::body::to_bytes(body, usize::MAX).await.expect("read");
+        assert_eq!(&read[..], &text[..]);
+        assert!(activity.idle_for(Duration::ZERO), "handed over");
+        assert!(activity.bodies().is_empty());
     }
 
     #[test]
