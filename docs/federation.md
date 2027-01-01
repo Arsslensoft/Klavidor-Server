@@ -1350,7 +1350,9 @@ or the vault's owner does that there.
 
 A replica accepts `Erase` only from a paired peer that is the vault's home by the settings it holds,
 that is, for a vault its admin accepted; an offer, accepted or not, is no ground for it (a vault with
-no settings is acknowledged, and a pending offer of that home is closed). It then deletes, in one
+no settings is acknowledged, and a pending offer of that home is closed). A peer that neither holds
+the vault nor was ever its home is acknowledged too, with nothing deleted, and every other request
+it makes about the vault is answered `unknown vault`: it can't ask which vaults are held here. It then deletes, in one
 transaction that reads the home again under the lock (a promotion in between refuses the erasure,
 and nothing goes), the
 vault's items and every version of them, the change log, attachment rows, home records, cursors,
