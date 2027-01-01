@@ -3099,7 +3099,8 @@ Why the less obvious rows:
 - An Admin can't lower, take away or widen an Owner's grant, even through a group (rule 1).
 - Whoever makes a new key version learns the key, so a `keys` record for a collection is signed only
   by a member entitled to it. A plain member entitled to a marked collection may replace its key, so
-  a collection no Owner or Admin can open never stays paused for good.
+  a collection no Owner or Admin can open never stays paused for good. While the collection holds
+  items, the server takes it only from a member with edit (A18).
 - A `seal` shares a key only with members the chain already entitles, so a holder can fulfil an
   entitlement but never make one.
 
@@ -3493,6 +3494,10 @@ The server refuses a record unless all of these hold:
 - A17. A `create` or `policies` record turns `requireSso` on only where single sign-on is set up and
   enabled on the server (`409` `sso-not-set-up`), as the policies route of a space without a chain
   does: the policy closes the password to the members.
+- A18. A `keys` record that replaces the key of a collection holding a live item is signed by a
+  member with edit on the collection (`422`, **not allowed**), whether the key is marked or not: what
+  stays under the old version opens no more, and only such a member can write it again. The chain
+  alone lets any member entitled to a marked key replace it.
 
 **Items**
 

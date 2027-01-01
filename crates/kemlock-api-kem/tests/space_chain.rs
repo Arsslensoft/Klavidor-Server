@@ -1311,6 +1311,70 @@ async fn a_key_replacement_cannot_hold_an_item_of_a_collection_it_does_not_rotat
     assert_eq!(ok.status, StatusCode::CREATED, "{:?}", ok.json());
 }
 
+#[tokio::test]
+async fn only_a_member_with_edit_replaces_the_key_of_a_collection_that_holds_items() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    // Ana is an Admin, who holds the collection's key and may only view it.
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Admin);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    ana.accept(space).await;
+    let confirm = chain.confirm(&sam.person, &ana.person);
+    let space_key = chain.seal_space_key(&sam.person, &ana.person);
+    let grant = chain.record(
+        &sam.person,
+        Body::Grant {
+            collection: *collection.as_bytes(),
+            grantee: Grantee::User(ana.person.id),
+            permission: CollectionPerm::View,
+        },
+    );
+    let key = chain.seal_collection_key(&sam.person, *collection.as_bytes(), &ana.person);
+    let reply = sam
+        .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    let item = sam.put_item(space, collection, 1).await;
+    assert_eq!(item.status, StatusCode::CREATED, "{:?}", item.json());
+    let id = item.json()["id"].clone();
+
+    let head = chain.head;
+    let keys = chain.rotate_collection(
+        &ana.person,
+        *collection.as_bytes(),
+        2,
+        &[&sam.person, &ana.person],
+    );
+    // Naming every item held changes nothing: it is still a replacement by someone who can't
+    // write them again.
+    for held in [json!([]), json!([id])] {
+        let mut body = request(&[&keys]);
+        body["held"] = held;
+        let refused = ana.post(&uri(space), body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            refused.json()
+        );
+        assert_eq!(refused.json()["reason"], "not allowed");
+    }
+
+    // Sam, who may edit it, replaces the same key.
+    chain.head = head;
+    let keys = chain.rotate_collection(
+        &sam.person,
+        *collection.as_bytes(),
+        2,
+        &[&sam.person, &ana.person],
+    );
+    let reply = sam.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
 // ---- a key replacement carries its re-written items ----
 
 /// The body of a re-written item, as the key-replacement route takes it.

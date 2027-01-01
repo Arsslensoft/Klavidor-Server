@@ -349,6 +349,9 @@ where
         }
 
         let mut accepted: Vec<Accepted> = Vec::new();
+        // The collection keys the request replaces whose signer may not edit the collection, each
+        // with the `seq` of the record.
+        let mut unwritable: Vec<(CollectionId, u64)> = Vec::new();
         // The members this request invites: they accept again before a confirm.
         let mut invited_here: BTreeSet<sc::Id> = BTreeSet::new();
         for signed in &request.records {
@@ -397,6 +400,16 @@ where
                     self.registered(actor.user, bundle, at).await?;
                 }
                 _ => {}
+            }
+            if let Body::Keys { rotate, .. } = &rec.body {
+                unwritable.extend(rotate.iter().filter_map(|commitment| match commitment.key {
+                    KeyRef::Collection(id)
+                        if !state.access(&me, &id).is_some_and(|rights| rights.edit) =>
+                    {
+                        Some((CollectionId(Uuid::from_bytes(id)), rec.seq))
+                    }
+                    _ => None,
+                }));
             }
             // Applying a record reads the whole state: off the async workers, which every request
             // of the server shares.
@@ -487,6 +500,23 @@ where
             return Err(AppendError::Mismatch(
                 "the records aren't exactly the queued change: send one record of its kind for the same account, role or grant",
             ));
+        }
+
+        // What is under the old version of a replaced key opens no more: only a member who can
+        // write the items again replaces the key of a collection that holds some. The chain lets
+        // any member entitled to a marked key sign its replacement, so this is the server's rule.
+        if !unwritable.is_empty() {
+            let with_items = self.with_items(space).await?;
+            if let Some((_, seq)) = unwritable
+                .iter()
+                .find(|(collection, _)| with_items.contains(collection))
+            {
+                return Err(refuse(
+                    Some(*seq),
+                    Reason::NotAllowed,
+                    "only a member with edit on a collection that holds items replaces its key",
+                ));
+            }
         }
 
         // Require SSO closes the password to the members, as on the policies route: a record turns
