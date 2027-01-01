@@ -168,12 +168,17 @@ struct Work {
     export_bytes: u64,
 }
 
-/// The work each peer asked for, by peer and (for scans) vault.
+/// How many questions that add up every item of one vault a peer may ask in a window: two a
+/// second. A visit asks at most four, and visits come no closer than the job's five seconds.
+pub const POLLS_PER_WINDOW: u32 = 2 * WINDOW_SECS as u32;
+
+/// The work each peer asked for, by peer and (for scans and polls) vault.
 #[derive(Debug, Default)]
 pub struct WorkMeter {
     blobs: Mutex<HashMap<ServerId, Work>>,
     exports: Mutex<HashMap<ServerId, Work>>,
     scans: Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
+    polls: Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
 }
 
 impl WorkMeter {
@@ -244,22 +249,35 @@ impl WorkMeter {
         vault: kemlock_domain::Owner,
         now: u64,
     ) -> bool {
-        let mut scans = self.scans.lock().unwrap_or_else(PoisonError::into_inner);
-        if scans.len() >= MAX_ORIGINS && !scans.contains_key(&(peer, vault)) {
-            scans.retain(|_, w| now < w.start.saturating_add(WINDOW_SECS));
-        }
-        let work = scans
-            .entry((peer, vault))
-            .or_insert_with(|| WorkMeter::fresh(now));
-        if now >= work.start.saturating_add(WINDOW_SECS) {
-            *work = WorkMeter::fresh(now);
-        }
-        if work.scans >= limits.scans_per_window {
-            return false;
-        }
-        work.scans += 1;
-        true
+        count(&self.scans, (peer, vault), limits.scans_per_window, now)
     }
+
+    /// Counts one poll of `vault` ([`POLLS_PER_WINDOW`]); false when the peer has used its window.
+    pub fn allow_poll(&self, peer: ServerId, vault: kemlock_domain::Owner, now: u64) -> bool {
+        count(&self.polls, (peer, vault), POLLS_PER_WINDOW, now)
+    }
+}
+
+/// Counts one more for `key` in its window of `counted`, up to `most`.
+fn count(
+    counted: &Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
+    key: (ServerId, kemlock_domain::Owner),
+    most: u32,
+    now: u64,
+) -> bool {
+    let mut counted = counted.lock().unwrap_or_else(PoisonError::into_inner);
+    if counted.len() >= MAX_ORIGINS && !counted.contains_key(&key) {
+        counted.retain(|_, w| now < w.start.saturating_add(WINDOW_SECS));
+    }
+    let work = counted.entry(key).or_insert_with(|| WorkMeter::fresh(now));
+    if now >= work.start.saturating_add(WINDOW_SECS) {
+        *work = WorkMeter::fresh(now);
+    }
+    if work.scans >= most {
+        return false;
+    }
+    work.scans += 1;
+    true
 }
 
 #[cfg(test)]
@@ -384,6 +402,19 @@ mod tests {
         assert!(meter.allow_export(&limits, a, 25, 10));
         assert!(!meter.allow_export(&limits, a, 0, 11));
         assert!(meter.allow_export(&limits, a, 0, 10 + WINDOW_SECS));
+    }
+
+    #[test]
+    fn questions_that_add_up_a_vault_are_counted_for_a_window() {
+        let meter = WorkMeter::default();
+        let peer = ServerId::random();
+        let vault = kemlock_domain::Owner::User(kemlock_domain::UserId::random());
+        for _ in 0..POLLS_PER_WINDOW {
+            assert!(meter.allow_poll(peer, vault, 10));
+        }
+        assert!(!meter.allow_poll(peer, vault, 11));
+        assert!(meter.allow_poll(ServerId::random(), vault, 11));
+        assert!(meter.allow_poll(peer, vault, 10 + WINDOW_SECS));
     }
 
     #[test]

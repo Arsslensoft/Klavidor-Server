@@ -1762,11 +1762,14 @@ A paired peer can ask for things that cost this server much more than they cost 
   transfer.
 - **Scans.** `Summary` and `Leaves` read every item of a vault: one peer may ask for 30 of either, for
   one vault, in an hour (the hourly comparison needs two).
+- **Polls.** `Nudge`, `Manifest` and `OriginKeys` add up a vault's items too, and are asked at every
+  visit: 7,200 of them, for one vault, in an hour.
 - **Fetches.** An answer to `Fetch` stops at about 1.5 MB, like a pull page, and says `more`; the
   requester then compares again soon.
 - **Item reads.** `Pull` and `Fetch` read from a snapshot, without the write lock (it is taken only
   to fix the lineage of a change at its first export), stop reading once a page is full, and count
-  what they read: 16 GiB of ciphertext an hour for one peer.
+  what they read: 16 GiB of ciphertext an hour for one peer. `HomeRecords` counts what it reads of
+  records against the same figure, and reads few rows at a time while they are large.
 - **Hash-tree diff.** The two lists of leaves are compared by item id, in time linear in their size.
 - **CBOR.** A message decodes to at most 131,072 values (the existing limits on depth and on a count
   being no larger than the bytes left stay), so a few MiB of one-byte integers can't take hundreds of

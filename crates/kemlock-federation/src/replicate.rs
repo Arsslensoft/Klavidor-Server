@@ -95,6 +95,8 @@ impl<
 const PAGE_BYTES: usize = 1_500_000;
 /// How many home records are read at once while a page of them is filled.
 const HOME_CHUNK: u32 = 64;
+/// The same while the records are large: a record and its envelope are up to half a megabyte.
+const HOME_CHUNK_LARGE: u32 = 8;
 /// How many items one fetch asks for.
 const FETCH_CHUNK: usize = 256;
 /// The refusal of a request for leaves that don't fit one answer, which the asker reads.
@@ -877,6 +879,7 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Nudge { vault, latest } => {
                 let settings = self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 let ours = self.store.latest(*vault).await?;
                 // The vault's home also nudges when only its records changed (a member, a right,
                 // a device), which no vector shows.
@@ -954,7 +957,10 @@ impl<S: FedStore> Replica<S> {
                 limit,
             } => {
                 self.authorize(peer, *vault).await?;
+                self.meter_export(peer, 0, now)?;
                 let wanted = usize::try_from((*limit).min(MAX_PAGE)).unwrap_or(usize::MAX);
+                let mut step = HOME_CHUNK_LARGE;
+                let mut read = 0u64;
                 let mut records = Vec::new();
                 let mut bytes = 0;
                 let mut after = *after;
@@ -962,8 +968,23 @@ impl<S: FedStore> Replica<S> {
                 // Read a few at a time: a page is held to its bytes as well as its count, or it
                 // could pass what one frame carries.
                 'read: loop {
-                    let chunk = self.store.home_records(*vault, after, HOME_CHUNK).await?;
-                    let last = chunk.len() < HOME_CHUNK as usize;
+                    // No more rows than the page still takes, and one to see that there are more.
+                    let still = u32::try_from(wanted.saturating_sub(records.len()))
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1);
+                    let asked = step.min(still);
+                    let chunk = self.store.home_records(*vault, after, asked).await?;
+                    let last = chunk.len() < asked as usize;
+                    let size: u64 = chunk
+                        .iter()
+                        .map(|s| (s.signed.len() + s.record.payload.len()) as u64)
+                        .sum();
+                    read = read.saturating_add(size);
+                    step = if size <= PAGE_BYTES as u64 / 4 {
+                        HOME_CHUNK
+                    } else {
+                        HOME_CHUNK_LARGE
+                    };
                     for stored in chunk {
                         after = stored.record.index;
                         // Quarantined records stay with the vault's admins; peers get the
@@ -984,6 +1005,7 @@ impl<S: FedStore> Replica<S> {
                         break;
                     }
                 }
+                self.meter_export(peer, read, now)?;
                 Ok(answer(Response::HomeRecords {
                     vault: *vault,
                     records,
@@ -1122,6 +1144,8 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Forget { notice } => Ok(answer(self.receive_forget(peer, notice, now).await?)),
             Request::OriginKeys { vault } => {
+                self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 Ok(answer(self.serve_origin_keys(peer, *vault).await?))
             }
             Request::Tags { vault, items } => {
@@ -1140,6 +1164,7 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Manifest { vault, have } => {
                 self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 Ok(answer(self.serve_manifest(*vault, *have).await?))
             }
         }
@@ -1153,6 +1178,18 @@ impl<S: FedStore> Replica<S> {
         } else {
             Err(FedError::Refused(
                 "too many comparisons of this vault: try later",
+            ))
+        }
+    }
+
+    /// Counts one question about `vault` that adds up all its items (a nudge, a manifest, the
+    /// keys of its origins). Far more than any visit schedule asks, and far less than a loop.
+    fn admit_poll(&self, peer: ServerId, vault: Owner, now: u64) -> Result<()> {
+        if self.work.allow_poll(peer, vault, now) {
+            Ok(())
+        } else {
+            Err(FedError::Refused(
+                "too many questions about this vault: try later",
             ))
         }
     }
@@ -2643,6 +2680,28 @@ mod tests {
         }
         let held = t.b.notes().taken[&(a_id, t.vault)].iter().count();
         assert!(held <= VersionVector::MAX_ORIGINS, "{held}");
+    }
+
+    #[tokio::test]
+    async fn home_records_read_for_a_peer_count_against_what_may_be_read_for_it() {
+        let t = two().await;
+        let b_id = t.b.server_id();
+        t.a.publish_home_record(t.vault, "k", of_entity(t.vault, b_id, 1, 1, 0).payload)
+            .await
+            .expect("publish");
+        let a = t.a.with_work_limits(WorkLimits {
+            export_bytes_per_window: 1,
+            ..WorkLimits::default()
+        });
+        let ask = Request::HomeRecords {
+            vault: t.vault,
+            after: 0,
+            limit: 1,
+        };
+        let first = a.serve(b_id, &ask, NOW).await.response;
+        assert!(matches!(first, Response::HomeRecords { .. }), "{first:?}");
+        let second = a.serve(b_id, &ask, NOW).await.response;
+        assert!(matches!(second, Response::Error { .. }), "{second:?}");
     }
 
     #[tokio::test]
