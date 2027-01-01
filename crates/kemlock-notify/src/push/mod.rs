@@ -34,6 +34,7 @@ pub use unifiedpush::{UnifiedPushSender, is_public_ip};
 use kemlock_app::ports::{SecretSeal, StoreError, Zeroizing};
 use kemlock_app::push::{PURPOSE_PUSH_INSTALLATION_KEY, PushInstallation, PushKind, PushRepo};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -449,7 +450,13 @@ impl RelayClient {
             return Ok(outcome);
         }
         let http = self.client()?;
-        for chunk in targets.chunks(MAX_TOKENS_PER_SEND) {
+        // Each phone once, however many devices registered its token.
+        let mut seen = HashSet::new();
+        let distinct: Vec<&PushTarget> = targets
+            .iter()
+            .filter(|t| seen.insert((t.kind.as_str(), t.token.as_str())))
+            .collect();
+        for chunk in distinct.chunks(MAX_TOKENS_PER_SEND) {
             let body = SendBody {
                 kind,
                 collapse_id,

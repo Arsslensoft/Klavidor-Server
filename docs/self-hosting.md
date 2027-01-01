@@ -414,8 +414,8 @@ is open and syncs when opened.
 
 A name that resolves to an address the server won't reach is not forgotten: the push fails (and is
 logged), and the next one looks the name up again. An endpoint written as an address that is not
-allowed is forgotten. An account may register at most 20 UnifiedPush endpoints; the 21st is refused
-with a 400.
+allowed is forgotten. An account may register at most 20 UnifiedPush endpoints, and at most 20
+iPhone tokens; the 21st is refused with a 400.
 
 **A push relay, optional, `KEMLOCK_PUSH_RELAY*`.** A fallback for iPhones on a server that has no
 Apple key. There is no public relay and no default address: you can run your own by the contract in

@@ -16,6 +16,7 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use kemlock_app::push::Nudge;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -420,6 +421,13 @@ impl ApnsSender {
         let permits = Arc::new(Semaphore::new(PARALLEL));
         let stop = Arc::new(AtomicBool::new(false));
         let mut sends = JoinSet::new();
+        // One phone is pushed to once a call: a token may be registered on several devices (and
+        // in either case, being hex), and Apple limits how often one token is pushed to.
+        let mut seen = HashSet::new();
+        let distinct: Vec<&String> = tokens
+            .iter()
+            .filter(|token| seen.insert(token.to_ascii_lowercase()))
+            .collect();
 
         let record = |done: Result<(String, Delivery), tokio::task::JoinError>,
                       outcome: &mut SendOutcome,
@@ -437,7 +445,7 @@ impl ApnsSender {
             }
         };
 
-        for token in tokens {
+        for token in distinct {
             let permit = loop {
                 if stop.load(Ordering::Acquire) {
                     break None;
@@ -552,6 +560,11 @@ impl ApnsSender {
                         "Apple refused the push key; check KEMLOCK_APNS_KEY_ID, KEMLOCK_APNS_TEAM_ID and that the key has push enabled"
                     );
                     Delivery::Stop
+                }
+                // About this one phone: the others are still pushed to.
+                (429, "TooManyRequests") => {
+                    tracing::warn!(status, %reason, "Apple says one phone is pushed to too often");
+                    Delivery::Failed
                 }
                 (429 | 503, _) => {
                     tracing::warn!(status, %reason, "Apple asks to slow down; no more pushes now");
@@ -731,6 +744,11 @@ mod tests {
                 Json(json!({"reason": "TooManyRequests"})),
             )
                 .into_response(),
+            "f10429" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"reason": "TooManyProviderTokenUpdates"})),
+            )
+                .into_response(),
             "f00500" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             "f00403" => (
                 StatusCode::FORBIDDEN,
@@ -851,11 +869,32 @@ mod tests {
 
         // Apple pushing back stops launching remaining sends under the sliding semaphore.
         seen.requests.lock().expect("lock").clear();
-        let mut many = vec!["f00429".to_owned()];
+        let mut many = vec!["f10429".to_owned()];
         many.extend((0..PARALLEL * 2).map(|i| format!("{:02x}", i + 1)));
         let outcome = sender.send_sync(&many).await;
         assert!(outcome.accepted < many.len());
         assert!(seen.requests.lock().expect("lock").len() < many.len());
+    }
+
+    #[tokio::test]
+    async fn too_many_pushes_to_one_phone_cost_no_other_phone_its_push() {
+        let (seen, sender) = fake().await;
+        let mut many = vec!["f00429".to_owned()];
+        many.extend((0..PARALLEL * 2).map(|i| format!("{:02x}", i + 1)));
+        let outcome = sender.send_sync(&many).await;
+        assert_eq!(outcome.accepted, many.len() - 1);
+        assert!(outcome.rejected.is_empty(), "the token is kept");
+        assert_eq!(seen.requests.lock().expect("lock").len(), many.len());
+    }
+
+    #[tokio::test]
+    async fn a_token_listed_many_times_is_pushed_to_once() {
+        let (seen, sender) = fake().await;
+        let outcome = sender
+            .send_sync(&tokens(&["c0ffee01", "c0ffee01", "C0FFEE01", "c0ffee02"]))
+            .await;
+        assert_eq!(outcome.accepted, 2);
+        assert_eq!(seen.requests.lock().expect("lock").len(), 2);
     }
 
     #[tokio::test]
