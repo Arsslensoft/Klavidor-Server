@@ -448,10 +448,15 @@ pub fn write_archive(spec: &ArchiveSpec<'_>, out: &Path) -> Result<Manifest, Bac
 }
 
 /// A path from an archive that stays inside the folder it is unpacked into, or `None`.
-fn safe_relative(path: &Path) -> Option<PathBuf> {
+pub fn safe_relative(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
+            // On Windows a name such as `C:` is a drive wherever it stands, and pushing it
+            // leaves the folder behind.
+            Component::Normal(p) if cfg!(windows) && p.to_string_lossy().contains(':') => {
+                return None;
+            }
             Component::Normal(p) => out.push(p),
             _ => return None,
         }
@@ -461,10 +466,13 @@ fn safe_relative(path: &Path) -> Option<PathBuf> {
 
 /// A manifest's path for a file, when it is written the one way this server writes it: names with
 /// a single `/` between them. `Path` reads `attachments//etc/x` as if the empty name were not
-/// there, but what is left of the text after `attachments/` starts at the root.
+/// there, but what is left of the text after `attachments/` starts at the root. No stored file's
+/// name holds a drive's colon or Windows' separator, and on Windows no name may; an archive made
+/// on Unix can have them elsewhere.
 fn manifest_file_path(path: &str) -> Option<PathBuf> {
-    path.split('/')
-        .all(|name| !matches!(name, "" | "." | ".."))
+    let windows_only = (cfg!(windows) || path.starts_with("attachments/"))
+        && path.contains([':', '\\']);
+    (!windows_only && path.split('/').all(|name| !matches!(name, "" | "." | "..")))
         .then(|| safe_relative(Path::new(path)))
         .flatten()
 }
@@ -1340,9 +1348,17 @@ mod tests {
             "/attachments/x",
             "attachments/x/",
             "",
+            "attachments/C:/x",
+            "attachments/C:x",
+            "attachments/a\\b",
         ] {
             assert_eq!(manifest_file_path(bad), None, "{bad}");
         }
+        // A stray file of the data folder keeps the name Unix allowed it.
+        assert!(manifest_file_path("data/notes-12:00").is_some() || cfg!(windows));
+        // On Windows a drive must not take the path out of the folder, unpacking either.
+        #[cfg(windows)]
+        assert_eq!(safe_relative(Path::new("attachments/C:/x")), None);
     }
 
     #[cfg(unix)]

@@ -21,7 +21,7 @@ use kemlock_backup::{
     Attachments, BACKUP_PREFIX, BackupIdentity, DRILL_WORK, INSPECT_WORK, MacKey, Manifest,
     RESTORE_WORK, UNFINISHED_RESTORE_FILE, archive_time, check_manifest_mac, create_private_file,
     dated_ahead, is_never_restored, is_restorable_config_name, is_restorable_data_file,
-    parse_backup_identity, read_archive, verify_unpacked, work_folder,
+    parse_backup_identity, read_archive, safe_relative, verify_unpacked, work_folder,
 };
 use kemlock_store_sql::{SnapshotTable, SqlStore};
 use std::net::SocketAddr;
@@ -331,6 +331,17 @@ fn put_in_place(staged: &[Staged], data_folder: &Path) -> Result<usize, String> 
     Ok(staged.len())
 }
 
+/// Where a stored file of the archive goes below the attachments folder: looked at again on the
+/// text that is left, since that is what gets joined to the folder.
+fn stored_file(relative: &Path) -> Result<PathBuf, String> {
+    safe_relative(relative).ok_or_else(|| {
+        format!(
+            "{} isn't a path inside the attachments folder",
+            relative.display()
+        )
+    })
+}
+
 fn data_name(path: &str) -> Option<&str> {
     path.strip_prefix("data/").filter(|n| !n.contains('/'))
 }
@@ -605,6 +616,7 @@ fn stage_files(
                 notes.push(skipped_data_file_note(name));
             }
         } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
+            let relative = stored_file(relative)?;
             match attachments_folder {
                 Some(folder) => staged.push(stage(&from, &folder.join(relative))?),
                 None => {
@@ -794,6 +806,7 @@ pub async fn restore_check(
                 files += 1;
             }
         } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
+            let relative = stored_file(relative)?;
             copy_file(&from, &data.join("attachments").join(relative))?;
             files += 1;
         }
