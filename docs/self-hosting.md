@@ -865,6 +865,9 @@ holds keys only.
   start the previous release. What was written since the upgrade is not in the copy. Do not roll
   an upgrade back one pod at a time: an old pod can't start beside a new one that has migrated.
 - Several replicas need PostgreSQL or MySQL, S3-compatible storage and one shared server key.
+- S3 storage: give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day
+  (`AbortIncompleteMultipartUpload`). The server gives up the parts of an upload that breaks off,
+  but a process that is killed in the middle of one can't, and such parts are in no quota.
 - A stop takes up to 65 seconds: requests in flight get 30, and what still runs after them, such
   as a change of an account's keys or a mail, the rest. The Compose files, the Helm chart, the
   systemd and Podman units and the add-ons here give the server 70; give it as long if you run it
