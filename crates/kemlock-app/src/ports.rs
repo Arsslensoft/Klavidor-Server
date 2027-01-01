@@ -992,6 +992,21 @@ pub trait ItemStore: Send + Sync {
         async { Ok(None) }
     }
 
+    /// The account [`storage_of`](Self::storage_of) counts `owner` towards: the account itself, or
+    /// a space's longest-standing Owner. Writes that add to one account take turns on it. `None`
+    /// for a space where nothing is counted, which the provided method says of every space.
+    fn charged_account(
+        &self,
+        owner: Owner,
+    ) -> impl Future<Output = Result<Option<UserId>, StoreError>> + Send {
+        async move {
+            Ok(match owner {
+                Owner::User(user) => Some(user),
+                Owner::Space(_) => None,
+            })
+        }
+    }
+
     /// [`get_many`](Self::get_many) without what the items seal: `ciphertext`, `item_key` and
     /// `signature` are `None`. Each item once, however often its id is named. For the checks that
     /// compare a write with the stored item, which must not hold the vault in memory to do so.

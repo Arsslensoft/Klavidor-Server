@@ -1891,6 +1891,9 @@ async fn storage_is_counted_to_the_account_that_answers_for_it() {
         .await
         .expect("counted");
     assert_eq!(of_space, Some(counted));
+    for owner in [own, Owner::Space(space)] {
+        assert_eq!(store.charged_account(owner).await, Ok(Some(sam.id)));
+    }
     let member = store
         .storage_of(Owner::User(ana.id))
         .await

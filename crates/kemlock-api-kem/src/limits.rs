@@ -7,21 +7,62 @@ use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
 use kemlock_app::quota::StorageUse;
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId};
-use std::collections::{BTreeMap, HashMap};
-use tokio::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, PoisonError, Weak};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// What a value sealed again may gain over the one it replaces without being counted as growth.
 const RESEAL_SLACK: u64 = 256;
 
-/// The limits are read before the write they hold, not inside it, so the writes of one account
-/// that add something take turns (on one server process).
-static GATES: [Mutex<()>; 64] = [const { Mutex::const_new(()) }; 64];
+/// The limits are read before the write they hold, not inside it, so the writes that add
+/// something to one account take turns (on one server process). One lock for each account that
+/// has a write running or waiting.
+static GATES: LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
 
-/// `user`'s turn to check the limits and write; hold it until the write is done.
-pub(crate) async fn gate(user: UserId) -> MutexGuard<'static, ()> {
-    GATES[usize::from(user.0.as_bytes()[15]) % GATES.len()]
-        .lock()
+/// A turn to check the limits and write.
+pub(crate) type Turn = OwnedMutexGuard<()>;
+
+/// The turn of `account`, the one charged for what is written; hold it until the write is done.
+pub(crate) async fn gate(account: UserId) -> Turn {
+    let lock = {
+        let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = gates.get(&account).and_then(Weak::upgrade) {
+            lock
+        } else {
+            // The locks nobody holds or waits for go here.
+            gates.retain(|_, lock| lock.strong_count() > 0);
+            let lock = Arc::new(Mutex::new(()));
+            gates.insert(account, Arc::downgrade(&lock));
+            lock
+        }
+    };
+    lock.lock_owned().await
+}
+
+/// The turns of every account charged for writes to `owners`, by `writer`. Always taken in the
+/// same order, so two requests can't each wait for the other.
+pub(crate) async fn gate_owners<S: ItemStore>(
+    store: &S,
+    writer: UserId,
+    owners: BTreeSet<Owner>,
+) -> Result<Vec<Turn>, Problem> {
+    let mut accounts = BTreeSet::new();
+    for owner in owners {
+        accounts.insert(charged(store, owner).await?.unwrap_or(writer));
+    }
+    let mut turns = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        turns.push(gate(account).await);
+    }
+    Ok(turns)
+}
+
+async fn charged<S: ItemStore>(store: &S, owner: Owner) -> Result<Option<UserId>, Problem> {
+    store
+        .charged_account(owner)
         .await
+        .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))
 }
 
 /// 413 `storage-limit-exceeded`.
@@ -222,4 +263,24 @@ pub(crate) async fn check_items<S: ItemStore>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn one_account_never_waits_for_another() {
+        // Ids that end alike, as someone who chooses their own would make them.
+        let held = UserId(uuid::Uuid::from_u128(0x0100));
+        let other = UserId(uuid::Uuid::from_u128(0x0200));
+        let soon = Duration::from_millis(50);
+
+        let turn = gate(held).await;
+        assert!(tokio::time::timeout(soon, gate(other)).await.is_ok());
+        assert!(tokio::time::timeout(soon, gate(held)).await.is_err());
+        drop(turn);
+        assert!(tokio::time::timeout(soon, gate(held)).await.is_ok());
+    }
 }

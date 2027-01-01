@@ -8,6 +8,7 @@ use crate::dto::{
 use crate::extract::{
     Authed, BatchBody, Body, dpop_auth_token, dpop_problem, invalid_token, proof_header,
 };
+use crate::limits::gate_owners;
 use crate::problem::{Problem, rate_limited};
 use crate::routes::duplicates::{batch_with_tags, item_with_tags};
 use crate::routes::spaces::{Caller, Env, nonce_header};
@@ -178,7 +179,7 @@ where
     }
     // Before the limits: only who may write an owner learns whether it has room.
     check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
-    let _turn = crate::limits::gate(actor.user).await;
+    let _turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
     crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
@@ -274,7 +275,8 @@ where
         let named: Vec<_> = writes.iter().map(|(w, c)| (w, *c)).collect();
         check_write_rights(&env.spaces, actor.user, &named).await?;
     }
-    let _turn = crate::limits::gate(actor.user).await;
+    let owners = writes.iter().map(|(write, _)| write.owner).collect();
+    let _turns = gate_owners(&env.api.store, actor.user, owners).await?;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
         crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;

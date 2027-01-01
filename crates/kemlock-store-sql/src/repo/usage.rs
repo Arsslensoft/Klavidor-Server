@@ -102,24 +102,26 @@ fn held_by<C: ColumnTrait>(kind: C, id: C, account: Uuid, spaces: &[Uuid]) -> Co
 }
 
 impl SqlStore {
+    /// The account that answers for `owner`; `None` for a space with no confirmed Owner.
+    pub(crate) async fn account_charged(&self, owner: Owner) -> Result<Option<Uuid>, StoreError> {
+        Ok(match owner {
+            Owner::User(user) => Some(user.0),
+            Owner::Space(space) => owners()
+                .filter(members::Column::SpaceId.eq(space.0))
+                .one(self.reader())
+                .await
+                .store()?
+                .map(|row| row.user_id),
+        })
+    }
+
     pub(crate) async fn count_storage(
         &self,
         owner: Owner,
     ) -> Result<Option<StorageUse>, StoreError> {
         let db = self.reader();
-        let account = match owner {
-            Owner::User(user) => user.0,
-            Owner::Space(space) => {
-                let first = owners()
-                    .filter(members::Column::SpaceId.eq(space.0))
-                    .one(db)
-                    .await
-                    .store()?;
-                match first {
-                    Some(row) => row.user_id,
-                    None => return Ok(None),
-                }
-            }
+        let Some(account) = self.account_charged(owner).await? else {
+            return Ok(None);
         };
         let spaces = spaces_of(db, account).await?;
         let items = total(

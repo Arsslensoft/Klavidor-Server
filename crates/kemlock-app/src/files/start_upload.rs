@@ -33,6 +33,12 @@ pub struct Started {
 impl<I: ItemStore, R: SpaceRepo, A: AttachmentRepo, B: BlobStore, C: Clock>
     StartUpload<I, R, A, B, C>
 {
+    /// Whose storage a file of `item` would take, when `actor` may attach one: what the route
+    /// takes its turn on before it starts the upload.
+    pub async fn owner_of(&self, actor: &Actor, item: ItemId) -> Result<Owner, FileError> {
+        item_owner(&self.items, &self.spaces, actor, item).await
+    }
+
     /// `size` is the length of the `KMA1` file the client will send, which the upload must then
     /// match exactly.
     pub async fn execute(

@@ -21,7 +21,8 @@ use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYT
 use kemlock_app::quota::{ItemSize, StorageUse};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
-    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, VersionVector,
+    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
+    VersionVector,
 };
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
@@ -91,6 +92,10 @@ impl Header {
 impl ItemStore for SqlStore {
     async fn storage_of(&self, owner: Owner) -> Result<Option<StorageUse>, StoreError> {
         self.count_storage(owner).await
+    }
+
+    async fn charged_account(&self, owner: Owner) -> Result<Option<UserId>, StoreError> {
+        Ok(self.account_charged(owner).await?.map(UserId))
     }
 
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {

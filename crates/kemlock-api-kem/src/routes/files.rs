@@ -41,6 +41,7 @@ use kemlock_app::spaces::SpaceRepo;
 use kemlock_domain::{Attachment, AttachmentId, ItemId, SpaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
@@ -449,10 +450,20 @@ where
         let item = parse_item(&item)?;
         let request: StartFileRequest = body.json()?;
         crate::limits::server_has_room(&files.0.api.live)?;
-        // Uploads started together take turns, so that one sees what another has claimed.
-        let _turn = crate::limits::gate(authed.actor.user).await;
-        let started = files
-            .start()
+        // Uploads started together against one account take turns, so that one sees what another
+        // has claimed.
+        let start = files.start();
+        let owner = start
+            .owner_of(&authed.actor, item)
+            .await
+            .map_err(|e| files.problem(e))?;
+        let _turns = crate::limits::gate_owners(
+            &files.0.api.store,
+            authed.actor.user,
+            BTreeSet::from([owner]),
+        )
+        .await?;
+        let started = start
             .execute(&authed.actor, item, request.size)
             .await
             .map_err(|e| files.problem(e))?;
