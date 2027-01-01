@@ -5,7 +5,7 @@
 use super::chain::ChainHead;
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::load_state;
+use super::support::load_as;
 use crate::authenticate::Actor;
 use crate::ports::UserRepo;
 use kemlock_domain::SpaceId;
@@ -115,7 +115,7 @@ impl<R: SpaceRepo, U: UserRepo> GetSpace<R, U> {
     /// The space. Someone who is invited or accepted sees their own row, who invited them and
     /// nothing else; someone revoked, or not in the space, gets `NotFound` as if it didn't exist.
     pub async fn execute(&self, actor: &Actor, space: SpaceId) -> Result<SpaceView, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_as(&self.spaces, space, actor.user).await?;
         let me = state
             .member(actor.user)
             .filter(|m| m.state != MemberState::Revoked)
@@ -199,7 +199,7 @@ impl<R: SpaceRepo, U: UserRepo> ListMembers<R, U> {
         actor: &Actor,
         space: SpaceId,
     ) -> Result<Vec<MemberView>, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_as(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         let sees_all = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin)
             || (me.role == SpaceRole::Custom

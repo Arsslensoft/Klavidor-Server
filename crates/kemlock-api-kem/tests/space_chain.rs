@@ -778,10 +778,19 @@ async fn a_member_row_the_chain_does_not_hold_reads_nothing_of_the_chain() {
     .await
     .expect("the row is written");
 
-    for path in [uri(space), format!("{}/pending", uri(space))] {
+    let seen = format!("/kem/v1/spaces/{space}");
+    let members = format!("{seen}/members");
+    for path in [
+        uri(space),
+        format!("{}/pending", uri(space)),
+        seen.clone(),
+        members.clone(),
+    ] {
         let reply = eve.get(&path).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
     }
+    assert_eq!(sam.get(&seen).await.status, StatusCode::OK);
+    assert_eq!(sam.get(&members).await.status, StatusCode::OK);
     assert_eq!(sam.get(&uri(space)).await.status, StatusCode::OK);
     let pending = sam.get(&format!("{}/pending", uri(space))).await;
     assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.json());

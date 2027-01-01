@@ -60,6 +60,27 @@ pub(crate) async fn load_state<R: SpaceRepo>(
     spaces.load(id).await?.ok_or(SpacesError::NotFound)
 }
 
+/// [`load_state`] for what `user` reads or writes as a member. A row that says confirmed on a
+/// chained space whose chain doesn't hold them so is `NotFound`: with no record behind it, it
+/// opens nothing. Invited and accepted rows are left to the caller, and the state is whole, so it
+/// can be a change's base.
+pub(crate) async fn load_as<R: SpaceRepo>(
+    spaces: &R,
+    id: SpaceId,
+    user: UserId,
+) -> Result<SpaceState, SpacesError> {
+    let state = load_state(spaces, id).await?;
+    if state.member(user).is_some_and(|m| m.is_confirmed())
+        && spaces
+            .chain_confirmed_members(id)
+            .await?
+            .is_some_and(|by_chain| !by_chain.contains(&user))
+    {
+        return Err(SpacesError::NotFound);
+    }
+    Ok(state)
+}
+
 /// Records an event; a failure to record is logged, never returned, as in the item use cases.
 pub(crate) async fn record<V: EventLog>(
     events: &V,
