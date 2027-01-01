@@ -162,7 +162,7 @@ where
     .await?
     .pop()
     .ok_or_else(|| Problem::bad_request("there is no item to write"))?;
-    let _turn = crate::limits::gate(actor.user).await;
+    let turn = crate::limits::gate(actor.user).await;
     crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
@@ -183,6 +183,8 @@ where
                 .await?
         }
     };
+    // The item is stored: the next write needn't wait for the tags.
+    drop(turn);
     let status = if expected.is_none() {
         StatusCode::CREATED
     } else {
@@ -243,7 +245,7 @@ where
     .into_iter()
     .map(|(collection, write)| (write, collection))
     .collect();
-    let _turn = crate::limits::gate(actor.user).await;
+    let turn = crate::limits::gate(actor.user).await;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
         crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;
@@ -256,6 +258,8 @@ where
     {
         let writes = writes.into_iter().map(|(w, _)| w).collect();
         let stored = env.api.put_batch().execute(&actor, writes).await?;
+        // Stored: the next write needn't wait for the tags.
+        drop(turn);
         if tags.is_empty() {
             return Ok(Json(BatchResponse {
                 items: stored.iter().map(ItemDto::from_item).collect(),
@@ -277,6 +281,7 @@ where
         .put_space_batch(env.spaces.clone())
         .execute(&actor, writes)
         .await?;
+    drop(turn);
     if !tags.is_empty() {
         let mut answer = env
             .api

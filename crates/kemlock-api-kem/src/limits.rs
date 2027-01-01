@@ -24,9 +24,10 @@ pub(crate) async fn gate(user: UserId) -> MutexGuard<'static, ()> {
     GATES[stripe(user, GATES.len())].lock().await
 }
 
-/// `user`'s turn to have duplicates listed: one listing of an account runs at a time. Which
-/// accounts share a turn depends on a key of this process, so nobody can choose it.
-pub(crate) async fn listing_turn(user: UserId) -> MutexGuard<'static, ()> {
+/// `user`'s turn for the duplicate cleaner's reading: one listing or tag upload of an account
+/// runs at a time. Which accounts share a turn depends on a key of this process, so nobody can
+/// choose it.
+pub(crate) async fn dedup_turn(user: UserId) -> MutexGuard<'static, ()> {
     static TURNS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
     TURNS[stripe(user, TURNS.len())].lock().await
 }

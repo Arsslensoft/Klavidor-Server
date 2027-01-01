@@ -24,6 +24,10 @@ pub const MAX_DISMISSED_ITEMS: usize = 500;
 pub const MAX_DISMISSALS_PER_OWNER: usize = 5_000;
 /// The most item ids all of an owner's answers name together.
 pub const MAX_DISMISSED_IDS_PER_OWNER: usize = 100_000;
+/// The most tags an owner keeps, over all items.
+pub const MAX_TAGS_PER_OWNER: u64 = 250_000;
+/// The most matches a written item is told of.
+pub const MAX_MATCHES_PER_ITEM: usize = 500;
 /// The first dedup key version of an owner.
 pub const FIRST_VERSION: u32 = 1;
 
@@ -111,6 +115,44 @@ pub fn group_pairs(pairs: impl IntoIterator<Item = (DedupTag, ItemId)>) -> Vec<D
         }
     }
     groups
+}
+
+/// For each of `written`, the other items of `tagged` that share a tag with it, sorted, at most
+/// [`MAX_MATCHES_PER_ITEM`]. `written` is in the order the items were written: one written later
+/// had no tags yet when an earlier one was stored, so it isn't among the earlier one's matches.
+pub fn matches_of(
+    written: &[ItemId],
+    tagged: impl IntoIterator<Item = (DedupTag, ItemId)>,
+) -> HashMap<ItemId, Vec<ItemId>> {
+    let order: HashMap<ItemId, usize> = written.iter().zip(0..).map(|(id, n)| (*id, n)).collect();
+    let mut by_tag: HashMap<DedupTag, BTreeSet<ItemId>> = HashMap::new();
+    let mut own: HashMap<ItemId, Vec<DedupTag>> = HashMap::new();
+    for (tag, item) in tagged {
+        by_tag.entry(tag).or_default().insert(item);
+        if order.contains_key(&item) {
+            own.entry(item).or_default().push(tag);
+        }
+    }
+    written
+        .iter()
+        .zip(0..)
+        .map(|(item, at)| {
+            let mut found: BTreeSet<ItemId> = BTreeSet::new();
+            for tag in own.get(item).into_iter().flatten() {
+                let others = by_tag
+                    .get(tag)
+                    .into_iter()
+                    .flatten()
+                    .filter(|other| *other != item && order.get(*other).is_none_or(|n| *n < at))
+                    .take(MAX_MATCHES_PER_ITEM);
+                found.extend(others);
+                while found.len() > MAX_MATCHES_PER_ITEM {
+                    found.pop_last();
+                }
+            }
+            (*item, found.into_iter().collect())
+        })
+        .collect()
 }
 
 /// A saved "Not duplicates" answer.
@@ -253,6 +295,20 @@ mod tests {
         let mut ids: Vec<ItemId> = (0..n).map(|_| ItemId::random()).collect();
         ids.sort();
         ids
+    }
+
+    #[test]
+    fn matches_leave_out_what_was_written_later_and_stop_at_the_most() {
+        let items = ids(3);
+        let (a, b, c) = (items[0], items[1], items[2]);
+        let tagged = [(tag(1), a), (tag(1), b), (tag(2), b), (tag(2), c)];
+        let found = matches_of(&[b, a], tagged);
+        assert_eq!(found[&b], vec![c]);
+        assert_eq!(found[&a], vec![b]);
+
+        let many = ids(MAX_MATCHES_PER_ITEM + 20);
+        let found = matches_of(&many[..1], many.iter().map(|id| (tag(1), *id)));
+        assert_eq!(found[&many[0]], many[1..=MAX_MATCHES_PER_ITEM]);
     }
 
     #[test]

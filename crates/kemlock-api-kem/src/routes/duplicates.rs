@@ -61,6 +61,11 @@ impl From<DedupError> for Problem {
                 Problem::new(StatusCode::FORBIDDEN, "forbidden", "This isn't allowed").detail(why)
             }
             DedupError::Invalid(why) => Problem::bad_request(why),
+            DedupError::TooManyTags => Problem::new(
+                StatusCode::CONFLICT,
+                "too-many-tags",
+                "Too many duplicate tags are stored for this owner",
+            ),
             DedupError::TooManyDismissals => Problem::new(
                 StatusCode::CONFLICT,
                 "too-many-dismissals",
@@ -179,19 +184,26 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         tags: TagSet,
     ) -> Value {
         let mut answer = json!(ItemDto::from_item(item));
-        let outcome = StoreTags {
-            tags: self.store.clone(),
-            spaces,
-        }
-        .after_write(actor, item, tags)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "couldn't store an item's tags");
-            TagOutcome {
-                stored: false,
-                matches: Vec::new(),
+        let not_stored = || TagOutcome {
+            stored: false,
+            matches: Vec::new(),
+        };
+        // No tags are added on a full disk: the item waits for them, as after a failure.
+        let outcome = if self.live.storage_low() {
+            not_stored()
+        } else {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            StoreTags {
+                tags: self.store.clone(),
+                spaces,
             }
-        });
+            .after_write(actor, item, tags)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "couldn't store an item's tags");
+                not_stored()
+            })
+        };
         answer["tagsStored"] = json!(outcome.stored);
         if outcome.stored {
             answer["matches"] = json!(
@@ -224,14 +236,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             .map(|i| i.id)
             .filter(|id| tags.contains_key(id))
             .collect();
-        let outcomes = StoreTags {
-            tags: self.store.clone(),
-            spaces,
-        }
-        .after_batch(actor, items, tags)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "couldn't store a batch's tags");
+        let not_stored = || -> Vec<(ItemId, TagOutcome)> {
             ids.iter()
                 .map(|id| {
                     (
@@ -243,7 +248,22 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     )
                 })
                 .collect()
-        });
+        };
+        let outcomes: Vec<(ItemId, TagOutcome)> = if self.live.storage_low() {
+            not_stored()
+        } else {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            StoreTags {
+                tags: self.store.clone(),
+                spaces,
+            }
+            .after_batch(actor, items, tags)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "couldn't store a batch's tags");
+                not_stored()
+            })
+        };
         answer["tags"] = Value::Array(
             outcomes
                 .iter()
@@ -467,6 +487,10 @@ where
     })?)?;
     let request: TagsRequest = body.json()?;
     let tags = tag_set(request.tag_version, &request.tags)?;
+    if !tags.tags.is_empty() {
+        crate::limits::server_has_room(&env.api.live)?;
+    }
+    let _turn = crate::limits::dedup_turn(caller.actor().user).await;
     let matches = BackfillTags {
         tags: env.store.clone(),
         items: env.store.clone(),
@@ -493,7 +517,7 @@ where
 {
     let owner = owner_of(query)?;
     // One at a time for an account: a listing reads and groups everything the owner tagged.
-    let _turn = crate::limits::listing_turn(caller.actor().user).await;
+    let _turn = crate::limits::dedup_turn(caller.actor().user).await;
     let report = ListDuplicates {
         tags: env.store.clone(),
         dismissals: env.store.clone(),

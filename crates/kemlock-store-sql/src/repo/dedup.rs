@@ -13,15 +13,15 @@ use crate::tables::items::owner_parts;
 use crate::tables::{dedup_owners, duplicate_dismissals, item_tags, items};
 use kemlock_app::dedup::{DismissalStore, TagStore};
 use kemlock_app::ports::StoreError;
-use kemlock_domain::dedup::group_pairs;
+use kemlock_domain::dedup::{group_pairs, matches_of};
 use kemlock_domain::{
     DedupTag, Dismissal, DismissalId, DuplicateGroup, ItemId, MatchingSettings, Owner, Revision,
     TagSet, UserId,
 };
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
@@ -66,6 +66,35 @@ pub(super) async fn live_items<C: ConnectionTrait>(
         .await
         .store()?;
     Ok(rows.into_iter().collect())
+}
+
+/// How many ids or tags one query names.
+const CHUNK: usize = 500;
+
+/// [`live_items`] among `ids`.
+async fn live_among<C: ConnectionTrait>(
+    db: &C,
+    owner: Owner,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, i64>, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    let mut live = HashMap::new();
+    for chunk in ids.chunks(CHUNK) {
+        let rows: Vec<(Uuid, i64)> = items::Entity::find()
+            .select_only()
+            .column(items::Column::Id)
+            .column(items::Column::Revision)
+            .filter(items::Column::Id.is_in(chunk.iter().copied()))
+            .filter(items::Column::OwnerType.eq(owner_type))
+            .filter(items::Column::OwnerId.eq(owner_id))
+            .filter(items::Column::DeletedAt.is_null())
+            .into_tuple()
+            .all(db)
+            .await
+            .store()?;
+        live.extend(rows);
+    }
+    Ok(live)
 }
 
 /// The owner's tag rows under `version` whose item is live at the revision the tag was made for.
@@ -251,24 +280,61 @@ impl TagStore for SqlStore {
         finish(txn, outcome, "a failed tag write").await
     }
 
-    async fn matches(
+    async fn matches_many(
         &self,
         owner: Owner,
         version: u32,
-        item: ItemId,
-    ) -> Result<Vec<ItemId>, StoreError> {
-        let rows = valid_rows(self.reader(), owner, version).await?;
-        let mine: BTreeSet<&[u8]> = rows
-            .iter()
-            .filter(|row| row.item_id == item.0)
-            .map(|row| row.tag.as_slice())
-            .collect();
-        let others: BTreeSet<ItemId> = rows
-            .iter()
-            .filter(|row| row.item_id != item.0 && mine.contains(row.tag.as_slice()))
-            .map(|row| ItemId(row.item_id))
-            .collect();
-        Ok(others.into_iter().collect())
+        written: &[ItemId],
+    ) -> Result<HashMap<ItemId, Vec<ItemId>>, StoreError> {
+        let db = self.reader();
+        let of_version = || {
+            item_tags::Entity::find()
+                .filter(owner_filter(owner))
+                .filter(item_tags::Column::KeyVersion.eq(i64::from(version)))
+        };
+        // The tags of the written items, then the rows that share one: both read by index.
+        let mut tags: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let ids: Vec<Uuid> = written.iter().map(|id| id.0).collect();
+        for chunk in ids.chunks(CHUNK) {
+            let rows = of_version()
+                .filter(item_tags::Column::ItemId.is_in(chunk.iter().copied()))
+                .all(db)
+                .await
+                .store()?;
+            tags.extend(rows.into_iter().map(|row| row.tag));
+        }
+        let tags: Vec<Vec<u8>> = tags.into_iter().collect();
+        let mut rows = Vec::new();
+        for chunk in tags.chunks(CHUNK) {
+            rows.extend(
+                of_version()
+                    .filter(item_tags::Column::Tag.is_in(chunk.iter().cloned()))
+                    .all(db)
+                    .await
+                    .store()?,
+            );
+        }
+        let sharing: BTreeSet<Uuid> = rows.iter().map(|row| row.item_id).collect();
+        let live = live_among(db, owner, &sharing.into_iter().collect::<Vec<_>>()).await?;
+        let written = written.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let pairs = rows
+                .iter()
+                .filter(|row| live.get(&row.item_id) == Some(&row.item_revision))
+                .map(|row| Ok((tag_of(row)?, ItemId(row.item_id))))
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            Ok::<_, StoreError>(matches_of(&written, pairs))
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("matching stopped: {e}")))?
+    }
+
+    async fn tag_count(&self, owner: Owner) -> Result<u64, StoreError> {
+        item_tags::Entity::find()
+            .filter(owner_filter(owner))
+            .count(self.reader())
+            .await
+            .store()
     }
 
     async fn groups(&self, owner: Owner, version: u32) -> Result<Vec<DuplicateGroup>, StoreError> {

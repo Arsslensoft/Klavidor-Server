@@ -20,6 +20,9 @@ pub enum DedupError {
     /// The owner has as many "Not duplicates" answers saved as it may.
     #[error("too many saved answers")]
     TooManyDismissals,
+    /// The owner has as many duplicate tags stored as it may.
+    #[error("too many duplicate tags")]
+    TooManyTags,
     /// Server matching is off for the owner, so there is nothing to upload or group.
     #[error("server matching is off for this owner")]
     MatchingOff,

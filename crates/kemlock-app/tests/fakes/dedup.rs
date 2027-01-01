@@ -5,7 +5,7 @@
 use super::FakeStore;
 use kemlock_app::dedup::{DismissalStore, TagStore};
 use kemlock_app::ports::StoreError;
-use kemlock_domain::dedup::group_pairs;
+use kemlock_domain::dedup::{group_pairs, matches_of};
 use kemlock_domain::{
     DedupTag, Dismissal, DismissalId, DuplicateGroup, ItemId, MatchingSettings, Owner, Revision,
     TagSet, UserId,
@@ -159,24 +159,29 @@ impl TagStore for FakeStore {
         Ok(true)
     }
 
-    async fn matches(
+    async fn matches_many(
         &self,
         owner: Owner,
         version: u32,
-        item: ItemId,
-    ) -> Result<Vec<ItemId>, StoreError> {
-        let valid = self.valid_tags(owner, version);
-        let Some((_, mine)) = valid.iter().find(|(id, _)| *id == item) else {
-            return Ok(Vec::new());
-        };
-        let mine: BTreeSet<&DedupTag> = mine.iter().collect();
-        let mut others: Vec<ItemId> = valid
-            .iter()
-            .filter(|(id, tags)| *id != item && tags.iter().any(|t| mine.contains(t)))
-            .map(|(id, _)| *id)
-            .collect();
-        others.sort();
-        Ok(others)
+        written: &[ItemId],
+    ) -> Result<HashMap<ItemId, Vec<ItemId>>, StoreError> {
+        let pairs = self
+            .valid_tags(owner, version)
+            .into_iter()
+            .flat_map(|(id, tags)| tags.into_iter().map(move |t| (t, id)));
+        Ok(matches_of(written, pairs))
+    }
+
+    async fn tag_count(&self, owner: Owner) -> Result<u64, StoreError> {
+        let count: usize = self
+            .dedup
+            .lock()
+            .tags
+            .values()
+            .filter(|s| s.owner == owner)
+            .map(|s| s.tags.len())
+            .sum();
+        Ok(count as u64)
     }
 
     async fn groups(&self, owner: Owner, version: u32) -> Result<Vec<DuplicateGroup>, StoreError> {

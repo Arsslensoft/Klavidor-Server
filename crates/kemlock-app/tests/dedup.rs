@@ -315,6 +315,28 @@ async fn a_batch_stores_the_tags_of_the_items_that_carried_them() {
 }
 
 #[tokio::test]
+async fn a_batch_tells_each_item_of_the_ones_written_before_it() {
+    let s = Scene::new();
+    let sam = s.user("sam@example.org").await;
+    s.turn_on(sam).await;
+    let old = s.put_tagged(sam, 1, &[4]).await;
+    let a = s.put(sam, ItemId::random(), 1).await;
+    let b = s.put(sam, ItemId::random(), 1).await;
+    let mut tags = HashMap::new();
+    tags.insert(a.id, set(1, &[4]));
+    tags.insert(b.id, set(1, &[4]));
+    let outcomes = s
+        .store_tags()
+        .after_batch(&actor(sam), &[a.clone(), b.clone()], tags)
+        .await
+        .expect("stored");
+    assert_eq!(outcomes[0].1.matches, vec![old.id]);
+    let mut both = vec![old.id, a.id];
+    both.sort();
+    assert_eq!(outcomes[1].1.matches, both);
+}
+
+#[tokio::test]
 async fn turning_matching_off_deletes_every_tag() {
     let s = Scene::new();
     let sam = s.user("sam@example.org").await;
