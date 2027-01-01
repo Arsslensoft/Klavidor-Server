@@ -33,8 +33,8 @@ export function useReportSettings(): { settings: ReportSettings; isLoading: bool
     enabled: account !== '',
     staleTime: Number.POSITIVE_INFINITY,
   });
-  // The item the writes go to: found by its id, not as the first of its kind.
-  const item = useMemo(() => settingsItemOf(settingsItems, id.data), [settingsItems, id.data]);
+  // The item the writes go to: found by its id, not as the first of its kind, and the account's own.
+  const item = useMemo(() => settingsItemOf(settingsItems, id.data, account), [settingsItems, id.data, account]);
   const settings = useMemo(
     () => (item ? readSettings(item.data, item.id) : defaultSettings(id.data ?? '')),
     [item, id.data],
@@ -44,7 +44,10 @@ export function useReportSettings(): { settings: ReportSettings; isLoading: bool
     async (wanted: SettingsChange): Promise<ReportSettings> => {
       const settingsId = await settingsItemId(account);
       for (let attempt = 0; ; attempt += 1) {
-        const existing = vaultStore.items.get(settingsId);
+        // Another owner's item under this id is not ours to read or to seal the settings for: the
+        // write then goes as a new item, which the server refuses, and the person is told.
+        const held = vaultStore.items.get(settingsId);
+        const existing = held && settingsItemOf([held], settingsId, account);
         const next = changeSettings(readSettings(existing?.data, settingsId), wanted, Date.now());
         try {
           await mutateAsync({
