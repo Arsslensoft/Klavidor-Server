@@ -430,9 +430,18 @@ A version replaces the **head** only at a **higher revision**. A record whose li
 receiver's head, and whose revision is not above the head's, is refused, not merged: a replica that
 re-signs an old ciphertext as a new change naming the current head in its lineage can't roll the
 item back, with or without a writer signature. A conflict between two servers' concurrent edits is
-unaffected (neither lineage names the other), and so is a device's merge of the head with a sibling
-that is further along: only the head's revision counts, because the server makes the merge the
-head's plus one.
+unaffected (neither lineage names the other).
+
+The same holds for a **sibling**. A writer signs neither a change's id nor its lineage, so naming a
+version is only the sending server's word, and the signed revision has to agree: a version replaces
+one it names only at a higher revision, or, while the vault is still ranked by clock, at no lower a
+one. Otherwise both are kept, so an old version signed again as a new change can't drop an edit
+that is as far along as it. A device's merge is written at the head's revision plus one, above
+every sibling it read where the vault ranks by revision. Across a replacement of the vault key the
+keys decide instead: a version the current keys open replaces the ones they don't, whatever the
+revisions. What stays possible is a version of a higher revision than an unmerged edit, sent again
+with that edit in its lineage: ruling it out needs the writer to sign what a version replaces,
+which the formats do not do yet.
 
 ### Per-origin quotas
 
@@ -447,8 +456,8 @@ the defaults leave room for; the bound is what keeps one malicious replica from 
 
 The **lineage** of a version is the versions it replaced. The origin works it out once, for a
 change it accepted, as every earlier change of the item in its change log except the versions it
-holds as siblings at that moment, and signs it with the record. A version that is in another's
-lineage is **replaced**.
+holds as siblings at that moment, and signs it with the record. A version that is in the lineage
+of one far enough ahead of it ("Rollback") is **replaced**.
 
 Servers can't merge items, so they keep every version that nothing replaced. A version of a personal
 vault sealed under a key version older than the account's replaces none that isn't, and is not kept

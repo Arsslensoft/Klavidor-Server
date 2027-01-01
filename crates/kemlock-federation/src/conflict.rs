@@ -52,10 +52,26 @@ impl Version {
         (!self.stale, revision, self.hlc, self.key)
     }
 
-    /// Whether this version replaces `other`: it names it, and it is not one under replaced keys
-    /// naming one the current keys open.
-    fn replaces(&self, other: &Version) -> bool {
-        self.key != other.key && self.lineage.contains(&other.key) && (!self.stale || other.stale)
+    /// Whether this version replaces `other`: it names it, and it is far enough ahead of it.
+    ///
+    /// Naming a version is only the sending server's word (a writer signs neither the change's id
+    /// nor its lineage), so the signed revision has to agree: higher than the other's, or, with
+    /// [`Rank::Clock`], no lower, as a device that merges two versions by clock may write the
+    /// result at the revision of one of them. An old version re-signed as a new change can't drop
+    /// one that is as far along as it. Across a key replacement the keys decide instead: one the
+    /// current keys open replaces what they don't open, and never the other way round.
+    fn replaces(&self, other: &Version, by: Rank) -> bool {
+        if self.key == other.key || !self.lineage.contains(&other.key) {
+            return false;
+        }
+        match (self.stale, other.stale) {
+            (false, true) => true,
+            (true, false) => false,
+            _ => match by {
+                Rank::Clock => self.revision >= other.revision,
+                Rank::Revision => self.revision > other.revision,
+            },
+        }
     }
 }
 
@@ -117,10 +133,9 @@ pub fn merge_ranked(
             })
     });
     let known = regressed
-        || held.iter().any(|v| {
-            v.key == incoming.key
-                || (v.lineage.contains(&incoming.key) && (!v.stale || incoming.stale))
-        });
+        || held
+            .iter()
+            .any(|v| v.key == incoming.key || v.replaces(incoming, rank));
 
     let mut all: Vec<&Version> = held.iter().collect();
     if !known {
@@ -130,7 +145,7 @@ pub fn merge_ranked(
     let mut maximal: Vec<&Version> = all
         .iter()
         .copied()
-        .filter(|v| !all.iter().any(|w| w.replaces(v)))
+        .filter(|v| !all.iter().any(|w| w.replaces(v, rank)))
         .collect();
     maximal.sort_by_key(|v| std::cmp::Reverse(v.rank(rank)));
 
@@ -412,6 +427,33 @@ mod tests {
         // The same revision doesn't replace it either.
         let same = v(2, 5, 99, 5, &[head.key]);
         assert!(merge(std::slice::from_ref(&head), Some(head.key), &same).regressed);
+    }
+
+    #[test]
+    fn naming_a_sibling_drops_it_only_from_further_along() {
+        let base = v(1, 1, 10, 1, &[]);
+        let head = v(1, 2, 30, 3, &[base.key]);
+        let sibling = v(2, 5, 20, 3, &[base.key]);
+        let held = [head.clone(), sibling.clone()];
+        // An older version, signed once more as a new change that names the sibling.
+        let replay = v(3, 9, 99, 2, &[sibling.key]);
+        for rank in [Rank::Clock, Rank::Revision] {
+            let m = merge_ranked(&held, Some(head.key), &replay, rank);
+            assert!(m.kept && m.dropped.is_empty(), "{rank:?}");
+            // Held first, it doesn't keep the sibling out either.
+            let m = merge_ranked(std::slice::from_ref(&replay), Some(replay.key), &sibling, rank);
+            assert!(m.kept && m.dropped.is_empty(), "{rank:?}");
+            assert_eq!(m.head, if rank == Rank::Clock { replay.key } else { sibling.key });
+        }
+        // By revision, one no further along than the sibling doesn't drop it.
+        let level = v(3, 10, 99, 3, &[sibling.key]);
+        let m = merge_ranked(&held, Some(head.key), &level, Rank::Revision);
+        assert!(m.kept && m.dropped.is_empty());
+        // One further along does.
+        let next = v(1, 3, 40, 4, &[head.key, sibling.key]);
+        let m = merge_ranked(&held, Some(head.key), &next, Rank::Revision);
+        assert_eq!(m.head, next.key);
+        assert_eq!(m.dropped.len(), 2);
     }
 
     #[test]
