@@ -93,9 +93,9 @@ fn public_v4(ip: Ipv4Addr) -> bool {
 }
 
 /// Extracts an embedded IPv4 address carried inside an IPv6 transition prefix:
-/// IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96` and
-/// `64:ff9b:1::/48`), and 6to4 (`2002::/16`). Deprecated SIIT IPv4-translated (`::ffff:0:0:0/96`)
-/// is never public or LAN-routable and is rejected separately.
+/// IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), well-known NAT64 (`64:ff9b::/96`),
+/// and 6to4 (`2002::/16`). Deprecated SIIT IPv4-translated (`::ffff:0:0:0/96`) and local-use NAT64
+/// are never public or LAN-routable and are rejected separately.
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return Some(v4);
@@ -107,7 +107,7 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
         (s[7] >> 8) as u8,
         (s[7] & 0xff) as u8,
     );
-    if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..3] == [0x64, 0xff9b, 1] {
+    if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
         return Some(tail);
     }
     if s[0] == 0x2002 {
@@ -127,10 +127,14 @@ fn is_aws_imds_v6(ip: Ipv6Addr) -> bool {
     s[0] == 0xfd00 && s[1] == 0x0ec2
 }
 
-/// Whether `ip` is in Teredo (`2001:0000::/32`) or deprecated IPv4-translated (`::ffff:0:0:0/96`).
+/// Whether `ip` is in Teredo (`2001:0000::/32`), deprecated IPv4-translated (`::ffff:0:0:0/96`),
+/// or local-use NAT64 (`64:ff9b:1::/48`, RFC 8215). In the last, where the IPv4 address sits
+/// depends on the prefix length the network chose, so no reading of it can be trusted.
 fn is_unroutable_transition_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
-    (s[0] == 0x2001 && s[1] == 0) || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+    (s[0] == 0x2001 && s[1] == 0)
+        || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+        || s[..3] == [0x64, 0xff9b, 1]
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
@@ -862,6 +866,9 @@ mod tests {
             "192.88.99.1",
             "64:ff9b:1::7f00:1",
             "64:ff9b:1:2:3:4:a00:1",
+            "64:ff9b:1::808:808",
+            // 169.254.169.254 under a /48 prefix, whose last 32 bits read as 8.8.8.8.
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
             "::ffff:0:8.8.8.8",
             "0:0:0:0:ffff:0:808:808",
             "100::1",
@@ -893,7 +900,6 @@ mod tests {
             "2002:808:808::1",
             "192.88.98.1",
             "192.88.100.1",
-            "64:ff9b:1::808:808",
             "100:0:0:1::1",
             "2001:3::1",
             "2001:2:1::1",
@@ -1276,6 +1282,7 @@ mod tests {
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
             "2002:a9fe:a9fe::1",
             "::169.254.169.254",
             "::ffff:0:169.254.169.254",
