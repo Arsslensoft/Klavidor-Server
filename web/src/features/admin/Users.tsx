@@ -163,16 +163,23 @@ function UserRow({
 function OwnerPanel({
   space,
   candidates,
+  busy,
+  error,
   onConfirm,
   onCancel,
 }: {
   space: AdminSpace;
   candidates: AdminUser[];
-  onConfirm: (userId: string) => void | Promise<void>;
+  busy?: boolean | undefined;
+  error?: unknown;
+  /** Answers false when the request failed: the question then stays. */
+  onConfirm: (userId: string) => Promise<boolean>;
   onCancel: () => void;
 }) {
   const t = useT();
   const [pick, setPick] = useState(candidates[0]?.id ?? '');
+  const [asking, setAsking] = useState(false);
+  const chosen = candidates.find((user) => user.id === pick);
   return (
     <div className="adm-pad" role="group" aria-label={t('admin.users.owner.title')}>
       <SelectBox
@@ -180,16 +187,33 @@ function OwnerPanel({
         value={pick}
         onChange={setPick}
         hint={t('admin.users.owner.hint')}
-        options={candidates.map((user) => ({ value: user.id, label: user.name ?? user.email }))}
+        // The address first: people choose their own names, and may choose another's.
+        options={candidates.map((user) => ({
+          value: user.id,
+          label: user.name ? t('admin.users.owner.option', { email: user.email, name: user.name }) : user.email,
+        }))}
       />
       <div className="actions">
         <Button size="small" onPress={onCancel}>
           {t('action.cancel')}
         </Button>
-        <Button size="small" variant="primary" isDisabled={pick === ''} onPress={() => onConfirm(pick)}>
+        <Button size="small" variant="primary" isDisabled={!chosen} onPress={() => setAsking(true)}>
           {t('admin.users.owner.confirm')}
         </Button>
       </div>
+      <ConfirmDialog
+        isOpen={asking && chosen !== undefined}
+        onOpenChange={setAsking}
+        title={t('admin.users.owner.askTitle', { email: chosen?.email ?? '' })}
+        confirmLabel={t('admin.users.owner.confirm')}
+        pending={busy}
+        onConfirm={async () => {
+          if (chosen && (await onConfirm(chosen.id))) setAsking(false);
+        }}
+      >
+        <p>{t('admin.users.owner.askBody', { space: space.id.slice(0, 8) })}</p>
+        {error ? <ErrorNotice error={error} /> : null}
+      </ConfirmDialog>
     </div>
   );
 }
@@ -516,13 +540,17 @@ export function UsersView(props: UsersViewProps) {
         <p className="hint adm-pad">{t('admin.users.spaces.nameNote')}</p>
         {ownerOf ? (
           <OwnerPanel
+            key={ownerOf.id}
             space={ownerOf}
             candidates={candidates}
+            busy={props.busy}
+            error={props.error}
             onCancel={() => setOwnerOf(null)}
             onConfirm={async (userId) => {
               const done = await props.onChangeOwner(ownerOf, userId);
-              if (done === false) return;
+              if (done === false) return false;
               setOwnerOf(null);
+              return true;
             }}
           />
         ) : null}
