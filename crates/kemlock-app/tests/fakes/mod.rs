@@ -70,6 +70,7 @@ struct StoreInner {
     devices: HashMap<DeviceId, Device>,
     /// The second key of a device, with the DPoP thumbprint it was written for.
     second_keys: HashMap<DeviceId, (String, [u8; 32])>,
+    registered_keys: HashMap<DeviceId, String>,
     /// Another server speaks for the accounts here, as at a replica: nothing is enrolled.
     speaks_elsewhere: bool,
     /// What another request does between a renewal's check and its write.
@@ -859,6 +860,9 @@ impl DeviceRepo for FakeStore {
     ) -> Result<(), StoreError> {
         let mut g = self.lock();
         g.devices.insert(device.id, device.clone());
+        if let Some(jkt) = &device.dpop_jkt {
+            g.registered_keys.insert(device.id, jkt.clone());
+        }
         match (second_key, &device.dpop_jkt) {
             (Some(hash), Some(jkt)) => {
                 g.second_keys.insert(device.id, (jkt.clone(), hash));
@@ -868,6 +872,10 @@ impl DeviceRepo for FakeStore {
             }
         }
         Ok(())
+    }
+
+    async fn registered_key(&self, id: DeviceId) -> Result<Option<String>, StoreError> {
+        Ok(self.lock().registered_keys.get(&id).cloned())
     }
 
     async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {

@@ -608,6 +608,16 @@ pub trait DeviceRepo: Send + Sync {
         self.register(device)
     }
 
+    /// The thumbprint of the DPoP key the device last registered with at this server, kept when
+    /// it is signed out. The default keeps none.
+    fn registered_key(
+        &self,
+        id: DeviceId,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
     /// The hash of the second key the device holds for the DPoP key it has now. The default
     /// holds none.
     fn second_key(

@@ -190,3 +190,31 @@ async fn a_device_let_in_by_an_approval_is_mailed_as_new() {
         ["Test device", "Firefox on Linux"]
     );
 }
+
+#[tokio::test]
+async fn a_known_device_id_with_another_key_is_mailed_as_new() {
+    let mailbox = Arc::new(Mailbox::default());
+    let app = App::mailing(true, mailbox.clone());
+    let client = app.client();
+    let session = register_and_sign_in(&client, EMAIL).await;
+    let device = || json!({"id": session.device_id, "name": "Test device", "kind": "kemlock-cli"});
+    mailbox.new_devices(1).await;
+
+    // Signed out, the device holds no key, and the one it had is still known.
+    app.clock.advance(Duration::seconds(5));
+    let out = client
+        .post_authed("/kem/v1/auth/sign-out", &session.access_token, json!({}))
+        .await;
+    assert!(out.status.is_success(), "{:?}", out.status);
+    let back = sign_in_reply(&client, EMAIL, device()).await;
+    assert_eq!(back.status, StatusCode::OK, "{:?}", back.json());
+    mailbox.settle().await;
+    assert_eq!(mailbox.new_devices(1).await.len(), 1);
+
+    // Another key under the same id is another device.
+    app.clock.advance(Duration::seconds(5));
+    let other = app.client();
+    let signed = sign_in_reply(&other, EMAIL, device()).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    mailbox.new_devices(2).await;
+}
