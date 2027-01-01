@@ -65,14 +65,23 @@ where
             .map(|(_, data)| data.mailbox))
     }
 
-    /// Sends a first code to `address`, to check it is one the person reads. An account that already has the method loses it here: it is on again once the code is
-    /// entered ([`TwoStep::email_confirm`]).
+    /// Sends a first code to `address`, to check it is one the person reads; the method is on once
+    /// the code is entered ([`TwoStep::email_confirm`]). An account that has it on already is
+    /// refused with `Duplicate`: it is taken off with a proof first.
     pub async fn email_begin(&self, user: UserId, address: &str) -> Result<(), AppError> {
         self.email_allowed()?;
         let address = address.trim();
         let to = Email::parse(address)
             .map_err(|_| AppError::Invalid("the email address isn't valid"))?;
-        self.two_factor.remove(user, TwoFactorMethod::Email).await?;
+        // Read under the account's lock: a method confirmed meanwhile stays on.
+        self.two_factor
+            .update_method(user, TwoFactorMethod::Email, |row| {
+                if row.is_some_and(|row| row.enabled) {
+                    return Err(AppError::Duplicate);
+                }
+                Ok((TwoFactorWrite::Keep, ()))
+            })
+            .await?;
         let now = self.env.now();
         // Asking for a new code does not give back the wrong entries the last one used: they carry
         // over while that code is still good, so a code can't be guessed at by asking again.

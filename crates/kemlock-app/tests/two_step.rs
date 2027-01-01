@@ -281,16 +281,31 @@ async fn an_address_is_confirmed_with_a_first_code_before_the_method_is_on() {
 }
 
 #[tokio::test]
-async fn beginning_again_takes_the_method_off_until_the_new_address_is_confirmed() {
+async fn a_method_that_is_on_is_not_begun_again() {
     let fx = Fx::new();
     let user = fx.user().await.id;
     fx.enable_email(user).await;
-    assert_eq!(fx.world.store.two_factor_of(user).len(), 1);
+    let mailed = fx.mailbox.codes().len();
+    // Only a removal, which asks a proof, takes it off.
+    assert_eq!(
+        fx.steps().email_begin(user, "new@example.org").await,
+        Err(AppError::Duplicate)
+    );
+    assert_eq!(fx.mailbox.codes().len(), mailed);
+    assert_eq!(
+        fx.steps().email_address(user).await,
+        Ok(Some(EMAIL.to_owned()))
+    );
+
+    let enrolled = fx.world.store.two_factor_of(user)[0].created_at;
+    fx.steps()
+        .email_disable(user, enrolled)
+        .await
+        .expect("off");
     fx.steps()
         .email_begin(user, "new@example.org")
         .await
         .expect("a code is sent");
-    assert!(fx.world.store.two_factor_of(user).is_empty());
     fx.steps()
         .email_confirm(user, "new@example.org", &fx.mailbox.last_code())
         .await
