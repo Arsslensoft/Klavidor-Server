@@ -943,6 +943,9 @@ items (they are not left for the 180-day tombstone purge), files, Sends, devices
 sign-in log. The stored files of a large vault, and any the storage refused to delete, go with the
 hourly file job. Backups age out under the backup setting.
 
+An emergency-access invitation that someone wrote to the address before the account was made
+stays, with the erased person's email in it. Its writer can remove it.
+
 A person who deletes their own account may be given a grace period (the retention setting
 "Deleted accounts", 0 to 30 days; 0 erases at once). While it runs the account is refused at
 sign-in, with an answer that says the account is being deleted (the Klavidor API's

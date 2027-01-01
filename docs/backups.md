@@ -313,9 +313,9 @@ on it with a data folder of its own doesn't start either. Run the same restore a
 
 A restore brings the server back as it was when the archive was made, so whatever was taken away
 since is back: an account disabled or removed, a member taken out of a space, a passkey or a
-two-step method removed, a password changed. Check these after a restore and do them again. Because
-a device or an agent may have been signed out since, a restore ends every session: every device
-signs in again, and every agent has to be paired again.
+two-step method removed, a trusted device whose copy was removed, a password changed. Check these
+after a restore and do them again. Because a device or an agent may have been signed out since, a
+restore ends every session: every device signs in again, and every agent has to be paired again.
 
 Every device reads everything again after a restore, because it may have seen changes the archive
 doesn't have. A device that holds newer signed records than the restored server asks its owner

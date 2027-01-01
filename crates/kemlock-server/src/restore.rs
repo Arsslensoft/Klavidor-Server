@@ -585,7 +585,8 @@ pub async fn restore(config: &Config, options: &RestoreOptions) -> Result<Restor
     notes.push(
         "every device has to sign in again and every agent has to be paired again. Anything else \
          changed since the archive was made is undone: check disabled and removed accounts, \
-         removed passkeys and two-step methods, space members and changed passwords"
+         removed passkeys, two-step methods and trusted devices, space members and changed \
+         passwords"
             .to_owned(),
     );
     Ok(RestoreReport {
