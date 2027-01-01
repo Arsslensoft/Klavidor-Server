@@ -1115,6 +1115,13 @@ async fn erasing_a_long_change_log_takes_every_lineage_row_of_it() {
         draft(ItemId::random(), Owner::User(bob.user.id), None, 1),
     )
     .await;
+    // Some of the log from another server: the erasure walks one origin after the other.
+    raw(
+        &url,
+        "UPDATE changes SET origin = x'ffffffffffffffffffffffffffffffff' WHERE seq % 4 = 0"
+            .to_owned(),
+    )
+    .await;
     raw(
         &url,
         "INSERT INTO change_meta (origin, seq, lineage) SELECT origin, seq, x'00' FROM changes"

@@ -74,7 +74,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
+    QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -446,53 +446,72 @@ async fn mark_erased(
     }
 }
 
+/// The owner's changes of one origin that come after `after`, a page of their sequence numbers.
+/// Every condition narrows the index on (owner, origin, seq), so a page costs what it returns,
+/// however far into the log it is.
+fn change_seqs(
+    owner_type: i16,
+    owner_id: Uuid,
+    origin: Uuid,
+    after: i64,
+) -> Select<changes::Entity> {
+    changes::Entity::find()
+        .select_only()
+        .column(changes::Column::Seq)
+        .filter(changes::Column::OwnerType.eq(owner_type))
+        .filter(changes::Column::OwnerId.eq(owner_id))
+        .filter(changes::Column::Origin.eq(origin))
+        .filter(changes::Column::Seq.gt(after))
+        .order_by_asc(changes::Column::Seq)
+        .limit(CHUNK as u64)
+}
+
 /// Deletes the lineage rows of the owner's changes, which are keyed by (origin, seq). The log has
-/// a row for every write ever accepted, so its keys are read a page at a time, never all at once.
+/// a row for every write ever accepted, so its keys are read a page at a time, never all at once,
+/// one origin after the other.
 async fn delete_change_meta(
     txn: &DatabaseTransaction,
     owner_type: i16,
     owner_id: Uuid,
 ) -> Result<(), StoreError> {
-    let mut after: Option<(Uuid, i64)> = None;
+    let mut done: Option<Uuid> = None;
     loop {
-        let mut query = changes::Entity::find()
+        let mut next = changes::Entity::find()
             .select_only()
             .column(changes::Column::Origin)
-            .column(changes::Column::Seq)
             .filter(changes::Column::OwnerType.eq(owner_type))
             .filter(changes::Column::OwnerId.eq(owner_id));
-        if let Some((origin, seq)) = after {
-            query = query.filter(
-                Condition::any()
-                    .add(changes::Column::Origin.gt(origin))
-                    .add(
-                        Condition::all()
-                            .add(changes::Column::Origin.eq(origin))
-                            .add(changes::Column::Seq.gt(seq)),
-                    ),
-            );
+        if let Some(origin) = done {
+            next = next.filter(changes::Column::Origin.gt(origin));
         }
-        let page: Vec<(Uuid, i64)> = query
+        let Some(origin) = next
             .order_by_asc(changes::Column::Origin)
-            .order_by_asc(changes::Column::Seq)
-            .limit(CHUNK as u64)
-            .into_tuple()
-            .all(txn)
+            .into_tuple::<Uuid>()
+            .one(txn)
             .await
-            .store()?;
-        after = page.last().copied();
-        if after.is_none() {
+            .store()?
+        else {
             return Ok(());
-        }
-        for run in page.chunk_by(|a, b| a.0 == b.0) {
-            let seqs: Vec<i64> = run.iter().map(|(_, seq)| *seq).collect();
+        };
+        let mut after = i64::MIN;
+        loop {
+            let seqs: Vec<i64> = change_seqs(owner_type, owner_id, origin, after)
+                .into_tuple()
+                .all(txn)
+                .await
+                .store()?;
+            let Some(&last) = seqs.last() else {
+                break;
+            };
+            after = last;
             change_meta::Entity::delete_many()
-                .filter(change_meta::Column::Origin.eq(run[0].0))
+                .filter(change_meta::Column::Origin.eq(origin))
                 .filter(change_meta::Column::Seq.is_in(seqs))
                 .exec(txn)
                 .await
                 .store()?;
         }
+        done = Some(origin);
     }
 }
 
@@ -2175,6 +2194,7 @@ impl RetentionStore for SqlStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::QueryTrait;
 
     fn needles(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -2199,6 +2219,30 @@ mod tests {
             redact(&format!("{id} by 9b7d"), &n),
             Some(format!("{id} by [erased]"))
         );
+    }
+
+    /// A page that started at the top of the owner's log each time would hold the write lock for
+    /// hours over a long one: the database has to seek to where the last page ended.
+    #[tokio::test]
+    async fn a_page_of_the_change_log_is_sought_and_not_walked_to() {
+        let store = SqlStore::connect("sqlite::memory:")
+            .await
+            .expect("a store");
+        let query = change_seqs(1, Uuid::nil(), Uuid::nil(), 7);
+        let statement = QueryTrait::build(&query, sea_orm::DbBackend::Sqlite);
+        let explain = sea_orm::Statement {
+            sql: format!("EXPLAIN QUERY PLAN {}", statement.sql),
+            ..statement
+        };
+        let plan: String = store
+            .writer()
+            .query_all_raw(explain)
+            .await
+            .expect("a plan")
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").expect("detail"))
+            .collect();
+        assert!(plan.contains("origin=? AND seq>?"), "{plan}");
     }
 
     #[test]
