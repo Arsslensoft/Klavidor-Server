@@ -6,8 +6,8 @@ use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, ApproverBinding, ApproverNotice, ApproverPendingRequest,
     CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
     MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
-    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT, MAX_RUNNERS_PER_USER,
-    MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER,
+    MAX_OPEN_REQUESTS_PER_RUNNER, MAX_PENDING_REQUESTS_PAGE_LIMIT, MAX_RUNNERS_PER_USER,
     PairedRunner, PairingSlot, PendingAgentRequest, RELEASE_TRANSIT_GRACE_SECS,
     RunnerApproverUpdate, RunnerControlItem, RunnerInbox, RunnerManifest, SasPairingSlot,
     StagedRunnerTokens,
@@ -184,6 +184,23 @@ impl AgentRepo for MemoryAgentRepo {
         Ok(revoked)
     }
 
+    async fn bind_approver_session(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        device_id: DeviceId,
+        dpop_jkt: &str,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.lock();
+        let Some(binding) = inner.approvers.values_mut().find(|b| {
+            b.user == user && b.approver_id == approver_id && b.device_id == device_id && b.active
+        }) else {
+            return Ok(false);
+        };
+        binding.dpop_jkt = Some(dpop_jkt.to_owned());
+        Ok(true)
+    }
+
     async fn active_approver_for_device(
         &self,
         user: UserId,
@@ -275,9 +292,12 @@ impl AgentRepo for MemoryAgentRepo {
             }
         }
         for binding in next_approvers {
-            inner
-                .approvers
-                .insert((binding.user, binding.approver_id), binding.clone());
+            let mut binding = binding.clone();
+            let key = (binding.user, binding.approver_id);
+            if binding.dpop_jkt.is_none() {
+                binding.dpop_jkt = inner.approvers.get(&key).and_then(|b| b.dpop_jkt.clone());
+            }
+            inner.approvers.insert(key, binding);
         }
         for rb in runner_boxes {
             inner

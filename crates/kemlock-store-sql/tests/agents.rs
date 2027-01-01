@@ -51,6 +51,7 @@ fn make_approver(user: UserId, approver_id: ApproverId, device_id: DeviceId) -> 
         approver_sig_pk: vec![0xAB; 64],
         active: true,
         enrolled_at: T0,
+        dpop_jkt: Some("jkt-phone".to_owned()),
     }
 }
 
@@ -1044,6 +1045,7 @@ async fn purge_expired_reaps_ephemeral_tables_and_respects_15s_release_transit_g
                     mac: [3; 32],
                     created_at: T0,
                     expires_at: exp,
+                    dpop_jkt: None,
                 },
                 T0,
             )
@@ -1311,6 +1313,7 @@ async fn staged_tokens_are_sealed_at_rest_and_backup_restore_clears_ephemeral_ag
                 mac: [3; 32],
                 created_at: T0,
                 expires_at: T0 + Duration::seconds(180),
+                dpop_jkt: None,
             },
             T0,
         )
@@ -1876,6 +1879,62 @@ async fn an_account_pairs_only_so_many_runners(store: &SqlStore) {
         .expect("room again");
 }
 
+/// The DPoP thumbprint stored for the approver on `device`.
+async fn approver_key(store: &SqlStore, user: UserId, device: DeviceId) -> Option<String> {
+    store
+        .active_approver_for_device(user, device)
+        .await
+        .expect("lookup")
+        .expect("approver")
+        .dpop_jkt
+}
+
+async fn an_approver_keeps_its_key_until_it_signs_for_another(store: &SqlStore) {
+    let u = setup_account(store).await;
+    let approver = ApproverId::random();
+    let device = DeviceId::random();
+    let bindings = [make_approver(u.id, approver, device)];
+    let state1 = make_account_state(u.id, 1, 1);
+    store
+        .enable_account(&state1, &bindings)
+        .await
+        .expect("enable");
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-phone")
+    );
+
+    // A change of the set names no key for an approver already there.
+    let mut unnamed = make_approver(u.id, approver, device);
+    unnamed.dpop_jkt = None;
+    let state2 = make_account_state(u.id, 2, 2);
+    store
+        .update_approver_set(u.id, 1, &state2, &[unnamed], &[])
+        .await
+        .expect("update");
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-phone")
+    );
+
+    assert_eq!(
+        store
+            .bind_approver_session(u.id, approver, DeviceId::random(), "jkt-other")
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        store
+            .bind_approver_session(u.id, approver, device, "jkt-new")
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        approver_key(store, u.id, device).await.as_deref(),
+        Some("jkt-new")
+    );
+}
+
 async fn run_all(store: &SqlStore) {
     a_runner_keeps_the_first_second_key(store).await;
     sql_agent_repo_atomic_cas_first_writer_wins_and_fifo_notices(store).await;
@@ -1885,6 +1944,7 @@ async fn run_all(store: &SqlStore) {
     old_controls_spent_tokens_and_delivered_requests(store).await;
     a_runner_that_takes_nothing_in_does_not_pile_up_approver_sets(store).await;
     an_account_pairs_only_so_many_runners(store).await;
+    an_approver_keeps_its_key_until_it_signs_for_another(store).await;
 }
 
 #[tokio::test]

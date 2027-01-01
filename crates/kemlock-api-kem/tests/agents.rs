@@ -3053,3 +3053,57 @@ async fn sync_multi_kind_exclude_kinds_with_pagination() {
     }
     assert_eq!(collected, vec![id_login1, id_login2]);
 }
+
+#[tokio::test]
+async fn naming_the_phones_device_id_does_not_give_its_approver_role() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let email = "rebind@example.org";
+    let (session, pc, _, _, _) = enable_phone1(&h, &phone, email).await;
+    let account = Uuid::parse_str(&session.user_id).expect("uuid");
+
+    // Another sign-in to the account names the phone's device id, with its own key.
+    let other = h.client();
+    let reply = sign_in_reply(
+        &other,
+        email,
+        json!({"id": session.device_id, "name": "Test device", "kind": "kemlock-cli"}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let taken = common::Session::from_tokens(&reply.json()["tokens"]);
+    assert_eq!(taken.device_id, session.device_id);
+    let refused = other
+        .get_authed("/kem/v1/agents/requests", &taken.access_token)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.problem(), "not-enrolled-approver");
+    let disable = other
+        .post_authed("/kem/v1/agents/disable", &taken.access_token, json!({}))
+        .await;
+    assert_eq!(disable.status, StatusCode::FORBIDDEN);
+
+    // Only the approver key gives the role to the new session.
+    let stale = pc.device_pop(account.as_bytes(), &phone.key.thumbprint());
+    let bad = other
+        .post_authed(
+            "/kem/v1/agents/approvers/rebind",
+            &taken.access_token,
+            json!({"approverDevicePop": b64(&stale)}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let pop = pc.device_pop(account.as_bytes(), &other.key.thumbprint());
+    let bound = other
+        .post_authed(
+            "/kem/v1/agents/approvers/rebind",
+            &taken.access_token,
+            json!({"approverDevicePop": b64(&pop)}),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::NO_CONTENT);
+    let listed = other
+        .get_authed("/kem/v1/agents/requests", &taken.access_token)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.json());
+}

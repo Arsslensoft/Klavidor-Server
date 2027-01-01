@@ -156,6 +156,7 @@ fn approver_from_model(m: approvers::Model) -> Result<ApproverBinding, StoreErro
         approver_sig_pk: m.approver_sig_pk,
         active: m.active,
         enrolled_at: m.enrolled_at,
+        dpop_jkt: m.dpop_jkt,
     })
 }
 
@@ -184,6 +185,7 @@ fn enroll_slot_from_model(m: enroll_slots::Model) -> Result<EnrollPhoneSlot, Sto
         mac: array32(&m.mac, "enroll mac")?,
         created_at: m.created_at,
         expires_at: m.expires_at,
+        dpop_jkt: m.dpop_jkt,
     })
 }
 
@@ -706,6 +708,7 @@ impl AgentRepo for SqlStore {
                         approver_sig_pk: Set(b.approver_sig_pk.clone()),
                         active: Set(b.active),
                         enrolled_at: Set(utc(b.enrolled_at)),
+                        dpop_jkt: Set(b.dpop_jkt.clone()),
                     })
                     .collect();
                 db_agent(approvers::Entity::insert_many(models).exec(&txn).await)?;
@@ -724,6 +727,28 @@ impl AgentRepo for SqlStore {
         let txn = self.writer().begin().await.store()?;
         let outcome = revoke_account_in(&txn, user, now).await;
         finish_store(txn, outcome).await
+    }
+
+    async fn bind_approver_session(
+        &self,
+        user: UserId,
+        approver_id: ApproverId,
+        device_id: DeviceId,
+        dpop_jkt: &str,
+    ) -> Result<bool, StoreError> {
+        let updated = approvers::Entity::update_many()
+            .set(approvers::ActiveModel {
+                dpop_jkt: Set(Some(dpop_jkt.to_owned())),
+                ..Default::default()
+            })
+            .filter(approvers::Column::UserId.eq(user.0))
+            .filter(approvers::Column::ApproverId.eq(approver_id.0))
+            .filter(approvers::Column::DeviceId.eq(device_id.0))
+            .filter(approvers::Column::Active.eq(true))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(updated.rows_affected > 0)
     }
 
     async fn active_approver_for_device(
@@ -869,9 +894,12 @@ impl AgentRepo for SqlStore {
                     .exec(&txn)
                     .await,
             )?;
-            if !next_approvers.is_empty() {
+            // A binding that names no key keeps the stored one, so the two kinds are written
+            // apart.
+            for keyed in [true, false] {
                 let models: Vec<approvers::ActiveModel> = next_approvers
                     .iter()
+                    .filter(|b| b.dpop_jkt.is_some() == keyed)
                     .map(|b| approvers::ActiveModel {
                         user_id: Set(b.user.0),
                         approver_id: Set(b.approver_id.0),
@@ -880,17 +908,25 @@ impl AgentRepo for SqlStore {
                         approver_sig_pk: Set(b.approver_sig_pk.clone()),
                         active: Set(b.active),
                         enrolled_at: Set(utc(b.enrolled_at)),
+                        dpop_jkt: Set(b.dpop_jkt.clone()),
                     })
                     .collect();
+                if models.is_empty() {
+                    continue;
+                }
+                let mut updated = vec![
+                    approvers::Column::DeviceId,
+                    approvers::Column::SigSuite,
+                    approvers::Column::ApproverSigPk,
+                    approvers::Column::Active,
+                    approvers::Column::EnrolledAt,
+                ];
+                if keyed {
+                    updated.push(approvers::Column::DpopJkt);
+                }
                 let conflict =
                     OnConflict::columns([approvers::Column::UserId, approvers::Column::ApproverId])
-                        .update_columns([
-                            approvers::Column::DeviceId,
-                            approvers::Column::SigSuite,
-                            approvers::Column::ApproverSigPk,
-                            approvers::Column::Active,
-                            approvers::Column::EnrolledAt,
-                        ])
+                        .update_columns(updated)
                         .to_owned();
                 match approvers::Entity::insert_many(models)
                     .on_conflict(conflict)
@@ -954,6 +990,7 @@ impl AgentRepo for SqlStore {
             mac: Set(slot.mac.to_vec()),
             created_at: Set(utc(slot.created_at)),
             expires_at: Set(utc(slot.expires_at)),
+            dpop_jkt: Set(slot.dpop_jkt.clone()),
         };
         match enroll_slots::Entity::insert(model)
             .exec(self.writer())

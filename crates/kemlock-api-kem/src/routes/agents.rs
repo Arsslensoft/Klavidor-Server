@@ -444,6 +444,19 @@ where
     }
 }
 
+/// The calling device's approver binding, if this session has the key the approver signed for. A
+/// device id alone is not enough: any sign-in to the account can name it.
+async fn approver_of_session<A: AgentRepo>(
+    agents: &A,
+    authed: &Authed,
+) -> Result<Option<ApproverBinding>, Problem> {
+    Ok(agents
+        .active_approver_for_device(authed.actor.user, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .filter(|b| b.dpop_jkt.as_deref() == Some(authed.jkt.as_str())))
+}
+
 /// Authenticated enrolled approver phone: verifies `PhoneAuthed`, account Agent Access opt-in,
 /// and `caller.device_id` bound to an active `approver_id` (defeating spoofed `DeviceKind` DoS).
 struct EnrolledApprover {
@@ -470,11 +483,8 @@ where
         if !enabled {
             return Err(agent_problem(AgentError::NotEnabled));
         }
-        let binding = env
-            .agents
-            .active_approver_for_device(authed.actor.user, authed.actor.device)
-            .await
-            .map_err(AppError::from)?
+        let binding = approver_of_session(&env.agents, &authed)
+            .await?
             .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
         Ok(EnrolledApprover { authed, binding })
     }
@@ -807,6 +817,7 @@ fn approver_binding_from_entry(
         approver_sig_pk: entry.approver_sig_pk.as_bytes().to_vec(),
         active: true,
         enrolled_at: OffsetDateTime::from_unix_timestamp(entry.enrolled_at).unwrap_or(now),
+        dpop_jkt: None,
     }
 }
 
@@ -920,6 +931,15 @@ impl std::fmt::Debug for DisableAgentsRequest {
             .field("has_proof", &self.proof.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Body of `POST /kem/v1/agents/approvers/rebind`.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RebindApproverRequest {
+    /// `approver_sig` proof-of-possession binding `approver_id` to `device_id` and the `dpop_jkt`
+    /// of this session, base64url.
+    pub(crate) approver_device_pop: String,
 }
 
 /// Body of `POST /kem/v1/agents/approvers/enroll`.
@@ -1372,7 +1392,10 @@ where
         approver_set_signed: signed_bytes,
         updated_at: now,
     };
-    let binding = approver_binding_from_entry(user.id, entry, now);
+    let binding = ApproverBinding {
+        dpop_jkt: Some(authed.jkt.clone()),
+        ..approver_binding_from_entry(user.id, entry, now)
+    };
     env.agents
         .enable_account(&state, &[binding])
         .await
@@ -1396,11 +1419,8 @@ where
     } else {
         body.json()?
     };
-    let is_enrolled = env
-        .agents
-        .active_approver_for_device(authed.actor.user, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
+    let is_enrolled = approver_of_session(&env.agents, &authed)
+        .await?
         .is_some();
     if !is_enrolled {
         let has_reauth =
@@ -1434,6 +1454,67 @@ where
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// An approver signs for the key of the session it uses now, after it signed in again.
+async fn rebind_approver<S, P, K, A>(
+    State(env): State<Env<S, P, K, A>>,
+    PhoneAuthed(authed): PhoneAuthed,
+    body: CappedBody<MAX_ENROLL_BODY_BYTES>,
+) -> Result<StatusCode, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    A: AgentRepo + Clone + 'static,
+{
+    let req: RebindApproverRequest = body.json()?;
+    let pop_bytes = decode("approverDevicePop", &req.approver_device_pop)?;
+    let user = authed.actor.user;
+    let current = env
+        .agents
+        .account_state(user)
+        .await
+        .map_err(AppError::from)?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| agent_problem(AgentError::NotEnabled))?;
+    let binding = env
+        .agents
+        .active_approver_for_device(user, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
+    let set = decode_stored_approver_set_body(&current.approver_set_signed)?;
+    let approver_id = binding.approver_id.0.into_bytes();
+    let entry = set
+        .active
+        .into_iter()
+        .find(|e| e.approver_id == approver_id)
+        .ok_or_else(|| agent_problem(AgentError::NotEnrolledApprover))?;
+    let account_id = user.0.into_bytes();
+    let device_id = authed.actor.device.0.into_bytes();
+    let jkt = authed.jkt.clone();
+    verify_blocking(move || {
+        verify_approver_device_pop(
+            &entry.approver_sig_pk,
+            &account_id,
+            &device_id,
+            &approver_id,
+            &jkt,
+            &pop_bytes,
+        )
+        .map_err(agent_problem)
+    })
+    .await?;
+    let bound = env
+        .agents
+        .bind_approver_session(user, binding.approver_id, authed.actor.device, &authed.jkt)
+        .await
+        .map_err(AppError::from)?;
+    if !bound {
+        return Err(agent_problem(AgentError::NotEnrolledApprover));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn enroll_approver<S, P, K, A>(
     State(env): State<Env<S, P, K, A>>,
     PhoneAuthed(authed): PhoneAuthed,
@@ -1453,13 +1534,7 @@ where
     if !enabled {
         return Err(agent_problem(AgentError::NotEnabled));
     }
-    if env
-        .agents
-        .active_approver_for_device(authed.actor.user, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
-        .is_some()
-    {
+    if approver_of_session(&env.agents, &authed).await?.is_some() {
         return Err(agent_problem(AgentError::Conflict(
             "this device is already an active enrolled approver",
         )));
@@ -1500,6 +1575,7 @@ where
         mac: mac_bytes,
         created_at: now,
         expires_at,
+        dpop_jkt: Some(authed.jkt.clone()),
     };
     env.agents
         .create_enroll_slot(&slot, now)
@@ -1699,7 +1775,14 @@ where
     let next_bindings: Vec<ApproverBinding> = next_body
         .active
         .iter()
-        .map(|entry| approver_binding_from_entry(user, entry, now))
+        .map(|entry| {
+            let mut binding = approver_binding_from_entry(user, entry, now);
+            // Only a new approver brings a key: the session that asked to enrol it.
+            if !current_by_id.contains_key(&entry.approver_id) {
+                binding.dpop_jkt = enroll_slot.as_ref().and_then(|s| s.dpop_jkt.clone());
+            }
+            binding
+        })
         .collect();
 
     env.agents
@@ -3665,6 +3748,10 @@ where
         .route("/kem/v1/agents/enable", post(enable_agents::<S, P, K, A>))
         .route("/kem/v1/agents/disable", post(disable_agents::<S, P, K, A>))
         .route(
+            "/kem/v1/agents/approvers/rebind",
+            post(rebind_approver::<S, P, K, A>),
+        )
+        .route(
             "/kem/v1/agents/approvers/enroll",
             post(enroll_approver::<S, P, K, A>),
         )
@@ -3830,6 +3917,20 @@ fn doc_enable() {}
 )]
 #[allow(dead_code)]
 fn doc_disable() {}
+
+#[utoipa::path(
+    post, path = "/kem/v1/agents/approvers/rebind", tag = "agents",
+    security(("dpop" = [])),
+    request_body = RebindApproverRequest,
+    responses(
+        (status = 204, description = "The approver's role now belongs to this session's key"),
+        (status = 400, description = "Invalid proof-of-possession signature", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "Agent Access disabled, not an enrolled approver, or runner token rejected", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_rebind_approver() {}
 
 #[utoipa::path(
     post, path = "/kem/v1/agents/approvers/enroll", tag = "agents",
@@ -4344,6 +4445,7 @@ fn doc_runner_lease_wake() {}
     paths(
         doc_enable,
         doc_disable,
+        doc_rebind_approver,
         doc_enroll_approver,
         doc_get_enroll_candidate,
         doc_update_approvers,

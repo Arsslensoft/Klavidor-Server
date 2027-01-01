@@ -109,6 +109,9 @@ pub struct ApproverBinding {
     pub approver_sig_pk: Vec<u8>,
     pub active: bool,
     pub enrolled_at: OffsetDateTime,
+    /// The DPoP thumbprint the approver key signed for: only a session with that key has the
+    /// approver role. `None` in a change of the set keeps the stored one.
+    pub dpop_jkt: Option<String>,
 }
 
 /// A paired `klavidor-agentd` runner (or permanent revocation tombstone).
@@ -245,6 +248,8 @@ pub struct EnrollPhoneSlot {
     pub mac: [u8; 32],
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
+    /// The DPoP thumbprint of the session that asked to enrol.
+    pub dpop_jkt: Option<String>,
 }
 
 /// Per-approver `kx1` symmetric key wrap (`1,661 B`).
