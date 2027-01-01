@@ -127,10 +127,12 @@ pub(crate) async fn check_new_send<S: ItemStore>(
 
 /// Holds the records, sealed key copies and sealed names an append adds to a space's chain to the
 /// limits of the account `owner` answers to. A small append goes on as far as an edit of an item
-/// would; a large one must fit as something new, and is refused on a full disk.
+/// would; a large one must fit as something new, and is refused on a full disk. `_writer` is the
+/// account that sends the append, which need not be the one that pays.
 pub(crate) async fn check_chain<S: ItemStore>(
     store: &S,
     live: &Live,
+    _writer: UserId,
     owner: Owner,
     added: u64,
 ) -> Result<(), Problem> {

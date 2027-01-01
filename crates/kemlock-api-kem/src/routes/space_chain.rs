@@ -931,7 +931,7 @@ where
             Owner::Space(space)
         };
         let added = chain_bytes(&request);
-        crate::limits::check_chain(&env.api.store, &env.api.live, owner, added).await?;
+        crate::limits::check_chain(&env.api.store, &env.api.live, actor.user, owner, added).await?;
         // A member recording their own new keys, and the seals that give them back what they
         // held, are not held to the share.
         if paying != Some(actor.user) && !restores_keys(&request) {
