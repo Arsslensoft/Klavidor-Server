@@ -845,6 +845,29 @@ async fn a_right_password_does_not_queue_behind_wrong_ones() {
 }
 
 #[tokio::test]
+async fn one_account_fills_only_its_share_of_the_spent_login_states() {
+    let app = App::new(true);
+    let (one, other) = (
+        kemlock_domain::UserId::random(),
+        kemlock_domain::UserId::random(),
+    );
+    let mut held = 0u32;
+    while app
+        .api
+        .spend_state(one, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    assert_eq!(
+        app.api.spend_state(other, b"another's", app.now()),
+        Ok(true),
+        "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
 async fn a_replayed_login_state_takes_no_turn_in_the_account_s_line() {
     let app = App::new(true);
     let client = app.client();

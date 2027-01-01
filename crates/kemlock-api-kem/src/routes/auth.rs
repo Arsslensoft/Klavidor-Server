@@ -758,7 +758,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
             .await;
         let tokens = finished?;
-        match api.consume_challenge(&challenge, now) {
+        match api.consume_challenge(user, &challenge, now) {
             Ok(true) => {}
             Ok(false) => return Err(AppError::ChallengeExpired.into()),
             Err(Full) => return Err(Problem::overloaded()),

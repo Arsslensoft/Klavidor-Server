@@ -167,6 +167,13 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> AccountErasure for T
 
 /// The most spent login states remembered at once, like the DPoP proof ids.
 const MAX_USED_STATES: usize = 100_000;
+/// How many of the spent login states one account may hold (kept about six minutes each), so that
+/// it takes 400 of them to fill the set: far more password proofs than a person's apps make.
+const USED_STATES_PER_ACCOUNT: usize = MAX_USED_STATES / 400;
+/// How many finished second-step challenges one account may hold. Each is kept an hour or more, so
+/// this is also the most second steps one account finishes in that time: a person signs in a
+/// handful of times, and it takes well over a thousand accounts to fill the set.
+const USED_CHALLENGES_PER_ACCOUNT: usize = 60;
 /// The most spent login states remembered at once from unauthenticated finishes, which anyone can
 /// fill through opaque/start and passkey options: they have a set of their own, so filling it
 /// refuses new sign-ins and nothing else (see [`crate::dpop::MAX_OPEN_JTIS`]).
@@ -406,13 +413,15 @@ pub struct Inner<S, P, K> {
     /// OPAQUE login states that were finished (rightly or wrongly) by a signed-in caller (the
     /// password check before an erase or a change, the admin console's step-up): each is good
     /// once, and not at all after a sign-in finished it (nor a sign-in after this), see
-    /// [`Api::spend_state`]. Use `spend_state`, not this set alone.
-    pub used_states: TimedSet,
+    /// [`Api::spend_state`]. Use `spend_state`, not this set alone. Each account may take only its
+    /// share of the set.
+    pub(crate) used_states: TimedSet,
     /// The same for the finishes nobody is signed in for (the password sign-in, a passkey sign-in),
     /// which anyone can start: a set of their own, so a flood of them can't refuse the other.
     pub used_states_open: TimedSet,
     /// Two-step sign-in challenges that have already succeeded, remembered for at least their
     /// lifetime so a consumed `Challenge` blob cannot be replayed across second-step endpoints.
+    /// Each account may take only its share of the set.
     pub(crate) used_challenges: TimedSet,
     /// The `/live` sockets each account holds open, which are capped per account.
     pub(crate) live_sockets: crate::live::LiveSockets,
@@ -490,11 +499,17 @@ impl<S, P, K> Api<S, P, K> {
         Ok(fresh && !self.used_states.contains(state, now))
     }
 
-    /// Remembers a login state finished by a signed-in caller, as the proof of the password before
-    /// a sensitive change. `Ok(false)` for a state already spent, here or at a sign-in, and
-    /// `Err(Full)` when the set is full.
-    pub fn spend_state(&self, state: &[u8], now: i64) -> Result<bool, Full> {
-        let fresh = self.used_states.insert(state, now)?;
+    /// Remembers a login state finished by a signed-in caller of `account`, as the proof of the
+    /// password before a sensitive change. `Ok(false)` for a state already spent, here or at a
+    /// sign-in, and `Err(Full)` when the set or the account's share of it is full, so that no few
+    /// accounts can fill it for everyone.
+    pub fn spend_state(&self, account: UserId, state: &[u8], now: i64) -> Result<bool, Full> {
+        let fresh = self.used_states.insert_from(
+            account.as_bytes(),
+            USED_STATES_PER_ACCOUNT,
+            state,
+            now,
+        )?;
         Ok(fresh && !self.used_states_open.contains(state, now))
     }
 
@@ -503,9 +518,20 @@ impl<S, P, K> Api<S, P, K> {
         self.used_challenges.contains(challenge, now)
     }
 
-    /// Marks a two-step `Challenge` blob as consumed upon successful 2FA completion.
-    pub(crate) fn consume_challenge(&self, challenge: &[u8], now: i64) -> Result<bool, Full> {
-        self.used_challenges.insert(challenge, now)
+    /// Marks a two-step `Challenge` blob of `account` as consumed upon successful 2FA completion.
+    /// `Err(Full)` when the set or the account's share of it is full.
+    pub(crate) fn consume_challenge(
+        &self,
+        account: UserId,
+        challenge: &[u8],
+        now: i64,
+    ) -> Result<bool, Full> {
+        self.used_challenges.insert_from(
+            account.as_bytes(),
+            USED_CHALLENGES_PER_ACCOUNT,
+            challenge,
+            now,
+        )
     }
 
     /// Raises `used_challenges`'s TTL so consumed challenges stay remembered for at least
@@ -939,6 +965,12 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_takes_hundreds_of_accounts_to_fill_the_sets_of_spent_states_and_challenges() {
+        const { assert!(MAX_USED_STATES / USED_STATES_PER_ACCOUNT >= 400) };
+        const { assert!(MAX_USED_STATES / USED_CHALLENGES_PER_ACCOUNT >= 1000) };
+    }
 
     #[test]
     fn it_takes_hundreds_of_sources_to_fill_the_set_of_open_login_states() {

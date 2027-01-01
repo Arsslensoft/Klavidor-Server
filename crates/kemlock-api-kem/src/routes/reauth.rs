@@ -186,7 +186,7 @@ where
         })?;
     // A login state finishes once, whether the password was right or not, and is spent before
     // the request takes a place in the account's line: a replayed one costs nobody anything.
-    match api.spend_state(&login_state, api.now()) {
+    match api.spend_state(user.id, &login_state, api.now()) {
         Ok(true) => {}
         Ok(false) => {
             let detail = "the login state was already used";

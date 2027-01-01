@@ -27,7 +27,7 @@ use kemlock_app::{
     AppError, FinishBothInput, Finished, MAX_OFFERED_EPOCHS, MoveOutcome, MoveProof,
     StartBothInput, b64url,
 };
-use kemlock_domain::{Email, Owner};
+use kemlock_domain::{Email, Owner, UserId};
 use std::collections::BTreeSet;
 
 /// The length of `opaque1`'s `CredentialRequest`.
@@ -204,8 +204,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     }
 
     /// Spends a grant or a ticket of a move: its first use, whatever becomes of it.
-    fn spend_move(&self, value: &[u8]) -> Result<(), Problem> {
-        match self.spend_state(value, self.now()) {
+    fn spend_move(&self, user: UserId, value: &[u8]) -> Result<(), Problem> {
+        match self.spend_state(user, value, self.now()) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Problem::bad_request("the move can't go on")),
             Err(Full) => Err(Problem::overloaded()),
@@ -226,7 +226,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let user = authed.actor.user;
         api.settled(user).await?;
         let opened = api.sign_in().open_move_grant(&grant, user, &authed.jkt)?;
-        api.spend_move(&grant)?;
+        api.spend_move(user, &grant)?;
         let started = api
             .sign_in()
             .move_start(opened, &registration, api.live.strong_sign_in())
@@ -262,7 +262,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let user = authed.actor.user;
         api.settled(user).await?;
         let opened = api.sign_in().open_move_ticket(&ticket, user, &authed.jkt)?;
-        api.spend_move(&ticket)?;
+        api.spend_move(user, &ticket)?;
         let proved = api
             .sign_in()
             .move_prove(opened, proof, api.live.strong_sign_in())
