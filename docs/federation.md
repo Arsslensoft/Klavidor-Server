@@ -771,6 +771,16 @@ at a later visit, or when it is first opened). While this server's disk is under
 where it stopped once there is room. Give the servers of a vault the same file, attachment and
 storage limits: a replica with a smaller one lacks the files above it.
 
+Nothing signs a listing: an entry's id, size and file are the word of the server that lists it. So
+an entry of size 0 is no file and is left out; where this server fetches the file at once, the row
+is added only when the file has arrived, and one file that doesn't arrive (the peer doesn't hold
+it, or what it sends can't be stored) is left for the next listing without holding back the ones
+after it; a row made from a replica's listing is replaced by the home's when the two differ; and a
+file deleted here is not taken up again when a peer still lists it. The deletion itself is not sent
+to the other servers, and no digest of a file travels with it, so a server keeps whatever file of
+the right size reached it first. Before a server is asked to delete its copy ("Unpairing"), a file
+that came from a peer is compared with that server's byte for byte, and a difference keeps both.
+
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the
 Sends of the vault's owner in Send id order, 50 a page and about 1.5 MB at most; only a note, or a

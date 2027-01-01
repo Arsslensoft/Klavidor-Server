@@ -212,6 +212,10 @@ struct Extras {
     signer_bundles: HashMap<UserId, Vec<u8>>,
     /// The attachment rows, for `BlobSync`.
     attachments: Vec<kemlock_domain::Attachment>,
+    /// The peer whose listing a row was made from.
+    attachment_sources: HashMap<kemlock_domain::AttachmentId, ServerId>,
+    /// The attachments deleted here.
+    deleted_attachments: HashSet<kemlock_domain::AttachmentId>,
     /// Where each peer's list of a vault's attachments stopped.
     blob_cursors: HashMap<(ServerId, Owner), [u8; 16]>,
     /// The offers received from homes, by vault.
@@ -366,6 +370,14 @@ impl MemoryStore {
     /// Adds an attachment row, as an upload would have left it.
     pub fn put_attachment(&self, attachment: kemlock_domain::Attachment) {
         self.extras().attachments.push(attachment);
+    }
+
+    /// Deletes an attachment as a person does: the row goes, and the deletion is kept.
+    pub fn delete_attachment(&self, id: kemlock_domain::AttachmentId) {
+        let mut extras = self.extras();
+        extras.attachments.retain(|a| a.id != id);
+        extras.attachment_sources.remove(&id);
+        extras.deleted_attachments.insert(id);
     }
 
     /// The attachment rows held.
@@ -1534,6 +1546,43 @@ impl crate::extra::BlobSync for MemoryStore {
         }
         extras.attachments.push(attachment.clone());
         Ok(true)
+    }
+
+    async fn add_listed_attachment(
+        &self,
+        attachment: &kemlock_domain::Attachment,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        let added = self.add_replicated_attachment(attachment).await?;
+        if added {
+            self.extras().attachment_sources.insert(attachment.id, from);
+        }
+        Ok(added)
+    }
+
+    async fn attachment_source(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<Option<ServerId>, StoreError> {
+        Ok(self.extras().attachment_sources.get(&id).copied())
+    }
+
+    async fn drop_listed_attachment(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        if extras.attachment_sources.remove(&id).is_some() {
+            extras.attachments.retain(|a| a.id != id);
+        }
+        Ok(())
+    }
+
+    async fn attachment_deleted(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        Ok(self.extras().deleted_attachments.contains(&id))
     }
 }
 

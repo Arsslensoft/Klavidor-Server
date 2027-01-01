@@ -627,6 +627,37 @@ pub trait BlobSync: Send + Sync {
     ) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
+
+    /// [`add_replicated_attachment`](Self::add_replicated_attachment), keeping that `from`
+    /// listed the row: nothing signs what a listing says, so such a row gives way to the home's.
+    ///
+    /// The default keeps no source.
+    fn add_listed_attachment(
+        &self,
+        attachment: &Attachment,
+        _from: ServerId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        self.add_replicated_attachment(attachment)
+    }
+
+    /// The peer whose listing the row of `id` was made from, where it was made from one.
+    fn attachment_source(
+        &self,
+        _id: AttachmentId,
+    ) -> impl Future<Output = R<Option<ServerId>>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Removes the row of `id`, which was made from a listing, without noting it as deleted: a
+    /// better listing takes its place.
+    fn drop_listed_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Whether the attachment `id` was deleted here: a peer that still lists it is not taken up.
+    fn attachment_deleted(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
 }
 
 /// An erasure of a vault that this server, its home, still has to tell a replica about.

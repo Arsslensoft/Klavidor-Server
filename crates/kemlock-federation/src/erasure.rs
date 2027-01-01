@@ -314,7 +314,11 @@ impl<S: FedStore> Replica<S> {
             Taken::Later
         } else if files.too_large > 0 {
             Taken::TooLarge
-        } else if files.unfinished || files.deferred > 0 || files.skipped != files.gone {
+        } else if files.unfinished
+            || files.deferred > 0
+            || files.failed > 0
+            || files.skipped != files.gone
+        {
             Taken::Not
         } else {
             Taken::All

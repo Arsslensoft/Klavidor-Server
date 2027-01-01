@@ -208,6 +208,8 @@ pub struct Replica<S> {
     notes: Mutex<Notes>,
     /// Files half fetched from a peer, to go on with.
     partials: Mutex<HashMap<(ServerId, Owner, BlobId), Partial>>,
+    /// How many bytes of a file were found to be the same as a peer's, to go on from.
+    compared: Mutex<HashMap<(ServerId, BlobId), u64>>,
     /// The largest file this server takes from anyone, where it has a limit for uploads.
     largest_file: Option<LargestFile>,
     /// What an owner's attachments may add up to here, where this server limits it.
@@ -318,6 +320,7 @@ impl<S: FedStore> Replica<S> {
             home_record_cap: MAX_HOME_RECORDS_PER_SIGNER,
             notes: Mutex::default(),
             partials: Mutex::default(),
+            compared: Mutex::default(),
             largest_file: None,
             attachment_quota: None,
             room: None,
@@ -330,6 +333,10 @@ impl<S: FedStore> Replica<S> {
 
     pub(crate) fn partials(&self) -> MutexGuard<'_, HashMap<(ServerId, Owner, BlobId), Partial>> {
         self.partials.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn compared(&self) -> MutexGuard<'_, HashMap<(ServerId, BlobId), u64>> {
+        self.compared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn notes(&self) -> MutexGuard<'_, Notes> {
