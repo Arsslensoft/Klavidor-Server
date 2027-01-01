@@ -26,8 +26,17 @@ ARG ROOTFS_SOURCE_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c87
 
 # ---------------------------------------------------------------------------------------------
 # The two WebAssembly modules the web vault loads (web/scripts/build-wasm.sh): wasm-pack and
-# binaryen's wasm-opt pinned by checksum, the Rust toolchain pinned above.
+# binaryen's wasm-opt pinned by checksum, the wasm-bindgen CLI built from crates.io at Cargo.lock's
+# version, the Rust toolchain pinned above.
 # ---------------------------------------------------------------------------------------------
+# Just that version, so that the CLI is built again only when it changes, not with every change of
+# Cargo.lock.
+FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS wasm-bindgen-version
+COPY Cargo.lock /tmp/
+RUN set -eu; \
+    awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' /tmp/Cargo.lock > /wasm-bindgen.version; \
+    test -s /wasm-bindgen.version
+
 FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS wasm
 ARG BUILDARCH
 ARG WASM_PACK_VERSION=0.13.1
@@ -37,6 +46,12 @@ ARG BINARYEN_VERSION=123
 ARG BINARYEN_SHA256_AMD64=e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe
 ARG BINARYEN_SHA256_ARM64=4b6bd61ba6cd3b18c993b4657d93426c782f9b91b74be0d38018cd8be1319376
 RUN set -eu;     case "${BUILDARCH}" in       amd64) arch=x86_64; wp="${WASM_PACK_SHA256_AMD64}"; bn="${BINARYEN_SHA256_AMD64}" ;;       arm64) arch=aarch64; wp="${WASM_PACK_SHA256_ARM64}"; bn="${BINARYEN_SHA256_ARM64}" ;;       *) echo "unsupported build host: ${BUILDARCH}" >&2; exit 1 ;;     esac;     curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o /tmp/wasm-pack.tar.gz       "https://github.com/rustwasm/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-${arch}-unknown-linux-musl.tar.gz";     echo "${wp}  /tmp/wasm-pack.tar.gz" | sha256sum -c -;     tar -xzf /tmp/wasm-pack.tar.gz -C /tmp;     install -m 0755 "/tmp/wasm-pack-v${WASM_PACK_VERSION}-${arch}-unknown-linux-musl/wasm-pack" /usr/local/bin/;     curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o /tmp/binaryen.tar.gz       "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-${arch}-linux.tar.gz";     echo "${bn}  /tmp/binaryen.tar.gz" | sha256sum -c -;     tar -xzf /tmp/binaryen.tar.gz -C /opt;     ln -s "/opt/binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/wasm-opt;     rm -rf /tmp/wasm-pack* /tmp/binaryen.tar.gz;     rustup target add wasm32-unknown-unknown
+# The wasm-bindgen CLI writes part of the crypto module and its JavaScript. cargo checks it and what
+# it is built from against the registry's checksums; wasm-pack would download a prebuilt one and run
+# it unchecked, which WASM_PACK_MODE=no-install forbids.
+COPY --from=wasm-bindgen-version /wasm-bindgen.version /tmp/
+RUN set -eu; cargo install --locked --version "$(cat /tmp/wasm-bindgen.version)" wasm-bindgen-cli
+ENV WASM_PACK_MODE=no-install
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/src/target,id=kemlock-wasm-target     set -eu;     web/scripts/build-wasm.sh;     mkdir -p /pkg;     cp -a web/src/crypto/pkg /pkg/crypto;     cp -a web/src/import/pkg /pkg/import

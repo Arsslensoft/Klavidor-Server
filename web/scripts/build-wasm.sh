@@ -9,17 +9,22 @@
 #   web/scripts/build-wasm.sh          build both modules
 #   web/scripts/build-wasm.sh test     run both crates' WebAssembly tests under node
 #
-# Needs wasm-pack (which fetches the wasm-bindgen CLI that matches Cargo.lock) and wasm-opt from
-# binaryen, and the wasm32-unknown-unknown target (`rustup target add wasm32-unknown-unknown`).
+# Needs wasm-pack, wasm-opt from binaryen and the wasm32-unknown-unknown target
+# (`rustup target add wasm32-unknown-unknown`). wasm-pack also needs the wasm-bindgen CLI of the
+# version in Cargo.lock: it uses the one on PATH, and else downloads one. With
+# WASM_PACK_MODE=no-install, as the Docker build sets it, it never downloads and fails instead
+# (`cargo install --locked --version <that version> wasm-bindgen-cli`).
 # getrandom's `wasm_js` backend is enabled by each crate's own Cargo.toml, so no RUSTFLAGS are needed.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
+mode="${WASM_PACK_MODE:-normal}"
+
 if [ "${1:-}" = "test" ]; then
-  wasm-pack test --node crates/kemlock-wasm --locked
-  exec wasm-pack test --node crates/kemlock-import-wasm --locked
+  wasm-pack test --node --mode "$mode" crates/kemlock-wasm --locked
+  exec wasm-pack test --node --mode "$mode" crates/kemlock-import-wasm --locked
 fi
 
 if ! command -v wasm-opt >/dev/null 2>&1; then
@@ -39,7 +44,7 @@ build() {
   local crate="$1" out="$2" name="$3"
   rm -rf "$out"
   # wasm-pack resolves --out-dir against the crate, so it gets an absolute path.
-  wasm-pack build "crates/$crate" --target web --release --out-dir "$out"
+  wasm-pack build --mode "$mode" "crates/$crate" --target web --release --out-dir "$out" -- --locked
   local wasm="$out/$name"
   wasm-opt "-${WASM_OPT_LEVEL:-O3}" --all-features -o "$wasm.opt" "$wasm"
   mv "$wasm.opt" "$wasm"

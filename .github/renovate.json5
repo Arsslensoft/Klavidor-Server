@@ -85,7 +85,7 @@
     },
     // Not here, on purpose: zig, cargo-zigbuild, wasm-pack and binaryen in docker/Dockerfile are
     // pinned with the SHA-256 of their download, which Renovate cannot work out. Update those by
-    // hand.
+    // hand. The wasm-bindgen CLI needs no rule: the Docker build takes its version from Cargo.lock.
   ],
   packageRules: [
     {
