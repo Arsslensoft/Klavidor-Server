@@ -221,11 +221,13 @@ fn stage(from: &Path, place: &Path) -> Result<Staged, String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o600))
+            // On the file itself: a link put at the name since the rename is not followed.
+            crate::keys::open_plain(&beside)
+                .and_then(|file| {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    file.sync_all()
+                })
                 .map_err(|e| format!("can't make {} private: {e}", beside.display()))?;
-            std::fs::File::open(&beside)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| format!("can't write {}: {e}", beside.display()))?;
         }
     } else if let Err(e) = copy_file(from, &beside) {
         let _ = std::fs::remove_file(&beside);
@@ -1007,21 +1009,25 @@ pub async fn restore_pre_migration(config: &Config, version: &str) -> Result<Pat
             path.to_string_lossy().replace('\\', "/")
         )
     };
-    kemlock_store_sql::check_database(&url_of(&copy))
-        .await
-        .map_err(|e| format!("{} can't be used, nothing was changed: {e}", copy.display()))?;
-
-    // The whole copy is written beside the database first: nothing moves if that fails.
+    // The whole copy is written beside the database first: nothing moves if that fails. It is read
+    // once, as a plain file and never through a link, and what was read is what gets checked: this
+    // may run as root over a folder the server's user owns.
     let partial = with_suffix(&database, ".partial");
     let put_back = |e: std::io::Error| format!("can't put {} back: {e}", copy.display());
-    std::fs::copy(&copy, &partial)
-        .and_then(|_| {
-            std::fs::File::options()
-                .write(true)
-                .open(&partial)?
-                .sync_all()
+    crate::keys::open_plain(&copy)
+        .and_then(|mut source| {
+            let mut target = create_private_file(&partial)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.sync_all()
         })
         .map_err(put_back)?;
+    if let Err(e) = kemlock_store_sql::check_database(&url_of(&partial)).await {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "{} can't be used, nothing was changed: {e}",
+            copy.display()
+        ));
+    }
     // Marked while it is still beside its place: nothing can fail once the database has moved.
     kemlock_store_sql::mark_restored_at(&url_of(&partial))
         .await

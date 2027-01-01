@@ -108,12 +108,17 @@ fn age_error(e: impl std::fmt::Display) -> BackupError {
     BackupError::Age(e.to_string())
 }
 
-/// Creates `path` (or empties it) for private data: on Unix only its owner can read or write it,
-/// whatever the umask and whatever mode the file had before. A restore unpacks and copies
-/// the sealed secrets this way, so they never sit readable by other users.
+/// Makes a new file at `path` for private data, in place of whatever has that name: on Unix only
+/// its owner can read or write it, whatever the umask. A restore unpacks and copies the sealed
+/// secrets this way, so they never sit readable by other users. A link at the name is replaced,
+/// never followed: a restore may run as root in a folder another user owns.
 pub fn create_private_file(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1255,6 +1260,24 @@ mod tests {
         ] {
             assert_eq!(manifest_file_path(bad), None, "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_a_link_instead_of_writing_through_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"someone else's").expect("written");
+        let name = dir.path().join("name");
+        std::os::unix::fs::symlink(&target, &name).expect("linked");
+        let mut file = create_private_file(&name).expect("made");
+        std::io::Write::write_all(&mut file, b"new").expect("written");
+        assert_eq!(std::fs::read(&target).expect("there"), b"someone else's");
+        assert!(
+            std::fs::symlink_metadata(&name)
+                .expect("there")
+                .is_file()
+        );
     }
 
     #[cfg(unix)]
