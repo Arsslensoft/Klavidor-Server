@@ -562,6 +562,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// The bundle a writer's signature is checked against in `owner`. Where the space has a
+    /// chain, that is the member's bundle in the chain, not a copy another server made.
+    fn writer_bundle_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<Vec<u8>>>> + Send {
+        self.writer_bundle(user, key_version)
+    }
+
     /// When `user` replaced its bundle at `key_version`, Unix seconds, as this server knows it:
     /// `None` for the current version and for one whose end it doesn't know. What an account's
     /// replaced keys sign after that is not the account's.

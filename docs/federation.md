@@ -974,13 +974,16 @@ this server kept after that server was unpaired until an admin allows it, neithe
 accepts an emergency access invitation sent to its address.
 
 **A copy made on one server's word.** Any server whose space a server accepted can be first to make
-the copy of an account there, with keys and devices of its choosing. A copy that follows neither a
-space's home nor the account's own federated vault is given no place in that space unless its bundle
-is the one the space confirmed for the member, and is not made where the space has already
-confirmed the account under another. The admin is told by an event (`federation.member_keys_differ`). A member who
-has just replaced their keys is added once the space has confirmed the new ones. A server that makes
-the copy with the member's real, public bundle and devices of its own passes this: ruling that out
-needs the account's own server to vouch for what a space's home says, which the records do not carry.
+the copy of an account there, with keys and devices of its choosing. The member row and the copy
+are always stored. The copy acts in a space only if it follows that space's home, or the home of
+the person's own vault federated here, or its current bundle is the one the space has on record:
+with a chain, the member's bundle in the chain; without one, the row's confirmation. No
+confirmation means no. The copy's origin does not count. The admin is told by an event
+(`federation.member_keys_differ`) when a place is withheld. A copy that later holds the keys the
+space has on record gets its place without a new member record. A server that makes the copy with
+the member's real, public bundle and devices of its own still passes this where the keys match:
+ruling that out needs the account's own server to vouch for what a space's home says, which the
+records do not carry.
 
 **A named id is not free.** A replica can hold a member's place in a space before, or without, the
 account it names. Registration lets the client choose the id, so no account made on a server takes

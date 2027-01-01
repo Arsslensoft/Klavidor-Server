@@ -194,7 +194,10 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     }
     // The bundle of the key version the signature names, which may be one the account has
     // replaced since (docs/crypto.md, "Signed item writes", "Key versions").
-    let Some(bundle) = store.writer_bundle(write.writer, write.key_version).await? else {
+    let Some(bundle) = store
+        .writer_bundle_in(record.owner, write.writer, write.key_version)
+        .await?
+    else {
         return Ok(Verdict::Defer(
             "a change by a writer whose keys at that version we do not hold",
         ));

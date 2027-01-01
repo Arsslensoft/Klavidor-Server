@@ -17,10 +17,10 @@ use crate::tables::space_tables::{
 };
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
-use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
+use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRepo};
 use kemlock_crypto::bundle::Bundle;
 use kemlock_domain::spaces::{CollectionId, Grantee, GroupId, Member, MemberState, SpaceState};
-use kemlock_domain::{Owner, ServerId, SpaceId, UserId};
+use kemlock_domain::{Owner, SpaceId, UserId};
 use kemlock_federation::home::Policy;
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{PolicyState, SpaceMirror, SpaceRecord, SpaceSnapshot};
@@ -86,76 +86,69 @@ fn fingerprint_of(public_bundle: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl SqlStore {
-    /// Whether the account held for `member` is a copy made on the word of some other server's
-    /// space, with other keys than `space` confirmed for them. Any server whose space this one
-    /// accepted can be first to make a copy of an account, under keys of its own.
-    async fn copy_holds_other_keys(
+    /// Whether `user` may act in `space` when the account held here is another server's copy.
+    ///
+    /// The member row and the copy are always stored: the chain arrives after the member
+    /// records, and a copy that is only behind catches up without a new member record. The
+    /// copy acts only if it follows that space's home, or the home of the person's own vault
+    /// federated here, or its current bundle is the one the space has on record. The copy's
+    /// `origin` is another server's word and does not count. No confirmation and no chain
+    /// bundle means no.
+    pub(crate) async fn copy_acts_in_space(
         &self,
+        user: UserId,
         space: SpaceId,
-        member: &Member,
     ) -> Result<bool, StoreError> {
-        let (Some(confirmation), MemberState::Confirmed) = (&member.confirmation, member.state)
+        let Some(copy) = replicated_accounts::Entity::find_by_id(user.0)
+            .one(self.writer())
+            .await
+            .store()?
         else {
+            return Ok(true);
+        };
+        let me = self.origin();
+        if copy.home == me.0 {
+            return Ok(true);
+        }
+        if let Some(homed) = VaultRepo::get_vault(self, Owner::Space(space)).await?
+            && copy.home == homed.home.0
+        {
+            return Ok(true);
+        }
+        let personal = VaultRepo::get_vault(self, Owner::User(user)).await?;
+        if personal.is_some_and(|v| v.policy == Policy::Federated && v.home.0 == copy.home) {
+            return Ok(true);
+        }
+        let Some(account) = UserRepo::by_id(self, user).await? else {
             return Ok(false);
         };
-        let Some(homed) = VaultRepo::get_vault(self, Owner::Space(space)).await? else {
-            return Ok(false);
-        };
-        let Some(copy) = replicated_accounts::Entity::find_by_id(member.user.0)
+        let held = fingerprint_of(&account.public_bundle);
+        if let Some((_, state)) = SpaceChainRepo::chain_state(self, space).await? {
+            let on_record = state
+                .members
+                .get(user.0.as_bytes())
+                .and_then(|m| m.bundle.as_ref())
+                .map(|b| b.fingerprint().to_vec());
+            return Ok(held.is_some() && held == on_record);
+        }
+        let Some(place) = members::Entity::find_by_id((space.0, user.0))
             .one(self.writer())
             .await
             .store()?
         else {
             return Ok(false);
         };
-        if copy.home == homed.home.0
-            || copy.origin == Some(homed.home.0)
-            || copy.home == self.origin().0
-        {
-            return Ok(false);
-        }
-        // A copy that follows the account's own vault is that server's word.
-        let personal = VaultRepo::get_vault(self, Owner::User(member.user)).await?;
-        if personal.is_some_and(|v| v.policy == Policy::Federated) {
-            return Ok(false);
-        }
-        let Some(user) = UserRepo::by_id(self, member.user).await? else {
-            return Ok(false);
-        };
-        Ok(fingerprint_of(&user.public_bundle).as_ref() != Some(&confirmation.fingerprint))
+        Ok(held.is_some() && place.confirmed_fingerprint == held)
     }
 
-    /// The same asked the other way round, when the space's place for the account is here first:
-    /// whether a copy `home` is about to make, of an account not held yet, has other keys than a
-    /// space of a third server confirmed for it.
-    pub(super) async fn other_keys_confirmed_elsewhere(
-        &self,
-        user: UserId,
-        public_bundle: &[u8],
-        home: ServerId,
-        origin: Option<ServerId>,
-    ) -> Result<bool, StoreError> {
-        let places = members::Entity::find()
-            .filter(members::Column::UserId.eq(user.0))
-            .filter(members::Column::State.eq(MemberState::Confirmed.as_str()))
-            .filter(members::Column::ConfirmedFingerprint.is_not_null())
-            .all(self.writer())
-            .await
-            .store()?;
-        let fingerprint = fingerprint_of(public_bundle);
-        for place in places {
-            if place.confirmed_fingerprint == fingerprint {
-                continue;
-            }
-            let space = Owner::Space(SpaceId(place.space_id));
-            let Some(homed) = VaultRepo::get_vault(self, space).await? else {
-                continue;
-            };
-            if homed.home != home && Some(homed.home) != origin && homed.home != self.origin() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// Notes for the admin, once, that a copy's place in a space is withheld.
+    pub(crate) async fn note_place_withheld(&self, user: UserId) -> Result<(), StoreError> {
+        note_once(
+            self.writer(),
+            "federation.member_keys_differ",
+            user.0.to_string(),
+        )
+        .await
     }
 
     /// Whether `user` is an un-federated local account that a foreign home of `space` has no
@@ -331,17 +324,6 @@ impl SpaceMirror for SqlStore {
                     tracing::warn!(%space, user = %m.user, "rejected federated space member targeting an un-federated local account");
                     return Ok(());
                 }
-                // Asked until the account is confirmed here: an invitation comes first.
-                let confirmed = state
-                    .members
-                    .iter()
-                    .any(|held| held.user == m.user && held.state == MemberState::Confirmed);
-                if !confirmed && self.copy_holds_other_keys(space, m).await?
-                {
-                    tracing::warn!(%space, user = %m.user, "did not add a member whose copied account has other keys than the space confirmed");
-                    let target = m.user.0.to_string();
-                    return note_once(self.writer(), "federation.member_keys_differ", target).await;
-                }
                 changes.members.push(m.clone());
             }
             SpaceRecord::MemberGone(user) => changes.members_removed.push(*user),
@@ -405,6 +387,17 @@ impl SpaceMirror for SqlStore {
             }
             SpaceRecord::Space(_) | SpaceRecord::Policies(_) | SpaceRecord::Held(_) => {}
         }
-        self.write_changes(changes, false).await
+        let member = match record {
+            SpaceRecord::Member(m) => Some(m.user),
+            _ => None,
+        };
+        self.write_changes(changes, false).await?;
+        if let Some(user) = member
+            && !self.copy_acts_in_space(user, space).await?
+        {
+            tracing::warn!(%space, %user, "a copied account's place in the space is withheld");
+            self.note_place_withheld(user).await?;
+        }
+        Ok(())
     }
 }

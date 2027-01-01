@@ -1362,6 +1362,26 @@ impl MemberStore for SqlStore {
             .map(|b| b.public_bundle))
     }
 
+    async fn writer_bundle_in(
+        &self,
+        vault: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Owner::Space(space) = vault
+            && let Some((_, state)) =
+                kemlock_app::spaces::SpaceChainRepo::chain_state(self, space).await?
+            && let Some(bundle) = state
+                .members
+                .get(user.0.as_bytes())
+                .and_then(|m| m.bundle.as_ref())
+            && bundle.key_version == key_version
+        {
+            return Ok(Some(bundle.to_bytes()));
+        }
+        MemberStore::writer_bundle(self, user, key_version).await
+    }
+
     async fn member_account(&self, user: UserId) -> Result<Option<MemberAccount>, StoreError> {
         if self.is_foreign_copy(user).await? {
             return Ok(None);
@@ -1701,18 +1721,6 @@ impl SqlStore {
                 }
             }
         }
-        // A new copy made for a space doesn't get to be someone another server's space confirmed
-        // under other keys.
-        if existing.is_none()
-            && matches!(vault, Owner::Space(_))
-            && self
-                .other_keys_confirmed_elsewhere(account.id, &account.public_bundle, home, origin)
-                .await?
-        {
-            let target = account.id.0.to_string();
-            note_once(self.writer(), "federation.member_keys_differ", target).await?;
-            return Ok(Some(refused));
-        }
         let mut user = user_of(account, existing.as_ref())?;
         // The home of the account's own vault speaks over a copy some other server made of it:
         // what that server said the keys were is not held against the home's.
@@ -1928,6 +1936,11 @@ impl SqlStore {
                 self.upsert_listed(&device, key).await?;
                 changed = true;
             }
+        }
+        if let Owner::Space(space) = vault
+            && !self.copy_acts_in_space(account.id, space).await?
+        {
+            self.note_place_withheld(account.id).await?;
         }
         Ok(Some(if changed {
             MemberApply::Applied
