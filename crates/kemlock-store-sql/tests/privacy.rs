@@ -28,6 +28,7 @@ use kemlock_domain::spaces::{
 };
 use kemlock_domain::{
     Attachment, AttachmentId, AttachmentStatus, BlobId, DeviceId, ItemId, Owner, SpaceId, UserId,
+    UserResilience,
 };
 use kemlock_store_sql::SqlStore;
 use std::collections::BTreeSet;
@@ -1383,6 +1384,28 @@ async fn a_pending_erasure_is_what_sign_in_asks_and_an_admin_can_cancel_it() {
         AccountEraser::scheduled_erasure(&store, bob.user.id).await,
         Ok(None)
     );
+}
+
+#[tokio::test]
+async fn an_erased_account_s_id_makes_no_new_account() {
+    let store = memory().await;
+    let gone = user(&unique_email("erased-id"));
+    UserRepo::insert(&store, &gone).await.expect("insert");
+    AccountEraser::erase_user(&store, &gone)
+        .await
+        .expect("the erasure works");
+
+    let mut again = user(&unique_email("erased-id-again"));
+    again.id = gone.id;
+    assert_eq!(
+        UserRepo::insert(&store, &again).await,
+        Err(StoreError::Duplicate)
+    );
+    assert_eq!(
+        UserRepo::insert_with_resilience(&store, &again, UserResilience::default(), None).await,
+        Err(StoreError::Duplicate)
+    );
+    assert_eq!(UserRepo::by_id(&store, gone.id).await.expect("by_id"), None);
 }
 
 #[tokio::test]

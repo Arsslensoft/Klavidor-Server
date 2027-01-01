@@ -85,6 +85,7 @@ impl FirstAdminRepo for SqlStore {
                 user.updated_at,
             )
             .await?;
+            super::users::refuse_used_id(&txn, user.id).await?;
             super::users::sign_from_the_start(&txn, user, resilience).await?;
             Ok::<(), StoreError>(())
         }
