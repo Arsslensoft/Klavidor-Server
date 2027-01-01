@@ -40,11 +40,11 @@ const RESERVED_FOR_URGENT: usize = 8;
 /// everyone else's.
 const MAX_IN_FLIGHT_SLOW: usize = 8;
 
-/// A send that takes this long marks its account and its host as slow. A distributor answers in a
-/// fraction of it.
+/// A send that takes this long marks its account as slow. A distributor answers in a fraction of
+/// it.
 const SLOW_AFTER: Duration = Duration::from_secs(2);
 
-/// How long an account or a host stays marked.
+/// How long an account stays marked.
 const SLOW_FOR: Duration = Duration::from_secs(300);
 
 /// How long a name lookup may take.
@@ -214,34 +214,18 @@ impl Subscription {
     }
 }
 
-/// What a mark of slowness is on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SlowKey {
-    Account(UserId),
-    Host(String),
-}
-
-fn slow_keys(account: Option<UserId>, endpoint: &str) -> Vec<SlowKey> {
-    let host = Url::parse(endpoint)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned));
-    account
-        .map(SlowKey::Account)
-        .into_iter()
-        .chain(host.map(SlowKey::Host))
-        .collect()
-}
-
 /// The permits sends run under. An endpoint is anyone's server and may be as slow as it likes, and
-/// many accounts may point at such ones: sends to those that have lately been slow share a few
-/// permits of their own, and the others stay free.
+/// many accounts may point at such ones: the sends of accounts that have lately had a slow one share
+/// a few permits of their own, and the others stay free. Only accounts are marked, never hosts: one
+/// distributor serves many accounts, and a slow moment of it, or one account's slow endpoint on it,
+/// must not hold the others back.
 #[derive(Debug)]
 struct Lanes {
     shared: Semaphore,
     urgent: Semaphore,
     slow: Semaphore,
-    /// Until when each is marked.
-    marked: Mutex<HashMap<SlowKey, Instant>>,
+    /// Until when each account is marked.
+    marked: Mutex<HashMap<UserId, Instant>>,
 }
 
 impl Default for Lanes {
@@ -256,35 +240,28 @@ impl Default for Lanes {
 }
 
 impl Lanes {
-    fn is_slow(&self, keys: &[SlowKey]) -> bool {
+    /// Whether the account is marked. A send for no account never is.
+    fn is_slow(&self, account: Option<UserId>) -> bool {
         let marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        keys.iter()
-            .any(|key| marked.get(key).is_some_and(|until| *until > now))
+        account.is_some_and(|account| {
+            marked
+                .get(&account)
+                .is_some_and(|until| *until > Instant::now())
+        })
     }
 
-    fn mark_slow(&self, keys: &[SlowKey]) {
+    fn mark_slow(&self, account: UserId) {
         let mut marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         marked.retain(|_, until| *until > now);
-        for key in keys {
-            marked.insert(key.clone(), now + SLOW_FOR);
-        }
-    }
-
-    /// Clears the host among `keys`: it may only have had a bad moment. The account stays marked.
-    fn clear_host(&self, keys: &[SlowKey]) {
-        let mut marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
-        for key in keys.iter().filter(|k| matches!(k, SlowKey::Host(_))) {
-            marked.remove(key);
-        }
+        marked.insert(account, now + SLOW_FOR);
     }
 
     /// Waits for a permit to send under. `None` only if the permits are closed, which they never
     /// are.
-    async fn permit(&self, keys: &[SlowKey], urgent: bool) -> Option<SemaphorePermit<'_>> {
+    async fn permit(&self, account: Option<UserId>, urgent: bool) -> Option<SemaphorePermit<'_>> {
         loop {
-            if self.is_slow(keys) {
+            if self.is_slow(account) {
                 return self.slow.acquire().await.ok();
             }
             let permit = if urgent {
@@ -297,41 +274,37 @@ impl Lanes {
                 self.shared.acquire().await
             };
             // It may have been found slow while this send waited its turn.
-            if !self.is_slow(keys) {
+            if !self.is_slow(account) {
                 return permit.ok();
             }
         }
     }
 }
 
-/// Times one send and marks it if it was slow, also when the flush's deadline cuts it short.
+/// Times one send and marks its account if it was slow, also when the flush's deadline cuts it
+/// short.
 struct Timed<'a> {
     lanes: &'a Lanes,
-    keys: &'a [SlowKey],
+    account: Option<UserId>,
     began: Instant,
 }
 
 impl<'a> Timed<'a> {
-    fn start(lanes: &'a Lanes, keys: &'a [SlowKey]) -> Self {
+    fn start(lanes: &'a Lanes, account: Option<UserId>) -> Self {
         Timed {
             lanes,
-            keys,
+            account,
             began: Instant::now(),
-        }
-    }
-
-    /// The send ended by itself.
-    fn ended(self) {
-        if self.began.elapsed() < SLOW_AFTER {
-            self.lanes.clear_host(self.keys);
         }
     }
 }
 
 impl Drop for Timed<'_> {
     fn drop(&mut self) {
-        if self.began.elapsed() >= SLOW_AFTER {
-            self.lanes.mark_slow(self.keys);
+        if let Some(account) = self.account
+            && self.began.elapsed() >= SLOW_AFTER
+        {
+            self.lanes.mark_slow(account);
         }
     }
 }
@@ -504,15 +477,14 @@ impl UnifiedPushSender {
             let endpoint = endpoint.clone();
             let permits = permits.clone();
             let ttl = ttl.clone();
-            let keys = slow_keys(Some(account), &endpoint);
             sends.spawn(async move {
                 let _own = permits.acquire().await.ok();
-                let _permit = sender.lanes.permit(&keys, urgency == "high").await;
-                let timed = Timed::start(&sender.lanes, &keys);
+                let _permit = sender.lanes.permit(Some(account), urgency == "high").await;
+                // Dropped before the permits, so a send that waits for one sees the mark.
+                let _timed = Timed::start(&sender.lanes, Some(account));
                 let delivery = sender
                     .send_one_empty(&endpoint, urgency, &ttl, retry_transient)
                     .await;
-                timed.ended();
                 (endpoint, delivery)
             });
         }
@@ -620,7 +592,6 @@ impl UnifiedPushSender {
         for phone in phones {
             let sender = self.clone();
             let own = own.clone();
-            let keys = slow_keys(account, &phone.endpoint);
             sends.spawn(async move {
                 // The account's permit first: a send waiting for it holds none of the others.
                 let _own = match &own {
@@ -628,10 +599,10 @@ impl UnifiedPushSender {
                     None => None,
                 };
                 // Then one of the permits every clone of this sender shares.
-                let _permit = sender.lanes.permit(&keys, urgent).await;
-                let timed = Timed::start(&sender.lanes, &keys);
+                let _permit = sender.lanes.permit(account, urgent).await;
+                // Dropped before the permits, so a send that waits for one sees the mark.
+                let _timed = Timed::start(&sender.lanes, account);
                 let delivery = sender.send_one(&phone.endpoint, phone.body(nudge)).await;
-                timed.ended();
                 (phone.endpoint, delivery)
             });
         }
@@ -983,7 +954,7 @@ mod tests {
     async fn a_slow_account_waits_in_a_lane_of_its_own() {
         let sender = UnifiedPushSender::allowing_local();
         let slow = UserId::random();
-        sender.lanes.mark_slow(&[SlowKey::Account(slow)]);
+        sender.lanes.mark_slow(slow);
         let held = sender
             .lanes
             .slow
@@ -1029,21 +1000,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_answer_marks_the_account_and_the_host() {
+    async fn a_slow_answer_marks_its_account_and_no_other_on_the_same_host() {
         let sender = UnifiedPushSender::allowing_local();
         let (_, base) = fake().await;
         let account = UserId::random();
-        let host = SlowKey::Host("127.0.0.1".to_owned());
         let outcome = sender
             .send_sync_for(account, &[format!("{base}/slow")])
             .await;
         assert_eq!(outcome.accepted, 1);
-        assert!(sender.lanes.is_slow(&[SlowKey::Account(account)]));
-        assert!(sender.lanes.is_slow(std::slice::from_ref(&host)));
-        // A quick answer clears the host, not the account.
-        sender.send_sync(&[format!("{base}/quick")]).await;
-        assert!(!sender.lanes.is_slow(&[host]));
-        assert!(sender.lanes.is_slow(&[SlowKey::Account(account)]));
+        assert!(sender.lanes.is_slow(Some(account)));
+        // With the slow lane full, the marked account waits; another one on the same host goes
+        // through the shared lane.
+        let held = sender
+            .lanes
+            .slow
+            .acquire_many(MAX_IN_FLIGHT_SLOW as u32)
+            .await
+            .expect("taken");
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(200),
+            sender.send_sync_for(account, &[format!("{base}/again")]),
+        )
+        .await;
+        assert!(waiting.is_err());
+        let other = UserId::random();
+        let outcome = sender
+            .send_sync_for(other, &[format!("{base}/other")])
+            .await;
+        assert_eq!(outcome.accepted, 1);
+        assert!(!sender.lanes.is_slow(Some(other)));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_send_already_waiting_leaves_the_shared_lane_once_its_account_is_marked() {
+        let sender = UnifiedPushSender::allowing_local();
+        let (seen, base) = fake().await;
+        let account = UserId::random();
+        let shared = sender
+            .lanes
+            .shared
+            .acquire_many(MAX_IN_FLIGHT as u32)
+            .await
+            .expect("taken");
+        let slow = sender
+            .lanes
+            .slow
+            .acquire_many(MAX_IN_FLIGHT_SLOW as u32)
+            .await
+            .expect("taken");
+        let (queued, endpoint) = (sender.clone(), format!("{base}/up"));
+        let waiting =
+            tokio::spawn(async move { queued.send_sync_for(account, &[endpoint]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sender.lanes.mark_slow(account);
+        drop(shared);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(seen.requests.lock().expect("lock").is_empty());
+        assert_eq!(sender.lanes.shared.available_permits(), MAX_IN_FLIGHT);
+        drop(slow);
+        assert_eq!(waiting.await.expect("joins").accepted, 1);
     }
 
     #[tokio::test]
