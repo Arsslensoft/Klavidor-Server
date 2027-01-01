@@ -1060,6 +1060,37 @@ impl<R: SettingsRepo, S: SecretSeal, E: EnvSettings> Settings<R, S, E> {
                 ));
             }
         }
+        // Nor over a connection with no encryption, where anyone on the way reads it: turning
+        // encryption off takes the password (or none) in the same save too. Reset is never `off`.
+        let turns_off = matches!(
+            changes.get("smtp_security"),
+            Some(Change::Set(value)) if value.trim().eq_ignore_ascii_case("off")
+        );
+        if turns_off
+            && !self
+                .get("smtp_security")
+                .await?
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("off")
+        {
+            if definition("smtp_password").is_some_and(|d| self.env_value(d).is_some()) {
+                return Err(AdminError::Invalid(
+                    "smtp_security can't be turned off here while the SMTP password is set in \
+                     the environment (KEMLOCK_SMTP_PASSWORD): it would be sent unencrypted"
+                        .to_owned(),
+                ));
+            }
+            if !changes.contains_key("smtp_password")
+                && self.saved().await?.contains_key("smtp_password")
+            {
+                return Err(AdminError::Invalid(
+                    "smtp_security turned off: enter the SMTP password again, or clear it \
+                     (smtp_password), in the same save"
+                        .to_owned(),
+                ));
+            }
+        }
         // A link can't be mailed without a mail server, and an account held back for one that never
         // comes can't be used: turning the setting on needs the SMTP settings the server needs to
         // make a mail server, saved with it or already set (a host and a sender, and a user name

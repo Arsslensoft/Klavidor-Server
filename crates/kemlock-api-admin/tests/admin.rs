@@ -2502,6 +2502,63 @@ async fn a_new_smtp_host_does_not_keep_the_stored_password() {
 }
 
 #[tokio::test]
+async fn turning_smtp_encryption_off_does_not_keep_the_stored_password() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+    let put = |changes: Value| {
+        let root = &root;
+        let token = &token;
+        async move {
+            root.write(
+                "PUT",
+                "/admin/v1/settings",
+                Some(json!({ "changes": changes })),
+                token,
+            )
+            .await
+        }
+    };
+    let first =
+        put(json!({"smtp_host": "mail.example.org", "smtp_password": "hunter2-hunter2"})).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+
+    let plain = put(json!({"smtp_security": "off"})).await;
+    assert_eq!(plain.status, StatusCode::BAD_REQUEST, "{:?}", plain.json());
+    assert_eq!(rig.admin.saved_setting("setting.smtp_security"), None);
+
+    // A stronger one keeps it, and so does `off` with the password cleared.
+    assert_eq!(
+        put(json!({"smtp_security": "force_tls"})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(json!({"smtp_security": "off", "smtp_password": null}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn turning_smtp_encryption_off_does_not_send_the_environments_password_in_clear() {
+    let rig = Rig::with(true, &[("KEMLOCK_SMTP_PASSWORD", "operators-password")]);
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+
+    let plain = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"smtp_security": "off"}})),
+            &token,
+        )
+        .await;
+
+    assert_eq!(plain.status, StatusCode::BAD_REQUEST, "{:?}", plain.json());
+}
+
+#[tokio::test]
 async fn a_new_smtp_host_does_not_get_the_environments_password() {
     let rig = Rig::with(true, &[("KEMLOCK_SMTP_PASSWORD", "operators-password")]);
     let root = rig.admin(ADMIN).await;
