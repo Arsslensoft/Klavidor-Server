@@ -71,6 +71,9 @@ struct StoreInner {
     /// The second key of a device, with the DPoP thumbprint it was written for.
     second_keys: HashMap<DeviceId, (String, [u8; 32])>,
     registered_keys: HashMap<DeviceId, String>,
+    /// Provider links the account removed, and one it removes as the recovery code is next spent.
+    removed_links: Vec<(UserId, String, String)>,
+    removed_at_spend: Option<(UserId, String, String)>,
     /// Another server speaks for the accounts here, as at a replica: nothing is enrolled.
     speaks_elsewhere: bool,
     /// What another request does between a renewal's check and its write.
@@ -940,6 +943,13 @@ impl DeviceRepo for FakeStore {
         session: &kemlock_app::sso::SsoSession,
     ) -> Result<(), StoreError> {
         let mut g = self.lock();
+        if g.removed_links.contains(&(
+            session.user,
+            session.issuer.clone(),
+            session.subject.clone(),
+        )) {
+            return Err(StoreError::SignInRemoved);
+        }
         g.sso_sessions.retain(|s| s.device != session.device);
         g.sso_sessions.push(session.clone());
         Ok(())
@@ -1196,6 +1206,20 @@ impl TwoFactorRepo for FakeStore {
     }
 }
 
+impl FakeStore {
+    /// The account removes this provider link now.
+    pub(crate) fn remove_link(&self, user: UserId, issuer: &str, subject: &str) {
+        self.lock()
+            .removed_links
+            .push((user, issuer.to_owned(), subject.to_owned()));
+    }
+
+    /// The account removes this provider link just after its recovery code is next spent.
+    pub(crate) fn remove_link_at_spend(&self, user: UserId, issuer: &str, subject: &str) {
+        self.lock().removed_at_spend = Some((user, issuer.to_owned(), subject.to_owned()));
+    }
+}
+
 impl RecoveryCodeRepo for FakeStore {
     async fn recovery_code(&self, user: UserId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.lock().recovery.get(&user).cloned())
@@ -1248,7 +1272,24 @@ impl RecoveryCodeRepo for FakeStore {
         }
         g.recovery.remove(&user);
         g.two_factor.retain(|t| t.user != user);
+        if let Some(removed) = g.removed_at_spend.take() {
+            g.removed_links.push(removed);
+        }
         Ok(true)
+    }
+
+    async fn spend_recovery_code_from(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, StoreError> {
+        let removed = (user, issuer.to_owned(), subject.to_owned());
+        if self.lock().removed_links.contains(&removed) {
+            return Err(StoreError::SignInRemoved);
+        }
+        self.spend_recovery_code(user, sealed).await
     }
 }
 

@@ -2,6 +2,7 @@
 
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
+use crate::repo::sso::removed_refuses;
 use crate::store::SqlStore;
 use crate::tables::{two_factor, two_factor_recovery};
 use kemlock_app::ports::StoreError;
@@ -78,8 +79,36 @@ impl RecoveryCodeRepo for SqlStore {
     }
 
     async fn spend_recovery_code(&self, user: UserId, sealed: &[u8]) -> Result<bool, StoreError> {
-        // Under the account's lock, so no method is turned on between the two deletes.
+        self.spend(user, sealed, None).await
+    }
+
+    async fn spend_recovery_code_from(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, StoreError> {
+        self.spend(user, sealed, Some((issuer, subject))).await
+    }
+}
+
+impl SqlStore {
+    /// Spends the code; with `from`, only while that identity's link isn't one the account removed.
+    async fn spend(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        from: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
+        // Under the account's lock, so no method is turned on between the two deletes, and no
+        // link is removed between the look at it and them.
         let txn = begin_locked(self, user).await?;
+        if let Some((issuer, subject)) = from
+            && removed_refuses(&txn, user, issuer, subject).await?
+        {
+            return Err(StoreError::SignInRemoved);
+        }
         let spent = two_factor_recovery::Entity::delete_many()
             .filter(two_factor_recovery::Column::UserId.eq(user.0))
             .filter(two_factor_recovery::Column::SealedCode.eq(sealed.to_vec()))
@@ -222,6 +251,48 @@ mod tests {
             store.put_recovery_code_if_absent(user, &[4, 5], AT).await,
             Ok(true),
             "and a new one can be made after"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_code_is_not_spent_for_a_sign_in_whose_link_was_removed() {
+        use kemlock_app::sso::{SsoIdentity, SsoIdentityRepo};
+
+        const ISSUER: &str = "https://idp.test";
+        let (store, user) = store_with_user().await;
+        for subject in ["removed", "kept"] {
+            let identity = SsoIdentity {
+                issuer: ISSUER.to_owned(),
+                subject: subject.to_owned(),
+                user,
+                email: "ada@example.org".to_owned(),
+                linked_at: AT,
+                last_login_at: AT,
+                confirmed: true,
+            };
+            store.insert_identity(&identity).await.expect("linked");
+        }
+        store
+            .remove_identity(user, ISSUER, "removed", AT)
+            .await
+            .expect("removed");
+        store
+            .put_recovery_code_if_absent(user, &[1], AT)
+            .await
+            .expect("a code");
+
+        assert_eq!(
+            store
+                .spend_recovery_code_from(user, &[1], ISSUER, "removed")
+                .await,
+            Err(StoreError::SignInRemoved)
+        );
+        assert_eq!(store.recovery_code(user).await, Ok(Some(vec![1])));
+        assert_eq!(
+            store
+                .spend_recovery_code_from(user, &[1], ISSUER, "kept")
+                .await,
+            Ok(true)
         );
     }
 }

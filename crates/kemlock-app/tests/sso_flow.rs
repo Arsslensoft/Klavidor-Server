@@ -13,12 +13,15 @@ use kemlock_app::sso::{
     SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
     SsoSignedIn, SsoStart, StartInput,
 };
-use kemlock_app::two_step::{StepFilter, TwoStepSettings};
+use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
+use kemlock_app::two_step::{
+    RecoveryCodes, RecoverySignIn, StepFilter, TwoStepSettings,
+};
 use kemlock_app::{AppError, DeviceInfo, SecondStepInput, SignedIn, b64url};
 use kemlock_domain::{DeviceKind, Email, Role, SpaceId, User, UserId};
 use sso_fakes::*;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use time::Duration;
 use uuid::Uuid;
 
@@ -1958,4 +1961,109 @@ async fn admin_account_without_2fa_is_never_auto_linked_by_email() {
         .await
         .expect_err("admin must not be auto-linked by email");
     assert_eq!(err, SsoError::LinkingNotAllowed);
+}
+
+#[derive(Clone, Default)]
+struct Mailbox(Arc<Mutex<Vec<Notice>>>);
+
+impl Outbox for Mailbox {
+    fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.lock().expect("the mailbox lock").push(notice);
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_code_after_a_removed_link_is_not_spent_in_silence() {
+    let sso = Sso::new();
+    let world = &sso.world;
+    let existing = make_user(world, "ada@example.org").await;
+    enable_totp(world, existing).await;
+    let codes = || RecoveryCodes {
+        recovery: world.store.clone(),
+        two_factor: world.store.clone(),
+        seal: world.seal.clone(),
+        env: world.env.clone(),
+    };
+    codes().ensure(existing).await.expect("made");
+    let code = codes().show(existing).await.expect("read").expect("a code");
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let signed_in = sso.sign_in("provider-code-1").await.expect("links");
+    let SignedIn::SecondStep(step) = &signed_in.outcome else {
+        panic!("the second step is owed");
+    };
+    let mailbox = Mailbox::default();
+    let recovery = RecoverySignIn {
+        users: world.store.clone(),
+        recovery: codes(),
+        sessions: world.sessions(),
+        notices: Notices::with_outbox(Arc::new(mailbox.clone())),
+    };
+    let told = || {
+        world
+            .store
+            .events()
+            .iter()
+            .any(|e| e.action == "auth.two_step_recovered")
+    };
+
+    // Removed before the code is looked at: nothing is spent.
+    world.store.remove_link(existing, ISSUER, "sub-1");
+    assert!(
+        recovery
+            .recover(&step.challenge, &code, JKT)
+            .await
+            .is_err()
+    );
+    assert_eq!(world.store.two_factor_of(existing).len(), 1);
+    assert!(codes().show(existing).await.expect("read").is_some());
+    assert!(!told());
+}
+
+#[tokio::test]
+async fn a_link_removed_as_the_code_is_spent_still_tells_the_owner() {
+    let sso = Sso::new();
+    let world = &sso.world;
+    let existing = make_user(world, "ada@example.org").await;
+    enable_totp(world, existing).await;
+    let codes = || RecoveryCodes {
+        recovery: world.store.clone(),
+        two_factor: world.store.clone(),
+        seal: world.seal.clone(),
+        env: world.env.clone(),
+    };
+    codes().ensure(existing).await.expect("made");
+    let code = codes().show(existing).await.expect("read").expect("a code");
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let signed_in = sso.sign_in("provider-code-1").await.expect("links");
+    let SignedIn::SecondStep(step) = &signed_in.outcome else {
+        panic!("the second step is owed");
+    };
+    let mailbox = Mailbox::default();
+    let recovery = RecoverySignIn {
+        users: world.store.clone(),
+        recovery: codes(),
+        sessions: world.sessions(),
+        notices: Notices::with_outbox(Arc::new(mailbox.clone())),
+    };
+
+    world.store.remove_link_at_spend(existing, ISSUER, "sub-1");
+    assert!(
+        recovery
+            .recover(&step.challenge, &code, JKT)
+            .await
+            .is_err(),
+        "the removed link signs nobody in"
+    );
+    assert!(world.store.two_factor_of(existing).is_empty());
+    assert!(
+        world
+            .store
+            .events()
+            .iter()
+            .any(|e| e.action == "auth.two_step_recovered" && e.actor == Some(existing))
+    );
+    let sent = mailbox.0.lock().expect("the mailbox lock").clone();
+    assert!(matches!(&sent[..], [Notice::TwoStepRecovered(_)]), "{sent:?}");
 }
