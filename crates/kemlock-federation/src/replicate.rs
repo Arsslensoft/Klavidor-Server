@@ -34,7 +34,7 @@ use crate::ports::{
 use crate::publish;
 use crate::quota::{Admission, Meter, Quota, WorkLimits, WorkMeter};
 use crate::relay::OriginKeys;
-use crate::sendsync::SendSync;
+use crate::sendsync::{SendCost, SendSync};
 use crate::signed::Signed;
 use crate::spaces::SpaceMirror;
 use crate::tagsync::TagSync;
@@ -216,6 +216,8 @@ pub struct Replica<S> {
     room: Option<Room>,
     /// Whether an account may keep so many bytes more in files, where this server limits that.
     account_room: Option<AccountRoom>,
+    /// Whether an account may keep a peer's Send, where this server limits that.
+    send_room: Option<SendRoom>,
     /// Told of a vault some of whose changes just arrived from a peer.
     on_arrival: Option<OnArrival>,
     /// The bytes of files taken back from each peer in the hour that started at the instant.
@@ -240,6 +242,7 @@ type AttachmentQuota = Box<dyn Fn(Owner) -> Option<u64> + Send + Sync>;
 type OnArrival = Box<dyn Fn(Owner) + Send + Sync>;
 type Room = Box<dyn Fn() -> bool + Send + Sync>;
 type AccountRoom = Box<dyn Fn(Owner, u64) -> BoxFut<'static, bool> + Send + Sync>;
+type SendRoom = Box<dyn Fn(Owner, SendCost) -> BoxFut<'static, bool> + Send + Sync>;
 
 fn error_response(e: &FedError) -> Response {
     match e {
@@ -322,6 +325,7 @@ impl<S: FedStore> Replica<S> {
             attachment_quota: None,
             room: None,
             account_room: None,
+            send_room: None,
             on_arrival: None,
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
@@ -421,6 +425,23 @@ impl<S: FedStore> Replica<S> {
     pub(crate) async fn account_takes(&self, owner: Owner, bytes: u64) -> bool {
         match &self.account_room {
             Some(room) => room(owner, bytes).await,
+            None => true,
+        }
+    }
+
+    /// Whether the account that answers for an owner may keep what a peer's Send would add,
+    /// asked of each Send that is new or longer.
+    pub fn with_send_room(
+        mut self,
+        room: impl Fn(Owner, SendCost) -> BoxFut<'static, bool> + Send + Sync + 'static,
+    ) -> Replica<S> {
+        self.send_room = Some(Box::new(room));
+        self
+    }
+
+    pub(crate) async fn send_takes(&self, owner: Owner, cost: SendCost) -> bool {
+        match &self.send_room {
+            Some(room) => room(owner, cost).await,
             None => true,
         }
     }

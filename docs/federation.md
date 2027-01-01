@@ -790,7 +790,12 @@ larger file gets its row only and is fetched from a peer the first time someone 
 MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
-visit, and the other Sends go on. A row already held takes the larger of the two view counts, so
+visit, and the other Sends go on. A Send a peer lists is held to what a Send made
+here is held to: at most 16 KiB of meta, 256 KiB of payload and a deletion date 30 days away (a
+later one is brought back to that); no row is added while the server's disk is under its free
+floor, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
+storage; and a Send that got longer without room for it keeps the content held here, while the
+rest of its revision is taken. A row already held takes the larger of the two view counts, so
 a view limit used up at one server stays used up at the others: from any server in the vault's set for
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server

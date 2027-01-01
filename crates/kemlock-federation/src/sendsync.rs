@@ -21,7 +21,8 @@ use crate::message::{MAX_PAGES_PER_VISIT, Request, Response};
 use crate::replicate::{Channel, FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{
-    MAX_ACCESS_COUNT, PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendFormat,
+    CLOCK_SKEW, MAX_ACCESS_COUNT, MAX_DELETION_DAYS, MAX_META_LEN, MAX_PAYLOAD_LEN,
+    MAX_SEALED_KEY_LEN, PASSWORD_HASH_LEN, PASSWORD_SALT_LEN, SendFile, SendFileFormat, SendFormat,
     SendId, SendKind, SendPassword, SendRecord,
 };
 use kemlock_domain::{BlobId, Owner, ServerId, UserId};
@@ -51,10 +52,9 @@ pub const MAX_SEND_ENTRIES: u32 = 50;
 pub const MAX_REPLICATED_SENDS: usize = 2_000;
 /// A response stops growing past this many bytes of Sends, so a frame stays far below its cap.
 const PAGE_BYTES: usize = 1_500_000;
-/// The longest sealed part (name and notes, payload) of a Send a replica takes.
+/// The longest sealed part (name and notes, payload) of a Send a replica reads. Of those it reads,
+/// it keeps only what is within the limits of a Send made here.
 pub const MAX_SEALED: usize = 1024 * 1024;
-/// The longest sealed key of a Send a replica takes.
-const MAX_SEALED_KEY: usize = 256;
 
 fn millis(time: OffsetDateTime) -> u64 {
     u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
@@ -123,7 +123,7 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
     let meta = f.bytes(2)?;
     let sealed_key = f.bytes(3)?;
     let payload = f.bytes(4)?;
-    if meta.len() > MAX_SEALED || payload.len() > MAX_SEALED || sealed_key.len() > MAX_SEALED_KEY {
+    if meta.len() > MAX_SEALED || payload.len() > MAX_SEALED || sealed_key.len() > MAX_SEALED_KEY_LEN {
         return Err(FedError::Malformed("a sealed part of a Send is too long"));
     }
     let file = match f.get(5) {
@@ -280,6 +280,52 @@ pub fn revised(
     }
     next.revised_at = offered.revised_at;
     Some(next)
+}
+
+/// What a peer's Send would add to what an account keeps here, as the account's own use counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendCost {
+    /// Whether it is a Send this server doesn't hold yet, and not one getting longer.
+    pub new: bool,
+    /// Bytes of the sealed parts of a text Send.
+    pub vault_bytes: u64,
+    /// Bytes of a file Send: its sealed parts, and its file when it is new.
+    pub file_bytes: u64,
+    /// Bytes of a new file, for the limit on files in Sends.
+    pub upload: u64,
+}
+
+impl SendCost {
+    /// The cost of `send`: all of it when new, else what it gains on `held`.
+    fn of(send: &SendRecord, held: Option<&SendRecord>) -> SendCost {
+        let sealed = |s: &SendRecord| (s.meta.len() as u64).saturating_add(s.payload.len() as u64);
+        let upload = match held {
+            None => send.file.map_or(0, |file| file.size),
+            Some(_) => 0,
+        };
+        let bytes = sealed(send).saturating_sub(held.map_or(0, sealed));
+        let file = held.unwrap_or(send).file.is_some();
+        SendCost {
+            new: held.is_none(),
+            vault_bytes: if file { 0 } else { bytes },
+            file_bytes: if file { bytes.saturating_add(upload) } else { 0 },
+            upload,
+        }
+    }
+}
+
+/// Whether the sealed parts of `send` are within what a Send made here may have.
+fn within_bounds(send: &SendRecord) -> bool {
+    send.meta.len() <= MAX_META_LEN
+        && send.payload.len() <= MAX_PAYLOAD_LEN
+        && send.sealed_key.len() <= MAX_SEALED_KEY_LEN
+}
+
+/// Holds the dates of `send` to the longest a Send made here may last.
+fn bound_dates(send: &mut SendRecord, now: OffsetDateTime) {
+    let latest = now + time::Duration::days(MAX_DELETION_DAYS) + CLOCK_SKEW;
+    send.deletion_at = send.deletion_at.min(latest);
+    send.expires_at = send.expires_at.map(|at| at.min(latest));
 }
 
 /// What keeping a replicated Send did.
@@ -523,7 +569,8 @@ impl<S: FedStore> Replica<S> {
                 // Only the vault's home may introduce a new Send for its account: another replica
                 // in the set may only bring higher view counts (or revisions of copies it
                 // previously provided as home), never create a Send in the account's name.
-                let have_row = self.store.send_row(entry.id).await?.is_some();
+                let held = self.store.send_row(entry.id).await?;
+                let have_row = held.is_some();
                 if !have_row && !from_home {
                     tracing::info!(
                         %peer,
@@ -542,7 +589,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 // Whether its file could be had has no bearing on deleting what the peer dropped:
                 // `seen` is the peer's whole list.
-                self.take_send(channel, peer, entry, have_row, &mut report)
+                self.take_send(channel, peer, entry, held.as_ref(), &mut report)
                     .await?;
             }
             if !more {
@@ -579,19 +626,43 @@ impl<S: FedStore> Replica<S> {
         Ok(())
     }
 
-    /// Keeps one Send of a peer, with its file. `false` when the file couldn't be had.
+    /// Keeps one Send of a peer, with its file, held to what a Send made here is held to. `held`
+    /// is the row this server has of it. `false` when it was left out.
     async fn take_send<C: Channel>(
         &self,
         channel: &mut C,
         peer: ServerId,
         entry: &SendRecord,
-        have_row: bool,
+        held: Option<&SendRecord>,
         report: &mut SendReport,
     ) -> Result<bool> {
+        if !within_bounds(entry) {
+            tracing::info!(%peer, send = %entry.id, "a Send is longer than this server takes");
+            report.skipped += 1;
+            return Ok(false);
+        }
+        let mut bounded = entry.clone();
+        bound_dates(&mut bounded, OffsetDateTime::now_utc());
+        let entry = &bounded;
+        let have_row = held.is_some();
         // Asked before its file is fetched, which no row would then name.
         if !have_row && self.store.refuses_new_send(entry).await? {
             report.skipped += 1;
             return Ok(false);
+        }
+        let owner = Owner::User(entry.owner);
+        let cost = SendCost::of(entry, held);
+        if !have_row {
+            // No room here: the copy is not made yet, so a later visit takes it.
+            if !self.may_store_peer_data() {
+                report.deferred += 1;
+                return Ok(false);
+            }
+            if !self.send_takes(owner, cost).await {
+                tracing::info!(%peer, send = %entry.id, "no room for a Send");
+                report.skipped += 1;
+                return Ok(false);
+            }
         }
         if let Some(file) = entry.file {
             // A file Send needs file storage, and a server without it takes the notes only.
@@ -618,12 +689,6 @@ impl<S: FedStore> Replica<S> {
                 None => true,
             };
             if !present && !have_row && file.size <= ON_DEMAND_THRESHOLD {
-                // No room here: the copy is not made yet, so a later visit fetches its file.
-                if !self.may_store_peer_data() {
-                    report.deferred += 1;
-                    return Ok(false);
-                }
-                let owner = Owner::User(entry.owner);
                 if let Err(e) = self.fetch_file(channel, owner, file.blob, file.size).await {
                     tracing::info!(%peer, send = %entry.id, error = %e, "a Send's file didn't copy");
                     report.skipped += 1;
@@ -634,7 +699,17 @@ impl<S: FedStore> Replica<S> {
                 report.deferred += 1;
             }
         }
-        match self.store.apply_replicated_send(peer, entry).await? {
+        // A Send that got longer needs room, as an edit here does. Without it, what it holds here
+        // stays and the rest of the revision is taken: its dates, its switch, its password.
+        let gained = cost.vault_bytes.saturating_add(cost.file_bytes);
+        if let Some(held) = held
+            && gained > 0
+            && (!self.may_store_peer_data() || !self.send_takes(owner, cost).await)
+        {
+            bounded.meta.clone_from(&held.meta);
+            bounded.payload.clone_from(&held.payload);
+        }
+        match self.store.apply_replicated_send(peer, &bounded).await? {
             SendApply::Added => report.rows += 1,
             SendApply::Updated => report.updated += 1,
             SendApply::Unchanged => {}
@@ -967,6 +1042,64 @@ mod tests {
         // The copies already held still follow the peer, and a visit adds nothing more.
         let again = t.sync().await.expect("sync");
         assert_eq!((again.rows, again.skipped), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_held_to_the_lengths_and_dates_of_a_send_made_here() {
+        let t = pair().await;
+        let mut long = t.send(None);
+        long.payload = vec![3; MAX_PAYLOAD_LEN + 1];
+        let mut lasting = t.send(None);
+        lasting.deletion_at = OffsetDateTime::now_utc() + time::Duration::days(3_650);
+        lasting.expires_at = Some(lasting.deletion_at);
+        t.a.store.put_send(long.clone());
+        t.a.store.put_send(lasting.clone());
+
+        let report = t.sync().await.expect("sync");
+        assert_eq!((report.rows, report.skipped), (1, 1));
+        assert!(t.b.store.send(long.id).is_none());
+        let held = t.b.store.send(lasting.id).expect("held");
+        let latest = OffsetDateTime::now_utc() + time::Duration::days(MAX_DELETION_DAYS + 1);
+        assert!(held.deletion_at < latest);
+        assert_eq!(held.expires_at, Some(held.deletion_at));
+    }
+
+    #[tokio::test]
+    async fn a_note_of_a_peer_needs_room_on_the_server_and_in_the_account() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut t = pair().await;
+        let (disk, account) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (has_disk, has_room) = (disk.clone(), account.clone());
+        t.b = t
+            .b
+            .with_room(move || has_disk.load(Ordering::SeqCst))
+            .with_send_room(move |_, _| {
+                let room = has_room.load(Ordering::SeqCst);
+                Box::pin(async move { room })
+            });
+        let mut note = t.send(None);
+        t.a.store.put_send(note.clone());
+
+        // The disk is full, then the account: no row.
+        assert_eq!(t.sync().await.expect("sync").deferred, 1);
+        disk.store(true, Ordering::SeqCst);
+        account.store(false, Ordering::SeqCst);
+        assert_eq!(t.sync().await.expect("sync").skipped, 1);
+        assert!(t.b.store.send(note.id).is_none());
+
+        account.store(true, Ordering::SeqCst);
+        assert_eq!(t.sync().await.expect("sync").rows, 1);
+
+        // Without room it does not grow, and is still switched off.
+        account.store(false, Ordering::SeqCst);
+        let kept = note.payload.clone();
+        note.payload = vec![3; 5_000];
+        note.disabled = true;
+        note.revised_at += time::Duration::hours(1);
+        t.a.store.put_send(note.clone());
+        assert_eq!(t.sync().await.expect("sync").updated, 1);
+        let held = t.b.store.send(note.id).expect("held");
+        assert_eq!((held.payload, held.disabled), (kept, true));
     }
 
     #[tokio::test]
