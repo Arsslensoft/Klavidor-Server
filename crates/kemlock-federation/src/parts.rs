@@ -34,6 +34,17 @@ pub(crate) struct Part<'a> {
     pub(crate) data: &'a [u8],
 }
 
+/// The first 16 bytes of the part id of `kind` and `entity`.
+pub(crate) fn set_id(kind: &str, entity: &[u8]) -> [u8; 16] {
+    let mut name = Vec::new();
+    lp(&mut name, kind.as_bytes());
+    name.extend_from_slice(entity);
+    let id = sha256(&name);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&id[..16]);
+    out
+}
+
 /// The payloads of the parts that carry `payload`, the record of `kind` for `entity`, in order.
 /// `None` when it is too large even so.
 pub(crate) fn split(kind: &str, entity: &[u8], payload: &[u8]) -> Option<Vec<Vec<u8>>> {

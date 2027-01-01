@@ -1847,6 +1847,14 @@ impl SpaceMirror for MemoryStore {
         Ok(())
     }
 
+    async fn chain_head_seq(&self, space: SpaceId) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .and_then(|wires| wires.last().map(|wire| wire.seq)))
+    }
+
     async fn apply_space_record(
         &self,
         _space: SpaceId,

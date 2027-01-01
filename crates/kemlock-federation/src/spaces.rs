@@ -150,6 +150,11 @@ pub trait SpaceMirror: Send + Sync {
         ready(Ok(()))
     }
 
+    /// The `seq` of the chain head, or `None` when the replica holds no chain record.
+    fn chain_head_seq(&self, _space: SpaceId) -> impl Future<Output = R<Option<u64>>> + Send {
+        ready(Ok(None))
+    }
+
     /// Whether any of these collections or groups already exists in a space other than `space`.
     /// A replica asks before it applies a record, because the home of one space may only change
     /// its own entities: an id that is new, or already this space's, is fine.

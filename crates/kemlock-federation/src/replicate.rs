@@ -3919,6 +3919,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_far_chain_seq_counts_against_the_ordinary_bound() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 0, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 4, 1_000_000, 100 * 1024),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_later_chain_record_applies_after_a_split_earlier_one() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let first = of_chain(vault, a_id, 1, 0, crate::parts::DATA + 1);
+        let cut = crate::parts::split(crate::chain::KIND, &0u64.to_be_bytes(), &first.payload)
+            .expect("parts");
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 1),
+                epoch: 2,
+                kind: crate::parts::KIND.to_owned(),
+                payload: cut[0].clone(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 3),
+                epoch: 2,
+                kind: crate::parts::KIND.to_owned(),
+                payload: cut[1].clone(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
+        let Owner::Space(space) = vault else {
+            panic!("a space");
+        };
+        let wires = b
+            .store
+            .chain_records_after(space, None)
+            .await
+            .expect("wires");
+        assert_eq!(
+            wires.iter().map(|wire| wire.seq).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[tokio::test]
     async fn unparsed_chain_parts_count_against_the_ordinary_bound() {
         let (a, b, _, _) = stale_world().await;
         let vault = Owner::Space(kemlock_domain::SpaceId::random());
