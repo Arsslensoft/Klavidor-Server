@@ -245,47 +245,105 @@ pub fn with_removals(
     rows
 }
 
+/// A revision time is never stored later than `now`.
+fn not_after(at: OffsetDateTime, now: OffsetDateTime) -> OffsetDateTime {
+    at.min(now)
+}
+
+/// The earlier of two optional ends: a missing end is later than any date.
+fn earlier(ours: Option<OffsetDateTime>, theirs: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    match (ours, theirs) {
+        (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+        (ours, theirs) => ours.or(theirs),
+    }
+}
+
+/// `next` with the Send kept at least as closed as `held` already is.
+fn never_reopen(held: &SendRecord, mut next: SendRecord) -> SendRecord {
+    next.disabled |= held.disabled;
+    next.expires_at = earlier(held.expires_at, next.expires_at);
+    next.deletion_at = held.deletion_at.min(next.deletion_at);
+    next
+}
+
+/// Whether `offered` differs from `held` in what a revision may change.
+fn revision_differs(held: &SendRecord, offered: &SendRecord) -> bool {
+    held.meta != offered.meta
+        || held.sealed_key != offered.sealed_key
+        || held.payload != offered.payload
+        || held.password != offered.password
+        || held.max_access != offered.max_access
+        || held.hide_email != offered.hide_email
+        || held.disabled != offered.disabled
+        || held.expires_at != offered.expires_at
+        || held.deletion_at != offered.deletion_at
+        || held.revised_at != offered.revised_at
+}
+
+/// The offered row as a revision of `held`: owner, file, view count and creation stay.
+fn taken(held: &SendRecord, offered: &SendRecord, now: OffsetDateTime) -> SendRecord {
+    let mut next = SendRecord {
+        id: held.id,
+        owner: held.owner,
+        kind: held.kind,
+        file: held.file,
+        access_count: held.access_count,
+        created_at: held.created_at,
+        ..offered.clone()
+    };
+    next.revised_at = not_after(next.revised_at, now);
+    next
+}
+
+/// Closes `held` as far as `offered` does, or `None` when that changes nothing.
+fn closed_further(
+    held: &SendRecord,
+    offered: &SendRecord,
+    now: OffsetDateTime,
+) -> Option<SendRecord> {
+    let mut next = held.clone();
+    next.disabled |= offered.disabled;
+    next.expires_at = earlier(held.expires_at, offered.expires_at);
+    next.deletion_at = held.deletion_at.min(offered.deletion_at);
+    if next == *held {
+        return None;
+    }
+    next.revised_at = not_after(offered.revised_at, now);
+    Some(next)
+}
+
 /// The row `held` with what `offered`, from the server `from`, changes about it, or `None` when
 /// nothing is taken. The owner, the file and the view count are never changed here.
 ///
-/// The vault's home says what a Send is: its revision is taken when it is newer, and a copy
-/// (`copied_from` names the server it came from) takes it also when its own time is later. The
-/// server a copy came from, once it is not the home, may only close the Send further: switch it
-/// off, or end it sooner.
+/// The vault's home says what a Send is: its revision is taken when it is newer. When it is not
+/// newer but differs, a copy (`copied_from` names the server it came from) takes the home's
+/// revision and a Send made here keeps its row; in both, the Send is never reopened. The server
+/// a copy came from, once it is not the home, may only close the Send further: switch it off, or
+/// end it sooner. A revision time later than `now` is stored as `now`.
 pub fn revised(
     held: &SendRecord,
     offered: &SendRecord,
     from: ServerId,
     from_home: bool,
     copied_from: Option<ServerId>,
+    now: OffsetDateTime,
 ) -> Option<SendRecord> {
     let newer = offered.revised_at > held.revised_at;
-    if from_home && (newer || (copied_from.is_some() && offered.revised_at != held.revised_at)) {
-        return Some(SendRecord {
-            id: held.id,
-            owner: held.owner,
-            kind: held.kind,
-            file: held.file,
-            access_count: held.access_count,
-            created_at: held.created_at,
-            ..offered.clone()
-        });
+    if from_home && newer {
+        let next = taken(held, offered, now);
+        return (next != *held).then_some(next);
+    }
+    if from_home && revision_differs(held, offered) {
+        if copied_from.is_some() {
+            let next = never_reopen(held, taken(held, offered, now));
+            return (next != *held).then_some(next);
+        }
+        return closed_further(held, offered, now);
     }
     if copied_from != Some(from) || !newer {
         return None;
     }
-    let mut next = held.clone();
-    next.disabled |= offered.disabled;
-    next.expires_at = match (held.expires_at, offered.expires_at) {
-        (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
-        (ours, theirs) => ours.or(theirs),
-    };
-    next.deletion_at = held.deletion_at.min(offered.deletion_at);
-    if next == *held {
-        return None;
-    }
-    next.revised_at = offered.revised_at;
-    Some(next)
+    closed_further(held, offered, now)
 }
 
 /// What a peer's Send would add to what an account keeps here, as the account's own use counts it.
@@ -2071,5 +2129,70 @@ mod tests {
         let report = visit(&a, &c, c_id, a_id, vault).await;
         assert_eq!(report.removed, 1);
         assert!(c.store.send(send.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_homes_switch_off_closes_a_send_whose_row_looks_later() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        let t = pair().await;
+        let send = t.send(None);
+        t.a.store.put_send(send.clone());
+        t.sync().await.expect("sync");
+        t.b.store
+            .put_vault(&VaultFederation::federated(t.vault, t.b_id, vec![t.a_id]))
+            .await
+            .expect("settings");
+        t.a.store
+            .put_vault(&VaultFederation::federated(t.vault, t.b_id, vec![t.a_id]))
+            .await
+            .expect("settings");
+
+        // A view at A moved the row later, as a released server did. B, now home, switched off
+        // at an earlier time.
+        let mut viewed = send.clone();
+        viewed.revised_at += time::Duration::hours(2);
+        t.a.store.put_send(viewed);
+        let mut off = send.clone();
+        off.disabled = true;
+        off.revised_at += time::Duration::hours(1);
+        t.b.store.put_send(off);
+        let mut from_b = Direct {
+            remote: &t.b,
+            caller: t.a_id,
+        };
+        t.a.sync_sends(&mut from_b, t.b_id, t.vault)
+            .await
+            .expect("sync");
+        assert!(t.a.store.send(send.id).expect("held").disabled);
+    }
+
+    #[tokio::test]
+    async fn a_copy_does_not_reopen_when_the_new_home_still_holds_an_older_row() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+        visit(&a, &c, c_id, a_id, vault).await;
+
+        let mut off = send.clone();
+        off.disabled = true;
+        off.revised_at += time::Duration::hours(1);
+        a.store.put_send(off);
+        visit(&a, &c, c_id, a_id, vault).await;
+        assert!(c.store.send(send.id).expect("held").disabled);
+
+        // A is lost, B is home with the older open row. C visits B.
+        for store in [&b.store, &c.store] {
+            store
+                .put_vault(&VaultFederation::federated(vault, b_id, vec![a_id, c_id]))
+                .await
+                .expect("settings");
+        }
+        visit(&b, &c, c_id, b_id, vault).await;
+        assert!(c.store.send(send.id).expect("held").disabled);
     }
 }

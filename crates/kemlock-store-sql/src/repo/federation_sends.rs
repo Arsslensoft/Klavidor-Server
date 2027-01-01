@@ -233,7 +233,14 @@ impl SendSync for SqlStore {
             .store()?
             .map(|mark| mark.from_server);
         let may_revise = copied_from == Some(from.0) || from_home;
-        let revision = revised(&held, send, from, from_home, copied_from.map(ServerId));
+        let revision = revised(
+            &held,
+            send,
+            from,
+            from_home,
+            copied_from.map(ServerId),
+            OffsetDateTime::now_utc(),
+        );
         let mut more_views = send.access_count > held.access_count;
         if more_views && !may_revise && !was_home && held.max_access.is_some() {
             tracing::warn!(%from, send = ?send.id, "a server that opens no limited Send reports more views of one: not taken");

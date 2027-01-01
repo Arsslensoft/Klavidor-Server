@@ -2199,7 +2199,14 @@ impl SendSync for MemoryStore {
             return Ok(SendApply::Unchanged);
         }
         let may_revise = copied_from == Some(from) || from_home;
-        let revision = revised(held, send, from, from_home, copied_from);
+        let revision = revised(
+            held,
+            send,
+            from,
+            from_home,
+            copied_from,
+            OffsetDateTime::now_utc(),
+        );
         // A limited Send is opened at its home only: see the SQL store.
         let more_views = send.access_count > held.access_count
             && (may_revise || was_home || held.max_access.is_none());
