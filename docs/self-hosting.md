@@ -469,9 +469,11 @@ address until a right password follows: 10 in 15 minutes, then waits that double
 and never keep the owner out.
 
 Password checks per account. The second message costs the server a check. However many addresses
-these come from, one account has at most one password check in flight on a replica, and the next
-starts a second after the last ended; the others wait their turn in order (up to 16 waiting, past
-which a request skips the line and is held back 3 seconds). A wrong password that gets this far
+these come from, one account has at most one wrong password being checked on a replica, and the
+next starts a second after the last ended; the others wait their turn in order (up to 16 waiting,
+past which a request is refused with 429 and asked to try again in 3 seconds). Right passwords
+wait in a line of their own, one at a time a second apart, so wrong ones from elsewhere can't
+fill it. A wrong password that gets this far
 slows the account (a few seconds, once 10 wrong in 15 minutes or 100 an hour have come from
 anywhere). The right password is only ever later, and no number of guesses from other addresses
 refuses it.

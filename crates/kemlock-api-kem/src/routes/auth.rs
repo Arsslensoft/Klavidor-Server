@@ -364,11 +364,15 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // Wrong passwords count per account and source address, reserved before the password is
         // looked at: the name comes from the request, so a count on the name alone would let
         // anyone lock the owner out.
+        let proven = api
+            .sign_in()
+            .proves_password(&login_state, &proof.jkt, &finalization, None);
         let attempt = attempts::begin_password_attempt(
             &api,
             "acct",
             &credential_id(&request.email),
             proof.ip,
+            proven,
         )
         .await?;
         let mut sign_in = api.sign_in();
@@ -663,11 +667,18 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             Ok(false) => return Err(Problem::bad_request("the login state was already used")),
             Err(Full) => return Err(Problem::overloaded()),
         }
+        let proven = api.sign_in().proves_password(
+            &login_state,
+            &proof.jkt,
+            &finalization,
+            Some(&device_mac),
+        );
         let attempt = attempts::begin_password_attempt(
             &api,
             "acct",
             &credential_id(&request.email),
             proof.ip,
+            proven,
         )
         .await?;
         let mut sign_in = api.sign_in();

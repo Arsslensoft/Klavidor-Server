@@ -811,6 +811,29 @@ async fn one_password_finish_at_a_time_per_account_a_second_apart_and_none_refus
 }
 
 #[tokio::test]
+async fn a_right_password_does_not_queue_behind_wrong_ones() {
+    let app = App::new(true);
+    let client = app.client();
+    register(&client, "sam@example.org", None).await;
+    // A gap no request could sit out unnoticed, once a wrong password has taken a turn.
+    app.api
+        .limits
+        .finish_gate
+        .set_interval(std::time::Duration::from_secs(30));
+    let wrong = sign_in_from(&client, "sam@example.org", &[9u8; 32], peer(1)).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.json());
+    // Strangers' wrong passwords are in that account's line; the right one isn't held there.
+    let started = std::time::Instant::now();
+    let ok = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(2)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "its own line: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_replayed_login_state_takes_no_turn_in_the_account_s_line() {
     let app = App::new(true);
     let client = app.client();

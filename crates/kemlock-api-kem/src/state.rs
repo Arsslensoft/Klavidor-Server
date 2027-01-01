@@ -245,8 +245,8 @@ pub struct Limits {
     /// out. Right passwords are given back, so only wrong ones add up. In memory, per replica.
     pub account_cap: Limiter,
     /// One password check at a time for an account, a second apart, from all sources together: the
-    /// others wait their turn and a right password is only later, never refused (see
-    /// `finish_gate`). In memory, per replica.
+    /// others wait their turn. A right password waits in a line of its own, which strangers can't
+    /// fill (see `finish_gate`). In memory, per replica.
     pub finish_gate: crate::finish_gate::PasswordGate,
     /// How long, in milliseconds, a sign-in's start is held back once its address has many
     /// unfinished ones and the source never signed in to it. Nothing is refused for them.

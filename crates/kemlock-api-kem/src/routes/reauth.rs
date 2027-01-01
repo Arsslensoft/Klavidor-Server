@@ -195,12 +195,16 @@ where
         Err(Full) => return Err(Problem::overloaded()),
     }
     // A wrong password counts against the account like a wrong sign-in does, from this address,
-    // and is reserved before the password is looked at.
+    // and is reserved before the password is looked at. A right one doesn't queue behind them.
+    let proven = api
+        .sign_in()
+        .proves_password(&login_state, &authed.jkt, &finalization, None);
     let attempt = attempts::begin_password_attempt(
         api,
         "acct",
         &credential_id(user.email.as_str()),
         authed.ip,
+        proven,
     )
     .await?;
     let checked = Reauthenticate {

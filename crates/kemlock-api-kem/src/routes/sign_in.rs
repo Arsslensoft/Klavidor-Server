@@ -166,28 +166,24 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             request.protocol,
             request.epoch,
         )?;
-        let attempt = attempts::begin_password_attempt(
-            &api,
-            "acct",
-            &credential_id(&request.email),
-            proof.ip,
-        )
-        .await?;
+        let credential = credential_id(&request.email);
+        let input = FinishBothInput {
+            email: request.email,
+            login_state,
+            protocol: request.protocol,
+            epoch: request.epoch,
+            finalization,
+            device_mac,
+            device,
+            jkt: proof.jkt,
+            strong_sign_in: api.live.strong_sign_in(),
+        };
+        let proven = api.sign_in().proves_password_both(&input);
+        let attempt =
+            attempts::begin_password_attempt(&api, "acct", &credential, proof.ip, proven).await?;
         let mut sign_in = api.sign_in();
         sign_in.sessions.second_key = second_key;
-        let finished = sign_in
-            .finish_both(FinishBothInput {
-                email: request.email,
-                login_state,
-                protocol: request.protocol,
-                epoch: request.epoch,
-                finalization,
-                device_mac,
-                device,
-                jkt: proof.jkt,
-                strong_sign_in: api.live.strong_sign_in(),
-            })
-            .await;
+        let finished = sign_in.finish_both(input).await;
         attempts::end_password_attempt(&api, &attempt, &finished).await;
         api.record_password_attempt(&finished, address, proof.ip, |finished: &Finished| {
             signed_in_ids(&finished.signed_in)
