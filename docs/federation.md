@@ -162,7 +162,10 @@ under that key; the timestamp is within 300 seconds of B's clock; field 7 equals
 field 6 equals A's descriptor's list; and the chosen suite is what the rule above gives for those two
 lists. Then it decapsulates field 5 with the KEM key field 3 names, and only then records the nonce:
 a nonce seen in the last 5 minutes is a replay. One server is answered for 300 hellos a
-minute, so it can't fill the cache of nonces, which every peer shares.
+minute, so it can't fill the cache of nonces, which every peer shares. Hellos that fail these checks
+are counted by the address they came from (an IPv6 one by its `/64`): after 20 in a minute that
+address's hellos are refused unread, and after 600 from all addresses together so are those of every
+address no hello has held from since the server started.
 
 ### Reply (B to A)
 
