@@ -700,6 +700,14 @@ fn chain_bytes(request: &AppendRequest) -> u64 {
         .fold(0_u64, |sum, length| sum.saturating_add(length as u64))
 }
 
+/// Whether every record of a request is a `rekey` or a `seal`.
+fn restores_keys(request: &AppendRequest) -> bool {
+    request.records.iter().all(|record| {
+        Record::parse(&record.entry)
+            .is_ok_and(|r| matches!(r.body, RecordBody::Rekey { .. } | RecordBody::Seal { .. }))
+    })
+}
+
 /// Whether every record of a request only takes access away, or replaces keys that wait to be
 /// replaced or that the same request takes from someone. Such a request is never refused for want
 /// of room. A record the chain's rules then refuse stores nothing, so its word is enough here.
@@ -832,8 +840,18 @@ where
         } else {
             Owner::Space(space)
         };
-        crate::limits::check_chain(&env.api.store, &env.api.live, owner, chain_bytes(&request))
-            .await?;
+        let added = chain_bytes(&request);
+        crate::limits::check_chain(&env.api.store, &env.api.live, owner, added).await?;
+        // A member recording their own new keys, and the seals that give them back what they
+        // held, are not held to the share.
+        if paying != Some(actor.user) && !restores_keys(&request) {
+            let kept = env
+                .spaces
+                .chain_stored_bytes(space)
+                .await
+                .map_err(|e| Problem::from(AppError::Store(e.to_string())))?;
+            crate::limits::check_chain_share(&env.api.live, kept, added)?;
+        }
     }
     // Invitations sent as records are counted with those of the invite route. The answer to a
     // queued change is not: an administrator or the sign-in provider chose whom it invites.

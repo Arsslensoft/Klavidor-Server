@@ -1107,6 +1107,21 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .collect())
     }
 
+    /// The fake keeps no names.
+    async fn chain_stored_bytes(&self, space: SpaceId) -> Result<u64, StoreError> {
+        let g = self.lock();
+        let records = g.chains.get(&space).into_iter().flatten().map(|r| {
+            r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len)
+        });
+        let seals = g
+            .chain_seals
+            .iter()
+            .filter(|(s, _)| *s == space)
+            .map(|(_, seal)| seal.sealed.len());
+        let bytes = records.chain(seals).map(|length| length as u64).sum();
+        Ok(bytes)
+    }
+
     async fn chain_append(
         &self,
         space: SpaceId,

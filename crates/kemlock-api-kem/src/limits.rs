@@ -158,6 +158,26 @@ pub(crate) async fn check_chain<S: ItemStore>(
     if fits { Ok(()) } else { Err(storage_full()) }
 }
 
+/// Holds what one space's chain keeps to half of what the account paying for it may keep, against
+/// anyone but that account. A chain is freed only with its space, so without this an Admin could
+/// fill the owner's storage for good.
+pub(crate) fn check_chain_share(live: &Live, kept: u64, added: u64) -> Result<(), Problem> {
+    let limits = live.storage_limits();
+    let share = [limits.vault, limits.total]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|limit| limit / 2);
+    if share.is_some_and(|share| kept.saturating_add(added) > share) {
+        return Err(Problem::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "storage-limit-exceeded",
+            "This space has taken its share of the owner's storage. Its owner can still change it.",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses a growth of `owner`'s stored items and text Sends that an edit would be refused.
 pub(crate) async fn check_growth<S: ItemStore>(
     store: &S,

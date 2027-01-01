@@ -23,7 +23,7 @@ use kemlock_api_kem::{
 use kemlock_app::notices::{BoxFuture, InvitationNotice, Notice, Outbox};
 use kemlock_app::ports::Clock as _;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::spaces::{SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
+use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
 use kemlock_crypto::space_chain::{
     Body, CollectionPerm, Grantee, KeyRef, Policies, Role, b64 as chain_b64, link,
 };
@@ -2122,5 +2122,49 @@ async fn a_small_chain_change_goes_past_a_total_limit_for_a_while() {
             vault: None,
         });
     let reply = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+/// A chain is freed only with its space, so an Admin can't make one take more than half of what
+/// the owner may keep. The owner still can.
+#[tokio::test]
+async fn an_admin_cannot_fill_the_owners_storage_with_one_chain() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let zoe = rig.person("zoe@example.org", 3).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Admin);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    ana.accept(space).await;
+    let confirm = chain.confirm(&sam.person, &ana.person);
+    let seal = chain.seal_space_key(&sam.person, &ana.person);
+    let reply = sam.post(&uri(space), request(&[&confirm, &seal])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    // The chain is at its share already.
+    let kept = SpaceChainRepo::chain_stored_bytes(&rig.spaces, SpaceId(space))
+        .await
+        .expect("counted");
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(kept * 2),
+        });
+    let head = chain.head;
+    let by_admin = chain.invite(&ana.person, zoe.person.id, Role::Member);
+    let refused = ana.post(&uri(space), request(&[&by_admin])).await;
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        problem_type(&refused),
+        "urn:kemlock:problem:storage-limit-exceeded"
+    );
+
+    chain.head = head;
+    let by_owner = chain.invite(&sam.person, zoe.person.id, Role::Member);
+    let reply = sam.post(&uri(space), request(&[&by_owner])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }

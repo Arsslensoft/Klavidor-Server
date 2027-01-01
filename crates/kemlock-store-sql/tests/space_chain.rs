@@ -1553,6 +1553,7 @@ async fn a_spaces_chain_counts_to_the_storage_of_its_owner() {
     let (space, sam, _) = chained(&store).await;
     // The record with its signature, the sealed key copy and the sealed name.
     let kept = 300 + 3373 + 1661 + 40;
+    assert_eq!(store.chain_stored_bytes(space).await, Ok(kept));
     for owner in [Owner::User(sam), Owner::Space(space)] {
         let used = ItemStore::storage_of(&store, owner)
             .await

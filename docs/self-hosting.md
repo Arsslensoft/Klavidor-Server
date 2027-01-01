@@ -918,7 +918,8 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
 A space counts towards its longest-standing Owner, its history of members and keys among its
-vault's bytes. The limits only refuse what is new: a new item, Send, space or file. Removing
+vault's bytes. That history is freed only with the space, so one space's may take at most half of
+the Owner's limit through changes anyone else makes. The limits only refuse what is new: a new item, Send, space or file. Removing
 someone from a space, taking access away and replacing keys after that are never refused.
 Everything already stored can still be read, edited and deleted, and an account that is over a limit
 after an upgrade goes on syncing. So that one item can still be saved again after a change, a full

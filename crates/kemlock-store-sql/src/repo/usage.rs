@@ -58,6 +58,35 @@ async fn total<E: EntityTrait>(
     Ok(sum.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
 }
 
+/// The bytes the chains of `spaces` keep: records with their signatures, sealed keys and names.
+pub(super) async fn chain_bytes_of(
+    db: &DatabaseConnection,
+    spaces: &[Uuid],
+) -> Result<u64, StoreError> {
+    let in_spaces = || spaces.iter().copied();
+    let chain_records = total(
+        db,
+        records::Entity::find().filter(records::Column::SpaceId.is_in(in_spaces())),
+        "LENGTH(entry) + LENGTH(signature) + COALESCE(LENGTH(cosignature), 0)",
+    )
+    .await?;
+    let chain_seals = total(
+        db,
+        seals::Entity::find().filter(seals::Column::SpaceId.is_in(in_spaces())),
+        "LENGTH(sealed)",
+    )
+    .await?;
+    let chain_names = total(
+        db,
+        names::Entity::find().filter(names::Column::SpaceId.is_in(in_spaces())),
+        "LENGTH(sealed)",
+    )
+    .await?;
+    Ok(chain_records
+        .saturating_add(chain_seals)
+        .saturating_add(chain_names))
+}
+
 /// The spaces `account` answers for.
 async fn spaces_of(db: &DatabaseConnection, account: Uuid) -> Result<Vec<Uuid>, StoreError> {
     let owned: Vec<Uuid> = owners()
@@ -146,28 +175,7 @@ impl SqlStore {
             "size",
         )
         .await?;
-        let in_spaces = || spaces.iter().copied();
-        let chain_records = total(
-            db,
-            records::Entity::find().filter(records::Column::SpaceId.is_in(in_spaces())),
-            "LENGTH(entry) + LENGTH(signature) + COALESCE(LENGTH(cosignature), 0)",
-        )
-        .await?;
-        let chain_seals = total(
-            db,
-            seals::Entity::find().filter(seals::Column::SpaceId.is_in(in_spaces())),
-            "LENGTH(sealed)",
-        )
-        .await?;
-        let chain_names = total(
-            db,
-            names::Entity::find().filter(names::Column::SpaceId.is_in(in_spaces())),
-            "LENGTH(sealed)",
-        )
-        .await?;
-        let chain = chain_records
-            .saturating_add(chain_seals)
-            .saturating_add(chain_names);
+        let chain = chain_bytes_of(db, &spaces).await?;
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
         let text = total(
             db,

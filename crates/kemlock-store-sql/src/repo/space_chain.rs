@@ -291,6 +291,10 @@ impl SpaceChainRepo for SqlStore {
             .collect()
     }
 
+    async fn chain_stored_bytes(&self, space: SpaceId) -> Result<u64, StoreError> {
+        super::usage::chain_bytes_of(self.reader(), &[space.0]).await
+    }
+
     async fn chain_append(
         &self,
         space: SpaceId,

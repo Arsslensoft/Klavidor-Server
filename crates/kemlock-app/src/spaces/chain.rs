@@ -306,6 +306,13 @@ pub trait SpaceChainRepo: Send + Sync {
         seq: u64,
     ) -> impl Future<Output = Result<Vec<StoredSeal>, StoreError>> + Send;
 
+    /// The bytes the chain keeps, as the storage limits count them: its records with their
+    /// signatures, its sealed keys and its sealed names.
+    fn chain_stored_bytes(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Appends records, their boxes and names, and applies `changes`, all or none, if the stored
     /// head is the one expected (A3: of two racing appends one wins and the other is `Stale`).
     fn chain_append(
