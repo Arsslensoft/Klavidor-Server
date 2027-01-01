@@ -25,7 +25,7 @@ use crate::ports::{
 use crate::privacy::ensure_not_pending;
 use crate::session::{Sessions, TokenPair};
 use crate::sso::{MembershipFacts, RequireSso, SignInMethod};
-use kemlock_domain::{Device, DeviceId, User, UserId};
+use kemlock_domain::{Device, DeviceId, DeviceKind, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -94,13 +94,17 @@ where
     W: TwoFactorRepo,
     M: MembershipFacts,
 {
-    /// Whether the account of a device that proved its key may sign in: not disabled, not being deleted, and
-    /// not closed to this way in by a space that requires single sign-on.
-    async fn account_allows(&self, user: &User) -> Result<(), AppError> {
+    /// Whether the account of a device that proved its key may sign in: not disabled, not being deleted, not
+    /// closed to this way in by a space that requires single sign-on, and, for a browser, with the web
+    /// vault on.
+    async fn account_allows(&self, user: &User, kind: DeviceKind) -> Result<(), AppError> {
         if self.users.account_disabled(user.id).await? {
             return Err(AppError::AccountDisabled);
         }
         ensure_not_pending(&self.users, user.id).await?;
+        self.sessions
+            .ensure_web_vault(&self.users, user.id, kind)
+            .await?;
         self.sso
             .check(user, SignInMethod::DeviceKey)
             .await
@@ -133,7 +137,7 @@ where
             .by_id(device.user)
             .await?
             .ok_or(AppError::Unauthorized)?;
-        self.account_allows(&user).await?;
+        self.account_allows(&user, device.kind).await?;
         let challenge = KeyChallenge {
             expires_at: (now + self.sessions.config.challenge_ttl).unix_timestamp(),
             device: device.id,
@@ -193,7 +197,7 @@ where
             .by_id(device.user)
             .await?
             .ok_or(AppError::Unauthorized)?;
-        self.account_allows(&user).await?;
+        self.account_allows(&user, device.kind).await?;
         let held = self.sessions.devices.second_key(device.id).await?;
         let proven = pq_proof::proven(shown, Purpose::DeviceKeySignIn, sealed)?;
         if let Err(error) = pq_proof::compare(held.as_ref(), proven.as_ref()) {

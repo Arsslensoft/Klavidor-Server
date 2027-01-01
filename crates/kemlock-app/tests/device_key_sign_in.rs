@@ -5,11 +5,11 @@ mod fakes;
 use fakes::*;
 use kemlock_app::devices::DeviceKeySignIn;
 use kemlock_app::devices::pq_proof::{DeviceProof, Purpose, Shown};
-use kemlock_app::ports::{Clock, DeviceRepo, SecretSeal, TokenSigner};
+use kemlock_app::ports::{Clock, DeviceRepo, SecretSeal, TokenSigner, UserRepo};
 use kemlock_app::sso::{RequireSso, SpaceMembership, SpaceRole};
 use kemlock_app::{AppError, SignedIn, TokenPair};
 use kemlock_crypto::device_proof as wire;
-use kemlock_domain::{DeviceId, SpaceId, UserId};
+use kemlock_domain::{DeviceId, DeviceKind, SpaceId, UserId};
 use time::{Duration, OffsetDateTime};
 
 const EMAIL: &str = "sam@example.org";
@@ -95,6 +95,30 @@ async fn a_registered_device_signs_in_with_its_key() {
         .await
         .expect("the refresh works under the registered key");
     assert_eq!(refreshed.device, s.device);
+}
+
+#[tokio::test]
+async fn with_the_web_vault_off_a_browser_can_not_sign_in_with_its_key() {
+    let s = scene().await;
+    let store = &s.world.store;
+    let mut browser = store.get(s.device).await.expect("read").expect("there");
+    browser.kind = DeviceKind::KemlockWeb;
+    store.upsert(&browser).await.expect("kept");
+    let sign_in = key_sign_in(&s.world);
+    let challenge = sign_in.challenge(s.device, JKT).await.expect("on");
+
+    store
+        .set_allow_web_vault(s.user, false)
+        .await
+        .expect("turned off");
+    assert_eq!(
+        sign_in.challenge(s.device, JKT).await,
+        Err(AppError::WebVaultDisabled)
+    );
+    assert_eq!(
+        sign_in.verify(&challenge, JKT).await.map(|_| ()),
+        Err(AppError::WebVaultDisabled)
+    );
 }
 
 #[tokio::test]
