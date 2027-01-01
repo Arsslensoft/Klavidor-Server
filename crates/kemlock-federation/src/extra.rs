@@ -594,6 +594,17 @@ pub trait MemberStore: Send + Sync {
     ) -> impl Future<Output = R<Option<i64>>> + Send {
         ready(Ok(None))
     }
+
+    /// [`writer_bundle_retired_at`](Self::writer_bundle_retired_at) in `owner`. Where the space
+    /// has a chain, the chain's current bundle is not retired, whatever a copy says.
+    fn writer_bundle_retired_at_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<i64>>> + Send {
+        self.writer_bundle_retired_at(user, key_version)
+    }
 }
 
 /// Attachments as federation moves them: the rows here, the bytes in blob storage.

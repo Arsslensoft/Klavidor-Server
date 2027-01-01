@@ -207,7 +207,7 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     // That clock is the origin's own word, so it is also held against the origin's other changes:
     // a change with a later sequence number than one this server holds can't be dated before it.
     if let Some(retired) = store
-        .writer_bundle_retired_at(write.writer, write.key_version)
+        .writer_bundle_retired_at_in(record.owner, write.writer, write.key_version)
         .await?
     {
         let made = record.change.hlc.millis() / 1000;

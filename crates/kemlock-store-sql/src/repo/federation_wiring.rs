@@ -1288,6 +1288,140 @@ impl SqlStore {
     }
 }
 
+/// Whether the space's chain holds a bundle for `user`. A personal vault has no chain.
+async fn chain_holds_member_bundle(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+) -> Result<bool, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(false);
+    };
+    Ok(
+        kemlock_app::spaces::SpaceChainRepo::chain_state(store, space)
+            .await?
+            .is_some_and(|(_, state)| {
+                state
+                    .members
+                    .get(user.0.as_bytes())
+                    .is_some_and(|m| m.bundle.is_some())
+            }),
+    )
+}
+
+/// The bundle the chain holds for `user` at `key_version`.
+///
+/// `None` when the space has no chain or the member has no bundle there, so the copy may still
+/// answer. `Some(None)` when the chain holds the member and not that version: the copy is not
+/// asked. `Some(Some(bytes))` is the chain's bundle, current or past.
+async fn chain_bundle_at(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+    key_version: u32,
+) -> Result<Option<Option<Vec<u8>>>, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(None);
+    };
+    let Some((_, state)) = kemlock_app::spaces::SpaceChainRepo::chain_state(store, space).await?
+    else {
+        return Ok(None);
+    };
+    let Some(current) = state
+        .members
+        .get(user.0.as_bytes())
+        .and_then(|m| m.bundle.as_ref())
+    else {
+        return Ok(None);
+    };
+    if current.key_version == key_version {
+        return Ok(Some(Some(current.to_bytes())));
+    }
+    let want = *user.0.as_bytes();
+    let records = kemlock_app::spaces::SpaceChainRepo::chain_records(store, space, 0).await?;
+    let mut found = None;
+    for row in records {
+        let Ok(record) = kemlock_crypto::space_chain::Record::parse(&row.entry) else {
+            continue;
+        };
+        let bytes = match &record.body {
+            kemlock_crypto::space_chain::Body::Create { bundle, member, .. } if *member == want => {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Confirm { bundle, member, .. }
+                if *member == want =>
+            {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Rekey { bundle, .. } if record.by == want => {
+                Some(bundle)
+            }
+            _ => None,
+        };
+        if let Some(bytes) = bytes
+            && kemlock_crypto::bundle::Bundle::from_bytes(bytes)
+                .ok()
+                .is_some_and(|bundle| bundle.key_version == key_version)
+        {
+            found = Some(bytes.clone());
+        }
+    }
+    Ok(Some(found))
+}
+
+/// When the chain replaced `user`'s bundle at `key_version`, Unix seconds. `None` when that
+/// version is the chain's current one, or the chain never held it.
+async fn chain_retired_at(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+    key_version: u32,
+) -> Result<Option<i64>, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(None);
+    };
+    if !chain_holds_member_bundle(store, vault, user).await? {
+        return Ok(None);
+    }
+    let want = *user.0.as_bytes();
+    let records = kemlock_app::spaces::SpaceChainRepo::chain_records(store, space, 0).await?;
+    let mut held: Option<u32> = None;
+    let mut retired = None;
+    for row in records {
+        let Ok(record) = kemlock_crypto::space_chain::Record::parse(&row.entry) else {
+            continue;
+        };
+        let bytes = match &record.body {
+            kemlock_crypto::space_chain::Body::Create { bundle, member, .. } if *member == want => {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Confirm { bundle, member, .. }
+                if *member == want =>
+            {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Rekey { bundle, .. } if record.by == want => {
+                Some(bundle)
+            }
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let Ok(bundle) = kemlock_crypto::bundle::Bundle::from_bytes(bytes) else {
+            continue;
+        };
+        if held == Some(key_version) && bundle.key_version != key_version {
+            retired = i64::try_from(record.at).ok();
+        }
+        held = Some(bundle.key_version);
+    }
+    if held == Some(key_version) {
+        return Ok(None);
+    }
+    Ok(retired)
+}
+
 impl MemberStore for SqlStore {
     async fn latest_manifest(&self, vault: Owner) -> Result<Option<SignedManifest>, StoreError> {
         ManifestRepo::manifest(self, vault).await
@@ -1441,6 +1575,18 @@ impl MemberStore for SqlStore {
         UserRepo::bundle_retired_at(self, user, key_version).await
     }
 
+    async fn writer_bundle_retired_at_in(
+        &self,
+        vault: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> Result<Option<i64>, StoreError> {
+        if chain_holds_member_bundle(self, vault, user).await? {
+            return chain_retired_at(self, vault, user, key_version).await;
+        }
+        MemberStore::writer_bundle_retired_at(self, user, key_version).await
+    }
+
     async fn writer_bundle(
         &self,
         user: UserId,
@@ -1457,16 +1603,8 @@ impl MemberStore for SqlStore {
         user: UserId,
         key_version: u32,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Owner::Space(space) = vault
-            && let Some((_, state)) =
-                kemlock_app::spaces::SpaceChainRepo::chain_state(self, space).await?
-            && let Some(bundle) = state
-                .members
-                .get(user.0.as_bytes())
-                .and_then(|m| m.bundle.as_ref())
-            && bundle.key_version == key_version
-        {
-            return Ok(Some(bundle.to_bytes()));
+        if let Some(bundle) = chain_bundle_at(self, vault, user, key_version).await? {
+            return Ok(bundle);
         }
         MemberStore::writer_bundle(self, user, key_version).await
     }

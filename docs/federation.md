@@ -379,8 +379,11 @@ record checks, before it applies it:
 1. **With a signature.** The writer is allowed for the owner: the vault's own account for a
    `user:` owner, a member of the space or one who was taken out of it (from the receiver's
    replicated member list, which keeps the row of a revoked member) for a `space:` owner: a write
-   is checked by who signed it, so one made before the account left is still good. The receiver holds the writer's bundle at the signature's key version (the
-   replicated member account), and the signature verifies over the statement rebuilt from the
+   is checked by who signed it, so one made before the account left is still good. The
+   receiver holds the writer's bundle at the signature's key version (the replicated member
+   account, or, where the space has a chain and the member has a bundle there, that chain's
+   bundle and its past bundles, never the copy), and the signature verifies over the
+   statement rebuilt from the
    record's owner, item id, kind, revision, deleted flag, key version, ciphertext and item key, and
    for a `space:` owner the collection (field 16), which the writer must be allowed to edit: a
    confirmed member with edit on it, or one taken out since who held edit on it through the grants that
