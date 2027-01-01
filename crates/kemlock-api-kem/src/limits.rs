@@ -31,13 +31,30 @@ static LOW_DISK_ADDED: LazyLock<std::sync::Mutex<HashMap<UserId, u64>>> =
 static GATES: LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
+/// One lock for each writer that has a write running or waiting. Taken before the charged
+/// accounts' turns, so one writer has one place in anyone's queue.
+static WRITERS: LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
 /// A turn to check the limits and write.
 pub(crate) type Turn = OwnedMutexGuard<()>;
 
 /// The turn of `account`, the one charged for what is written; hold it until the write is done.
 pub(crate) async fn gate(account: UserId) -> Turn {
+    lock_of(&GATES, account).await
+}
+
+/// The turn of `writer`, taken before any charged account's.
+async fn gate_writer(writer: UserId) -> Turn {
+    lock_of(&WRITERS, writer).await
+}
+
+async fn lock_of(
+    map: &LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Mutex<()>>>>>,
+    account: UserId,
+) -> Turn {
     let lock = {
-        let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gates = map.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lock) = gates.get(&account).and_then(Weak::upgrade) {
             lock
         } else {
@@ -51,8 +68,8 @@ pub(crate) async fn gate(account: UserId) -> Turn {
     lock.lock_owned().await
 }
 
-/// The turns of every account charged for writes to `owners`, by `writer`. Always taken in the
-/// same order, so two requests can't each wait for the other.
+/// The writer's turn, then the turns of every account charged for writes to `owners`. Charged
+/// turns are always taken in the same order, so two requests can't each wait for the other.
 pub(crate) async fn gate_owners<S: ItemStore>(
     store: &S,
     writer: UserId,
@@ -62,7 +79,9 @@ pub(crate) async fn gate_owners<S: ItemStore>(
     for owner in owners {
         accounts.insert(charged(store, owner).await?.unwrap_or(writer));
     }
-    let mut turns = Vec::with_capacity(accounts.len());
+    // The writer's turn first: nobody waits for a writer's turn while holding a charged one.
+    let mut turns = Vec::with_capacity(accounts.len() + 1);
+    turns.push(gate_writer(writer).await);
     for account in accounts {
         turns.push(gate(account).await);
     }
@@ -482,5 +501,17 @@ mod tests {
         assert!(tokio::time::timeout(soon, gate(held)).await.is_err());
         drop(turn);
         assert!(tokio::time::timeout(soon, gate(held)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_writer_holds_one_place_in_a_queue() {
+        let writer = UserId(uuid::Uuid::from_u128(0x0300));
+        let soon = Duration::from_millis(50);
+        let turn = gate_writer(writer).await;
+        assert!(tokio::time::timeout(soon, gate_writer(writer)).await.is_err());
+        // The charged-account turn of the same id is a different lock.
+        assert!(tokio::time::timeout(soon, gate(writer)).await.is_ok());
+        drop(turn);
+        assert!(tokio::time::timeout(soon, gate_writer(writer)).await.is_ok());
     }
 }
