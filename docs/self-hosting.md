@@ -908,14 +908,15 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 
 | Variable | Default | What it bounds |
 | --- | --- | --- |
-| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. |
-| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. |
+| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. Duplicate tags, "Not duplicates" answers and what Agent Access stores count as vault storage too. |
+| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. Duplicate tags, "Not duplicates" answers and what Agent Access stores count here too. |
 | `KEMLOCK_USER_SPACE_LIMIT` | `100` | Spaces. |
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
 A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
-item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
+item, Send, space, file, duplicate tag, "Not duplicates" answer, or Agent Access record.
+Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
 again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
