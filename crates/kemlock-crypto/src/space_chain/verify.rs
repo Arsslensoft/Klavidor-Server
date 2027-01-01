@@ -950,9 +950,34 @@ impl State {
 
     /// Every member whose access to a collection that exists in both states differs.
     fn access_changes(&self, next: &State) -> Vec<AccessChange> {
+        // A collection's access comes from its grants and the members of the groups they name.
+        // Expanding every group grant of every collection for each record costs far more than the
+        // record, so only the collections where one of those differs are expanded.
+        let regrouped: BTreeSet<Id> = self
+            .groups
+            .keys()
+            .chain(next.groups.keys())
+            .filter(|id| {
+                self.groups.get(*id).map(|g| &g.members)
+                    != next.groups.get(*id).map(|g| &g.members)
+            })
+            .copied()
+            .collect();
         let mut out = Vec::new();
         for collection in self.collections.keys() {
             if !next.collections.contains_key(collection) {
+                continue;
+            }
+            let grants = (*collection, Grantee::Group([0; 16]))
+                ..=(*collection, Grantee::User([0xff; 16]));
+            if self
+                .grants
+                .range(grants.clone())
+                .eq(next.grants.range(grants.clone()))
+                && !self.grants.range(grants).any(|((_, grantee), _)| {
+                    matches!(grantee, Grantee::Group(id) if regrouped.contains(id))
+                })
+            {
                 continue;
             }
             let before = self.access_map(collection);
@@ -1394,4 +1419,59 @@ pub(crate) fn verify_chain_in<B: Backend>(
         links,
         divergence,
     })
+}
+
+#[cfg(test)]
+mod access_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_change_through_a_group_alone_is_found() {
+        let (c, g, u, v) = ([1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]);
+        let mut before = State::empty();
+        before.collections.insert(
+            c,
+            CollectionInfo {
+                parent: None,
+                name_hash: [0; 32],
+                name_version: 1,
+                key_version: 1,
+                marked: false,
+            },
+        );
+        before.groups.insert(
+            g,
+            GroupInfo {
+                name_hash: [0; 32],
+                name_version: 1,
+                members: BTreeSet::from([u]),
+            },
+        );
+        before
+            .grants
+            .insert((c, Grantee::Group(g)), CollectionPerm::View);
+
+        // The grants are the same and the group's members aren't.
+        let mut joined = before.clone();
+        if let Some(group) = joined.groups.get_mut(&g) {
+            group.members.insert(v);
+        }
+        let changes = before.access_changes(&joined);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].collection, changes[0].member), (c, v));
+
+        // A grant that changes, with the groups the same.
+        let mut wider = before.clone();
+        wider
+            .grants
+            .insert((c, Grantee::Group(g)), CollectionPerm::Edit);
+        assert_eq!(before.access_changes(&wider).len(), 1);
+
+        // Nothing that gives access changes.
+        let mut renamed = before.clone();
+        if let Some(group) = renamed.groups.get_mut(&g) {
+            group.name_hash = [9; 32];
+        }
+        assert!(before.access_changes(&renamed).is_empty());
+    }
 }
