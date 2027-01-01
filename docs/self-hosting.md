@@ -774,7 +774,9 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   `KEMLOCK_MAX_CONNECTIONS_PER_IP` connections at once (default 64, `max_connections_per_ip` in
   `kemlock.toml`, 0 for no limit; an IPv6 address counts by its /48), and further connections from
   it are closed. The addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt, because behind a proxy
-  every connection comes from the proxy. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
+  every connection comes from the proxy. For the clients such a proxy names in the
+  `KEMLOCK_IP_HEADER` header, the same number caps the requests with a body that one of them has
+  waiting for an answer; further ones are answered 429. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
   (default 4096, and never more than three quarters of the open-file limit the server runs under,
   read at start from `/proc/self/limits`; 0 for no limit): further clients wait in the operating
   system's queue until one ends, so a client that holds many connections can fill it, which is why
@@ -782,7 +784,8 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   Raise the open-file limit if you raise them (`LimitNOFILE` in systemd, `--ulimit nofile` in
   Docker). An HTTP/2 connection is pinged every 30 seconds and dropped when the peer doesn't
   answer within 20, is held to 100 streams and 32 KiB of request headers, and is ended gracefully
-  once it has had no request in flight for 125 seconds.
+  once it has had no request in flight for 125 seconds. It is dropped when one of its answers has
+  had nothing taken from it for 5 minutes.
 - IPv6. Klavidor listens dual-stack on `[::]` by default. Rate limits count an IPv6 client by its
   /56 (the failed-password limit per account counts by /64), so a host that rotates through the
   /64s of its site shares one count.

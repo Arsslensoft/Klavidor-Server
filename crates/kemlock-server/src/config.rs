@@ -110,8 +110,9 @@ pub struct Config {
     /// and never more than three quarters of the open-file limit. 0 is no limit.
     pub max_connections: usize,
     /// `KEMLOCK_MAX_CONNECTIONS_PER_IP`: how many connections one client address (an IPv6 one by
-    /// its /56) may hold at once; the addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt. 0 is no
-    /// limit. Default 64.
+    /// its /56) may hold at once; the addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt. For the
+    /// clients such a proxy speaks for, it caps the requests with a body one of them has
+    /// unanswered. 0 is no limit. Default 64.
     pub max_connections_per_ip: usize,
     /// `KEMLOCK_MAX_DEVICES_PER_ACCOUNT`: how many devices one account may have. Past it a new
     /// sign-in signs out the device the account used longest ago. 0 is no limit. Default 64.

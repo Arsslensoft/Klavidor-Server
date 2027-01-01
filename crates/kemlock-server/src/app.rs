@@ -8,7 +8,7 @@ use crate::files::{self, Files};
 use crate::health::{self, HealthState};
 use crate::jobs;
 use crate::keys::{self, KeyError};
-use crate::listener::{ServeLimits, serve};
+use crate::listener::{ProxiedClients, ServeLimits, limit_proxied_client, serve};
 use crate::live::{self, Layered, SettingsWatch, SwitchMailer};
 use crate::notify;
 use crate::passkeys;
@@ -927,6 +927,14 @@ where
             crate::set_aside::hide_set_aside_addresses,
         ))
         .layer(TraceLayer::new_for_http().make_span_with(PathOnlySpan))
+        // Behind a trusted proxy the listener's per-address cap can't tell clients apart.
+        .layer(axum::middleware::from_fn_with_state(
+            ProxiedClients::new(
+                config.max_connections_per_ip,
+                config.trusted_proxies.clone(),
+            ),
+            limit_proxied_client,
+        ))
         // Outermost, so every route (both APIs, the admin console, federation) has its client
         // address settled and every event a request writes carries it.
         .layer(axum::middleware::from_fn_with_state(

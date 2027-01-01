@@ -12,7 +12,9 @@
 //! - a write-progress timeout: a write that moves no data for 60 seconds fails the connection, so a
 //!   client that never reads its response doesn't hold the connection (and its buffers) for ever;
 //! - a cap on the connections one client address holds (an IPv6 address by its /48), with the
-//!   trusted proxies exempt, because behind a proxy every connection comes from the proxy;
+//!   trusted proxies exempt, because behind a proxy every connection comes from the proxy; for
+//!   those, the same number caps the requests with a body that one forwarded client has unanswered
+//!   ([`limit_proxied_client`]);
 //! - a cap on all connections (4096 by default, and at most three quarters of the open-file limit);
 //! - for HTTP/2, which has no header-read timeout in hyper, pings that drop a dead peer, a bound on
 //!   the streams and header size of one connection, and a graceful end after it has had no request
@@ -28,10 +30,15 @@
 use crate::config::Config;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnectionBuilder;
+use kemlock_api_kem::problem::rate_limited;
 use kemlock_api_kem::ratelimit::Proxy;
+use kemlock_app::privacy::ClientAddr;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, IoSlice};
@@ -261,6 +268,98 @@ impl Drop for Permit {
         }
         self.tracker.freed.notify_one();
     }
+}
+
+/// The requests with a body that each client of a trusted proxy has not yet been answered. The
+/// per-address cap on connections can't count them (they all arrive from the proxy), and one
+/// client sending bodies a byte at a time would hold every connection the proxy may open.
+#[derive(Debug)]
+pub struct ProxiedClients {
+    max: usize,
+    trusted: Vec<Proxy>,
+    open: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl ProxiedClients {
+    /// `max` for each client (0 for no limit), where `trusted` are the proxies.
+    pub fn new(max: usize, trusted: Vec<Proxy>) -> Arc<Self> {
+        Arc::new(ProxiedClients {
+            max,
+            trusted,
+            open: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whom a request from `peer` for `client` is counted under: `None` unless a trusted proxy
+    /// speaks for another address. A proxy that names nobody is not counted, as its users would
+    /// all share one count.
+    fn key(&self, peer: IpAddr, client: IpAddr) -> Option<IpAddr> {
+        let trusted = |ip: IpAddr| self.trusted.iter().any(|proxy| proxy.contains(ip));
+        let (peer, client) = (peer.to_canonical(), client.to_canonical());
+        (self.max > 0 && trusted(peer) && !trusted(client)).then(|| address_key(client))
+    }
+
+    fn admit(self: &Arc<Self>, key: IpAddr) -> Option<Proxied> {
+        let mut open = self.lock();
+        let count = open.entry(key).or_insert(0);
+        if *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        drop(open);
+        Some(Proxied {
+            clients: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+/// One counted request; it ends when this is dropped.
+struct Proxied {
+    clients: Arc<ProxiedClients>,
+    key: IpAddr,
+}
+
+impl Drop for Proxied {
+    fn drop(&mut self) {
+        let mut open = self.clients.lock();
+        if let Some(count) = open.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The middleware for [`ProxiedClients`]: 429 for a client that has as many requests with a body
+/// unanswered as it may. It needs the client address settled, so it goes inside
+/// [`settle_client_address`](crate::client_addr::settle_client_address).
+pub async fn limit_proxied_client(
+    State(clients): State<Arc<ProxiedClients>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+    let client = request.extensions().get::<ClientAddr>();
+    let key = match (peer, client) {
+        // A request without a body is whole once its head is here.
+        (Some(peer), Some(client)) if !request.body().is_end_stream() => {
+            clients.key(peer.0.ip(), client.0)
+        }
+        _ => None,
+    };
+    let Some(key) = key else {
+        return next.run(request).await;
+    };
+    let Some(_counted) = clients.admit(key) else {
+        return rate_limited(1).into_response();
+    };
+    next.run(request).await
 }
 
 /// A socket that fails a write that makes no progress for `write_timeout`, and holds the
@@ -632,7 +731,7 @@ async fn serve_connection(
             // What `into_make_service_with_connect_info` adds, for the handlers that name the peer.
             request
                 .extensions_mut()
-                .insert(axum::extract::ConnectInfo(peer));
+                .insert(ConnectInfo(peer));
             request.extensions_mut().insert(ip_releaser.clone());
             if request.version() == axum::http::Version::HTTP_2 {
                 activity.http2.store(true, Ordering::Relaxed);
@@ -1148,6 +1247,50 @@ mod tests {
         assert_eq!(&read[..], &text[..]);
         assert!(activity.idle_for(Duration::ZERO), "handed over");
         assert!(activity.bodies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proxys_client_may_have_only_so_many_bodies_unanswered() {
+        use tower::ServiceExt as _;
+
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        let proxy = Proxy::parse("10.0.0.1").expect("an address");
+        let clients = ProxiedClients::new(1, vec![proxy]);
+        let app = Router::new()
+            .route("/", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&clients),
+                limit_proxied_client,
+            ));
+        let ask = |client: IpAddr, body: Body| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(body)
+                .expect("request");
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip("10.0.0.1"), 40_000)));
+            request.extensions_mut().insert(ClientAddr(client));
+            app.clone().oneshot(request)
+        };
+        let client = ip("198.51.100.7");
+        // One of its requests is under way.
+        let held = clients.admit(client).expect("room for one");
+        let refused = ask(client, Body::from("x")).await.expect("response");
+        assert_eq!(refused.status(), 429);
+        // Another client, and a request without a body, are answered.
+        let other = ask(ip("198.51.100.8"), Body::from("x")).await;
+        assert_eq!(other.expect("response").status(), 200);
+        let bare = ask(client, Body::empty()).await;
+        assert_eq!(bare.expect("response").status(), 200);
+        drop(held);
+        let after = ask(client, Body::from("x")).await;
+        assert_eq!(after.expect("response").status(), 200);
+        assert!(clients.lock().is_empty());
+        // The proxy itself, and a peer that is no proxy, are not counted.
+        assert_eq!(clients.key(ip("10.0.0.1"), ip("10.0.0.1")), None);
+        assert_eq!(clients.key(ip("203.0.113.5"), ip("198.51.100.7")), None);
     }
 
     #[test]
