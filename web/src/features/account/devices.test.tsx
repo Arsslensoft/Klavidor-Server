@@ -383,6 +383,10 @@ describe('DevicesView', () => {
     ['one word, spaced out and accented', 'My T-Ú-L-I-P phone'],
     ['a word of another waiting request', 'Read me: VIOLET'],
     ['a word behind hidden controls', 'ro\u200bver'],
+    ['a word with a letter of another script', 'Words: tul\u0456p'],
+    ['a word with a digit for a letter', 'tu1ip m1nt'],
+    ['a word written backwards', 'revor phone'],
+    ['any other script, whatever it says', '\u0421\u0430\u043c'],
   ])('leaves out a name that holds %s', (_what, deviceName) => {
     const other: ApprovalRow = { ...ROW, id: 'req-other', phrase: 'violet brick comet dune ember' };
     view({ approvals: [{ ...ROW, deviceName }, other] });

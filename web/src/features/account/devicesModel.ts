@@ -73,19 +73,43 @@ export async function loadApprovals(
   );
 }
 
-/** Case, accents, punctuation and spacing left out. */
-const bare = (text: string) => text.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+/**
+ * What a name may be written with to be shown, as in the server's mail (`mail_name`): letters of
+ * other scripts can look like plain ones and spell a word that no comparison finds.
+ */
+const PLAIN_NAME = /^[A-Za-z0-9 .,'\u2019_()-]*$/;
+
+/** The letters and digits as a glance reads them: a `1` for an `l`, a `0` for an `o`. */
+const asSeen = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .replace(/rn/g, 'm')
+    .replace(/vv/g, 'w')
+    .replace(/[1i]/g, 'l')
+    .replace(/0/g, 'o')
+    .replace(/2/g, 'z')
+    .replace(/3/g, 'e')
+    .replace(/4/g, 'a')
+    .replace(/5/g, 's')
+    .replace(/[69]/g, 'g')
+    .replace(/7/g, 't')
+    .replace(/8/g, 'b');
 
 /**
  * The name the asking device gave itself, as a card may show it: none where it holds a word of a
- * waiting request, since the words are to be read on the new device and nowhere here. Controls
- * that reorder or hide text are taken out, so what is looked at is what is seen.
+ * waiting request, forwards or backwards, since the words are to be read on the new device and
+ * nowhere here, and none written with anything but plain letters. Controls that reorder or hide
+ * text are taken out first, so what is looked at is what is seen.
  */
 export function shownName(name: string, rows: readonly ApprovalRow[]): string | undefined {
   const plain = name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
-  const flat = bare(plain);
-  const words = rows.flatMap((row) => row.phrase?.split(/\s+/) ?? []).map(bare);
-  return flat === '' || words.some((word) => word !== '' && flat.includes(word)) ? undefined : plain;
+  if (!PLAIN_NAME.test(plain)) return undefined;
+  const seen = [asSeen(plain), asSeen([...plain.replace(/[^A-Za-z0-9]/g, '')].reverse().join(''))];
+  const words = rows.flatMap((row) => row.phrase?.split(/\s+/) ?? []).map(asSeen);
+  return seen[0] === '' || words.some((word) => word !== '' && seen.some((flat) => flat.includes(word)))
+    ? undefined
+    : plain;
 }
 
 /** Case, accents and spacing left out. */
