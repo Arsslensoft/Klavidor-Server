@@ -12,8 +12,8 @@ use kemlock_app::spaces::{
     EditCollectionInput, EditGroupInput, NewCollection, ReplacementInput, SpacesError,
 };
 use kemlock_domain::spaces::{
-    Collection, CollectionId, CollectionPermission, Grantee, GroupId, MemberState, SpaceError,
-    SpaceRole,
+    Collection, CollectionId, CollectionPermission, CustomPermissions, Grantee, GroupId,
+    MemberState, SpaceError, SpaceRole,
 };
 use kemlock_domain::{
     DedupTag, Item, ItemError, ItemId, Owner, Revision, SpaceId, TagSet, UserId, VersionVector,
@@ -1597,4 +1597,115 @@ async fn a_collection_or_group_id_another_space_holds_is_taken() {
     let theirs = w.spaces.state(attacker);
     assert!(theirs.collection(everyone).is_none() && theirs.group(ops).is_none());
     assert!(w.spaces.copy(everyone, eve).is_none());
+}
+
+/// Lee, who may create collections, makes one with `grants` beside his own Manage, writes an item
+/// in it and is revoked: its key waits, and with him went its only manager.
+async fn left_by_its_manager(
+    c: &Ctx,
+    grants: Vec<(UserId, CollectionPermission)>,
+) -> (CollectionId, ItemId) {
+    c.w.change_role()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            c.lee,
+            SpaceRole::Custom,
+            CustomPermissions::CREATE_COLLECTIONS,
+        )
+        .await
+        .expect("Lee may create collections");
+    let id = CollectionId::random();
+    let mut keys = vec![key_for(id, c.lee, 6)];
+    keys.extend(grants.iter().map(|(user, _)| key_for(id, *user, 7)));
+    c.w.create_collection()
+        .execute(
+            &actor(c.lee),
+            c.space,
+            CreateCollectionInput {
+                id,
+                parent: None,
+                name: name(12),
+                grants: grants
+                    .into_iter()
+                    .map(|(user, permission)| (Grantee::Member(user), permission))
+                    .collect(),
+                keys,
+            },
+        )
+        .await
+        .expect("Lee makes a collection");
+    let item = c.new_item(c.lee, id).await;
+    c.w.offboard()
+        .revoke(&actor(c.sam), c.space, c.lee)
+        .await
+        .expect("Lee is revoked");
+    (id, item)
+}
+
+/// The replacement of one collection's key alone, sealed to `holders`.
+fn one_key(c: &Ctx, id: CollectionId, item: ItemId, holders: &[UserId]) -> ReplacementInput {
+    ReplacementInput {
+        space_key_version: 1,
+        space_name: None,
+        sealed_space_keys: Vec::new(),
+        collection_names: Vec::new(),
+        group_names: Vec::new(),
+        collections: vec![CollectionRekey {
+            collection: id,
+            key_version: 2,
+            keys: holders.iter().map(|user| key_for(id, *user, 30)).collect(),
+        }],
+        writes: vec![(id, c.w.item_write(c.space, item, Some(1), 2, 2))],
+    }
+}
+
+#[tokio::test]
+async fn a_collection_left_without_a_manager_is_given_one_while_its_key_waits() {
+    let c = Ctx::new().await;
+    let grants = vec![
+        (c.sam, CollectionPermission::View),
+        (c.ana, CollectionPermission::Edit),
+    ];
+    let (id, item) = left_by_its_manager(&c, grants).await;
+
+    c.w.grant()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            id,
+            Grantee::Member(c.ana),
+            CollectionPermission::Manage,
+            Vec::new(),
+        )
+        .await
+        .expect("Ana holds the key already, so she is made its manager");
+    c.w.replace_keys()
+        .execute(&actor(c.ana), c.space, one_key(&c, id, item, &[c.sam, c.ana]))
+        .await
+        .expect("and replaces it");
+    assert_eq!(c.collection(id).stale_since, None);
+}
+
+#[tokio::test]
+async fn a_collection_only_its_owner_still_holds_is_the_owners_to_replace() {
+    let c = Ctx::new().await;
+    let mia = c.w.user("mia@example.org").await;
+    c.w.join(c.space, c.sam, c.sam, mia, SpaceRole::Admin, Vec::new())
+        .await;
+    let (id, item) = left_by_its_manager(&c, vec![(c.sam, CollectionPermission::View)]).await;
+
+    let by_admin =
+        c.w.replace_keys()
+            .execute(&actor(mia), c.space, one_key(&c, id, item, &[c.sam]))
+            .await;
+    assert!(matches!(
+        by_admin.err(),
+        Some(SpacesError::Rule(SpaceError::Forbidden(_)))
+    ));
+    c.w.replace_keys()
+        .execute(&actor(c.sam), c.space, one_key(&c, id, item, &[c.sam]))
+        .await
+        .expect("no one else can be made its manager");
+    assert_eq!(c.collection(id).stale_since, None);
 }

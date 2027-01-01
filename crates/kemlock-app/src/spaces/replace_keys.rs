@@ -254,7 +254,12 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             let may = state
                 .access(actor.user, *id)
                 .is_some_and(|a| a.manage || (admin && a.edit));
-            if !may {
+            // No grant makes a manager while the key waits unless its holder has the key already.
+            // Where no confirmed member but an owner does, or none at all, it is that owner's to
+            // replace, or the collection would stay paused for good.
+            let last_resort = me.role == SpaceRole::Owner
+                && state.recipients(*id).iter().all(|user| *user == actor.user);
+            if !may && !last_resort {
                 return Err(SpaceError::Forbidden(
                     "replacing a collection's key takes edit on it, as its manager, an owner or an admin",
                 )

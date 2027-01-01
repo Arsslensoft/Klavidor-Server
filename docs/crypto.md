@@ -3395,7 +3395,9 @@ collection's key takes edit on the collection, held by its manager or by an owne
 are those whose boxes clients accept ("Signed key boxes"); the items re-written are those of the
 collections replaced, and no others. One request may replace some of the waiting keys and leave
 the rest (`spaceKeyVersion` unchanged leaves the space key waiting), so no one person need be able
-to replace them all. A collection that nobody may edit in one of those roles stays paused.
+to replace them all. Where nobody qualifies, an Owner or Admin gives a member who holds the key
+Manage: a grant that hands out no new key copy is taken while the key waits. A collection that no
+confirmed member but one Owner holds, or none, is that Owner's to replace.
 
 **Who may write items here, and how many.** A request re-writes each item once, at most 6,000 of
 them. Before any signature is checked, the server reads the chain's state: the caller must be a
