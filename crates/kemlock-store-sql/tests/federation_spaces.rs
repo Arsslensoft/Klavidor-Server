@@ -723,3 +723,92 @@ async fn no_new_account_takes_the_id_of_a_member_without_one() {
     taken.id = UserId::random();
     UserRepo::insert(&store, &taken).await.expect("account");
 }
+
+/// A change is signed for the collection it names. One from a server that isn't the space's home
+/// moves no item out of a collection its writer may only view: the home asked that of its own.
+#[tokio::test]
+async fn a_replicated_change_moves_no_item_out_of_a_collection_its_writer_may_not_edit() {
+    use kemlock_domain::{Owner, Revision, VersionVector, WriteSignature};
+    use kemlock_federation::change::ChangeRecord;
+    use kemlock_federation::ports::{ApplyOutcome, ReplicaStore};
+
+    let other = memory().await;
+    let store = memory().await;
+    let (space, writer, item) = (SpaceId::random(), UserId::random(), ItemId::random());
+    let vault = Owner::Space(space);
+    let (viewed, edited) = (CollectionId::random(), CollectionId::random());
+    let collection = |id| Collection {
+        id,
+        space,
+        parent: None,
+        name: vec![2; 40],
+        key_version: 1,
+        stale_since: None,
+        created_at: AT,
+    };
+    let grant = |id, permission| CollectionGrant {
+        collection: id,
+        grantee: Grantee::Member(writer),
+        permission,
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![
+                member(space, UserId::random(), SpaceRole::Owner, MemberState::Confirmed),
+                member(space, writer, SpaceRole::Member, MemberState::Confirmed),
+            ],
+            collections: vec![collection(viewed), collection(edited)],
+            grants: vec![
+                grant(viewed, CollectionPermission::View),
+                grant(edited, CollectionPermission::Edit),
+            ],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let newest = async || {
+        let mut page = ReplicaStore::export_since(&other, vault, &VersionVector::new(), 10)
+            .await
+            .expect("export");
+        let entry = page.entries.remove(0);
+        ChangeRecord::from_item(&entry.item, entry.lineage)
+    };
+    put(&other, draft(item, vault, None, 1)).await;
+    let first = newest().await.in_collection(Some(viewed));
+    assert_eq!(
+        ReplicaStore::apply(&store, &first, b"signature").await,
+        Ok(ApplyOutcome::Applied)
+    );
+    put(&other, draft(item, vault, Some(1), 2)).await;
+    let mut moved = newest().await.in_collection(Some(edited));
+    assert_eq!(moved.revision, Revision(2));
+    moved.write = Some(WriteSignature {
+        writer,
+        key_version: 1,
+        signature: vec![7; 3373],
+    });
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Refused)
+    );
+
+    // The same change, accepted by the vault's home, has been asked there.
+    let home = ServerInfo::server_id(&other);
+    let settings = VaultFederation::federated(vault, home, vec![ServerInfo::server_id(&store)]);
+    store.put_vault(&settings).await.expect("federated");
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Applied)
+    );
+}

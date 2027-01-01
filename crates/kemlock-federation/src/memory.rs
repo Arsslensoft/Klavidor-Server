@@ -845,6 +845,19 @@ impl ReplicaStore for MemoryStore {
                 .map_or(0, |account| account.key_version),
             Owner::Space(_) => 0,
         };
+        // The collections of the space the writer may not edit, as `writer_may_edit` says.
+        let barred: Vec<kemlock_domain::spaces::CollectionId> = match &record.write {
+            Some(write) => self
+                .extras()
+                .edits
+                .iter()
+                .filter(|((vault, user, _), may)| {
+                    *vault == record.owner && *user == write.writer && **may == Some(false)
+                })
+                .map(|((_, _, collection), _)| *collection)
+                .collect(),
+            None => Vec::new(),
+        };
         let mut st = self.lock();
         let key = record.key();
         // Every change is applied once: one that is in the log, held or since replaced, is done.
@@ -889,6 +902,19 @@ impl ReplicaStore for MemoryStore {
         incoming.stale = record.ciphertext.is_some() && record.key_version < current;
         let m = merge_ranked(&held, held_head, &incoming, rank);
         if m.regressed {
+            return Ok(ApplyOutcome::Refused);
+        }
+        // As the SQL store: a change from a server that isn't the vault's home moves no item out of
+        // a collection its writer may not edit.
+        if m.head == key
+            && st.collections.get(&record.item).is_some_and(|held| {
+                record.collection != Some(*held) && barred.contains(held)
+            })
+            && st
+                .vaults
+                .get(&record.owner)
+                .is_none_or(|vault| vault.home != record.change.origin)
+        {
             return Ok(ApplyOutcome::Refused);
         }
         let unkept = m.unkept.contains(&key);

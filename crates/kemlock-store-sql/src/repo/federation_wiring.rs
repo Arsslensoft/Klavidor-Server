@@ -37,7 +37,7 @@ use kemlock_app::ports::{DeviceRepo, Event, StoreError, UserRepo};
 use kemlock_app::spaces::SpaceRepo;
 use kemlock_app::sso::{SignInMethods, SsoSettingsRepo};
 use kemlock_domain::manifest::SignedManifest;
-use kemlock_domain::spaces::MemberState;
+use kemlock_domain::spaces::{CollectionId, Member, MemberState, SpaceState};
 use kemlock_domain::unlock::EmergencyState;
 use kemlock_domain::{
     Attachment, AttachmentId, BlobId, Device, DeviceId, Email, Item, ItemId, Owner, Role, ServerId,
@@ -253,6 +253,34 @@ fn other_keys_at_one_version(held: &User, account: &MemberAccount) -> bool {
     account.key_version == held.key_version
         && !held.public_bundle.is_empty()
         && account.public_bundle != held.public_bundle
+}
+
+/// Whether `member` could edit in `collection` when they made a change at `made_secs`.
+pub(super) fn may_edit(
+    state: &SpaceState,
+    member: &Member,
+    collection: CollectionId,
+    made_secs: u64,
+) -> bool {
+    let edits = || {
+        state
+            .access(member.user, collection)
+            .is_some_and(|a| a.edit)
+    };
+    match member.state {
+        MemberState::Confirmed => edits(),
+        // Taken out since: what they signed before is theirs, and only where they could edit
+        // (their grants stay with the row) and only up to when they were taken out.
+        MemberState::Revoked => {
+            member.revoked_at.is_some_and(|at| {
+                let until = u64::try_from(at.unix_timestamp())
+                    .unwrap_or(0)
+                    .saturating_add(kemlock_federation::extra::WRITE_SKEW_SECS);
+                made_secs <= until
+            }) && edits()
+        }
+        _ => false,
+    }
 }
 
 /// Puts the keys of `held` back into `next` when `next` carries an older key version, or other
@@ -1145,20 +1173,7 @@ impl MemberStore for SqlStore {
         let Some(member) = state.members.iter().find(|m| m.user == user) else {
             return Ok(Some(false));
         };
-        Ok(Some(match member.state {
-            MemberState::Confirmed => state.access(user, collection).is_some_and(|a| a.edit),
-            // Taken out since: what they signed before is theirs, and only where they could edit
-            // (their grants stay with the row) and only up to when they were taken out.
-            MemberState::Revoked => {
-                member.revoked_at.is_some_and(|at| {
-                    let until = u64::try_from(at.unix_timestamp())
-                        .unwrap_or(0)
-                        .saturating_add(kemlock_federation::extra::WRITE_SKEW_SECS);
-                    made_secs <= until
-                }) && state.access(user, collection).is_some_and(|a| a.edit)
-            }
-            _ => false,
-        }))
+        Ok(Some(may_edit(&state, member, collection, made_secs)))
     }
 
     async fn space_has_collection(

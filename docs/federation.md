@@ -386,7 +386,11 @@ record checks, before it applies it:
    confirmed member with edit on it, or one taken out since who held edit on it through the grants that
    stay with their row and whose record is dated (by its origin's HLC) no later than when they were
    taken out plus 300 seconds, as the receiver's copy of the space says; a collection it doesn't
-   know yet is left out for now. Any record of a space that names a collection (signed or not)
+   know yet is left out for now. A signed record that would become the newest version of an item and
+   name another collection than the one the receiver has it in also needs its writer to be able to
+   edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So
+   a move and a later edit made on one replica before it syncs, by two people of whom the second
+   can't edit the first collection, are refused.) Any record of a space that names a collection (signed or not)
    must name one of that space: another space's is refused, one not known yet waits.
    A record's revision is refused above 4,294,967,295 or more than 10,000 above the highest the
    receiver holds of the item, so no record can take the head of an item for good. A signed record of a space without

@@ -12,6 +12,7 @@ use super::federation_forget::{
     drop_pending_offers, former_peer_key, release_copies_of, release_members_of_the_gone,
     speak_here,
 };
+use super::federation_wiring::may_edit;
 use crate::convert::{corrupt, from_i64, to_i64};
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
@@ -35,6 +36,7 @@ use crate::tables::{
 };
 use kemlock_app::federation_view::Resolution;
 use kemlock_app::ports::StoreError;
+use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{Item, ItemId, Owner, Revision, ServerId, UserId, VersionVector};
 use kemlock_federation::FedError;
 use kemlock_federation::change::{ChangeRecord, MAX_LINEAGE};
@@ -867,6 +869,9 @@ async fn apply_in(
         // A version replaces the head only at a higher revision (docs/federation.md, "Rollback").
         return Ok(ApplyOutcome::Refused);
     }
+    if merge.head == key && moves_out_of_reach(txn, record).await? {
+        return Ok(ApplyOutcome::Refused);
+    }
     // One under replaced keys that is not kept still joins the log, so it is not taken again.
     let unkept = merge.unkept.contains(&key);
     if !merge.kept && !unkept {
@@ -988,6 +993,51 @@ async fn apply_in(
 }
 
 /// Whether this server is the home of the vault of `owner`.
+/// Whether `record`, as the item's newest version, would take an item of a space out of a
+/// collection its writer may not edit. A write made on a server asks that (`authorize_space_write`).
+/// A change the vault's home accepted has been asked there. One from any other server is asked
+/// here: its server may not have asked.
+async fn moves_out_of_reach(
+    txn: &DatabaseTransaction,
+    record: &ChangeRecord,
+) -> Result<bool, StoreError> {
+    let (Owner::Space(space), Some(write)) = (record.owner, &record.write) else {
+        return Ok(false);
+    };
+    let Some(link) = item_collections::Entity::find_by_id(record.item.0)
+        .one(txn)
+        .await
+        .store()?
+    else {
+        return Ok(false);
+    };
+    let held = CollectionId(link.collection_id);
+    if link.space_id != space.0 || record.collection == Some(held) {
+        return Ok(false);
+    }
+    let from_home = vault_federation::Entity::find_by_id(owner_parts(record.owner))
+        .one(txn)
+        .await
+        .store()?
+        .is_some_and(|row| row.home == record.change.origin.0);
+    if from_home {
+        return Ok(false);
+    }
+    let Some(state) = super::spaces::load_in(txn, space).await? else {
+        return Ok(false);
+    };
+    // A collection that is gone holds nothing back.
+    if state.collection(held).is_none() {
+        return Ok(false);
+    }
+    let made_secs = record.change.hlc.millis() / 1000;
+    Ok(!state
+        .members
+        .iter()
+        .find(|m| m.user == write.writer)
+        .is_some_and(|member| may_edit(&state, member, held, made_secs)))
+}
+
 pub(super) async fn is_home(
     txn: &DatabaseTransaction,
     server: ServerId,
