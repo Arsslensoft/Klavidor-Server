@@ -956,7 +956,9 @@ the next home publish an account it was never told. A replica applies a `member-
 applies a member's account, except that it only makes a copy where there is none or updates one that
 follows the signing home: never an account that began there, a copy that follows another server, or
 one whose personal vault it federates. A copy made this way remembers the server it came from, takes
-that server's own record when one arrives, and follows it from then on. This carries a member on to a
+that server's own record when one arrives, and follows it from then on. That record replaces all
+the copy held, its keys and the history of its bundles too, whatever key version the other server
+gave them. This carries a member on to a
 replica added after a promotion. A home that only has the member from such a record itself, after a
 second promotion, serves them but does not publish them to further replicas.
 

@@ -161,6 +161,35 @@ async fn an_inherited_account_makes_a_copy_that_its_own_server_can_take_back(sto
     assert_eq!(store.is_replica_account(local.id).await, Ok(false));
 }
 
+/// A space's home may publish an account in another server's place, with keys of its own choosing.
+/// When that server speaks for the account, its keys stand, whatever version the others claimed.
+async fn a_copy_taken_back_keeps_none_of_the_keys_another_server_said(store: &SqlStore) {
+    let (own, heir) = (ServerId::random(), ServerId::random());
+    let id = UserId::random();
+    let real = copy_of(id, &unique_email("planted"));
+    let mut planted = real.clone();
+    planted.key_version = u32::MAX;
+    planted.public_bundle = vec![9; 5000];
+    planted.wrapped_root_key = vec![9; 100];
+
+    assert_eq!(
+        store
+            .apply_inherited_account(a_space(), heir, own, &planted)
+            .await,
+        Ok(MemberApply::Applied)
+    );
+    assert_eq!(
+        store.apply_member_account(a_space(), own, &real).await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, id).await.expect("the copy");
+    assert_eq!(held.key_version, real.key_version);
+    assert_eq!(held.public_bundle, real.public_bundle);
+    assert_eq!(held.wrapped_root_key, real.wrapped_root_key);
+    let bundles = UserRepo::bundles_of(store, id).await.expect("bundles");
+    assert!(bundles.iter().all(|b| b.key_version == real.key_version));
+}
+
 async fn only_a_real_removal_is_recorded_as_a_sign_out(store: &SqlStore) {
     let home = ServerId::random();
     let space = a_space();
@@ -1161,6 +1190,7 @@ async fn run_all(store: &SqlStore) {
     a_space_copy_set_aside_is_still_followed(store).await;
     addresses_an_older_version_stored_are_set_aside_at_start(store).await;
     an_inherited_account_makes_a_copy_that_its_own_server_can_take_back(store).await;
+    a_copy_taken_back_keeps_none_of_the_keys_another_server_said(store).await;
     only_a_real_removal_is_recorded_as_a_sign_out(store).await;
     a_space_home_takes_devices_only_on_the_word_of_the_copys_server(store).await;
     an_account_erased_here_is_never_made_again(store).await;

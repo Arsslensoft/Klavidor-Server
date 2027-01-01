@@ -1545,6 +1545,13 @@ impl SqlStore {
         // The home of the account's own vault speaks over a copy some other server made of it:
         // what that server said the keys were is not held against the home's.
         let overrules = match (vault, &copy) {
+            // A copy another server made in a server's name, now that the named server speaks for
+            // the account itself: what the other one said it held goes, keys and all.
+            (_, Some(c))
+                if origin.is_none() && c.home != home.0 && c.origin == Some(home.0) =>
+            {
+                true
+            }
             (Owner::User(owner), Some(c)) if owner == account.id => {
                 // `synced_at` is 0 where the marker moved here from a server that made the copy
                 // and was never the vault's home (`write_vault`).
