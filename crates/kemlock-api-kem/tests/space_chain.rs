@@ -2036,3 +2036,36 @@ async fn a_role_record_that_demotes_an_admin_meets_the_join_policies() {
         Some(4)
     );
 }
+
+#[tokio::test]
+async fn a_full_account_adds_nothing_to_a_chain_and_still_removes_from_it() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Member);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(1),
+            vault: None,
+        });
+    let head = chain.head;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+    let refused = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        problem_type(&refused),
+        "urn:kemlock:problem:storage-limit-exceeded"
+    );
+
+    chain.head = head;
+    let remove = chain.remove(&sam.person, ana.person.id, Vec::new());
+    let reply = sam.post(&uri(space), request(&[&remove])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}

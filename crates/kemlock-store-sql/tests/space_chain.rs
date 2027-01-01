@@ -1546,3 +1546,19 @@ async fn deleting_a_chained_space_leaves_nothing_of_its_chain() {
         assert_eq!(count(&url, table).await, 0, "{table} after");
     }
 }
+
+#[tokio::test]
+async fn a_spaces_chain_counts_to_the_storage_of_its_owner() {
+    let store = memory().await;
+    let (space, sam, _) = chained(&store).await;
+    // The record with its signature, the sealed key copy and the sealed name.
+    let kept = 300 + 3373 + 1661 + 40;
+    for owner in [Owner::User(sam), Owner::Space(space)] {
+        let used = ItemStore::storage_of(&store, owner)
+            .await
+            .expect("counted")
+            .expect("an account");
+        assert_eq!(used.vault_bytes, kept);
+        assert_eq!(used.file_bytes, 0);
+    }
+}

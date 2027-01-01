@@ -6,12 +6,17 @@ use axum::http::StatusCode;
 use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
 use kemlock_app::quota::StorageUse;
+use kemlock_domain::spaces::{MemberState, SpaceRole, SpaceState};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::{Mutex, MutexGuard};
 
 /// What a value sealed again may gain over the one it replaces without being counted as growth.
 const RESEAL_SLACK: u64 = 256;
+
+/// The most an append may add to a chain's tables and still be held like an edit of an item: an
+/// everyday change to a space is far under this.
+const SMALL_CHAIN_GROWTH: u64 = 64 * 1024;
 
 /// The limits are read before the write they hold, not inside it, so the writes of one account
 /// that add something take turns (on one server process).
@@ -22,6 +27,24 @@ pub(crate) async fn gate(user: UserId) -> MutexGuard<'static, ()> {
     GATES[usize::from(user.0.as_bytes()[15]) % GATES.len()]
         .lock()
         .await
+}
+
+/// The account whose turn a write of `actor` into a space takes: the one the space's storage
+/// counts to, its longest-standing confirmed Owner. `None` for someone who is no member, whose
+/// write is refused without a word about how full anything is.
+pub(crate) fn payer(space: &SpaceState, actor: UserId) -> Option<UserId> {
+    space
+        .members
+        .iter()
+        .any(|m| m.user == actor && m.state != MemberState::Revoked)
+        .then(|| {
+            space
+                .members
+                .iter()
+                .filter(|m| m.is_confirmed() && m.role == SpaceRole::Owner)
+                .min_by_key(|m| (m.invited_at, m.user.0))
+                .map_or(actor, |m| m.user)
+        })
 }
 
 /// 413 `storage-limit-exceeded`.
@@ -100,6 +123,34 @@ pub(crate) async fn check_new_send<S: ItemStore>(
         return Err(storage_full());
     }
     Ok(())
+}
+
+/// Holds the records, sealed key copies and sealed names an append adds to a space's chain to the
+/// limits of the account `owner` answers to. A small append goes on as far as an edit of an item
+/// would; a large one must fit as something new, and is refused on a full disk.
+pub(crate) async fn check_chain<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    owner: Owner,
+    added: u64,
+) -> Result<(), Problem> {
+    let small = added <= SMALL_CHAIN_GROWTH;
+    if !small {
+        server_has_room(live)?;
+    }
+    let limits = live.storage_limits();
+    if added == 0 || limits.is_unlimited() {
+        return Ok(());
+    }
+    let Some(used) = used(store, owner).await? else {
+        return Ok(());
+    };
+    let fits = if small && limits.vault.is_some() {
+        limits.lets_grow(&used, added)
+    } else {
+        limits.takes(&used, added, 0)
+    };
+    if fits { Ok(()) } else { Err(storage_full()) }
 }
 
 /// Refuses a growth of `owner`'s stored items and text Sends that an edit would be refused.

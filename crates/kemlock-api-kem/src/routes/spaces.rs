@@ -1870,6 +1870,16 @@ where
         .iter()
         .filter_map(|(_, write)| Some((write.id, crate::limits::length(write)?)))
         .collect();
+    // The limits are read before the write they hold, so what one account pays for takes turns,
+    // across its spaces, until this replacement is stored.
+    let _turn = match SpaceRepo::load(&env.spaces, space)
+        .await
+        .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
+        .and_then(|rows| crate::limits::payer(&rows, caller.actor().user))
+    {
+        Some(user) => Some(crate::limits::gate(user).await),
+        None => None,
+    };
     crate::limits::check_resealed(
         &env.api.store,
         &env.api.live,

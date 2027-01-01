@@ -1,9 +1,11 @@
 //! What one account keeps, for the storage limits: its own vault, Sends and files, and those of
-//! each space where it is the longest-standing Owner. Sizes are summed by the database; no item,
-//! Send or file is read.
+//! each space where it is the longest-standing Owner, the chain of such a space with its sealed
+//! key copies and names among them. Sizes are summed by the database; no item, Send, file or
+//! record is read.
 
 use crate::error::StoreResult;
 use crate::store::SqlStore;
+use crate::tables::space_chain::{names, records, seals};
 use crate::tables::space_tables::members;
 use crate::tables::{attachments, items, sends};
 use kemlock_app::ports::StoreError;
@@ -144,6 +146,28 @@ impl SqlStore {
             "size",
         )
         .await?;
+        let in_spaces = || spaces.iter().copied();
+        let chain_records = total(
+            db,
+            records::Entity::find().filter(records::Column::SpaceId.is_in(in_spaces())),
+            "LENGTH(entry) + LENGTH(signature) + COALESCE(LENGTH(cosignature), 0)",
+        )
+        .await?;
+        let chain_seals = total(
+            db,
+            seals::Entity::find().filter(seals::Column::SpaceId.is_in(in_spaces())),
+            "LENGTH(sealed)",
+        )
+        .await?;
+        let chain_names = total(
+            db,
+            names::Entity::find().filter(names::Column::SpaceId.is_in(in_spaces())),
+            "LENGTH(sealed)",
+        )
+        .await?;
+        let chain = chain_records
+            .saturating_add(chain_seals)
+            .saturating_add(chain_names);
         let mine = || sends::Entity::find().filter(sends::Column::OwnerId.eq(account));
         let text = total(
             db,
@@ -159,7 +183,7 @@ impl SqlStore {
         .await?;
         let count = mine().count(db).await.store()?;
         Ok(Some(StorageUse {
-            vault_bytes: items.saturating_add(text),
+            vault_bytes: items.saturating_add(text).saturating_add(chain),
             file_bytes: files.saturating_add(file_sends),
             sends: count,
             spaces: spaces.len() as u64,

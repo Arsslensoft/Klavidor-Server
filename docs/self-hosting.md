@@ -914,8 +914,9 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
-A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
-item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
+A space counts towards its longest-standing Owner, its history of members and keys among its
+vault's bytes. The limits only refuse what is new: a new item, Send, space or file. Removing
+someone from a space, taking access away and replacing keys after that are never refused. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
 again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
