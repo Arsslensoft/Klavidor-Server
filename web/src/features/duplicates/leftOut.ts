@@ -1,6 +1,6 @@
 // What a merge leaves only on the copies that go to the Trash when the item that stays is in a
-// space and they are not: the merge does not put it there, where the space's members would read it,
-// and the preview says so before the person merges (kemlock-core `MergeLeftOut`). Pure.
+// space and they are not in its collection: the merge does not put it there, where others would read
+// it, and the preview says so before the person merges (kemlock-core `MergeLeftOut`). Pure.
 import { itemNote, previousPasswordsOf } from '@/features/vault/members';
 import type { ItemData, VaultItem } from '@/features/vault/vault';
 import { readWebsites } from '@/features/vault/websites';

@@ -257,7 +257,7 @@ export interface DuplicateGroup {
   kind: string;
   why: Why;
   items: VaultItem[];
-  /** Members in more than one place (the person's vault and a space, or two spaces). */
+  /** Members in more than one place (the person's vault and a space, two spaces, or two collections). */
   crossOwner: boolean;
 }
 
@@ -446,7 +446,8 @@ export function findDuplicates(items: VaultItem[], facts?: DerivedFacts): Duplic
         kind,
         why: whyOf(kind, sorted, tags),
         items: sorted,
-        crossOwner: new Set(sorted.map((item) => item.owner)).size > 1,
+        // Two collections of one space are two places too: different people read them.
+        crossOwner: new Set(sorted.map((item) => `${item.owner}/${item.collectionId ?? ''}`)).size > 1,
       });
     }
   }

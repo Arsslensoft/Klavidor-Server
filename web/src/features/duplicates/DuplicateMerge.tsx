@@ -22,7 +22,7 @@ import { canWriteItem } from '@/features/vault/writeAccess';
 import { itemNote } from '@/features/vault/members';
 import { type DuplicateGroup, WHY_LABEL, findDuplicates } from './detect';
 import { dismissedGroups } from './dismissed';
-import { ownerName } from './Duplicates';
+import { placeName } from './Duplicates';
 import {
   type MergeContext,
   type MergePicks,
@@ -79,6 +79,7 @@ export function MergeView({
   const items = group.items;
   const isLogin = group.kind === 'login';
   const mine = t('dup.owner.me');
+  const where = (item: VaultItem) => placeName(item, items, vaults, mine, context?.collectionName);
   // Copies in two vaults: a login's name pick also picks the item that stays; any other kind picks
   // the name on its own and the vault the kept item stays in on a row of its own.
   const namePicksItem = !group.crossOwner || isLogin;
@@ -206,7 +207,7 @@ export function MergeView({
                         <span>
                           <span>{itemName(item)}</span>
                           <span className="sub">
-                            {[ownerName(item.owner, vaults, mine), timeAgo(item.data?.['updatedAt'])]
+                            {[where(item), timeAgo(item.data?.['updatedAt'])]
                               .filter((part) => part !== '')
                               .join(' · ')}
                           </span>
@@ -235,7 +236,7 @@ export function MergeView({
                             checked={picks.keepId === item.id}
                             onChange={() => setPicks(keeping(items, picks, item.id))}
                           />
-                          <span>{ownerName(item.owner, vaults, mine)}</span>
+                          <span>{where(item)}</span>
                         </label>
                       </td>
                     ))}
@@ -410,7 +411,7 @@ export function MergeView({
                 <div className="grow">
                   <div>{keptName}</div>
                   <div className="hint">
-                    {[group.crossOwner ? ownerName(plan.kept.owner, vaults, mine) : '', keptFolder || t('dup.pick.noFolder')]
+                    {[group.crossOwner ? where(plan.kept) : '', keptFolder || t('dup.pick.noFolder')]
                       .filter((part) => part !== '')
                       .join(' · ')}
                   </div>
@@ -491,6 +492,8 @@ export default function DuplicateMerge() {
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
       staysInSpace: exportRule.stays,
       checkingSpaces: exportRule.checking,
+      collectionName: (item) =>
+        writable?.find((entry) => entry.collectionId === item.collectionId)?.collectionName,
     }),
     [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );

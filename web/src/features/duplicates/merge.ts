@@ -101,28 +101,37 @@ export function hasUnionMembers(items: VaultItem[]): boolean {
   );
 }
 
-/** The vault each item is in, once each, in the order the items come (newest first). */
+/**
+ * Where an item is, as far as who reads it goes: its vault, or one collection of a space. Each
+ * collection has its own key and grants, so two collections of one space are two places.
+ */
+export function placeOf(item: Pick<VaultItem, 'owner' | 'collectionId'>): string {
+  const vault = vaultIdOf(item.owner);
+  return spaceOf(item.owner) !== null && item.collectionId ? `${vault}/${item.collectionId}` : vault;
+}
+
+/** The place each item is in (`placeOf`), once each, in the order the items come (newest first). */
 export function vaultsOf(items: VaultItem[]): string[] {
-  return [...new Set(items.map((item) => vaultIdOf(item.owner)))];
+  return [...new Set(items.map(placeOf))];
 }
 
 /**
- * `picks` with the kept item moved to `vault`: the item of that vault whose name is picked, else
+ * `picks` with the kept item moved to the place `vault` (`placeOf`): the item of that vault whose name is picked, else
  * the newest one there. The name, and every other pick, stay as they are. `picks` come back as they
  * were when no item is in `vault`.
  */
 export function keepInVault(items: VaultItem[], picks: MergePicks, vault: string): MergePicks {
-  const there = items.filter((item) => vaultIdOf(item.owner) === vault);
+  const there = items.filter((item) => placeOf(item) === vault);
   const keep = there.find((item) => item.id === picks.nameFrom) ?? there[0];
   return keep ? keeping(items, picks, keep.id) : picks;
 }
 
 /**
  * Whether the kept item takes what `other` holds without the person picking it: an item of a space
- * takes only from items of its own space, which its members read already.
+ * takes only from items of its own collection, which the same people read already.
  */
 export function joins(kept: VaultItem, other: VaultItem): boolean {
-  return spaceOf(kept.owner) === null || other.owner === kept.owner;
+  return spaceOf(kept.owner) === null || placeOf(other) === placeOf(kept);
 }
 
 const hasFolder = (item: VaultItem): boolean => !lacks(item.data?.['folder']);
@@ -180,7 +189,7 @@ export interface MergePlan {
   copies: AttachmentCopy[];
   /** The other items the merge rewrites: the ones that pointed at an item that goes. */
   relinks: Relink[];
-  /** What stays only on the copies in the Trash, so a space's members don't come to read it. */
+  /** What stays only on the copies in the Trash, so nobody who sees the kept item comes to read it. */
   leftOut: LeftOut;
 }
 
@@ -253,7 +262,8 @@ export function planMerge(items: VaultItem[], picks: MergePicks, now: Date, ctx?
   if (!kept || items.length < 2) return null;
   const trashed = items.filter((item) => item.id !== kept.id);
   const fields: ItemData = {};
-  // What is taken unasked comes from `from` only: a space's item takes nothing from elsewhere.
+  // What is taken unasked comes from `from` only: a space's item takes nothing from elsewhere,
+  // another of its collections included.
   const from = items.filter((item) => joins(kept, item));
   const joined = from.filter((item) => item.id !== kept.id);
   const elsewhere = trashed.filter((item) => !joins(kept, item));

@@ -35,6 +35,7 @@ import {
   keeping,
   hasUnionMembers,
   keepInVault,
+  placeOf,
   planMerge,
   resultName,
   boundToSpace,
@@ -70,6 +71,23 @@ export function groupInVault(group: DuplicateGroup, vault: string): boolean {
 /** Where an item lives, for a line about it: "Your vault", or the space's name. */
 export function ownerName(owner: string, vaults: Vaults, mine: string): string {
   return vaultIdOf(owner) === PERSONAL ? mine : vaults.labelOf(owner);
+}
+
+/**
+ * `ownerName`, with the collection after it when `items` hold copies in two collections of that
+ * space: who reads the item depends on which.
+ */
+export function placeName(
+  item: VaultItem,
+  items: readonly VaultItem[],
+  vaults: Vaults,
+  mine: string,
+  collectionName?: ((item: VaultItem) => string | undefined) | undefined,
+): string {
+  const owner = ownerName(item.owner, vaults, mine);
+  const split = items.some((other) => other.owner === item.owner && other.collectionId !== item.collectionId);
+  const collection = split ? collectionName?.(item) : undefined;
+  return collection ? `${owner} · ${collection}` : owner;
 }
 
 export function groupTitle(group: DuplicateGroup): string {
@@ -153,11 +171,12 @@ function Preview({
   // picks the name on its own and where the kept item lives below it.
   const keepPicksItem = !group.crossOwner || isLogin;
   const groupVaults = vaultsOf(group.items);
+  const where = (item: VaultItem) => placeName(item, group.items, vaults, mine, context?.collectionName);
   const vaultName = (vault: string) => {
-    const item = group.items.find((candidate) => vaultIdOf(candidate.owner) === vault);
-    return item ? ownerName(item.owner, vaults, mine) : vault;
+    const item = group.items.find((candidate) => placeOf(candidate) === vault);
+    return item ? where(item) : vault;
   };
-  const keptVault = plan ? vaultIdOf(plan.kept.owner) : '';
+  const keptVault = plan ? placeOf(plan.kept) : '';
   return (
     <div className="stack">
       <p>{t(isLogin ? 'dup.preview.login' : 'dup.preview.other')}</p>
@@ -178,7 +197,7 @@ function Preview({
             <>
               <span>{itemName(item)}</span>
               <span className="hint">
-                {group.crossOwner && isLogin ? `${ownerName(item.owner, vaults, mine)} · ` : ''}
+                {group.crossOwner && isLogin ? `${where(item)} · ` : ''}
                 {timeAgo(item.data?.['updatedAt'])}
                 {mayWrite(item) ? '' : ` · ${t('dup.pick.readOnly')}`}
               </span>
@@ -286,7 +305,7 @@ function Preview({
           <legend>{t('dup.pick.keepIn')}</legend>
           {groupVaults.map((vault) => {
             // A vault holding a copy the person may only read can't keep the item: a merge changes it.
-            const readOnly = group.items.some((item) => vaultIdOf(item.owner) === vault && !mayWrite(item));
+            const readOnly = group.items.some((item) => placeOf(item) === vault && !mayWrite(item));
             return radio(
               `${gid}-vault`,
               vault,
@@ -388,7 +407,8 @@ export function DuplicatesView({
     const detail = detailParts(item, facts?.get(item.id))
       .map((part) => ('text' in part ? part.text : t(part.id, part.values)))
       .join(' · ');
-    return [ownerName(item.owner, vaults, mine), detail, timeAgo(item.data?.['updatedAt'])]
+    const together = groups.find((group) => group.items.includes(item))?.items ?? [item];
+    return [placeName(item, together, vaults, mine, context?.collectionName), detail, timeAgo(item.data?.['updatedAt'])]
       .filter((part) => part !== '')
       .join(' · ');
   };
@@ -537,6 +557,8 @@ export default function Duplicates() {
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
       staysInSpace: exportRule.stays,
       checkingSpaces: exportRule.checking,
+      collectionName: (item) =>
+        writable?.find((entry) => entry.collectionId === item.collectionId)?.collectionName,
     }),
     [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );

@@ -9,6 +9,7 @@ import {
   mergeWrites,
   planMerge,
   undoWrites,
+  vaultsOf,
   websiteKey,
 } from './merge';
 
@@ -295,3 +296,43 @@ describe('what stays only on the copy in the Trash', () => {
     expect(planMerge([team, mine], defaultPicks([team, mine]), NOW)?.leftOut).toEqual({});
   });
 });
+
+describe('two collections of one space', () => {
+  const SPACE = 'space:00000000-0000-4000-8000-0000000000bb';
+  const inCollection = (item: VaultItem, collectionId: string): VaultItem => ({ ...item, collectionId });
+
+  it('are two places: the kept item takes nothing unasked from the other one', () => {
+    const everyone = inCollection(
+      login('Router', 'admin', '', ['router.lan'], { updatedAt: 2 }, { owner: SPACE }),
+      'everyone',
+    );
+    const admins = inCollection(
+      login(
+        'Router',
+        'admin',
+        'admin-pass',
+        ['admin.lan'],
+        {
+          updatedAt: 1,
+          notes: 'rack PIN 4321',
+          previousPasswords: [{ password: 'older', until: 5 }],
+          passkeys: [{ credentialId: 'pk-admin', rpId: 'router.lan' }],
+          fields: [{ name: 'Answer', value: 'blue', kind: 'hidden' }],
+        },
+        { owner: SPACE },
+      ),
+      'admins',
+    );
+    const items = [everyone, admins];
+    const plan = planMerge(items, defaultPicks(items), NOW);
+    expect(plan?.kept.id).toBe(everyone.id);
+    const written = JSON.stringify({ ...everyone.data, ...plan?.fields });
+    for (const secret of ['admin-pass', '4321', 'older', 'pk-admin', 'blue', 'admin.lan']) {
+      expect(written).not.toContain(secret);
+    }
+    expect(plan?.leftOut).toMatchObject({ passwords: 2, passkeys: 1, customFields: 1, websites: 1 });
+    expect(vaultsOf(items)).toHaveLength(2);
+    expect(keepInVault(items, defaultPicks(items), vaultsOf(items)[1] as string).keepId).toBe(admins.id);
+  });
+});
+
