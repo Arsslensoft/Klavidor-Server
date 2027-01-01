@@ -8,7 +8,9 @@ use crate::files::{self, Files};
 use crate::health::{self, HealthState};
 use crate::jobs;
 use crate::keys::{self, KeyError};
-use crate::listener::{ProxiedClients, ServeLimits, limit_proxied_client, serve};
+use crate::listener::{
+    ProxiedClients, ServeLimits, limit_proxied_client, proxied_answer_cap, serve,
+};
 use crate::live::{self, Layered, SettingsWatch, SwitchMailer};
 use crate::notify;
 use crate::passkeys;
@@ -931,11 +933,7 @@ where
         .layer(axum::middleware::from_fn_with_state(
             ProxiedClients::new(
                 config.max_connections_per_ip,
-                if config.max_connections == 0 {
-                    0
-                } else {
-                    (config.max_connections / 4).max(1)
-                },
+                proxied_answer_cap(ServeLimits::from_config(config).max_connections),
                 config.trusted_proxies.clone(),
             ),
             limit_proxied_client,

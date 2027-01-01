@@ -115,6 +115,16 @@ fn within_file_limit(max: usize, limit: Option<u64>) -> usize {
     max.min(room.max(1))
 }
 
+/// A quarter of `pool`, the connection cap the listener runs after the open-file cut. 0 when
+/// the operator asked for no pool cap.
+pub(crate) fn proxied_answer_cap(pool: usize) -> usize {
+    if pool == 0 {
+        0
+    } else {
+        (pool / 4).max(1)
+    }
+}
+
 impl ServeLimits {
     pub fn from_config(config: &Config) -> Self {
         Self {
@@ -1476,6 +1486,17 @@ mod tests {
         assert_eq!(within_file_limit(0, Some(1024)), 0);
         assert_eq!(within_file_limit(4096, None), 4096);
         assert_eq!(within_file_limit(10, Some(0)), 1);
+    }
+
+    #[test]
+    fn a_proxied_answer_cap_is_a_quarter_of_the_pool_after_the_open_file_cut() {
+        let pool = within_file_limit(4096, Some(1024));
+        assert_eq!(pool, 768);
+        assert_eq!(proxied_answer_cap(pool), 192);
+        assert!(proxied_answer_cap(pool) < pool);
+        assert_eq!(proxied_answer_cap(4096), 1024);
+        assert_eq!(proxied_answer_cap(0), 0);
+        assert_eq!(proxied_answer_cap(2), 1);
     }
 
     #[tokio::test]
