@@ -79,37 +79,53 @@ export async function loadApprovals(
  */
 const PLAIN_NAME = /^[A-Za-z0-9 .,'\u2019_()-]*$/;
 
+/** The limits the mail has too: the words a device's name has, and no address or number to follow. */
+const NAME_WORDS = 6;
+const ADDRESS = /\.[A-Za-z]|(\.[^.]*){3}/;
+const NUMBER = /\d([^A-Za-z\d]*\d){6}/;
+
+/** Digits read as the letters they look like. */
+const DIGITS = ['o', 'l', 'z', 'e', 'a', 's', 'g', 't', 'b', 'g'];
+
 /** The letters and digits as a glance reads them: a `1` for an `l`, a `0` for an `o`. */
 const asSeen = (text: string) =>
   text
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
-    .replace(/rn/g, 'm')
-    .replace(/vv/g, 'w')
-    .replace(/[1i]/g, 'l')
-    .replace(/0/g, 'o')
-    .replace(/2/g, 'z')
-    .replace(/3/g, 'e')
-    .replace(/4/g, 'a')
-    .replace(/5/g, 's')
-    .replace(/[69]/g, 'g')
-    .replace(/7/g, 't')
-    .replace(/8/g, 'b');
+    .replace(/\d/g, (digit) => DIGITS[Number(digit)] ?? digit)
+    .replace(/i/g, 'l');
+
+/**
+ * As `asSeen`, with the pairs that read as one letter joined: `rn` as `m`, `vv` as `w`, `cl` as
+ * `d`. Only within a run of letters, and only beside the comparison of the letters as they are:
+ * the `r` that ends a word and the `n` that starts the next are two letters.
+ */
+const asJoined = (text: string) =>
+  text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .map((run) => asSeen(run.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/c[l1]/g, 'd')))
+    .join('');
 
 /**
  * The name the asking device gave itself, as a card may show it: none where it holds a word of a
  * waiting request, forwards or backwards, since the words are to be read on the new device and
- * nowhere here, and none written with anything but plain letters. Controls that reorder or hide
- * text are taken out first, so what is looked at is what is seen.
+ * nowhere here, none written with anything but plain letters, and none longer than a device's name
+ * or holding an address or a number. Controls that reorder or hide text are taken out first, so
+ * what is looked at is what is seen.
  */
 export function shownName(name: string, rows: readonly ApprovalRow[]): string | undefined {
   const plain = name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
-  if (!PLAIN_NAME.test(plain)) return undefined;
-  const seen = [asSeen(plain), asSeen([...plain.replace(/[^A-Za-z0-9]/g, '')].reverse().join(''))];
-  const words = rows.flatMap((row) => row.phrase?.split(/\s+/) ?? []).map(asSeen);
-  return seen[0] === '' || words.some((word) => word !== '' && seen.some((flat) => flat.includes(word)))
-    ? undefined
-    : plain;
+  const count = plain.split(/[\s,_()-]+/).filter((word) => word !== '').length;
+  if (!PLAIN_NAME.test(plain) || count > NAME_WORDS || ADDRESS.test(plain) || NUMBER.test(plain)) {
+    return undefined;
+  }
+  const backwards = [...plain].reverse().join('');
+  const words = rows.flatMap((row) => row.phrase?.split(/\s+/) ?? []).filter((word) => asSeen(word) !== '');
+  const quotes = [plain, backwards].some((text) =>
+    words.some((word) => asSeen(text).includes(asSeen(word)) || asJoined(text).includes(asJoined(word))),
+  );
+  return asSeen(plain) === '' || quotes ? undefined : plain;
 }
 
 /** Case, accents and spacing left out. */
