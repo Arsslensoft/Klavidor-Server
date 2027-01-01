@@ -128,7 +128,6 @@ pub trait AgentRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> impl Future<Output = Result<Vec<RunnerId>, StoreError>> + Send;
 
-    /// Returns the active enrolled `ApproverBinding` bound to `device_id` for `user`, if any.
     /// Stores the DPoP thumbprint an active approver's key signed for. `false` when this
     /// approver on this device is not active.
     fn bind_approver_session(
@@ -139,6 +138,7 @@ pub trait AgentRepo: Send + Sync {
         dpop_jkt: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Returns the active enrolled `ApproverBinding` bound to `device_id` for `user`, if any.
     fn active_approver_for_device(
         &self,
         user: UserId,
