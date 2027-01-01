@@ -13,7 +13,7 @@ use crate::ports::{Clock, EventLog};
 
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, FIRST_KEY_VERSION, Grantee,
-    KeyDelta, MemberState, SpaceError, SpaceState, check_sealed_name,
+    KeyDelta, MAX_COLLECTIONS, MemberState, SpaceError, SpaceState, check_sealed_name,
 };
 use kemlock_domain::{SpaceId, UserId};
 use std::collections::BTreeSet;
@@ -73,6 +73,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> CreateCollection<R,
         let state = load_open(&self.spaces, space).await?;
         state.authorize_create_collection(actor.user)?;
         state.ensure_keys_open()?;
+        if state.collections.len() >= MAX_COLLECTIONS {
+            return Err(SpaceError::Invalid("a space holds at most 1,000 collections").into());
+        }
         // Collection ids are unique across spaces: another space's id is taken too.
         if state.collection(input.id).is_some()
             || self.spaces.collection_space(input.id).await?.is_some()

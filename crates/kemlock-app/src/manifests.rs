@@ -118,10 +118,11 @@ pub fn space_manifest_writer(
         return Err(SpaceError::NotAMember);
     }
     state.ensure_keys_open()?;
+    let rights = state.access_of(user);
     let may_edit = state
         .collections
         .iter()
-        .any(|c| state.access(user, c.id).is_some_and(|a| a.edit));
+        .any(|c| rights.get(&c.id).is_some_and(|a| a.edit));
     if !may_edit {
         return Err(SpaceError::Forbidden(
             "you need edit access to a collection of this space",

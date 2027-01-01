@@ -189,10 +189,11 @@ fn authorize_clear_gone(
 ) -> Result<(), SpaceError> {
     let me = state.confirmed_actor(user)?;
     let privileged = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
+    let rights = state.access_of(user);
     let edits_somewhere = state
         .collections
         .iter()
-        .any(|c| state.access(user, c.id).is_some_and(|a| a.edit || a.manage));
+        .any(|c| rights.get(&c.id).is_some_and(|a| a.edit || a.manage));
     if privileged || edits_somewhere || requester == Some(user) {
         Ok(())
     } else {
@@ -204,10 +205,11 @@ fn authorize_clear_gone(
 
 /// The confirmed members, except `asker`, who have edit on `collection`.
 fn editors_of(state: &SpaceState, collection: CollectionId, asker: UserId) -> Vec<UserId> {
+    let rights = state.rights_on(collection);
     state
         .confirmed_members()
         .filter(|m| m.user != asker)
-        .filter(|m| state.access(m.user, collection).is_some_and(|a| a.edit))
+        .filter(|m| rights.get(&m.user).is_some_and(|a| a.edit))
         .map(|m| m.user)
         .collect()
 }
@@ -362,6 +364,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
             .filter(|i| !i.is_tombstone() && i.owner == Owner::Space(space))
             .map(|i| i.id)
             .collect();
+        let rights = state.access_of(actor.user);
         let mut out = Vec::new();
         for request in all {
             let Some(collection) = collections.get(&request.item) else {
@@ -370,7 +373,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
             if state.collection(*collection).is_none() {
                 continue;
             }
-            if !privileged && state.access(actor.user, *collection).is_none() {
+            if !privileged && !rights.contains_key(collection) {
                 continue;
             }
             if live.contains(&request.item) {

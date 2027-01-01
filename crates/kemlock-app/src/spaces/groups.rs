@@ -12,7 +12,7 @@ use super::ports::{SpaceChanges, SpaceRepo};
 use super::support::{SealedCollectionKey, key_changes, key_removals, load_open, record};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog};
-use kemlock_domain::spaces::{Group, GroupId, SpaceError, check_sealed_name};
+use kemlock_domain::spaces::{Group, GroupId, MAX_GROUPS, SpaceError, check_sealed_name};
 use kemlock_domain::{SpaceId, UserId};
 use std::collections::BTreeSet;
 
@@ -46,6 +46,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> CreateGroup<R, V, C> {
         let state = load_open(&self.spaces, space).await?;
         state.authorize_manage_groups(actor.user)?;
         state.ensure_keys_open()?;
+        if state.groups.len() >= MAX_GROUPS {
+            return Err(SpaceError::Invalid("a space holds at most 1,000 groups").into());
+        }
         // Group ids are unique across spaces: another space's id is taken too.
         if state.group(input.id).is_some() || self.spaces.group_space(input.id).await?.is_some() {
             return Err(SpacesError::Duplicate);

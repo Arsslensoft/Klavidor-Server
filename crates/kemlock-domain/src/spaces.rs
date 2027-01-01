@@ -24,7 +24,7 @@ use crate::ids::{SpaceId, UserId};
 use crate::item::{Item, ItemDraft, ItemError, ItemLimits, ItemWrite, MIN_SEALED_LEN};
 use crate::owner::Owner;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -100,6 +100,10 @@ pub const MAX_STATEMENT_LEN: usize = 4096;
 pub const MAX_NAME_LEN: usize = 4096;
 /// Collections nest at most this deep.
 pub const MAX_COLLECTION_DEPTH: usize = 16;
+/// The most collections, and the most groups, a space takes more of. A signed chain holds no more
+/// of either (docs/crypto.md, "Limits"), and what a request costs grows with both.
+pub const MAX_COLLECTIONS: usize = 1_000;
+pub const MAX_GROUPS: usize = 1_000;
 /// The first version of a space key or a collection key.
 pub const FIRST_KEY_VERSION: u32 = 1;
 
@@ -534,6 +538,10 @@ impl SpaceState {
         }
         sorted(self) == sorted(other)
     }
+}
+
+fn add(found: &mut Option<Access>, rights: Access) {
+    *found = Some(found.map_or(rights, |known| known.combine(rights)));
 }
 
 /// Whether `actor` may manage `target` (invite them, confirm, revoke, change their role): an owner
@@ -971,14 +979,90 @@ impl SpaceState {
     /// they have none. The member's state isn't looked at: callers check it where it matters.
     pub fn access(&self, user: UserId, collection: CollectionId) -> Option<Access> {
         let mut found: Option<Access> = None;
+        let mut through: BTreeSet<GroupId> = BTreeSet::new();
         for grant in self.grants.iter().filter(|g| g.collection == collection) {
+            match grant.grantee {
+                Grantee::Member(u) if u == user => add(&mut found, grant.permission.access()),
+                Grantee::Member(_) => {}
+                Grantee::Group(id) => {
+                    through.insert(id);
+                }
+            }
+        }
+        // One pass over the groups, not a search of them for each grant.
+        let mine: BTreeSet<GroupId> = self
+            .groups
+            .iter()
+            .filter(|g| through.contains(&g.id) && g.members.contains(&user))
+            .map(|g| g.id)
+            .collect();
+        for grant in self.grants.iter().filter(|g| g.collection == collection) {
+            if matches!(grant.grantee, Grantee::Group(id) if mine.contains(&id)) {
+                add(&mut found, grant.permission.access());
+            }
+        }
+        found
+    }
+
+    /// [`access`](Self::access) of `user` on every collection they have a grant on, from one pass
+    /// over the grants: for whoever asks about many collections.
+    pub fn access_of(&self, user: UserId) -> BTreeMap<CollectionId, Access> {
+        let mine: BTreeSet<GroupId> = self
+            .groups
+            .iter()
+            .filter(|g| g.members.contains(&user))
+            .map(|g| g.id)
+            .collect();
+        let mut found: BTreeMap<CollectionId, Access> = BTreeMap::new();
+        for grant in &self.grants {
             let applies = match grant.grantee {
                 Grantee::Member(u) => u == user,
-                Grantee::Group(id) => self.group(id).is_some_and(|g| g.members.contains(&user)),
+                Grantee::Group(id) => mine.contains(&id),
             };
             if applies {
                 let rights = grant.permission.access();
-                found = Some(found.map_or(rights, |known| known.combine(rights)));
+                found
+                    .entry(grant.collection)
+                    .and_modify(|known| *known = known.combine(rights))
+                    .or_insert(rights);
+            }
+        }
+        found
+    }
+
+    /// [`access`](Self::access) on `collection` of everyone its grants reach, directly or by a
+    /// group, whatever their state.
+    pub fn rights_on(&self, collection: CollectionId) -> BTreeMap<UserId, Access> {
+        let grants = self.grants.iter().filter(|g| g.collection == collection);
+        self.rights_from(grants, &self.groups_by_id())
+    }
+
+    fn groups_by_id(&self) -> BTreeMap<GroupId, &Group> {
+        self.groups.iter().map(|g| (g.id, g)).collect()
+    }
+
+    /// What `grants`, the grants of one collection, give each member they reach.
+    fn rights_from<'a>(
+        &self,
+        grants: impl IntoIterator<Item = &'a CollectionGrant>,
+        groups: &BTreeMap<GroupId, &Group>,
+    ) -> BTreeMap<UserId, Access> {
+        let mut found: BTreeMap<UserId, Access> = BTreeMap::new();
+        for grant in grants {
+            let rights = grant.permission.access();
+            let mut give = |user: UserId| {
+                found
+                    .entry(user)
+                    .and_modify(|known| *known = known.combine(rights))
+                    .or_insert(rights);
+            };
+            match grant.grantee {
+                Grantee::Member(user) => give(user),
+                Grantee::Group(id) => {
+                    for user in groups.get(&id).into_iter().flat_map(|g| &g.members) {
+                        give(*user);
+                    }
+                }
             }
         }
         found
@@ -986,17 +1070,19 @@ impl SpaceState {
 
     /// The confirmed members who may hold `collection`'s key.
     pub fn recipients(&self, collection: CollectionId) -> BTreeSet<UserId> {
+        let rights = self.rights_on(collection);
         self.confirmed_members()
-            .filter(|m| self.access(m.user, collection).is_some())
+            .filter(|m| rights.contains_key(&m.user))
             .map(|m| m.user)
             .collect()
     }
 
     /// The collections `user` has access to through grants, whatever their state.
     pub fn collections_of(&self, user: UserId) -> BTreeSet<CollectionId> {
+        let rights = self.access_of(user);
         self.collections
             .iter()
-            .filter(|c| self.access(user, c.id).is_some())
+            .filter(|c| rights.contains_key(&c.id))
             .map(|c| c.id)
             .collect()
     }
@@ -1006,16 +1092,37 @@ impl SpaceState {
     pub fn key_delta(&self, holders: &[(CollectionId, UserId)]) -> KeyDelta {
         let held: BTreeSet<(CollectionId, UserId)> = holders.iter().copied().collect();
         let mut delta = KeyDelta::default();
-        for collection in &self.collections {
-            for user in self.recipients(collection.id) {
-                if !held.contains(&(collection.id, user)) {
-                    delta.needed.insert((collection.id, user));
+        // Each collection's recipients once, however many copies of its key are held.
+        let mut grants: BTreeMap<CollectionId, Vec<&CollectionGrant>> = BTreeMap::new();
+        for grant in &self.grants {
+            grants.entry(grant.collection).or_default().push(grant);
+        }
+        let groups = self.groups_by_id();
+        let confirmed: BTreeSet<UserId> = self.confirmed_members().map(|m| m.user).collect();
+        let recipients: BTreeMap<CollectionId, BTreeSet<UserId>> = self
+            .collections
+            .iter()
+            .map(|c| {
+                let granted = grants.get(&c.id).into_iter().flatten().copied();
+                let users = self
+                    .rights_from(granted, &groups)
+                    .into_keys()
+                    .filter(|user| confirmed.contains(user))
+                    .collect();
+                (c.id, users)
+            })
+            .collect();
+        for (collection, users) in &recipients {
+            for user in users {
+                if !held.contains(&(*collection, *user)) {
+                    delta.needed.insert((*collection, *user));
                 }
             }
         }
         for (collection, user) in &held {
-            if self.collection(*collection).is_some()
-                && !self.recipients(*collection).contains(user)
+            if recipients
+                .get(collection)
+                .is_some_and(|users| !users.contains(user))
             {
                 delta.lost.insert((*collection, *user));
             }
@@ -1707,6 +1814,19 @@ mod tests {
         // A copy of a collection that no longer exists is not a loss to report.
         let gone = CollectionId::random();
         assert!(f.state.key_delta(&[(gone, f.member)]).lost.is_empty());
+    }
+
+    #[test]
+    fn one_pass_over_the_grants_answers_as_each_collection_does() {
+        let f = Fixture::new();
+        for m in &f.state.members {
+            let rights = f.state.access_of(m.user);
+            for c in &f.state.collections {
+                assert_eq!(rights.get(&c.id).copied(), f.state.access(m.user, c.id));
+                let on = f.state.rights_on(c.id);
+                assert_eq!(on.get(&m.user).copied(), f.state.access(m.user, c.id));
+            }
+        }
     }
 
     #[test]
