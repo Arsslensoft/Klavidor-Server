@@ -823,7 +823,11 @@ where
     // it back: the finish proves this account's password, not that one's.
     let asked = request.email.as_deref().map(credential_id);
     if let Some(asked) = &asked {
-        attempts::begin_guess(&api, asked, authed.ip)?;
+        if let Err(error) = attempts::begin_guess(&api, asked, authed.ip) {
+            // Nothing was answered, so the guess taken for this account goes back.
+            attempts::refund_guess(&api, &credential, authed.ip);
+            return Err(error);
+        }
         attempts::count_start(&api, asked, Some(&authed.jkt)).await?;
     }
     let started = credentials(&api, &repos)

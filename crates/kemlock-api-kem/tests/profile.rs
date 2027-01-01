@@ -1195,6 +1195,72 @@ async fn asking_about_another_address_is_held_to_a_few_starts_an_hour() {
 }
 
 #[tokio::test]
+async fn a_refused_ask_about_another_address_gives_the_account_s_guess_back() {
+    let rig = rig();
+    let sam = rig.person(EMAIL).await;
+    let other = rig.client();
+    let (reply, _id) = register(&other, "kim@example.org", None).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    rig.app.api.limits.guesses.set_limit(3);
+    rig.app.api.limits.sign_in.set_limit(20);
+    let from = next_peer();
+    let (_login, login_request) =
+        kemlock_crypto::opaque::client_login_start(&PASSWORD).expect("start");
+    for _ in 0..3 {
+        let started = other
+            .send(
+                "POST",
+                "/kem/v1/auth/opaque/start",
+                Req {
+                    body: Some(json!({"email": "kim@example.org", "request": b64(&login_request)})),
+                    peer: Some(from),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    }
+    let (_state, request) =
+        kemlock_crypto::opaque::client_registration_start(&NEW_PASSWORD).expect("start");
+    let refused = sam
+        .client
+        .send(
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Req {
+                access_token: Some(sam.session.access_token.as_str()),
+                body: Some(json!({"request": b64(&request), "email": "kim@example.org"})),
+                peer: Some(from),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        refused.json()
+    );
+    // The guess taken for Sam's own account was given back, so three starts of its own still pass.
+    for n in 1..=3 {
+        let own = sam
+            .client
+            .send(
+                "POST",
+                "/kem/v1/account/credentials/start",
+                Req {
+                    access_token: Some(sam.session.access_token.as_str()),
+                    body: Some(json!({"request": b64(&request)})),
+                    peer: Some(from),
+                    ..Req::default()
+                },
+            )
+            .await;
+        assert_eq!(own.status, StatusCode::OK, "{n}: {:?}", own.json());
+    }
+}
+
+#[tokio::test]
 async fn an_address_someone_has_is_answered_like_a_free_one_and_an_ask_can_be_taken_back() {
     let rig = rig();
     let sam = rig.person(EMAIL).await;

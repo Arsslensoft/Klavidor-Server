@@ -256,6 +256,18 @@ where
         .map_err(rate_limited)
 }
 
+/// Gives one guess back: the request that took it got no answer.
+pub(crate) fn refund_guess<S, P, K>(api: &Api<S, P, K>, credential: &str, ip: std::net::IpAddr)
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    api.limits
+        .guesses
+        .refund(&source_of(&format!("acct:{credential}"), ip), api.now());
+}
+
 /// Gives a guess back when its request got no answer: nothing could be tested with it.
 pub(crate) fn settle_guess<S, P, K, T, E>(
     api: &Api<S, P, K>,
@@ -268,9 +280,7 @@ pub(crate) fn settle_guess<S, P, K, T, E>(
     K: TokenSigner + Clone + 'static,
 {
     if answered.is_err() {
-        api.limits
-            .guesses
-            .refund(&source_of(&format!("acct:{credential}"), ip), api.now());
+        refund_guess(api, credential, ip);
     }
 }
 
