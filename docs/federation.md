@@ -810,13 +810,16 @@ made here keeps its row; in both the Send is never reopened: it stays off if it 
 earlier expiry and deletion dates stay. A revision time later than now is stored as now. From the
 server a copy came from, once that is no longer the home, it takes a newer revision in full when
 its time is not after the promotion, and after that only a newer revision's switch-off and
-earlier expiry and deletion dates. A view is not a revision: counting one
+earlier expiry and deletion dates. For 7 days after a promotion, a server that was the home may
+also close a Send further. A view is not a revision: counting one
 leaves the revision time alone. Any other server's revision, or any
-revision of a Send made here by a server that isn't its home, changes nothing: a server in the
-vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica
+revision of a Send made here by a server that isn't its home and is not such a former home,
+changes nothing: a server in the vault's set can't clear a password or end a Send it didn't make.
+At a visit to the Send's home, a replica
 deletes the copies it made that the home no longer holds (the owner deleted the Send there) and
 their files (table `federation_replicated_sends` records which rows are copies). A Send made at the
-replica itself is deleted only when the home says so by name, in a removal entry.
+replica itself is deleted only when the home, or a former home that still counts, says so by
+name, in a removal entry.
 A server lists the Sends made on it, plus the copies it holds of other servers' Sends: never a
 copy to the server it came from, so a Send deleted at its origin can't come back. The exception is
 the vault's home, or a former home that still counts, asked by a peer that lists
@@ -843,6 +846,28 @@ the whole limit, so a replica answers 503 (`send-home-unavailable`, with the hom
 "try again when the home server is back") for it, for the note and for the file's download. A Send
 with no limit is opened at any server that holds it. Its deletion and expiry dates apply everywhere.
 
+**What still does not take effect with a released server in the set.** A released server is one
+that does not list `x-kemlock-send-removals1`. Until every server of the vault is upgraded:
+
+- Former home released, new home upgraded: an edit, switch-off or deletion at the new home never
+  reaches the former home; its link stays open until the owner also closes it there, the Send's
+  date comes, or it is upgraded. A released third server takes the switch-off, but keeps a deleted
+  Send while the former home lists it.
+- New home released: nothing reaches the former home, upgraded or not. A deletion is told to
+  nobody, so upgraded third servers keep the copy while the former home lists it. The former home
+  can still replace the new home's revision there.
+- Released replica: a view there still makes the home's later switch-off, password or date look
+  older, so it is dropped until the home's edit is later than the last view. Deleting at the home
+  works.
+- Released replica: one Send with a sealed key over 256 bytes makes it refuse the whole page, so
+  no change on or after that page arrives.
+- Released replica: an extreme view count from a hostile peer still stops its purge.
+- Any version: a former home holds the promotion until its admin accepts it. Until then it
+  believes it is the home and ignores the new one's changes.
+- A Send deleted at the new home before the upgrade left no record; the former home keeps it open.
+
+A released home with an upgraded replica, and no promotion, still carries switch-off, edits and
+deletion.
 
 **Signed manifests.** The latest signed manifest of a vault's items (`docs/crypto.md`, "Signed
 manifest") travels between the servers that hold it, so a device that fails over still finds the one
