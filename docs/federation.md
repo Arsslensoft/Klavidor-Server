@@ -612,8 +612,11 @@ another server announces is the admin setting `federation_promotion` (environmen
 
 The admin sees the held promotions at `GET /admin/v1/federation/promotions` (and as `heldPromotions`
 beside each vault), accepts one with `POST /admin/v1/federation/vaults/{owner}/demotion` (with a
-step-up token) and refuses it with `DELETE` on the same path (with a step-up
-token), naming the server with `?newHome=<server id>` when more than one waits; the console shows both beside the vault. Accepting checks the record again and applies it
+step-up token) and refuses it with `DELETE` on the same path (with a step-up token); the console
+shows both beside the vault. Accepting names what was read, as `?newHome=<server id>&epoch=<n>&issuedAt=<seconds>`,
+and is refused (409) if what waits is another record: a promotion can be replaced between the
+read and the accept. Refusing names the server with `?newHome=<server id>` when more than one
+waits. Accepting checks the record again and applies it
 as above; refusing drops it, and the other server announces it again at its next visit. A changed
 set of servers drops a held promotion, which no longer fits it.
 

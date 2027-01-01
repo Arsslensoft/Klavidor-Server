@@ -39,6 +39,9 @@ function isSplit(vault: FedVault, promotion: { epoch: number; split?: boolean })
   return promotion.split ?? promotion.epoch === vault.epoch;
 }
 
+/** What was on screen of a held promotion, which accepting sends back. */
+type ReadPromotion = { newHomeId: string; epoch: number; at: number };
+
 /** The held promotions that can be accepted: all but a second home. */
 function acceptable(vault: FedVault) {
   return held(vault).filter((promotion) => !isSplit(vault, promotion));
@@ -113,7 +116,7 @@ export interface FederationViewProps {
    * Accepts the promotion held for a vault: at the vault's home it hands the home to the server
    * that signed it, and at a replica it makes that server the home here.
    */
-  onAcceptDemotion?: (vault: FedVault, newHomeId: string) => void;
+  onAcceptDemotion?: (vault: FedVault, promotion: ReadPromotion) => void;
   /** Drops the promotion held for a vault without applying it. */
   onRefuseDemotion?: (vault: FedVault, newHomeId: string) => void;
   /** The address changes that came with peers' key rotations and wait for the admin. */
@@ -651,7 +654,7 @@ export function FederationView({
                                     ? t('admin.fed.demotion.accept.of', { name, peer: nameOf(promotion.newHomeId) })
                                     : t('admin.fed.promotion.accept.of', { name, peer: nameOf(promotion.newHomeId) })
                                 }
-                                onPress={() => onAcceptDemotion(vault, promotion.newHomeId)}
+                                onPress={() => onAcceptDemotion(vault, promotion)}
                               >
                                 {homeHere ? t('admin.fed.demotion.accept') : t('admin.fed.promotion.accept')}
                               </Button>
@@ -1128,8 +1131,8 @@ export default function Federation() {
     onSuccess: refresh,
   });
   const demotion = useMutation({
-    mutationFn: (v: { vault: FedVault; newHomeId: string }) =>
-      guard((grant) => admin.acceptDemotion(v.vault.id, grant, v.newHomeId)),
+    mutationFn: (v: { vault: FedVault; promotion: ReadPromotion }) =>
+      guard((grant) => admin.acceptDemotion(v.vault.id, grant, v.promotion)),
     onSuccess: refresh,
   });
   const refuseDemotion = useMutation({
@@ -1167,7 +1170,7 @@ export default function Federation() {
         onAcceptRotation={(rotation) => acceptRotation.mutate(rotation)}
         onRefuseRotation={(rotation) => refuseRotation.mutate(rotation)}
         onDecline={(vault) => decline.mutate(vault)}
-        onAcceptDemotion={(vault, newHomeId) => demotion.mutate({ vault, newHomeId })}
+        onAcceptDemotion={(vault, promotion) => demotion.mutate({ vault, promotion })}
         onRefuseDemotion={(vault, newHomeId) => refuseDemotion.mutate({ vault, newHomeId })}
         addressChanges={addressChanges.data}
         onApproveAddresses={(change) => approveAddresses.mutate(change)}

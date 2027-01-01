@@ -544,7 +544,10 @@ describe('FederationView', () => {
     expect(screen.getByText(/^Hand over home: Home server becomes the server where/)).toBeInTheDocument();
     expect(onAcceptDemotion).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Hand over the home of Side projects to Home server' }));
-    expect(onAcceptDemotion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v2' }), 'a'.repeat(32));
+    expect(onAcceptDemotion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'v2' }),
+      expect.objectContaining({ newHomeId: 'a'.repeat(32), epoch: 2, at: NOW - 600 }),
+    );
   });
 
   it('shows a promotion held at a replica, and accepts or refuses it only on request', async () => {
@@ -578,7 +581,10 @@ describe('FederationView', () => {
     await user.click(screen.getByRole('button', { name: 'Refuse the promotion of Office server for Family' }));
     expect(onRefuseDemotion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v1' }), office);
     await user.click(screen.getByRole('button', { name: 'Accept Office server as the home of Family' }));
-    expect(onAcceptDemotion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v1' }), office);
+    expect(onAcceptDemotion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'v1' }),
+      expect.objectContaining({ newHomeId: office, epoch: 2, at: NOW - 300 }),
+    );
   });
 
   it('lists every promotion held for a vault and settles the one it is asked about', async () => {
@@ -614,7 +620,10 @@ describe('FederationView', () => {
     expect(screen.getByText('Home server asks to become the home')).toBeInTheDocument();
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Accept Home server as the home of Family' }));
-    expect(onAcceptDemotion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v1' }), home);
+    expect(onAcceptDemotion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'v1' }),
+      expect.objectContaining({ newHomeId: home, epoch: 2, at: NOW - 60 }),
+    );
     await user.click(screen.getByRole('button', { name: 'Refuse the promotion of Office server for Family' }));
     expect(onRefuseDemotion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v1' }), office);
   });

@@ -97,6 +97,6 @@ pub use identity::{DescriptorParams, KemPair, KeyDirectory, LocalIdentity};
 pub use job::{Connector, PeerRunner};
 pub use net::WsConnector;
 pub use notes::{Ended, Kept};
-pub use replicate::{Channel, FedStore, Replica};
+pub use replicate::{Channel, FedStore, Replica, SeenPromotion};
 pub use session::{SecureChannel, SessionServer, Transport, unix_now};
 pub use suite::Suite;

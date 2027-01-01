@@ -870,6 +870,11 @@ function pickOf(newHome: string | undefined): string {
   return newHome ? `?newHome=${encodeURIComponent(newHome)}` : '';
 }
 
+/** A held promotion as the admin read it: accepting refuses anything else. */
+function seenOf(seen: { newHomeId: string; epoch: number; at: number } | undefined): string {
+  return seen ? `${pickOf(seen.newHomeId)}&epoch=${seen.epoch}&issuedAt=${seen.at}` : '';
+}
+
 /**
  * The query string of the account report. `missing` is repeated (`missing=twoStep&missing=stale`),
  * which the transport's one-value-per-key query can't carry, so it goes in the path as `fingerOf`
@@ -1133,8 +1138,8 @@ export function createAdminApi(api: AdminTransport) {
      * promotion is held become the home of a vault this server is the home of. Needs a step-up
      * token (403 `step-up-required` without one).
      */
-    acceptDemotion: (owner: string, grant?: string, newHome?: string) =>
-      act('POST', `/federation/vaults/${encodeURIComponent(owner)}/demotion${pickOf(newHome)}`, undefined, grant),
+    acceptDemotion: (owner: string, grant?: string, seen?: { newHomeId: string; epoch: number; at: number }) =>
+      act('POST', `/federation/vaults/${encodeURIComponent(owner)}/demotion${seenOf(seen)}`, undefined, grant),
     /**
      * `DELETE /admin/v1/federation/vaults/{owner}/demotion`: drops the held promotion without
      * applying it, at the home or at a replica that holds promotions for its admin. Needs a

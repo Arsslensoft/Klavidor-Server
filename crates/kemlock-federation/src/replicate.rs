@@ -152,6 +152,14 @@ impl Counts {
     }
 }
 
+/// What the admin read of a held promotion: [`Replica::accept_promotion_as_seen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenPromotion {
+    pub new_home: ServerId,
+    pub epoch: u64,
+    pub issued_at: u64,
+}
+
 /// The outcome of [`Replica::pull`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullReport {
@@ -1764,7 +1772,43 @@ impl<S: FedStore> Replica<S> {
             .await?
             .ok_or(FedError::UnknownVault)?;
         let record = pick_held(&current, new_home)?;
-        let keys = self.directory(vault).await?;
+        self.apply_held(current, record).await
+    }
+
+    /// [`accept_promotion_of`](Self::accept_promotion_of) for the record the admin read. What is
+    /// held can change at any time, so anything else is refused, as is a request that doesn't say
+    /// what was read.
+    pub async fn accept_promotion_as_seen(
+        &self,
+        vault: Owner,
+        seen: Option<SeenPromotion>,
+    ) -> Result<VaultFederation> {
+        let current = self
+            .store
+            .get_vault(vault)
+            .await?
+            .ok_or(FedError::UnknownVault)?;
+        let Some(seen) = seen else {
+            return Err(FedError::Refused(
+                "say which promotion was read: its new home, epoch and time",
+            ));
+        };
+        let record = pick_held(&current, Some(seen.new_home))?;
+        let held = home::peek_promotion(&record)?;
+        if held.epoch != seen.epoch || held.issued_at != seen.issued_at {
+            return Err(FedError::Refused(
+                "the promotion that waits is not the one that was read: look again",
+            ));
+        }
+        self.apply_held(current, record).await
+    }
+
+    async fn apply_held(
+        &self,
+        current: VaultFederation,
+        record: Vec<u8>,
+    ) -> Result<VaultFederation> {
+        let keys = self.directory(current.owner).await?;
         let promotion = home::open_promotion(&record, &keys)?;
         let mut next = home::apply_promotion(&current, &promotion)?;
         next.promotion = Some(record);
@@ -2636,6 +2680,47 @@ mod tests {
                 .expect("get")
                 .expect("vault");
         assert_eq!(at_a.home, t.a.server_id(), "still the home");
+    }
+
+    #[tokio::test]
+    async fn only_the_promotion_that_was_read_is_accepted() {
+        let t = two().await;
+        let promotion = t.b.promote(t.vault, NOW).await.expect("promote");
+        let mut to_a = Direct {
+            remote: &t.a,
+            caller: t.b.server_id(),
+        };
+        t.b.announce(&mut to_a, promotion).await.expect_err("held");
+        let read = SeenPromotion {
+            new_home: t.b.server_id(),
+            epoch: 2,
+            issued_at: NOW,
+        };
+        for other in [
+            None,
+            Some(SeenPromotion {
+                new_home: t.a.server_id(),
+                ..read
+            }),
+            Some(SeenPromotion { epoch: 3, ..read }),
+            Some(SeenPromotion {
+                issued_at: NOW - 1,
+                ..read
+            }),
+        ] {
+            assert!(
+                matches!(
+                    t.a.accept_promotion_as_seen(t.vault, other).await,
+                    Err(FedError::Refused(_))
+                ),
+                "{other:?}"
+            );
+        }
+        let next =
+            t.a.accept_promotion_as_seen(t.vault, Some(read))
+                .await
+                .expect("the one that was read");
+        assert_eq!(next.home, t.b.server_id());
     }
 
     #[tokio::test]

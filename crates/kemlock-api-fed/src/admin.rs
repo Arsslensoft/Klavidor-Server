@@ -31,8 +31,8 @@ use kemlock_federation::hub::{AwaitingPeer, Confirmation, Side};
 use kemlock_federation::job::{PeerStatus, VaultStatus};
 use kemlock_federation::ports::{LogSwitches, StoredHomeRecord};
 use kemlock_federation::{
-    Connector, FedError, FedStore, Federation, Kept, KeyChange, Leases, PeerView, UnpairReport,
-    VaultView, unix_now,
+    Connector, FedError, FedStore, Federation, Kept, KeyChange, Leases, PeerView, SeenPromotion,
+    UnpairReport, VaultView, unix_now,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1543,11 +1543,14 @@ where
     }))
 }
 
-/// Which held promotion a route means: the one `newHome` names, or the only one that waits.
+/// Which held promotion a route means. Refusing takes the one `newHome` names, or the only one
+/// that waits. Accepting takes all three, as the admin read them.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromotionPick {
     new_home: Option<String>,
+    epoch: Option<u64>,
+    issued_at: Option<u64>,
 }
 
 fn pick_of(pick: &PromotionPick) -> Result<Option<ServerId>, ApiError> {
@@ -1570,9 +1573,17 @@ where
         .gate
         .audit(&actor, "federation.admin.demotion_accept", None)
         .await;
+    let seen = match (pick_of(&pick)?, pick.epoch, pick.issued_at) {
+        (Some(new_home), Some(epoch), Some(issued_at)) => Some(SeenPromotion {
+            new_home,
+            epoch,
+            issued_at,
+        }),
+        _ => None,
+    };
     let next = state
         .federation
-        .accept_promotion_of(owner, pick_of(&pick)?)
+        .accept_promotion_as_seen(owner, seen)
         .await?;
     Ok(Json(settings_dto(&next, false)))
 }
