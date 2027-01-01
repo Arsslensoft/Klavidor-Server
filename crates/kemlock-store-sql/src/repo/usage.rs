@@ -7,7 +7,7 @@ use crate::store::SqlStore;
 use crate::tables::space_tables::members;
 use crate::tables::{attachments, items, sends};
 use kemlock_app::ports::StoreError;
-use kemlock_app::quota::StorageUse;
+use kemlock_app::quota::{ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
 use sea_orm::sea_query::Expr;
@@ -132,7 +132,11 @@ impl SqlStore {
                 account,
                 &spaces,
             )),
-            "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)",
+            // Everything a row keeps, and a charge for the row itself: a tombstone counts too.
+            &format!(
+                "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0) \
+                 + COALESCE(LENGTH(write_sig), 0) + {ITEM_ROW_BYTES}"
+            ),
         )
         .await?;
         let files = total(

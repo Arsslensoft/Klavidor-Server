@@ -10,6 +10,7 @@ use kemlock_app::files::AttachmentRepo;
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{Clock, ItemStore, Notifier, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
+use kemlock_app::quota::ITEM_ROW_BYTES;
 use kemlock_app::spaces::{
     AcceptInvitation, BundleFingerprints, COLLECTION_HOLDS_ITEMS, ChangePasswordRepo,
     ChangePasswordRequest, CollectionRekey, ConfirmInput, ConfirmMember, ConfirmationFacts,
@@ -1884,7 +1885,11 @@ async fn storage_is_counted_to_the_account_that_answers_for_it() {
         .await
         .expect("counted")
         .expect("this store counts");
-    assert_eq!((counted.vault_bytes, counted.spaces), (200, 1));
+    // Two items of 100 bytes, each charged for its row too.
+    assert_eq!(
+        (counted.vault_bytes, counted.spaces),
+        (200 + 2 * ITEM_ROW_BYTES, 1)
+    );
     // The space is charged to the same account, and a member is charged nothing for it.
     let of_space = store
         .storage_of(Owner::Space(space))

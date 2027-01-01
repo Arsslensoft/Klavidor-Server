@@ -5,8 +5,8 @@ use crate::problem::Problem;
 use axum::http::StatusCode;
 use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::quota::StorageUse;
-use kemlock_domain::{ItemId, ItemWrite, Owner, UserId};
+use kemlock_app::quota::{ITEM_ROW_BYTES, ItemSize, StorageUse};
+use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -165,8 +165,34 @@ pub(crate) async fn check_growth<S: ItemStore>(
     }
 }
 
+async fn sizes<S: ItemStore>(
+    store: &S,
+    ids: &[ItemId],
+) -> Result<HashMap<ItemId, ItemSize>, Problem> {
+    Ok(store
+        .sizes_of(ids)
+        .await
+        .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect())
+}
+
+/// How long `old` may be written without growing by more than a write of it adds: the slack, and
+/// what the longer of the two signature forms takes over the shorter for an item signed already.
+fn room_of(old: &ItemSize) -> u64 {
+    let longer_signature = if old.signature > 0 {
+        (WriteSignature::STORED_V2_LEN - WriteSignature::STORED_LEN) as u64
+    } else {
+        0
+    };
+    old.bytes()
+        .saturating_add(GROWTH_SLACK)
+        .saturating_add(longer_signature)
+}
+
 /// Holds items sealed again (a key replacement, a key rotation) to the limits. Each comes as its
-/// id and the length of its new ciphertext and item key together. One written about as long as it
+/// id and what it would store: ciphertext, item key and signature together. One written about as long as it
 /// is always passes; what `owner`'s items gain beyond that counts as growth.
 pub(crate) async fn check_resealed<S: ItemStore>(
     store: &S,
@@ -178,85 +204,86 @@ pub(crate) async fn check_resealed<S: ItemStore>(
         return Ok(());
     }
     let ids: Vec<ItemId> = items.iter().map(|(id, _)| *id).collect();
-    let stored: HashMap<ItemId, u64> = store
-        .sizes_of(&ids)
-        .await
-        .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))?
-        .into_iter()
-        .filter(|item| item.owner == owner)
-        .map(|item| (item.id, item.sealed))
-        .collect();
+    let stored = sizes(store, &ids).await?;
     let grown = items.iter().fold(0_u64, |grown, (id, length)| {
-        let excess = stored.get(id).map_or(0, |old| {
-            length.saturating_sub(old.saturating_add(GROWTH_SLACK))
-        });
+        let excess = stored
+            .get(id)
+            .filter(|old| old.owner == owner)
+            .map_or(0, |old| length.saturating_sub(room_of(old)));
         grown.saturating_add(excess)
     });
     check_growth(store, live, owner, grown).await
 }
 
-/// The stored length a write gives its item; `None` for a delete.
+/// The stored length a write gives its item: ciphertext, item key and signature together; `None`
+/// for a delete.
 pub(crate) fn length(write: &ItemWrite) -> Option<u64> {
-    write
-        .sealed
-        .as_ref()
-        .map(|s| (s.ciphertext.len() + s.item_key.len()) as u64)
+    write.sealed.as_ref().map(|s| {
+        let sealed = (s.ciphertext.len() + s.item_key.len()) as u64;
+        sealed.saturating_add(signature_length(write))
+    })
+}
+
+/// What a write's signature takes as stored; 0 unsigned.
+fn signature_length(write: &ItemWrite) -> u64 {
+    write.signature.as_ref().map_or(0, |s| {
+        (s.signature.len() + WriteSignature::STORED_LEN - WriteSignature::SIGNATURE_LEN) as u64
+    })
 }
 
 /// What a set of writes adds to one owner.
 #[derive(Default)]
 struct Added {
-    /// Bytes of items that don't exist yet.
+    /// Bytes of items that don't exist yet, or were deleted.
     new: u64,
     /// By how much stored items get longer.
     grown: u64,
-    /// Some stored item gets longer by more than [`GROWTH_SLACK`].
+    /// Some stored item gets longer by more than a write of it adds.
     stretched: bool,
 }
 
-/// Holds item writes to the limits. New items must fit and take room on the disk; a stored one may
-/// always be deleted or written no longer than it is, and may grow as
+/// Holds item writes to the limits. New items must fit and take room on the disk, and so does a
+/// deletion of an item the server doesn't hold, which stores a tombstone. A stored item may always
+/// be deleted or written no longer than it is, and may grow as
 /// [`StorageLimits::lets_grow`](kemlock_app::quota::StorageLimits::lets_grow) says, by a little
-/// even on a full disk. A repeated write of an
-/// item that exists is not new, so a lost answer can still be asked for again.
+/// even on a full disk. A repeated write of an item that exists is not new, so a lost answer can
+/// still be asked for again.
 pub(crate) async fn check_items<S: ItemStore>(
     store: &S,
     live: &Live,
     writes: &[&ItemWrite],
 ) -> Result<(), Problem> {
     let limits = live.storage_limits();
-    if limits.is_unlimited() && !live.storage_low() {
-        return Ok(());
-    }
-    let ids: Vec<ItemId> = writes
-        .iter()
-        .filter(|w| w.sealed.is_some())
-        .map(|w| w.id)
-        .collect();
-    if ids.is_empty() {
+    if writes.is_empty() || (limits.is_unlimited() && !live.storage_low()) {
         return Ok(());
     }
     // Lengths alone: a request may name every item of the vault.
-    let stored: HashMap<ItemId, u64> = store
-        .sizes_of(&ids)
-        .await
-        .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))?
-        .into_iter()
-        .map(|item| (item.id, item.sealed))
-        .collect();
+    let ids: Vec<ItemId> = writes.iter().map(|w| w.id).collect();
+    let stored = sizes(store, &ids).await?;
     let mut owners: BTreeMap<[u8; 17], (Owner, Added)> = BTreeMap::new();
     for write in writes {
-        let Some(length) = length(write) else {
+        let old = stored.get(&write.id);
+        // An id another owner holds is refused by the use case; its size is none of the writer's.
+        if old.is_some_and(|old| old.owner != write.owner) {
             continue;
-        };
+        }
         let (_, added) = owners
             .entry(write.owner.to_bytes())
             .or_insert_with(|| (write.owner, Added::default()));
-        match stored.get(&write.id) {
-            None => added.new = added.new.saturating_add(length),
+        let bytes = length(write).unwrap_or_else(|| signature_length(write));
+        match old {
+            None => {
+                added.new = added
+                    .new
+                    .saturating_add(bytes.saturating_add(ITEM_ROW_BYTES));
+            }
+            Some(_) if write.sealed.is_none() => {}
+            Some(old) if old.tombstone => {
+                added.new = added.new.saturating_add(bytes.saturating_sub(old.bytes()));
+            }
             Some(old) => {
-                added.grown = added.grown.saturating_add(length.saturating_sub(*old));
-                added.stretched |= length > old.saturating_add(GROWTH_SLACK);
+                added.grown = added.grown.saturating_add(bytes.saturating_sub(old.bytes()));
+                added.stretched |= bytes > room_of(old);
             }
         }
     }

@@ -35,9 +35,10 @@ use kemlock_domain::{
 };
 use kemlock_federation::home::Policy;
 use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
 };
 use std::collections::HashSet;
 use time::OffsetDateTime;
@@ -356,7 +357,16 @@ impl RotationStore for SqlStore {
     ) -> Result<Vec<(ItemId, u64)>, StoreError> {
         let mut lengths = Vec::new();
         let mut after: Option<Uuid> = None;
-        // A chunk at a time: the ciphertexts of a whole vault are not held at once.
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        let integer = match self.reader().get_database_backend() {
+            DbBackend::MySql => "SIGNED",
+            _ => "BIGINT",
+        };
+        // The database measures the rows: no ciphertext is read.
+        let length = format!(
+            "CAST(LENGTH(ciphertext) + LENGTH(item_key) + COALESCE(LENGTH(write_sig), 0) \
+             AS {integer})"
+        );
         loop {
             let mut query = rotation_staged_items::Entity::find()
                 .filter(rotation_staged_items::Column::UserId.eq(user.0))
@@ -365,13 +375,12 @@ impl RotationStore for SqlStore {
             if let Some(after) = after {
                 query = query.filter(rotation_staged_items::Column::ItemId.gt(after));
             }
-            let rows: Vec<(Uuid, Vec<u8>, Vec<u8>)> = query
+            let rows: Vec<(Uuid, i64)> = query
                 .order_by_asc(rotation_staged_items::Column::ItemId)
                 .limit(WRITE_CHUNK as u64)
                 .select_only()
                 .column(rotation_staged_items::Column::ItemId)
-                .column(rotation_staged_items::Column::Ciphertext)
-                .column(rotation_staged_items::Column::ItemKey)
+                .column_as(Expr::cust(length.clone()), "length")
                 .into_tuple()
                 .all(self.reader())
                 .await
@@ -380,9 +389,10 @@ impl RotationStore for SqlStore {
                 return Ok(lengths);
             };
             after = Some(last.0);
-            lengths.extend(rows.iter().map(|(id, ciphertext, item_key)| {
-                (ItemId(*id), (ciphertext.len() + item_key.len()) as u64)
-            }));
+            lengths.extend(
+                rows.iter()
+                    .map(|(id, length)| (ItemId(*id), u64::try_from(*length).unwrap_or(0))),
+            );
         }
     }
 

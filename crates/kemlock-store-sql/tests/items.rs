@@ -8,7 +8,8 @@ mod common;
 
 use common::{MADE_AT, draft, external, file, memory, put, put_err, tombstone, user_owner};
 use kemlock_app::ports::{ItemStore, ServerInfo, StoreError};
-use kemlock_domain::{Hlc, ItemId, Revision, VersionVector};
+use kemlock_app::quota::ITEM_ROW_BYTES;
+use kemlock_domain::{Hlc, ItemId, Owner, Revision, UserId, VersionVector, WriteSignature};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
 use time::Duration;
@@ -101,6 +102,30 @@ async fn headers_and_sizes_leave_the_sealed_values(store: &SqlStore) {
         (sizes[1].id, sizes[1].sealed, sizes[1].tombstone),
         (b, 0, true)
     );
+}
+
+/// A signature is stored and counted like the bytes it signs, and a tombstone is not free.
+async fn signatures_and_tombstones_are_counted(store: &SqlStore) {
+    let account = UserId::random();
+    let owner = Owner::User(account);
+    let signature = WriteSignature {
+        writer: account,
+        key_version: 1,
+        signature: vec![5; WriteSignature::SIGNATURE_LEN],
+    };
+    let mut signed = draft(ItemId::random(), owner, None, 1);
+    signed.signature = Some(signature.clone());
+    put(store, signed).await;
+    let mut gone = tombstone(ItemId::random(), owner, None, 1, MADE_AT);
+    gone.signature = Some(signature);
+    put(store, gone).await;
+
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    let signatures = 2 * WriteSignature::STORED_LEN as u64;
+    assert_eq!(used.vault_bytes, 100 + signatures + 2 * ITEM_ROW_BYTES);
 }
 
 async fn conflicts(store: &SqlStore) {
@@ -748,6 +773,7 @@ async fn run_all(store: &SqlStore) {
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
     headers_and_sizes_leave_the_sealed_values(store).await;
+    signatures_and_tombstones_are_counted(store).await;
     conflicts(store).await;
     batches(store).await;
     sequence_has_no_gaps(store).await;

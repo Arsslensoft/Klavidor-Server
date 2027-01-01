@@ -914,6 +914,9 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
+An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
+the mark a deleted item leaves until it is purged.
+
 A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved

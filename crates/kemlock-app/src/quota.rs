@@ -9,6 +9,10 @@
 
 use kemlock_domain::{Item, ItemId, Owner};
 
+/// What the storage limits charge for an item's row besides the bytes it stores: the row itself,
+/// a deleted item's too, and its index entries. It bounds how many rows an account can make.
+pub const ITEM_ROW_BYTES: u64 = 512;
+
 /// What an item is and how much it stores, without what it seals: what the limits compare a write
 /// with. Reading it costs the same however large the item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

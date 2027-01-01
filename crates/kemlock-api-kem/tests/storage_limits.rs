@@ -154,3 +154,31 @@ async fn a_full_disk_refuses_an_edit_that_makes_an_item_much_longer() {
     let taken = put(&client, &session, long, Some(1)).await;
     assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.json());
 }
+
+#[tokio::test]
+async fn deleting_an_item_the_server_never_held_is_held_like_a_new_one() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let mut gone = item_json(&session.user_id, &new_item_id(), 1);
+    gone["deleted"] = Value::Bool(true);
+    gone.as_object_mut()
+        .expect("an object")
+        .remove("ciphertext");
+    gone.as_object_mut().expect("an object").remove("itemKey");
+
+    // It would leave a row behind: not on a full disk,
+    app.api.live.set_storage_low(true);
+    let refused = put(&client, &session, gone.clone(), None).await;
+    assert_eq!(refused.problem(), "server-storage-low");
+    app.api.live.set_storage_low(false);
+    // and not in a full vault.
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1),
+        });
+    let refused = put(&client, &session, gone, None).await;
+    assert_eq!(refused.problem(), "storage-limit-exceeded");
+}
