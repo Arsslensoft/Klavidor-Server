@@ -3485,6 +3485,8 @@ The server refuses a record unless all of these hold:
   refused whole (`429` `space-chain-quota`). Owners and Admins are not asked for the hour, because
   they do the bulk work (invites, confirms, seals) and are who removes a member who sends too many.
   The day is asked of everyone, so a stolen Owner or Admin key can't fill a chain either.
+  The record bytes are counted the same way: an account that is no Owner or Admin signs at most
+  4 MiB of them in an hour and 8 MiB in a day, and an Owner or an Admin at most 32 MiB in a day.
 - A15. The records don't add grants past what the server takes: at most 100,000 in a space, and at
   most 10,000,000 members reached, where each grant to a member counts one and each grant to a group
   counts the group's members (`422`, **invalid**). It is asked only of a record that adds to either,

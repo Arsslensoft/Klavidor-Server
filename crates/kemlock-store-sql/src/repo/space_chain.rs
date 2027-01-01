@@ -441,6 +441,8 @@ impl SpaceChainRepo for SqlStore {
         Ok(ChainUsage {
             by_member_hour: signed_since(db, space, member, since_hour).await?,
             by_member_day: signed_since(db, space, member, since_day).await?,
+            by_member_hour_bytes: signed_bytes_since(db, space, member, since_hour).await?,
+            by_member_day_bytes: signed_bytes_since(db, space, member, since_day).await?,
         })
     }
 
@@ -529,6 +531,35 @@ async fn signed_since<C: ConnectionTrait>(
         .count(db)
         .await
         .store()
+}
+
+/// The entry bytes of the records [`signed_since`] counts.
+async fn signed_bytes_since<C: ConnectionTrait>(
+    db: &C,
+    space: SpaceId,
+    member: UserId,
+    since: u64,
+) -> Result<u64, StoreError> {
+    // MySQL casts to SIGNED and rejects BIGINT; the others are the other way round.
+    let integer = if db.get_database_backend() == sea_orm::DbBackend::MySql {
+        "SIGNED"
+    } else {
+        "BIGINT"
+    };
+    let sum: Option<i64> = records::Entity::find()
+        .select_only()
+        .column_as(
+            Expr::cust(format!("CAST(COALESCE(SUM(LENGTH(entry)), 0) AS {integer})")),
+            "total",
+        )
+        .filter(records::Column::SpaceId.eq(space.0))
+        .filter(records::Column::Signer.eq(member.0))
+        .filter(records::Column::At.gte(i64::try_from(since).unwrap_or(i64::MAX)))
+        .into_tuple()
+        .one(db)
+        .await
+        .store()?;
+    Ok(sum.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
 }
 
 fn grants_text(grants: &[(CollectionId, CollectionPermission)]) -> String {

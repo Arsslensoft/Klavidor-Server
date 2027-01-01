@@ -240,6 +240,10 @@ pub struct ChainUsage {
     pub by_member_hour: u64,
     /// Records the member signed in the last day.
     pub by_member_day: u64,
+    /// The entry bytes of the records of the last hour.
+    pub by_member_hour_bytes: u64,
+    /// The entry bytes of the records of the last day.
+    pub by_member_day_bytes: u64,
 }
 
 /// A promotion before the current one, for a chain that hasn't named it in a `fence` yet.
@@ -339,11 +343,16 @@ pub trait SpaceChainRepo: Send + Sync {
             let mut usage = ChainUsage::default();
             for row in self.chain_records(space, 0).await? {
                 if row.by == member {
+                    let bytes = u64::try_from(row.entry.len()).unwrap_or(u64::MAX);
                     if row.at >= since_hour {
                         usage.by_member_hour = usage.by_member_hour.saturating_add(1);
+                        usage.by_member_hour_bytes =
+                            usage.by_member_hour_bytes.saturating_add(bytes);
                     }
                     if row.at >= since_day {
                         usage.by_member_day = usage.by_member_day.saturating_add(1);
+                        usage.by_member_day_bytes =
+                            usage.by_member_day_bytes.saturating_add(bytes);
                     }
                 }
             }

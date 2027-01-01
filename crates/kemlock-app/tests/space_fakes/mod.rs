@@ -1058,8 +1058,11 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .flatten()
             .filter(|r| r.by == member)
         {
+            let bytes = u64::try_from(r.entry.len()).expect("a record's length");
             usage.by_member_hour += u64::from(r.at >= since_hour);
             usage.by_member_day += u64::from(r.at >= since_day);
+            usage.by_member_hour_bytes += if r.at >= since_hour { bytes } else { 0 };
+            usage.by_member_day_bytes += if r.at >= since_day { bytes } else { 0 };
         }
         Ok(usage)
     }

@@ -1997,6 +1997,7 @@ async fn an_account_past_its_record_quota_is_told_to_wait() {
     rig.spaces.set_usage(ChainUsage {
         by_member_hour: 0,
         by_member_day: 4_096,
+        ..ChainUsage::default()
     });
     let reply = sam.post(&uri(space), request(&[&invite])).await;
     assert_eq!(
@@ -2015,6 +2016,7 @@ async fn an_account_past_its_record_quota_is_told_to_wait() {
     rig.spaces.set_usage(ChainUsage {
         by_member_hour: 1_024,
         by_member_day: 0,
+        ..ChainUsage::default()
     });
     let reply = sam.post(&uri(space), request(&[&invite])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());

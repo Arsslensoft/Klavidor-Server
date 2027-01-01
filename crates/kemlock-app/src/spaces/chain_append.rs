@@ -145,6 +145,13 @@ const CLOCK_SLACK: u64 = 600;
 /// Owners notice. Only the server applies these (docs/crypto.md, A14).
 const MEMBER_RECORDS_PER_HOUR: u64 = 1_024;
 const MEMBER_RECORDS_PER_DAY: u64 = 4_096;
+/// The most record bytes one account signs in a space: a chain is full at 64 MiB too
+/// (`Limits::CHAIN_BYTES`), and a record may be 192 KiB, so the counts alone let one member fill it
+/// in hours. A member who is no Owner or Admin has an hour's and a day's share; an Owner or an Admin
+/// only a day's, which is larger, for the bulk work.
+const MEMBER_BYTES_PER_HOUR: u64 = 4 * 1024 * 1024;
+const MEMBER_BYTES_PER_DAY: u64 = 8 * 1024 * 1024;
+const ADMIN_BYTES_PER_DAY: u64 = 32 * 1024 * 1024;
 const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
 
@@ -340,11 +347,16 @@ where
             ChainUsage::default()
         };
         let requested = u64::try_from(request.records.len()).unwrap_or(u64::MAX);
-        let exempt_hourly = state
+        let requested_bytes = request
+            .records
+            .iter()
+            .map(|r| u64::try_from(r.entry.len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add);
+        let admin = state
             .members
             .get(&me)
             .is_some_and(|m| matches!(m.role, sc::Role::Owner | sc::Role::Admin));
-        if head.is_some() && over_quota(&usage, requested, exempt_hourly) {
+        if head.is_some() && over_quota(&usage, requested, requested_bytes, admin) {
             return Err(AppendError::Quota(
                 "this account has signed as many records of this space lately as one member may: wait, or ask an owner",
             ));
@@ -1122,11 +1134,20 @@ fn over_limits(before: &sc::State, after: &sc::State) -> Option<&'static str> {
     )
 }
 
-/// Whether `requested` more records would pass what one account may sign in an hour or a day. The
-/// hour is not asked of a space's Owners and Admins (`exempt_hourly`); the day is asked of all.
-fn over_quota(usage: &ChainUsage, requested: u64, exempt_hourly: bool) -> bool {
-    (!exempt_hourly && usage.by_member_hour.saturating_add(requested) > MEMBER_RECORDS_PER_HOUR)
-        || usage.by_member_day.saturating_add(requested) > MEMBER_RECORDS_PER_DAY
+/// Whether `requested` more records of `bytes` bytes would pass what one account may sign in an
+/// hour or a day. A space's Owners and Admins (`admin`) are not asked for the hour and have a larger
+/// day of bytes; the count of a day is the same for all.
+fn over_quota(usage: &ChainUsage, requested: u64, bytes: u64, admin: bool) -> bool {
+    if usage.by_member_day.saturating_add(requested) > MEMBER_RECORDS_PER_DAY {
+        return true;
+    }
+    let day_bytes = usage.by_member_day_bytes.saturating_add(bytes);
+    if admin {
+        return day_bytes > ADMIN_BYTES_PER_DAY;
+    }
+    day_bytes > MEMBER_BYTES_PER_DAY
+        || usage.by_member_hour_bytes.saturating_add(bytes) > MEMBER_BYTES_PER_HOUR
+        || usage.by_member_hour.saturating_add(requested) > MEMBER_RECORDS_PER_HOUR
 }
 
 fn id_of_collection(id: kemlock_domain::spaces::CollectionId) -> sc::Id {
@@ -1397,18 +1418,38 @@ mod tests {
         let usage = ChainUsage {
             by_member_hour: MEMBER_RECORDS_PER_HOUR - 16,
             by_member_day: 10,
+            ..ChainUsage::default()
         };
-        assert!(!over_quota(&usage, 16, false));
-        assert!(over_quota(&usage, 17, false));
+        assert!(!over_quota(&usage, 16, 0, false));
+        assert!(over_quota(&usage, 17, 0, false));
         // An Owner or Admin is not asked for the hour.
-        assert!(!over_quota(&usage, 17, true));
+        assert!(!over_quota(&usage, 17, 0, true));
         let day = ChainUsage {
-            by_member_hour: 0,
             by_member_day: MEMBER_RECORDS_PER_DAY,
+            ..ChainUsage::default()
         };
-        assert!(!over_quota(&day, 0, false));
-        assert!(over_quota(&day, 1, false));
+        assert!(!over_quota(&day, 0, 0, false));
+        assert!(over_quota(&day, 1, 0, false));
         // But everyone is asked for the day.
-        assert!(over_quota(&day, 1, true));
+        assert!(over_quota(&day, 1, 0, true));
+    }
+
+    #[test]
+    fn a_member_signs_so_many_bytes_an_hour_and_a_day() {
+        let none = ChainUsage::default();
+        assert!(!over_quota(&none, 16, MEMBER_BYTES_PER_HOUR, false));
+        assert!(over_quota(&none, 16, MEMBER_BYTES_PER_HOUR + 1, false));
+        assert!(!over_quota(&none, 16, MEMBER_BYTES_PER_HOUR + 1, true));
+        let day = ChainUsage {
+            by_member_day_bytes: MEMBER_BYTES_PER_DAY,
+            ..ChainUsage::default()
+        };
+        assert!(over_quota(&day, 1, 1, false));
+        assert!(!over_quota(&day, 1, 1, true));
+        let admin_day = ChainUsage {
+            by_member_day_bytes: ADMIN_BYTES_PER_DAY,
+            ..ChainUsage::default()
+        };
+        assert!(over_quota(&admin_day, 1, 1, true));
     }
 }

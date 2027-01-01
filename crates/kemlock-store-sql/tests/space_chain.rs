@@ -1308,6 +1308,13 @@ async fn chain_usage_counts_what_one_account_signed_lately(store: &SqlStore) {
         records.push(r);
     }
     let last = head(records.last().expect("records"));
+    // The entry bytes of Lee's three, and of the two of them from 3000 on.
+    let lengths: Vec<u64> = records
+        .iter()
+        .filter(|r| r.by == lee)
+        .map(|r| u64::try_from(r.entry.len()).expect("short"))
+        .collect();
+    assert_eq!(lengths.len(), 3);
     assert_eq!(
         store
             .chain_append(space, append(Some(first), records))
@@ -1322,6 +1329,10 @@ async fn chain_usage_counts_what_one_account_signed_lately(store: &SqlStore) {
         .await
         .expect("usage");
     assert_eq!((usage.by_member_hour, usage.by_member_day), (2, 3));
+    assert_eq!(
+        (usage.by_member_hour_bytes, usage.by_member_day_bytes),
+        (lengths[1] + lengths[2], lengths.iter().sum::<u64>())
+    );
     // Sam signed the first record and the third.
     let usage = store
         .chain_usage(space, sam, 1_780_003_050, 1_779_999_999)
