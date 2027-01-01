@@ -1489,6 +1489,10 @@ impl SqlStore {
         } else {
             MemberApply::Refused
         };
+        // No account has the nil id: registration refuses it, and so does a copy.
+        if account.id.0.is_nil() {
+            return Ok(Some(refused));
+        }
         // An account erased here is not made again, whoever sends it.
         if let Some(mark) = account_erased(self.writer(), account.id).await? {
             report_dropped(self.writer(), &mark).await?;
