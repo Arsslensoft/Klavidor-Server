@@ -916,8 +916,7 @@ where
         ));
     }
     let held: Vec<_> = held.into_iter().collect();
-    crate::limits::check_resealed(&api.store, &api.live, user, Owner::User(user), &held)
-        .await?;
+    crate::limits::check_resealed(&api.store, &api.live, user, Owner::User(user), &held).await?;
     let staged = rotation
         .stage(user, rotation_id, request.to_version, items)
         .await?;

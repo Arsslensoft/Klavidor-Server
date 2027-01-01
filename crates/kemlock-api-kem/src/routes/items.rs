@@ -279,8 +279,7 @@ where
     let _turns = gate_owners(&env.api.store, actor.user, owners).await?;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
-        crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &incoming)
-            .await?;
+        crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &incoming).await?;
     }
     // A batch of vault items alone is the plain batch; one that names a space or a collection
     // goes through the spaces' step, which stores vault and space items together.
