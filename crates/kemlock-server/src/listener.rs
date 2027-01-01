@@ -20,9 +20,10 @@
 //!   the streams and header size of one connection, and a graceful end after it has had no request
 //!   in flight for the header-read timeout;
 //! - for HTTP/2, where a client that keeps its flow-control window shut leaves no write pending: a
-//!   request is in flight until its answer's body has been handed over, a connection is dropped
-//!   when one of its answers has had nothing taken from it for five write timeouts (5 minutes), and
-//!   a connection that doesn't end after it was asked to is dropped that long after.
+//!   request is in flight until its answer's body has been handed over, an answer that has had
+//!   nothing taken from it for five write timeouts (5 minutes) is let go of (its file and held
+//!   bytes), and the connection is dropped only when no other request on it is making progress, or
+//!   when it doesn't end that long after it was asked to.
 //!
 //! A connection counts for as long as its socket lives, so a WebSocket, which leaves the HTTP
 //! connection when it upgrades, still counts: the permit lives in the socket.
@@ -549,9 +550,46 @@ struct Activity {
     last: Mutex<tokio::time::Instant>,
     /// Whether the connection speaks HTTP/2.
     http2: AtomicBool,
-    /// For each answer's body not yet handed over, when a piece of it was last taken.
-    bodies: Mutex<HashMap<u64, tokio::time::Instant>>,
+    /// For each answer's body not yet handed over, when a piece of it was last taken and the
+    /// slot the stall check can empty.
+    bodies: Mutex<HashMap<u64, BodyWatch>>,
     next_body: AtomicU64,
+}
+
+/// What the stall check and the body share: the unread piece, the rest of the answer, and whether
+/// the check has let go of them.
+#[derive(Debug)]
+struct Slot {
+    cancelled: AtomicBool,
+    inner: Mutex<Option<Body>>,
+    rest: Mutex<Bytes>,
+}
+
+impl Slot {
+    fn lock_inner(&self) -> MutexGuard<'_, Option<Body>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_rest(&self) -> MutexGuard<'_, Bytes> {
+        self.rest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops the file and the held bytes; the next poll of the body ends with an error.
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.lock_inner().take();
+        *self.lock_rest() = Bytes::new();
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+struct BodyWatch {
+    taken: tokio::time::Instant,
+    slot: Arc<Slot>,
 }
 
 impl Activity {
@@ -565,7 +603,7 @@ impl Activity {
         }
     }
 
-    fn bodies(&self) -> MutexGuard<'_, HashMap<u64, tokio::time::Instant>> {
+    fn bodies(&self) -> MutexGuard<'_, HashMap<u64, BodyWatch>> {
         self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -575,18 +613,51 @@ impl Activity {
             return body;
         }
         let id = self.next_body.fetch_add(1, Ordering::Relaxed);
-        self.bodies().insert(id, tokio::time::Instant::now());
+        let slot = Arc::new(Slot {
+            cancelled: AtomicBool::new(false),
+            inner: Mutex::new(Some(body)),
+            rest: Mutex::new(Bytes::new()),
+        });
+        self.bodies().insert(
+            id,
+            BodyWatch {
+                taken: tokio::time::Instant::now(),
+                slot: Arc::clone(&slot),
+            },
+        );
         Body::new(Watched {
-            inner: body,
-            rest: Bytes::new(),
+            slot,
             id,
             request: in_flight,
         })
     }
 
+    /// Lets go of each answer that has had nothing taken from it for `limit`.
+    fn cancel_stalled(&self, limit: Duration) {
+        for watch in self.bodies().values() {
+            if watch.taken.elapsed() >= limit {
+                watch.slot.cancel();
+            }
+        }
+    }
+
+    /// Whether a request is still being answered or an answer is still being taken.
+    fn making_progress(&self, limit: Duration) -> bool {
+        let bodies = self.bodies();
+        if bodies
+            .values()
+            .any(|watch| !watch.slot.cancelled() && watch.taken.elapsed() < limit)
+        {
+            return true;
+        }
+        self.in_flight.load(Ordering::Relaxed) > bodies.len()
+    }
+
     /// Whether an answer has had nothing taken from it for `limit`.
     fn stalled_for(&self, limit: Duration) -> bool {
-        self.bodies().values().any(|taken| taken.elapsed() >= limit)
+        self.bodies()
+            .values()
+            .any(|watch| watch.taken.elapsed() >= limit)
     }
 
     fn begin(&self) {
@@ -631,9 +702,7 @@ impl Drop for InFlight {
 
 /// The body of an answer on its way out: it notes when the connection takes from it.
 struct Watched {
-    inner: Body,
-    /// What is left of a piece longer than [`BODY_PIECE`].
-    rest: Bytes,
+    slot: Arc<Slot>,
     id: u64,
     request: InFlight,
 }
@@ -641,11 +710,19 @@ struct Watched {
 impl Watched {
     /// The next piece of `rest`.
     fn piece(&mut self) -> Frame<Bytes> {
-        let piece = self.rest.split_to(self.rest.len().min(BODY_PIECE));
-        if let Some(taken) = self.request.0.bodies().get_mut(&self.id) {
-            *taken = tokio::time::Instant::now();
+        let mut rest = self.slot.lock_rest();
+        let piece = rest.split_to(rest.len().min(BODY_PIECE));
+        drop(rest);
+        if let Some(watch) = self.request.0.bodies().get_mut(&self.id) {
+            watch.taken = tokio::time::Instant::now();
         }
         Frame::data(piece)
+    }
+
+    fn gone() -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Poll::Ready(Some(Err(axum::Error::new(io::Error::other(
+            "the answer was not taken in time",
+        )))))
     }
 }
 
@@ -658,25 +735,48 @@ impl HttpBody for Watched {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
-        if this.rest.is_empty() {
-            match std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+        if this.slot.cancelled() {
+            return Self::gone();
+        }
+        if this.slot.lock_rest().is_empty() {
+            let mut inner = this.slot.lock_inner();
+            let Some(body) = inner.as_mut() else {
+                return Self::gone();
+            };
+            match std::task::ready!(Pin::new(body).poll_frame(cx)) {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => this.rest = data,
+                    Ok(data) => *this.slot.lock_rest() = data,
                     Err(other) => return Poll::Ready(Some(Ok(other))),
                 },
                 end => return Poll::Ready(end),
             }
         }
+        if this.slot.cancelled() {
+            return Self::gone();
+        }
         Poll::Ready(Some(Ok(this.piece())))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.rest.is_empty() && self.inner.is_end_stream()
+        if self.slot.cancelled() {
+            return false;
+        }
+        self.slot.lock_rest().is_empty()
+            && self
+                .slot
+                .lock_inner()
+                .as_ref()
+                .is_none_or(HttpBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        let mut hint = self.inner.size_hint();
-        let held = self.rest.len() as u64;
+        let held = self.slot.lock_rest().len() as u64;
+        let mut hint = self
+            .slot
+            .lock_inner()
+            .as_ref()
+            .map(HttpBody::size_hint)
+            .unwrap_or_default();
         if let Some(upper) = hint.upper() {
             hint.set_upper(upper.saturating_add(held));
         }
@@ -800,13 +900,16 @@ async fn serve_connection(
             // leaves no write pending, and a graceful end waits for every stream.
             _ = idle_check.tick() => {
                 let http2 = activity.http2.load(Ordering::Relaxed);
-                if http2
-                    && (activity.stalled_for(timeouts.stall)
+                if http2 {
+                    activity.cancel_stalled(timeouts.stall);
+                    if (activity.stalled_for(timeouts.stall)
+                        && !activity.making_progress(timeouts.stall))
                         || (asked_to_stop
-                            && activity.idle_for(timeouts.header_read + timeouts.stall)))
-                {
-                    tracing::debug!(%peer, "closed a connection whose answers were not taken");
-                    break;
+                            && activity.idle_for(timeouts.header_read + timeouts.stall))
+                    {
+                        tracing::debug!(%peer, "closed a connection whose answers were not taken");
+                        break;
+                    }
                 }
                 if !asked_to_stop
                     && !waiting_for_first_request
@@ -848,13 +951,23 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
+        serve_router_for_test(limits, peer_router(), "127.0.0.1:0").await
+    }
+
+    async fn serve_router_for_test(
+        limits: ServeLimits,
+        router: Router,
+        bind: &str,
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind(bind).await.expect("bind");
         let address = listener.local_addr().expect("address");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            serve(listener, peer_router(), limits, async {
+            serve(listener, router, limits, async {
                 let _ = stopped.await;
             })
             .await;
@@ -1232,6 +1345,121 @@ mod tests {
         assert!(
             closed_within(&mut stream, Duration::from_secs(5)).await,
             "an answer nobody takes held the connection"
+        );
+        finish(stop, task).await;
+    }
+
+    /// Reads one HTTP/2 frame: length, type, flags, stream and payload.
+    async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> (u8, u8, u32, Vec<u8>) {
+        let mut head = [0u8; 9];
+        stream.read_exact(&mut head).await.expect("a frame");
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.expect("its payload");
+        let stream_id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+        (head[3], head[4], stream_id, payload)
+    }
+
+    async fn write_h2_frame(
+        stream: &mut tokio::net::TcpStream,
+        kind: u8,
+        flags: u8,
+        stream_id: u32,
+        payload: &[u8],
+    ) {
+        let len = payload.len() as u32;
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&len.to_be_bytes()[1..]);
+        frame.push(kind);
+        frame.push(flags);
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).await.expect("write");
+    }
+
+    fn h2_get(stream_id: u32, path: &str) -> Vec<u8> {
+        let mut block = vec![0x82, 0x86, 0x04, path.len() as u8];
+        block.extend_from_slice(path.as_bytes());
+        block.extend_from_slice(&[0x41, 4]);
+        block.extend_from_slice(b"test");
+        let mut frame = Vec::new();
+        let len = block.len() as u32;
+        frame.extend_from_slice(&len.to_be_bytes()[1..]);
+        frame.extend_from_slice(&[1, 5, 0, 0, 0, stream_id as u8]);
+        frame.extend_from_slice(&block);
+        frame
+    }
+
+    /// One stream that never takes its answer must not cut another that does.
+    #[tokio::test]
+    async fn a_stalled_http2_stream_is_let_go_while_another_moves() {
+        let router = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/stall",
+                axum::routing::get(|| async { vec![7u8; 80 * 1024] }),
+            );
+        let (address, stop, task) = serve_router_for_test(
+            ServeLimits {
+                first_request_timeout: Duration::from_millis(300),
+                write_timeout: Duration::from_millis(60),
+                ..limits()
+            },
+            router,
+            "127.0.0.1:0",
+        )
+        .await;
+        let mut stream = connect(address).await;
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        sent.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        sent.extend_from_slice(&h2_get(1, "/stall"));
+        sent.extend_from_slice(&h2_get(3, "/"));
+        stream.write_all(&sent).await.expect("write");
+
+        let stall = Duration::from_millis(60 * 5);
+        let deadline = tokio::time::Instant::now() + stall + Duration::from_millis(400);
+        let mut moving_ended = false;
+        while tokio::time::Instant::now() < deadline {
+            let read =
+                tokio::time::timeout(Duration::from_millis(200), read_h2_frame(&mut stream)).await;
+            let Ok((kind, flags, id, payload)) = read else {
+                continue;
+            };
+            match kind {
+                4 if flags & 1 == 0 => {
+                    write_h2_frame(&mut stream, 4, 1, 0, &[]).await;
+                }
+                6 if flags & 1 == 0 => {
+                    write_h2_frame(&mut stream, 6, 1, 0, &payload).await;
+                }
+                0 => {
+                    // Keep the connection window open, and stream 3's; leave stream 1 shut.
+                    if !payload.is_empty() {
+                        let inc = (payload.len() as u32).to_be_bytes();
+                        write_h2_frame(&mut stream, 8, 0, 0, &inc).await;
+                        if id == 3 {
+                            write_h2_frame(&mut stream, 8, 0, 3, &inc).await;
+                        }
+                    }
+                    if id == 3 && flags & 1 != 0 {
+                        moving_ended = true;
+                    }
+                }
+                1 if id == 3 && flags & 1 != 0 => moving_ended = true,
+                _ => {}
+            }
+            if moving_ended
+                && tokio::time::Instant::now() > deadline - Duration::from_millis(200)
+            {
+                break;
+            }
+        }
+        assert!(moving_ended, "the moving stream never finished");
+        let mut probe = [0u8; 1];
+        let still = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut probe)).await;
+        assert!(
+            still.is_err() || matches!(still, Ok(Ok(n)) if n > 0),
+            "the connection was cut while another stream was moving"
         );
         finish(stop, task).await;
     }
