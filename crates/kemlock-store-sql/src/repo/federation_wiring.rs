@@ -1223,7 +1223,7 @@ impl SqlStore {
             if settings.policy != Policy::Federated {
                 continue;
             }
-            let records = ReplicaStore::home_records(self, settings.owner, 0, u32::MAX).await?;
+            let records = VaultRepo::home_records(self, settings.owner, 0, u32::MAX).await?;
             let belongs = match settings.owner {
                 Owner::User(owner) => owner == user,
                 Owner::Space(space) => records.iter().rev().find_map(|stored| {
@@ -1994,6 +1994,27 @@ impl SqlStore {
             }
             None => false,
         };
+        // A copy that was planted with other keys takes the bundle a space here has confirmed,
+        // even at the same version: that is the copy catching up, not a roll-back.
+        if let (Owner::Space(space), Some(_)) = (vault, &existing)
+            && user.public_bundle != account.public_bundle
+            && let Some(place) = crate::tables::space_tables::members::Entity::find_by_id((
+                space.0,
+                account.id.0,
+            ))
+            .one(self.writer())
+            .await
+            .store()?
+            && let Ok(bundle) = kemlock_crypto::bundle::Bundle::from_bytes(&account.public_bundle)
+            && place.confirmed_fingerprint.as_deref() == Some(bundle.fingerprint().as_slice())
+        {
+            user.kdf = account.kdf.clone();
+            user.wrapped_root_key = account.wrapped_root_key.clone();
+            user.public_bundle = account.public_bundle.clone();
+            user.bundle_signature = account.bundle_signature.clone();
+            user.sealed_private_keys = account.sealed_private_keys.clone();
+            user.key_version = account.key_version;
+        }
         // The address. A space's record writes none: the account's own server does.
         if matches!(vault, Owner::Space(_)) || user.email.is_reserved() {
             user.email = Email::parse(&set_aside_address(user.id.0))

@@ -1663,7 +1663,7 @@ impl VaultErasure for MemoryStore {
             .collect();
         st.log.retain(|e| !ids.contains(&e.item));
         for key in &gone {
-            st.meta.remove(key);
+            st.meta.remove(&(vault, *key));
         }
         st.cursors.retain(|(_, owner), _| *owner != vault);
         st.vaults.remove(&vault);

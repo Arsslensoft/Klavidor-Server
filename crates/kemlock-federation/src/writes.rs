@@ -8,7 +8,7 @@
 use crate::change::ChangeRecord;
 use crate::error::Result;
 use crate::extra::MemberStore;
-use crate::ports::ReplicaStore;
+use crate::ports::{ReplicaStore, VaultRepo};
 use kemlock_crypto::{item_write, owner::Owner as CryptoOwner};
 use kemlock_domain::{Owner, ServerId};
 
@@ -246,7 +246,7 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
 /// The home refuses one whose number is not above both what it has already pulled from that
 /// origin and the newest number it holds from that origin in this vault: an honest origin
 /// sends its numbers in order, including those a replica relayed.
-pub async fn after_removal<S: ReplicaStore + MemberStore>(
+pub async fn after_removal<S: ReplicaStore + MemberStore + VaultRepo>(
     store: &S,
     record: &ChangeRecord,
     from: ServerId,

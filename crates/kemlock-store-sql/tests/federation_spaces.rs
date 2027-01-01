@@ -1018,8 +1018,10 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         });
         SpaceRecord::Member(row)
     };
-    let acts = |store: &SqlStore| async move { SpaceRepo::copy_acts_in(store, space, user).await };
-    let stored = |store: &SqlStore| async move {
+    async fn acts(store: &SqlStore, space: SpaceId, user: UserId) -> Result<bool, StoreError> {
+        SpaceRepo::copy_acts_in(store, space, user).await
+    }
+    async fn stored(store: &SqlStore, space: SpaceId, user: UserId) -> bool {
         SpaceRepo::load(store, space)
             .await
             .expect("load")
@@ -1027,7 +1029,7 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
             .members
             .iter()
             .any(|m| m.user == user && m.state == MemberState::Confirmed)
-    };
+    }
 
     // The copy first, then the member: other keys, no place.
     store
@@ -1038,8 +1040,8 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .apply_space_record(space, &confirmed(1))
         .await
         .expect("applied");
-    assert!(stored(&store).await, "the member row is stored");
-    assert_eq!(acts(&store).await, Ok(false));
+    assert!(stored(&store, space, user).await, "the member row is stored");
+    assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // The member first, then the copy: the same.
     let store = memory().await;
@@ -1074,20 +1076,20 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .apply_member_account(Owner::Space(space), other, &account(2, 1))
         .await
         .expect("the copy");
-    assert!(stored(&store).await);
-    assert_eq!(acts(&store).await, Ok(false));
+    assert!(stored(&store, space, user).await);
+    assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // Matching keys: the copy acts. A later version with other keys does not.
     store
         .apply_member_account(Owner::Space(space), other, &account(1, 1))
         .await
         .expect("caught up");
-    assert_eq!(acts(&store).await, Ok(true));
+    assert_eq!(acts(&store, space, user).await, Ok(true));
     store
         .apply_member_account(Owner::Space(space), other, &account(3, 2))
         .await
         .expect("replaced");
-    assert_eq!(acts(&store).await, Ok(false));
+    assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // A member without a confirmation: no place.
     let bare = member(space, user, SpaceRole::Member, MemberState::Confirmed);
@@ -1099,7 +1101,7 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .apply_member_account(Owner::Space(space), other, &account(1, 1))
         .await
         .expect("keys");
-    assert_eq!(acts(&store).await, Ok(false));
+    assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // A copy published in the space home's place still follows the server that made it:
     // naming that home as origin does not give it a place under other keys.

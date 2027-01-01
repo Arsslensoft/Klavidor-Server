@@ -348,11 +348,11 @@ impl SpaceRepo for SqlStore {
         &self,
         space: SpaceId,
     ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
-        let Some(mut confirmed) = kemlock_app::spaces::chain_confirmed(self, space).await? else {
+        let Some(confirmed) = kemlock_app::spaces::chain_confirmed(self, space).await? else {
             return Ok(None);
         };
         let mut acting = BTreeSet::new();
-        for user in confirmed.drain() {
+        for user in confirmed {
             if self.copy_acts_in_space(user, space).await? {
                 acting.insert(user);
             }

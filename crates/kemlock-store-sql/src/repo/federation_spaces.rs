@@ -422,7 +422,7 @@ impl SqlStore {
     /// left out because an id was taken. The refused records are still in `home_records`.
     pub async fn reapply_taken_space_records(&self) -> Result<(), StoreError> {
         use crate::tables::events;
-        use kemlock_federation::ports::{HomeStatus, ReplicaStore};
+        use kemlock_federation::ports::{HomeStatus, VaultRepo};
         use kemlock_federation::spaces::{KIND_COLLECTION, KIND_GROUP, KIND_KEYS};
 
         let noted = events::Entity::find()
@@ -441,7 +441,7 @@ impl SqlStore {
             if SpaceRepo::load(self, space).await?.is_none() {
                 continue;
             }
-            let records = ReplicaStore::home_records(self, Owner::Space(space), 0, u32::MAX).await?;
+            let records = VaultRepo::home_records(self, Owner::Space(space), 0, u32::MAX).await?;
             for stored in records {
                 if stored.status != HomeStatus::Applied {
                     continue;
