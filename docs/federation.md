@@ -446,8 +446,9 @@ which the formats do not do yet.
 ### Per-origin quotas
 
 A receiver counts, per origin server and per rolling hour, the records and the bytes of records it
-takes, and bounds the size of one. The defaults are 50,000 records and 1 GiB an hour per origin and
-4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
+takes, and bounds the size of one. It also counts them per sending server over all origins, at four
+times those figures, since a vault's home says which former servers exist. The defaults are 50,000
+records and 1 GiB an hour per origin and 4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
 bound is refused like any other refusal, so it is fetched again, when the hour has passed or the
 admin raised the bound, by the periodic comparison. Honest catch-up of a large vault is the case
 the defaults leave room for; the bound is what keeps one malicious replica from writing without end.

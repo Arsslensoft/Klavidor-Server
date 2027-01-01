@@ -3,8 +3,9 @@
 //!
 //! A replica in a vault's set can sign as many change records as it likes. Without a bound, one
 //! malicious replica fills the disk of every other server of the vault. The bound is counted per
-//! origin, over a fixed window of an hour, in memory: it limits a flood, and a restart gives a
-//! malicious origin one more window, which doesn't change what it can do.
+//! origin, and again per sending server over all origins ([`PEER_SHARE`] times as much: origins
+//! are cheap to make up), over a fixed window of an hour, in memory: it limits a flood, and a
+//! restart gives a malicious origin one more window, which doesn't change what it can do.
 //!
 //! A record past a bound is refused like any other refusal: left out, the rest of the page is
 //! applied, and the comparison that runs next fetches it again, when the window has passed or the
@@ -16,6 +17,8 @@ use std::sync::{Mutex, PoisonError};
 
 /// The window the rate is counted over, in seconds.
 pub const WINDOW_SECS: u64 = 3600;
+/// How many origins' worth of records one sending server may bring in a window, all together.
+pub const PEER_SHARE: u64 = 4;
 /// The most origins the meter remembers; one with the oldest window is forgotten past it.
 const MAX_ORIGINS: usize = 4096;
 
@@ -63,6 +66,8 @@ struct Window {
 #[derive(Debug, Default)]
 pub struct Meter {
     windows: Mutex<HashMap<(ServerId, ServerId), Window>>,
+    /// The same, for each sending server over every origin.
+    peers: Mutex<HashMap<ServerId, Window>>,
 }
 
 impl Meter {
@@ -90,27 +95,41 @@ impl Meter {
                 windows.remove(&oldest);
             }
         }
-        let window = windows.entry(key).or_insert(Window {
-            start: now,
-            records: 0,
-            bytes: 0,
-        });
-        if now >= window.start.saturating_add(WINDOW_SECS) {
-            *window = Window {
-                start: now,
-                records: 0,
-                bytes: 0,
-            };
-        }
+        let window = current(&mut windows, key, now);
+        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let total = current(&mut peers, peer, now);
         if window.records >= quota.records_per_window
             || window.bytes.saturating_add(bytes) > quota.bytes_per_window
+            || total.records >= quota.records_per_window.saturating_mul(PEER_SHARE)
+            || total.bytes.saturating_add(bytes)
+                > quota.bytes_per_window.saturating_mul(PEER_SHARE)
         {
             return Admission::OverRate;
         }
-        window.records += 1;
-        window.bytes += bytes;
+        for counted in [window, total] {
+            counted.records += 1;
+            counted.bytes += bytes;
+        }
         Admission::Admitted
     }
+}
+
+/// The window `key` is counted in at `now`, started afresh when the last one passed.
+fn current<K: std::hash::Hash + Eq>(
+    windows: &mut HashMap<K, Window>,
+    key: K,
+    now: u64,
+) -> &mut Window {
+    let fresh = Window {
+        start: now,
+        records: 0,
+        bytes: 0,
+    };
+    let window = windows.entry(key).or_insert(fresh);
+    if now >= window.start.saturating_add(WINDOW_SECS) {
+        *window = fresh;
+    }
+    window
 }
 
 /// What a peer may ask this server to read or scan, over a window of an hour, in memory: a request
@@ -292,6 +311,26 @@ mod tests {
         );
         assert_eq!(
             meter.admit(&small(), quiet, origin, 10, 5),
+            Admission::Admitted
+        );
+    }
+
+    #[test]
+    fn one_peer_has_a_bound_however_many_origins_it_names() {
+        let meter = Meter::default();
+        for _ in 0..PEER_SHARE * 3 {
+            assert_eq!(
+                meter.admit(&small(), P, ServerId::random(), 1, 5),
+                Admission::Admitted
+            );
+        }
+        assert_eq!(
+            meter.admit(&small(), P, ServerId::random(), 1, 5),
+            Admission::OverRate
+        );
+        let other = ServerId::random();
+        assert_eq!(
+            meter.admit(&small(), other, ServerId::random(), 1, 5),
             Admission::Admitted
         );
     }
