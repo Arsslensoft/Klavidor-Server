@@ -7,7 +7,7 @@ use fakes::*;
 use kemlock_app::devices::{
     Answer, ApprovalRepo, ApprovalRequestInput, NOTICES_PER_HOUR, Poll, phrase_for,
 };
-use kemlock_app::ports::{Clock, TokenSigner, UserRepo};
+use kemlock_app::ports::{Clock, DeviceRepo, TokenSigner, UserRepo};
 use kemlock_app::{Actor, AppError, DeviceInfo, SignedIn};
 use kemlock_domain::unlock::{
     ApprovalState, HARD_HOURLY_REQUEST_LIMIT, HOURLY_REQUEST_LIMIT, KX1_PUBLIC_KEY_LEN,
@@ -926,4 +926,48 @@ async fn an_approval_is_refused_when_the_session_ended_before_it_was_saved() {
             .state,
         ApprovalState::Pending
     );
+}
+
+#[tokio::test]
+async fn the_sealed_key_is_not_handed_out_once_the_approving_session_has_ended() {
+    let (world, user, open) = account().await;
+    let notices = FakeNotices::default();
+    let requested = request_approval(&world, &notices)
+        .execute(input(EMAIL, public_key(7)))
+        .await
+        .expect("accepted");
+    answer_approval(&world)
+        .execute(
+            &open,
+            world.env.now(),
+            world.store.stamp_of(open.user),
+            requested.id,
+            Answer::Approve {
+                sealed_key: sealed_box(),
+            },
+        )
+        .await
+        .expect("approves");
+    let poll = || async {
+        poll_approval(&world)
+            .execute(requested.id, NEW_JKT)
+            .await
+            .expect("polls")
+    };
+    assert!(matches!(poll().await, Poll::Approved { .. }));
+
+    // "Sign out my other devices" with a new password moves the stamp.
+    let before = world.store.user(user).expect("the account");
+    let mut moved = before.clone();
+    moved.security_stamp = uuid::Uuid::from_u128(1);
+    world.store.put_user(moved);
+    assert_eq!(poll().await, Poll::Expired);
+
+    // So does signing the approving device out.
+    world.store.put_user(before);
+    assert!(matches!(poll().await, Poll::Approved { .. }));
+    DeviceRepo::remove(&world.store, open.device)
+        .await
+        .expect("signed out");
+    assert_eq!(poll().await, Poll::Expired);
 }

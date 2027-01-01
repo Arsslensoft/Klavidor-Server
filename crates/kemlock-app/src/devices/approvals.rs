@@ -9,7 +9,7 @@ use super::ports::{ApprovalRepo, DeviceNotices, NewDeviceNotice};
 use crate::authenticate::Actor;
 use crate::error::AppError;
 use crate::platform::{Hasher, Platform};
-use crate::ports::{Event, EventLog, UserRepo};
+use crate::ports::{DeviceRepo, Event, EventLog, UserRepo};
 use crate::session::DeviceInfo;
 use kemlock_domain::unlock::{
     ApprovalError, ApprovalId, ApprovalState, AuthRequest, HARD_HOURLY_REQUEST_LIMIT,
@@ -486,12 +486,14 @@ pub enum Poll {
 
 /// The new device polls for the answer.
 #[derive(Debug)]
-pub struct PollApproval<A, E> {
+pub struct PollApproval<A, U, D, E> {
     pub approvals: A,
+    pub users: U,
+    pub devices: D,
     pub env: E,
 }
 
-impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
+impl<A: ApprovalRepo, U: UserRepo, D: DeviceRepo, E: Platform> PollApproval<A, U, D, E> {
     /// `jkt` is the thumbprint of the DPoP key that signed the poll: only the key that made the
     /// request can read its answer.
     pub async fn execute(&self, id: ApprovalId, jkt: &str) -> Result<Poll, AppError> {
@@ -512,6 +514,8 @@ impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
             ApprovalState::Pending if request.is_expired(now) => Poll::Expired,
             ApprovalState::Pending => Poll::Pending,
             ApprovalState::Approved if request.is_expired(now) => Poll::Expired,
+            // The sealed key goes out only while the session that approved it stands.
+            ApprovalState::Approved if !self.approver_stands(&request).await? => Poll::Expired,
             ApprovalState::Approved => match request.sealed_key {
                 Some(sealed_key) => Poll::Approved {
                     sealed_key,
@@ -522,6 +526,25 @@ impl<A: ApprovalRepo, E: Platform> PollApproval<A, E> {
             ApprovalState::Denied => Poll::Denied,
             ApprovalState::Consumed => Poll::Used,
         })
+    }
+
+    /// Whether the session that approved the request is still the account's: no "sign out my
+    /// other devices" since, and the approving device still signed in.
+    async fn approver_stands(&self, request: &AuthRequest) -> Result<bool, AppError> {
+        let Some(user) = self.users.by_id(request.user).await? else {
+            return Ok(false);
+        };
+        let Some(approver) = request.approver_device else {
+            return Ok(false);
+        };
+        if request.approver_stamp != Some(user.security_stamp) {
+            return Ok(false);
+        }
+        Ok(self
+            .devices
+            .get(approver)
+            .await?
+            .is_some_and(|device| device.user == user.id && device.dpop_jkt.is_some()))
     }
 }
 

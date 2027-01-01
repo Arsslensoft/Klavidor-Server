@@ -311,9 +311,11 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         }
     }
 
-    fn poll_approval(&self) -> PollApproval<S, P> {
+    fn poll_approval(&self) -> PollApproval<S, S, S, P> {
         PollApproval {
             approvals: self.store.clone(),
+            users: self.store.clone(),
+            devices: self.store.clone(),
             env: self.crypto.clone(),
         }
     }

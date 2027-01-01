@@ -541,9 +541,13 @@ pub(crate) fn answer_approval(
     }
 }
 
-pub(crate) fn poll_approval(world: &World) -> PollApproval<FakeStore, FakeEnv> {
+pub(crate) fn poll_approval(
+    world: &World,
+) -> PollApproval<FakeStore, FakeStore, FakeStore, FakeEnv> {
     PollApproval {
         approvals: world.store.clone(),
+        users: world.store.clone(),
+        devices: world.store.clone(),
         env: world.env.clone(),
     }
 }
