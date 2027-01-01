@@ -195,12 +195,18 @@ async fn a_file_becomes_ready_once(store: &SqlStore) {
     let owner = owner(store).await;
     let send = file_send(owner, false);
     SendRepo::add_send(store, &send).await.expect("stored");
+    let blob = send.file.expect("a file").blob;
+    // Bytes stored under another name don't open the Send.
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, send.id).await,
+        SendRepo::mark_send_file_ready(store, send.id, BlobId::random()).await,
+        Ok(false)
+    );
+    assert_eq!(
+        SendRepo::mark_send_file_ready(store, send.id, blob).await,
         Ok(true)
     );
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, send.id).await,
+        SendRepo::mark_send_file_ready(store, send.id, blob).await,
         Ok(false)
     );
     let stored = SendRepo::send_by_id(store, send.id)
@@ -213,11 +219,11 @@ async fn a_file_becomes_ready_once(store: &SqlStore) {
     let text = note(owner);
     SendRepo::add_send(store, &text).await.expect("stored");
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, text.id).await,
+        SendRepo::mark_send_file_ready(store, text.id, BlobId::random()).await,
         Ok(false)
     );
     assert_eq!(
-        SendRepo::mark_send_file_ready(store, SendId::random()).await,
+        SendRepo::mark_send_file_ready(store, SendId::random(), BlobId::random()).await,
         Ok(false)
     );
 }

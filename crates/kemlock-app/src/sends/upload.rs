@@ -80,8 +80,15 @@ impl<S: SendRepo, B: BlobStore, V: EventLog, C: Clock> UploadSendFile<S, B, V, C
             return Err(SendsError::LengthMismatch);
         }
         // The body may have taken long: a ready file's bytes are not written over, and a deleted
-        // Send gets none.
-        match self.sends.send_by_id(id).await?.and_then(|now| now.file) {
+        // Send gets none, nor does one made since under the same id, which has a file of its own.
+        match self
+            .sends
+            .send_by_id(id)
+            .await?
+            .filter(|now| now.owner == actor.user)
+            .and_then(|now| now.file)
+            .filter(|now| now.blob == file.blob)
+        {
             Some(now) if !now.ready => {}
             Some(_) => {
                 upload.abort().await;
@@ -94,9 +101,16 @@ impl<S: SendRepo, B: BlobStore, V: EventLog, C: Clock> UploadSendFile<S, B, V, C
         }
         upload.finish().await?;
 
-        if !self.sends.mark_send_file_ready(id).await? {
-            // Deleted while the bytes were being stored: no row names them, so they go.
-            if self.sends.send_by_id(id).await?.is_none() {
+        if !self.sends.mark_send_file_ready(id, file.blob).await? {
+            // Deleted while the bytes were being stored: no row names them, so they go, also
+            // when another Send has the id by now.
+            let named = self
+                .sends
+                .send_by_id(id)
+                .await?
+                .and_then(|now| now.file)
+                .is_some_and(|now| now.blob == file.blob);
+            if !named {
                 if let Err(e) = self.blobs.delete(file.blob).await {
                     tracing::warn!(error = %e, "couldn't delete the file of a deleted Send");
                 }

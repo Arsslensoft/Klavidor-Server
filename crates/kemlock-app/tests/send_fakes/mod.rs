@@ -159,10 +159,10 @@ impl SendRepo for FakeSends {
         Ok(())
     }
 
-    async fn mark_send_file_ready(&self, id: SendId) -> Result<bool, StoreError> {
+    async fn mark_send_file_ready(&self, id: SendId, blob: BlobId) -> Result<bool, StoreError> {
         let mut rows = self.lock();
         match rows.get_mut(&id).and_then(|s| s.file.as_mut()) {
-            Some(file) if !file.ready => {
+            Some(file) if !file.ready && file.blob == blob => {
                 file.ready = true;
                 Ok(true)
             }

@@ -19,8 +19,10 @@ use kemlock_app::sends::{
     SendsConfig, SendsError, UpdateSend, UpdateSendInput, UploadSendFile, access_id,
     parse_access_id,
 };
+use kemlock_domain::BlobId;
 use kemlock_domain::sends::{
-    NewSend, SendFileFormat, SendFormat, SendId, SendKind, SendLimits, SendOptions, SendRecord,
+    NewSend, SendFile, SendFileFormat, SendFormat, SendId, SendKind, SendLimits, SendOptions,
+    SendRecord,
 };
 use send_fakes::{FakeSendBlobs, FakeSends, FixedRules};
 use time::Duration;
@@ -1279,4 +1281,64 @@ async fn a_send_deleted_while_its_bytes_are_stored_keeps_none_of_them() {
         .await;
     assert_eq!(refused.err(), Some(SendsError::NotFound));
     assert_eq!(sends.blobs.count(), 0);
+}
+
+#[tokio::test]
+async fn bytes_of_a_send_made_again_with_its_id_meanwhile_are_not_kept() {
+    let sends = Sends::new();
+    let me = sends.user("me@example.org").await;
+    let bytes = kma1_bytes(100);
+    let format = SendFileFormat::Kma1;
+    for while_stored in [false, true] {
+        let send = sends
+            .make(&me, sends.file(bytes.len() as u64, format))
+            .await;
+        // The Send is replaced by a smaller one with the same id, which has a file of its own.
+        let mut again = send.clone();
+        again.file = again.file.map(|file| SendFile {
+            blob: BlobId::random(),
+            size: 10,
+            ..file
+        });
+        let (rows, replacement) = (sends.sends.clone(), again.clone());
+        let replace = move || rows.insert(replacement);
+        let mut body = VecBody::new(&bytes, 10);
+        let refused = if while_stored {
+            sends.blobs.after_finish(replace);
+            sends
+                .upload()
+                .execute(&me, send.id, bytes.len() as u64, &mut body)
+                .await
+        } else {
+            let mut body = RunAtTheEnd {
+                body,
+                run: Some(Box::new(replace)),
+            };
+            sends
+                .upload()
+                .execute(&me, send.id, bytes.len() as u64, &mut body)
+                .await
+        };
+        assert_eq!(refused.err(), Some(SendsError::NotFound));
+        assert_eq!(sends.blobs.count(), 0, "while stored: {while_stored}");
+        assert_eq!(sends.sends.get(send.id), Some(again), "still waiting");
+    }
+}
+
+/// A body that runs something as its last byte has arrived.
+struct RunAtTheEnd {
+    body: VecBody,
+    run: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl BodySource for RunAtTheEnd {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+        let chunk = self.body.next_chunk().await?;
+        if chunk.is_none()
+            && let Some(run) = self.run.take()
+        {
+            run();
+        }
+        Ok(chunk)
+    }
 }

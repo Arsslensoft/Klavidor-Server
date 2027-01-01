@@ -8,7 +8,7 @@ use crate::tables::sends::{self, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
 use kemlock_app::sends::SendRepo;
-use kemlock_domain::UserId;
+use kemlock_domain::{BlobId, UserId};
 use kemlock_domain::sends::{SendId, SendRecord};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
@@ -242,7 +242,7 @@ impl SendRepo for SqlStore {
 
     /// One conditional update: of two uploads of one file finishing together, exactly one sees a
     /// row change.
-    async fn mark_send_file_ready(&self, id: SendId) -> Result<bool, StoreError> {
+    async fn mark_send_file_ready(&self, id: SendId, blob: BlobId) -> Result<bool, StoreError> {
         let row = sends::ActiveModel {
             file_ready: Set(true),
             ..untouched()
@@ -250,7 +250,7 @@ impl SendRepo for SqlStore {
         let result = sends::Entity::update_many()
             .set(row)
             .filter(sends::Column::Id.eq(id.0))
-            .filter(sends::Column::FileBlobId.is_not_null())
+            .filter(sends::Column::FileBlobId.eq(blob.to_uuid()))
             .filter(sends::Column::FileReady.eq(false))
             .exec(self.writer())
             .await

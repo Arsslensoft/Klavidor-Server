@@ -4,7 +4,7 @@
 
 use crate::ports::StoreError;
 use crate::quota::{QuotaRefusal, check};
-use kemlock_domain::UserId;
+use kemlock_domain::{BlobId, UserId};
 use kemlock_domain::sends::{SendId, SendRecord};
 use std::future::Future;
 use time::OffsetDateTime;
@@ -136,11 +136,13 @@ pub trait SendRepo: Send + Sync {
         key_version: Option<u32>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Marks a file Send's bytes as arrived. `false` when the Send is gone or was ready already,
-    /// which is how two uploads of one file are told apart.
+    /// Marks a file Send's bytes, stored as `blob`, as arrived. `false` when the Send is gone,
+    /// was ready already (which is how two uploads of one file are told apart) or has another
+    /// file.
     fn mark_send_file_ready(
         &self,
         id: SendId,
+        blob: BlobId,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Counts one view, in one conditional statement, so two openers racing for the last view
