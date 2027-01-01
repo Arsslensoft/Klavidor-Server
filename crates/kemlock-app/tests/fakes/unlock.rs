@@ -17,6 +17,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_app::sso::RequireSso;
 use kemlock_domain::unlock::{
     ApprovalId, ApprovalState, AuthRequest, DeviceKeyCopy, EmergencyGrant, EmergencyState, GrantId,
+    request_to_drop,
 };
 use kemlock_domain::{DeviceId, Email, UserId};
 use std::collections::HashMap;
@@ -118,16 +119,20 @@ impl ApprovalRepo for FakeStore {
         max_recent: usize,
     ) -> Result<bool, StoreError> {
         let mut g = self.unlock.lock();
-        let recent = g
+        let held: Vec<AuthRequest> = g
             .requests
             .values()
             .filter(|r| r.user == request.user && r.created_at > since)
-            .count();
-        if recent >= max_recent {
-            return Ok(false);
-        }
+            .cloned()
+            .collect();
         if g.requests.contains_key(&request.id) {
             return Err(StoreError::Duplicate);
+        }
+        if held.len() >= max_recent {
+            let Some(dropped) = request_to_drop(&held, request.created_at) else {
+                return Ok(false);
+            };
+            g.requests.remove(&dropped);
         }
         g.requests.insert(request.id, request.clone());
         Ok(true)

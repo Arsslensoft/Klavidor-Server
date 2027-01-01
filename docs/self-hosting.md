@@ -367,8 +367,10 @@ request among the changes of one second gets one `approval` push and no `sync` b
 console's Push card shows where each stands.
 
 Only the first three sign-in requests an account gets in an hour ring a locked phone and send a
-mail, and any from an address the account approved within that hour. Later ones ring nothing, so that
-someone who knows an email can't keep that phone ringing. They show as soon as Klavidor is opened. On
+mail, and a few from an address the account approved within that hour. Later ones ring nothing, so
+that someone who knows an email can't keep that phone ringing. They show as soon as Klavidor is
+opened. An account keeps at most 100 requests an hour: past that the oldest ones, from the address
+that asked most, are removed to make room, so a flood can't keep a new request out. On
 Android a request that comes while the notification of another still stands makes no new sound.
 
 **iPhone (Apple push), `KEMLOCK_APNS_*`.** Make a key for the Apple Push Notification service in

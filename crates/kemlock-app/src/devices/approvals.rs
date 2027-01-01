@@ -141,14 +141,14 @@ pub struct RequestApproval<U, A, N, E> {
 impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApproval<U, A, N, E> {
     /// Stores the request and tells the account's owner. The answer for an email with no account
     /// looks the same as for one with an account, so this can't be used to find accounts; the
-    /// request just never appears anywhere. An address takes 3 requests an hour for an account and
-    /// all addresses together 30, and the owner is told (by mail, and by a ring on a locked phone)
-    /// about the first 3 of them and any from an address approved within the hour: past a limit
-    /// the answer is still the same one, so no limit shows anything about the account. A request
-    /// from an address that has asked before and been answered is not held back by the
-    /// all-addresses limit, and the first one that is held back mails the owner once to say
-    /// approvals are being throttled. (A route may answer a source that asks too often with a
-    /// 429, but it must do so for any email alike.)
+    /// request just never appears anywhere. An account takes 30 requests an hour, and the owner is
+    /// told (by mail, and by a ring on a locked phone) about the first 3 of them and any from an
+    /// address approved within the hour (a few of those, as others may share it): past a limit
+    /// the answer is still the same one, so no limit shows anything about the account. A request from an address that has asked before and
+    /// been answered is not held back by that limit, and the first one that is held back mails the
+    /// owner once to say approvals are being throttled. A request is never refused for what others
+    /// asked: a full hour drops an earlier one. (A route may answer a source that asks too often
+    /// with a 429, but it must do so for any email alike.)
     ///
     /// [`prepare`](Self::prepare) followed by [`complete`](Self::complete). A route answers
     /// between the two, so that the time an answer takes says nothing about the account either.
@@ -208,19 +208,18 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             .requests_since(user.id, now - Duration::hours(1))
             .await?;
         let source = truncate_ip(input.ip);
-        // One address takes only a few an hour for one account, so a few addresses can't use up
-        // the account's whole hour. A refusal would tell anyone who asks which emails have
-        // accounts: the request is dropped, as for an email with no account.
-        let from_source = recent.iter().filter(|r| r.ip == source).count();
-        if from_source >= SOURCE_HOURLY_REQUEST_LIMIT {
-            return Ok(false);
-        }
-        // All addresses together take only so many "normal" ones too. An address one of whose
+        // No address has a limit of its own here: one is shared by many (an office, a carrier), and
+        // dropping what is past it would let any of them keep the owner's requests out.
+        let (answered, unanswered): (Vec<_>, Vec<_>) =
+            recent.iter().filter(|r| r.ip == source).partition(|r| {
+                matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
+            });
+        // All addresses together take only so many "normal" ones. An address one of whose
         // requests was answered in the last hour is the owner's own: its request is not held back.
-        let known = recent.iter().any(|r| {
-            r.ip == source && matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
-        });
+        let known = !answered.is_empty();
         let held_back = recent.len() >= HOURLY_REQUEST_LIMIT && !known;
+        // Others can share that address too, so what it rings past the first few is bounded.
+        let rings_anyway = known && unanswered.len() < SOURCE_HOURLY_REQUEST_LIMIT;
 
         let device_name = Device::clean_name(&input.device.name);
         let request = AuthRequest {
@@ -246,20 +245,20 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
             expires_at: answer.expires_at,
         };
         // The count and the insert are one step, so racing requests can't pass the limit
-        // together. The owner's own address is not held to the hard limit.
-        let max_recent = if known {
-            usize::MAX
-        } else {
-            HARD_HOURLY_REQUEST_LIMIT
-        };
+        // together. Past the hard limit an earlier request makes room: dropping the new one would
+        // let anyone who knows the email keep the owner's out.
         let stored = self
             .approvals
-            .insert_request_within(&request, now - Duration::hours(1), max_recent)
+            .insert_request_within(
+                &request,
+                now - Duration::hours(1),
+                HARD_HOURLY_REQUEST_LIMIT,
+            )
             .await?;
         if !stored {
-            // Past the hard limit nothing was stored, so there is nothing to list: answered like
-            // a dropped request, not as held back, so the client doesn't say it is shown on the
-            // account's open devices. Nobody is mailed either.
+            // Nothing could make room, so there is nothing to list: answered like a dropped
+            // request, not as held back, so the client doesn't say it is shown on the account's
+            // open devices. Nobody is mailed either.
             return Ok(false);
         }
         let shown_name = mail_name(&device_name, &answer.phrase);
@@ -285,9 +284,9 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
         // The person is waiting at the new device: the account's others show the request now, not
         // at their next sync. One held back is found then. Only the first few requests of an hour
         // are mailed and ring a locked phone, or anyone who knows the email could keep it ringing:
-        // the rest are still shown on the account's open devices. The owner's own address always
-        // rings: what strangers asked for doesn't silence it.
-        if recent.len() >= NOTICES_PER_HOUR && !known {
+        // the rest are still shown on the account's open devices. The owner's own address rings:
+        // what strangers elsewhere asked for doesn't silence it.
+        if recent.len() >= NOTICES_PER_HOUR && !rings_anyway {
             self.notices.nudge_quietly(user.id);
         } else {
             self.notices.nudge_approval(user.id, answer.expires_at);

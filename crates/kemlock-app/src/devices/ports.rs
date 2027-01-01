@@ -26,9 +26,11 @@ pub trait ApprovalRepo: Send + Sync {
         request: &AuthRequest,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Stores a new request only when the account has fewer than `max_recent` requests made after
-    /// `since`, the count and the insert in one transaction, so racing requests can't pass the
-    /// limit together. Says whether it was stored.
+    /// Stores a new request. When the account has `max_recent` or more made after `since`, one of
+    /// them is removed to make room
+    /// ([`request_to_drop`](kemlock_domain::unlock::request_to_drop)), all in one transaction, so
+    /// racing requests can't pass the limit together. `false` when none may go, and nothing is
+    /// written.
     fn insert_request_within(
         &self,
         request: &AuthRequest,

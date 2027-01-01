@@ -8,7 +8,7 @@ use crate::tables::auth_requests::{self, state_str};
 use kemlock_app::devices::{ApprovalRepo, RecentRequest};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::UserId;
-use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest};
+use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest, request_to_drop};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::{
     ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
@@ -32,15 +32,26 @@ impl ApprovalRepo for SqlStore {
         max_recent: usize,
     ) -> Result<bool, StoreError> {
         let txn = begin_locked(self, request.user).await?;
-        let recent = auth_requests::Entity::find()
+        let of_the_hour = auth_requests::Entity::find()
             .filter(auth_requests::Column::UserId.eq(request.user.0))
-            .filter(auth_requests::Column::CreatedAt.gt(utc(since)))
-            .count(&txn)
-            .await
-            .store()?;
+            .filter(auth_requests::Column::CreatedAt.gt(utc(since)));
+        let recent = of_the_hour.clone().count(&txn).await.store()?;
         if usize::try_from(recent).unwrap_or(usize::MAX) >= max_recent {
-            txn.rollback().await.store()?;
-            return Ok(false);
+            let held = of_the_hour
+                .all(&txn)
+                .await
+                .store()?
+                .into_iter()
+                .map(auth_requests::Model::into_domain)
+                .collect::<Result<Vec<_>, _>>()?;
+            let Some(dropped) = request_to_drop(&held, request.created_at) else {
+                txn.rollback().await.store()?;
+                return Ok(false);
+            };
+            auth_requests::Entity::delete_by_id(dropped.0)
+                .exec(&txn)
+                .await
+                .store()?;
         }
         auth_requests::Entity::insert(auth_requests::active(request))
             .exec(&txn)

@@ -52,7 +52,7 @@ mod phrase;
 pub use approval::{
     ApprovalError, ApprovalId, ApprovalState, AuthRequest, HARD_HOURLY_REQUEST_LIMIT,
     HOURLY_REQUEST_LIMIT, KX1_PUBLIC_KEY_LEN, REQUEST_TTL, SEALED_BOX_OVERHEAD,
-    SOURCE_HOURLY_REQUEST_LIMIT, sealed_key_len_ok, truncate_ip,
+    SOURCE_HOURLY_REQUEST_LIMIT, request_to_drop, sealed_key_len_ok, truncate_ip,
 };
 pub use emergency::{
     EmergencyError, EmergencyGrant, EmergencyKind, EmergencyState, GrantId, MAX_GRANTS_PER_GRANTOR,
