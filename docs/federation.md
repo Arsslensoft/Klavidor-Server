@@ -439,9 +439,10 @@ one. Otherwise both are kept, so an old version signed again as a new change can
 that is as far along as it. A device's merge is written at the head's revision plus one, above
 every sibling it read where the vault ranks by revision. Across a replacement of the vault key the
 keys decide instead: a version the current keys open replaces the ones they don't, whatever the
-revisions. What stays possible is a version of a higher revision than an unmerged edit, sent again
-with that edit in its lineage: ruling it out needs the writer to sign what a version replaces,
-which the formats do not do yet.
+revisions. A record whose signed content is already known here under another change id replaces
+nothing by its lineage, so sending a held version again with a made-up lineage drops no edit.
+What a writer signs still does not cover the versions it replaces, so a later format in which
+the writer signs that lineage would close what remains.
 
 ### Per-origin quotas
 
@@ -767,21 +768,30 @@ upload). A larger file gets its row only, and its bytes are fetched from a peer 
 is downloaded. A peer serves a blob only of a vault it may read, and the file's owner must be that
 vault. A fetch at first use runs to its end even when the download that asked for it is dropped,
 is held to this server's limit on a file and to its free-space floor, takes at most 4 GiB an hour
-from one peer (counted apart from what copying takes), and a file that no peer could give is not
-asked for again for five minutes. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
-another row (an attachment, or a Send's file) already holds, and never deletes a file another row
+from one peer and 1 GiB of that for one vault owner (counted apart from what copying takes), and
+stops when a deadline that grows with the file has passed, so the next peer can be tried. One
+transfer runs for each file; every download of it waits for that transfer. A file is not asked
+for again for five minutes only when a peer answered that it does not have it or sent a bad one.
+Bytes that did not come are given back to the hour's share. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
+another row (an attachment, or a Send's file) already holds, unless the home lists that file
+under its true id and the row that holds it came from another replica. It never deletes a file another row
 holds when an erasure or an unpairing removes the rows of a vault.
 
 What a peer lists is held to the limits an upload is held to, whichever server is the home. No row is
 added for a file larger than this server takes, for one that would pass the owner's attachment
 limit or storage limit (`KEMLOCK_USER_STORAGE_LIMIT_MIB`) here, or past 1,000 files on an item or
-100,000 in a vault; and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
+100,000 in a vault (a replica's listing takes at most 100 files on an item); and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
 at a later visit, or when it is first opened). While this server's disk is under
 `KEMLOCK_STORAGE_FREE_FLOOR_MIB`, no items or files are copied from its peers; copying goes on from
 where it stopped once there is room. Give the servers of a vault the same file, attachment and
 storage limits: a replica with a smaller one lacks the files above it.
 
-Home records are bounded too. One signer's records of a vault add up to at most 256 MiB, records of
+Home records are bounded too. One signer's records of a vault add up to at most what the space
+limits allow: the chain's 64 MiB of signed records, the boxes of one full key change of the
+largest space, and the member, collection and group records beside them. A record that replaces
+an older one of the same subject is counted net of what it replaces, and a removal is always
+taken. When a new record does not fit, later ones wait, the admin is told, and the vault's items
+and files still sync. Records of
 kinds a server doesn't know to 16 MiB per vault (a later one of those is dropped and counted), and
 at most 512 MiB of records an hour are taken from one peer; the rest waits for the next visit. Under
 the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
@@ -791,11 +801,14 @@ Nothing signs a listing: an entry's id, size and file are the word of the server
 an entry of size 0 is no file and is left out; where this server fetches the file at once, the row
 is added only when the file has arrived, and one file that doesn't arrive (the peer doesn't hold
 it, or what it sends can't be stored) is left for the next listing without holding back the ones
-after it; a row made from a replica's listing is replaced by the home's when the two differ; and a
-file deleted here is not taken up again when a peer still lists it. The deletion itself is not sent
+after it; a row made from a replica's listing is replaced by the home's when the two differ, and
+only after the home's file is here; on a server that is not the home, rows a replica listed give
+way when the home's entry needs the room; and a file deleted here is not taken up again when a
+peer still lists it. An upload here is recorded as local. The deletion itself is not sent
 to the other servers, and no digest of a file travels with it, so a server keeps whatever file of
 the right size reached it first. Before a server is asked to delete its copy ("Unpairing"), a file
-that came from a peer is compared with that server's byte for byte, and a difference keeps both.
+that came from a peer, or whose source is unknown, is compared with that server's byte for byte,
+and a difference keeps both.
 
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the
@@ -861,8 +874,8 @@ it has seen. After a server has pulled a vault's items from a peer it sends `Man
 1: vault, 2: the version vector the peer held when it answered, 3: signer user id, 4: manifest bytes,
 5: signature}`, the last three empty when its counter is not higher. The receiver keeps it only when
 it has pulled everything in that vector, every item the manifest lists is held at that revision or
-later (a pull passes what it refuses; an item the receiver can't take at all, because it holds the id
-for something else, is not waited for, and clients there see that it is not served), the signer may
+later (a pull passes what it refuses; an item the receiver can't take at all, because the store
+holds the id for something else, is not waited for, and clients there see that it is not served), the signer may
 write it as the write route asks (for a space,
 a confirmed member with edit on a collection while no key replacement waits), the signature verifies
 under that account's published bundle, the manifest is this vault's, and the counter is above the
@@ -1395,7 +1408,9 @@ has not taken (by the home's own pulls, which is why the home pulls again before
 a restart), or a Send that was made there. A Send made on a replica is never taken: it goes when its
 owner deletes it there. Both consoles say which of the two holds the copy up. A version whose queue
 was cancelled ("Waiting to be sent") is never sent, so the server keeps the copy while it has one
-the home lacks, until the queue is resumed.
+the home lacks, until the queue is resumed. Taking one vault off one server has no `anyway`
+override: if something only that server holds cannot be brought, the copy stays and the console
+says it is unsynced. Unpairing a whole server can still go ahead with `anyway`.
 
 The server acts only for the vault's home as it holds it, and only for its current epoch or a later
 one. It drops the offer of that peer, so an offer not yet accepted can't be accepted any more, and
