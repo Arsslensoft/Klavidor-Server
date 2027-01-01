@@ -142,6 +142,14 @@ async fn the_change_log_of_an_item_is_bounded(store: &SqlStore) {
         .expect("this store counts");
     // Twice what a lineage names.
     assert_eq!(used.history_bytes, 128 * CHANGE_ROW_BYTES);
+
+    // A tombstone's entries do not count: deleting is how an account makes room.
+    put(store, tombstone(id, owner, Some(140), 141, MADE_AT)).await;
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    assert_eq!(used.history_bytes, 0);
 }
 
 async fn conflicts(store: &SqlStore) {

@@ -5,7 +5,9 @@ use crate::problem::Problem;
 use axum::http::StatusCode;
 use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, StorageLimits, StorageUse};
+use kemlock_app::quota::{
+    CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, LOG_KEPT, StorageLimits, StorageUse,
+};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
@@ -381,7 +383,9 @@ pub(crate) async fn check_items<S: ItemStore>(
         let bytes = sealed.saturating_add(signature_length(write));
         // Every write over a row stays in the change log; the first deletion of a live item is
         // not held to it, so that deleting always works.
-        if old.is_some_and(|old| write.sealed.is_some() || old.tombstone) {
+        if old.is_some_and(|old| {
+            (write.sealed.is_some() || old.tombstone) && old.revision < LOG_KEPT
+        }) {
             added.history = added.history.saturating_add(CHANGE_ROW_BYTES);
         }
         if write.sealed.is_some() {
@@ -406,11 +410,14 @@ pub(crate) async fn check_items<S: ItemStore>(
             }
             Some(old) => {
                 added.grown = added.grown.saturating_add(bytes.saturating_sub(old.bytes()));
-                added.low = added.low.saturating_add(
-                    bytes
-                        .saturating_sub(old.bytes())
-                        .saturating_add(CHANGE_ROW_BYTES),
-                );
+                let log = if old.revision < LOG_KEPT {
+                    CHANGE_ROW_BYTES
+                } else {
+                    0
+                };
+                added.low = added
+                    .low
+                    .saturating_add(bytes.saturating_sub(old.bytes()).saturating_add(log));
                 // A signature doesn't count here: its length is fixed, and an item written
                 // unsigned may get its first on a full disk.
                 added.stretched |= sealed > old.sealed.saturating_add(GROWTH_SLACK);

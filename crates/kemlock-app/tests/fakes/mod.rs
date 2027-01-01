@@ -1257,8 +1257,8 @@ impl ItemStore for FakeStore {
         &self,
         owner: Owner,
     ) -> Result<Option<kemlock_app::quota::StorageUse>, StoreError> {
-        let bytes: usize = self
-            .lock()
+        let held = self.lock();
+        let bytes: usize = held
             .items
             .values()
             .filter(|i| i.owner == owner)
@@ -1266,6 +1266,13 @@ impl ItemStore for FakeStore {
                 i.ciphertext.as_ref().map_or(0, Vec::len) + i.item_key.as_ref().map_or(0, Vec::len)
             })
             .sum();
+        let history: u64 = held
+            .items
+            .values()
+            .filter(|i| i.owner == owner && !i.is_tombstone())
+            .map(|i| i.revision.0.min(kemlock_app::quota::LOG_KEPT))
+            .sum::<u64>()
+            .saturating_mul(kemlock_app::quota::CHANGE_ROW_BYTES);
         Ok(Some(kemlock_app::quota::StorageUse {
             vault_bytes: bytes as u64,
             own_vault_bytes: if matches!(owner, Owner::User(_)) {
@@ -1273,6 +1280,7 @@ impl ItemStore for FakeStore {
             } else {
                 0
             },
+            history_bytes: history,
             ..Default::default()
         }))
     }

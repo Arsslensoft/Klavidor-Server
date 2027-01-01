@@ -31,8 +31,9 @@ fn owners() -> Select<members::Entity> {
         .order_by_asc(members::Column::UserId)
 }
 
-/// `SELECT 1 FROM items WHERE items.id = changes.item_id`: the item of the entry at hand is there.
-fn item_of_change() -> SelectStatement {
+/// `SELECT 1 FROM items WHERE items.id = changes.item_id AND items.deleted_at IS NULL`: the live
+/// item of the entry at hand is there.
+fn live_item_of_change() -> SelectStatement {
     // Only here: with `ExprTrait` in scope, `Column::eq` would be ambiguous.
     use sea_orm::sea_query::ExprTrait;
     Query::select()
@@ -42,6 +43,7 @@ fn item_of_change() -> SelectStatement {
             Expr::col((items::Entity, items::Column::Id))
                 .equals((changes::Entity, changes::Column::ItemId)),
         )
+        .and_where(Expr::col((items::Entity, items::Column::DeletedAt)).is_null())
         .take()
 }
 
@@ -161,8 +163,9 @@ impl SqlStore {
                 &spaces,
             ))
             // The entries of a purged item stay, so that no old change of it is taken again;
-            // nothing the account does can remove them, so they don't count against it.
-            .filter(Expr::exists(item_of_change()))
+            // nothing the account does can remove them, so they don't count against it. Those of
+            // a tombstone don't count either: deleting is what the bound tells the account to do.
+            .filter(Expr::exists(live_item_of_change()))
             .count(db)
             .await
             .store()?;

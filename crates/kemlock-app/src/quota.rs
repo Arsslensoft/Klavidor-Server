@@ -16,6 +16,10 @@ pub const ITEM_ROW_BYTES: u64 = 512;
 /// What the limits charge for one kept entry of the change log.
 pub const CHANGE_ROW_BYTES: u64 = 256;
 
+/// The entries of the change log kept for one item. A further write of an item that already
+/// holds this many adds none: the oldest goes.
+pub const LOG_KEPT: u64 = 128;
+
 /// What the storage limits charge for a file besides its bytes: the row, and the least a file
 /// takes on a disk or in a bucket.
 pub const FILE_ROW_BYTES: u64 = 4096;
@@ -37,6 +41,8 @@ pub struct ItemSize {
     /// The stored write signature; 0 for an item written unsigned.
     pub signature: u64,
     pub tombstone: bool,
+    /// The revision stored now.
+    pub revision: u64,
 }
 
 impl ItemSize {
@@ -51,6 +57,7 @@ impl ItemSize {
                 .as_ref()
                 .map_or(0, |s| (20 + s.signature.len()) as u64),
             tombstone: item.is_tombstone(),
+            revision: item.revision.0,
         }
     }
 

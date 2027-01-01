@@ -220,3 +220,37 @@ async fn repeated_small_edits_on_a_full_disk_end_in_507() {
     let deleted = put(&client, &session, gone, Some(revision - 1)).await;
     assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.json());
 }
+
+#[tokio::test]
+async fn an_account_at_the_log_bound_can_still_save_an_item_whose_log_is_full() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let session = register_and_sign_in(&client, "sam@example.org").await;
+    let id = new_item_id();
+    let stored = put(&client, &session, item_json(&session.user_id, &id, 1), None).await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{:?}", stored.json());
+    for revision in 2..=128 {
+        let edited = put(
+            &client,
+            &session,
+            item_json(&session.user_id, &id, revision),
+            Some(revision - 1),
+        )
+        .await;
+        assert_eq!(edited.status, StatusCode::OK, "{:?}", edited.json());
+    }
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(128 * kemlock_app::quota::CHANGE_ROW_BYTES),
+        });
+    let again = put(
+        &client,
+        &session,
+        item_json(&session.user_id, &id, 129),
+        Some(128),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+}

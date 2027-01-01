@@ -926,7 +926,8 @@ once, and 2 of one account; a further one waits a moment and is then asked to tr
 
 The server keeps the last 128 entries of each item's change log. The log of one account may take as
 much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
-again.
+again, except an item whose log is already full, which may still be saved. Entries of a deleted
+item do not count. The daily purge cuts leftover entries of items written more than 128 times.
 
 A space counts towards its longest-standing Owner. The Owner may still add to their own vault,
 Sends and files while those stay within a tenth of each limit, even if the spaces they answer for

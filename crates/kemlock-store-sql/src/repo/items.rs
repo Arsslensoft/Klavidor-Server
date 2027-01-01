@@ -20,14 +20,13 @@ use crate::tables::{
     sync_horizon, users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
-use kemlock_app::quota::{ItemSize, StorageUse};
+use kemlock_app::quota::{ItemSize, LOG_KEPT, StorageUse};
 use kemlock_app::rotation::STAGING_TTL;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
     VersionVector,
 };
-use kemlock_federation::change::MAX_LINEAGE;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
@@ -38,12 +37,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The entries of the change log kept for one item: more than a lineage names ([`MAX_LINEAGE`])
-/// with the versions held beside it, which is what the log is read for.
-const LOG_KEPT: u64 = 2 * MAX_LINEAGE as u64;
-
 /// The most old entries one write removes; a longer backlog goes over several writes.
 const PRUNE_AT_ONCE: u64 = 100;
+
+/// The most items whose leftover log the daily purge cuts in one run.
+const PRUNE_BACKLOG: u64 = 20;
 
 /// The most drafts one batch may hold.
 const MAX_BATCH: usize = 500;
@@ -151,7 +149,7 @@ impl ItemStore for SqlStore {
         let length = |expression: &str| Expr::cust(format!("CAST({expression} AS {integer})"));
         let mut found = Vec::new();
         for chunk in distinct(ids).chunks(500) {
-            let rows: Vec<(Uuid, i16, Uuid, i64, i64, Option<OffsetDateTime>)> =
+            let rows: Vec<(Uuid, i16, Uuid, i64, i64, i64, Option<OffsetDateTime>)> =
                 items::Entity::find()
                     .select_only()
                     .column(items::Column::Id)
@@ -164,19 +162,21 @@ impl ItemStore for SqlStore {
                         "sealed",
                     )
                     .column_as(length("COALESCE(LENGTH(write_sig), 0)"), "signature")
+                    .column(items::Column::Revision)
                     .column(items::Column::DeletedAt)
                     .filter(items::Column::Id.is_in(chunk.to_vec()))
                     .into_tuple()
                     .all(self.reader())
                     .await
                     .store()?;
-            for (id, owner_type, owner_id, sealed, signature, deleted_at) in rows {
+            for (id, owner_type, owner_id, sealed, signature, revision, deleted_at) in rows {
                 found.push(ItemSize {
                     id: ItemId(id),
                     owner: items::owner_from(owner_type, owner_id)?,
                     sealed: from_i64(sealed, "sealed length")?,
                     signature: from_i64(signature, "signature length")?,
                     tombstone: deleted_at.is_some(),
+                    revision: from_i64(revision, "revision")?,
                 });
             }
         }
@@ -1179,6 +1179,29 @@ pub(super) async fn raise_horizon(
     Ok(())
 }
 
+/// Cuts leftover change-log rows of items written more than [`LOG_KEPT`] times, a bounded number
+/// of items a run. Logs from before the log was pruned are cut here, so an account is not locked
+/// out of editing until it writes each item again.
+async fn prune_backlogs(txn: &DatabaseTransaction) -> Result<(), StoreError> {
+    let crowded: Vec<(Uuid, Uuid, i64)> = items::Entity::find()
+        .select_only()
+        .column(items::Column::Id)
+        .column(items::Column::Origin)
+        .column(items::Column::Seq)
+        .filter(items::Column::Revision.gt(i64::try_from(LOG_KEPT).unwrap_or(i64::MAX)))
+        .limit(PRUNE_BACKLOG)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    for (id, origin, seq) in crowded {
+        for _ in 0..10 {
+            prune_log(txn, id, (origin, seq)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes tombstones deleted before `before` and records, per owner and origin, the highest
 /// sequence number purged, so a cursor of that owner older than that knows it must start a full
 /// sync.
@@ -1186,6 +1209,7 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
     // The same lock every write takes first, so on PostgreSQL and MySQL a purge never runs
     // between a writer's read of a row and its update of it (and the other way round).
     lock_meta(txn).await?;
+    prune_backlogs(txn).await?;
     // With them, the versions under replaced keys that have waited their time.
     let unkept =
         super::unkept::purge_unkept(txn, OffsetDateTime::now_utc() - super::unkept::HELD_FOR)
