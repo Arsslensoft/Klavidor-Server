@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{MADE_AT, external, memory, unique_email, user};
+use common::{MADE_AT, draft, external, memory, put, unique_email, user};
 use kemlock_app::admin::{AdminEventRepo, AdminUserRepo, EventFilter};
 use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::ports::{DeviceRepo, FirstCopy, ServerInfo, StoreError, UserRepo};
@@ -17,8 +17,8 @@ use kemlock_domain::unlock::{
     EmergencyGrant, EmergencyKind, EmergencyState, GrantId, SEALED_BOX_OVERHEAD,
 };
 use kemlock_domain::{
-    Device, DeviceId, DeviceKind, Email, Owner, RecoveryKit, SecretKeyCopy, ServerId, SpaceId,
-    User, UserId,
+    Device, DeviceId, DeviceKind, Email, ItemId, Owner, RecoveryKit, SecretKeyCopy, ServerId,
+    SpaceId, User, UserId,
 };
 use kemlock_federation::extra::{
     AccountStanding, FedAdminRepo, MemberApply, MemberStore, OfferWrite, StoredOffer, VaultErasure,
@@ -1207,6 +1207,29 @@ async fn run_all(store: &SqlStore) {
     a_copy_never_goes_back_to_replaced_keys(store).await;
     the_accounts_own_home_replaces_a_space_copy(store).await;
     a_server_that_was_the_home_keeps_its_keys_from_a_later_one(store).await;
+    a_kept_copy_is_still_another_servers_account(store).await;
+}
+
+/// An account kept after its server was unpaired still has the address that server chose, until
+/// an admin allows it. It is another server's account for a claim made by address alone.
+async fn a_kept_copy_is_still_another_servers_account(store: &SqlStore) {
+    let peer = ServerId::random();
+    let me = ServerInfo::server_id(store);
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    store
+        .put_vault(&VaultFederation::federated(vault, peer, vec![me]))
+        .await
+        .expect("settings");
+    store
+        .apply_member_account(vault, peer, &copy_of(id, &unique_email("kept")))
+        .await
+        .expect("the copy");
+    assert_eq!(UserRepo::copy_of_another_server(store, id).await, Ok(true));
+    put(store, draft(ItemId::random(), vault, None, 1)).await;
+    store.forget_peer(peer).await.expect("forgotten");
+    assert_eq!(UserRepo::awaits_admin(store, id).await, Ok(true));
+    assert_eq!(UserRepo::copy_of_another_server(store, id).await, Ok(true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

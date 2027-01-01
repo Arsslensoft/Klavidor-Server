@@ -473,8 +473,9 @@ pub trait UserRepo: Send + Sync {
         async { Ok(false) }
     }
 
-    /// Whether the account is another server's, held here as a copy: its address is that
-    /// server's word, which nothing here proved.
+    /// Whether the account is another server's, held here as a copy, or was kept here after
+    /// that server was unpaired and no admin has allowed it yet: its address is that server's
+    /// word, which nothing here proved.
     fn copy_of_another_server(
         &self,
         _id: UserId,

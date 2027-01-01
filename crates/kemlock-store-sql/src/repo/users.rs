@@ -502,7 +502,12 @@ impl UserRepo for SqlStore {
             .one(self.writer())
             .await
             .store()?
-            .is_some_and(|copy| copy.home != me.0))
+            .is_some_and(|copy| {
+                // Another server still speaks for it, or this one kept it after that server
+                // was unpaired and no admin has allowed it yet: the address is still that
+                // server's word.
+                copy.home != me.0 || copy.origin.is_some()
+            }))
     }
 
     async fn has_confirmed_sso(&self, id: UserId) -> Result<bool, StoreError> {
