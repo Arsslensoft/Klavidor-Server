@@ -656,28 +656,31 @@ where
     if request.writes.is_empty() {
         return Ok(());
     }
-    let Some((_, state)) = env
-        .spaces
-        .chain_state(space)
-        .await
-        .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
-    else {
-        return Err(Problem::not_found());
-    };
-    let me = *actor.as_bytes();
-    if state.confirmed(&me).is_none() {
-        return Err(Problem::not_found());
-    }
-    for (collection, _) in &request.writes {
-        if !state
-            .access(&me, collection.0.as_bytes())
-            .is_some_and(|rights| rights.edit)
-        {
-            return Err(refused(
-                Reason::NotAllowed,
-                None,
-                "only a member with edit on a collection re-writes its items".to_owned(),
-            ));
+    // The state is large: it is let go before the signatures are checked.
+    {
+        let Some((_, state)) = env
+            .spaces
+            .chain_state(space)
+            .await
+            .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
+        else {
+            return Err(Problem::not_found());
+        };
+        let me = *actor.as_bytes();
+        if state.confirmed(&me).is_none() {
+            return Err(Problem::not_found());
+        }
+        for (collection, _) in &request.writes {
+            if !state
+                .access(&me, collection.0.as_bytes())
+                .is_some_and(|rights| rights.edit)
+            {
+                return Err(refused(
+                    Reason::NotAllowed,
+                    None,
+                    "only a member with edit on a collection re-writes its items".to_owned(),
+                ));
+            }
         }
     }
     // The writes go to the blocking task and come back, so none is copied.
@@ -758,8 +761,7 @@ async fn append_read<S, P, K, R>(
     actor: &Actor,
     space: SpaceId,
     pending: Option<Uuid>,
-    body: &ChainBody,
-    replaced: &mut bool,
+    mut body: ChainBody,
 ) -> Result<(StatusCode, Json<HeadDto>), Problem>
 where
     S: Store,
@@ -767,8 +769,63 @@ where
     K: TokenSigner + Clone + 'static,
     R: SpaceRepo + SpaceChainRepo + Clone + 'static,
 {
-    let mut request = read_request(body)?;
+    let mut request = read_request(&body)?;
     check_rewrites(env, actor.user, space, &mut request).await?;
+    // The limits are read before the write they hold, so what one account pays for takes turns,
+    // across its spaces: two requests at once can't both pass.
+    let (turn, makes, paying) = loop {
+        let (_, payer) = makes_and_payer(env, actor.user, space, pending, &request).await?;
+        let turn = match payer {
+            Some(user) => Some(crate::limits::gate(user).await),
+            None => None,
+        };
+        // Read again in the turn: what was read before the wait may be old.
+        let (makes, paying) = makes_and_payer(env, actor.user, space, pending, &request).await?;
+        if paying == payer {
+            break (turn, makes, paying);
+        }
+    };
+    let taken = Taken {
+        pending,
+        request,
+        large: body.large.is_some(),
+        makes,
+        paying,
+    };
+    // In a task of its own, which holds the turn and the place of a large body: a request that is
+    // dropped frees neither while the work it started still runs.
+    let work = {
+        let (env, view, actor) = (env.clone(), view.clone(), *actor);
+        async move {
+            let _turn = turn;
+            let mut replaced = false;
+            let result = append_taken(&env, &view, &actor, space, taken, &mut replaced).await;
+            body.settle(&result, replaced);
+            result
+        }
+    };
+    env.api
+        .background
+        .finish_for_request("chain append", work)
+        .await
+        .ok_or_else(|| Problem::from(AppError::Store("the append stopped".to_owned())))?
+}
+
+/// Whether the request makes the space, and the account whose storage a write of `actor` into it
+/// counts to. The space is read and let go: nothing of it is kept while a request waits.
+async fn makes_and_payer<S, P, K, R>(
+    env: &Env<S, P, K, R>,
+    actor: UserId,
+    space: SpaceId,
+    pending: Option<Uuid>,
+    request: &AppendRequest,
+) -> Result<(bool, Option<UserId>), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SpaceRepo + SpaceChainRepo + Clone + 'static,
+{
     let rows = SpaceRepo::load(&env.spaces, space)
         .await
         .map_err(|e| Problem::from(AppError::Store(e.to_string())))?;
@@ -782,15 +839,44 @@ where
         });
     let paying = rows
         .as_ref()
-        .map_or(Some(actor.user).filter(|_| makes), |rows| {
-            crate::limits::payer(rows, actor.user)
+        .map_or(Some(actor).filter(|_| makes), |rows| {
+            crate::limits::payer(rows, actor)
         });
-    // The limits are read before the write they hold, so what one account pays for takes turns,
-    // across its spaces: two requests at once can't both pass.
-    let _turn = match paying {
-        Some(user) => Some(crate::limits::gate(user).await),
-        None => None,
-    };
+    Ok((makes, paying))
+}
+
+/// A request whose turn has come.
+struct Taken {
+    pending: Option<Uuid>,
+    request: AppendRequest,
+    /// Whether its body is over the ordinary limit.
+    large: bool,
+    makes: bool,
+    paying: Option<UserId>,
+}
+
+/// The part of an append that runs with the payer's turn held.
+async fn append_taken<S, P, K, R>(
+    env: &Env<S, P, K, R>,
+    view: &MaybeView,
+    actor: &Actor,
+    space: SpaceId,
+    taken: Taken,
+    replaced: &mut bool,
+) -> Result<(StatusCode, Json<HeadDto>), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SpaceRepo + SpaceChainRepo + Clone + 'static,
+{
+    let Taken {
+        pending,
+        request,
+        large,
+        makes,
+        paying,
+    } = taken;
     if makes {
         crate::limits::check_new_space(&env.api.store, &env.api.live, actor.user).await?;
     }
@@ -809,14 +895,23 @@ where
     // For a large body: the marked collection keys the caller may replace now, to tell afterwards
     // whether the request replaced one.
     let mut may_replace = BTreeSet::new();
-    let before = env.spaces.chain_state(space).await;
     let mut people = BTreeSet::new();
-    if let Ok(Some((_, state))) = &before {
-        people.extend(state.members.keys().copied());
-        if body.large.is_some() {
-            may_replace = replaceable_marked(state, actor.user.as_bytes());
+    // Only what is needed of the state is kept: it is large, and the append may wait long.
+    let held_to_limits = {
+        let before = env.spaces.chain_state(space).await;
+        let state = before
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(_, state)| &**state);
+        if let Some(state) = state {
+            people.extend(state.members.keys().copied());
+            if large {
+                may_replace = replaceable_marked(state, actor.user.as_bytes());
+            }
         }
-    }
+        paying.is_some() && !offboards(&request, state)
+    };
     let rotates = request
         .records
         .iter()
@@ -829,12 +924,7 @@ where
         });
     let invited = invitees(&request);
     let append = append_use_case(env);
-    let state = before
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|(_, state)| &**state);
-    if paying.is_some() && !offboards(&request, state) {
+    if held_to_limits {
         let owner = if makes {
             Owner::User(actor.user)
         } else {
@@ -909,11 +999,8 @@ where
 {
     let space = space_id(&id)?;
     let actor = caller.actor();
-    let mut body = read_chain_body(&env, &places, &actor, space, body, true).await?;
-    let mut replaced = false;
-    let result = append_read(&env, &view, &actor, space, None, &body, &mut replaced).await;
-    body.settle(&result, replaced);
-    result
+    let body = read_chain_body(&env, &places, &actor, space, body, true).await?;
+    append_read(&env, &view, &actor, space, None, body).await
 }
 
 /// A queued change is answered with the records that apply it, which are small: no queued change
@@ -935,20 +1022,8 @@ where
     let space = space_id(&id)?;
     let pending: Uuid = pending.parse().map_err(|_| bad("the id isn't a UUID"))?;
     let actor = caller.actor();
-    let mut body = read_chain_body(&env, &places, &actor, space, body, false).await?;
-    let mut replaced = false;
-    let result = append_read(
-        &env,
-        &view,
-        &actor,
-        space,
-        Some(pending),
-        &body,
-        &mut replaced,
-    )
-    .await;
-    body.settle(&result, replaced);
-    result
+    let body = read_chain_body(&env, &places, &actor, space, body, false).await?;
+    append_read(&env, &view, &actor, space, Some(pending), body).await
 }
 
 /// `?from=<seq>`: an integer from 0. `?limit=<n>`: an integer from 1, for one page.

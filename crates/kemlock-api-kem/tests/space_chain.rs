@@ -2168,3 +2168,34 @@ async fn an_admin_cannot_fill_the_owners_storage_with_one_chain() {
     let reply = sam.post(&uri(space), request(&[&by_owner])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }
+
+/// A request that is dropped while its append is under way leaves it running, and what the same
+/// account pays for waits until it has ended.
+#[tokio::test]
+async fn a_dropped_append_runs_to_its_end_and_keeps_its_turn() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let zoe = rig.person("zoe@example.org", 3).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let first = chain.invite(&sam.person, ana.person.id, Role::Member);
+    let second = chain.invite(&sam.person, zoe.person.id, Role::Member);
+
+    let (arrived, release) = rig.spaces.pause_next_append();
+    tokio::select! {
+        _ = sam.post(&uri(space), request(&[&first])) => panic!("the append isn't done yet"),
+        arrived = arrived => arrived.expect("the append is under way"),
+    }
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        sam.post(&uri(space), request(&[&second])),
+    )
+    .await;
+    assert!(waited.is_err(), "the turn was given up");
+
+    release.send(()).expect("the append still runs");
+    rig.app.api.background.drain().await;
+    // The first record is in the chain: the second follows it.
+    let reply = sam.post(&uri(space), request(&[&second])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
