@@ -21,6 +21,29 @@ use sea_orm::{
 };
 use time::OffsetDateTime;
 
+/// Keeps that `attachment` was uploaded here: no peer, not removed.
+async fn note_local(
+    txn: &DatabaseTransaction,
+    attachment: &Attachment,
+) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = items::owner_parts(attachment.owner);
+    attachment_origins::Entity::delete_by_id(attachment.id.0)
+        .exec(txn)
+        .await
+        .store()?;
+    attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+        attachment_id: Set(attachment.id.0),
+        owner_type: Set(owner_type),
+        owner_id: Set(owner_id),
+        peer: Set(None),
+        removed_at: Set(None),
+    })
+    .exec(txn)
+    .await
+    .store()?;
+    Ok(())
+}
+
 /// Keeps that the file of `row` was deleted here (`BlobSync::attachment_deleted`).
 async fn note_deleted(
     txn: &DatabaseTransaction,
@@ -119,6 +142,7 @@ impl AttachmentRepo for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
+            note_local(&txn, attachment).await?;
             Ok::<(), StoreError>(())
         }
         .await;
@@ -150,6 +174,7 @@ impl AttachmentRepo for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
+            note_local(&txn, attachment).await?;
             Ok::<_, StoreError>(Ok(()))
         }
         .await;

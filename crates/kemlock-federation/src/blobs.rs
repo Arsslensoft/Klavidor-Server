@@ -993,10 +993,20 @@ impl<S: FedStore> Replica<S> {
                             self.drop_given_way(&give_way).await?;
                             usage = None;
                         }
-                    } else if resume && self.store.attachment_source(entry.attachment).await?.is_some()
+                    } else if resume
+                        && (self
+                            .store
+                            .attachment_source(entry.attachment)
+                            .await?
+                            .is_some()
+                            || !self
+                                .store
+                                .attachment_origin_known(entry.attachment)
+                                .await?)
                     {
-                        // The bytes here came from a peer, and this one is about to be asked to
-                        // delete its own: having a file is not having its file.
+                        // The bytes here came from a peer, or their source is unknown, and this
+                        // one is about to be asked to delete its own: having a file is not
+                        // having its file.
                         match self
                             .compare_file(channel, peer, vault, entry.blob, entry.size, until)
                             .await?
@@ -1874,6 +1884,104 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].blob, planted.blob);
         assert_eq!(held[0].size, planted.size);
+    }
+
+    #[tokio::test]
+    async fn a_take_back_compares_a_file_whose_source_is_unknown() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        /// Files held in memory.
+        struct Held(Mutex<HashMap<BlobId, Vec<u8>>>);
+        impl BlobFiles for Held {
+            fn read_chunk(
+                &self,
+                blob: BlobId,
+                offset: u64,
+                len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async move {
+                    let held = self.0.lock().expect("files");
+                    let data = held.get(&blob).ok_or(BlobError::NotFound)?;
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(len as usize).min(data.len());
+                    Ok((
+                        data.len() as u64,
+                        data.get(start..end).unwrap_or(&[]).to_vec(),
+                    ))
+                })
+            }
+            fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async move { Ok(self.0.lock().expect("files").contains_key(&blob)) })
+            }
+            fn store(
+                &self,
+                blob: BlobId,
+                data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0.lock().expect("files").insert(blob, data);
+                    Ok(())
+                })
+            }
+        }
+
+        let (me, home, _, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let listed = entry(item, 1, 5);
+        me.store.put_attachment_without_origin(Attachment {
+            id: listed.attachment,
+            item,
+            owner: vault,
+            blob: listed.blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        let files = Arc::new(Held(Mutex::new(HashMap::from([(
+            listed.blob,
+            vec![1, 2, 3, 4, 5],
+        )]))));
+        let me = me.with_blob_files(files.clone());
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut channel = Canned(vec![
+            listing(vault, vec![listed.clone()]),
+            Response::BlobChunk {
+                vault,
+                blob: listed.blob,
+                size: 5,
+                offset: 0,
+                data: vec![9, 9, 9, 9, 9],
+            },
+        ]);
+        let report = me
+            .copy_blobs(&mut channel, home, vault, until, MAX_FETCH, true)
+            .await
+            .expect("taken");
+        assert_eq!(report.failed, 1);
+
+        // A local upload is known, and is not compared.
+        let local = entry(item, 2, 5);
+        me.store.put_attachment(Attachment {
+            id: local.attachment,
+            item,
+            owner: vault,
+            blob: local.blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        files
+            .0
+            .lock()
+            .expect("files")
+            .insert(local.blob, vec![1, 2, 3, 4, 5]);
+        let mut channel = Canned(vec![listing(vault, vec![local])]);
+        let report = me
+            .copy_blobs(&mut channel, home, vault, until, MAX_FETCH, true)
+            .await
+            .expect("taken");
+        assert_eq!(report.failed, 0);
     }
 
     /// Storage that holds nothing and takes anything.

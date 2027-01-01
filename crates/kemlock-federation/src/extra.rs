@@ -648,6 +648,14 @@ pub trait BlobSync: Send + Sync {
         ready(Ok(None))
     }
 
+    /// Whether this server knows where the row of `id` came from: a local upload, or a peer's
+    /// listing. A row copied before that was kept is unknown, and is compared before a take-back.
+    ///
+    /// The default treats every row as unknown, so a take-back compares it.
+    fn attachment_origin_known(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
     /// Removes the row of `id`, which was made from a listing, without noting it as deleted: a
     /// better listing takes its place.
     fn drop_listed_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {

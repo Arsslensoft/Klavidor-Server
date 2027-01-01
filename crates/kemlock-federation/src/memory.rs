@@ -214,6 +214,8 @@ struct Extras {
     attachments: Vec<kemlock_domain::Attachment>,
     /// The peer whose listing a row was made from.
     attachment_sources: HashMap<kemlock_domain::AttachmentId, ServerId>,
+    /// Rows uploaded here, whose origin is known and is not a peer.
+    local_attachments: HashSet<kemlock_domain::AttachmentId>,
     /// The attachments deleted here.
     deleted_attachments: HashSet<kemlock_domain::AttachmentId>,
     /// Where each peer's list of a vault's attachments stopped.
@@ -369,6 +371,13 @@ impl MemoryStore {
 
     /// Adds an attachment row, as an upload would have left it.
     pub fn put_attachment(&self, attachment: kemlock_domain::Attachment) {
+        let mut extras = self.extras();
+        extras.local_attachments.insert(attachment.id);
+        extras.attachments.push(attachment);
+    }
+
+    /// Adds a row with no origin, as a copy made before origins were kept.
+    pub fn put_attachment_without_origin(&self, attachment: kemlock_domain::Attachment) {
         self.extras().attachments.push(attachment);
     }
 
@@ -377,6 +386,7 @@ impl MemoryStore {
         let mut extras = self.extras();
         extras.attachments.retain(|a| a.id != id);
         extras.attachment_sources.remove(&id);
+        extras.local_attachments.remove(&id);
         extras.deleted_attachments.insert(id);
     }
 
@@ -1555,7 +1565,9 @@ impl crate::extra::BlobSync for MemoryStore {
     ) -> Result<bool, StoreError> {
         let added = self.add_replicated_attachment(attachment).await?;
         if added {
-            self.extras().attachment_sources.insert(attachment.id, from);
+            let mut extras = self.extras();
+            extras.local_attachments.remove(&attachment.id);
+            extras.attachment_sources.insert(attachment.id, from);
         }
         Ok(added)
     }
@@ -1567,12 +1579,21 @@ impl crate::extra::BlobSync for MemoryStore {
         Ok(self.extras().attachment_sources.get(&id).copied())
     }
 
+    async fn attachment_origin_known(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        let extras = self.extras();
+        Ok(extras.attachment_sources.contains_key(&id) || extras.local_attachments.contains(&id))
+    }
+
     async fn drop_listed_attachment(
         &self,
         id: kemlock_domain::AttachmentId,
     ) -> Result<(), StoreError> {
         let mut extras = self.extras();
         if extras.attachment_sources.remove(&id).is_some() {
+            extras.local_attachments.remove(&id);
             extras.attachments.retain(|a| a.id != id);
         }
         Ok(())

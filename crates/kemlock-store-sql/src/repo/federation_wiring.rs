@@ -1999,6 +1999,14 @@ impl BlobSync for SqlStore {
             .map(ServerId))
     }
 
+    async fn attachment_origin_known(&self, id: AttachmentId) -> Result<bool, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some_and(|origin| origin.removed_at.is_none()))
+    }
+
     async fn drop_listed_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
         if self.attachment_source(id).await?.is_none() {
             return Ok(());

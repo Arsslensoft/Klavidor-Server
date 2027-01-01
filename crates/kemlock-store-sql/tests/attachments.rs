@@ -140,6 +140,8 @@ async fn a_listed_row_keeps_its_source_and_a_deleted_one_stays_deleted(store: &S
     add(store, &b).await;
     store.drop_listed_attachment(b.id).await.expect("left");
     assert_eq!(by_id(store, b.id).await, Some(b));
+    assert_eq!(store.attachment_source(b.id).await, Ok(None));
+    assert_eq!(store.attachment_origin_known(b.id).await, Ok(true));
 }
 
 async fn orphans_are_old_pending_rows_and_rows_without_an_item(store: &SqlStore) {
