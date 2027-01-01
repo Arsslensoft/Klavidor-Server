@@ -12,6 +12,7 @@ use crate::convert::{from_i64, to_i64, unix_millis, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{check_key_version, lock_account};
 use crate::store::SqlStore;
+use crate::tables::federation::{change_meta, item_siblings};
 use crate::tables::space_chain::held;
 use crate::tables::space_tables::{collections, item_collections, spaces};
 use crate::tables::{
@@ -24,6 +25,7 @@ use kemlock_domain::{
     ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
     VersionVector,
 };
+use kemlock_federation::change::MAX_LINEAGE;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
@@ -33,6 +35,13 @@ use sea_orm::{
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// The entries of the change log kept for one item: more than a lineage names ([`MAX_LINEAGE`])
+/// with the versions held beside it, which is what the log is read for.
+const LOG_KEPT: u64 = 2 * MAX_LINEAGE as u64;
+
+/// The most old entries one write removes; a longer backlog goes over several writes.
+const PRUNE_AT_ONCE: u64 = 100;
 
 /// The most drafts one batch may hold.
 const MAX_BATCH: usize = 500;
@@ -977,7 +986,71 @@ async fn write_over(
         .exec(txn)
         .await
         .store()?;
+    if item.revision.0 > LOG_KEPT {
+        let written = (item.change.origin.0, seq);
+        prune_log(txn, item.id.0, written).await?;
+    }
     Ok(item)
+}
+
+/// Removes the entries of `item`'s change log beyond the newest [`LOG_KEPT`], with their lineage.
+/// Without this every write would leave a row for good. The entry of `written` and those of the
+/// versions the item holds stay whatever their age: their lineage and signature are still served.
+pub(super) async fn prune_log(
+    txn: &DatabaseTransaction,
+    item: Uuid,
+    written: (Uuid, i64),
+) -> Result<(), StoreError> {
+    let old: Vec<(Uuid, i64)> = changes::Entity::find()
+        .select_only()
+        .column(changes::Column::Origin)
+        .column(changes::Column::Seq)
+        .filter(changes::Column::ItemId.eq(item))
+        .order_by_desc(changes::Column::Hlc)
+        .order_by_desc(changes::Column::Origin)
+        .order_by_desc(changes::Column::Seq)
+        .offset(LOG_KEPT)
+        .limit(PRUNE_AT_ONCE)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut held: BTreeSet<(Uuid, i64)> = item_siblings::Entity::find()
+        .select_only()
+        .column(item_siblings::Column::Origin)
+        .column(item_siblings::Column::Seq)
+        .filter(item_siblings::Column::ItemId.eq(item))
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?
+        .into_iter()
+        .collect();
+    let head: Option<(Uuid, i64)> = items::Entity::find()
+        .select_only()
+        .column(items::Column::Origin)
+        .column(items::Column::Seq)
+        .filter(items::Column::Id.eq(item))
+        .into_tuple()
+        .one(txn)
+        .await
+        .store()?;
+    held.extend(head);
+    held.insert(written);
+    for (origin, seq) in old.into_iter().filter(|key| !held.contains(key)) {
+        change_meta::Entity::delete_by_id((origin, seq))
+            .exec(txn)
+            .await
+            .store()?;
+        changes::Entity::delete_by_id((origin, seq))
+            .exec(txn)
+            .await
+            .store()?;
+    }
+    Ok(())
 }
 
 /// Records that changes of `origin` up to `max_seq` have been purged from the vault of an owner.

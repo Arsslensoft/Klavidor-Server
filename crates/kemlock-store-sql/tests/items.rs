@@ -8,7 +8,7 @@ mod common;
 
 use common::{MADE_AT, draft, external, file, memory, put, put_err, tombstone, user_owner};
 use kemlock_app::ports::{ItemStore, ServerInfo, StoreError};
-use kemlock_app::quota::ITEM_ROW_BYTES;
+use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES};
 use kemlock_domain::{Hlc, ItemId, Owner, Revision, UserId, VersionVector, WriteSignature};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
@@ -126,6 +126,22 @@ async fn signatures_and_tombstones_are_counted(store: &SqlStore) {
         .expect("this store counts");
     let signatures = 2 * WriteSignature::STORED_LEN as u64;
     assert_eq!(used.vault_bytes, 100 + signatures + 2 * ITEM_ROW_BYTES);
+}
+
+/// The change log of one item does not grow without end.
+async fn the_change_log_of_an_item_is_bounded(store: &SqlStore) {
+    let owner = user_owner();
+    let id = ItemId::random();
+    put(store, draft(id, owner, None, 1)).await;
+    for revision in 2..=140 {
+        put(store, draft(id, owner, Some(revision - 1), revision)).await;
+    }
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    // Twice what a lineage names.
+    assert_eq!(used.history_bytes, 128 * CHANGE_ROW_BYTES);
 }
 
 async fn conflicts(store: &SqlStore) {
@@ -774,6 +790,7 @@ async fn run_all(store: &SqlStore) {
     get_many_reads_the_items_that_exist(store).await;
     headers_and_sizes_leave_the_sealed_values(store).await;
     signatures_and_tombstones_are_counted(store).await;
+    the_change_log_of_an_item_is_bounded(store).await;
     conflicts(store).await;
     batches(store).await;
     sequence_has_no_gaps(store).await;

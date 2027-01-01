@@ -5,7 +5,7 @@ use crate::problem::Problem;
 use axum::http::StatusCode;
 use kemlock_app::admin::Live;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::quota::{ITEM_ROW_BYTES, ItemSize, StorageUse};
+use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, StorageUse};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
@@ -240,6 +240,8 @@ struct Added {
     grown: u64,
     /// Some stored item gets longer by more than a write of it adds.
     stretched: bool,
+    /// Bytes of change log that writes over stored items add.
+    history: u64,
 }
 
 /// Holds item writes to the limits. New items must fit and take room on the disk, and so does a
@@ -271,6 +273,11 @@ pub(crate) async fn check_items<S: ItemStore>(
             .entry(write.owner.to_bytes())
             .or_insert_with(|| (write.owner, Added::default()));
         let bytes = length(write).unwrap_or_else(|| signature_length(write));
+        // Every write over a row stays in the change log; the first deletion of a live item is
+        // not held to it, so that deleting always works.
+        if old.is_some_and(|old| write.sealed.is_some() || old.tombstone) {
+            added.history = added.history.saturating_add(CHANGE_ROW_BYTES);
+        }
         match old {
             None => {
                 added.new = added
@@ -291,13 +298,17 @@ pub(crate) async fn check_items<S: ItemStore>(
         if added.new > 0 || added.stretched {
             server_has_room(live)?;
         }
-        if added.new == 0 && added.grown == 0 {
+        if added.new == 0 && added.grown == 0 && added.history == 0 {
             continue;
         }
         let Some(used) = used(store, owner).await? else {
             continue;
         };
-        if !limits.takes(&used, added.new, 0) || !limits.lets_grow(&used, added.grown) {
+        let fits_history = added.history == 0 || limits.keeps_history(&used, added.history);
+        if !limits.takes(&used, added.new, 0)
+            || !limits.lets_grow(&used, added.grown)
+            || !fits_history
+        {
             return Err(storage_full());
         }
     }

@@ -13,6 +13,9 @@ use kemlock_domain::{Item, ItemId, Owner};
 /// a deleted item's too, and its index entries. It bounds how many rows an account can make.
 pub const ITEM_ROW_BYTES: u64 = 512;
 
+/// What the limits charge for one kept entry of the change log.
+pub const CHANGE_ROW_BYTES: u64 = 256;
+
 /// What an item is and how much it stores, without what it seals: what the limits compare a write
 /// with. Reading it costs the same however large the item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +112,9 @@ pub struct StorageUse {
     pub vault_bytes: u64,
     /// Attachments and file Sends.
     pub file_bytes: u64,
+    /// The change log of its items, [`CHANGE_ROW_BYTES`] for each entry kept. Not part of the
+    /// vault: it is held to a bound of its own ([`StorageLimits::keeps_history`]).
+    pub history_bytes: u64,
     pub sends: u64,
     pub spaces: u64,
 }
@@ -143,6 +149,15 @@ impl StorageLimits {
                 .vault
                 .is_none_or(|limit| used.vault_bytes.saturating_add(vault) <= limit);
         fits_total && fits_vault
+    }
+
+    /// Whether `added` more bytes of change log fit. The log of one account may take as much as
+    /// the vault limit (the total limit where there is no vault limit); past that a stored item
+    /// can't be written again, though it can still be deleted.
+    pub fn keeps_history(&self, used: &StorageUse, added: u64) -> bool {
+        self.vault
+            .or(self.total)
+            .is_none_or(|limit| used.history_bytes.saturating_add(added) <= limit)
     }
 
     /// Whether items stored already may grow by `grown` bytes. They may past the limits, so that
@@ -204,6 +219,21 @@ mod tests {
         };
         assert!(limits.lets_grow(&used, 100));
         assert!(!limits.lets_grow(&used, 101));
+    }
+
+    #[test]
+    fn the_change_log_may_take_as_much_as_the_vault() {
+        let limits = StorageLimits {
+            total: Some(10_000),
+            vault: Some(1_000),
+        };
+        let used = StorageUse {
+            history_bytes: 900,
+            ..StorageUse::default()
+        };
+        assert!(limits.keeps_history(&used, 100));
+        assert!(!limits.keeps_history(&used, 101));
+        assert!(StorageLimits::default().keeps_history(&used, u64::MAX));
     }
 
     #[test]

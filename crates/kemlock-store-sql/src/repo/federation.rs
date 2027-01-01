@@ -898,6 +898,8 @@ async fn apply_in(
         .exec(txn)
         .await
         .store()?;
+    // A peer's writes are logged like this server's own, and pruned like them.
+    super::items::prune_log(txn, record.item.0, (key.origin.0, seq)).await?;
     change_meta::Entity::insert(change_meta::ActiveModel {
         origin: Set(key.origin.0),
         seq: Set(seq),

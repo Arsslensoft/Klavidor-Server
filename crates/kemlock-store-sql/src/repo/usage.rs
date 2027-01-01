@@ -5,9 +5,9 @@
 use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::space_tables::members;
-use crate::tables::{attachments, items, sends};
+use crate::tables::{attachments, changes, items, sends};
 use kemlock_app::ports::StoreError;
-use kemlock_app::quota::{ITEM_ROW_BYTES, StorageUse};
+use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES, StorageUse};
 use kemlock_domain::Owner;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
 use sea_orm::sea_query::Expr;
@@ -139,6 +139,16 @@ impl SqlStore {
             ),
         )
         .await?;
+        let history = changes::Entity::find()
+            .filter(held_by(
+                changes::Column::OwnerType,
+                changes::Column::OwnerId,
+                account,
+                &spaces,
+            ))
+            .count(db)
+            .await
+            .store()?;
         let files = total(
             db,
             attachments::Entity::find().filter(held_by(
@@ -167,6 +177,7 @@ impl SqlStore {
         Ok(Some(StorageUse {
             vault_bytes: items.saturating_add(text),
             file_bytes: files.saturating_add(file_sends),
+            history_bytes: history.saturating_mul(CHANGE_ROW_BYTES),
             sends: count,
             spaces: spaces.len() as u64,
         }))

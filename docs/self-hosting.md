@@ -917,6 +917,10 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
 the mark a deleted item leaves until it is purged.
 
+The server keeps the last 128 entries of each item's change log. The log of one account may take as
+much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
+again.
+
 A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
 item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
 account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
