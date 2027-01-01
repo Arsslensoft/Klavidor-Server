@@ -643,6 +643,34 @@ async fn removing_a_member_clears_their_grants_keys_and_group_memberships() {
             .is_empty()
     );
 
+    // Renaming the group or changing who is in it leaves what it is granted.
+    let renamed = Group {
+        name: name(31),
+        members: BTreeSet::from([sam.id]),
+        ..loaded.groups[0].clone()
+    };
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            groups: vec![renamed],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("the group is renamed");
+    let loaded = SpaceRepo::load(&store, space)
+        .await
+        .expect("loads")
+        .expect("exists");
+    assert_eq!(loaded.groups[0].name, name(31));
+    assert_eq!(loaded.groups[0].members, BTreeSet::from([sam.id]));
+    assert!(
+        loaded
+            .grants
+            .iter()
+            .any(|g| g.grantee == Grantee::Group(ops))
+    );
+
     // Deleting the group takes its grants with it.
     SpaceRepo::apply(
         &store,

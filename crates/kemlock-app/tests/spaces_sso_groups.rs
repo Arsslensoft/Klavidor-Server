@@ -195,6 +195,38 @@ async fn an_existing_row_is_left_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_revoked_member_cannot_delete_the_revocation_and_be_invited_again() {
+    let (w, sam, _ana, space, everyone) = scene().await;
+    let lee = w.user("lee@example.org").await;
+    w.join(space, sam, sam, lee, SpaceRole::Member, Vec::new())
+        .await;
+    w.offboard()
+        .revoke(&actor(sam), space, lee)
+        .await
+        .expect("Lee is revoked");
+
+    assert_eq!(
+        w.offboard().remove(&actor(lee), space, lee).await.err(),
+        Some(SpacesError::NotFound)
+    );
+    let invited = w
+        .apply_group_rules()
+        .execute(lee, &[assign(space, RuleRole::Admin, &[everyone])])
+        .await
+        .expect("the rules apply");
+    assert!(invited.is_empty());
+    let row = w.spaces.member(space, lee).expect("the row stays");
+    assert_eq!(row.state, MemberState::Revoked);
+
+    // Who manages members can still take the row away.
+    w.offboard()
+        .remove(&actor(sam), space, lee)
+        .await
+        .expect("the owner removes it");
+    assert_eq!(w.spaces.member(space, lee), None);
+}
+
+#[tokio::test]
 async fn a_space_that_is_gone_is_skipped_and_the_others_still_apply() {
     let (w, _sam, ana, space, _) = scene().await;
     let gone = SpaceId::random();

@@ -305,6 +305,14 @@ pub struct Limits {
     /// a refusal until the window ends (flat), counted apart from `lookup` (a client looks an account up, then invites it).
     /// The invitation says whether the address has an account, as the lookup does.
     pub invite: Limiter,
+    /// Space invitations mailed to one account, from whichever caller and for whichever space:
+    /// 10 a day. Anyone can make spaces and invite into them, so this is what stops one inbox
+    /// being filled. An invitation over it is still made, and is seen at sign-in.
+    pub invite_target: Limiter,
+    /// "No account" answers to one caller, from the lookup and the invite route: 100 a day, far
+    /// over what inviting a team meets, then a refusal until the window ends (flat). Inviting
+    /// people who have accounts counts nothing.
+    pub no_account: Limiter,
     /// Emergency-access contacts named by one account: 10 a day, counting each one that was
     /// mailed (the use case refuses more than ten at once, but a grant that is revoked frees its
     /// slot, so invite, revoke and invite again would mail without end). Counted by the
@@ -361,6 +369,8 @@ impl Default for Limits {
             breach_server: Limiter::new(SERVER_LOOKUPS_PER_MINUTE, 60),
             space_requests: Limiter::new(120, 3600),
             invite: Limiter::new(30, 600),
+            invite_target: Limiter::new(10, 86_400),
+            no_account: Limiter::new(100, 86_400),
             emergency_invite: Limiter::new(10, 86_400),
             emergency_target: Limiter::new(5, 86_400),
             emergency_initiate: Limiter::new(3, 86_400),

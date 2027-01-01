@@ -52,6 +52,7 @@ const SERVER_ACTIONS = [
   'space.collection.delete', 'space.collection.edit', 'space.create', 'space.delete', 'space.grant',
   'space.grant.revoke', 'space.group.create', 'space.group.delete', 'space.group.edit',
   'space.keys.replace', 'space.member.accept', 'space.member.confirm', 'space.member.invite',
+  'space.member.lookup',
   'space.member.remove', 'space.member.restore', 'space.member.revoke', 'space.member.role',
   'space.member.sso-invite', 'space.policies.update', 'space.recovery.enrol', 'space.recovery.read',
   'space.recovery.withdraw',

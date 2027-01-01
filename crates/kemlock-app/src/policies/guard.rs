@@ -12,8 +12,10 @@
 //! confirmed counts only when the chain holds that member (`spaces::chain_confirmed`), so a change
 //! from outside Klavidor clients that left a row confirmed without a record does not count.
 //!
-//! A person joining as an owner or admin is never refused, so someone can always get in to change
-//! the policy. Invitations and revoked memberships don't count as being in a space.
+//! A person joining as an owner or admin is never refused by the policies of the space they join,
+//! so someone can always get in to change them. The role there says nothing about the other spaces:
+//! their policies still bind the person unless they are an owner or admin in them. Invitations and
+//! revoked memberships don't count as being in a space.
 
 use super::error::PoliciesError;
 use super::ports::PolicyRepo;
@@ -39,9 +41,6 @@ impl<R: SpaceRepo + SpaceChainRepo, P: PolicyRepo, F: TwoFactorRepo> JoinGuard<R
         space: SpaceId,
         role: SpaceRole,
     ) -> Result<(), PoliciesError> {
-        if is_exempt(role) {
-            return Ok(());
-        }
         // A space another server is the home of binds nobody here, and doesn't count toward what
         // the spaces of this server say (single space and the rest).
         let memberships = self.spaces.memberships(user).await?;
@@ -67,6 +66,7 @@ impl<R: SpaceRepo + SpaceChainRepo, P: PolicyRepo, F: TwoFactorRepo> JoinGuard<R
         let theirs = self.policies.policies_of_spaces(&ids).await?;
         verdict(
             &here,
+            role,
             has_two_step(&self.two_factor, user).await?,
             &others,
             &theirs,
@@ -85,9 +85,6 @@ pub async fn check_join<R: SpaceRepo, F: TwoFactorRepo>(
     space: SpaceId,
     role: SpaceRole,
 ) -> Result<(), PoliciesError> {
-    if is_exempt(role) {
-        return Ok(());
-    }
     // As in [`JoinGuard::check`]: a space another server is the home of binds nobody here.
     if !spaces.spaces_binding_here(&[space]).await?.contains(&space) {
         return Ok(());
@@ -106,6 +103,7 @@ pub async fn check_join<R: SpaceRepo, F: TwoFactorRepo>(
     let here = policies.remove(&space).unwrap_or_default();
     verdict(
         &here,
+        role,
         has_two_step(two_factor, user).await?,
         &others,
         &policies,
@@ -149,19 +147,23 @@ async fn has_two_step<F: TwoFactorRepo>(
         .any(|method| method.enabled))
 }
 
-/// The rules themselves: `here` are the policies of the space joined, `others` the rows of the
-/// spaces the person is in already, and `theirs` those spaces' policies.
+/// The rules themselves: `here` are the policies of the space joined and `role` the role the
+/// person has there, `others` the rows of the spaces they are in already, and `theirs` those
+/// spaces' policies.
 fn verdict(
     here: &SpacePolicies,
+    role: SpaceRole,
     has_two_step: bool,
     others: &[Member],
     theirs: &PoliciesBySpace,
 ) -> Result<(), PoliciesError> {
-    if here.two_step && !has_two_step {
-        return Err(PoliciesError::TwoStepRequired);
-    }
-    if here.single_space && !others.is_empty() {
-        return Err(PoliciesError::SingleSpace);
+    if !is_exempt(role) {
+        if here.two_step && !has_two_step {
+            return Err(PoliciesError::TwoStepRequired);
+        }
+        if here.single_space && !others.is_empty() {
+            return Err(PoliciesError::SingleSpace);
+        }
     }
     let barred = others
         .iter()

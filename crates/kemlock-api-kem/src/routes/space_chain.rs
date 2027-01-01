@@ -25,6 +25,7 @@
 use super::large_bodies::{LargeBodies, LargeBody};
 use crate::dto::decode;
 use crate::problem::Problem;
+use crate::routes::guard_flat;
 use crate::routes::spaces::{Caller, Env, mail_new_invitations, nonce_header};
 use crate::routes::view::MaybeView;
 use crate::state::{Api, Crypto, Store};
@@ -657,7 +658,7 @@ where
     if request.writes.is_empty() {
         return Ok(());
     }
-    // The state is let go before the signatures are checked, which may wait for a place.
+    // The state is large: it is let go before the signatures are checked, which may wait for a place.
     {
         let Some((_, state)) = env
             .spaces
@@ -691,6 +692,69 @@ where
     Ok(())
 }
 
+/// The bytes an append adds to the chain's tables.
+fn chain_bytes(request: &AppendRequest) -> u64 {
+    let records = request.records.iter().map(|r| {
+        r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len)
+    });
+    let seals = request.seals.iter().map(|seal| seal.sealed.len());
+    let names = request.names.iter().map(|name| name.sealed.len());
+    records
+        .chain(seals)
+        .chain(names)
+        .fold(0_u64, |sum, length| sum.saturating_add(length as u64))
+}
+
+/// Whether every record of a request is a `rekey` or a `seal`.
+fn restores_keys(request: &AppendRequest) -> bool {
+    request.records.iter().all(|record| {
+        Record::parse(&record.entry)
+            .is_ok_and(|r| matches!(r.body, RecordBody::Rekey { .. } | RecordBody::Seal { .. }))
+    })
+}
+
+/// Whether every record of a request only takes access away, or replaces keys that wait to be
+/// replaced or that the same request takes from someone. Such a request is never refused for want
+/// of room. A record the chain's rules then refuse stores nothing, so its word is enough here.
+fn offboards(request: &AppendRequest, state: Option<&ChainState>) -> bool {
+    let bodies: Vec<_> = request
+        .records
+        .iter()
+        .map(|record| Record::parse(&record.entry).map(|record| record.body))
+        .collect();
+    // The keys the request's removals take from someone: the rules hold each list to exactly
+    // those.
+    let lost: Vec<KeyRef> = bodies
+        .iter()
+        .flat_map(|body| match body {
+            Ok(
+                RecordBody::Remove { replace, .. }
+                | RecordBody::Ungrant { replace, .. }
+                | RecordBody::GroupMembers { replace, .. }
+                | RecordBody::GroupDelete { replace, .. },
+            ) => replace.as_slice(),
+            _ => &[],
+        })
+        .copied()
+        .collect();
+    bodies.iter().all(|body| {
+        body.as_ref().is_ok_and(|body| match body {
+            RecordBody::Remove { .. }
+            | RecordBody::Ungrant { .. }
+            | RecordBody::GroupDelete { .. }
+            | RecordBody::CollectionDelete { .. }
+            | RecordBody::RecoveryKeyClear
+            | RecordBody::Fence { .. } => true,
+            RecordBody::GroupMembers { add, remove, .. } => add.is_empty() && !remove.is_empty(),
+            RecordBody::Keys { rotate, .. } => rotate.iter().all(|commitment| {
+                lost.contains(&commitment.key)
+                    || state.is_some_and(|state| state.key_marked(&commitment.key))
+            }),
+            _ => false,
+        })
+    })
+}
+
 /// What an append does once its body is read: the same for a new request and for the answer to a
 /// queued change (`pending`).
 async fn append_read<S, P, K, R>(
@@ -699,7 +763,107 @@ async fn append_read<S, P, K, R>(
     actor: &Actor,
     space: SpaceId,
     pending: Option<Uuid>,
-    body: &ChainBody,
+    mut body: ChainBody,
+) -> Result<(StatusCode, Json<HeadDto>), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SpaceRepo + SpaceChainRepo + Clone + 'static,
+{
+    let mut request = read_request(&body)?;
+    check_rewrites(env, actor.user, space, &mut request).await?;
+    // The limits are read before the write they hold, so what one account pays for takes turns,
+    // across its spaces: two requests at once can't both pass.
+    let (turn, makes, paying) = loop {
+        let (_, payer) = makes_and_payer(env, actor.user, space, pending, &request).await?;
+        let turn = match payer {
+            Some(user) => Some(crate::limits::gate(user).await),
+            None => None,
+        };
+        // Read again in the turn: what was read before the wait may be old.
+        let (makes, paying) = makes_and_payer(env, actor.user, space, pending, &request).await?;
+        if paying == payer {
+            break (turn, makes, paying);
+        }
+    };
+    let taken = Taken {
+        pending,
+        request,
+        large: body.large.is_some(),
+        makes,
+        paying,
+    };
+    // In a task of its own, which holds the turn and the place of a large body: a request that is
+    // dropped frees neither while the work it started still runs.
+    let work = {
+        let (env, view, actor) = (env.clone(), view.clone(), *actor);
+        async move {
+            let _turn = turn;
+            let mut replaced = false;
+            let result = append_taken(&env, &view, &actor, space, taken, &mut replaced).await;
+            body.settle(&result, replaced);
+            result
+        }
+    };
+    env.api
+        .background
+        .finish_for_request("chain append", work)
+        .await
+        .ok_or_else(|| Problem::from(AppError::Store("the append stopped".to_owned())))?
+}
+
+/// Whether the request makes the space, and the account whose storage a write of `actor` into it
+/// counts to. The space is read and let go: nothing of it is kept while a request waits.
+async fn makes_and_payer<S, P, K, R>(
+    env: &Env<S, P, K, R>,
+    actor: UserId,
+    space: SpaceId,
+    pending: Option<Uuid>,
+    request: &AppendRequest,
+) -> Result<(bool, Option<UserId>), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+    R: SpaceRepo + SpaceChainRepo + Clone + 'static,
+{
+    let rows = SpaceRepo::load(&env.spaces, space)
+        .await
+        .map_err(|e| Problem::from(AppError::Store(e.to_string())))?;
+    // A first record makes a space, which is held to the limit on spaces and to the room on the
+    // disk.
+    let makes = pending.is_none()
+        && rows.is_none()
+        && request.records.first().is_some_and(|record| {
+            Record::parse(&record.entry)
+                .is_ok_and(|record| matches!(record.body, RecordBody::Create { .. }))
+        });
+    let paying = rows
+        .as_ref()
+        .map_or(Some(actor).filter(|_| makes), |rows| {
+            crate::limits::payer(rows, actor)
+        });
+    Ok((makes, paying))
+}
+
+/// A request whose turn has come.
+struct Taken {
+    pending: Option<Uuid>,
+    request: AppendRequest,
+    /// Whether its body is over the ordinary limit.
+    large: bool,
+    makes: bool,
+    paying: Option<UserId>,
+}
+
+/// The part of an append that runs with the payer's turn held.
+async fn append_taken<S, P, K, R>(
+    env: &Env<S, P, K, R>,
+    view: &MaybeView,
+    actor: &Actor,
+    space: SpaceId,
+    taken: Taken,
     replaced: &mut bool,
 ) -> Result<(StatusCode, Json<HeadDto>), Problem>
 where
@@ -708,11 +872,19 @@ where
     K: TokenSigner + Clone + 'static,
     R: SpaceRepo + SpaceChainRepo + Clone + 'static,
 {
-    let mut request = read_request(body)?;
+    let Taken {
+        pending,
+        request,
+        large,
+        makes,
+        paying,
+    } = taken;
     // The caller's place among the appends, taken before any state is read: a request that waits
     // holds none.
     let admission = append_gate::admit(actor.user).await?;
-    check_rewrites(env, actor.user, space, &mut request).await?;
+    if makes {
+        crate::limits::check_new_space(&env.api.store, &env.api.live, actor.user).await?;
+    }
     let resealed: Vec<_> = request
         .writes
         .iter()
@@ -730,13 +902,22 @@ where
     // whether the request replaced one.
     let mut may_replace = BTreeSet::new();
     let mut people = BTreeSet::new();
-    // The state is let go at the end of the block: the append reads and copies its own.
-    if let Ok(Some((_, state))) = env.spaces.chain_state(space).await {
-        people.extend(state.members.keys().copied());
-        if body.large.is_some() {
-            may_replace = replaceable_marked(&state, actor.user.as_bytes());
+    // Only what is needed of the state is kept: it is large, and the append may wait long.
+    let held_to_limits = {
+        let before = env.spaces.chain_state(space).await;
+        let state = before
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(_, state)| &**state);
+        if let Some(state) = state {
+            people.extend(state.members.keys().copied());
+            if large {
+                may_replace = replaceable_marked(state, actor.user.as_bytes());
+            }
         }
-    }
+        paying.is_some() && !offboards(&request, state)
+    };
     let rotates = request
         .records
         .iter()
@@ -749,24 +930,35 @@ where
         });
     let invited = invitees(&request);
     let append = append_use_case(env);
-    // A first record makes a space, which is held to the limit on spaces and to the room on the
-    // disk, in the account's turn so that two at once can't both pass.
-    let makes = pending.is_none()
-        && request.records.first().is_some_and(|record| {
-            Record::parse(&record.entry)
-                .is_ok_and(|record| matches!(record.body, RecordBody::Create { .. }))
-        })
-        && SpaceRepo::load(&env.spaces, space)
-            .await
-            .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
-            .is_none();
-    let _turn = if makes {
-        Some(crate::limits::gate(actor.user).await)
-    } else {
-        None
-    };
-    if makes {
-        crate::limits::check_new_space(&env.api.store, &env.api.live, actor.user).await?;
+    if held_to_limits {
+        let owner = if makes {
+            Owner::User(actor.user)
+        } else {
+            Owner::Space(space)
+        };
+        let added = chain_bytes(&request);
+        crate::limits::check_chain(&env.api.store, &env.api.live, actor.user, owner, added).await?;
+        // A member recording their own new keys, and the seals that give them back what they
+        // held, are not held to the share.
+        if paying != Some(actor.user) && !restores_keys(&request) {
+            let kept = env
+                .spaces
+                .chain_stored_bytes(space)
+                .await
+                .map_err(|e| Problem::from(AppError::Store(e.to_string())))?;
+            crate::limits::check_chain_share(&env.api.live, kept, added)?;
+        }
+    }
+    // Invitations sent as records are counted with those of the invite route. The answer to a
+    // queued change is not: an administrator or the sign-in provider chose whom it invites.
+    if pending.is_none() {
+        for _ in &invited {
+            guard_flat(
+                &env.api.limits.invite,
+                &format!("invite:{}", actor.user),
+                env.api.now(),
+            )?;
+        }
     }
     let head = match pending {
         None => append.execute(&admission, actor, space, request).await?,
@@ -819,11 +1011,8 @@ where
 {
     let space = space_id(&id)?;
     let actor = caller.actor();
-    let mut body = read_chain_body(&env, &places, &actor, space, body, true).await?;
-    let mut replaced = false;
-    let result = append_read(&env, &view, &actor, space, None, &body, &mut replaced).await;
-    body.settle(&result, replaced);
-    result
+    let body = read_chain_body(&env, &places, &actor, space, body, true).await?;
+    append_read(&env, &view, &actor, space, None, body).await
 }
 
 /// A queued change is answered with the records that apply it, which are small: no queued change
@@ -845,20 +1034,8 @@ where
     let space = space_id(&id)?;
     let pending: Uuid = pending.parse().map_err(|_| bad("the id isn't a UUID"))?;
     let actor = caller.actor();
-    let mut body = read_chain_body(&env, &places, &actor, space, body, false).await?;
-    let mut replaced = false;
-    let result = append_read(
-        &env,
-        &view,
-        &actor,
-        space,
-        Some(pending),
-        &body,
-        &mut replaced,
-    )
-    .await;
-    body.settle(&result, replaced);
-    result
+    let body = read_chain_body(&env, &places, &actor, space, body, false).await?;
+    append_read(&env, &view, &actor, space, Some(pending), body).await
 }
 
 /// `?from=<seq>`: an integer from 0. `?limit=<n>`: an integer from 1, for one page.

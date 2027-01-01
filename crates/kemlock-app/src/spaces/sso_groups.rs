@@ -41,8 +41,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> ApplyGroupRules<R, V, C> {
     /// replacement. Returns the spaces they were invited to.
     ///
     /// A row that exists, in any state, is left as it is: a space's own people decide roles,
-    /// grants, confirmations and removals (a member who was revoked or who left is not asked
-    /// back at every sign-in, and a confirmed member's grants need keys only a client can seal).
+    /// grants, confirmations and removals (a revoked member is not asked back, and can't delete
+    /// the row that says so, and a confirmed member's grants need keys only a client can seal).
+    /// Someone who left or was removed has no row, and is invited again while a rule names them.
     /// A space the rules name that no longer exists is skipped. The invitation's `invited_by` is
     /// the account itself, which is how a member list tells a rule's invitation from a person's.
     pub async fn execute(

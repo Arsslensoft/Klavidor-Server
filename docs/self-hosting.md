@@ -265,7 +265,10 @@ verifying the email of a new account (below) does not change this answer. What l
   the real client address (see "Reverse proxies").
 - Asking about a free address makes the account, so it can't be done without leaving a trace.
 
-If who has an account is private, keep sign-ups closed and invite people.
+If who has an account is private, keep sign-ups closed and invite people. That closes it to
+outsiders only: anyone who can sign in can still ask, by making a space and looking up an address to
+invite. Each account gets 100 "no account" answers a day (counted by each replica), and the event
+log has who looked.
 
 ### Turning the web vault off (`KEMLOCK_ALLOW_WEB_VAULT`)
 
@@ -950,19 +953,22 @@ much as its vault limit, at 256 bytes an entry; past that its items can be delet
 again, except an item whose log is already full, which may still be saved. Entries of a deleted
 item do not count. The daily purge cuts leftover entries of items written more than 128 times.
 
-A space counts towards its longest-standing Owner. The Owner may still add to their own vault,
+A space counts towards its longest-standing Owner, its history of members and keys among its
+vault's bytes. That history is freed only with the space, so one space's may take at most half of
+the Owner's limit through changes anyone else makes. The Owner may still add to their own vault,
 Sends and files while those stay within a tenth of each limit, even if the spaces they answer for
 have filled the rest.
-The limits only refuse what is new: a new
-item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
-account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
-again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`,
-and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault limit (a tenth of the total
-where there is no vault limit). Sealing items again may go a little past that, up to three times
-the vault limit and the total plus twice the vault limit; sealing them at the same length always
-passes. While the disk is under its floor, an edit may make an item only a
-few hundred bytes longer, and one account may add at most 1 MiB of such growth, signatures and
-change-log rows until the disk has room again. Deleting still works past that.
+The limits only refuse what is new: a new item, Send, space or file. Removing someone from a space,
+taking access away and replacing keys after that are never refused. Everything already stored can
+still be read, edited and deleted, and an account that is over a limit after an upgrade goes on
+syncing. So that one item can still be saved again after a change, a full vault may grow by editing
+up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`, and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more
+than the vault limit (a tenth of the total where there is no vault limit). Everyday changes to a
+space stay within that same growth. Sealing items again may go a little past that, up to three
+times the vault limit and the total plus twice the vault limit; sealing them at the same length
+always passes. While the disk is under its floor, an edit may make an item only a few hundred
+bytes longer, and one account may add at most 1 MiB of such growth, signatures and change-log rows
+until the disk has room again. Deleting still works past that.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
 files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
 

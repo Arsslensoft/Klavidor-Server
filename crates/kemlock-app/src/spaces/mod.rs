@@ -65,9 +65,9 @@ pub use access::SpaceAccess;
 pub use chain::{
     AppendOutcome, CHAIN_REQUIRED, ChainAppend, ChainHead, ChainUsage, EarlierPromotion,
     ExternalChangeMode, ExternalSource, HomeGate, PendingChange, PendingExternal, SpaceChainRepo,
-    StoredName, StoredRecord, StoredSeal, chain_confirmed, chain_required, confirmed_of,
-    drop_replaced_keys, ensure_unchained, pending_from_changes, replay_from, replay_records,
-    replay_state,
+    StoredName, StoredRecord, StoredSeal, chain_confirmed, chain_managers, chain_required,
+    confirmed_of, drop_replaced_keys, ensure_unchained, pending_from_changes, replay_from,
+    replay_records, replay_state,
 };
 pub use chain_append::{AppendChain, AppendError, AppendRequest, NameIn, SealIn, invitees};
 pub use chain_read::{

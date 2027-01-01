@@ -837,3 +837,40 @@ async fn join_guard_never_fails_open_on_missing_invalid_or_expired_dpop() {
     assert_eq!(expired.problem(), "invalid-dpop-proof");
     assert!(expired.header("dpop-nonce").is_some());
 }
+
+#[tokio::test]
+async fn confirming_a_member_again_asks_no_rule_for_joining() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let zed = rig.person("zed@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let (first, _) = make_space(&sam).await;
+    let (second, _) = make_space(&zed).await;
+    let (third, _) = make_space(&zed).await;
+
+    // Ana is a member of the first space and an admin of the second, and has only accepted the
+    // third.
+    invite(&sam, &ana, first).await;
+    assert_eq!(accept(&ana, first).await.status, StatusCode::OK);
+    assert_eq!(confirm(&sam, &ana, first).await.status, StatusCode::OK);
+    let reply = zed
+        .call(
+            "POST",
+            &format!("/kem/v1/spaces/{second}/members"),
+            Some(json!({"email": ana.email, "role": "admin", "grants": []})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    assert_eq!(accept(&ana, second).await.status, StatusCode::OK);
+    assert_eq!(confirm(&zed, &ana, second).await.status, StatusCode::OK);
+    invite(&zed, &ana, third).await;
+    assert_eq!(accept(&ana, third).await.status, StatusCode::OK);
+
+    // The first space turns on one space per member, which bars its members from joining others.
+    set_policies(&sam, first, json!({"singleSpace": true})).await;
+    let again = confirm(&zed, &ana, second).await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+    let refused = confirm(&zed, &ana, third).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.problem(), "policy-other-space-single");
+}

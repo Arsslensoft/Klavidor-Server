@@ -31,6 +31,7 @@ use kemlock_domain::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct Inner {
@@ -68,7 +69,12 @@ pub(crate) struct FakeSpaces<I> {
     /// The key version of the accounts, which a wrap made for another is refused under; `None`
     /// checks nothing.
     key_version: Arc<Mutex<Option<u32>>>,
+    /// Where the next append stops, when a test asks.
+    pause: Arc<Mutex<Option<Pause>>>,
 }
+
+/// What a stopped append says it is there with, and what it waits on.
+type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 impl<I: Clone> Clone for FakeSpaces<I> {
     fn clone(&self) -> Self {
@@ -76,6 +82,7 @@ impl<I: Clone> Clone for FakeSpaces<I> {
             inner: Arc::clone(&self.inner),
             items: self.items.clone(),
             key_version: Arc::clone(&self.key_version),
+            pause: Arc::clone(&self.pause),
         }
     }
 }
@@ -188,6 +195,7 @@ impl<I> FakeSpaces<I> {
             inner: Arc::new(Mutex::new(Inner::default())),
             items,
             key_version: Arc::new(Mutex::new(None)),
+            pause: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -198,6 +206,15 @@ impl<I> FakeSpaces<I> {
     /// Says which key version the accounts are at, as the real store reads from the account row.
     pub(crate) fn set_account_key_version(&self, version: u32) {
         *self.key_version.lock().expect("the lock isn't poisoned") = Some(version);
+    }
+
+    /// Stops the next append before it writes: the receiver hears that it is there, and the
+    /// sender lets it go on.
+    pub(crate) fn pause_next_append(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrived) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self.pause.lock().expect("the lock isn't poisoned") = Some((entered, released));
+        (arrived, release)
     }
 
     /// Makes `chain_usage` answer `usage`, whoever asks: a chain too long to build in a test.
@@ -552,6 +569,13 @@ impl<I: ItemStore> SpaceRepo for FakeSpaces<I> {
         space: SpaceId,
     ) -> Result<Option<std::collections::BTreeSet<UserId>>, StoreError> {
         kemlock_app::spaces::chain_confirmed(self, space).await
+    }
+
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<std::collections::BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
     }
 
     async fn queue_external(&self, change: PendingExternal) -> Result<(), StoreError> {
@@ -1127,12 +1151,32 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .collect())
     }
 
+    /// The fake keeps no names.
+    async fn chain_stored_bytes(&self, space: SpaceId) -> Result<u64, StoreError> {
+        let g = self.lock();
+        let records = g.chains.get(&space).into_iter().flatten().map(|r| {
+            r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len)
+        });
+        let seals = g
+            .chain_seals
+            .iter()
+            .filter(|(s, _)| *s == space)
+            .map(|(_, seal)| seal.sealed.len());
+        let bytes = records.chain(seals).map(|length| length as u64).sum();
+        Ok(bytes)
+    }
+
     async fn chain_append(
         &self,
         space: SpaceId,
         append: ChainAppend,
     ) -> Result<AppendOutcome, StoreError> {
         self.lock().appended.clone_from(&append.state);
+        let pause = self.pause.lock().expect("the lock isn't poisoned").take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            let _ = released.await;
+        }
         // The lock is let go before the item store is awaited.
         let (last, drafts, collections) = {
             let mut g = self.lock();

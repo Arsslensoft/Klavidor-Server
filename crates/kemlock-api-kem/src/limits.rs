@@ -8,6 +8,7 @@ use kemlock_app::ports::ItemStore;
 use kemlock_app::quota::{
     CHANGE_ROW_BYTES, ITEM_ROW_BYTES, ItemSize, LOG_KEPT, StorageLimits, StorageUse,
 };
+use kemlock_domain::spaces::{MemberState, SpaceRole, SpaceState};
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId, WriteSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
@@ -20,6 +21,10 @@ const GROWTH_SLACK: u64 = 256;
 /// What one charged account may still add while the disk is under its floor: growth, signatures
 /// and change-log rows together. An ordinary person's edits never meet it.
 const LOW_DISK_ALLOWANCE: u64 = 1024 * 1024;
+
+/// The most an append may add to a chain's tables and still be held like an edit of an item: an
+/// everyday change to a space is far under this.
+const SMALL_CHAIN_GROWTH: u64 = 64 * 1024;
 
 /// Bytes each charged account has added since the disk went low. Forgotten when it has room.
 static LOW_DISK_ADDED: LazyLock<std::sync::Mutex<HashMap<UserId, u64>>> =
@@ -93,6 +98,24 @@ async fn charged<S: ItemStore>(store: &S, owner: Owner) -> Result<Option<UserId>
         .charged_account(owner)
         .await
         .map_err(|e| Problem::from(kemlock_app::AppError::from(e)))
+}
+
+/// The account whose turn a write of `actor` into a space takes: the one the space's storage
+/// counts to, its longest-standing confirmed Owner. `None` for someone who is no member, whose
+/// write is refused without a word about how full anything is.
+pub(crate) fn payer(space: &SpaceState, actor: UserId) -> Option<UserId> {
+    space
+        .members
+        .iter()
+        .any(|m| m.user == actor && m.state != MemberState::Revoked)
+        .then(|| {
+            space
+                .members
+                .iter()
+                .filter(|m| m.is_confirmed() && m.role == SpaceRole::Owner)
+                .min_by_key(|m| (m.invited_at, m.user.0))
+                .map_or(actor, |m| m.user)
+        })
 }
 
 /// 413 `storage-limit-exceeded`.
@@ -206,6 +229,58 @@ pub(crate) async fn check_new_send<S: ItemStore>(
     }
     if !limits.takes_own(&used, vault, file) {
         return Err(storage_full());
+    }
+    Ok(())
+}
+
+/// Holds the records, sealed key copies and sealed names an append adds to a space's chain to the
+/// limits of the account `owner` answers to. A small append goes on as far as an edit of an item
+/// would; a large one must fit as something new, and is refused on a full disk. `_writer` is the
+/// account that sends the append, which need not be the one that pays.
+pub(crate) async fn check_chain<S: ItemStore>(
+    store: &S,
+    live: &Live,
+    _writer: UserId,
+    owner: Owner,
+    added: u64,
+) -> Result<(), Problem> {
+    let small = added <= SMALL_CHAIN_GROWTH;
+    if !small {
+        server_has_room(live)?;
+    }
+    let limits = live.storage_limits();
+    if added == 0 || limits.is_unlimited() {
+        return Ok(());
+    }
+    let Some(used) = used(store, owner).await? else {
+        return Ok(());
+    };
+    // A small append stays inside the growth an edit may make, and leaves the Owner the tenth
+    // kept for their own vault. A large one must fit as something new.
+    let fits = if small {
+        limits.lets_grow_own(&used, added)
+    } else {
+        limits.takes_own(&used, added, 0)
+    };
+    if fits { Ok(()) } else { Err(storage_full()) }
+}
+
+/// Holds what one space's chain keeps to half of what the account paying for it may keep, against
+/// anyone but that account. A chain is freed only with its space, so without this an Admin could
+/// fill the owner's storage for good.
+pub(crate) fn check_chain_share(live: &Live, kept: u64, added: u64) -> Result<(), Problem> {
+    let limits = live.storage_limits();
+    let share = [limits.vault, limits.total]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|limit| limit / 2);
+    if share.is_some_and(|share| kept.saturating_add(added) > share) {
+        return Err(Problem::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "storage-limit-exceeded",
+            "This space has taken its share of the owner's storage. Its owner can still change it.",
+        ));
     }
     Ok(())
 }

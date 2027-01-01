@@ -23,11 +23,11 @@ use kemlock_api_kem::{
 use kemlock_app::notices::{BoxFuture, InvitationNotice, Notice, Outbox};
 use kemlock_app::ports::Clock as _;
 use kemlock_app::ports::ItemStore;
-use kemlock_app::spaces::{SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
+use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
 use kemlock_crypto::space_chain::{
     Body, CollectionPerm, Grantee, KeyRef, Policies, Role, b64 as chain_b64, link,
 };
-use kemlock_domain::spaces::MemberState;
+use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, SpaceRole};
 use kemlock_domain::{ItemId, Owner, SpaceId, UserId};
 use serde_json::{Value, json};
 use space_fakes::FakeSpaces;
@@ -773,6 +773,51 @@ async fn an_invitation_is_declined_without_a_record_and_stays_declined_until_a_n
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let confirm = chain.confirm(&sam.person, &ana.person);
     assert_eq!(post(&[&confirm]).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A row the members table calls a confirmed Admin, with no record of the chain behind it, as a
+/// paired server could leave one.
+#[tokio::test]
+async fn a_member_row_the_chain_does_not_hold_reads_nothing_of_the_chain() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let eve = rig.person("eve@example.org", 2).await;
+    let (space, _, _, _) = make(&rig, &sam).await;
+    let mut planted = Member::invited(
+        SpaceId(space),
+        eve.id,
+        SpaceRole::Admin,
+        CustomPermissions::NONE,
+        sam.id,
+        time::OffsetDateTime::UNIX_EPOCH,
+    );
+    planted.state = MemberState::Confirmed;
+    SpaceRepo::apply(
+        &rig.spaces,
+        SpaceChanges {
+            members: vec![planted],
+            ..SpaceChanges::new(SpaceId(space))
+        },
+    )
+    .await
+    .expect("the row is written");
+
+    let seen = format!("/kem/v1/spaces/{space}");
+    let members = format!("{seen}/members");
+    for path in [
+        uri(space),
+        format!("{}/pending", uri(space)),
+        seen.clone(),
+        members.clone(),
+    ] {
+        let reply = eve.get(&path).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(sam.get(&seen).await.status, StatusCode::OK);
+    assert_eq!(sam.get(&members).await.status, StatusCode::OK);
+    assert_eq!(sam.get(&uri(space)).await.status, StatusCode::OK);
+    let pending = sam.get(&format!("{}/pending", uri(space))).await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.json());
 }
 
 #[tokio::test]
@@ -2243,4 +2288,158 @@ async fn a_role_record_that_demotes_an_admin_meets_the_join_policies() {
         sam.get(&uri(space)).await.json().as_array().map(Vec::len),
         Some(4)
     );
+}
+
+#[tokio::test]
+async fn a_full_account_adds_nothing_to_a_chain_and_still_removes_from_it() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Member);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(1),
+            vault: None,
+        });
+    let head = chain.head;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+    let refused = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        problem_type(&refused),
+        "urn:kemlock:problem:storage-limit-exceeded"
+    );
+
+    chain.head = head;
+    let remove = chain.remove(&sam.person, ana.person.id, Vec::new());
+    let reply = sam.post(&uri(space), request(&[&remove])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn invitations_sent_as_records_are_limited_by_caller_and_by_invitee() {
+    let mailbox = std::sync::Arc::new(Invitations::default());
+    let rig = Rig::mailing(mailbox.clone());
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+
+    // A space of its own for every invitation: 30 go through, as by the invite route.
+    for turn in 0..=30 {
+        let space = Uuid::new_v4();
+        let mut chain = rig.chain(space);
+        let create = chain.create(&sam.person, *Uuid::new_v4().as_bytes());
+        let invite = chain.invite(&sam.person, ana.person.id, Role::Member);
+        let reply = sam.post(&uri(space), request(&[&create, &invite])).await;
+        if turn < 30 {
+            assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+    // One inbox gets 10 of them in a day.
+    assert_eq!(mailbox.sent(10).await.len(), 10);
+}
+
+/// With no limit on the vault alone, a small change still goes in past the total, as far as twice
+/// of it: a member who can't free the owner's storage keeps the space going.
+#[tokio::test]
+async fn a_small_chain_change_goes_past_a_total_limit_for_a_while() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let key = sam.person.bundle.kx1_public.as_bytes().to_vec();
+    let set_key = chain.record(&sam.person, Body::RecoveryKey { key });
+    let added = set_key.record.entry.len() + set_key.record.signature.len();
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: Some(u64::try_from(added).expect("a few bytes") - 1),
+            vault: None,
+        });
+    let reply = sam.post(&uri(space), request(&[&set_key])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+/// A chain is freed only with its space, so an Admin can't make one take more than half of what
+/// the owner may keep. The owner still can.
+#[tokio::test]
+async fn an_admin_cannot_fill_the_owners_storage_with_one_chain() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let zoe = rig.person("zoe@example.org", 3).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Admin);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    ana.accept(space).await;
+    let confirm = chain.confirm(&sam.person, &ana.person);
+    let seal = chain.seal_space_key(&sam.person, &ana.person);
+    let reply = sam.post(&uri(space), request(&[&confirm, &seal])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    // The chain is at its share already.
+    let kept = SpaceChainRepo::chain_stored_bytes(&rig.spaces, SpaceId(space))
+        .await
+        .expect("counted");
+    rig.app
+        .api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(kept * 2),
+        });
+    let head = chain.head;
+    let by_admin = chain.invite(&ana.person, zoe.person.id, Role::Member);
+    let refused = ana.post(&uri(space), request(&[&by_admin])).await;
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        problem_type(&refused),
+        "urn:kemlock:problem:storage-limit-exceeded"
+    );
+
+    chain.head = head;
+    let by_owner = chain.invite(&sam.person, zoe.person.id, Role::Member);
+    let reply = sam.post(&uri(space), request(&[&by_owner])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+/// A request that is dropped while its append is under way leaves it running, and what the same
+/// account pays for waits until it has ended.
+#[tokio::test]
+async fn a_dropped_append_runs_to_its_end_and_keeps_its_turn() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let zoe = rig.person("zoe@example.org", 3).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let first = chain.invite(&sam.person, ana.person.id, Role::Member);
+    let second = chain.invite(&sam.person, zoe.person.id, Role::Member);
+
+    let (arrived, release) = rig.spaces.pause_next_append();
+    tokio::select! {
+        _ = sam.post(&uri(space), request(&[&first])) => panic!("the append isn't done yet"),
+        arrived = arrived => arrived.expect("the append is under way"),
+    }
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        sam.post(&uri(space), request(&[&second])),
+    )
+    .await;
+    assert!(waited.is_err(), "the turn was given up");
+
+    release.send(()).expect("the append still runs");
+    rig.app.api.background.drain().await;
+    // The first record is in the chain: the second follows it.
+    let reply = sam.post(&uri(space), request(&[&second])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }

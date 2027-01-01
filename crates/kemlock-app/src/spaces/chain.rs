@@ -7,6 +7,7 @@
 //! only by accepting records, in the transaction that appends them (S1, S2). The boxes and sealed
 //! names a record's commitments cover are kept by `seq` (S3).
 
+use super::chain_project::role_of;
 use super::error::SpacesError;
 use super::ports::{SpaceChanges, SpaceRepo};
 use crate::ports::StoreError;
@@ -312,6 +313,13 @@ pub trait SpaceChainRepo: Send + Sync {
         seq: u64,
     ) -> impl Future<Output = Result<Vec<StoredSeal>, StoreError>> + Send;
 
+    /// The bytes the chain keeps, as the storage limits count them: its records with their
+    /// signatures, its sealed keys and its sealed names.
+    fn chain_stored_bytes(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Appends records, their boxes and names, and applies `changes`, all or none, if the stored
     /// head is the one expected (A3: of two racing appends one wins and the other is `Stale`).
     fn chain_append(
@@ -510,6 +518,25 @@ pub async fn chain_confirmed<R: SpaceChainRepo>(
         .chain_state(space)
         .await?
         .map(|(_, state)| confirmed_of(&state)))
+}
+
+/// The confirmed Owners and Admins of `space` as its chain says, `None` for a space with no
+/// chain: as [`chain_confirmed`], for what only they may do.
+pub async fn chain_managers<R: SpaceChainRepo>(
+    chain: &R,
+    space: SpaceId,
+) -> Result<Option<BTreeSet<UserId>>, StoreError> {
+    Ok(chain.chain_state(space).await?.map(|(_, state)| {
+        state
+            .members
+            .iter()
+            .filter(|(_, m)| {
+                m.status == Status::Confirmed
+                    && matches!(role_of(m.role), SpaceRole::Owner | SpaceRole::Admin)
+            })
+            .map(|(id, _)| UserId(Uuid::from_bytes(*id)))
+            .collect()
+    }))
 }
 
 /// The accounts a chain state holds as confirmed members.

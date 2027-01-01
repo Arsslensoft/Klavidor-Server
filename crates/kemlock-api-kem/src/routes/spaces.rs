@@ -1177,8 +1177,9 @@ pub(crate) struct AccountLookupDto {
 /// signed in can make a space and so manage its users. That is inherent to inviting by email: the
 /// inviter needs the invitee's id and key bundle, and the server can't say "no account" any other
 /// way. What limits it: the caller must manage users of the space (checked before the email is
-/// looked at), it is limited per caller (`Limits::lookup`, 10 in 10 minutes with doubling delays),
-/// and an account with no published keys reads as absent.
+/// looked at), it is limited per caller (`Limits::lookup`, 10 in 10 minutes with doubling delays,
+/// and `Limits::no_account`, a day's worth of "no account" answers), and an account with no
+/// published keys reads as absent.
 async fn lookup_account<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     view: MaybeView,
@@ -1199,19 +1200,29 @@ where
         &format!("lookup:{}", actor.user),
         env.api.now(),
     )?;
+    let misses = misses_key(actor.user);
+    env.api
+        .limits
+        .no_account
+        .flat_blocked(&misses, env.api.now())
+        .map_err(rate_limited)?;
     let found = LookupAccount {
         spaces: env.spaces.clone(),
         users: env.api.store.clone(),
+        events: env.api.store.clone(),
+        clock: env.api.crypto.clone(),
     }
     .execute(&actor, space_id(&id)?, &query.email)
-    .await?
-    .ok_or_else(|| {
-        Problem::new(
+    .await?;
+    let Some(found) = found else {
+        // One over the cap, sent beside others, is answered as they are.
+        let _ = env.api.limits.no_account.flat(&misses, env.api.now());
+        return Err(Problem::new(
             StatusCode::NOT_FOUND,
             "no-account",
             "There is no account with that email",
-        )
-    })?;
+        ));
+    };
     let server = account_server(&view, found.account).await?;
     Ok(Json(AccountLookupDto {
         server,
@@ -1220,6 +1231,11 @@ where
         bundle_signature: b64url::encode(&found.bundle_signature),
         key_version: found.key_version,
     }))
+}
+
+/// The key a caller's "no account" answers count under, from the lookup and the invite route.
+fn misses_key(user: UserId) -> String {
+    format!("no-account:{user}")
 }
 
 async fn invite_member<S, P, K, R>(
@@ -1256,7 +1272,22 @@ where
         &format!("invite:{}", actor.user),
         env.api.now(),
     )?;
-    let member = env.invite().execute(&actor, space, input).await?;
+    // Whether the day's "no account" answers are used up is asked before the address is looked
+    // at, so that the refusal says nothing of it.
+    let misses = misses_key(actor.user);
+    env.api
+        .limits
+        .no_account
+        .flat_blocked(&misses, env.api.now())
+        .map_err(rate_limited)?;
+    let Some(member) = env
+        .invite()
+        .execute_if_account(&actor, space, input)
+        .await?
+    else {
+        let _ = env.api.limits.no_account.flat(&misses, env.api.now());
+        return Err(SpacesError::NotFound.into());
+    };
     mail_new_invitations(&env, &view, actor.user, &[member.user], space).await;
     let mut invited = MemberDto::of(&member);
     invited.account_server = account_server(&view, member.user).await?;
@@ -1295,6 +1326,16 @@ pub(crate) async fn mail_invitations<S, P, K, R>(
         }
     };
     for invitee in invitees {
+        let turn = format!("invite-target:{invitee}");
+        if env
+            .api
+            .limits
+            .invite_target
+            .flat(&turn, env.api.now())
+            .is_err()
+        {
+            continue;
+        }
         let user = match UserRepo::by_id(&env.api.store, *invitee).await {
             Ok(Some(user)) => user,
             Ok(None) => continue,
@@ -1870,6 +1911,16 @@ where
         .iter()
         .filter_map(|(_, write)| Some((write.id, crate::limits::length(write)?)))
         .collect();
+    // The limits are read before the write they hold, so what one account pays for takes turns,
+    // across its spaces, until this replacement is stored.
+    let _turn = match SpaceRepo::load(&env.spaces, space)
+        .await
+        .map_err(|e| Problem::from(AppError::Store(e.to_string())))?
+        .and_then(|rows| crate::limits::payer(&rows, caller.actor().user))
+    {
+        Some(user) => Some(crate::limits::gate(user).await),
+        None => None,
+    };
     crate::limits::check_resealed(
         &env.api.store,
         &env.api.live,
@@ -2388,6 +2439,7 @@ fn doc_revoke_grant() {}
     responses(
         (status = 200, description = "New keys, names and re-wrapped items landed as one transaction", body = BatchResponse),
         (status = 400, description = "The replacement is incomplete"),
+        (status = 403, description = "The space key takes an owner or admin; a collection key takes edit on the collection, as its manager, an owner or an admin"),
     )
 )]
 #[allow(dead_code)]

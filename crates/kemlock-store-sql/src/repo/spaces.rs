@@ -343,6 +343,13 @@ impl SpaceRepo for SqlStore {
         kemlock_app::spaces::chain_confirmed(self, space).await
     }
 
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
+    }
+
     async fn external_change_mode(&self) -> Result<ExternalChangeMode, StoreError> {
         self.read_external_mode().await
     }
@@ -1108,7 +1115,9 @@ pub(super) async fn apply_in(
             .store()?;
     }
     for group in &changes.groups {
-        delete_group(txn, space, group.id.0).await?;
+        // A replaced group keeps the grants made to it: a rename or a change of members carries
+        // none, and only removing the group (above) takes them.
+        delete_group_rows(txn, space, group.id.0).await?;
         groups::Entity::insert(groups::active(group))
             .exec(txn)
             .await
@@ -1248,14 +1257,23 @@ async fn delete_group(
     space: Uuid,
     group: Uuid,
 ) -> Result<(), StoreError> {
-    group_members::Entity::delete_many()
-        .filter(group_members::Column::GroupId.eq(group))
-        .exec(txn)
-        .await
-        .store()?;
     collection_grants::Entity::delete_many()
         .filter(collection_grants::Column::GranteeType.eq(collection_grants::GRANTEE_GROUP))
         .filter(collection_grants::Column::GranteeId.eq(group))
+        .exec(txn)
+        .await
+        .store()?;
+    delete_group_rows(txn, space, group).await
+}
+
+/// Deletes the row of a group of `space` and its members' rows, not the grants made to it.
+async fn delete_group_rows(
+    txn: &DatabaseTransaction,
+    space: Uuid,
+    group: Uuid,
+) -> Result<(), StoreError> {
+    group_members::Entity::delete_many()
+        .filter(group_members::Column::GroupId.eq(group))
         .exec(txn)
         .await
         .store()?;
