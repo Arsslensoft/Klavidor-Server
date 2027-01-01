@@ -326,6 +326,12 @@ pub struct Limits {
     /// Requests for access on one emergency grant: 3 a day. Each one mails the grantor; a
     /// contact whose request is refused and asks again would otherwise do it as often as it likes.
     pub emergency_initiate: Limiter,
+    /// Sign-in log rows for failures that name no account, by source (IPv4, or IPv6 /48): 100 an
+    /// hour. Past it such a failure is answered as ever and not logged.
+    pub nameless_rows: Limiter,
+    /// The same rows over every source: 600 an hour, which bounds what strangers can make the
+    /// log hold.
+    pub nameless_rows_all: Limiter,
 }
 
 impl Limits {
@@ -373,6 +379,8 @@ impl Default for Limits {
             emergency_invite: Limiter::new(10, 86_400),
             emergency_target: Limiter::new(5, 86_400),
             emergency_initiate: Limiter::new(3, 86_400),
+            nameless_rows: Limiter::new(100, 3600),
+            nameless_rows_all: Limiter::new(600, 3600),
         }
     }
 }

@@ -167,6 +167,10 @@ still signed in signs in again at once. The network a request comes from makes n
 the wait tells nobody whether the address has an account. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
 that anyone got in. The mails need `KEMLOCK_SMTP_HOST`.
 
+**What the sign-in log leaves out.** A failed sign-in that names no account is one anyone can
+cause, so past 100 an hour from one address (600 over all of them) such failures are answered as
+ever and not written. A refresh with a token that belongs to no session is never written.
+
 **Approving a new device.** A signed-in device proves who is holding it before it approves a
 request, with the master password, the second step or a passkey. An approved device of an account
 with two-step login passes that step too before it gets in. Each person can turn sign-in requests

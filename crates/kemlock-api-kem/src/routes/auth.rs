@@ -805,8 +805,12 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 api.now(),
             );
         }
-        api.log_attempt(api.attempt("refresh", None, &refreshed, proof.ip, token_ids))
-            .await;
+        // A token that names no session says nothing about anyone, and anyone can make one up:
+        // those are not logged.
+        if !matches!(refreshed, Err(AppError::Unauthorized)) {
+            api.log_attempt(api.attempt("refresh", None, &refreshed, proof.ip, token_ids))
+                .await;
+        }
         let tokens = refreshed?;
         Ok(Json(token_response(&tokens, api.now())))
     }
