@@ -142,6 +142,13 @@ async fn a_listed_row_keeps_its_source_and_a_deleted_one_stays_deleted(store: &S
     assert_eq!(by_id(store, b.id).await, Some(b));
     assert_eq!(store.attachment_source(b.id).await, Ok(None));
     assert_eq!(store.attachment_origin_known(b.id).await, Ok(true));
+
+    // A row copied before origins were kept may be dropped for a better listing.
+    let c = attachment(ItemId::random(), owner, AttachmentStatus::Ready);
+    assert_eq!(store.add_replicated_attachment(&c).await, Ok(true));
+    assert_eq!(store.attachment_origin_known(c.id).await, Ok(false));
+    store.drop_listed_attachment(c.id).await.expect("dropped");
+    assert_eq!(by_id(store, c.id).await, None);
 }
 
 async fn orphans_are_old_pending_rows_and_rows_without_an_item(store: &SqlStore) {

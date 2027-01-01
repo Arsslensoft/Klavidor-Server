@@ -666,8 +666,9 @@ pub trait BlobSync: Send + Sync {
         ready(Ok(false))
     }
 
-    /// Removes the row of `id`, which was made from a listing, without noting it as deleted: a
-    /// better listing takes its place.
+    /// Removes the row of `id`, which was made from a listing or copied before origins were
+    /// kept, without noting it as deleted: a better listing takes its place. A local upload
+    /// stays.
     fn drop_listed_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }

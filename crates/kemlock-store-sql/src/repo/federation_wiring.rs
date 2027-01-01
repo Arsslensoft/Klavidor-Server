@@ -2024,9 +2024,17 @@ impl BlobSync for SqlStore {
     }
 
     async fn drop_listed_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
-        if self.attachment_source(id).await?.is_none() {
-            return Ok(());
+        let origin = attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?;
+        if let Some(origin) = &origin {
+            // A local upload, or a file deleted here, is not a listed row.
+            if origin.removed_at.is_some() || origin.peer.is_none() {
+                return Ok(());
+            }
         }
+        // No origin row: copied before origins were kept, and may give way.
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
             attachments::Entity::delete_by_id(id.0)

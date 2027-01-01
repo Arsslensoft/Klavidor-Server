@@ -647,6 +647,87 @@ impl<S: FedStore> Replica<S> {
             .is_some_and(|from| from != peer))
     }
 
+    /// Whether the row of `id` may give way to the home: it came from another server,
+    /// or its origin was never kept. A local upload stays.
+    async fn may_give_way_to_home(&self, home: ServerId, id: AttachmentId) -> Result<bool> {
+        if self.listed_by_other(home, id).await? {
+            return Ok(true);
+        }
+        if self.store.attachment_source(id).await?.is_some() {
+            return Ok(false);
+        }
+        Ok(!self.store.attachment_origin_known(id).await?)
+    }
+
+    /// Whether the file `held` holds here is the one `peer` serves for the listing.
+    /// `None` when `until` passed first. A missing local file does not match.
+    async fn held_matches_listing<C: Channel>(
+        &self,
+        channel: &mut C,
+        peer: ServerId,
+        vault: Owner,
+        held: &Attachment,
+        listed_blob: BlobId,
+        listed_size: u64,
+        until: Instant,
+    ) -> Result<Option<bool>> {
+        if held.size != listed_size {
+            return Ok(Some(false));
+        }
+        let Some(files) = &self.files else {
+            return Ok(Some(true));
+        };
+        if !files.has(held.blob).await.map_err(|e| blob_error(&e))? {
+            return Ok(Some(false));
+        }
+        if held.blob == listed_blob {
+            return self
+                .compare_file(channel, peer, vault, listed_blob, listed_size, until)
+                .await;
+        }
+        let mut offset = 0u64;
+        while offset < listed_size {
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            let len = (listed_size - offset).min(u64::from(MAX_CHUNK)) as u32;
+            let response = channel
+                .call(&Request::Blob {
+                    vault,
+                    blob: listed_blob,
+                    offset,
+                    len,
+                })
+                .await?;
+            let (total, theirs) = match response {
+                Response::BlobChunk {
+                    vault: v,
+                    blob: b,
+                    size: total,
+                    offset: at,
+                    data,
+                } if v == vault && b == listed_blob && at == offset => (total, data),
+                Response::Error { detail, .. } if detail == NO_SUCH_FILE => {
+                    return Ok(Some(true));
+                }
+                Response::Error { detail, .. } => return Err(FedError::Remote(detail)),
+                _ => return Err(FedError::Malformed("an unexpected response to a chunk")),
+            };
+            if theirs.is_empty() || theirs.len() > len as usize {
+                return Err(FedError::Malformed("a chunk has the wrong length"));
+            }
+            let (here, ours) = files
+                .read_chunk(held.blob, offset, theirs.len() as u32)
+                .await
+                .map_err(|e| blob_error(&e))?;
+            if total != listed_size || here != held.size || ours != theirs {
+                return Ok(Some(false));
+            }
+            offset += theirs.len() as u64;
+        }
+        Ok(Some(true))
+    }
+
     /// The vault's home, when the vault is held here.
     async fn vault_home(&self, vault: Owner) -> Result<Option<ServerId>> {
         Ok(self.store.get_vault(vault).await?.map(|v| v.home))
@@ -664,7 +745,7 @@ impl<S: FedStore> Replica<S> {
             after = last.id;
             let n = page.len();
             for row in page {
-                if self.listed_by_other(home, row.id).await? {
+                if self.may_give_way_to_home(home, row.id).await? {
                     out.push(row);
                 }
             }
@@ -897,14 +978,53 @@ impl<S: FedStore> Replica<S> {
                     // attachment id could name the file of another row (one still being
                     // uploaded, say) and fill it with bytes of its own. The exception is a row
                     // made from a replica's listing, which the home's listing replaces.
-                    if row.owner != vault || !self.outranks_source(vault, peer, row.id).await? {
+                    // A row whose origin was never kept is compared with the home's bytes:
+                    // it stays when they match, and gives way only when they do not.
+                    if row.owner != vault {
                         tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer didn't match the row this server holds: left out");
                         report.skipped += 1;
                         continue;
                     }
-                    tracing::warn!(%peer, attachment = ?entry.attachment, "a row a replica listed differs from the home's: replaced");
-                    give_way.push(row.clone());
-                    held = None;
+                    if self.outranks_source(vault, peer, row.id).await? {
+                        tracing::warn!(%peer, attachment = ?entry.attachment, "a row a replica listed differs from the home's: replaced");
+                        give_way.push(row.clone());
+                        held = None;
+                    } else if peer_is_home
+                        && home.is_some_and(|h| h != self.server_id())
+                        && self.may_give_way_to_home(peer, row.id).await?
+                    {
+                        match self
+                            .held_matches_listing(
+                                channel,
+                                peer,
+                                vault,
+                                row,
+                                entry.blob,
+                                entry.size,
+                                until,
+                            )
+                            .await?
+                        {
+                            Some(true) => {
+                                tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer didn't match the row this server holds: left out");
+                                report.skipped += 1;
+                                continue;
+                            }
+                            Some(false) => {
+                                tracing::warn!(%peer, attachment = ?entry.attachment, "a row of unknown source differs from the home's: replaced");
+                                give_way.push(row.clone());
+                                held = None;
+                            }
+                            None => {
+                                report.unfinished = true;
+                                return Ok(report);
+                            }
+                        }
+                    } else {
+                        tracing::info!(%peer, attachment = ?entry.attachment, "an attachment of a peer didn't match the row this server holds: left out");
+                        report.skipped += 1;
+                        continue;
+                    }
                 }
                 // A new row is added once its file is here, or at once when the file is left for
                 // later: a listing whose file doesn't come leaves nothing behind.
@@ -934,9 +1054,11 @@ impl<S: FedStore> Replica<S> {
                         let displaced = match &holder {
                             Some(row)
                                 if peer_is_home
+                                    && home.is_some_and(|h| h != self.server_id())
                                     && row.owner == vault
+                                    && row.id != entry.attachment
                                     && give_way.iter().all(|g| g.id != row.id)
-                                    && self.listed_by_other(peer, row.id).await? =>
+                                    && self.may_give_way_to_home(peer, row.id).await? =>
                             {
                                 Some(row.clone())
                             }
@@ -2094,6 +2216,137 @@ mod tests {
             .await
             .expect("taken");
         assert_eq!(report.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn the_homes_listing_takes_a_hung_row_with_no_origin() {
+        let (me, home, _, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let truth = entry(item, 1, 5);
+        let hung_id = AttachmentId(uuid::Uuid::from_bytes([9; 16]));
+        me.store.put_attachment_without_origin(Attachment {
+            id: hung_id,
+            item,
+            owner: vault,
+            blob: truth.blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+
+        let mut channel = Canned(vec![listing(vault, vec![truth.clone()])]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (1, 0));
+        let held = me.store.attachments();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, truth.attachment);
+        assert_eq!(held[0].blob, truth.blob);
+    }
+
+    #[tokio::test]
+    async fn a_differing_row_with_no_origin_gives_way_only_when_the_bytes_differ() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct Held(Mutex<HashMap<BlobId, Vec<u8>>>);
+        impl BlobFiles for Held {
+            fn read_chunk(
+                &self,
+                blob: BlobId,
+                offset: u64,
+                len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async move {
+                    let held = self.0.lock().expect("files");
+                    let data = held.get(&blob).ok_or(BlobError::NotFound)?;
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(len as usize).min(data.len());
+                    Ok((
+                        data.len() as u64,
+                        data.get(start..end).unwrap_or(&[]).to_vec(),
+                    ))
+                })
+            }
+            fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async move { Ok(self.0.lock().expect("files").contains_key(&blob)) })
+            }
+            fn store(
+                &self,
+                blob: BlobId,
+                data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0.lock().expect("files").insert(blob, data);
+                    Ok(())
+                })
+            }
+        }
+
+        let (me, home, _, vault, item, h, o) = listing_setup();
+        accepted(&me, vault, &h, &o).await;
+        let truth = entry(item, 1, 5);
+        let mut planted = truth.clone();
+        planted.blob = BlobId::random();
+        me.store.put_attachment_without_origin(Attachment {
+            id: planted.attachment,
+            item,
+            owner: vault,
+            blob: planted.blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        let files = Arc::new(Held(Mutex::new(HashMap::from([(
+            planted.blob,
+            vec![1, 2, 3, 4, 5],
+        )]))));
+        let me = me.with_blob_files(files.clone());
+
+        // The bytes here match what the home serves: the row stays.
+        let mut channel = Canned(vec![
+            listing(vault, vec![truth.clone()]),
+            Response::BlobChunk {
+                vault,
+                blob: truth.blob,
+                size: 5,
+                offset: 0,
+                data: vec![1, 2, 3, 4, 5],
+            },
+        ]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (0, 1));
+        assert_eq!(me.store.attachments()[0].blob, planted.blob);
+
+        // The bytes here differ: the home's listing takes the row.
+        files
+            .0
+            .lock()
+            .expect("files")
+            .insert(truth.blob, vec![1, 2, 3, 4, 5]);
+        let mut channel = Canned(vec![
+            listing(vault, vec![truth.clone()]),
+            Response::BlobChunk {
+                vault,
+                blob: truth.blob,
+                size: 5,
+                offset: 0,
+                data: vec![9, 9, 9, 9, 9],
+            },
+        ]);
+        let report = me
+            .sync_blobs(&mut channel, home, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (1, 0));
+        let held = me.store.attachments();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].blob, truth.blob);
     }
 
     /// Storage that holds nothing and takes anything.

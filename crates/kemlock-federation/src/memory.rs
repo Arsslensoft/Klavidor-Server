@@ -1633,7 +1633,11 @@ impl crate::extra::BlobSync for MemoryStore {
         id: kemlock_domain::AttachmentId,
     ) -> Result<(), StoreError> {
         let mut extras = self.extras();
-        if extras.attachment_sources.remove(&id).is_some() {
+        let listed = extras.attachment_sources.remove(&id).is_some();
+        let unknown = !listed
+            && !extras.local_attachments.contains(&id)
+            && extras.attachments.iter().any(|a| a.id == id);
+        if listed || unknown {
             extras.local_attachments.remove(&id);
             extras.attachments.retain(|a| a.id != id);
         }
