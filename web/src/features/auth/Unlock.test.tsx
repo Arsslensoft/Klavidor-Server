@@ -148,6 +148,34 @@ describe('Unlock', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("That isn't your master password.");
   });
 
+  it('offers single sign-on to a space’s member only where this browser keeps a copy it can open', async () => {
+    const required = () =>
+      new ApiError(403, { type: 'urn:kemlock:problem:sso-required', title: 'sso', status: 403 });
+    mocks.api.methodsInfo.mockResolvedValue({ methods: ['sso'], sso: { providerName: 'Example Co' } });
+    const user = userEvent.setup({ delay: null });
+    for (const kept of [false, true]) {
+      session.signedIn({ email: 'ada@example.co', userId: 'user-1', deviceId: 'device-1', admin: false });
+      mocks.api.opaqueFinish.mockRejectedValueOnce(required());
+      mocks.api.request.mockImplementation(async ({ path }: { path: string }) => {
+        if (path !== '/kem/v1/devices/key-copy') return { email: 'ada@example.co', hasPassword: true };
+        if (!kept) throw new ApiError(404, undefined);
+        return { wrappedKey: 'aw' };
+      });
+      const shown = renderWithIntl(<Unlock />);
+      await user.type(await screen.findByLabelText('Master password', { selector: 'input' }), 'correct horse battery');
+      await user.click(screen.getByRole('button', { name: 'Open the vault' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('asks for single sign-on');
+      if (kept) expect(await screen.findByRole('button', { name: 'Sign in with Example Co' })).toBeInTheDocument();
+      else {
+        expect(screen.getByRole('alert')).toHaveTextContent('keeps no copy');
+        expect(screen.queryByRole('button', { name: 'Sign in with Example Co' })).not.toBeInTheDocument();
+      }
+      shown.unmount();
+    }
+    mocks.api.request.mockReset();
+    mocks.api.opaqueFinish.mockReset();
+  });
+
   it('still opens the same account after the server refused the read that follows the password', async () => {
     const keys = await mocks.api.accountKeys();
     mocks.api.accountKeys

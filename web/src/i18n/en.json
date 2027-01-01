@@ -447,6 +447,7 @@
   "unlock.kit.wrong": "These pieces do not open this account's kit. They may be from an older kit that was replaced.",
   "unlock.notYou": "Not you? Sign out",
   "unlock.ssoRequired": "A shared space you belong to asks for single sign-on, so your master password can't open the vault here. Sign in with your provider again, approve on another device, or use your Recovery Kit.",
+  "unlock.ssoRequiredNoCopy": "A shared space you belong to asks for single sign-on, so your master password can't open the vault here, and this browser keeps no copy that signing in could open. Approve on another device, or use your Recovery Kit.",
 
   "shell.skip": "Skip to the content",
   "shell.search": "Search the vault",

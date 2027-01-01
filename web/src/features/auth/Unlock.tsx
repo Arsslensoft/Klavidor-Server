@@ -1,5 +1,6 @@
 import { Link, getRouteApi, useNavigate, useRouter } from '@tanstack/react-router';
 import { useEffect, useMemo, useState } from 'react';
+import { createDevicesApi } from '@/api/devices';
 import { createSecurityKeyStepApi } from '@/api/passkeys';
 import { createProfileApi } from '@/api/profile';
 import { signOut } from '@/app/actions';
@@ -28,6 +29,7 @@ import { signInAgainWithSso } from './signInAgain';
 const route = getRouteApi('/unlock');
 const securityKey = createSecurityKeyStepApi(api);
 const profiles = createProfileApi(api);
+const devices = createDevicesApi(api);
 
 /** Set for an account with no master password: what it signs in with. */
 interface NoPassword {
@@ -144,10 +146,12 @@ export default function Unlock() {
       // A challenge that has expired or been used can't be retried: start again from the password.
       if (step === 'code' && secondStepIsOver(caught, described)) setStep('password');
       // Only a password was asked here: no address and no code to be wrong about.
-      // This screen has no single sign-on button, and one would only lead back here.
       if (described.id === 'error.ssoRequired') {
-        setError({ id: 'unlock.ssoRequired' });
-        const info = await api.methodsInfo(email).catch(() => undefined);
+        // Single sign-on opens the vault only with the copy kept for this browser: with none, its
+        // button would only lead back here.
+        const copy = await devices.keyCopy().catch(() => null);
+        const info = copy ? await api.methodsInfo(email).catch(() => undefined) : undefined;
+        setError({ id: copy ? 'unlock.ssoRequired' : 'unlock.ssoRequiredNoCopy' });
         setSsoInstead(info?.sso?.providerName);
       } else setError(step === 'password' && described.id === 'error.credentials' ? { id: 'unlock.wrong' } : described);
     } finally {
