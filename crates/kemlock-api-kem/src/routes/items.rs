@@ -27,7 +27,7 @@ use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
 use kemlock_app::put_batch::MAX_BATCH;
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
-use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError};
+use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError, check_write_rights};
 use kemlock_app::{AppError, SyncOutcome, SyncPage, b64url};
 use kemlock_domain::agents::MAX_SOCKETS_PER_RUNNER;
 use kemlock_domain::spaces::CollectionId;
@@ -163,6 +163,21 @@ where
     .await?
     .pop()
     .ok_or_else(|| Problem::bad_request("there is no item to write"))?;
+    match (write.owner, collection) {
+        (Owner::User(_), Some(_)) => {
+            return Err(Problem::bad_request(
+                "an item of a vault has no collectionId",
+            ));
+        }
+        (Owner::Space(_), None) => {
+            return Err(Problem::bad_request(
+                "an item of a space needs a collectionId",
+            ));
+        }
+        _ => {}
+    }
+    // Before the limits: only who may write an owner learns whether it has room.
+    check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
     let _turn = crate::limits::gate(actor.user).await;
     crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
     let item = match (write.owner, collection) {
@@ -253,6 +268,12 @@ where
     .into_iter()
     .map(|(collection, write)| (write, collection))
     .collect();
+    // Before the limits: only who may write an owner learns whether it has room, and only such
+    // owners are summed.
+    {
+        let named: Vec<_> = writes.iter().map(|(w, c)| (w, *c)).collect();
+        check_write_rights(&env.spaces, actor.user, &named).await?;
+    }
     let _turn = crate::limits::gate(actor.user).await;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();

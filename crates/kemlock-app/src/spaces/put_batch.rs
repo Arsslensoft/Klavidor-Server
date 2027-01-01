@@ -19,7 +19,7 @@ use crate::put_batch::MAX_BATCH;
 use crate::put_item::{check_key_version, names_account_key};
 use crate::signed_writes::refuses_unsigned_once;
 use kemlock_domain::spaces::{CollectionId, SpaceError, SpaceState, apply_space_write};
-use kemlock_domain::{ChangeId, Item, ItemError, ItemId, ItemWrite, Owner, SpaceId};
+use kemlock_domain::{ChangeId, Item, ItemError, ItemId, ItemWrite, Owner, SpaceId, UserId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug)]
@@ -30,6 +30,35 @@ pub struct PutSpaceBatch<R, I, V, N, C> {
     pub push: N,
     pub clock: C,
     pub config: AuthConfig,
+}
+
+/// Whether `actor` may write each of these at all: their own vault, or a collection of a space
+/// they may edit. The item routes ask before the storage limits are read, so that only someone who
+/// may write an owner learns whether it has room. What else a write needs is checked as before, by
+/// the use case that stores it.
+pub async fn check_write_rights<R: SpaceRepo>(
+    spaces: &R,
+    actor: UserId,
+    writes: &[(&ItemWrite, Option<CollectionId>)],
+) -> Result<(), SpacesError> {
+    let mut states: BTreeMap<SpaceId, SpaceState> = BTreeMap::new();
+    for (write, collection) in writes {
+        match write.owner {
+            Owner::User(user) if user == actor => {}
+            Owner::User(_) => {
+                return Err(SpacesError::from_item(write.id, ItemError::Forbidden));
+            }
+            Owner::Space(space) => {
+                let collection = collection
+                    .ok_or(SpaceError::Invalid("an item of a space needs a collection"))?;
+                if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(space) {
+                    slot.insert(load_state(spaces, space).await?);
+                }
+                SpaceAccess::authorize_write(&states[&space], actor, collection, None)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A refused key version of a vault item as this module's error.

@@ -102,3 +102,35 @@ async fn a_batch_that_is_too_long_or_repeats_an_item_is_refused_before_anything_
         );
     }
 }
+
+#[tokio::test]
+async fn a_stranger_is_not_told_whether_an_account_has_room() {
+    let app = App::new(true);
+    let client = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let sam = register_and_sign_in(&client, "sam@example.org").await;
+    let other = Client::new(app.router.clone(), app.clock.clone(), DpopSigner::es256());
+    let ana = register_and_sign_in(&other, "ana@example.org").await;
+    // Sam has no room for anything new.
+    app.api
+        .live
+        .set_storage_limits(kemlock_app::quota::StorageLimits {
+            total: None,
+            vault: Some(1),
+        });
+    let theirs = item_json(&sam.user_id, &new_item_id(), 1);
+    let single = put(&other, &ana, theirs.clone(), None).await;
+    assert_eq!(single.status, StatusCode::FORBIDDEN, "{:?}", single.json());
+    let batch = other
+        .send(
+            "POST",
+            "/kem/v1/items:batch",
+            Req {
+                body: Some(serde_json::json!({
+                    "writes": [{"expectedRevision": null, "item": theirs}],
+                })),
+                ..authed(&ana)
+            },
+        )
+        .await;
+    assert_eq!(batch.status, StatusCode::FORBIDDEN, "{:?}", batch.json());
+}
