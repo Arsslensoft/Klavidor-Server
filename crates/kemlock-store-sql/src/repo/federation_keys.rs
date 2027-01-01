@@ -15,7 +15,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::ServerId;
 use kemlock_federation::keyrecs::{
     HeldRotation, KeyStore, MAX_HELD_ROTATIONS, MAX_KEPT_RECORDS, PastKey, PendingAddresses,
-    StoredKeyRecord, still_kept,
+    StoredKeyRecord, rotation_old_key, still_kept,
 };
 use kemlock_federation::relay::{LearnedKey, OriginKeys};
 use sea_orm::ActiveValue::Set;
@@ -290,12 +290,15 @@ impl KeyStore for SqlStore {
         if already {
             return Ok(true);
         }
+        let replaced = rotation_old_key(&held.envelope);
         let waiting = peer_held_rotations::Entity::find()
             .filter(peer_held_rotations::Column::Server.eq(held.server.0))
             .all(self.writer())
             .await
             .store()?
-            .len();
+            .into_iter()
+            .filter(|row| rotation_old_key(&row.envelope) == replaced)
+            .count();
         if waiting >= MAX_HELD_ROTATIONS {
             return Ok(false);
         }
@@ -336,6 +339,18 @@ impl KeyStore for SqlStore {
     async fn drop_held_rotations(&self, server: ServerId) -> Result<(), StoreError> {
         peer_held_rotations::Entity::delete_many()
             .filter(peer_held_rotations::Column::Server.eq(server.0))
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn drop_held_rotation(
+        &self,
+        server: ServerId,
+        fingerprint: &str,
+    ) -> Result<(), StoreError> {
+        peer_held_rotations::Entity::delete_by_id((server.0, fingerprint.to_owned()))
             .exec(self.writer())
             .await
             .store()?;

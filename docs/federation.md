@@ -1189,14 +1189,16 @@ every peer. Both are envelopes whose body is deterministic CBOR:
 | 4 | issued at (Unix seconds) |
 | 5 | rotation only: the new descriptor, its envelope bytes, self-signed by the new key |
 
-A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
+A receiver first checks a record under the key it names (field 3), before it answers anything from
+the keys it holds: a record nobody signed gets the same answer whether or not the server is known
+here. A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
 accepts it only when the old key is the one it holds for that server, `issued at` is not more than
 300 seconds ahead of its clock (nor older than a descriptor lives, 37 days), and the new descriptor
 is for the same server, verifies under its own key and carries another key. The old key may be a
 stolen one, and a thief can make a new key and sign both, so a rotation **pins nothing until this
 server's admin confirms it**, as a promotion does (unless `federation_promotion` is `auto`, which
 applies it at once): it is kept, with the SHA-256 fingerprint of the new key (at most eight for one
-server), and the console lists it (`GET /admin/v1/federation/rotations`). The admin compares the
+server signed by the same key), and the console lists it (`GET /admin/v1/federation/rotations`). The admin compares the
 fingerprint with the peer's admin and confirms (`POST /admin/v1/federation/peers/{id}/rotation`,
 `?fingerprint=` when several wait) or refuses (`DELETE` on the same path), both with a step-up
 token. Until then the old key stays pinned and the new key's sessions are refused; a revocation of
@@ -1220,10 +1222,12 @@ not revoked but **contested** (peer state `contested`): no session is accepted f
 it, so nothing syncs either way, nothing it sent or holds is deleted, and the console shows it in a
 card of its own. Its admin settles it: unpair it and pair again with a new code, or, knowing the
 rotation was honest, trust it again (`DELETE /admin/v1/federation/peers/{id}/contest`, with a
-step-up token). A revocation signed by the key the receiver holds still revokes outright. So does
-a revocation of the key a waiting rotation would pin: the rotations held for the server are dropped,
-and a rotation from or to a revoked key is refused. A revocation of a key replaced longer ago does
-nothing, and so does the same record twice. One of a key the receiver doesn't know is refused, not
+step-up token). A revocation signed by the key the receiver holds still revokes outright, a
+contested peer too, and a contested peer whose pinned key is revoked can't be trusted again. So does
+a revocation of the key a waiting rotation would pin: the rotations that would pin it are dropped
+(with a learned key's copies, the key they replace), and a rotation from or to a revoked key is
+refused. A revocation of a key replaced longer ago does nothing, and so does the same record twice:
+a replaced key contests a peer once, whatever it signs afterwards. One of a key the receiver doesn't know is refused, not
 taken as known, so the sender offers it again once the rotation that brings the key has arrived;
 a server delivers its rotations before its revocations. The history of a peer's keys goes when the
 peer is unpaired.

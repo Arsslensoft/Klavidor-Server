@@ -1822,10 +1822,12 @@ impl KeyStore for MemoryStore {
         {
             return Ok(true);
         }
+        let replaced = crate::keyrecs::rotation_old_key(&held.envelope);
         let waiting = extras
             .held_rotations
             .iter()
             .filter(|h| h.server == held.server)
+            .filter(|h| crate::keyrecs::rotation_old_key(&h.envelope) == replaced)
             .count();
         if waiting >= crate::keyrecs::MAX_HELD_ROTATIONS {
             return Ok(false);
@@ -1840,6 +1842,17 @@ impl KeyStore for MemoryStore {
 
     async fn drop_held_rotations(&self, server: ServerId) -> Result<(), StoreError> {
         self.extras().held_rotations.retain(|h| h.server != server);
+        Ok(())
+    }
+
+    async fn drop_held_rotation(
+        &self,
+        server: ServerId,
+        fingerprint: &str,
+    ) -> Result<(), StoreError> {
+        self.extras()
+            .held_rotations
+            .retain(|h| h.server != server || h.fingerprint != fingerprint);
         Ok(())
     }
 
