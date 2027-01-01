@@ -338,6 +338,12 @@ fn agent_problem(error: AgentError) -> Problem {
             "This account has as many agent runners as it may",
         )
         .detail("remove a runner to pair another"),
+        AgentError::TooManySlots => Problem::new(
+            StatusCode::CONFLICT,
+            "too-many-slots",
+            "This account has as many open pairing or enrolment slots as it may",
+        )
+        .detail("finish or wait for an open pairing or enrolment to expire"),
         AgentError::RunnerBacklog(runner) => Problem::new(
             StatusCode::CONFLICT,
             "agent-conflict",
@@ -1526,6 +1532,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let enabled = env
         .agents
         .is_account_enabled(authed.actor.user)
@@ -1816,6 +1823,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let req: OpenPairRequest = body.json()?;
     let pairing_id = decode_array::<32>("pairingId", &req.pairing_id)?;
     let verifier = decode_array::<32>("pollVerifier", &req.poll_verifier)?;
@@ -2296,6 +2304,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let req: SasPhoneCommitRequest = body.json()?;
     let sas_id = decode_array::<32>("sasId", &req.sas_id)?;
     let c_phone = decode_array::<32>("cPhone", &req.c_phone)?;
@@ -2532,6 +2541,7 @@ where
     K: TokenSigner + Clone + 'static,
     A: AgentRepo + Clone + 'static,
 {
+    crate::limits::server_has_room(&env.api.live)?;
     let sas_id = decode_array::<32>("sasId", &sas_id_raw)?;
     let req: SasPhoneRevealRequest = body.json()?;
     let phone_init_body = decode("phoneInitBody", &req.phone_init_body)?;
@@ -3940,7 +3950,8 @@ fn doc_rebind_approver() {}
         (status = 201, description = "Candidate approver entry staged (180s TTL)", body = EnrollApproverResponse),
         (status = 400, description = "Malformed entry or invalid self-signature", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Agent Access disabled or runner token rejected", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Device already enrolled, slot exists, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Device already enrolled, slot exists, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -3983,7 +3994,8 @@ fn doc_update_approvers() {}
         (status = 201, description = "QR pairing slot opened", body = OpenPairResponse),
         (status = 400, description = "Malformed PhonePairInit or expired QR", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Not an active enrolled approver", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "Stale ApproverSetSigned, slot exists, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "Stale ApproverSetSigned, slot exists, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -4091,7 +4103,8 @@ fn doc_sas_start() {}
     responses(
         (status = 204, description = "Phone commitment C_phone recorded (Step A)"),
         (status = 404, description = "SAS session missing or expired", body = ProblemDoc, content_type = "application/problem+json"),
-        (status = 409, description = "C_phone already locked/committed or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "C_phone already locked/committed, too many open slots, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -4157,6 +4170,7 @@ fn doc_sas_runner_commit() {}
         (status = 400, description = "Opening does not match C_phone or invalid signature", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Caller is not the enrolling approver that committed C_phone", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "Runner has not committed yet, stale ApproverSetSigned, or replica server (home_server_required)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 507, description = "The server is almost out of space", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

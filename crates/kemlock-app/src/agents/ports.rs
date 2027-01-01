@@ -31,6 +31,9 @@ pub enum AgentError {
     /// The account has as many paired runners as it may.
     #[error("too many paired runners for this account")]
     TooManyRunners,
+    /// The account has as many unexpired pairing or enrolment slots as it may.
+    #[error("too many open pairing or enrolment slots for this account")]
+    TooManySlots,
     /// This runner has as many approver set boxes waiting as it may.
     #[error("conflict: a runner has not taken in earlier approver sets")]
     RunnerBacklog(RunnerId),
@@ -478,9 +481,10 @@ pub trait AgentRepo: Send + Sync {
         runner_id: RunnerId,
     ) -> impl Future<Output = Result<Option<RunnerManifest>, StoreError>> + Send;
 
-    /// Deletes up to `batch_limit` expired rows per ephemeral table (`agent_enroll_slots`,
-    /// `agent_pairing_slots`, `agent_sas_slots`, and expired/orphaned `agent_requests`). Returns
-    /// total rows removed.
+    /// Deletes expired rows of each ephemeral table (`agent_enroll_slots`,
+    /// `agent_pairing_slots`, `agent_sas_slots`, and expired/orphaned `agent_requests`),
+    /// `batch_limit` at a time, repeating a table until a pass finds fewer than that, with a
+    /// bound on the passes of one run. Returns total rows removed.
     fn purge_expired(
         &self,
         now: OffsetDateTime,

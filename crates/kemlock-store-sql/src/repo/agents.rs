@@ -16,7 +16,7 @@ use kemlock_domain::agents::{
     AgentAccountState, AgentNoticeItem, AgentNoticeKind, ApproverBinding, ApproverNotice,
     ApproverPendingRequest, CONTROL_TTL_SECS, DELIVERED_REQUEST_RETENTION_SECS, EnrollPhoneSlot,
     MAX_APPROVER_UPDATES_PER_RUNNER, MAX_CONTROLS_PER_RUNNER, MAX_GLOBAL_SAS_SLOTS,
-    MAX_NOTICE_BYTES_PER_RUNNER, MAX_RUNNERS_PER_USER,
+    MAX_NOTICE_BYTES_PER_RUNNER, MAX_OPEN_AGENT_SLOTS_PER_USER, MAX_RUNNERS_PER_USER,
     MAX_NOTICES_PAGE_LIMIT, MAX_NOTICES_PER_RUNNER, MAX_OPEN_REQUESTS_PER_RUNNER,
     MAX_PENDING_REQUESTS_PAGE_LIMIT, PairedRunner, PairingSlot, PendingAgentRequest,
     RELEASE_TRANSIT_GRACE_SECS, RunnerApproverUpdate, RunnerControlItem, RunnerInbox,
@@ -350,6 +350,51 @@ async fn require_approver_set_in(
             "agent access or its approver set changed since pairing started",
         )),
     }
+}
+
+/// How many full batches of one table one purge run deletes before it stops, so a flood of
+/// expired rows cannot hold the lease without end.
+const PURGE_PASSES: u32 = 32;
+
+/// Which open slots of an account are counted.
+#[derive(Clone, Copy)]
+enum SlotKind {
+    Enroll,
+    Pair,
+}
+
+/// Refuses a new pairing, SAS or enrolment slot past [`MAX_OPEN_AGENT_SLOTS_PER_USER`]. Called
+/// with the account's row locked, so two creates can't both take the last place.
+async fn require_slot_room_in(
+    txn: &DatabaseTransaction,
+    user: UserId,
+    now: OffsetDateTime,
+    kind: SlotKind,
+) -> Result<(), AgentError> {
+    match lock_account_in(txn, user).await? {
+        Some(_) => {}
+        None => return Err(AgentError::NotEnabled),
+    }
+    let held = match kind {
+        SlotKind::Enroll => db_agent(
+            enroll_slots::Entity::find()
+                .filter(enroll_slots::Column::UserId.eq(user.0))
+                .filter(enroll_slots::Column::ExpiresAt.gt(utc(now)))
+                .count(txn)
+                .await,
+        )?,
+        SlotKind::Pair => db_agent(
+            pairing_slots::Entity::find()
+                .filter(pairing_slots::Column::UserId.eq(user.0))
+                .filter(pairing_slots::Column::ExpiresAt.gt(utc(now)))
+                .count(txn)
+                .await,
+        )?,
+    };
+    if held >= MAX_OPEN_AGENT_SLOTS_PER_USER as u64 {
+        return Err(AgentError::TooManySlots);
+    }
+    Ok(())
 }
 
 /// Refuses a runner past [`MAX_RUNNERS_PER_USER`]. Called with the account's row locked, so two
@@ -978,30 +1023,33 @@ impl AgentRepo for SqlStore {
     async fn create_enroll_slot(
         &self,
         slot: &EnrollPhoneSlot,
-        _now: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<(), AgentError> {
-        let model = enroll_slots::ActiveModel {
-            enroll_id: Set(slot.enroll_id.to_vec()),
-            user_id: Set(slot.user.0),
-            candidate_device_id: Set(slot.candidate_device_id.0),
-            candidate_approver_id: Set(slot.candidate_approver_id.0),
-            entry_bytes: Set(slot.entry_bytes.clone()),
-            sig: Set(slot.sig.clone()),
-            mac: Set(slot.mac.to_vec()),
-            created_at: Set(utc(slot.created_at)),
-            expires_at: Set(utc(slot.expires_at)),
-            dpop_jkt: Set(slot.dpop_jkt.clone()),
-        };
-        match enroll_slots::Entity::insert(model)
-            .exec(self.writer())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if is_unique_violation(&e) => {
-                Err(AgentError::Conflict("enrollment slot already exists"))
+        let txn = db_agent(self.writer().begin().await)?;
+        let outcome = async {
+            require_slot_room_in(&txn, slot.user, now, SlotKind::Enroll).await?;
+            let model = enroll_slots::ActiveModel {
+                enroll_id: Set(slot.enroll_id.to_vec()),
+                user_id: Set(slot.user.0),
+                candidate_device_id: Set(slot.candidate_device_id.0),
+                candidate_approver_id: Set(slot.candidate_approver_id.0),
+                entry_bytes: Set(slot.entry_bytes.clone()),
+                sig: Set(slot.sig.clone()),
+                mac: Set(slot.mac.to_vec()),
+                created_at: Set(utc(slot.created_at)),
+                expires_at: Set(utc(slot.expires_at)),
+                dpop_jkt: Set(slot.dpop_jkt.clone()),
+            };
+            match enroll_slots::Entity::insert(model).exec(&txn).await {
+                Ok(_) => Ok(()),
+                Err(e) if is_unique_violation(&e) => {
+                    Err(AgentError::Conflict("enrollment slot already exists"))
+                }
+                Err(e) => Err(AgentError::Store(map_db(e))),
             }
-            Err(e) => Err(AgentError::Store(map_db(e))),
         }
+        .await;
+        finish_agent(txn, outcome).await
     }
 
     async fn get_enroll_slot(
@@ -1037,38 +1085,41 @@ impl AgentRepo for SqlStore {
     async fn create_pairing_slot(
         &self,
         slot: &PairingSlot,
-        _now: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<(), AgentError> {
-        let model = pairing_slots::ActiveModel {
-            pairing_id: Set(slot.pairing_id.to_vec()),
-            user_id: Set(slot.user.0),
-            enrolling_approver_id: Set(slot.enrolling_approver_id.0),
-            poll_verifier: Set(slot.poll_verifier.to_vec()),
-            phone_init_body: Set(slot.phone_init_body.clone()),
-            phone_sig: Set(slot.phone_sig.clone()),
-            phone_mac: Set(slot.phone_mac.to_vec()),
-            runner_commit_body: Set(None),
-            runner_sig: Set(None),
-            runner_mac: Set(None),
-            runner_id: Set(None),
-            runner_dpop_jkt: Set(None),
-            activated: Set(false),
-            staged_access_token: Set(None),
-            staged_refresh_token: Set(None),
-            staged_expires_in: Set(None),
-            created_at: Set(utc(slot.created_at)),
-            expires_at: Set(utc(slot.expires_at)),
-        };
-        match pairing_slots::Entity::insert(model)
-            .exec(self.writer())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if is_unique_violation(&e) => {
-                Err(AgentError::Conflict("pairing slot already exists"))
+        let txn = db_agent(self.writer().begin().await)?;
+        let outcome = async {
+            require_slot_room_in(&txn, slot.user, now, SlotKind::Pair).await?;
+            let model = pairing_slots::ActiveModel {
+                pairing_id: Set(slot.pairing_id.to_vec()),
+                user_id: Set(slot.user.0),
+                enrolling_approver_id: Set(slot.enrolling_approver_id.0),
+                poll_verifier: Set(slot.poll_verifier.to_vec()),
+                phone_init_body: Set(slot.phone_init_body.clone()),
+                phone_sig: Set(slot.phone_sig.clone()),
+                phone_mac: Set(slot.phone_mac.to_vec()),
+                runner_commit_body: Set(None),
+                runner_sig: Set(None),
+                runner_mac: Set(None),
+                runner_id: Set(None),
+                runner_dpop_jkt: Set(None),
+                activated: Set(false),
+                staged_access_token: Set(None),
+                staged_refresh_token: Set(None),
+                staged_expires_in: Set(None),
+                created_at: Set(utc(slot.created_at)),
+                expires_at: Set(utc(slot.expires_at)),
+            };
+            match pairing_slots::Entity::insert(model).exec(&txn).await {
+                Ok(_) => Ok(()),
+                Err(e) if is_unique_violation(&e) => {
+                    Err(AgentError::Conflict("pairing slot already exists"))
+                }
+                Err(e) => Err(AgentError::Store(map_db(e))),
             }
-            Err(e) => Err(AgentError::Store(map_db(e))),
         }
+        .await;
+        finish_agent(txn, outcome).await
     }
 
     async fn get_pairing_slot(
@@ -1354,6 +1405,21 @@ impl AgentRepo for SqlStore {
         let columns = self.columns();
         let txn = db_agent(self.writer().begin().await)?;
         let outcome = async {
+            match lock_account_in(&txn, user).await? {
+                Some(_) => {}
+                None => return Err(AgentError::NotEnabled),
+            }
+            let held = db_agent(
+                sas_slots::Entity::find()
+                    .filter(sas_slots::Column::UserId.eq(user.0))
+                    .filter(sas_slots::Column::ExpiresAt.gt(utc(now)))
+                    .filter(sas_slots::Column::SasId.ne(sas_id.to_vec()))
+                    .count(&txn)
+                    .await,
+            )?;
+            if held >= MAX_OPEN_AGENT_SLOTS_PER_USER as u64 {
+                return Err(AgentError::TooManySlots);
+            }
             let updated = db_agent(
                 sas_slots::Entity::update_many()
                     .set(sas_slots::ActiveModel {
@@ -2524,103 +2590,133 @@ impl AgentRepo for SqlStore {
         let grace_cutoff = now - Duration::seconds(RELEASE_TRANSIT_GRACE_SECS);
         let mut deleted: u64 = 0;
 
-        let enroll_ids: Vec<Vec<u8>> = enroll_slots::Entity::find()
-            .filter(enroll_slots::Column::ExpiresAt.lte(utc(now)))
-            .select_only()
-            .column(enroll_slots::Column::EnrollId)
-            .limit(cap)
-            .into_tuple()
-            .all(self.writer())
-            .await
-            .store()?;
-        if !enroll_ids.is_empty() {
-            deleted += enroll_slots::Entity::delete_many()
-                .filter(enroll_slots::Column::EnrollId.is_in(enroll_ids))
-                .exec(self.writer())
+        for _ in 0..PURGE_PASSES {
+            let enroll_ids: Vec<Vec<u8>> = enroll_slots::Entity::find()
+                .filter(enroll_slots::Column::ExpiresAt.lte(utc(now)))
+                .select_only()
+                .column(enroll_slots::Column::EnrollId)
+                .limit(cap)
+                .into_tuple()
+                .all(self.writer())
                 .await
-                .store()?
-                .rows_affected;
+                .store()?;
+            let found = enroll_ids.len() as u64;
+            if !enroll_ids.is_empty() {
+                deleted += enroll_slots::Entity::delete_many()
+                    .filter(enroll_slots::Column::EnrollId.is_in(enroll_ids))
+                    .exec(self.writer())
+                    .await
+                    .store()?
+                    .rows_affected;
+            }
+            if found < cap {
+                break;
+            }
         }
 
-        let pair_ids: Vec<Vec<u8>> = pairing_slots::Entity::find()
-            .filter(pairing_slots::Column::ExpiresAt.lte(utc(now)))
-            .select_only()
-            .column(pairing_slots::Column::PairingId)
-            .limit(cap)
-            .into_tuple()
-            .all(self.writer())
-            .await
-            .store()?;
-        if !pair_ids.is_empty() {
-            deleted += pairing_slots::Entity::delete_many()
-                .filter(pairing_slots::Column::PairingId.is_in(pair_ids))
-                .exec(self.writer())
+        for _ in 0..PURGE_PASSES {
+            let pair_ids: Vec<Vec<u8>> = pairing_slots::Entity::find()
+                .filter(pairing_slots::Column::ExpiresAt.lte(utc(now)))
+                .select_only()
+                .column(pairing_slots::Column::PairingId)
+                .limit(cap)
+                .into_tuple()
+                .all(self.writer())
                 .await
-                .store()?
-                .rows_affected;
+                .store()?;
+            let found = pair_ids.len() as u64;
+            if !pair_ids.is_empty() {
+                deleted += pairing_slots::Entity::delete_many()
+                    .filter(pairing_slots::Column::PairingId.is_in(pair_ids))
+                    .exec(self.writer())
+                    .await
+                    .store()?
+                    .rows_affected;
+            }
+            if found < cap {
+                break;
+            }
         }
 
-        let sas_ids: Vec<Vec<u8>> = sas_slots::Entity::find()
-            .filter(sas_slots::Column::ExpiresAt.lte(utc(now)))
-            .select_only()
-            .column(sas_slots::Column::SasId)
-            .limit(cap)
-            .into_tuple()
-            .all(self.writer())
-            .await
-            .store()?;
-        if !sas_ids.is_empty() {
-            deleted += sas_slots::Entity::delete_many()
-                .filter(sas_slots::Column::SasId.is_in(sas_ids))
-                .exec(self.writer())
+        for _ in 0..PURGE_PASSES {
+            let sas_ids: Vec<Vec<u8>> = sas_slots::Entity::find()
+                .filter(sas_slots::Column::ExpiresAt.lte(utc(now)))
+                .select_only()
+                .column(sas_slots::Column::SasId)
+                .limit(cap)
+                .into_tuple()
+                .all(self.writer())
                 .await
-                .store()?
-                .rows_affected;
+                .store()?;
+            let found = sas_ids.len() as u64;
+            if !sas_ids.is_empty() {
+                deleted += sas_slots::Entity::delete_many()
+                    .filter(sas_slots::Column::SasId.is_in(sas_ids))
+                    .exec(self.writer())
+                    .await
+                    .store()?
+                    .rows_affected;
+            }
+            if found < cap {
+                break;
+            }
         }
 
-        let req_ids: Vec<Uuid> = requests::Entity::find()
-            .filter(requests::Column::ExpiresAt.lte(utc(now)))
-            .filter(
-                Condition::any()
-                    .add(requests::Column::ReleaseBox.is_null())
-                    .add(requests::Column::ExpiresAt.lt(utc(grace_cutoff))),
-            )
-            .select_only()
-            .column(requests::Column::RequestId)
-            .limit(cap)
-            .into_tuple()
-            .all(self.writer())
-            .await
-            .store()?;
-        if !req_ids.is_empty() {
-            deleted += requests::Entity::delete_many()
-                .filter(requests::Column::RequestId.is_in(req_ids))
-                .exec(self.writer())
+        for _ in 0..PURGE_PASSES {
+            let req_ids: Vec<Uuid> = requests::Entity::find()
+                .filter(requests::Column::ExpiresAt.lte(utc(now)))
+                .filter(
+                    Condition::any()
+                        .add(requests::Column::ReleaseBox.is_null())
+                        .add(requests::Column::ExpiresAt.lt(utc(grace_cutoff))),
+                )
+                .select_only()
+                .column(requests::Column::RequestId)
+                .limit(cap)
+                .into_tuple()
+                .all(self.writer())
                 .await
-                .store()?
-                .rows_affected;
+                .store()?;
+            let found = req_ids.len() as u64;
+            if !req_ids.is_empty() {
+                deleted += requests::Entity::delete_many()
+                    .filter(requests::Column::RequestId.is_in(req_ids))
+                    .exec(self.writer())
+                    .await
+                    .store()?
+                    .rows_affected;
+            }
+            if found < cap {
+                break;
+            }
         }
 
         let control_cutoff = now - Duration::seconds(CONTROL_TTL_SECS);
-        let control_ids: Vec<Uuid> = controls::Entity::find()
-            .filter(controls::Column::CreatedAt.lt(utc(control_cutoff)))
-            .select_only()
-            .column(controls::Column::ControlId)
-            .limit(cap)
-            .into_tuple()
-            .all(self.writer())
-            .await
-            .store()?;
-        if !control_ids.is_empty() {
-            // The key is `(runner_id, control_id)`: the age test keeps another runner's newer
-            // control of the same id.
-            deleted += controls::Entity::delete_many()
-                .filter(controls::Column::ControlId.is_in(control_ids))
+        for _ in 0..PURGE_PASSES {
+            let control_ids: Vec<Uuid> = controls::Entity::find()
                 .filter(controls::Column::CreatedAt.lt(utc(control_cutoff)))
-                .exec(self.writer())
+                .select_only()
+                .column(controls::Column::ControlId)
+                .limit(cap)
+                .into_tuple()
+                .all(self.writer())
                 .await
-                .store()?
-                .rows_affected;
+                .store()?;
+            let found = control_ids.len() as u64;
+            if !control_ids.is_empty() {
+                // The key is `(runner_id, control_id)`: the age test keeps another runner's newer
+                // control of the same id.
+                deleted += controls::Entity::delete_many()
+                    .filter(controls::Column::ControlId.is_in(control_ids))
+                    .filter(controls::Column::CreatedAt.lt(utc(control_cutoff)))
+                    .exec(self.writer())
+                    .await
+                    .store()?
+                    .rows_affected;
+            }
+            if found < cap {
+                break;
+            }
         }
 
         Ok(deleted)

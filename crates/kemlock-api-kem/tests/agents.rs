@@ -1340,6 +1340,57 @@ async fn runners_do_not_use_up_their_owners_request_budget() {
     assert_eq!(owner.status, StatusCode::OK, "{:?}", owner.json());
 }
 
+#[tokio::test]
+async fn pairing_and_enrolment_wait_while_the_disk_is_low() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, _pc, _set1, _h1, _set1_signed) =
+        enable_phone1(&h, &phone, "slots-disk@example.org").await;
+    let phone2 = h.client();
+    let email = "slots-disk@example.org";
+    let p2 = sign_in_reply(
+        &phone2,
+        email,
+        json!({"name": "iPad", "kind": "kemlock-ios"}),
+    )
+    .await;
+    assert_eq!(p2.status, StatusCode::OK);
+    let sess2 = common::Session::from_tokens(&p2.json()["tokens"]);
+    let dev2 = Uuid::parse_str(&sess2.device_id).expect("dev2");
+    let pc2 = PhoneCrypto::generate(2, dev2, "iPad", h.app.now());
+    let enroll_keys = EnrollPhoneKeys::derive(&[0x5B; 32]).expect("enroll keys");
+    let (eb, esig, emac) =
+        sign_enroll_candidate(&pc2.entry, &pc2.approver_sk, &enroll_keys.k_enroll).expect("sign");
+    h.app.api.live.set_storage_low(true);
+    let refused = phone2
+        .post_authed(
+            "/kem/v1/agents/approvers/enroll",
+            &sess2.access_token,
+            json!({
+                "enrollId": b64(&enroll_keys.enroll_id),
+                "entry": b64(&eb),
+                "sig": b64(&esig),
+                "mac": b64(&emac),
+            }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::INSUFFICIENT_STORAGE);
+    let pair = phone
+        .post_authed(
+            "/kem/v1/agents/pair",
+            &sess.access_token,
+            json!({
+                "pairingId": b64(&[0x11; 32]),
+                "pollVerifier": b64(&[0x12; 32]),
+                "phoneInitBody": b64(&[1, 2, 3]),
+                "phoneSig": b64(&[4, 5, 6]),
+                "phoneMac": b64(&[0x13; 32]),
+            }),
+        )
+        .await;
+    assert_eq!(pair.status, StatusCode::INSUFFICIENT_STORAGE);
+}
+
 /// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
 async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
     const PATH: &str = "/kem/v1/agents/runner/token/refresh";
