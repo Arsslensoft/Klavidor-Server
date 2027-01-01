@@ -797,7 +797,9 @@ later one is brought back to that); no row is added while the server's disk is u
 floor, for a file larger than this server takes, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
 storage; and a Send that got longer without room for it keeps the content held here, while the
 rest of its revision is taken. Files copied
-with their Sends count to the 2 GiB an hour taken from one peer, also when the copy didn't finish. A row already held takes the larger of the two view counts, so
+with their Sends count to the 2 GiB an hour taken from one peer: what a peer really sent stays
+counted, what didn't arrive is given back, and a file half copied is kept for the next visit. A
+file is left for later, without reserving, once the visit has no time left. A row already held takes the larger of the two view counts, so
 a view limit used up at one server stays used up at the others: from any server in the vault's set for
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server

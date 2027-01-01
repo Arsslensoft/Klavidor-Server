@@ -798,14 +798,26 @@ impl<S: FedStore> Replica<S> {
                 None => true,
             };
             if !present && !have_row && file.size <= ON_DEMAND_THRESHOLD {
-                // Held to so many bytes an hour from one peer, as attachments are. What didn't
-                // arrive is not given back: a peer can't have it copied again and again.
+                // Left for later, without reserving, once the visit has no time left.
+                if Instant::now() >= until {
+                    report.deferred += 1;
+                    return Ok(false);
+                }
+                // Held to so many bytes an hour from one peer, as attachments are. What arrived
+                // is kept for the next visit; only what didn't come is given back.
                 if !self.reserve_taken(peer, file.size) {
                     report.deferred += 1;
                     return Ok(false);
                 }
                 let fetched = self
-                    .fetch_file_until(channel, owner, file.blob, file.size, Some(until), None)
+                    .fetch_file_until(
+                        channel,
+                        owner,
+                        file.blob,
+                        file.size,
+                        Some(until),
+                        Some(peer),
+                    )
                     .await;
                 match fetched {
                     Ok(true) => report.fetched += 1,
@@ -1266,6 +1278,26 @@ mod tests {
         assert_eq!((report.fetched, report.deferred), (0, 1));
         assert!(t.b.store.send(send.id).is_none());
         assert_eq!(t.b_files.get(send.file.expect("file").blob), None);
+    }
+
+    #[tokio::test]
+    async fn a_visit_with_no_time_left_does_not_use_the_hourly_share() {
+        let mut t = pair().await;
+        t.b = t.b.with_take_back_budget(600);
+        let send = t.file_send(600, SendFileFormat::Kma1);
+        let mut channel = Direct {
+            remote: &t.a,
+            caller: t.b_id,
+        };
+        let report = t
+            .b
+            .sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
+            .await
+            .expect("sync");
+        assert_eq!((report.fetched, report.deferred), (0, 1));
+        assert!(t.b.store.send(send.id).is_none());
+        // The share is untouched: a later visit can still take the file.
+        assert!(t.b.reserve_taken(t.a_id, 600));
     }
 
     #[tokio::test]
