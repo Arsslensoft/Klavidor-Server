@@ -176,7 +176,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     /// Stores the tags that came with a single write and shapes the answer: the item as before,
     /// plus `tagsStored` and `matches` when the write carried tags. The item is already written, so
     /// a store failure here leaves it without tags and is only logged.
-    pub(crate) async fn answer_with_tags<R: SpaceRepo>(
+    pub(crate) async fn answer_with_tags<R: SpaceRepo + Clone + 'static>(
         &self,
         spaces: R,
         actor: &Actor,
@@ -192,17 +192,29 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let outcome = if self.live.storage_low() {
             not_stored()
         } else {
-            let _turn = crate::limits::dedup_turn(actor.user).await;
-            StoreTags {
-                tags: self.store.clone(),
-                spaces,
-            }
-            .after_write(actor, item, tags)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "couldn't store an item's tags");
-                not_stored()
+            let store = self.store.clone();
+            let actor = *actor;
+            let item = item.clone();
+            // The turn lives in the task, so a dropped request does not start another listing
+            // while this matching is still running.
+            self.to_its_end("storing an item's tags", async move {
+                let _turn = crate::limits::dedup_turn(actor.user).await;
+                Ok(StoreTags {
+                    tags: store,
+                    spaces,
+                }
+                .after_write(&actor, &item, tags)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "couldn't store an item's tags");
+                    TagOutcome {
+                        stored: false,
+                        matches: Vec::new(),
+                    }
+                }))
             })
+            .await
+            .unwrap_or_else(|_| not_stored())
         };
         answer["tagsStored"] = json!(outcome.stored);
         if outcome.stored {
@@ -219,7 +231,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
 
     /// [`answer_with_tags`](Self::answer_with_tags) for a batch: the items as before, plus `tags`
     /// (one entry per write that carried tags) when any did.
-    pub(crate) async fn answer_batch_with_tags<R: SpaceRepo>(
+    pub(crate) async fn answer_batch_with_tags<R: SpaceRepo + Clone + 'static>(
         &self,
         spaces: R,
         actor: &Actor,
@@ -252,17 +264,25 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let outcomes: Vec<(ItemId, TagOutcome)> = if self.live.storage_low() {
             not_stored()
         } else {
-            let _turn = crate::limits::dedup_turn(actor.user).await;
-            StoreTags {
-                tags: self.store.clone(),
-                spaces,
-            }
-            .after_batch(actor, items, tags)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "couldn't store a batch's tags");
-                not_stored()
+            let store = self.store.clone();
+            let actor = *actor;
+            let items = items.to_vec();
+            let fallback = not_stored();
+            self.to_its_end("storing a batch's tags", async move {
+                let _turn = crate::limits::dedup_turn(actor.user).await;
+                Ok(StoreTags {
+                    tags: store,
+                    spaces,
+                }
+                .after_batch(&actor, &items, tags)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "couldn't store a batch's tags");
+                    fallback
+                }))
             })
+            .await
+            .unwrap_or_else(|_| not_stored())
         };
         answer["tags"] = Value::Array(
             outcomes
@@ -490,14 +510,24 @@ where
     if !tags.tags.is_empty() {
         crate::limits::server_has_room(&env.api.live)?;
     }
-    let _turn = crate::limits::dedup_turn(caller.actor().user).await;
-    let matches = BackfillTags {
-        tags: env.store.clone(),
-        items: env.store.clone(),
-        spaces: env.spaces.clone(),
-    }
-    .execute(&caller.actor(), id, expected, tags)
-    .await?;
+    let actor = caller.actor();
+    let tags_store = env.store.clone();
+    let items = env.store.clone();
+    let spaces = env.spaces.clone();
+    let matches = env
+        .api
+        .to_its_end("storing an item's tags", async move {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            BackfillTags {
+                tags: tags_store,
+                items,
+                spaces,
+            }
+            .execute(&actor, id, expected, tags)
+            .await
+            .map_err(Problem::from)
+        })
+        .await?;
     Ok(Json(MatchesResponse {
         matches: matches.iter().map(|i| i.0).collect(),
     }))
@@ -516,15 +546,27 @@ where
     Q: SpaceRepo + Clone + 'static,
 {
     let owner = owner_of(query)?;
+    let actor = caller.actor();
+    let tags = env.store.clone();
+    let dismissals = env.store.clone();
+    let spaces = env.spaces.clone();
     // One at a time for an account: a listing reads and groups everything the owner tagged.
-    let _turn = crate::limits::dedup_turn(caller.actor().user).await;
-    let report = ListDuplicates {
-        tags: env.store.clone(),
-        dismissals: env.store.clone(),
-        spaces: env.spaces.clone(),
-    }
-    .execute(&caller.actor(), owner)
-    .await?;
+    // The turn lives in the task, so a dropped request does not start another listing while
+    // this grouping is still running.
+    let report = env
+        .api
+        .to_its_end("listing duplicates", async move {
+            let _turn = crate::limits::dedup_turn(actor.user).await;
+            ListDuplicates {
+                tags,
+                dismissals,
+                spaces,
+            }
+            .execute(&actor, owner)
+            .await
+            .map_err(Problem::from)
+        })
+        .await?;
     Ok(Json(DuplicatesResponse::of(owner, &report)))
 }
 

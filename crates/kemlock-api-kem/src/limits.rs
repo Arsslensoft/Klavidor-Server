@@ -9,8 +9,8 @@ use kemlock_app::quota::StorageUse;
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-use tokio::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 /// What a value sealed again may gain over the one it replaces without being counted as growth.
 const RESEAL_SLACK: u64 = 256;
@@ -24,12 +24,20 @@ pub(crate) async fn gate(user: UserId) -> MutexGuard<'static, ()> {
     GATES[stripe(user, GATES.len())].lock().await
 }
 
-/// `user`'s turn for the duplicate cleaner's reading: one listing or tag upload of an account
-/// runs at a time. Which accounts share a turn depends on a key of this process, so nobody can
-/// choose it.
-pub(crate) async fn dedup_turn(user: UserId) -> MutexGuard<'static, ()> {
-    static TURNS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
-    TURNS[stripe(user, TURNS.len())].lock().await
+/// One listing or tag upload of an account runs at a time. Each account has its own turn, so
+/// one account's reading does not hold up another's writes.
+pub(crate) async fn dedup_turn(user: UserId) -> OwnedMutexGuard<()> {
+    static TURNS: LazyLock<StdMutex<HashMap<UserId, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| StdMutex::new(HashMap::new()));
+    let lock = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, lock| Arc::strong_count(lock) > 1);
+        turns
+            .entry(user)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
 }
 
 /// Which of `stripes` turns is `user`'s, by a hash keyed for this process: a client picks its
@@ -263,4 +271,31 @@ pub(crate) async fn check_items<S: ItemStore>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn one_account_does_not_hold_another_accounts_duplicate_turn() {
+        let a = UserId::random();
+        let b = UserId::random();
+        let held = dedup_turn(a).await;
+        let other = tokio::time::timeout(Duration::from_millis(200), dedup_turn(b)).await;
+        assert!(other.is_ok(), "another account waited on this one's turn");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn one_account_takes_its_duplicate_turn_alone() {
+        let a = UserId::random();
+        let held = dedup_turn(a).await;
+        let same = tokio::time::timeout(Duration::from_millis(50), dedup_turn(a)).await;
+        assert!(same.is_err(), "the same account took two turns at once");
+        drop(held);
+        let again = tokio::time::timeout(Duration::from_millis(200), dedup_turn(a)).await;
+        assert!(again.is_ok());
+    }
 }
