@@ -758,6 +758,20 @@ async fn owner_cursors(store: &SqlStore) {
     assert!(cut.more);
     let ids: Vec<ItemId> = cut.items.iter().map(|i| i.id).collect();
     assert_eq!(ids, want[..105]);
+
+    // The byte budget is the page's, not each chunk's: large items in two chunks share it.
+    for owner in [many[0].0, many[109].0] {
+        for _ in 0..3 {
+            let mut large = draft(ItemId::random(), owner, None, 1);
+            large.ciphertext = Some(vec![7; 1024 * 1024 + 1]);
+            put(store, large).await;
+        }
+    }
+    let shared = ItemStore::changes_since_each(store, &many, 500)
+        .await
+        .expect("changes_since_each");
+    assert_eq!(shared.items.len(), 110 + 3);
+    assert!(shared.more);
 }
 
 /// A page stops at its byte budget, always holds one item, and the next page goes on from there.

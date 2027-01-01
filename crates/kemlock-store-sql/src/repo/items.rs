@@ -327,46 +327,41 @@ impl ItemStore for SqlStore {
     /// Owners that hold the same vector (every owner that is new to the device holds the empty
     /// one) share one branch of the condition, so a first sync is a single branch whatever the
     /// number of spaces. The branches are `OR`ed, in chunks of [`GROUPS_PER_QUERY`] because
-    /// SQLite limits how deep one expression may nest. Ordering, the extra row that says whether
-    /// more follow and the prefix argument are those of `changes_since`; the page is the first
-    /// `limit` of every chunk's rows, see [`EachPage::merge`].
+    /// SQLite limits how deep one expression may nest. Ordering, saying whether more follow and the
+    /// prefix argument are those of `changes_since`; the page is the first of all chunks' rows,
+    /// see `page_of_each`.
     async fn changes_since_each(
         &self,
         owners: &[(Owner, VersionVector)],
         limit: u32,
     ) -> Result<EachPage, StoreError> {
         let limit = limit.max(1);
-        let mut parts = Vec::new();
-        for chunk in group_by_cursor(owners).chunks(GROUPS_PER_QUERY) {
-            let mut any = Condition::any();
-            for (group, since) in chunk {
-                let mut branch = Condition::all().add(owner_condition(group));
-                if !since.is_empty() {
-                    branch = branch.add(uncovered_condition(since));
+        let queries = group_by_cursor(owners)
+            .chunks(GROUPS_PER_QUERY)
+            .map(|chunk| {
+                let mut any = Condition::any();
+                for (group, since) in chunk {
+                    let mut branch = Condition::all().add(owner_condition(group));
+                    if !since.is_empty() {
+                        branch = branch.add(uncovered_condition(since));
+                    }
+                    any = any.add(branch);
                 }
-                any = any.add(branch);
-            }
-            let query = items::Entity::find()
-                .filter(any)
-                .filter(not_held())
-                .order_by_asc(items::Column::Origin)
-                .order_by_asc(items::Column::Seq);
-            let fits = self.rows_within_budget(query.clone(), limit).await?;
-            let page_len = usize::try_from(fits).unwrap_or(usize::MAX);
-            let mut rows = query
-                .limit(u64::from(fits) + 1)
-                .all(self.reader())
-                .await
-                .store()?;
-            let more = rows.len() > page_len;
-            rows.truncate(page_len);
-            let found = rows
-                .into_iter()
-                .map(items::Model::into_domain)
-                .collect::<Result<Vec<_>, _>>()?;
-            parts.push((found, more));
-        }
-        Ok(EachPage::merge(parts, limit))
+                items::Entity::find()
+                    .filter(any)
+                    .filter(not_held())
+                    .order_by_asc(items::Column::Origin)
+                    .order_by_asc(items::Column::Seq)
+            })
+            .collect();
+        let (parts, more) = self.page_of_each(queries, limit).await?;
+        let mut items = parts
+            .into_iter()
+            .flatten()
+            .map(items::Model::into_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        items.sort_by_key(|item| (item.change.origin, item.change.seq));
+        Ok(EachPage { items, more })
     }
 
     async fn latest_each(
@@ -396,44 +391,35 @@ impl ItemStore for SqlStore {
 
     /// The held items of each collection that its vector doesn't cover, in the order and with the
     /// prefix argument of `changes_since`: one query per collection, as few collections have any
-    /// held item, and then the first `limit` of all of them.
+    /// held item, and then the first of all of them, see `page_of_each`.
     async fn held_since_each(
         &self,
         collections: &[(CollectionId, VersionVector)],
         limit: u32,
     ) -> Result<HeldPage, StoreError> {
         let limit = limit.max(1);
-        let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        let queries = collections
+            .iter()
+            .map(|(collection, since)| {
+                let mut query = items::Entity::find()
+                    .filter(Condition::all().add(Expr::exists(held_row())))
+                    .filter(Condition::all().add(Expr::exists(in_collection(*collection))));
+                if !since.is_empty() {
+                    query = query.filter(uncovered_condition(since));
+                }
+                query
+                    .order_by_asc(items::Column::Origin)
+                    .order_by_asc(items::Column::Seq)
+            })
+            .collect();
+        let (parts, more) = self.page_of_each(queries, limit).await?;
         let mut found: Vec<(CollectionId, Item)> = Vec::new();
-        let mut more = false;
-        for (collection, since) in collections {
-            let mut query = items::Entity::find()
-                .filter(Condition::all().add(Expr::exists(held_row())))
-                .filter(Condition::all().add(Expr::exists(in_collection(*collection))));
-            if !since.is_empty() {
-                query = query.filter(uncovered_condition(since));
-            }
-            let query = query
-                .order_by_asc(items::Column::Origin)
-                .order_by_asc(items::Column::Seq);
-            let fits = self.rows_within_budget(query.clone(), limit).await?;
-            let part_len = usize::try_from(fits).unwrap_or(usize::MAX);
-            let mut rows = query
-                .limit(u64::from(fits) + 1)
-                .all(self.reader())
-                .await
-                .store()?;
-            more |= rows.len() > part_len;
-            rows.truncate(part_len);
+        for ((collection, _), rows) in collections.iter().zip(parts) {
             for row in rows {
                 found.push((*collection, row.into_domain()?));
             }
         }
         found.sort_by_key(|(_, item)| (item.change.origin, item.change.seq));
-        if found.len() > page_len {
-            found.truncate(page_len);
-            more = true;
-        }
         Ok(HeldPage { items: found, more })
     }
 
@@ -601,14 +587,9 @@ impl SqlStore {
         query: Select<items::Entity>,
         limit: u32,
     ) -> Result<u32, StoreError> {
-        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
-        let size = match self.reader().get_database_backend() {
-            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
-            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
-        };
         let sizes: Vec<i64> = query
             .select_only()
-            .column_as(Expr::cust(size), "bytes")
+            .column_as(Expr::cust(self.ciphertext_length()), "bytes")
             .limit(u64::from(limit))
             .into_tuple()
             .all(self.reader())
@@ -626,6 +607,72 @@ impl SqlStore {
             return Ok(limit);
         }
         Ok(u32::try_from(fitting.max(1)).unwrap_or(limit))
+    }
+
+    /// How long a row's ciphertext is, in SQL.
+    fn ciphertext_length(&self) -> &'static str {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        match self.reader().get_database_backend() {
+            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
+            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
+        }
+    }
+
+    /// The first rows of several queries, each in (origin, seq) order: at most `limit` of them
+    /// all, in that order, whose ciphertexts stay within [`MAX_PAGE_BYTES`] together, and at least
+    /// one. Positions and lengths are read first, so no more than the page is ever loaded. Each
+    /// query gives a prefix of its own rows, also when writes land in between. Returns the rows
+    /// of each query, and whether more follow.
+    async fn page_of_each(
+        &self,
+        queries: Vec<Select<items::Entity>>,
+        limit: u32,
+    ) -> Result<(Vec<Vec<items::Model>>, bool), StoreError> {
+        let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        // The first `limit` positions of all read so far, each with its length and its query.
+        let mut first: Vec<(Uuid, i64, i64, usize)> = Vec::new();
+        let mut seen = 0usize;
+        for (at, query) in queries.iter().enumerate() {
+            let rows: Vec<(Uuid, i64, i64)> = query
+                .clone()
+                .select_only()
+                .column(items::Column::Origin)
+                .column(items::Column::Seq)
+                .column_as(Expr::cust(self.ciphertext_length()), "bytes")
+                .limit(u64::from(limit) + 1)
+                .into_tuple()
+                .all(self.reader())
+                .await
+                .store()?;
+            seen += rows.len();
+            first.extend(
+                rows.into_iter()
+                    .map(|(origin, seq, bytes)| (origin, seq, bytes, at)),
+            );
+            first.sort_unstable();
+            first.truncate(page_len);
+        }
+        let mut counts = vec![0u64; queries.len()];
+        let mut bytes = 0u64;
+        let mut picked = 0usize;
+        for (_, _, length, at) in first {
+            bytes = bytes.saturating_add(u64::try_from(length).unwrap_or(0));
+            if picked > 0 && bytes > MAX_PAGE_BYTES {
+                break;
+            }
+            counts[at] += 1;
+            picked += 1;
+        }
+        let mut parts = Vec::with_capacity(queries.len());
+        for (query, count) in queries.into_iter().zip(counts) {
+            let rows = if count == 0 {
+                Vec::new()
+            } else {
+                query.limit(count).all(self.reader()).await.store()?
+            };
+            parts.push(rows);
+        }
+        Ok((parts, seen > picked))
     }
 
     /// `put` for one or more drafts in one transaction: all are stored or none is.
