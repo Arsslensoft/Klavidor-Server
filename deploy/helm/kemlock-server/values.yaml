@@ -82,6 +82,10 @@ extraEnv: []
 # A single sign-on provider on a private network (an in-cluster one too) is refused without:
 # - name: KEMLOCK_SSO_ALLOW_PRIVATE
 #   value: "true"
+# A locked web vault opens with single sign-on only when the provider says when the person
+# signed in. Set this if the provider never says:
+# - name: KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK
+#   value: "true"
 
 service:
   type: ClusterIP

@@ -30,6 +30,9 @@ services:
       # A single sign-on provider on a private network (your LAN, Tailscale) or on this machine
       # is refused unless this is on (docs/self-hosting.md, "Single sign-on").
       # KEMLOCK_SSO_ALLOW_PRIVATE: "true"
+      # A locked web vault opens with single sign-on only when the provider says the person
+      # signed in just now. Set this if the provider never says when (docs/self-hosting.md).
+      # KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK: "true"
       # Keep the server key apart from the data (docs/self-hosting.md, "Keep server.key apart"):
       # move ./kemlock-data/server.key to ./secrets/server.key, give it to the container's user
       # (chown 65532), then uncomment this line and the volume below. A new install may make its

@@ -255,6 +255,8 @@ trap 'rm -f "$unit" "$env_file"' EXIT
   echo "KEMLOCK_SIGNUPS_ALLOWED=false"
   echo "# For a single sign-on provider on your own network:"
   echo "#KEMLOCK_SSO_ALLOW_PRIVATE=true"
+  echo "# For a provider that never says when the person signed in:"
+  echo "#KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true"
 } > "$env_file"
 pct push "$CTID" "$unit" /etc/systemd/system/kemlock.service
 pct push "$CTID" "$env_file" /etc/kemlock/kemlock.env --perms 0640
