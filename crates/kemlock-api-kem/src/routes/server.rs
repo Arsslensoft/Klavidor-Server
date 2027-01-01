@@ -1,6 +1,6 @@
 //! `/config`, `/openapi.json` and first-run setup.
 
-use super::guard;
+use super::{guard, guard_flat};
 use super::view::MaybeView;
 use crate::dto::{
     ConfigResponse, EarlierPromotionDto, SetupFinishRequest, SetupVerifyRequest,
@@ -60,12 +60,14 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     ///
     /// The lists are given with no sign-in, unlike the rest of a vault: a device whose home is
     /// gone reads them from a replica where it has no session yet. Only the random id of the
-    /// vault stands in the way.
+    /// vault stands in the way. Each address may ask a limited number of times a minute.
     pub(crate) async fn handle_config(
         State(api): State<Self>,
+        ClientIp(ip): ClientIp,
         MaybeView(view): MaybeView,
         RawQuery(query): RawQuery,
     ) -> Result<Json<ConfigResponse>, Problem> {
+        guard_flat(&api.limits.config, &ip_key(ip), api.now())?;
         let asked = requested_vaults(query.as_deref())?;
         let mut vaults = Vec::new();
         if let Some(view) = view {

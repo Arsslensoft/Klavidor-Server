@@ -743,7 +743,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled(user).await?;
         // A refused device proof is no wrong try.
         let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
-        attempts::reserve_second_step(&api, user, now).await?;
+        api.take_challenge(user, &challenge, now)?;
+        if let Err(error) = attempts::reserve_second_step(&api, user, now).await {
+            api.release_challenge(&challenge);
+            return Err(error);
+        }
         let mut sign_in = api.sign_in();
         sign_in.sessions.second_key = second_key;
         let finished = sign_in
@@ -757,12 +761,10 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         attempts::settle_second_step(&api, user, &finished).await;
         api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
             .await;
-        let tokens = finished?;
-        match api.consume_challenge(user, &challenge, now) {
-            Ok(true) => {}
-            Ok(false) => return Err(AppError::ChallengeExpired.into()),
-            Err(Full) => return Err(Problem::overloaded()),
+        if finished.is_err() {
+            api.release_challenge(&challenge);
         }
+        let tokens = finished?;
         announce(&api, &tokens, proof.ip).await;
         let mut answer = token_response(&tokens, now);
         answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;

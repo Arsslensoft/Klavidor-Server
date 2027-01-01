@@ -4,6 +4,7 @@
 //! key is the key name, so a second insert fails on every backend; it is written in the
 //! transaction that inserts the account, so either both exist or neither does.
 
+use super::items::lock_meta;
 use crate::error::StoreResult;
 use crate::store::SqlStore;
 use crate::tables::{settings, users};
@@ -51,6 +52,8 @@ impl FirstAdminRepo for SqlStore {
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
+            // First, so a later read sees an erasure that committed while this insert waited.
+            lock_meta(&txn).await?;
             if marked_account(&txn).await?.is_some() {
                 return Err(StoreError::Duplicate);
             }

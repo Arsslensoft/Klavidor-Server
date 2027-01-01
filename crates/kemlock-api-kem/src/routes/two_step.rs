@@ -227,7 +227,11 @@ where
     api.sign_in().check_second_step_allowed(&challenge).await?;
     // A refused device proof is no wrong try.
     step.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
-    attempts::reserve_second_step(api, user, now).await?;
+    api.take_challenge(user, &challenge, now)?;
+    if let Err(error) = attempts::reserve_second_step(api, user, now).await {
+        api.release_challenge(&challenge);
+        return Err(error);
+    }
     let finished = step
         .verify(TwoStepInput {
             challenge: challenge.clone(),
@@ -239,12 +243,10 @@ where
     attempts::settle_second_step(api, user, &finished).await;
     api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
         .await;
-    let tokens = finished?;
-    match api.consume_challenge(user, &challenge, now) {
-        Ok(true) => {}
-        Ok(false) => return Err(AppError::ChallengeExpired.into()),
-        Err(crate::replay::Full) => return Err(Problem::overloaded()),
+    if finished.is_err() {
+        api.release_challenge(&challenge);
     }
+    let tokens = finished?;
     announce(api, &tokens, proof.ip).await;
     let mut answer = token_response(&tokens, now);
     answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
@@ -297,19 +299,21 @@ where
     api.settled(user).await?;
     api.sign_in().check_second_step_allowed(&challenge).await?;
     step.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
-    attempts::reserve_second_step(&api, user, now).await?;
+    api.take_challenge(user, &challenge, now)?;
+    if let Err(error) = attempts::reserve_second_step(&api, user, now).await {
+        api.release_challenge(&challenge);
+        return Err(error);
+    }
     let finished = step.recover(&challenge, &request.code, &proof.jkt).await;
     attempts::settle_second_step(&api, user, &finished).await;
     // In the sign-in log like the other second steps, wrong codes too: this one switches two-step
     // login off, so where it came from matters most.
     api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
         .await;
-    let tokens = finished?;
-    match api.consume_challenge(user, &challenge, now) {
-        Ok(true) => {}
-        Ok(false) => return Err(AppError::ChallengeExpired.into()),
-        Err(crate::replay::Full) => return Err(Problem::overloaded()),
+    if finished.is_err() {
+        api.release_challenge(&challenge);
     }
+    let tokens = finished?;
     announce(&api, &tokens, proof.ip).await;
     let mut answer = token_response(&tokens, now);
     answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
@@ -477,6 +481,30 @@ pub(crate) enum Adding {
     SecondStep,
 }
 
+/// When the person behind `authed` signed in, in Unix seconds. For a session that single
+/// sign-on began, the older of the token's `auth_time` and the provider sign-in's time: the
+/// token is as new as this server made it, and a provider that sent no time is the Unix
+/// epoch, which is never fresh. A session with no such row keeps the token's time.
+pub(crate) async fn signed_in_at<S, P, K>(
+    api: &Api<S, P, K>,
+    authed: &Authed,
+) -> Result<i64, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let started = DeviceRepo::sso_session_of(&api.store, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .filter(|session| session.user == authed.actor.user)
+        .map(|session| session.started_at.unix_timestamp());
+    Ok(match started {
+        Some(started) => authed.auth_time.min(started),
+        None => authed.auth_time,
+    })
+}
+
 /// What an account that can prove nothing may add without a proof, since there is none to give:
 /// only its first passkey, and only on a session that is fresh. A second step is refused until
 /// there is a passkey: with nothing the owner can prove it with, a step a stolen session added
@@ -494,13 +522,7 @@ where
     P: Crypto,
     K: TokenSigner + Clone + 'static,
 {
-    let signed_in_at = DeviceRepo::sso_session_of(&api.store, authed.actor.device)
-        .await
-        .map_err(AppError::from)?
-        .filter(|session| session.user == authed.actor.user)
-        .map_or(authed.auth_time, |session| {
-            authed.auth_time.min(session.started_at.unix_timestamp())
-        });
+    let signed_in = signed_in_at(api, authed).await?;
     match adding {
         Adding::SecondStep => Err(Problem::new(
             StatusCode::BAD_REQUEST,
@@ -508,7 +530,7 @@ where
             "Add a passkey first",
         )
         .detail("this account has nothing to prove it with yet: add a passkey first")),
-        Adding::Passkey if api.now() - signed_in_at <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
+        Adding::Passkey if api.now() - signed_in <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
         Adding::Passkey => {
             Err(
                 Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
@@ -654,7 +676,7 @@ where
     if can_prove(api, user, &on).await? {
         return Err(proof_required());
     }
-    if api.now() - authed.auth_time > UNPROVABLE_FRESH_SECS {
+    if api.now() - signed_in_at(api, authed).await? > UNPROVABLE_FRESH_SECS {
         return Err(
             Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
                 .detail("sign in again to do this: this session is not fresh"),

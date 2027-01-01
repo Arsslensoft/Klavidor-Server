@@ -41,6 +41,22 @@ async fn config_describes_the_server_and_setup() {
 }
 
 #[tokio::test]
+async fn config_is_held_to_a_rate_per_address() {
+    let app = App::new(false);
+    app.api.limits.config.set_limit(2);
+    let client = app.client();
+    for n in 1..=3 {
+        let reply = client.get("/kem/v1/config").await;
+        if n <= 2 {
+            assert_eq!(reply.status, StatusCode::OK, "{n}: {:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{n}");
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+}
+
+#[tokio::test]
 async fn config_offers_the_licence_and_the_source_without_signing_in() {
     // AGPL-3.0 section 13: every user of the server is offered the source of the version running.
     let app = App::new(false);
@@ -864,6 +880,62 @@ async fn one_account_fills_only_its_share_of_the_spent_login_states() {
         app.api.spend_state(other, b"another's", app.now()),
         Ok(true),
         "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
+async fn one_account_fills_only_its_share_of_the_spent_challenges() {
+    let app = App::new(true);
+    let (one, other) = (
+        kemlock_domain::UserId::random(),
+        kemlock_domain::UserId::random(),
+    );
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(one, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    assert!(
+        held > 120,
+        "the share is above what the challenge limiter allows in an hour"
+    );
+    assert_eq!(
+        app.api.consume_challenge(other, b"another's", app.now()),
+        Ok(true),
+        "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
+async fn a_full_challenge_share_refuses_before_the_code_is_checked() {
+    let app = App::new(true);
+    let client = app.client();
+    let secret = two_step_account(&app, &client, "sam@example.org").await;
+    let user = app
+        .store
+        .user_by_email("sam@example.org")
+        .expect("the account")
+        .id;
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(user, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    let challenge = challenge_from(&client, "sam@example.org", peer(1)).await;
+    let refused = second_step_from(&client, &challenge, &totp_now(&app, &secret), peer(1)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        refused.json()
     );
 }
 

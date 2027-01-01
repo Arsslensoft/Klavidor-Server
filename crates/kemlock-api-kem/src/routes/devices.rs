@@ -8,7 +8,7 @@
 
 use super::auth::method_name;
 use super::guard;
-use super::two_step::require_fresh_proof;
+use super::two_step::{require_fresh_proof, signed_in_at};
 use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{DeviceDto, FreshProof, TokenResponse, decode};
 use crate::extract::{Authed, Body, Proof};
@@ -568,8 +568,9 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
                 .await?;
             require_fresh_proof(&api, &authed, fresh.as_ref()).await?;
         }
-        let approver_auth_time = OffsetDateTime::from_unix_timestamp(authed.auth_time)
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let approver_auth_time =
+            OffsetDateTime::from_unix_timestamp(signed_in_at(&api, &authed).await?)
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
         api.answer_approval()
             .execute(
                 &authed.actor,
