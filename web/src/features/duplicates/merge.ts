@@ -22,9 +22,11 @@ import { type WebsiteRule, readWebsites, writeWebsites } from '@/features/vault/
 import { type AttachmentCopy, attachmentCopies } from './attachmentCopy';
 import {
   GOES_WITH,
+  asksFirst,
   chosenFrom,
   fieldConflicts,
   fillMissing,
+  foreignMark,
   lacks,
   mergeCodes,
   stable,
@@ -195,6 +197,13 @@ export function passwordShared(items: VaultItem[], picks: MergePicks): boolean {
   return !items.some((item) => joins(kept, item) && str(item.data, 'password') === password);
 }
 
+/**
+ * The items whose value of the conflicting field `key` the kept item takes without a pick, by id.
+ */
+export function giversOf(key: string, kept: VaultItem, items: readonly VaultItem[]): Set<string> {
+  return new Set(items.filter((item) => joins(kept, item) && !asksFirst(key, kept, item)).map((item) => item.id));
+}
+
 export interface MergePlan {
   kept: VaultItem;
   trashed: VaultItem[];
@@ -286,17 +295,18 @@ export function planMerge(items: VaultItem[], picks: MergePicks, now: Date, ctx?
   const from = items.filter((item) => joins(kept, item));
   const joined = from.filter((item) => item.id !== kept.id);
   const elsewhere = trashed.filter((item) => !joins(kept, item));
-  const givers = new Set(from.map((item) => item.id));
 
   // What the kept item lacks, from the newest copy that has it; then what the person picked for the
   // fields the copies disagree on.
   Object.assign(fields, fillMissing(kept, joined));
   for (const conflict of fieldConflicts(items)) {
-    const donor = pick(items, chosenFrom(conflict, picks.valuesFrom, kept.id, givers));
+    const donor = pick(items, chosenFrom(conflict, picks.valuesFrom, kept.id, giversOf(conflict.key, kept, items)));
     const value = donor?.data?.[conflict.key];
     if (!donor || donor.id === kept.id || lacks(value)) continue;
     fields[conflict.key] = value;
-    for (const also of GOES_WITH[kept.kind]?.[conflict.key] ?? []) fields[also] = donor.data?.[also];
+    for (const also of GOES_WITH[kept.kind]?.[conflict.key] ?? []) {
+      fields[also] = foreignMark(also, kept, donor) ? undefined : donor.data?.[also];
+    }
   }
 
   const name = nameOf(pick(items, picks.nameFrom), kept);

@@ -13,6 +13,7 @@ import {
   vaultsOf,
   websiteKey,
 } from './merge';
+import { fieldConflicts } from './mergeFill';
 
 const NOW = new Date('2026-11-22T10:00:00Z');
 
@@ -366,6 +367,50 @@ describe('the default password of a space’s item', () => {
     const picks = { ...defaultPicks(items), passwordFrom: items[1]?.id ?? '' };
     expect(passwordShared(items, picks)).toBe(true);
     expect(planMerge(items, picks, NOW)?.fields['password']).toBe('my-own-pass');
+  });
+});
+
+describe('a contact’s key from somewhere else', () => {
+  const SPACE = 'space:00000000-0000-4000-8000-0000000000bb';
+  const bob = { name: 'Bob', email: 'bob@b.example', phone: '555' };
+  const mine = () => vaultItem('contact', { ...bob, updatedAt: 2 });
+  const planted = () =>
+    vaultItem(
+      'contact',
+      { ...bob, updatedAt: 1, public: 'THEIRS', checkedFingerprint: 'AB', checkedAt: 9, checkedAddresses: ['b'] },
+      { owner: SPACE },
+    );
+
+  it('is not taken unasked, and neither are its check marks', () => {
+    const items = [mine(), planted()];
+    const plan = planMerge(items, defaultPicks(items), NOW);
+    for (const key of ['public', 'checkedFingerprint', 'checkedAt', 'checkedAddresses']) {
+      expect(plan?.fields[key]).toBeUndefined();
+    }
+    expect(fieldConflicts(items).map((conflict) => conflict.key)).toEqual(['public']);
+  });
+
+  it('is taken when picked, still without the other person’s check marks', () => {
+    const items = [mine(), planted()];
+    const picks = { ...defaultPicks(items), valuesFrom: { public: items[1]?.id ?? '' } };
+    const plan = planMerge(items, picks, NOW);
+    expect(plan?.fields['public']).toBe('THEIRS');
+    expect(plan?.fields['checkedFingerprint']).toBeUndefined();
+    expect(plan?.fields['checkedAt']).toBeUndefined();
+  });
+
+  it('never brings check marks beside a different key the contact already holds', () => {
+    const kept = vaultItem('contact', { ...bob, updatedAt: 2, public: 'MINE' });
+    const other = vaultItem('contact', { ...bob, updatedAt: 1, public: 'OTHER', checkedFingerprint: 'AB' });
+    const plan = planMerge([kept, other], defaultPicks([kept, other]), NOW);
+    expect(plan?.fields['checkedFingerprint']).toBeUndefined();
+  });
+
+  it('keeps the person’s own check of the same key', () => {
+    const kept = vaultItem('contact', { ...bob, updatedAt: 2, public: 'MINE' });
+    const checked = vaultItem('contact', { ...bob, updatedAt: 1, public: 'MINE', checkedFingerprint: 'AB' });
+    const plan = planMerge([kept, checked], defaultPicks([kept, checked]), NOW);
+    expect(plan?.fields['checkedFingerprint']).toBe('AB');
   });
 });
 

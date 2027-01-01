@@ -31,6 +31,7 @@ import {
   type MergePicks,
   allWebsites,
   defaultPicks,
+  giversOf,
   joins,
   keeping,
   hasUnionMembers,
@@ -44,7 +45,7 @@ import {
   vaultsOf,
   websiteKey,
 } from './merge';
-import { FIELD_LABELS, chosenFrom, fieldConflicts, showValue } from './mergeFill';
+import { FIELD_LABELS, chosenFrom, fieldConflicts, lacks, showValue } from './mergeFill';
 import { sameLabel } from './sameLabel';
 import { LeftOutList } from './LeftOutList';
 import { type Merged, useMergeActions } from './useMerge';
@@ -106,6 +107,7 @@ function PasswordMask({ password }: { password: string }) {
 function Preview({
   group,
   vaults,
+  facts,
   context,
   onMerge,
   onDismiss,
@@ -113,6 +115,8 @@ function Preview({
 }: {
   group: DuplicateGroup;
   vaults: Vaults;
+  /** The fingerprints of keys, worked out in this browser. */
+  facts?: ReadonlyMap<string, KeyFacts> | undefined;
   /** The whole vault and what the person may write: what a merge rewrites besides the copies. */
   context?: MergeContext | undefined;
   onMerge: (picks: MergePicks) => void;
@@ -239,11 +243,24 @@ function Preview({
       {conflicts.map((conflict) => {
         const label = FIELD_LABELS[conflict.key];
         if (!label) return null;
-        const givers = new Set(group.items.filter((item) => !plan || joins(plan.kept, item)).map((item) => item.id));
+        const givers = plan ? giversOf(conflict.key, plan.kept, group.items) : undefined;
         const from = chosenFrom(conflict, picks.valuesFrom, picks.keepId, givers);
+        // The kept item holds none and takes none unasked: keeping it so is a choice of its own.
+        const mayKeepNone =
+          lacks(plan?.kept.data?.[conflict.key]) &&
+          !conflict.options.some((option) => option.from.some((id) => givers?.has(id)));
         return (
           <fieldset className="pick" key={conflict.key}>
             <legend>{t(label)}</legend>
+            {mayKeepNone
+              ? radio(
+                  `${gid}-${conflict.key}`,
+                  'none',
+                  !conflict.options.some((option) => option.from.includes(from)),
+                  () => setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: picks.keepId } }),
+                  t('merge.none'),
+                )
+              : null}
             {conflict.options.map((option) => {
               const holder = option.from[0] ?? '';
               const names = option.from
@@ -251,14 +268,20 @@ function Preview({
                 .filter((item): item is VaultItem => item !== undefined)
                 .map(itemName)
                 .join(', ');
+              // A key is told apart by its fingerprint, and by where it comes from.
+              const source = group.items.find((item) => item.id === holder);
+              const fingerprint = conflict.key === 'public' ? facts?.get(holder)?.fingerprint : undefined;
               return radio(
                 `${gid}-${conflict.key}`,
                 holder,
                 option.from.includes(from),
                 () => setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: holder } }),
                 <>
-                  <span className="mono">{showValue(conflict.key, option.value)}</span>
-                  <span className="hint">{t('dup.pick.from', { name: names })}</span>
+                  <span className="mono">{fingerprint ?? showValue(conflict.key, option.value)}</span>
+                  <span className="hint">
+                    {t('dup.pick.from', { name: names })}
+                    {group.crossOwner && source ? ` · ${where(source)}` : ''}
+                  </span>
                 </>,
               );
             })}
@@ -533,6 +556,7 @@ export function DuplicatesView({
               key={selected.id}
               group={selected}
               vaults={vaults}
+              facts={facts}
               context={context}
               pending={pending}
               onMerge={(picks) => onMerge(selected, picks)}

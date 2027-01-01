@@ -13,7 +13,7 @@ import '@/styles/tools.css';
 import { useExportRule } from '@/features/vault/exportRule';
 import { useHidesSecrets, useVault, useWritableCollections } from '@/features/vault/hooks';
 import { hasSecrets } from '@/features/vault/secrets';
-import { useKeyFacts } from '@/features/vault/keyFacts';
+import { type KeyFacts, useKeyFacts } from '@/features/vault/keyFacts';
 import { tileLetter, timeAgo } from '@/features/vault/kinds';
 import { type Vaults, useVaults } from '@/features/vault/vaults';
 import { type VaultItem, itemName, loginOf } from '@/features/vault/vault';
@@ -27,6 +27,7 @@ import {
   type MergeContext,
   type MergePicks,
   defaultPicks,
+  giversOf,
   joins,
   keeping,
   hasUnionMembers,
@@ -38,7 +39,7 @@ import {
   unwritable,
   websiteKey,
 } from './merge';
-import { FIELD_LABELS, chosenFrom, fieldConflicts, showValue } from './mergeFill';
+import { FIELD_LABELS, chosenFrom, fieldConflicts, lacks, showValue } from './mergeFill';
 import { sameLabel } from './sameLabel';
 import { LeftOutList } from './LeftOutList';
 import { type Merged, useMergeActions } from './useMerge';
@@ -55,6 +56,7 @@ function folder(item: VaultItem): string {
 export function MergeView({
   group,
   vaults,
+  facts,
   context,
   onMerge,
   onDismiss,
@@ -65,6 +67,8 @@ export function MergeView({
 }: {
   group: DuplicateGroup;
   vaults: Vaults;
+  /** The fingerprints of keys, worked out in this browser. */
+  facts?: ReadonlyMap<string, KeyFacts> | undefined;
   /** The whole vault and what the person may write: what a merge rewrites besides the copies. */
   context?: MergeContext | undefined;
   onMerge: (picks: MergePicks) => void;
@@ -255,9 +259,13 @@ export function MergeView({
                   const label = FIELD_LABELS[conflict.key];
                   if (!label) return null;
                   // The first holder of the chosen value carries the radio when several hold it.
-                  const givers = new Set(carried.map((item) => item.id));
+                  const givers = plan ? giversOf(conflict.key, plan.kept, items) : undefined;
                   const chosen = chosenFrom(conflict, picks.valuesFrom, picks.keepId, givers);
                   const holder = conflict.options.find((option) => option.from.includes(chosen))?.from[0];
+                  // The kept item holds none and takes none unasked: keeping it so is a choice of its own.
+                  const mayKeepNone =
+                    lacks(plan?.kept.data?.[conflict.key]) &&
+                    !conflict.options.some((option) => option.from.some((id) => givers?.has(id)));
                   return (
                     <tr key={conflict.key}>
                       <th scope="row">{t(label)}</th>
@@ -275,7 +283,22 @@ export function MergeView({
                                     setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: item.id } })
                                   }
                                 />
-                                <span className="mono">{showValue(conflict.key, option.value)}</span>
+                                <span className="mono">
+                                  {(conflict.key === 'public' ? facts?.get(item.id)?.fingerprint : undefined) ??
+                                    showValue(conflict.key, option.value)}
+                                </span>
+                              </label>
+                            ) : mayKeepNone && item.id === picks.keepId ? (
+                              <label className="pick-opt">
+                                <input
+                                  type="radio"
+                                  name={`m-${conflict.key}`}
+                                  checked={holder === undefined}
+                                  onChange={() =>
+                                    setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: item.id } })
+                                  }
+                                />
+                                <span>{t('merge.none')}</span>
                               </label>
                             ) : (
                               <span className="sub">{t('merge.none')}</span>
@@ -556,6 +579,7 @@ export default function DuplicateMerge() {
       key={group.id}
       group={group}
       vaults={vaults}
+      facts={facts}
       context={context}
       pending={merge.isPending}
       error={failure ? describeError(failure) : undefined}
