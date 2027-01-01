@@ -164,6 +164,8 @@ struct Extras {
     shared_files: HashMap<String, Vec<u8>>,
     snapshots: HashMap<SpaceId, SpaceSnapshot>,
     space_applied: Vec<SpaceRecord>,
+    /// Chain records a replica kept, by space, in `seq` order.
+    chain_wires: HashMap<SpaceId, Vec<crate::chain::ChainWire>>,
     vault_events: HashMap<Owner, Vec<LogEntry>>,
     peer_events: Vec<PeerEvent>,
     key_records: Vec<StoredKeyRecord>,
@@ -1810,6 +1812,39 @@ impl SpaceMirror for MemoryStore {
 
     async fn space_snapshot(&self, space: SpaceId) -> Result<Option<SpaceSnapshot>, StoreError> {
         Ok(self.extras().snapshots.get(&space).cloned())
+    }
+
+    async fn chain_records_after(
+        &self,
+        space: SpaceId,
+        after: Option<u64>,
+    ) -> Result<Vec<crate::chain::ChainWire>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .into_iter()
+            .flatten()
+            .filter(|wire| after.is_none_or(|seq| wire.seq > seq))
+            .cloned()
+            .collect())
+    }
+
+    async fn apply_chain_record(
+        &self,
+        space: SpaceId,
+        record: &crate::chain::ChainWire,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        let held = extras.chain_wires.entry(space).or_default();
+        let next = held.last().map_or(0, |wire| wire.seq.saturating_add(1));
+        if record.seq != next {
+            return Err(StoreError::Backend(
+                "a chain record from the home was refused: it is not the next one".to_owned(),
+            ));
+        }
+        held.push(record.clone());
+        Ok(())
     }
 
     async fn apply_space_record(

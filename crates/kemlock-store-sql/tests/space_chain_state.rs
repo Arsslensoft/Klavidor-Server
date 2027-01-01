@@ -168,6 +168,8 @@ async fn a_replica_keeps_only_records_that_verify() {
     forged.signature[0] ^= 1;
     assert!(replica.apply_chain_record(space, &forged).await.is_err());
     assert_eq!(replica.chain_head(space).await.expect("a head"), None);
+    assert!(replica.apply_chain_record(space, &wires[1]).await.is_err());
+    assert_eq!(replica.chain_head(space).await.expect("a head"), None);
 
     replica
         .apply_chain_record(space, &wires[0])

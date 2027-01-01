@@ -30,7 +30,7 @@
 use crate::cbor::Value;
 use crate::error::{FedError, Result};
 use crate::replicate::{FedStore, Replica};
-use kemlock_domain::Owner;
+use kemlock_domain::{Owner, SpaceId};
 
 /// The kind of home record that carries a chain record.
 pub const KIND: &str = "space-chain";
@@ -216,20 +216,86 @@ impl<S: FedStore> Replica<S> {
         Ok(publisher.made)
     }
 
-    /// Applies a chain home record this server stored as applied: the replica keeps the record and
-    /// what it committed, in order. A payload that doesn't parse is logged and left.
+    /// The next `seq` this replica's chain will keep, or 0 when it holds none.
+    pub(crate) async fn chain_next_seq(&self, space: SpaceId) -> u64 {
+        match self.store.chain_records_after(space, None).await {
+            Ok(wires) => wires.last().map_or(0, |wire| wire.seq.saturating_add(1)),
+            Err(e) => {
+                tracing::warn!(error = %e, "the chain's next record could not be read");
+                0
+            }
+        }
+    }
+
+    /// Whether an applied home record of this vault still holds chain `seq`.
+    async fn chain_seq_held(&self, vault: Owner, seq: u64) -> bool {
+        let held = match self.held_home_records(vault).await {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(error = %e, "home records could not be read for the chain");
+                return false;
+            }
+        };
+        held.iter().any(|stored| {
+            stored.status == crate::ports::HomeStatus::Applied
+                && is_chain_kind(&stored.record.kind)
+                && ChainWire::from_payload(&stored.record.payload)
+                    .is_ok_and(|wire| wire.seq == seq)
+        })
+    }
+
+    /// Whether `seq` is ahead of the chain and every earlier record is still held, so this
+    /// payload may wait.
+    pub(crate) async fn chain_is_waiting(&self, vault: Owner, space: SpaceId, seq: u64) -> bool {
+        let next = self.chain_next_seq(space).await;
+        if seq <= next {
+            return false;
+        }
+        for earlier in next..seq {
+            if !self.chain_seq_held(vault, earlier).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a space payload is one the chain keeps now or is waiting to keep.
+    pub(crate) async fn chain_keeps_or_waits(&self, vault: Owner, payload: &[u8]) -> bool {
+        let Owner::Space(space) = vault else {
+            return false;
+        };
+        let Ok(wire) = ChainWire::from_payload(payload) else {
+            return false;
+        };
+        wire.seq == self.chain_next_seq(space).await
+            || self.chain_is_waiting(vault, space, wire.seq).await
+    }
+
+    /// Applies a chain home record this server stored as applied: the replica keeps the record
+    /// and what it committed, in order. A payload the chain will not keep, and is not waiting
+    /// to keep, is refused so the stored home record can be dropped.
     pub(crate) async fn apply_chain_home_record(&self, vault: Owner, payload: &[u8]) -> bool {
         let Owner::Space(space) = vault else {
             return false;
         };
         match ChainWire::from_payload(payload) {
-            Ok(wire) => match self.store.apply_chain_record(space, &wire).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(error = %e, seq = wire.seq, "a chain record could not be kept");
-                    false
+            Ok(wire) => {
+                let next = self.chain_next_seq(space).await;
+                if wire.seq != next {
+                    if self.chain_is_waiting(vault, space, wire.seq).await {
+                        return true;
+                    }
+                    tracing::warn!(seq = wire.seq, "a chain record is not the next one");
+                    return false;
                 }
-            },
+                match self.store.apply_chain_record(space, &wire).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, seq = wire.seq, "a chain record could not be kept");
+                        false
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "a chain record is not valid");
                 false

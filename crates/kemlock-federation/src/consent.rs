@@ -532,8 +532,14 @@ impl<S: FedStore> Replica<S> {
     pub(crate) async fn apply_home_record(&self, record: &HomeRecord) -> bool {
         let whole;
         let record = if record.kind == crate::parts::KIND {
+            let chain_last = crate::parts::read(&record.payload, |part| {
+                part.index + 1 == part.total && crate::chain::is_chain_kind(&part.kind)
+            })
+            .unwrap_or(false);
             let Some(joined) = self.joined_record(record).await else {
-                return true;
+                // An earlier part waits. A last chain part that does not join is refused, so
+                // every part of that set can be dropped.
+                return !chain_last;
             };
             whole = joined;
             &whole

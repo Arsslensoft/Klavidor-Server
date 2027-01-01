@@ -113,7 +113,7 @@ struct Seen {
 }
 
 impl Seen {
-    fn of(stored: &StoredHomeRecord) -> Seen {
+    fn of(vault: Owner, stored: &StoredHomeRecord) -> Seen {
         let record = &stored.record;
         let applied = stored.status == HomeStatus::Applied;
         Seen {
@@ -126,7 +126,7 @@ impl Seen {
                 .map(|key| (record.kind.clone(), key)),
             bytes: record.payload.len() as u64,
             known: is_known(record),
-            chain: is_chain_record(record),
+            chain: matches!(vault, Owner::Space(_)) && is_chain_record(record),
         }
     }
 }
@@ -138,6 +138,20 @@ pub(crate) fn is_chain_record(record: &HomeRecord) -> bool {
     }
     record.kind == parts::KIND
         && parts::read(&record.payload, |part| chain::is_chain_kind(&part.kind)).unwrap_or(false)
+}
+
+/// Whether `record` is of the chain kind, or a part that names that kind, parsed or not.
+pub(crate) fn is_chain_kind_record(record: &HomeRecord) -> bool {
+    chain::is_chain_kind(&record.kind)
+        || (record.kind == parts::KIND
+            && parts::read(&record.payload, |part| chain::is_chain_kind(&part.kind))
+                .unwrap_or(false))
+}
+
+/// Whether `record` is the last part of a set.
+pub(crate) fn is_last_part(record: &HomeRecord) -> bool {
+    record.kind == parts::KIND
+        && parts::read(&record.payload, |part| part.index + 1 == part.total).unwrap_or(false)
 }
 
 /// Whether this server knows what to do with `record`: its kind, or for a part the kind of the
@@ -159,8 +173,13 @@ pub(crate) fn is_known(record: &HomeRecord) -> bool {
 
 /// Works out which of `records` (in index order) stay. Quarantined records are left out of all of
 /// it: the vault's admins redo or drop them, and they have their own bound.
-pub(crate) fn plan_home_records(records: &[StoredHomeRecord]) -> HomePlan {
-    plan_of(&records.iter().map(Seen::of).collect::<Vec<_>>())
+pub(crate) fn plan_home_records(vault: Owner, records: &[StoredHomeRecord]) -> HomePlan {
+    plan_of(
+        &records
+            .iter()
+            .map(|stored| Seen::of(vault, stored))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn plan_of(records: &[Seen]) -> HomePlan {
@@ -302,7 +321,7 @@ impl<S: FedStore> Replica<S> {
         vault: Owner,
     ) -> Result<(Vec<StoredHomeRecord>, HomePlan)> {
         let mut held = self.held_home_records(vault).await?;
-        let plan = plan_home_records(&held);
+        let plan = plan_home_records(vault, &held);
         if !plan.superseded.is_empty() {
             self.store
                 .delete_home_records(vault, &plan.superseded)
@@ -322,7 +341,7 @@ impl<S: FedStore> Replica<S> {
             let page = self.store.home_records(vault, after, SURVEY_PAGE).await?;
             let more = page.len() == SURVEY_PAGE as usize;
             after = page.last().map_or(after, |last| last.record.index);
-            seen.extend(page.iter().map(Seen::of));
+            seen.extend(page.iter().map(|stored| Seen::of(vault, stored)));
             if !more {
                 break;
             }
@@ -498,21 +517,34 @@ impl<S: FedStore> Replica<S> {
         ))
     }
 
-    /// The record a part completes: the whole payload as a record of its kind, once the last part
-    /// is applied and every part is held. `None` for an earlier part, or while one is missing.
-    pub(crate) async fn joined_record(&self, last: &HomeRecord) -> Option<HomeRecord> {
-        let (kind, total, digest) = parts::read(&last.payload, |part| {
-            (part.index + 1 == part.total).then_some((part.kind, part.total, part.digest))
-        })??;
+    /// The parts held of the set `last` belongs to, including `last` itself.
+    async fn held_parts(
+        &self,
+        last: &HomeRecord,
+        charge: bool,
+    ) -> Option<(String, u32, [u8; 32], BTreeMap<u32, Vec<u8>>)> {
+        let (kind, index, total, digest, data) = parts::read(&last.payload, |part| {
+            (
+                part.kind,
+                part.index,
+                part.total,
+                part.digest,
+                part.data.to_vec(),
+            )
+        })?;
+        if index + 1 != total {
+            return None;
+        }
         // The parts are written one after the other, so they stand just before the last, with
         // room for records another pass wrote between them. Nothing further back is read.
         let span = u64::from(total) * 2 + JOIN_SLACK;
-        if !self.reserve_join(last.signer, span) {
+        if charge && !self.reserve_join(last.signer, span) {
             tracing::warn!(signer = %last.signer, "a server's records asked for too much joining: the whole was not applied");
             return None;
         }
         let mut after = last.index.saturating_sub(span);
         let mut held = BTreeMap::new();
+        held.insert(index, data);
         while after < last.index {
             let page = match self
                 .store
@@ -530,7 +562,7 @@ impl<S: FedStore> Replica<S> {
             };
             after = end;
             for stored in page {
-                if stored.record.index <= last.index
+                if stored.record.index < last.index
                     && stored.status == HomeStatus::Applied
                     && stored.record.kind == parts::KIND
                 {
@@ -542,6 +574,13 @@ impl<S: FedStore> Replica<S> {
                 }
             }
         }
+        Some((kind, total, digest, held))
+    }
+
+    /// The record a part completes: the whole payload as a record of its kind, once the last part
+    /// is applied and every part is held. `None` for an earlier part, or while one is missing.
+    pub(crate) async fn joined_record(&self, last: &HomeRecord) -> Option<HomeRecord> {
+        let (kind, total, digest, held) = self.held_parts(last, true).await?;
         let Some(payload) = parts::join(&held, total, &digest) else {
             tracing::warn!("a part of a home record is missing: the whole was not applied");
             return None;
@@ -551,6 +590,50 @@ impl<S: FedStore> Replica<S> {
             payload,
             ..last.clone()
         })
+    }
+
+    /// The whole payload of a last part, without charging the join budget. Used to decide
+    /// whether the set counts on the chain bound before the last part is stored.
+    pub(crate) async fn peek_joined(&self, last: &HomeRecord) -> Option<HomeRecord> {
+        let (kind, total, digest, held) = self.held_parts(last, false).await?;
+        let payload = parts::join(&held, total, &digest)?;
+        Some(HomeRecord {
+            kind,
+            payload,
+            ..last.clone()
+        })
+    }
+
+    /// The indexes of every held part of the set `record` belongs to, and of `record` itself.
+    pub(crate) async fn part_set_indexes(&self, record: &HomeRecord) -> Vec<u64> {
+        let Some((_, _, digest, _)) = parts::read(&record.payload, |part| {
+            (part.kind, part.index, part.digest, part.total)
+        }) else {
+            return vec![record.index];
+        };
+        let mut indexes = vec![record.index];
+        let mut after = 0;
+        loop {
+            let page = match self.store.home_records(record.vault, after, SURVEY_PAGE).await {
+                Ok(page) => page,
+                Err(_) => break,
+            };
+            let more = page.len() == SURVEY_PAGE as usize;
+            after = page.last().map_or(after, |last| last.record.index);
+            for stored in page {
+                if stored.record.kind == parts::KIND
+                    && parts::read(&stored.record.payload, |part| part.digest == digest)
+                        .unwrap_or(false)
+                    && !indexes.contains(&stored.record.index)
+                {
+                    indexes.push(stored.record.index);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        indexes
     }
 
     /// Makes one home record of `kind` for `vault` at its home. `None` at a server that is not the

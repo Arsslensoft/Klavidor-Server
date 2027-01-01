@@ -1029,7 +1029,9 @@ impl SqlStore {
             None => (0, Arc::new(State::empty())),
         };
         if wire.seq != next {
-            return Ok(());
+            return Err(StoreError::Backend(
+                "a chain record from the home was refused: it is not the next one".into(),
+            ));
         }
         let applied = verify_wire(space, &state, wire)?;
         let txn = self.writer().begin().await.store()?;
