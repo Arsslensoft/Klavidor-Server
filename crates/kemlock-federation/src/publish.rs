@@ -618,7 +618,11 @@ impl<S: FedStore> Replica<S> {
         let mut indexes = vec![record.index];
         let mut after = 0;
         loop {
-            let page = match self.store.home_records(record.vault, after, SURVEY_PAGE).await {
+            let page = match self
+                .store
+                .home_records(record.vault, after, SURVEY_PAGE)
+                .await
+            {
                 Ok(page) => page,
                 Err(_) => break,
             };

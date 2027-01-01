@@ -239,8 +239,7 @@ impl<S: FedStore> Replica<S> {
         held.iter().any(|stored| {
             stored.status == crate::ports::HomeStatus::Applied
                 && is_chain_kind(&stored.record.kind)
-                && ChainWire::from_payload(&stored.record.payload)
-                    .is_ok_and(|wire| wire.seq == seq)
+                && ChainWire::from_payload(&stored.record.payload).is_ok_and(|wire| wire.seq == seq)
         })
     }
 

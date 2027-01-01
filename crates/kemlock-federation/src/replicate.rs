@@ -3684,8 +3684,8 @@ mod tests {
         )
         .await;
         let whole = of_chain(vault, a_id, 5, 2, crate::parts::DATA + 1).payload;
-        let cut = crate::parts::split(crate::chain::KIND, &2u64.to_be_bytes(), &whole)
-            .expect("parts");
+        let cut =
+            crate::parts::split(crate::chain::KIND, &2u64.to_be_bytes(), &whole).expect("parts");
         for (i, part) in cut.into_iter().enumerate() {
             keep(
                 &a,
@@ -3936,8 +3936,8 @@ mod tests {
             keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
         }
         let payload = vec![0xff; crate::parts::DATA + 1];
-        let cut = crate::parts::split(crate::chain::KIND, &0u64.to_be_bytes(), &payload)
-            .expect("parts");
+        let cut =
+            crate::parts::split(crate::chain::KIND, &0u64.to_be_bytes(), &payload).expect("parts");
         for (i, part) in cut.into_iter().enumerate() {
             keep(
                 &a,
