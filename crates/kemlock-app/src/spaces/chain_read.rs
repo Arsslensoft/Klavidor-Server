@@ -1,11 +1,14 @@
 //! Reading a space's chain: the records, the seal hashes of one record, and the external changes
 //! kept for the space's admins (docs/crypto.md, "Space chain": G1 to G5).
 
-use super::chain::{ChainHead, PendingExternal, SpaceChainRepo, StoredRecord, StoredSeal};
+use super::chain::{
+    ChainHead, PendingExternal, SpaceChainRepo, StoredRecord, StoredSeal, chain_managers,
+};
 use super::ports::SpaceRepo;
 use super::support::record;
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog, StoreError, UserRepo};
+use kemlock_crypto::space_chain::Status;
 use kemlock_domain::SpaceId;
 use kemlock_domain::spaces::{MemberState, SpaceRole};
 use uuid::Uuid;
@@ -26,18 +29,28 @@ impl From<StoreError> for ChainReadError {
     }
 }
 
-/// The caller's row in the space, when they are invited, accepted or confirmed.
-async fn member_row<R: SpaceRepo>(
+/// The caller's row in the space, when they are invited, accepted or confirmed. On a chained
+/// space the chain must hold them too: a row with no record behind it is no membership.
+async fn member_row<R: SpaceRepo + SpaceChainRepo>(
     spaces: &R,
     actor: &Actor,
     space: SpaceId,
 ) -> Result<kemlock_domain::spaces::Member, ChainReadError> {
-    spaces
+    let row = spaces
         .memberships(actor.user)
         .await?
         .into_iter()
         .find(|m| m.space == space && m.state != MemberState::Revoked)
-        .ok_or(ChainReadError::NotFound)
+        .ok_or(ChainReadError::NotFound)?;
+    if let Some((_, state)) = spaces.chain_state(space).await?
+        && !state
+            .members
+            .get(actor.user.as_bytes())
+            .is_some_and(|m| m.status != Status::Removed)
+    {
+        return Err(ChainReadError::NotFound);
+    }
+    Ok(row)
 }
 
 /// The most records one page of a chain holds.
@@ -207,9 +220,12 @@ pub struct PendingChanges<R, U, V, C> {
 impl<R: SpaceRepo + SpaceChainRepo, U: UserRepo, V: EventLog, C: Clock> PendingChanges<R, U, V, C> {
     async fn admin(&self, actor: &Actor, space: SpaceId) -> Result<(), ChainReadError> {
         let row = member_row(&self.spaces, actor, space).await?;
-        if row.state == MemberState::Confirmed
-            && matches!(row.role, SpaceRole::Owner | SpaceRole::Admin)
-        {
+        let by_row = row.state == MemberState::Confirmed
+            && matches!(row.role, SpaceRole::Owner | SpaceRole::Admin);
+        let manages = chain_managers(&self.spaces, space)
+            .await?
+            .map_or(by_row, |by_chain| by_chain.contains(&actor.user));
+        if manages {
             Ok(())
         } else {
             Err(ChainReadError::Forbidden)

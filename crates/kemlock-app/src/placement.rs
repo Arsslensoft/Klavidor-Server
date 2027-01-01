@@ -121,7 +121,15 @@ impl<D: DeviceRepo, Q: SpaceRepo> ReadPlacement<D, Q> {
     ) -> Result<Option<Placement>, AppError> {
         let mut owners = vec![("me".to_owned(), "My vault".to_owned(), Owner::User(user))];
         for member in self.spaces.memberships(user).await? {
-            if member.is_confirmed() {
+            // On a chained space only the chain says who is confirmed, as for what is synced: a
+            // row with no record behind it shows nothing of where the space is held.
+            if member.is_confirmed()
+                && self
+                    .spaces
+                    .chain_confirmed_members(member.space)
+                    .await?
+                    .is_none_or(|by_chain| by_chain.contains(&user))
+            {
                 let id = member.space.to_string();
                 let short: String = id.chars().take(8).collect();
                 owners.push((id, format!("Space {short}"), Owner::Space(member.space)));

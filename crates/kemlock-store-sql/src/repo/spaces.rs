@@ -342,6 +342,13 @@ impl SpaceRepo for SqlStore {
         kemlock_app::spaces::chain_confirmed(self, space).await
     }
 
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
+    }
+
     async fn external_change_mode(&self) -> Result<ExternalChangeMode, StoreError> {
         self.read_external_mode().await
     }

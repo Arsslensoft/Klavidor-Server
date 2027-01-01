@@ -538,6 +538,13 @@ impl<I: ItemStore> SpaceRepo for FakeSpaces<I> {
         kemlock_app::spaces::chain_confirmed(self, space).await
     }
 
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<std::collections::BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
+    }
+
     async fn queue_external(&self, change: PendingExternal) -> Result<(), StoreError> {
         self.lock().pending.push(change);
         Ok(())

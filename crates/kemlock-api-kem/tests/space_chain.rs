@@ -27,7 +27,7 @@ use kemlock_app::spaces::{SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
 use kemlock_crypto::space_chain::{
     Body, CollectionPerm, Grantee, KeyRef, Policies, Role, b64 as chain_b64, link,
 };
-use kemlock_domain::spaces::MemberState;
+use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, SpaceRole};
 use kemlock_domain::{ItemId, Owner, SpaceId, UserId};
 use serde_json::{Value, json};
 use space_fakes::FakeSpaces;
@@ -749,6 +749,42 @@ async fn an_invitation_is_declined_without_a_record_and_stays_declined_until_a_n
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let confirm = chain.confirm(&sam.person, &ana.person);
     assert_eq!(post(&[&confirm]).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A row the members table calls a confirmed Admin, with no record of the chain behind it, as a
+/// paired server could leave one.
+#[tokio::test]
+async fn a_member_row_the_chain_does_not_hold_reads_nothing_of_the_chain() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let eve = rig.person("eve@example.org", 2).await;
+    let (space, _, _, _) = make(&rig, &sam).await;
+    let mut planted = Member::invited(
+        SpaceId(space),
+        eve.id,
+        SpaceRole::Admin,
+        CustomPermissions::NONE,
+        sam.id,
+        time::OffsetDateTime::UNIX_EPOCH,
+    );
+    planted.state = MemberState::Confirmed;
+    SpaceRepo::apply(
+        &rig.spaces,
+        SpaceChanges {
+            members: vec![planted],
+            ..SpaceChanges::new(SpaceId(space))
+        },
+    )
+    .await
+    .expect("the row is written");
+
+    for path in [uri(space), format!("{}/pending", uri(space))] {
+        let reply = eve.get(&path).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(sam.get(&uri(space)).await.status, StatusCode::OK);
+    let pending = sam.get(&format!("{}/pending", uri(space))).await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.json());
 }
 
 #[tokio::test]
