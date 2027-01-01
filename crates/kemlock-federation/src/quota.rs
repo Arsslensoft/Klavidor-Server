@@ -3,8 +3,9 @@
 //!
 //! A replica in a vault's set can sign as many change records as it likes. Without a bound, one
 //! malicious replica fills the disk of every other server of the vault. The bound is counted per
-//! origin, over a fixed window of an hour, in memory: it limits a flood, and a restart gives a
-//! malicious origin one more window, which doesn't change what it can do.
+//! origin, and again per sending server over all origins ([`PEER_SHARE`] times as much: origins
+//! are cheap to make up), over a fixed window of an hour, in memory: it limits a flood, and a
+//! restart gives a malicious origin one more window, which doesn't change what it can do.
 //!
 //! A record past a bound is refused like any other refusal: left out, the rest of the page is
 //! applied, and the comparison that runs next fetches it again, when the window has passed or the
@@ -16,6 +17,8 @@ use std::sync::{Mutex, PoisonError};
 
 /// The window the rate is counted over, in seconds.
 pub const WINDOW_SECS: u64 = 3600;
+/// How many origins' worth of records one sending server may bring in a window, all together.
+pub const PEER_SHARE: u64 = 4;
 /// The most origins the meter remembers; one with the oldest window is forgotten past it.
 const MAX_ORIGINS: usize = 4096;
 
@@ -63,6 +66,8 @@ struct Window {
 #[derive(Debug, Default)]
 pub struct Meter {
     windows: Mutex<HashMap<(ServerId, ServerId), Window>>,
+    /// The same, for each sending server over every origin.
+    peers: Mutex<HashMap<ServerId, Window>>,
 }
 
 impl Meter {
@@ -90,27 +95,41 @@ impl Meter {
                 windows.remove(&oldest);
             }
         }
-        let window = windows.entry(key).or_insert(Window {
-            start: now,
-            records: 0,
-            bytes: 0,
-        });
-        if now >= window.start.saturating_add(WINDOW_SECS) {
-            *window = Window {
-                start: now,
-                records: 0,
-                bytes: 0,
-            };
-        }
+        let window = current(&mut windows, key, now);
+        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let total = current(&mut peers, peer, now);
         if window.records >= quota.records_per_window
             || window.bytes.saturating_add(bytes) > quota.bytes_per_window
+            || total.records >= quota.records_per_window.saturating_mul(PEER_SHARE)
+            || total.bytes.saturating_add(bytes)
+                > quota.bytes_per_window.saturating_mul(PEER_SHARE)
         {
             return Admission::OverRate;
         }
-        window.records += 1;
-        window.bytes += bytes;
+        for counted in [window, total] {
+            counted.records += 1;
+            counted.bytes += bytes;
+        }
         Admission::Admitted
     }
+}
+
+/// The window `key` is counted in at `now`, started afresh when the last one passed.
+fn current<K: std::hash::Hash + Eq>(
+    windows: &mut HashMap<K, Window>,
+    key: K,
+    now: u64,
+) -> &mut Window {
+    let fresh = Window {
+        start: now,
+        records: 0,
+        bytes: 0,
+    };
+    let window = windows.entry(key).or_insert(fresh);
+    if now >= window.start.saturating_add(WINDOW_SECS) {
+        *window = fresh;
+    }
+    window
 }
 
 /// What a peer may ask this server to read or scan, over a window of an hour, in memory: a request
@@ -149,12 +168,17 @@ struct Work {
     export_bytes: u64,
 }
 
-/// The work each peer asked for, by peer and (for scans) vault.
+/// How many questions that add up every item of one vault a peer may ask in a window: two a
+/// second. A visit asks at most four, and visits come no closer than the job's five seconds.
+pub const POLLS_PER_WINDOW: u32 = 7_200;
+
+/// The work each peer asked for, by peer and (for scans and polls) vault.
 #[derive(Debug, Default)]
 pub struct WorkMeter {
     blobs: Mutex<HashMap<ServerId, Work>>,
     exports: Mutex<HashMap<ServerId, Work>>,
     scans: Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
+    polls: Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
 }
 
 impl WorkMeter {
@@ -190,6 +214,15 @@ impl WorkMeter {
         true
     }
 
+    /// Gives back what [`allow_blob_read`](Self::allow_blob_read) counted for a read that found
+    /// nothing to read.
+    pub fn refund_blob_read(&self, peer: ServerId, bytes: u64) {
+        let mut blobs = self.blobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(work) = blobs.get_mut(&peer) {
+            work.blob_bytes = work.blob_bytes.saturating_sub(bytes);
+        }
+    }
+
     /// Counts `bytes` of items read for the peer; false when it had already used its window. Asked
     /// with nothing before the read, and told what it read after.
     pub fn allow_export(&self, limits: &WorkLimits, peer: ServerId, bytes: u64, now: u64) -> bool {
@@ -216,22 +249,35 @@ impl WorkMeter {
         vault: kemlock_domain::Owner,
         now: u64,
     ) -> bool {
-        let mut scans = self.scans.lock().unwrap_or_else(PoisonError::into_inner);
-        if scans.len() >= MAX_ORIGINS && !scans.contains_key(&(peer, vault)) {
-            scans.retain(|_, w| now < w.start.saturating_add(WINDOW_SECS));
-        }
-        let work = scans
-            .entry((peer, vault))
-            .or_insert_with(|| WorkMeter::fresh(now));
-        if now >= work.start.saturating_add(WINDOW_SECS) {
-            *work = WorkMeter::fresh(now);
-        }
-        if work.scans >= limits.scans_per_window {
-            return false;
-        }
-        work.scans += 1;
-        true
+        count(&self.scans, (peer, vault), limits.scans_per_window, now)
     }
+
+    /// Counts one poll of `vault` ([`POLLS_PER_WINDOW`]); false when the peer has used its window.
+    pub fn allow_poll(&self, peer: ServerId, vault: kemlock_domain::Owner, now: u64) -> bool {
+        count(&self.polls, (peer, vault), POLLS_PER_WINDOW, now)
+    }
+}
+
+/// Counts one more for `key` in its window of `counted`, up to `most`.
+fn count(
+    counted: &Mutex<HashMap<(ServerId, kemlock_domain::Owner), Work>>,
+    key: (ServerId, kemlock_domain::Owner),
+    most: u32,
+    now: u64,
+) -> bool {
+    let mut counted = counted.lock().unwrap_or_else(PoisonError::into_inner);
+    if counted.len() >= MAX_ORIGINS && !counted.contains_key(&key) {
+        counted.retain(|_, w| now < w.start.saturating_add(WINDOW_SECS));
+    }
+    let work = counted.entry(key).or_insert_with(|| WorkMeter::fresh(now));
+    if now >= work.start.saturating_add(WINDOW_SECS) {
+        *work = WorkMeter::fresh(now);
+    }
+    if work.scans >= most {
+        return false;
+    }
+    work.scans += 1;
+    true
 }
 
 #[cfg(test)]
@@ -288,6 +334,26 @@ mod tests {
     }
 
     #[test]
+    fn one_peer_has_a_bound_however_many_origins_it_names() {
+        let meter = Meter::default();
+        for _ in 0..PEER_SHARE * 3 {
+            assert_eq!(
+                meter.admit(&small(), P, ServerId::random(), 1, 5),
+                Admission::Admitted
+            );
+        }
+        assert_eq!(
+            meter.admit(&small(), P, ServerId::random(), 1, 5),
+            Admission::OverRate
+        );
+        let other = ServerId::random();
+        assert_eq!(
+            meter.admit(&small(), other, ServerId::random(), 1, 5),
+            Admission::Admitted
+        );
+    }
+
+    #[test]
     fn bytes_and_the_size_of_one_record_are_bounded() {
         let meter = Meter::default();
         let a = ServerId::random();
@@ -336,6 +402,19 @@ mod tests {
         assert!(meter.allow_export(&limits, a, 25, 10));
         assert!(!meter.allow_export(&limits, a, 0, 11));
         assert!(meter.allow_export(&limits, a, 0, 10 + WINDOW_SECS));
+    }
+
+    #[test]
+    fn questions_that_add_up_a_vault_are_counted_for_a_window() {
+        let meter = WorkMeter::default();
+        let peer = ServerId::random();
+        let vault = kemlock_domain::Owner::User(kemlock_domain::UserId::random());
+        for _ in 0..POLLS_PER_WINDOW {
+            assert!(meter.allow_poll(peer, vault, 10));
+        }
+        assert!(!meter.allow_poll(peer, vault, 11));
+        assert!(meter.allow_poll(ServerId::random(), vault, 11));
+        assert!(meter.allow_poll(peer, vault, 10 + WINDOW_SECS));
     }
 
     #[test]

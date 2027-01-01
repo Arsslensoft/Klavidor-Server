@@ -45,6 +45,7 @@ struct LogRow {
 struct Meta {
     lineage: Vec<ChangeKey>,
     signature: Option<Vec<u8>>,
+    content: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -119,6 +120,10 @@ impl State {
                 Meta {
                     lineage,
                     signature: None,
+                    content: Some(crate::conflict::content_of(
+                        item,
+                        self.collections.get(&item.id).copied(),
+                    )),
                 },
             );
         }
@@ -184,6 +189,8 @@ struct Extras {
     shared_files: HashMap<String, Vec<u8>>,
     snapshots: HashMap<SpaceId, SpaceSnapshot>,
     space_applied: Vec<SpaceRecord>,
+    /// Chain records a replica kept, by space, in `seq` order.
+    chain_wires: HashMap<SpaceId, Vec<crate::chain::ChainWire>>,
     vault_events: HashMap<Owner, Vec<LogEntry>>,
     peer_events: Vec<PeerEvent>,
     key_records: Vec<StoredKeyRecord>,
@@ -239,6 +246,12 @@ struct Extras {
     signer_bundles: HashMap<UserId, Vec<u8>>,
     /// The attachment rows, for `BlobSync`.
     attachments: Vec<kemlock_domain::Attachment>,
+    /// The peer whose listing a row was made from.
+    attachment_sources: HashMap<kemlock_domain::AttachmentId, ServerId>,
+    /// Rows uploaded here, whose origin is known and is not a peer.
+    local_attachments: HashSet<kemlock_domain::AttachmentId>,
+    /// The attachments deleted here.
+    deleted_attachments: HashSet<kemlock_domain::AttachmentId>,
     /// Where each peer's list of a vault's attachments stopped.
     blob_cursors: HashMap<(ServerId, Owner), [u8; 16]>,
     /// The offers received from homes, by vault.
@@ -320,6 +333,7 @@ impl MemoryStore {
             item: item.id,
             hlc,
         });
+        st.ensure_meta(&item);
         drop(st);
         Ok(item)
     }
@@ -340,6 +354,13 @@ impl MemoryStore {
     /// The head of an item.
     pub fn get(&self, id: ItemId) -> Option<Item> {
         self.lock().heads.get(&id).cloned()
+    }
+
+    /// Drops an item's head, as an erasure of its owner would.
+    pub fn drop_item(&self, id: ItemId) {
+        let mut st = self.lock();
+        st.heads.remove(&id);
+        st.siblings.remove(&id);
     }
 
     /// How many items have a head.
@@ -399,7 +420,23 @@ impl MemoryStore {
 
     /// Adds an attachment row, as an upload would have left it.
     pub fn put_attachment(&self, attachment: kemlock_domain::Attachment) {
+        let mut extras = self.extras();
+        extras.local_attachments.insert(attachment.id);
+        extras.attachments.push(attachment);
+    }
+
+    /// Adds a row with no origin, as a copy made before origins were kept.
+    pub fn put_attachment_without_origin(&self, attachment: kemlock_domain::Attachment) {
         self.extras().attachments.push(attachment);
+    }
+
+    /// Deletes an attachment as a person does: the row goes, and the deletion is kept.
+    pub fn delete_attachment(&self, id: kemlock_domain::AttachmentId) {
+        let mut extras = self.extras();
+        extras.attachments.retain(|a| a.id != id);
+        extras.attachment_sources.remove(&id);
+        extras.local_attachments.remove(&id);
+        extras.deleted_attachments.insert(id);
     }
 
     /// The attachment rows held.
@@ -850,6 +887,7 @@ impl ReplicaStore for MemoryStore {
         let meta = st.meta.entry(key).or_insert_with(|| Meta {
             lineage: lineage.to_vec(),
             signature: None,
+            content: None,
         });
         if meta.signature.is_none() {
             meta.signature = Some(signature.to_vec());
@@ -908,10 +946,24 @@ impl ReplicaStore for MemoryStore {
                 revision: item.revision,
                 lineage: st.lineage_of(item),
                 stale: item.ciphertext.is_some() && item.key_version < current,
+                content: crate::conflict::content_of(
+                    item,
+                    st.collections.get(&item.id).copied(),
+                ),
+                replayed: false,
             })
             .collect();
         let held_head = st.heads.get(&record.item).map(|h| ChangeKey::of(&h.change));
         let mut incoming = Version::of(record);
+        let known: Vec<[u8; 32]> = st
+            .meta
+            .values()
+            .filter_map(|m| m.content)
+            .chain(held.iter().map(|v| v.content))
+            .collect();
+        if known.contains(&incoming.content) {
+            incoming.replayed = true;
+        }
         incoming.stale = record.ciphertext.is_some() && record.key_version < current;
         let m = merge_ranked(&held, held_head, &incoming, rank);
         if m.regressed {
@@ -947,6 +999,7 @@ impl ReplicaStore for MemoryStore {
             Meta {
                 lineage: record.lineage.clone(),
                 signature: Some(signature.to_vec()),
+                content: Some(incoming.content),
             },
         );
         st.last_hlc = st.last_hlc.max(record.change.hlc);
@@ -1304,6 +1357,18 @@ impl crate::extra::MemberStore for MemoryStore {
         Ok(revisions)
     }
 
+    async fn item_held_elsewhere(
+        &self,
+        vault: Owner,
+        item: ItemId,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .heads
+            .get(&item)
+            .is_some_and(|held| held.owner != vault))
+    }
+
     async fn latest_manifest(
         &self,
         vault: Owner,
@@ -1572,6 +1637,58 @@ impl crate::extra::BlobSync for MemoryStore {
         extras.attachments.push(attachment.clone());
         Ok(true)
     }
+
+    async fn add_listed_attachment(
+        &self,
+        attachment: &kemlock_domain::Attachment,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        let added = self.add_replicated_attachment(attachment).await?;
+        if added {
+            let mut extras = self.extras();
+            extras.local_attachments.remove(&attachment.id);
+            extras.attachment_sources.insert(attachment.id, from);
+        }
+        Ok(added)
+    }
+
+    async fn attachment_source(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<Option<ServerId>, StoreError> {
+        Ok(self.extras().attachment_sources.get(&id).copied())
+    }
+
+    async fn attachment_origin_known(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        let extras = self.extras();
+        Ok(extras.attachment_sources.contains_key(&id) || extras.local_attachments.contains(&id))
+    }
+
+    async fn drop_listed_attachment(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        let listed = extras.attachment_sources.remove(&id).is_some();
+        let unknown = !listed
+            && !extras.local_attachments.contains(&id)
+            && extras.attachments.iter().any(|a| a.id == id);
+        if listed || unknown {
+            extras.local_attachments.remove(&id);
+            extras.attachments.retain(|a| a.id != id);
+        }
+        Ok(())
+    }
+
+    async fn attachment_deleted(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        Ok(self.extras().deleted_attachments.contains(&id))
+    }
 }
 
 impl ErasureOutbox for MemoryStore {
@@ -1732,6 +1849,47 @@ impl SpaceMirror for MemoryStore {
 
     async fn space_snapshot(&self, space: SpaceId) -> Result<Option<SpaceSnapshot>, StoreError> {
         Ok(self.extras().snapshots.get(&space).cloned())
+    }
+
+    async fn chain_records_after(
+        &self,
+        space: SpaceId,
+        after: Option<u64>,
+    ) -> Result<Vec<crate::chain::ChainWire>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .into_iter()
+            .flatten()
+            .filter(|wire| after.is_none_or(|seq| wire.seq > seq))
+            .cloned()
+            .collect())
+    }
+
+    async fn apply_chain_record(
+        &self,
+        space: SpaceId,
+        record: &crate::chain::ChainWire,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        let held = extras.chain_wires.entry(space).or_default();
+        let next = held.last().map_or(0, |wire| wire.seq.saturating_add(1));
+        if record.seq != next {
+            return Err(StoreError::Backend(
+                "a chain record from the home was refused: it is not the next one".to_owned(),
+            ));
+        }
+        held.push(record.clone());
+        Ok(())
+    }
+
+    async fn chain_head_seq(&self, space: SpaceId) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .and_then(|wires| wires.last().map(|wire| wire.seq)))
     }
 
     async fn apply_space_record(

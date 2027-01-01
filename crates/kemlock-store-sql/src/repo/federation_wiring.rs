@@ -12,6 +12,7 @@ use crate::convert::{corrupt, from_i64};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::lock_account;
 use crate::store::SqlStore;
+use crate::tables::attachment_origins;
 use crate::tables::attachments::{self, READY};
 use crate::tables::devices;
 use crate::tables::events;
@@ -1073,6 +1074,22 @@ impl MemberStore for SqlStore {
         }
     }
 
+    async fn item_held_elsewhere(
+        &self,
+        vault: Owner,
+        item: ItemId,
+    ) -> Result<bool, StoreError> {
+        let Some(row) = items::Entity::find_by_id(item.0)
+            .one(self.reader())
+            .await
+            .store()?
+        else {
+            return Ok(false);
+        };
+        let held = items::owner_from(row.owner_type, row.owner_id)?;
+        Ok(held != vault)
+    }
+
     async fn item_revisions(&self, vault: Owner) -> Result<HashMap<ItemId, u64>, StoreError> {
         let (owner_type, owner_id) = owner_parts(vault);
         let heads: Vec<(Uuid, i64)> = items::Entity::find()
@@ -1964,6 +1981,110 @@ impl BlobSync for SqlStore {
             Err(err) if is_unique_violation(&err) => Ok(false),
             Err(err) => Err(map_db(err)),
         }
+    }
+
+    async fn add_listed_attachment(
+        &self,
+        attachment: &Attachment,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        let row = attachments::active(attachment)?;
+        let (owner_type, owner_id) = owner_parts(attachment.owner);
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            match attachments::Entity::insert(row).exec(&txn).await {
+                Ok(_) => {}
+                Err(err) if is_unique_violation(&err) => return Ok(false),
+                Err(err) => return Err(map_db(err)),
+            }
+            attachment_origins::Entity::delete_by_id(attachment.id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                attachment_id: Set(attachment.id.0),
+                owner_type: Set(owner_type),
+                owner_id: Set(owner_id),
+                peer: Set(Some(from.0)),
+                removed_at: Set(None),
+            })
+            .exec(&txn)
+            .await
+            .store()?;
+            Ok(true)
+        }
+        .await;
+        match outcome {
+            Ok(true) => {
+                txn.commit().await.store()?;
+                Ok(true)
+            }
+            // A taken id aborts the transaction on PostgreSQL: nothing to keep either way.
+            other => {
+                txn.rollback().await.store()?;
+                other
+            }
+        }
+    }
+
+    async fn attachment_source(&self, id: AttachmentId) -> Result<Option<ServerId>, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .filter(|origin| origin.removed_at.is_none())
+            .and_then(|origin| origin.peer)
+            .map(ServerId))
+    }
+
+    async fn attachment_origin_known(&self, id: AttachmentId) -> Result<bool, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some_and(|origin| origin.removed_at.is_none()))
+    }
+
+    async fn drop_listed_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
+        let origin = attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?;
+        if let Some(origin) = &origin {
+            // A local upload, or a file deleted here, is not a listed row.
+            if origin.removed_at.is_some() || origin.peer.is_none() {
+                return Ok(());
+            }
+        }
+        // No origin row: copied before origins were kept, and may give way.
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            attachments::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            attachment_origins::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => txn.commit().await.store(),
+            Err(err) => {
+                txn.rollback().await.store()?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn attachment_deleted(&self, id: AttachmentId) -> Result<bool, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some_and(|origin| origin.removed_at.is_some()))
     }
 }
 

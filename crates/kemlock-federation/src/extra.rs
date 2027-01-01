@@ -332,6 +332,16 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(HashMap::new()))
     }
 
+    /// Whether `item` is held here for an owner other than `vault`. Such an id can never be
+    /// taken for `vault`, so a signed list that names it is not waited for.
+    fn item_held_elsewhere(
+        &self,
+        _vault: Owner,
+        _item: ItemId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
     /// The published key bundle of the account `user` held here, which a manifest it signed is
     /// checked under.
     fn signer_bundle(&self, _user: UserId) -> impl Future<Output = R<Option<Vec<u8>>>> + Send {
@@ -625,6 +635,46 @@ pub trait BlobSync: Send + Sync {
         &self,
         _attachment: &Attachment,
     ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
+    /// [`add_replicated_attachment`](Self::add_replicated_attachment), keeping that `from`
+    /// listed the row: nothing signs what a listing says, so such a row gives way to the home's.
+    ///
+    /// The default keeps no source.
+    fn add_listed_attachment(
+        &self,
+        attachment: &Attachment,
+        _from: ServerId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        self.add_replicated_attachment(attachment)
+    }
+
+    /// The peer whose listing the row of `id` was made from, where it was made from one.
+    fn attachment_source(
+        &self,
+        _id: AttachmentId,
+    ) -> impl Future<Output = R<Option<ServerId>>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Whether this server knows where the row of `id` came from: a local upload, or a peer's
+    /// listing. A row copied before that was kept is unknown, and is compared before a take-back.
+    ///
+    /// The default treats every row as unknown, so a take-back compares it.
+    fn attachment_origin_known(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
+    /// Removes the row of `id`, which was made from a listing or copied before origins were
+    /// kept, without noting it as deleted: a better listing takes its place. A local upload
+    /// stays.
+    fn drop_listed_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Whether the attachment `id` was deleted here: a peer that still lists it is not taken up.
+    fn attachment_deleted(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
 }

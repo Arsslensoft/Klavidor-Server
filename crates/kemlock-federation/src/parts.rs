@@ -34,6 +34,17 @@ pub(crate) struct Part<'a> {
     pub(crate) data: &'a [u8],
 }
 
+/// The first 16 bytes of the part id of `kind` and `entity`.
+pub(crate) fn set_id(kind: &str, entity: &[u8]) -> [u8; 16] {
+    let mut name = Vec::new();
+    lp(&mut name, kind.as_bytes());
+    name.extend_from_slice(entity);
+    let id = sha256(&name);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&id[..16]);
+    out
+}
+
 /// The payloads of the parts that carry `payload`, the record of `kind` for `entity`, in order.
 /// `None` when it is too large even so.
 pub(crate) fn split(kind: &str, entity: &[u8], payload: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -74,7 +85,10 @@ pub(crate) fn read<T>(payload: &[u8], with: impl FnOnce(Part<'_>) -> T) -> Optio
     let index = u32::try_from(f.uint(3).ok()?).ok()?;
     let total = u32::try_from(f.uint(4).ok()?).ok()?;
     let kind = f.text(2).ok()?;
-    if f.uint(0).ok()? != 1 || total > MAX_PARTS || index >= total || kind == KIND {
+    // A payload that fits one record is never cut, so a single part is not a part: else every
+    // small record could be the last of a payload, and each would be joined.
+    if f.uint(0).ok()? != 1 || !(2..=MAX_PARTS).contains(&total) || index >= total || kind == KIND
+    {
         return None;
     }
     Some(with(Part {
@@ -119,10 +133,13 @@ mod tests {
             })
             .expect("a part");
         }
-        assert_eq!(join(&held, 3, &digest), Some(payload));
+        assert_eq!(join(&held, 3, &digest), Some(payload.clone()));
         held.insert(1, vec![0; DATA]);
         assert_eq!(join(&held, 3, &digest), None);
         held.remove(&1);
         assert_eq!(join(&held, 3, &digest), None);
+        // A payload that fits one record is not cut, and a lone part is read as none.
+        let lone = split("space-chain", &[1; 8], &payload[..10]).expect("one part");
+        assert_eq!(read(&lone[0], |_| ()), None);
     }
 }

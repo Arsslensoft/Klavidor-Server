@@ -95,6 +95,8 @@ impl<
 const PAGE_BYTES: usize = 1_500_000;
 /// How many home records are read at once while a page of them is filled.
 const HOME_CHUNK: u32 = 64;
+/// The same while the records are large: a record and its envelope are up to half a megabyte.
+const HOME_CHUNK_LARGE: u32 = 8;
 /// How many items one fetch asks for.
 const FETCH_CHUNK: usize = 256;
 /// The refusal of a request for leaves that don't fit one answer, which the asker reads.
@@ -112,6 +114,42 @@ const MAX_HOME_RECORDS_PER_VAULT: u64 = 200_000;
 /// The most applied home records of one vault that one signer may have made: the bound above, as a
 /// share of it, so a server that was once the home can't take the room of the current one.
 const MAX_HOME_RECORDS_PER_SIGNER: u64 = 100_000;
+/// The most payload bytes of applied home records of one vault that one signer may have made,
+/// chain records left out. Derived from the space limits: the member, collection and group
+/// records a space may hold.
+const MAX_HOME_BYTES_PER_SIGNER: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
+    * 16
+    * 1024
+    + (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64
+        + kemlock_crypto::space_chain::Limits::GROUPS as u64)
+        * 8
+        * 1024;
+/// Boxes of one full key change of the largest space: each member, the space key and each
+/// collection.
+const FULL_KEY_CHANGE_BYTES: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
+    * (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64 + 1)
+    * (kemlock_crypto::space_chain::Limits::BOX_LEN as u64);
+/// The most payload bytes of chain home records, and of the parts that carry them, one signer
+/// may keep for a vault. A chain holds at most 64 MiB of signed records; each payload also
+/// carries its signatures, boxes and sealed names. Counted apart from the vault's other home
+/// records, and large enough for a later full key change after the first.
+const MAX_CHAIN_HOME_BYTES: u64 = kemlock_crypto::space_chain::Limits::CHAIN_BYTES_U64
+    + kemlock_crypto::space_chain::Limits::CHAIN_RECORDS
+        * (2 * kemlock_crypto::sig1::SIGNATURE_LEN as u64)
+    + 4 * FULL_KEY_CHANGE_BYTES;
+const _: () = assert!(MAX_CHAIN_HOME_BYTES >= 2 * FULL_KEY_CHANGE_BYTES);
+/// The most payload bytes of home records of kinds this server doesn't know that one vault keeps:
+/// they are for a newer server to read, and nothing says what they are.
+const MAX_UNKNOWN_HOME_BYTES: u64 = 16 * 1024 * 1024;
+/// The most payload bytes of home records taken from one peer in an hour. The rest is pulled
+/// after it, so a large state arrives over several hours.
+const HOME_BYTES_PER_HOUR: u64 = 512 << 20;
+/// With no room here for peers' data, the largest home record still taken, and how much of such
+/// records an hour: removals, sign-outs and role changes are small and must still arrive.
+const LOW_ROOM_RECORD: u64 = 64 * 1024;
+const LOW_ROOM_BYTES_PER_HOUR: u64 = 4 * 1024 * 1024;
+/// The most records read in an hour to join the parts of one server's payloads.
+const JOIN_READS_PER_HOUR: u64 = 2_000_000;
 
 /// Sends a request to a peer and returns its response.
 pub trait Channel: Send {
@@ -189,6 +227,9 @@ pub struct HomeSync {
     pub refused: usize,
     /// A record came from a newer epoch than ours: a promotion was missed.
     pub behind: bool,
+    /// A record was left for a later visit because the vault's home records are as large as
+    /// they may be. Items and files of the vault still sync.
+    pub held_back: bool,
 }
 
 /// The answer to a request, and a vault to pull if the request showed the peer has more.
@@ -213,9 +254,21 @@ pub struct Replica<S> {
     /// The most applied home records of a vault one signer may have made
     /// ([`MAX_HOME_RECORDS_PER_SIGNER`]).
     home_record_cap: u64,
+    /// The most payload bytes of those, chain records left out ([`MAX_HOME_BYTES_PER_SIGNER`]).
+    home_byte_cap: u64,
+    /// The most payload bytes of chain records and their parts ([`MAX_CHAIN_HOME_BYTES`]).
+    chain_byte_cap: u64,
+    /// The bytes of home records taken from each peer in the hour that started at the instant,
+    /// with room here and without.
+    home_taken: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    home_taken_low: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    /// The records read to join parts, by the server that signed the last.
+    joined: Mutex<HashMap<ServerId, (Instant, u64)>>,
     notes: Mutex<Notes>,
     /// Files half fetched from a peer, to go on with.
     partials: Mutex<HashMap<(ServerId, Owner, BlobId), Partial>>,
+    /// How many bytes of a file were found to be the same as a peer's, to go on from.
+    compared: Mutex<HashMap<(ServerId, BlobId), u64>>,
     /// The largest file this server takes from anyone, where it has a limit for uploads.
     largest_file: Option<LargestFile>,
     /// What an owner's attachments may add up to here, where this server limits it.
@@ -232,6 +285,13 @@ pub struct Replica<S> {
     taken_back: Mutex<HashMap<ServerId, (Instant, u64)>>,
     /// The most bytes taken back from one peer in an hour ([`TAKE_BACK_PER_HOUR`]).
     take_back_budget: u64,
+    /// The bytes of files fetched at their first use from each peer in the hour that started at
+    /// the instant.
+    opened: Mutex<HashMap<ServerId, (Instant, u64)>>,
+    /// The same, per peer and vault owner.
+    opened_owner: Mutex<HashMap<(ServerId, Owner), (Instant, u64)>>,
+    /// A shorter first-use deadline, for tests.
+    first_use_limit: Option<std::time::Duration>,
 }
 
 impl<S> std::fmt::Debug for Replica<S> {
@@ -244,6 +304,12 @@ impl<S> std::fmt::Debug for Replica<S> {
 /// goes on offering files can't fill the disk.
 const TAKE_BACK_PER_HOUR: u64 = 2 << 30;
 const TAKE_BACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// The most bytes of files fetched from one peer in an hour because someone opened them. Counted
+/// apart from what copying takes, so downloads can't use up the replication job's share.
+const FIRST_USE_PER_HOUR: u64 = 4 << 30;
+/// The most of that one vault owner may take from one peer in an hour, so one account opening
+/// its own large files can't use up the peer's share.
+const FIRST_USE_PER_OWNER: u64 = 1 << 30;
 
 type LargestFile = Box<dyn Fn() -> u64 + Send + Sync>;
 type AttachmentQuota = Box<dyn Fn(Owner) -> Option<u64> + Send + Sync>;
@@ -265,6 +331,53 @@ fn error_response(e: &FedError) -> Response {
             Response::error(code::INTERNAL, "internal error")
         }
     }
+}
+
+/// Counts `bytes` of `peer` in `held`'s current hour, unless they would pass `budget`.
+fn reserve_hour(
+    held: &Mutex<HashMap<ServerId, (Instant, u64)>>,
+    peer: ServerId,
+    bytes: u64,
+    budget: u64,
+) -> bool {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = held.entry(peer).or_insert((Instant::now(), 0));
+    if entry.0.elapsed() >= TAKE_BACK_WINDOW {
+        *entry = (Instant::now(), 0);
+    }
+    let used = entry.1.saturating_add(bytes);
+    if used > budget {
+        return false;
+    }
+    entry.1 = used;
+    true
+}
+
+fn refund_hour(held: &Mutex<HashMap<ServerId, (Instant, u64)>>, peer: ServerId, bytes: u64) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = held.get_mut(&peer) {
+        entry.1 = entry.1.saturating_sub(bytes);
+    }
+}
+
+fn reserve_hour_owner(
+    held: &Mutex<HashMap<(ServerId, Owner), (Instant, u64)>>,
+    peer: ServerId,
+    owner: Owner,
+    bytes: u64,
+    budget: u64,
+) -> bool {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = held.entry((peer, owner)).or_insert((Instant::now(), 0));
+    if entry.0.elapsed() >= TAKE_BACK_WINDOW {
+        *entry = (Instant::now(), 0);
+    }
+    let used = entry.1.saturating_add(bytes);
+    if used > budget {
+        return false;
+    }
+    entry.1 = used;
+    true
 }
 
 /// What reading these versions cost.
@@ -298,7 +411,8 @@ fn ciphertext_bytes(entries: &[Exported]) -> u64 {
         .sum()
 }
 
-/// What a server answers about a vault whose set does not list the asker.
+/// What an older server answers about a vault whose set does not list the asker; this one answers
+/// `unknown vault`.
 pub(crate) const NOT_IN_SET: &str = "the peer is not in the vault's set";
 
 fn expect_changes(response: Response, vault: Owner) -> Result<(Vec<Vec<u8>>, VersionVector, bool)> {
@@ -327,8 +441,14 @@ impl<S: FedStore> Replica<S> {
             work: WorkMeter::default(),
             work_limits: WorkLimits::default(),
             home_record_cap: MAX_HOME_RECORDS_PER_SIGNER,
+            home_byte_cap: MAX_HOME_BYTES_PER_SIGNER,
+            chain_byte_cap: MAX_CHAIN_HOME_BYTES,
+            home_taken: Mutex::default(),
+            home_taken_low: Mutex::default(),
+            joined: Mutex::default(),
             notes: Mutex::default(),
             partials: Mutex::default(),
+            compared: Mutex::default(),
             largest_file: None,
             attachment_quota: None,
             room: None,
@@ -337,11 +457,28 @@ impl<S: FedStore> Replica<S> {
             on_arrival: None,
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
+            opened: Mutex::default(),
+            opened_owner: Mutex::default(),
+            first_use_limit: None,
         }
+    }
+
+    /// When a first-use fetch of `size` bytes must have finished.
+    pub(crate) fn first_use_until(&self, size: u64) -> Instant {
+        if let Some(limit) = self.first_use_limit {
+            return Instant::now() + limit;
+        }
+        // Thirty seconds to start, then at least 32 KiB a second.
+        let secs = 30 + size / (32 * 1024);
+        Instant::now() + std::time::Duration::from_secs(secs)
     }
 
     pub(crate) fn partials(&self) -> MutexGuard<'_, HashMap<(ServerId, Owner, BlobId), Partial>> {
         self.partials.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn compared(&self) -> MutexGuard<'_, HashMap<(ServerId, BlobId), u64>> {
+        self.compared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn notes(&self) -> MutexGuard<'_, Notes> {
@@ -506,20 +643,48 @@ impl<S: FedStore> Replica<S> {
     /// says there is not that much left. Asked and counted in one step, so two takes that run at
     /// once can't both fit into the same room.
     pub(crate) fn reserve_taken(&self, peer: ServerId, bytes: u64) -> bool {
-        let mut held = self
-            .taken_back
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let entry = held.entry(peer).or_insert((Instant::now(), 0));
-        if entry.0.elapsed() >= TAKE_BACK_WINDOW {
-            *entry = (Instant::now(), 0);
+        reserve_hour(&self.taken_back, peer, bytes, self.take_back_budget)
+    }
+
+    /// Counts a home record of `bytes` about to be taken from `peer`, or says it is not to be
+    /// taken now: it and those behind it are asked for again later.
+    fn takes_home_record(&self, peer: ServerId, bytes: u64) -> bool {
+        if self.may_store_peer_data() {
+            reserve_hour(&self.home_taken, peer, bytes, HOME_BYTES_PER_HOUR)
+        } else {
+            bytes <= LOW_ROOM_RECORD
+                && reserve_hour(&self.home_taken_low, peer, bytes, LOW_ROOM_BYTES_PER_HOUR)
         }
-        let used = entry.1.saturating_add(bytes);
-        if used > self.take_back_budget {
+    }
+
+    /// Counts the records about to be read to join a payload `signer` cut into parts.
+    pub(crate) fn reserve_join(&self, signer: ServerId, records: u64) -> bool {
+        reserve_hour(&self.joined, signer, records, JOIN_READS_PER_HOUR)
+    }
+
+    /// [`reserve_taken`](Self::reserve_taken) for a file fetched because someone opened it.
+    /// Counted per peer, and per peer and vault owner.
+    pub(crate) fn reserve_opened(&self, peer: ServerId, owner: Owner, bytes: u64) -> bool {
+        if !reserve_hour(&self.opened, peer, bytes, FIRST_USE_PER_HOUR) {
             return false;
         }
-        entry.1 = used;
+        if !reserve_hour_owner(&self.opened_owner, peer, owner, bytes, FIRST_USE_PER_OWNER) {
+            refund_hour(&self.opened, peer, bytes);
+            return false;
+        }
         true
+    }
+
+    /// Gives back what [`reserve_opened`](Self::reserve_opened) counted and was never sent.
+    pub(crate) fn refund_opened(&self, peer: ServerId, owner: Owner, bytes: u64) {
+        refund_hour(&self.opened, peer, bytes);
+        let mut held = self
+            .opened_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = held.get_mut(&(peer, owner)) {
+            entry.1 = entry.1.saturating_sub(bytes);
+        }
     }
 
     /// Gives back what was reserved and did not come from `peer`.
@@ -549,6 +714,20 @@ impl<S: FedStore> Replica<S> {
     #[cfg(test)]
     fn with_home_record_cap(mut self, cap: u64) -> Replica<S> {
         self.home_record_cap = cap;
+        self
+    }
+
+    /// Lowers the home record bytes one signer keeps, to test the bound.
+    #[cfg(test)]
+    fn with_home_byte_cap(mut self, cap: u64) -> Replica<S> {
+        self.home_byte_cap = cap;
+        self
+    }
+
+    /// Shortens the first-use fetch deadline, to test a slow peer.
+    #[cfg(test)]
+    pub(crate) fn with_first_use_limit(mut self, limit: std::time::Duration) -> Replica<S> {
+        self.first_use_limit = Some(limit);
         self
     }
 
@@ -723,7 +902,9 @@ impl<S: FedStore> Replica<S> {
             return Err(FedError::UnknownPeer);
         }
         if !settings.holds(peer) {
-            return Err(FedError::Refused(NOT_IN_SET));
+            // The same answer as for a vault not held: which vaults live here is not for a
+            // server outside their set to ask.
+            return Err(FedError::UnknownVault);
         }
         Ok(settings)
     }
@@ -775,11 +956,14 @@ impl<S: FedStore> Replica<S> {
                 let settings = self.authorize(peer, *vault).await?;
                 self.meter_export(peer, 0, now)?;
                 if settings.home == peer {
-                    self.notes()
-                        .taken
-                        .entry((peer, *vault))
-                        .or_default()
-                        .merge(since);
+                    let mut notes = self.notes();
+                    let taken = notes.taken.entry((peer, *vault)).or_default();
+                    taken.merge(since);
+                    // Origins are the peer's to make up: never more of them than one cursor
+                    // names, or what is kept would grow with every request.
+                    if taken.iter().count() > VersionVector::MAX_ORIGINS {
+                        *taken = since.clone();
+                    }
                 }
                 let page = self
                     .store
@@ -819,6 +1003,7 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Nudge { vault, latest } => {
                 let settings = self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 let ours = self.store.latest(*vault).await?;
                 // The vault's home also nudges when only its records changed (a member, a right,
                 // a device), which no vector shows.
@@ -896,7 +1081,10 @@ impl<S: FedStore> Replica<S> {
                 limit,
             } => {
                 self.authorize(peer, *vault).await?;
+                self.meter_export(peer, 0, now)?;
                 let wanted = usize::try_from((*limit).min(MAX_PAGE)).unwrap_or(usize::MAX);
+                let mut step = HOME_CHUNK_LARGE;
+                let mut read = 0u64;
                 let mut records = Vec::new();
                 let mut bytes = 0;
                 let mut after = *after;
@@ -904,8 +1092,23 @@ impl<S: FedStore> Replica<S> {
                 // Read a few at a time: a page is held to its bytes as well as its count, or it
                 // could pass what one frame carries.
                 'read: loop {
-                    let chunk = self.store.home_records(*vault, after, HOME_CHUNK).await?;
-                    let last = chunk.len() < HOME_CHUNK as usize;
+                    // No more rows than the page still takes, and one to see that there are more.
+                    let still = u32::try_from(wanted.saturating_sub(records.len()))
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1);
+                    let asked = step.min(still);
+                    let chunk = self.store.home_records(*vault, after, asked).await?;
+                    let last = chunk.len() < asked as usize;
+                    let size: u64 = chunk
+                        .iter()
+                        .map(|s| (s.signed.len() + s.record.payload.len()) as u64)
+                        .sum();
+                    read = read.saturating_add(size);
+                    step = if size <= PAGE_BYTES as u64 / 4 {
+                        HOME_CHUNK
+                    } else {
+                        HOME_CHUNK_LARGE
+                    };
                     for stored in chunk {
                         after = stored.record.index;
                         // Quarantined records stay with the vault's admins; peers get the
@@ -926,6 +1129,7 @@ impl<S: FedStore> Replica<S> {
                         break;
                     }
                 }
+                self.meter_export(peer, read, now)?;
                 Ok(answer(Response::HomeRecords {
                     vault: *vault,
                     records,
@@ -944,7 +1148,7 @@ impl<S: FedStore> Replica<S> {
                     .await?
                     .ok_or(FedError::UnknownVault)?;
                 if !current.holds(peer) {
-                    return Err(FedError::Refused(NOT_IN_SET));
+                    return Err(FedError::UnknownVault);
                 }
                 // Kept for the admin of this server too, and answered as any passed epoch is, which
                 // older and newer servers read alike.
@@ -1064,6 +1268,8 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Forget { notice } => Ok(answer(self.receive_forget(peer, notice, now).await?)),
             Request::OriginKeys { vault } => {
+                self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 Ok(answer(self.serve_origin_keys(peer, *vault).await?))
             }
             Request::Tags { vault, items } => {
@@ -1084,6 +1290,7 @@ impl<S: FedStore> Replica<S> {
             }
             Request::Manifest { vault, have } => {
                 self.authorize(peer, *vault).await?;
+                self.admit_poll(peer, *vault, now)?;
                 Ok(answer(self.serve_manifest(*vault, *have).await?))
             }
         }
@@ -1097,6 +1304,18 @@ impl<S: FedStore> Replica<S> {
         } else {
             Err(FedError::Refused(
                 "too many comparisons of this vault: try later",
+            ))
+        }
+    }
+
+    /// Counts one question about `vault` that adds up all its items (a nudge, a manifest, the
+    /// keys of its origins). Far more than any visit schedule asks, and far less than a loop.
+    fn admit_poll(&self, peer: ServerId, vault: Owner, now: u64) -> Result<()> {
+        if self.work.allow_poll(peer, vault, now) {
+            Ok(())
+        } else {
+            Err(FedError::Refused(
+                "too many questions about this vault: try later",
             ))
         }
     }
@@ -1131,14 +1350,17 @@ impl<S: FedStore> Replica<S> {
     // ---- catching up ----
 
     /// How this server ranks the versions of `vault`: by revision from the first time every server
-    /// of its set advertises it, and by revision from then on.
+    /// of its set advertises it, and by revision from then on. An owner that takes signed writes
+    /// only is ranked by revision whatever a server of its set advertises: what a peer says of
+    /// itself can't turn that owner's rollback protection off.
     pub(crate) async fn rank_of(&self, vault: Owner) -> Result<Rank> {
         if self.store.revision_ranked(vault).await? {
             return Ok(Rank::Revision);
         }
-        if self
-            .vault_advertises(vault, writes::SIGNED_WRITES_CAPABILITY)
-            .await?
+        if self.store.owner_signed_only(vault).await?
+            || self
+                .vault_advertises(vault, writes::SIGNED_WRITES_CAPABILITY)
+                .await?
         {
             self.store.pin_revision_ranking(vault).await?;
             return Ok(Rank::Revision);
@@ -1163,13 +1385,7 @@ impl<S: FedStore> Replica<S> {
             tracing::warn!(error = %failure, "a change that does not parse was left out");
             return Ok(Err(false));
         };
-        let past: Vec<(Vec<u8>, u64)> = self
-            .store
-            .past_keys(origin)
-            .await?
-            .into_iter()
-            .map(|past| (past.key, past.replaced_at))
-            .collect();
+        let past = self.usable_past_keys(origin).await?;
         if !past.is_empty()
             && let Ok(record) = change::open_with_past_keys(envelope, &past)
         {
@@ -1193,6 +1409,28 @@ impl<S: FedStore> Replica<S> {
         tracing::warn!(%origin, error = %failure, "a change that can't be verified was left out");
         // An origin whose key may still arrive (a peer vouches for it) is worth asking for again.
         Ok(Err(!keys.contains_key(&origin)))
+    }
+
+    /// The keys `origin` replaced that may still verify what it signed before, each with when it
+    /// was replaced. None for a peer this server has revoked or holds contested, and never one
+    /// whose revocation it holds: a revoked key verifies nothing.
+    async fn usable_past_keys(&self, origin: ServerId) -> Result<Vec<(Vec<u8>, u64)>> {
+        let past = self.store.past_keys(origin).await?;
+        if past.is_empty()
+            || self
+                .store
+                .get_peer(origin)
+                .await?
+                .is_some_and(|peer| peer.state != PeerState::Paired)
+        {
+            return Ok(Vec::new());
+        }
+        let revoked = self.revoked_keys(origin).await?;
+        Ok(past
+            .into_iter()
+            .filter(|past| !revoked.contains(&past.key))
+            .map(|past| (past.key, past.replaced_at))
+            .collect())
     }
 
     /// Verifies and applies records of `vault`. A record that no key of its origin verifies is left
@@ -1316,8 +1554,9 @@ impl<S: FedStore> Replica<S> {
                 Ok(ApplyOutcome::Applied) => counts.applied += 1,
                 Ok(ApplyOutcome::Sibling) => counts.siblings += 1,
                 Ok(ApplyOutcome::Duplicate) => counts.duplicates += 1,
-                Ok(ApplyOutcome::Refused) => counts.refused += 1,
-                Err(StoreError::Duplicate) => counts.refused += 1,
+                Ok(ApplyOutcome::Refused) | Err(StoreError::Duplicate) => {
+                    counts.refused += 1;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1482,6 +1721,53 @@ impl<S: FedStore> Replica<S> {
         })
     }
 
+    /// Whether this home record counts on the chain bound: a space payload the chain keeps or
+    /// is waiting to keep, or a part of such a payload.
+    async fn counts_on_chain_bound(&self, vault: Owner, record: &HomeRecord) -> bool {
+        if !matches!(vault, Owner::Space(_)) {
+            return false;
+        }
+        if crate::chain::is_chain_kind(&record.kind) {
+            return self.chain_keeps_or_waits(vault, &record.payload).await;
+        }
+        if record.kind != crate::parts::KIND {
+            return false;
+        }
+        let chain_part = crate::parts::read(&record.payload, |part| {
+            crate::chain::is_chain_kind(&part.kind)
+        })
+        .unwrap_or(false);
+        if !chain_part {
+            return false;
+        }
+        if !publish::is_last_part(record) {
+            return true;
+        }
+        let Some(joined) = self.peek_joined(record).await else {
+            return false;
+        };
+        crate::chain::is_chain_kind(&joined.kind)
+            && self.chain_keeps_or_waits(vault, &joined.payload).await
+    }
+
+    /// Drops a refused chain home record and every part of its set, and forgets their heads.
+    async fn drop_chain_parts(
+        &self,
+        vault: Owner,
+        record: &HomeRecord,
+        plan: &mut publish::HomePlan,
+    ) -> Result<()> {
+        let indexes = if record.kind == crate::parts::KIND {
+            self.part_set_indexes(record).await
+        } else {
+            vec![record.index]
+        };
+        self.store.delete_home_records(vault, &indexes).await?;
+        let gone: std::collections::HashSet<u64> = indexes.iter().copied().collect();
+        plan.heads.retain(|_, index| !gone.contains(index));
+        Ok(())
+    }
+
     /// Pulls the home records of `vault` from `peer` and judges each by its epoch: records of the
     /// current epoch from the home are stored as applied, older ones are quarantined, and a newer
     /// one stops the sync with `behind` set.
@@ -1504,6 +1790,7 @@ impl<S: FedStore> Replica<S> {
             quarantined: 0,
             refused: 0,
             behind: false,
+            held_back: false,
         };
         let pulled = self
             .pull_home_records_into(channel, peer, vault, &mut sync)
@@ -1535,7 +1822,7 @@ impl<S: FedStore> Replica<S> {
             after = after.max(self.store.last_home_index_of(vault, me, epoch).await?);
         }
         // What the vault holds, with the records a newer one of the same entity replaces dropped.
-        let (_, mut plan) = self.survey_home_records(vault).await?;
+        let mut plan = self.plan_of_home_records(vault).await?;
         // A visit reads a bounded number of pages, and picks up where it stopped at the next.
         for _ in 0..MAX_PAGES_PER_VISIT {
             let response = channel
@@ -1701,16 +1988,78 @@ impl<S: FedStore> Replica<S> {
                     .is_none_or(|key| !plan.heads.contains_key(key));
                 let signer = record.signer;
                 let index = record.index;
+                let bytes = record.payload.len() as u64;
+                let known = publish::is_known(&record);
+                if !known && plan.unknown_bytes.saturating_add(bytes) > MAX_UNKNOWN_HOME_BYTES {
+                    tracing::warn!(%peer, "a home record of an unknown kind was dropped: the vault holds as many as it may");
+                    sync.refused += 1;
+                    continue;
+                }
+                let chain = self.counts_on_chain_bound(vault, &record).await;
                 if status == HomeStatus::Applied
                     && room
+                    && !chain
                     && (plan.applied >= MAX_HOME_RECORDS_PER_VAULT
                         || plan.per_signer.get(&signer).copied().unwrap_or(0)
                             >= self.home_record_cap)
                 {
                     tracing::warn!(%peer, "the vault holds as many home records as it may");
-                    return Err(FedError::Refused(
-                        "the vault holds as many home records as it may",
-                    ));
+                    sync.held_back = true;
+                    return Ok(());
+                }
+                let held_bytes = if chain {
+                    plan.chain_bytes_per_signer
+                        .get(&signer)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    plan.bytes_per_signer.get(&signer).copied().unwrap_or(0)
+                };
+                let byte_cap = if chain {
+                    self.chain_byte_cap
+                } else {
+                    self.home_byte_cap
+                };
+                let removal = publish::is_gone(&record.payload);
+                let replaced = if room {
+                    0
+                } else if let Some(key) = &entity {
+                    match plan.heads.get(key).copied() {
+                        Some(index) => self
+                            .store
+                            .home_records(vault, index.saturating_sub(1), 1)
+                            .await?
+                            .into_iter()
+                            .find(|held| held.record.index == index)
+                            .map(|held| held.record.payload.len() as u64)
+                            .unwrap_or(0),
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
+                let net = bytes.saturating_sub(replaced);
+                // A removal skips the byte bound only when it replaces a record already
+                // held. A gone payload for a new entity counts like any other record.
+                let replacing_removal = removal && !room;
+                if status == HomeStatus::Applied
+                    && !replacing_removal
+                    && held_bytes.saturating_add(net) > byte_cap
+                {
+                    tracing::warn!(%peer, "the vault's home records are as large as they may be");
+                    if !chain
+                        && publish::is_chain_kind_record(&record)
+                        && publish::is_last_part(&record)
+                    {
+                        self.drop_chain_parts(vault, &record, &mut plan).await?;
+                    }
+                    sync.held_back = true;
+                    return Ok(());
+                }
+                // Stops here, so the next visit asks for this record and those behind it again.
+                if !self.takes_home_record(peer, bytes) {
+                    tracing::info!(%peer, "home records are waiting: too much for now");
+                    return Ok(());
                 }
                 let stored = StoredHomeRecord {
                     signed: envelope,
@@ -1728,17 +2077,34 @@ impl<S: FedStore> Replica<S> {
                     self.store.delete_home_records(vault, &[index]).await?;
                 }
                 if self.store.put_home_record(&stored).await? {
+                    if !known {
+                        plan.unknown_bytes = plan.unknown_bytes.saturating_add(bytes);
+                    }
+                    if status == HomeStatus::Applied {
+                        let held = if chain {
+                            plan.chain_bytes_per_signer.entry(signer).or_insert(0)
+                        } else {
+                            plan.bytes_per_signer.entry(signer).or_insert(0)
+                        };
+                        *held = held.saturating_add(bytes).saturating_sub(replaced);
+                    }
                     match status {
                         HomeStatus::Applied => {
-                            if room {
+                            if room && !chain {
                                 plan.applied += 1;
                                 *plan.per_signer.entry(signer).or_insert(0) += 1;
                             }
                             if let Some(key) = entity {
                                 plan.heads.insert(key, index);
                             }
-                            self.apply_home_record(&stored.record).await;
-                            sync.applied += 1;
+                            let kept = self.apply_home_record(&stored.record).await;
+                            if publish::is_chain_kind_record(&stored.record) && !kept {
+                                self.drop_chain_parts(vault, &stored.record, &mut plan)
+                                    .await?;
+                                sync.refused += 1;
+                            } else {
+                                sync.applied += 1;
+                            }
                         }
                         HomeStatus::Quarantined => sync.quarantined += 1,
                     }
@@ -2236,6 +2602,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_signed_only_owner_is_ranked_by_revision_whatever_a_peer_advertises() {
+        let t = two().await;
+        let a = t.a.server_id();
+        let address = vec!["https://a.example.org".to_owned()];
+        t.b.store
+            .update_peer_descriptor(a, "A", &address, &[])
+            .await
+            .expect("update");
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Clock);
+        t.b.store
+            .set_owner_signed_only(t.vault, true)
+            .await
+            .expect("signed only");
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
+    }
+
+    #[tokio::test]
     async fn changes_signed_before_the_origin_rotated_still_verify_and_later_ones_do_not() {
         let t = two().await;
         let a = t.a.server_id();
@@ -2275,6 +2658,84 @@ mod tests {
         let report = t.b.pull(&mut channel, a, t.vault).await.expect("pull");
         assert_eq!((report.counts.applied, report.counts.refused), (0, 1));
         assert_eq!(t.b.store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_key_verifies_nothing_once_it_or_its_peer_is_revoked() {
+        use crate::keyrecs::{KeyRecord, KeyStore, StoredKeyRecord};
+        let t = two().await;
+        let a = t.a.server_id();
+        let now = crate::session::unix_now();
+        let item = ItemId::random();
+        t.a.store
+            .put(draft(item, t.vault, None, 1, 1_000))
+            .expect("put");
+        let old = t.a.identity().public.as_bytes().to_vec();
+        let new =
+            crate::crypto::sign_public(&sig1::SigningKey::from_bytes(&[9; 64])).expect("a key");
+        t.b.store
+            .set_peer_identity(a, new.as_bytes())
+            .await
+            .expect("pinned");
+        t.b.store
+            .push_past_key(a, &old, now - 10_000)
+            .await
+            .expect("kept");
+        let entry =
+            t.a.store
+                .export_items(t.vault, &[item])
+                .await
+                .expect("read")
+                .remove(0);
+        let record = ChangeRecord::from_item(&entry.item, entry.lineage.clone());
+        let envelope = Signed {
+            body: record.to_body(),
+            signature: record
+                .sign(&t.a.identity().signing)
+                .expect("signed")
+                .signature,
+        }
+        .encode();
+        let envelopes = [envelope];
+
+        t.b.store
+            .set_peer_state(a, PeerState::Contested)
+            .await
+            .expect("contested");
+        let counts =
+            t.b.apply_envelopes(a, t.vault, &envelopes)
+                .await
+                .expect("read");
+        assert_eq!((counts.applied, counts.refused), (0, 1));
+
+        t.b.store
+            .set_peer_state(a, PeerState::Paired)
+            .await
+            .expect("paired");
+        let revocation = KeyRecord::Revocation {
+            server: a,
+            key: old.clone(),
+            issued_at: now,
+        };
+        t.b.store
+            .put_key_record(&StoredKeyRecord {
+                server: a,
+                kind: "revocation".to_owned(),
+                issued_at: now,
+                envelope: Signed {
+                    body: revocation.to_body(),
+                    signature: vec![0; kemlock_crypto::sig1::SIGNATURE_LEN],
+                }
+                .encode(),
+            })
+            .await
+            .expect("kept");
+        let counts =
+            t.b.apply_envelopes(a, t.vault, &envelopes)
+                .await
+                .expect("read");
+        assert_eq!((counts.applied, counts.refused), (0, 1));
+        assert_eq!(t.b.store.len(), 0);
     }
 
     #[tokio::test]
@@ -2464,6 +2925,52 @@ mod tests {
             t.b.serve(t.a.server_id(), &nudge(VersionVector::default()), NOW)
                 .await;
         assert_eq!(served.pull, Some(t.vault));
+    }
+
+    #[tokio::test]
+    async fn what_a_home_says_it_took_stays_as_small_as_one_cursor() {
+        let t = two().await;
+        let a_id = t.a.server_id();
+        for _ in 0..3 {
+            let mut since = VersionVector::new();
+            for _ in 0..200 {
+                since.observe(&kemlock_domain::ChangeId {
+                    origin: ServerId::random(),
+                    seq: 1,
+                    hlc: kemlock_domain::Hlc::default(),
+                });
+            }
+            let pull = Request::Pull {
+                vault: t.vault,
+                since,
+                limit: 1,
+            };
+            t.b.serve(a_id, &pull, NOW).await;
+        }
+        let held = t.b.notes().taken[&(a_id, t.vault)].iter().count();
+        assert!(held <= VersionVector::MAX_ORIGINS, "{held}");
+    }
+
+    #[tokio::test]
+    async fn home_records_read_for_a_peer_count_against_what_may_be_read_for_it() {
+        let t = two().await;
+        let b_id = t.b.server_id();
+        t.a.publish_home_record(t.vault, "k", of_entity(t.vault, b_id, 1, 1, 0).payload)
+            .await
+            .expect("publish");
+        let a = t.a.with_work_limits(WorkLimits {
+            export_bytes_per_window: 1,
+            ..WorkLimits::default()
+        });
+        let ask = Request::HomeRecords {
+            vault: t.vault,
+            after: 0,
+            limit: 1,
+        };
+        let first = a.serve(b_id, &ask, NOW).await.response;
+        assert!(matches!(first, Response::HomeRecords { .. }), "{first:?}");
+        let second = a.serve(b_id, &ask, NOW).await.response;
+        assert!(matches!(second, Response::Error { .. }), "{second:?}");
     }
 
     #[tokio::test]
@@ -3113,12 +3620,12 @@ mod tests {
             remote: &a,
             caller: b.server_id(),
         };
-        // The third is refused out loud, as a failed visit, and not dropped without a word.
-        let error = b
+        // The third waits. The visit goes on, so items and files are not stopped with it.
+        let sync = b
             .pull_home_records(&mut channel, a_id, vault)
             .await
-            .expect_err("the vault is full");
-        assert!(matches!(error, FedError::Refused(_)), "{error:?}");
+            .expect("the visit goes on");
+        assert!(sync.held_back);
         assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
         assert_eq!(
             b.store
@@ -3144,6 +3651,616 @@ mod tests {
             .encode(),
             signer,
         }
+    }
+
+    #[tokio::test]
+    async fn a_vault_keeps_no_more_bytes_of_home_records_than_its_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=3 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_vault_still_takes_a_removal_and_its_items() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut removal = of_entity(vault, a_id, 3, 1, 0);
+        removal.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[1; 16])),
+            (15, crate::cbor::Value::flag(true)),
+        ])
+        .encode();
+        keep(&a, &a.identity(), &removal, HomeStatus::Applied).await;
+        let item = kemlock_domain::ItemId::random();
+        a.store
+            .put(crate::testing::draft(item, vault, None, 1, 1_000))
+            .expect("an item");
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
+        let pulled = b.pull(&mut channel, a_id, vault).await.expect("items");
+        assert_eq!(pulled.counts.applied, 1);
+        assert!(b.store.get(item).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_gone_payload_that_replaces_nothing_counts_against_the_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut gone = of_entity(vault, a_id, 3, 9, 0);
+        gone.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[9; 16])),
+            (15, crate::cbor::Value::flag(true)),
+        ])
+        .encode();
+        keep(&a, &a.identity(), &gone, HomeStatus::Applied).await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    fn of_chain(vault: Owner, signer: ServerId, count: u64, seq: u64, fill: usize) -> HomeRecord {
+        let wire = crate::chain::ChainWire {
+            seq,
+            link: [0; 32],
+            epoch: 2,
+            by: [0; 16],
+            at: 0,
+            entry: vec![0; fill],
+            signature: vec![0; kemlock_crypto::sig1::SIGNATURE_LEN],
+            cosignature: None,
+            seals: Vec::new(),
+            names: Vec::new(),
+        };
+        HomeRecord {
+            vault,
+            index: home::home_index(2, count),
+            epoch: 2,
+            kind: crate::chain::KIND.to_owned(),
+            payload: wire.payload(),
+            signer,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_chain_payload_is_taken_after_the_first() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        // Two chain payloads as large as one home record, standing for two key changes.
+        let fill = 100 * 1024;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 0, fill),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 4, 1, fill),
+            HomeStatus::Applied,
+        )
+        .await;
+        let whole = of_chain(vault, a_id, 5, 2, crate::parts::DATA + 1).payload;
+        let cut =
+            crate::parts::split(crate::chain::KIND, &2u64.to_be_bytes(), &whole).expect("parts");
+        for (i, part) in cut.into_iter().enumerate() {
+            keep(
+                &a,
+                &a.identity(),
+                &HomeRecord {
+                    vault,
+                    index: home::home_index(2, 5 + i as u64),
+                    epoch: 2,
+                    kind: crate::parts::KIND.to_owned(),
+                    payload: part,
+                    signer: a_id,
+                },
+                HomeStatus::Applied,
+            )
+            .await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 2 + 2 + 2);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 6);
+    }
+
+    #[tokio::test]
+    async fn a_parseable_chain_payload_on_a_personal_vault_counts_against_the_ordinary_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 1, 100 * 1024),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn chain_records_pass_the_per_signer_count() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let b = b.with_home_record_cap(1);
+        keep(
+            &a,
+            &a.identity(),
+            &of_entity(vault, a_id, 1, 1, 0),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 0, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
+    }
+
+    #[tokio::test]
+    async fn ordinary_records_still_apply_after_the_plan_holds_chain_records() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let b = b.with_home_record_cap(1);
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 1, 0, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 2);
+        keep(
+            &a,
+            &a.identity(),
+            &of_entity(vault, a_id, 3, 1, 0),
+            HomeStatus::Applied,
+        )
+        .await;
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 1);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 3);
+    }
+
+    #[tokio::test]
+    async fn an_unparsed_chain_payload_counts_against_the_ordinary_bound() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 3),
+                epoch: 2,
+                kind: crate::chain::KIND.to_owned(),
+                payload: crate::cbor::Value::map(vec![
+                    (0, crate::cbor::Value::Uint(1)),
+                    (1, crate::cbor::Value::bytes(&1u64.to_be_bytes())),
+                    (2, crate::cbor::Value::bytes(&vec![0; 100 * 1024])),
+                ])
+                .encode(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_chain_payload_whose_seq_is_not_next_counts_against_the_ordinary_bound() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 1, 100 * 1024),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_far_chain_seq_counts_against_the_ordinary_bound() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 3, 0, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 4, 1_000_000, 100 * 1024),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_later_chain_record_applies_after_a_split_earlier_one() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let first = of_chain(vault, a_id, 1, 0, crate::parts::DATA + 1);
+        let cut = crate::parts::split(crate::chain::KIND, &0u64.to_be_bytes(), &first.payload)
+            .expect("parts");
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 1),
+                epoch: 2,
+                kind: crate::parts::KIND.to_owned(),
+                payload: cut[0].clone(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &HomeRecord {
+                vault,
+                index: home::home_index(2, 3),
+                epoch: 2,
+                kind: crate::parts::KIND.to_owned(),
+                payload: cut[1].clone(),
+                signer: a_id,
+            },
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 3);
+        let Owner::Space(space) = vault else {
+            panic!("a space");
+        };
+        let wires = b
+            .store
+            .chain_records_after(space, None)
+            .await
+            .expect("wires");
+        assert_eq!(
+            wires.iter().map(|wire| wire.seq).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn unparsed_chain_parts_count_against_the_ordinary_bound() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let size = of_entity(vault, a_id, 1, 1, 0).payload.len() as u64;
+        let b = b.with_home_byte_cap(size * 2);
+        for entity in 1..=2 {
+            let record = of_entity(vault, a_id, u64::from(entity), entity, 0);
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let payload = vec![0xff; crate::parts::DATA + 1];
+        let cut =
+            crate::parts::split(crate::chain::KIND, &0u64.to_be_bytes(), &payload).expect("parts");
+        for (i, part) in cut.into_iter().enumerate() {
+            keep(
+                &a,
+                &a.identity(),
+                &HomeRecord {
+                    vault,
+                    index: home::home_index(2, 3 + i as u64),
+                    epoch: 2,
+                    kind: crate::parts::KIND.to_owned(),
+                    payload: part,
+                    signer: a_id,
+                },
+                HomeStatus::Applied,
+            )
+            .await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_personal_vault_chain_payload_that_has_room_is_not_kept() {
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let chain = of_chain(vault, a_id, 1, 0, 100 * 1024);
+        let b = b.with_home_byte_cap(chain.payload.len() as u64);
+        keep(&a, &a.identity(), &chain, HomeStatus::Applied).await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_entity(vault, a_id, 2, 1, 0),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(sync.held_back);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn with_no_room_here_only_small_home_records_are_taken() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (a, b, _, vault) = stale_world().await;
+        let a_id = a.server_id();
+        let room = Arc::new(AtomicBool::new(false));
+        let asked = room.clone();
+        let b = b.with_room(move || asked.load(Ordering::SeqCst));
+        let mut large = of_entity(vault, a_id, 2, 2, 0);
+        large.payload = crate::cbor::Value::map(vec![
+            (0, crate::cbor::Value::Uint(1)),
+            (1, crate::cbor::Value::bytes(&[2; 16])),
+            (2, crate::cbor::Value::bytes(&vec![0; 100 * 1024])),
+        ])
+        .encode();
+        for record in [
+            of_entity(vault, a_id, 1, 1, 0),
+            large,
+            of_entity(vault, a_id, 3, 3, 0),
+        ] {
+            keep(&a, &a.identity(), &record, HomeStatus::Applied).await;
+        }
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        // The large one waits, and what stands behind it with it.
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert_eq!(sync.applied, 1);
+        room.store(true, Ordering::SeqCst);
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("sync");
+        assert_eq!(sync.applied, 2);
     }
 
     #[tokio::test]

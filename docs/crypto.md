@@ -3366,7 +3366,9 @@ made as a chain wherever the client can build one.
   included, gets `404`, as for every other space route. This holds for a `POST` too: it answers `404`, not
   a `409` with the head, to anyone but a member of a space that exists or has a chain.
 - G4. The home and the space's replicas may serve the chain; records are signed, so a replica needs
-  no trust. Only the home accepts records.
+  no trust. Only the home accepts records. A replica keeps a record from the home only when it
+  verifies in full on top of the records it holds, as the home checks it, and the record's sequence
+  number, epoch, signer, time and link given beside it are the ones the record says.
 - G5. `GET /kem/v1/spaces/{id}/chain/{seq}/seals` answers the seal hashes record `seq` committed:
   `[{"bundleVersion": int, "key": key ref, "member": uuid, "sealHash": hash, "version": int}]`, sorted
   by `key` then `member`. Each member fetches their own box through the existing key routes.

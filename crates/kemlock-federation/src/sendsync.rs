@@ -843,7 +843,10 @@ impl<S: FedStore> Replica<S> {
         }
         if let Some(file) = entry.file {
             // A file Send needs file storage, and a server without it takes the notes only.
-            if self.files.is_none() || file.size > MAX_FETCH {
+            if self.files.is_none()
+                || file.size > MAX_FETCH
+                || (!have_row && file.size > self.largest_file())
+            {
                 report.skipped += 1;
                 return Ok(false);
             }
@@ -1444,6 +1447,17 @@ mod tests {
             report.skipped, 2,
             "the lost one is tried again, the huge one is refused"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_send_whose_file_is_over_this_servers_limit_is_not_taken() {
+        let mut t = pair().await;
+        t.b = t.b.with_largest_file(|| 100);
+        let large = t.send(Some((4000, SendFileFormat::Kma1)));
+        t.a.store.put_send(large.clone());
+        let report = t.sync().await.expect("sync");
+        assert_eq!((report.rows, report.skipped), (0, 1));
+        assert!(t.b.store.send(large.id).is_none());
     }
 
     #[tokio::test]

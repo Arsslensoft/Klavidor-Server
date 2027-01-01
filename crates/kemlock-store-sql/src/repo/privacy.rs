@@ -15,6 +15,7 @@ use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
 use crate::tables::admin::user_state;
+use crate::tables::attachment_origins;
 use crate::tables::attachments;
 use crate::tables::blob_deletions;
 use crate::tables::change_password_requests;
@@ -23,7 +24,7 @@ use crate::tables::email_confirmations;
 use crate::tables::erased_owners;
 use crate::tables::events;
 use crate::tables::federation::{
-    change_meta, home_records, item_siblings, peer_cursors, vault_federation,
+    change_contents, change_meta, home_records, item_siblings, peer_cursors, vault_federation,
 };
 use crate::tables::federation_keys::learned_keys;
 use crate::tables::federation_logs::peer_events;
@@ -476,6 +477,12 @@ pub(super) async fn delete_owner_data(
         .exec(txn)
         .await
         .store()?;
+    attachment_origins::Entity::delete_many()
+        .filter(attachment_origins::Column::OwnerType.eq(owner_type))
+        .filter(attachment_origins::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
 
     signed_manifests::Entity::delete_by_id(owner_from(owner_type, owner_id)?.to_string())
         .exec(txn)
@@ -498,6 +505,12 @@ pub(super) async fn delete_owner_data(
             change_meta::Entity::delete_many()
                 .filter(change_meta::Column::Origin.eq(origin))
                 .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
+                .exec(txn)
+                .await
+                .store()?;
+            change_contents::Entity::delete_many()
+                .filter(change_contents::Column::Origin.eq(origin))
+                .filter(change_contents::Column::Seq.is_in(chunk.to_vec()))
                 .exec(txn)
                 .await
                 .store()?;

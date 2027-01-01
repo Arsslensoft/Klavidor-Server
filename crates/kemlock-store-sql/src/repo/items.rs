@@ -1139,6 +1139,13 @@ async fn write_over(
         let written = (item.change.origin.0, seq);
         prune_log(txn, item.id.0, written).await?;
     }
+    let collection = item_collections::Entity::find()
+        .filter(item_collections::Column::ItemId.eq(item.id.0))
+        .one(txn)
+        .await
+        .store()?
+        .map(|row| kemlock_domain::spaces::CollectionId(row.collection_id));
+    super::federation::remember_content(txn, &item, collection).await?;
     Ok(item)
 }
 

@@ -16,8 +16,8 @@ use crate::convert::{corrupt, from_i64, to_i64};
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
 use crate::tables::federation::{
-    change_meta, home_records, item_siblings, peer_cursors, peer_log_switches, peers,
-    vault_federation,
+    change_contents, change_meta, home_records, item_siblings, peer_cursors, peer_log_switches,
+    peers, vault_federation,
 };
 use crate::tables::federation_insight::{peer_mismatches, peer_security};
 use crate::tables::federation_keys::{
@@ -499,6 +499,50 @@ fn keys_of(items: &[Item]) -> HashSet<ChangeKey> {
     items.iter().map(|i| ChangeKey::of(&i.change)).collect()
 }
 
+/// Keeps the digest of `item`'s signed content for the change that wrote it.
+pub(super) async fn remember_content(
+    txn: &DatabaseTransaction,
+    item: &Item,
+    collection: Option<kemlock_domain::spaces::CollectionId>,
+) -> Result<(), StoreError> {
+    let key = kemlock_federation::wire::ChangeKey::of(&item.change);
+    let digest = kemlock_federation::conflict::content_of(item, collection);
+    change_contents::Entity::delete_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
+        .exec(txn)
+        .await
+        .store()?;
+    change_contents::Entity::insert(change_contents::ActiveModel {
+        origin: Set(key.origin.0),
+        seq: Set(to_i64(key.seq, "sequence number")?),
+        item_id: Set(item.id.0),
+        digest: Set(digest.to_vec()),
+    })
+    .exec(txn)
+    .await
+    .store()?;
+    Ok(())
+}
+
+/// The content digests kept for `item`.
+async fn contents_of(
+    txn: &DatabaseTransaction,
+    item: ItemId,
+) -> Result<Vec<[u8; 32]>, StoreError> {
+    let rows = change_contents::Entity::find()
+        .filter(change_contents::Column::ItemId.eq(item.0))
+        .all(txn)
+        .await
+        .store()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let digest: [u8; 32] = row.digest.try_into().map_err(|_| {
+            StoreError::Backend("a content digest is not 32 bytes".to_owned())
+        })?;
+        out.push(digest);
+    }
+    Ok(out)
+}
+
 /// A change's stored lineage and signature.
 async fn meta_of(
     txn: &DatabaseTransaction,
@@ -573,6 +617,11 @@ async fn ensure_meta(
     .exec(txn)
     .await
     .store()?;
+    let collection = collections_of(txn, &[item.id])
+        .await?
+        .get(&item.id.0)
+        .copied();
+    remember_content(txn, item, collection).await?;
     Ok((lineage, None))
 }
 
@@ -836,17 +885,30 @@ async fn apply_in(
     for item in &held_items {
         // A local version's lineage is fixed before anything that could change it joins the log.
         let (lineage, _) = ensure_meta(txn, server, item, &sibling_keys).await?;
+        let collection = collections_of(txn, &[item.id])
+            .await?
+            .get(&item.id.0)
+            .copied();
         held.push(Version {
             key: ChangeKey::of(&item.change),
             hlc: item.change.hlc,
             revision: item.revision,
             lineage,
             stale: stale(&item.ciphertext, item.key_version),
+            content: conflict::content_of(item, collection),
+            replayed: false,
         });
     }
     let held_head = head.as_ref().map(|h| ChangeKey::of(&h.change));
     let mut arriving = Version::of(record);
     arriving.stale = stale(&record.ciphertext, record.key_version);
+    if contents_of(txn, record.item)
+        .await?
+        .contains(&arriving.content)
+        || held.iter().any(|v| v.content == arriving.content)
+    {
+        arriving.replayed = true;
+    }
     let merge = conflict::merge_ranked(&held, held_head, &arriving, rank);
     if merge.regressed {
         // A version replaces the head only at a higher revision (docs/federation.md, "Rollback").
@@ -922,6 +984,7 @@ async fn apply_in(
     .exec(txn)
     .await
     .store()?;
+    remember_content(txn, &incoming, record.collection).await?;
 
     // A later write here must carry an HLC time after the one just received.
     let meta = server_meta::Entity::find_by_id(server_meta::ROW_ID)

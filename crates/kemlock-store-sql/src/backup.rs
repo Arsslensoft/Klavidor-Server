@@ -42,7 +42,7 @@ use crate::tables::space_report_meta;
 use crate::tables::space_tables;
 use crate::tables::sso;
 use crate::tables::{
-    account_bundles, admin, agents, attachments, auth_requests, blob_deletions,
+    account_bundles, admin, agents, attachment_origins, attachments, auth_requests, blob_deletions,
     change_password_requests, changes, custom_fields, dedup_owners, device_key_copies, devices,
     duplicate_dismissals, email_changes, email_confirmations, emergency_access, erased_owners,
     events, federation, federation_insight, federation_keys, federation_logs, federation_wiring,
@@ -256,6 +256,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         changes::Entity,
         sync_horizon::Entity,
         attachments::Entity,
+        attachment_origins::Entity,
         sends::Entity,
         sends::used::Entity,
         signed_manifests::Entity,
@@ -275,6 +276,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         federation::peer_log_switches::Entity,
         federation::peer_cursors::Entity,
         federation::change_meta::Entity,
+        federation::change_contents::Entity,
         federation::home_records::Entity,
         federation::item_siblings::Entity,
         federation_wiring::peer_acknowledgements::Entity,

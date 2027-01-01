@@ -11,7 +11,7 @@ use crate::store::SqlStore;
 use crate::tables::space_tables::{collections, groups};
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
-use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
+use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRepo};
 use kemlock_domain::spaces::{CollectionId, Grantee, GroupId, MemberState, SpaceState};
 use kemlock_domain::{Owner, SpaceId, UserId};
 use kemlock_federation::home::Policy;
@@ -111,6 +111,12 @@ impl SpaceMirror for SqlStore {
         record: &kemlock_federation::chain::ChainWire,
     ) -> Result<(), StoreError> {
         self.keep_chain_wire(space, record).await
+    }
+
+    async fn chain_head_seq(&self, space: SpaceId) -> Result<Option<u64>, StoreError> {
+        Ok(SpaceChainRepo::chain_head(self, space)
+            .await?
+            .map(|head| head.seq))
     }
 
     async fn ids_held_elsewhere(

@@ -559,6 +559,15 @@ pub async fn replay_state<R: SpaceChainRepo + ?Sized>(
     replay_records(space, &chain.chain_records(space, 0).await?)
 }
 
+/// How the error of a stored chain that can't be replayed starts.
+const UNREPLAYABLE: &str = "a stored record no longer applies";
+
+/// Whether `error` says that a space's stored chain can't be replayed: that space is broken, and
+/// the store is not.
+pub(super) fn is_unreplayable(error: &StoreError) -> bool {
+    matches!(error, StoreError::Backend(why) if why.starts_with(UNREPLAYABLE))
+}
+
 /// [`replay_state`] over `records`, a space's whole chain in ascending `seq`, already read: a
 /// long one is applied off the async runtime.
 pub fn replay_records(
@@ -590,7 +599,7 @@ pub fn replay_from(
     for row in records {
         state = state
             .apply_stored(&bytes, &row.signed())
-            .map_err(|e| StoreError::Backend(format!("a stored record no longer applies: {e}")))?
+            .map_err(|e| StoreError::Backend(format!("{UNREPLAYABLE}: {e}")))?
             .state;
         drop_replaced_keys(&mut state);
     }

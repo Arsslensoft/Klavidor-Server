@@ -435,15 +435,26 @@ A version replaces the **head** only at a **higher revision**. A record whose li
 receiver's head, and whose revision is not above the head's, is refused, not merged: a replica that
 re-signs an old ciphertext as a new change naming the current head in its lineage can't roll the
 item back, with or without a writer signature. A conflict between two servers' concurrent edits is
-unaffected (neither lineage names the other), and so is a device's merge of the head with a sibling
-that is further along: only the head's revision counts, because the server makes the merge the
-head's plus one.
+unaffected (neither lineage names the other).
+
+The same holds for a **sibling**. A writer signs neither a change's id nor its lineage, so naming a
+version is only the sending server's word, and the signed revision has to agree: a version replaces
+one it names only at a higher revision, or, while the vault is still ranked by clock, at no lower a
+one. Otherwise both are kept, so an old version signed again as a new change can't drop an edit
+that is as far along as it. A device's merge is written at the head's revision plus one, above
+every sibling it read where the vault ranks by revision. Across a replacement of the vault key the
+keys decide instead: a version the current keys open replaces the ones they don't, whatever the
+revisions. A record whose signed content is already known here under another change id replaces
+nothing by its lineage, so sending a held version again with a made-up lineage drops no edit.
+What a writer signs still does not cover the versions it replaces, so a later format in which
+the writer signs that lineage would close what remains.
 
 ### Per-origin quotas
 
 A receiver counts, per origin server and per rolling hour, the records and the bytes of records it
-takes, and bounds the size of one. The defaults are 50,000 records and 1 GiB an hour per origin and
-4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
+takes, and bounds the size of one. It also counts them per sending server over all origins, at four
+times those figures, since a vault's home says which former servers exist. The defaults are 50,000
+records and 1 GiB an hour per origin and 4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
 bound is refused like any other refusal, so it is fetched again, when the hour has passed or the
 admin raised the bound, by the periodic comparison. Honest catch-up of a large vault is the case
 the defaults leave room for; the bound is what keeps one malicious replica from writing without end.
@@ -452,8 +463,8 @@ the defaults leave room for; the bound is what keeps one malicious replica from 
 
 The **lineage** of a version is the versions it replaced. The origin works it out once, for a
 change it accepted, as every earlier change of the item in its change log except the versions it
-holds as siblings at that moment, and signs it with the record. A version that is in another's
-lineage is **replaced**.
+holds as siblings at that moment, and signs it with the record. A version that is in the lineage
+of one far enough ahead of it ("Rollback") is **replaced**.
 
 Servers can't merge items, so they keep every version that nothing replaced. A version of a personal
 vault sealed under a key version older than the account's replaces none that isn't, and is not kept
@@ -465,7 +476,10 @@ concurrent edits of one revision are still ordered by clock. A server that doesn
 the ranking is part of what every server of a set must be upgraded for. A server ranks
 a vault by revision from the first time every server of its set says it does, and keeps doing so:
 a server that later leaves the capability out of its own descriptor does not turn rollback
-protection off for the others.) It
+protection off for the others. An owner that takes signed writes only is ranked by revision
+from the start, whatever a server of its set says of itself. For any other owner, a server of the
+set that never said it ranks by revision keeps the vault on the clock, and that includes a
+hostile one.) It
 is what devices sync. The others are **siblings**, kept until a write
 supersedes them; the next Klavidor app to sync merges them with its field-level merge and writes a
 version whose lineage names every one. A space's item is no different: its members are served the
@@ -529,7 +543,11 @@ records of kind `part`, each a deterministic CBOR map: `{0: 1, 1: the first 16 b
 SHA-256(lp(kind) ‖ entity) then the part's number (u32, big endian), 2: the whole record's kind,
 3: the part's number from 0, 4: how many parts, 5: SHA-256 of the whole payload, 6: at most 200 KiB
 of it}`. A receiver that applies the last part joins the parts it holds, checks the digest and
-applies the whole as a record of that kind. An older server keeps the parts and ignores them.
+applies the whole as a record of that kind. An older server keeps the parts and ignores them. A
+payload is cut only when it doesn't fit one record, so there are always at least two parts, and a
+lone one is read as none. The receiver looks for the parts among the records just before the last,
+not in everything it holds, and stops joining for a signer whose records ask it to read too much in
+an hour.
 
 **After a change of home** the new home makes a record of everything again under its own epoch,
 "gone" records included: a replica only quarantines what an earlier home signed, so one added after
@@ -539,7 +557,9 @@ still apply. So that the changes a former server made can still be checked, the 
 answers `OriginKeys` with the keys of its former homes and of the origins of the items it holds, the
 receiver takes those only from the home, and a server that unpairs a peer it still trusts keeps that
 peer's key for the vaults it served. A change from an origin that is neither paired, nor in the set,
-nor known to have left it is left out and counted.
+nor known to have left it is left out and counted. A vault remembers at most 256 former homes and
+servers, a former one's key is kept only with such a place, and a vault has at most 288 learned keys
+(its set and those).
 
 **Promotion record**, an envelope signed with `sig1("federation-promotion", body)` by the *new*
 home:
@@ -765,18 +785,58 @@ adds a row for each it lacks and, for a file of at most 50 MiB, fetches it with 
 at most 2 MiB each and stores it (the blob store checks it is a `KMA1` file as it does for an
 upload). A larger file gets its row only, and its bytes are fetched from a peer the first time it
 is downloaded. A peer serves a blob only of a vault it may read, and the file's owner must be that
-vault. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
-another row (an attachment, or a Send's file) already holds, and never deletes a file another row
+vault. A fetch at first use runs to its end even when the download that asked for it is dropped,
+is held to this server's limit on a file and to its free-space floor, takes at most 4 GiB an hour
+from one peer and 1 GiB of that for one vault owner (counted apart from what copying takes), and
+stops when a deadline that grows with the file has passed, so the next peer can be tried. One
+transfer runs for each file; every download of it waits for that transfer. A file is not asked
+for again for five minutes only when a peer answered that it does not have it or sent a bad one.
+Bytes that did not come are given back to the hour's share. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
+another row (an attachment, or a Send's file) already holds, unless the home lists that file
+under its true id and the row that holds it came from another replica. It never deletes a file another row
 holds when an erasure or an unpairing removes the rows of a vault.
 
 What a peer lists is held to the limits an upload is held to, whichever server is the home. No row is
 added for a file larger than this server takes, for one that would pass the owner's attachment
 limit or storage limit (`KEMLOCK_USER_STORAGE_LIMIT_MIB`) here, or past 1,000 files on an item or
-100,000 in a vault; and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
+100,000 in a vault (a replica's listing takes at most 100 files on an item); and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
 at a later visit, or when it is first opened). While this server's disk is under
 `KEMLOCK_STORAGE_FREE_FLOOR_MIB`, no items or files are copied from its peers; copying goes on from
 where it stopped once there is room. Give the servers of a vault the same file, attachment and
 storage limits: a replica with a smaller one lacks the files above it.
+
+Home records are bounded too. One signer's records of a vault add up to at most what the space
+limits allow: the member, collection and group records a space may hold. Chain records, and the
+parts that carry them, are counted apart, up to what a chain of 64 MiB of signed records can
+carry with its signatures, boxes and sealed names, so a later key change is still taken. Only a
+space payload the chain keeps or is waiting to keep counts there; any other `space-chain`
+payload, and a personal vault's, counts with the other records. Chain records and their
+parts do not count toward the number of home records a signer or a vault may hold. A record
+that replaces an older one of the same subject is counted net of what it replaces. A removal is
+taken even at the bound when it replaces a record already held; a gone payload for a new entity
+counts like any other record. When a new record does not fit, later ones wait, the admin is told,
+and the vault's items and files still sync. Records of
+kinds a server doesn't know to 16 MiB per vault (a later one of those is dropped and counted), and
+at most 512 MiB of records an hour are taken from one peer; the rest waits for the next visit. Under
+the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
+removals and sign-outs still arrive: a larger record waits, and what stands behind it with it.
+
+Nothing signs a listing: an entry's id, size and file are the word of the server that lists it. So
+an entry of size 0 is no file and is left out; where this server fetches the file at once, the row
+is added only when the file has arrived, and one file that doesn't arrive (the peer doesn't hold
+it, or what it sends can't be stored) is left for the next listing without holding back the ones
+after it; a row made from a replica's listing is replaced by the home's when the two differ, and
+only after the home's file is here; a file a replica hung on another id gives way to the home's
+true id the same way, including a row copied before origins were kept; when the home's listing
+differs on the same id and the source is unknown, the row stays if the file here matches the
+home's bytes, and gives way only when it does not and the row was not a local upload; on a
+server that is not the home, rows a replica listed give way when the home's entry needs the
+room; and a file deleted here is not taken up again when a peer still lists it. An upload here
+is recorded as local. The deletion itself is not sent
+to the other servers, and no digest of a file travels with it, so a server keeps whatever file of
+the right size reached it first. Before a server is asked to delete its copy ("Unpairing"), a file
+that came from a peer, or whose source is unknown, is compared with that server's byte for byte,
+and a difference keeps both.
 
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the
@@ -807,7 +867,7 @@ A replica adds a row for each Send it lacks that the home lists, with the same i
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
 serves the blob of a Send of the vault's owner whose bytes have arrived), only up to 50 MiB, and a
 larger file gets its row only and is fetched from a peer the first time someone opens the Send. A file of more than 512
-MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
+MiB is not taken, and no new Send is taken whose file is larger than this server takes. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
 visit, and the other Sends go on. A Send a peer lists is held to what a Send made
@@ -895,7 +955,9 @@ it has seen. After a server has pulled a vault's items from a peer it sends `Man
 1: vault, 2: the version vector the peer held when it answered, 3: signer user id, 4: manifest bytes,
 5: signature}`, the last three empty when its counter is not higher. The receiver keeps it only when
 it has pulled everything in that vector, every item the manifest lists is held at that revision or
-later (a pull passes what it refuses), the signer may write it as the write route asks (for a space,
+later (a pull passes what it refuses; an item the receiver can't take at all, because the store
+holds the id for something else, is not waited for, and clients there see that it is not served), the signer may
+write it as the write route asks (for a space,
 a confirmed member with edit on a collection while no key replacement waits), the signature verifies
 under that account's published bundle, the manifest is this vault's, and the counter is above the
 held one by at most 2^32. The highest counter wins, so one stored at a replica
@@ -1393,7 +1455,9 @@ or the vault's owner does that there.
 
 A replica accepts `Erase` only from a paired peer that is the vault's home by the settings it holds,
 that is, for a vault its admin accepted; an offer, accepted or not, is no ground for it (a vault with
-no settings is acknowledged, and a pending offer of that home is closed). It then deletes, in one
+no settings is acknowledged, and a pending offer of that home is closed). A peer that neither holds
+the vault nor was ever its home is acknowledged too, with nothing deleted, and every other request
+it makes about the vault is answered `unknown vault`: it can't ask which vaults are held here. It then deletes, in one
 transaction that reads the home again under the lock (a promotion in between refuses the erasure,
 and nothing goes), the
 vault's items and every version of them, the change log, attachment rows, home records, cursors,
@@ -1434,7 +1498,9 @@ has not taken (by the home's own pulls, which is why the home pulls again before
 a restart), or a Send that was made there. A Send made on a replica is never taken: it goes when its
 owner deletes it there. Both consoles say which of the two holds the copy up. A version whose queue
 was cancelled ("Waiting to be sent") is never sent, so the server keeps the copy while it has one
-the home lacks, until the queue is resumed.
+the home lacks, until the queue is resumed. Taking one vault off one server has no `anyway`
+override: if something only that server holds cannot be brought, the copy stays and the console
+says it is unsynced. Unpairing a whole server can still go ahead with `anyway`.
 
 The server acts only for the vault's home as it holds it, and only for its current epoch or a later
 one. It drops the offer of that peer, so an offer not yet accepted can't be accepted any more, and
@@ -1803,17 +1869,21 @@ Nothing is open.
 A paired peer can ask for things that cost this server much more than they cost it. Each is bounded:
 
 - **Blob reads.** A chunk is read as a range of the stored file. What a peer's `Blob` requests ask
-  for is counted over an hour (32 GiB by default), an offset of 512 MiB or more is refused, and an
+  for is counted over an hour (32 GiB by default; a request for a file this server doesn't hold
+  costs nothing), an offset of 512 MiB or more is refused, and an
   offset past the end of the file is answered empty without reading it. The receiver writes the
   chunks to storage as they arrive, and requests for one file that isn't there yet share one
   transfer.
 - **Scans.** `Summary` and `Leaves` read every item of a vault: one peer may ask for 30 of either, for
   one vault, in an hour (the hourly comparison needs two).
+- **Polls.** `Nudge`, `Manifest` and `OriginKeys` add up a vault's items too, and are asked at every
+  visit: 7,200 of them, for one vault, in an hour.
 - **Fetches.** An answer to `Fetch` stops at about 1.5 MB, like a pull page, and says `more`; the
   requester then compares again soon.
 - **Item reads.** `Pull` and `Fetch` read from a snapshot, without the write lock (it is taken only
   to fix the lineage of a change at its first export), stop reading once a page is full, and count
-  what they read: 16 GiB of ciphertext an hour for one peer.
+  what they read: 16 GiB of ciphertext an hour for one peer. `HomeRecords` counts what it reads of
+  records against the same figure, and reads few rows at a time while they are large.
 - **Send lists.** `Sends` reads a few rows at a time, stops once its page is full, and counts what
   it read to the same 16 GiB an hour.
 - **Hash-tree diff.** The two lists of leaves are compared by item id, in time linear in their size.

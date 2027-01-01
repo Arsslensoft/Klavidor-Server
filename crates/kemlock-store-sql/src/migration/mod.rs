@@ -121,6 +121,8 @@ mod m20270102_020002_send_removals;
 mod m20270102_060001_auth_request_mail;
 mod m20270102_070001_agent_approver_session;
 mod m20270102_080001_held_rotations_by_old_key;
+mod m20270102_090001_attachment_origins;
+mod m20270102_090002_change_contents;
 
 use sea_orm_migration::prelude::*;
 
@@ -247,6 +249,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20270102_060001_auth_request_mail::Migration),
             Box::new(m20270102_070001_agent_approver_session::Migration),
             Box::new(m20270102_080001_held_rotations_by_old_key::Migration),
+            Box::new(m20270102_090001_attachment_origins::Migration),
+            Box::new(m20270102_090002_change_contents::Migration),
         ]
     }
 }

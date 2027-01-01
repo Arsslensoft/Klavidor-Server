@@ -336,6 +336,27 @@ pub(crate) mod peer_cursors {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// `change_contents`: a digest of a change's signed content.
+pub(crate) mod change_contents {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "change_contents")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub origin: Uuid,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub seq: i64,
+        pub item_id: Uuid,
+        pub digest: Vec<u8>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 /// `change_meta`: the lineage and the origin's signature of a change.
 pub(crate) mod change_meta {
     use sea_orm::entity::prelude::*;

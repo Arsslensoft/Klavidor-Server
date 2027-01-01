@@ -9,7 +9,8 @@ use crate::repo::usage::total;
 use crate::store::SqlStore;
 use crate::tables::attachments::{self, PENDING, READY};
 use crate::tables::space_tables::spaces;
-use crate::tables::{erased_owners, items, users};
+use crate::tables::{attachment_origins, erased_owners, items, users};
+use sea_orm::ActiveValue::Set;
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{MAX_FILES_PER_ITEM, MAX_PENDING_UPLOADS, QuotaRefusal, check};
@@ -20,6 +21,51 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use time::{Duration, OffsetDateTime};
+
+/// Keeps that `attachment` was uploaded here: no peer, not removed.
+async fn note_local(
+    txn: &DatabaseTransaction,
+    attachment: &Attachment,
+) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = items::owner_parts(attachment.owner);
+    attachment_origins::Entity::delete_by_id(attachment.id.0)
+        .exec(txn)
+        .await
+        .store()?;
+    attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+        attachment_id: Set(attachment.id.0),
+        owner_type: Set(owner_type),
+        owner_id: Set(owner_id),
+        peer: Set(None),
+        removed_at: Set(None),
+    })
+    .exec(txn)
+    .await
+    .store()?;
+    Ok(())
+}
+
+/// Keeps that the file of `row` was deleted here (`BlobSync::attachment_deleted`).
+async fn note_deleted(
+    txn: &DatabaseTransaction,
+    row: &attachments::Model,
+) -> Result<(), StoreError> {
+    attachment_origins::Entity::delete_by_id(row.id)
+        .exec(txn)
+        .await
+        .store()?;
+    attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+        attachment_id: Set(row.id),
+        owner_type: Set(row.owner_type),
+        owner_id: Set(row.owner_id),
+        peer: Set(None),
+        removed_at: Set(Some(OffsetDateTime::now_utc().unix_timestamp())),
+    })
+    .exec(txn)
+    .await
+    .store()?;
+    Ok(())
+}
 
 /// Refuses (`NotFound`) a file for an account or a space that was erased while the announcement
 /// waited, as item writes are refused: the row would stay behind, where no erasure looks again. An
@@ -140,6 +186,7 @@ impl AttachmentRepo for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
+            note_local(&txn, attachment).await?;
             Ok::<(), StoreError>(())
         }
         .await;
@@ -175,6 +222,7 @@ impl AttachmentRepo for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
+            note_local(&txn, attachment).await?;
             Ok::<_, StoreError>(Ok(()))
         }
         .await;
@@ -219,11 +267,25 @@ impl AttachmentRepo for SqlStore {
     }
 
     async fn remove(&self, id: AttachmentId) -> Result<(), StoreError> {
-        attachments::Entity::delete_by_id(id.0)
-            .exec(self.writer())
-            .await
-            .store()?;
-        Ok(())
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            // Federation lists ready files, so another server may list this one for ever.
+            if let Some(row) = attachments::Entity::find_by_id(id.0)
+                .one(&txn)
+                .await
+                .store()?
+                && row.status == READY
+            {
+                note_deleted(&txn, &row).await?;
+            }
+            attachments::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        finish(txn, outcome, "a failed file removal").await
     }
 
     async fn of_owner(&self, owner: Owner) -> Result<Vec<Attachment>, StoreError> {
