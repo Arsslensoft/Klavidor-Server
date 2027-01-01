@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.18
+# syntax=docker/dockerfile:1.18@sha256:dabfc0969b935b2080555ace70ee69a5261af8a8f1b4df97b9e7fbcf6722eddf
 #
 # Klavidor Server, FIPS image: linux/amd64 and linux/arm64, aws-lc-rs pinned to 1.17.x on its FIPS
 # module (the AWS-LC FIPS module, built from source by aws-lc-fips-sys) through kemlock-crypto's
