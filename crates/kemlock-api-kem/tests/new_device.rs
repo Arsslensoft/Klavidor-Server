@@ -3,7 +3,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{App, register, register_and_sign_in, sign_in_reply};
+use common::{App, b64, password_proof, register, register_and_sign_in, sign_in_reply};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_domain::DeviceKind;
 use serde_json::json;
@@ -37,6 +37,23 @@ impl Mailbox {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("expected {count} notices, got {:?}", self.notices());
+    }
+
+    /// The names of the devices announced as new, once there are `count` of them.
+    async fn new_devices(&self, count: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let names: Vec<String> = (self.notices().iter())
+                .filter_map(|notice| match notice {
+                    Notice::NewDevice(n) => Some(n.device_name.clone()),
+                    _ => None,
+                })
+                .collect();
+            if names.len() >= count {
+                return names;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("expected {count} new devices, got {:?}", self.notices());
     }
 
     /// Gives a notice that should not be sent the chance to be.
@@ -122,4 +139,54 @@ async fn without_mail_a_first_sign_in_still_works() {
     let app = App::new(true);
     let client = app.client();
     register_and_sign_in(&client, EMAIL).await;
+}
+
+#[tokio::test]
+async fn a_device_let_in_by_an_approval_is_mailed_as_new() {
+    let mailbox = Arc::new(Mailbox::default());
+    let app = App::mailing(true, mailbox.clone());
+    let open = app.client();
+    let session = register_and_sign_in(&open, EMAIL).await;
+
+    let new_device = app.client();
+    let asked = new_device
+        .post(
+            "/kem/v1/auth/device/request",
+            json!({
+                "email": EMAIL,
+                "publicKey": b64(&[9u8; 1600]),
+                "device": {"name": "Firefox on Linux", "kind": "kemlock-web"},
+            }),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.json());
+    let id = asked.json()["requestId"]
+        .as_str()
+        .expect("requestId")
+        .to_owned();
+    let proof = password_proof(&open, EMAIL).await;
+    let approved = open
+        .post_authed(
+            &format!("/kem/v1/devices/approvals/{id}"),
+            &session.access_token,
+            json!({"decision": "approve", "sealedKey": b64(&[0x5b_u8; 1693]), "proof": proof}),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT);
+
+    let challenge = new_device
+        .post("/kem/v1/auth/device/challenge", json!({"requestId": id}))
+        .await;
+    assert_eq!(challenge.status, StatusCode::OK, "{:?}", challenge.json());
+    let signed = new_device
+        .post(
+            "/kem/v1/auth/device/verify",
+            json!({"challenge": challenge.json()["challenge"]}),
+        )
+        .await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    assert_eq!(
+        mailbox.new_devices(2).await,
+        ["Test device", "Firefox on Linux"]
+    );
 }

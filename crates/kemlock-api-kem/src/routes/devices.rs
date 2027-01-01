@@ -8,6 +8,7 @@
 
 use super::auth::method_name;
 use super::guard;
+use super::new_device::announce;
 use super::two_step::require_fresh_proof;
 use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{DeviceDto, FreshProof, TokenResponse, decode};
@@ -492,7 +493,10 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, signed_in_ids))
             .await;
         Ok(match verified? {
-            SignedIn::Tokens(tokens) => Json(token_response(&tokens, now)).into_response(),
+            SignedIn::Tokens(tokens) => {
+                announce(&api, &tokens, proof.ip).await;
+                Json(token_response(&tokens, now)).into_response()
+            }
             SignedIn::SecondStep(step) => Json(DeviceSecondStepResponse {
                 status: "two_factor_required".to_owned(),
                 challenge: b64url::encode(&step.challenge),
