@@ -392,7 +392,8 @@ record checks, before it applies it:
    word, so such a change is also refused when its number is higher than the newest change held from
    the origin and it is dated more than 300 seconds before that one). A change of a member who
    has left is taken at a replica only from the space's home, or when the home is its origin;
-   the home refuses one whose number is not above what it has already pulled from that origin.
+   the home refuses one whose number is not above both what it has already pulled from that
+   origin and the newest number it holds from that origin in this vault.
    A collection it doesn't know yet is left out for now. A signed record that would become the newest version of an item and
    name another collection than the one the receiver has it in also needs its writer to be able to
    edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So

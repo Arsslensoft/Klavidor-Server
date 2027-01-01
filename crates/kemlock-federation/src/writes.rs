@@ -243,8 +243,9 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
 ///
 /// A replica takes such a change only from the space's home, or when the home is its origin:
 /// the home relays all it holds, so a new replica still gets a former member's old entries.
-/// The home refuses one whose number is not above what it has already pulled from that origin:
-/// an honest origin sends its numbers in order.
+/// The home refuses one whose number is not above both what it has already pulled from that
+/// origin and the newest number it holds from that origin in this vault: an honest origin
+/// sends its numbers in order, including those a replica relayed.
 pub async fn after_removal<S: ReplicaStore + MemberStore>(
     store: &S,
     record: &ChangeRecord,
@@ -271,7 +272,13 @@ pub async fn after_removal<S: ReplicaStore + MemberStore>(
         ));
     }
     let cursor = store.peer_cursor(record.change.origin, record.owner).await?;
-    if record.change.seq <= cursor.get(record.change.origin) {
+    let held = store
+        .newest_change_of(record.owner, record.change.origin)
+        .await?
+        .map(|(seq, _)| seq)
+        .unwrap_or(0);
+    let covered = cursor.get(record.change.origin).max(held);
+    if record.change.seq <= covered {
         tracing::warn!(
             origin = %record.change.origin,
             seq = record.change.seq,
@@ -784,6 +791,31 @@ mod tests {
             after_removal(&store, &record, origin, home, home).await,
             Ok(Verdict::Accept)
         );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_number_is_refused_when_the_home_holds_a_higher_one_from_a_relay() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let origin = ServerId::random();
+        let mut held = signed_record(space, writer, &key);
+        held.change.origin = origin;
+        held.change.seq = 4;
+        store
+            .apply(&held, b"signature")
+            .await
+            .expect("the relayed change");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 3;
+        let home = store.server_id();
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Refuse(_))
+        ));
     }
 
     #[tokio::test]
