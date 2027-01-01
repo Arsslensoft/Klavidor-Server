@@ -5,13 +5,18 @@ mod common;
 
 use common::{draft, memory, put};
 use kemlock_app::policies::PolicyRepo;
+use kemlock_app::ports::ServerInfo;
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee,
     Group, GroupId, KeyCopy, Member, MemberState, Space, SpaceRole,
 };
-use kemlock_domain::{ItemId, SpaceId, UserId};
+use kemlock_domain::{ItemId, ServerId, SpaceId, UserId};
+use kemlock_federation::extra::{FedAdminRepo, OfferWrite, StoredOffer};
+use kemlock_federation::home::VaultFederation;
+use kemlock_federation::message::OfferState;
+use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -621,4 +626,61 @@ async fn a_collection_is_this_spaces_another_spaces_or_not_known_yet() {
             .await,
         Ok(Some(false))
     );
+}
+
+/// An offer waits for the admin. A space made here under its id in the meantime keeps the id to
+/// itself: accepting the offer would pour the other server's space into that one.
+#[tokio::test]
+async fn an_offered_space_is_not_accepted_over_one_made_here_since() {
+    use kemlock_domain::Owner;
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let home = ServerId::random();
+    let space = SpaceId::random();
+    let vault = Owner::Space(space);
+    let offer = StoredOffer {
+        vault,
+        home,
+        epoch: 1,
+        replicas: vec![me],
+        state: OfferState::Pending,
+        received_at: 1,
+    };
+    store.put_offer(&offer).await.expect("an offer");
+    let owner = UserId::random();
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let accepted = StoredOffer {
+        state: OfferState::Accepted,
+        ..offer.clone()
+    };
+    let settings = VaultFederation::federated(vault, home, vec![me]);
+    assert_eq!(
+        store
+            .accept_stored_offer(&offer, &accepted, &settings)
+            .await,
+        Ok(OfferWrite::HeldHere)
+    );
+    assert_eq!(store.get_vault(vault).await, Ok(None));
 }

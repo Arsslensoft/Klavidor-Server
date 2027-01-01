@@ -13,6 +13,9 @@ use super::spaces::{
 };
 use crate::error::StoreResult;
 use crate::store::SqlStore;
+use crate::tables::federation::vault_federation;
+use crate::tables::federation_wiring::vault_offers;
+use crate::tables::items::owner_parts;
 use crate::tables::settings;
 use crate::tables::space_chain::{held, names, pending, records, seals};
 use kemlock_app::ports::StoreError;
@@ -24,9 +27,10 @@ use kemlock_app::spaces::{
 use kemlock_crypto::space_chain::State;
 use kemlock_crypto::space_chain::{self as sc, KeyRef};
 use kemlock_domain::spaces::{CollectionId, CollectionPermission, CustomPermissions, SpaceRole};
-use kemlock_domain::{ItemDraft, ItemId, Owner, SpaceId, UserId};
+use kemlock_domain::{ItemDraft, ItemId, Owner, ServerId, SpaceId, UserId};
 use kemlock_federation::chain::{ChainWire, WireName, WireSeal};
 use kemlock_federation::home::{Policy, peek_promotion};
+use kemlock_federation::message::OfferState;
 use kemlock_federation::ports::{ReplicaStore, VaultRepo};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Alias, Expr, Query, SelectStatement};
@@ -101,6 +105,27 @@ async fn head_in<C: ConnectionTrait>(
         .store()?
         .map(|row| head_of(&row))
         .transpose()
+}
+
+/// Whether a server other than `me` is the home of a vault federated here under this space id, or
+/// has offered one that the admin has not declined.
+async fn shared_from_elsewhere<C: ConnectionTrait>(
+    db: &C,
+    space: SpaceId,
+    me: ServerId,
+) -> Result<bool, StoreError> {
+    let (owner_type, owner_id) = owner_parts(Owner::Space(space));
+    let homed = vault_federation::Entity::find_by_id((owner_type, owner_id))
+        .one(db)
+        .await
+        .store()?
+        .is_some_and(|row| row.home != me.0);
+    Ok(homed
+        || vault_offers::Entity::find_by_id((owner_type, owner_id))
+            .one(db)
+            .await
+            .store()?
+            .is_some_and(|row| row.state != OfferState::Declined.as_str()))
 }
 
 /// The last `seq` of the chain the row of the outer query belongs to.
@@ -307,6 +332,10 @@ impl SpaceChainRepo for SqlStore {
             let stored = head_in(&txn, space).await?;
             if stored != append.expected {
                 return Ok(AppendOutcome::Stale(stored));
+            }
+            // An id another server shares, or has offered to, is not free for a new space here.
+            if append.creating && shared_from_elsewhere(&txn, space, self.origin()).await? {
+                return Err(StoreError::Duplicate);
             }
             let mut last = stored;
             for record in &append.records {

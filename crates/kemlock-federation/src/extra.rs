@@ -277,6 +277,8 @@ pub enum OfferWrite {
     Changed,
     /// This server speaks for the account, which it kept: no offer may take it.
     SpokenForHere,
+    /// A space with that id was made here since the offer arrived.
+    HeldHere,
 }
 
 /// What this server knows of an account id: whether it is its own, a copy, or not here at all.

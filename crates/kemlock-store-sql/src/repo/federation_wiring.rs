@@ -24,6 +24,8 @@ use crate::tables::federation_wiring::{
 use crate::tables::items::{self, owner_from, owner_parts};
 use crate::tables::passkeys;
 use crate::tables::settings;
+use crate::tables::space_chain::records as chain_records;
+use crate::tables::space_tables::spaces as space_row;
 use crate::tables::sso::identities;
 use crate::tables::users;
 use crate::tables::{
@@ -769,6 +771,24 @@ impl FedAdminRepo for SqlStore {
             .transpose()?;
         if now.as_ref().is_some_and(|now| now.supersedes(vault)) {
             return Ok(OfferWrite::Changed);
+        }
+        // Asked again under the lock: a space with this id may have been made here since the offer
+        // arrived, and accepting would pour the other server's space into it.
+        if now.is_none()
+            && let Owner::Space(space) = vault.owner
+            && (space_row::Entity::find_by_id(space.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_some()
+                || chain_records::Entity::find()
+                    .filter(chain_records::Column::SpaceId.eq(space.0))
+                    .one(&txn)
+                    .await
+                    .store()?
+                    .is_some())
+        {
+            return Ok(OfferWrite::HeldHere);
         }
         // Read under the lock: the account may have been kept since the offer was read. Accepting
         // would hand an account this server speaks for to whoever offered it.

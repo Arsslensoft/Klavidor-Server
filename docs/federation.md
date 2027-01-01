@@ -742,6 +742,9 @@ offer of the same vault is not kept in its place (declining the first makes way)
 what the admin read, `{home, epoch, replicas}` as `GET .../offers` gave them: the answer is 409 when
 the stored offer says something else by then. A promotion settles the vault's offer, and an offer from an
 earlier epoch, or from another home of the same one, is never accepted over the vault as it is now.
+A space's id is not free for a new space while another server's offer of it waits or while that
+server is its home, and an offer is not accepted when a space with that id was made here after it
+arrived.
 
 **Files.** `Blobs` pages through the ready attachments of a vault in attachment id order; a replica
 adds a row for each it lacks and, for a file of at most 50 MiB, fetches it with `Blob` requests of

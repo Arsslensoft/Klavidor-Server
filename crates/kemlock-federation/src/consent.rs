@@ -22,6 +22,7 @@ use kemlock_domain::{Owner, ServerId, UserId};
 use std::collections::HashMap;
 
 const OFFER_CHANGED: &str = "the offer changed since it was read: look again";
+const SPACE_HELD_HERE: &str = "a space made on this server already has that id";
 /// A peer offered the personal vault of an account this server kept when that peer stopped
 /// sharing it.
 pub const ACCOUNT_KEPT_HERE: &str = "this server keeps that account as its own since it was last shared, so it doesn't take its personal vault";
@@ -461,6 +462,7 @@ impl<S: FedStore> Replica<S> {
             OfferWrite::Written => Ok(federation),
             OfferWrite::Changed => Err(FedError::Refused(OFFER_CHANGED)),
             OfferWrite::SpokenForHere => Err(FedError::AccountKeptHere),
+            OfferWrite::HeldHere => Err(FedError::Refused(SPACE_HELD_HERE)),
         }
     }
 
