@@ -1,7 +1,7 @@
 //! What this server knows about its peers only until it restarts. Each is said again at a later
 //! visit, or stops mattering.
 
-use kemlock_domain::{Owner, ServerId, VersionVector};
+use kemlock_domain::{ItemId, Owner, ServerId, VersionVector};
 use std::collections::{HashMap, HashSet};
 
 /// Why a server this one stopped copying a vault to still holds it.
@@ -72,6 +72,10 @@ pub(crate) struct Notes {
     pub(crate) unshared: HashSet<(ServerId, Owner)>,
     /// The vault last taken back from each peer, before asking it to delete.
     pub(crate) tried: HashMap<ServerId, Owner>,
+    /// The items a peer sent that the store refused for a vault. One of them that the vault holds
+    /// no version of is one it can't take, as its id is spoken for here. Bounded by the ids that
+    /// are. Empty after a restart until the comparison fetches them again.
+    pub(crate) refused_items: HashSet<(Owner, ItemId)>,
 }
 
 impl Notes {
