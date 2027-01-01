@@ -177,8 +177,8 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         Ok(member)
     }
 
-    /// Removes a member, or lets the actor leave when `target` is themselves. Their row, grants,
-    /// group memberships and key copies go. When they were confirmed, the keys they held must be
+    /// Removes a member, or lets the actor leave when `target` is themselves (a revoked member
+    /// can't: that is `NotFound`). Their row, grants, group memberships and key copies go. When they were confirmed, the keys they held must be
     /// replaced.
     pub async fn remove(
         &self,
@@ -190,6 +190,15 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
             return Ok(Offboarded::default());
         }
         let state = load_open(&self.spaces, space).await?;
+        // A revocation stands until someone who manages members lifts it: the row is what keeps a
+        // group rule from asking the account back, so the account can't delete it itself.
+        if actor.user == target
+            && state
+                .member(target)
+                .is_some_and(|m| m.state == MemberState::Revoked)
+        {
+            return Err(SpacesError::NotFound);
+        }
         let was_confirmed = state.authorize_remove(actor.user, target)?.is_confirmed();
         // Leaving, or declining an invitation, is the member's own right in any state, so the
         // authority rules (which ask for a confirmed actor) are for removing someone else.
