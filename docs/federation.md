@@ -787,11 +787,13 @@ where it stopped once there is room. Give the servers of a vault the same file, 
 storage limits: a replica with a smaller one lacks the files above it.
 
 Home records are bounded too. One signer's records of a vault add up to at most what the space
-limits allow: the chain's 64 MiB of signed records, the boxes of one full key change of the
-largest space, and the member, collection and group records beside them. A record that replaces
-an older one of the same subject is counted net of what it replaces, and a removal is always
-taken. When a new record does not fit, later ones wait, the admin is told, and the vault's items
-and files still sync. Records of
+limits allow: the member, collection and group records a space may hold. Chain records, and the
+parts that carry them, are counted apart, up to what a chain of 64 MiB of signed records can
+carry with its signatures, boxes and sealed names, so a later key change is still taken. A record
+that replaces an older one of the same subject is counted net of what it replaces. A removal is
+taken even at the bound when it replaces a record already held; a gone payload for a new entity
+counts like any other record. When a new record does not fit, later ones wait, the admin is told,
+and the vault's items and files still sync. Records of
 kinds a server doesn't know to 16 MiB per vault (a later one of those is dropped and counted), and
 at most 512 MiB of records an hour are taken from one peer; the rest waits for the next visit. Under
 the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
@@ -802,9 +804,13 @@ an entry of size 0 is no file and is left out; where this server fetches the fil
 is added only when the file has arrived, and one file that doesn't arrive (the peer doesn't hold
 it, or what it sends can't be stored) is left for the next listing without holding back the ones
 after it; a row made from a replica's listing is replaced by the home's when the two differ, and
-only after the home's file is here; on a server that is not the home, rows a replica listed give
-way when the home's entry needs the room; and a file deleted here is not taken up again when a
-peer still lists it. An upload here is recorded as local. The deletion itself is not sent
+only after the home's file is here; a file a replica hung on another id gives way to the home's
+true id the same way, including a row copied before origins were kept; when the home's listing
+differs on the same id and the source is unknown, the row stays if the file here matches the
+home's bytes, and gives way only when it does not and the row was not a local upload; on a
+server that is not the home, rows a replica listed give way when the home's entry needs the
+room; and a file deleted here is not taken up again when a peer still lists it. An upload here
+is recorded as local. The deletion itself is not sent
 to the other servers, and no digest of a file travels with it, so a server keeps whatever file of
 the right size reached it first. Before a server is asked to delete its copy ("Unpairing"), a file
 that came from a peer, or whose source is unknown, is compared with that server's byte for byte,
