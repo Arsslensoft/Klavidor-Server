@@ -126,7 +126,10 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
     let meta = f.bytes(2)?;
     let sealed_key = f.bytes(3)?;
     let payload = f.bytes(4)?;
-    if meta.len() > MAX_SEALED || payload.len() > MAX_SEALED || sealed_key.len() > MAX_SEALED_KEY_LEN {
+    if meta.len() > MAX_SEALED
+        || payload.len() > MAX_SEALED
+        || sealed_key.len() > MAX_SEALED_KEY_LEN
+    {
         return Err(FedError::Malformed("a sealed part of a Send is too long"));
     }
     let file = match f.get(5) {
@@ -613,8 +616,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 // A peer can't fill the disk with Sends: past the share a vault may hold from one
                 // peer, only the copies already here are kept up to date.
-                if !have_row && known.len().saturating_add(report.rows) >= MAX_REPLICATED_SENDS
-                {
+                if !have_row && known.len().saturating_add(report.rows) >= MAX_REPLICATED_SENDS {
                     report.skipped += 1;
                     continue;
                 }
@@ -739,7 +741,8 @@ impl<S: FedStore> Replica<S> {
                         return Ok(false);
                     }
                     Err(e) => {
-                        tracing::info!(%peer, send = %entry.id, error = %e, "a Send's file didn't copy");
+                        let send = entry.id;
+                        tracing::info!(%peer, %send, error = %e, "a Send's file didn't copy");
                         report.skipped += 1;
                         return Ok(false);
                     }
