@@ -937,6 +937,37 @@ async fn one_addresses_wrong_passwords_do_not_lock_another_out() {
 }
 
 #[tokio::test]
+async fn many_56s_of_one_48_leave_another_address_able_to_open() {
+    let rig = Rig::signed_in().await;
+    let guarded = rig
+        .make(rig.note_body(json!({"password": b64(&PROOF)})))
+        .await;
+    let access = guarded["accessId"].as_str().expect("an access id");
+    // One host with a /48 can use many /56s. They count as one source.
+    for n in 0..10u16 {
+        let mut guesser = rig.recipient();
+        guesser.peer = Some(std::net::SocketAddr::from((
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, n << 8, 0, 0, 0, 1),
+            40_000,
+        )));
+        let wrong = open(&guesser, access, Some(b"guess")).await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "try {n}");
+    }
+    let mut same = rig.recipient();
+    same.peer = Some(std::net::SocketAddr::from((
+        std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 0x0a00, 0, 0, 0, 1),
+        40_000,
+    )));
+    let limited = open(&same, access, Some(b"guess")).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let mut reader = rig.recipient();
+    reader.peer = Some(std::net::SocketAddr::from(([198, 51, 100, 9], 40_000)));
+    let opened = open(&reader, access, Some(&PROOF)).await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json());
+}
+
+#[tokio::test]
 async fn a_send_that_is_stored_is_a_conflict_before_anything_is_made() {
     let rig = Rig::signed_in().await;
     let body = rig.file_body(kma1_file(100).len() as u64);

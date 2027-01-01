@@ -14,9 +14,9 @@
 //! ciphertext only (plus the dates and, unless hidden, the sender's email); `POST
 //! /send-access/{accessId}/file` streams a file Send's bytes. The body may carry `{"password":
 //! "<proof>"}`, the value the client derived from the password, in base64url. Proofs are counted,
-//! 10 a minute per Send and client address, then doubling delays, and 100 a minute per Send from
-//! all addresses together, until the minute ends. A Send that is off, expired, deleted, out of
-//! views or still waiting for its file is a plain 404.
+//! 10 a minute per Send and client address (an IPv6 /48), then doubling delays, and 100 a minute
+//! per Send from all addresses together, until the minute ends. A Send that is off, expired,
+//! deleted, out of views or still waiting for its file is a plain 404.
 //!
 //! The key to a Send is in the link's fragment and never reaches any of these routes. Binary values
 //! are base64url without padding, ids are UUIDs and times are Unix seconds.
@@ -30,7 +30,7 @@ use crate::dto::decode;
 use crate::extract::{Authed, Body, ClientIp, DPOP_NONCE};
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
-use crate::ratelimit::{Limiter, ip_key};
+use crate::ratelimit::{Limiter, ip_key_48};
 use crate::state::{Api, Crypto, Store};
 use axum::body::{Body as HttpBody, BodyDataStream, Bytes};
 use axum::extract::rejection::QueryRejection;
@@ -539,13 +539,14 @@ struct SendsInner<S, P, K, R, B, Q> {
     blobs: B,
     policies: Q,
     config: SendsConfig,
-    /// Password tries: 10 a minute per Send and client address, then doubling delays (design,
-    /// "Rate limits"). Per address, so that one who has the link but not the password can't lock
-    /// out the people who have both.
+    /// Password tries: 10 a minute per Send and client address (an IPv6 /48), then doubling
+    /// delays (design, "Rate limits"). Per address, so that one who has the link but not the
+    /// password can't lock out the people who have both.
     password_limit: Limiter,
     /// Password tries per Send, from every address: a flat ceiling on guessing spread over many.
     send_ceiling: Limiter,
-    /// Password proofs per client address: 30 a minute, then doubling delays, whatever the ids.
+    /// Password proofs per client address (an IPv6 /48): 30 a minute, then doubling delays,
+    /// whatever the ids.
     source_limit: Limiter,
     /// File uploads under way.
     uploads: Uploads,
@@ -844,12 +845,14 @@ where
     /// Counts one password try against the Send, when the request carries a proof: a 429 when it
     /// is over. A request without a proof reveals nothing and costs nothing, so it isn't counted.
     ///
-    /// Three counts. Each address (a /56 for IPv6) takes only so many proofs a minute, whatever
+    /// Three counts. Each address (a /48 for IPv6) takes only so many proofs a minute, whatever
     /// the ids. Then the Send counts the tries of that address, and those of all addresses
     /// together, only once the id parses and names an open Send that has a password: a flood of
     /// made-up ids can't push the counters of a real Send out of the limiters, because made-up ids
-    /// are never counted there. Only the first of the two grows into a long wait, so the tries of
-    /// one address never keep another one out.
+    /// are never counted there. The ceiling is asked before the address's own try is counted, so
+    /// a recipient refused by the ceiling does not also run into a doubling wait. Only the
+    /// address count grows into a long wait, so the tries of one address never keep another one
+    /// out.
     async fn count_try(
         &self,
         access_id: &str,
@@ -862,7 +865,7 @@ where
         let now = self.0.api.now();
         self.0
             .source_limit
-            .check(&ip_key(ip), now)
+            .check(&ip_key_48(ip), now)
             .map_err(rate_limited)?;
         let Some(id) = parse_access_id(access_id) else {
             return Ok(());
@@ -877,8 +880,12 @@ where
             return Ok(());
         }
         self.0
+            .send_ceiling
+            .flat_blocked(&format!("send:{id}"), now)
+            .map_err(rate_limited)?;
+        self.0
             .password_limit
-            .check(&format!("send:{id}:{}", ip_key(ip)), now)
+            .check(&format!("send:{id}:{}", ip_key_48(ip)), now)
             .map_err(rate_limited)?;
         self.0
             .send_ceiling
@@ -886,14 +893,16 @@ where
             .map_err(rate_limited)
     }
 
-    /// Forgets the wrong tries of this address at the Send, and the Send's count of all of them,
-    /// after a right password.
+    /// Forgets the wrong tries of this address at the Send, and gives back one try of the Send's
+    /// ceiling, after a right password. The ceiling itself stays.
     fn clear_tries(&self, access_id: &str, ip: IpAddr) {
         if let Some(id) = parse_access_id(access_id) {
             self.0
                 .password_limit
-                .clear(&format!("send:{id}:{}", ip_key(ip)));
-            self.0.send_ceiling.clear(&format!("send:{id}"));
+                .clear(&format!("send:{id}:{}", ip_key_48(ip)));
+            self.0
+                .send_ceiling
+                .refund(&format!("send:{id}"), self.0.api.now());
         }
     }
 
