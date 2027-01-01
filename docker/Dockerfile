@@ -19,7 +19,7 @@
 # version with --locked, and the build uses `cargo build --locked`, --remap-path-prefix and
 # SOURCE_DATE_EPOCH. tools/verify.sh rebuilds a tag this way and compares the binaries.
 
-ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+ARG RUST_IMAGE=rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
 ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 # Only a source of files for the runtime root filesystem, never a base: see the `rootfs` stage.
 ARG ROOTFS_SOURCE_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
