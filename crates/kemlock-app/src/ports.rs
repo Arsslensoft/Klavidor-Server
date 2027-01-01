@@ -474,6 +474,16 @@ pub trait UserRepo: Send + Sync {
         async { Ok(false) }
     }
 
+    /// Whether the account is another server's, held here as a copy, or was kept here after
+    /// that server was unpaired and no admin has allowed it yet: its address is that server's
+    /// word, which nothing here proved.
+    fn copy_of_another_server(
+        &self,
+        _id: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(false) }
+    }
+
     /// Whether the account has at least one confirmed single sign-on identity.
     fn has_confirmed_sso(
         &self,
@@ -1363,20 +1373,6 @@ pub trait PasswordAuth: Send + Sync {
         &self,
         _epoch: u32,
         _credential_id: &[u8],
-        _request: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::Invalid)
-    }
-
-    /// [`Self::opaque2_registration_response_at`] for an address another account has: the request
-    /// is opened and the answer sealed for `credential_id` (the address the client asked for), so
-    /// the client can't tell it from a free address by its own checks, but the OPRF is evaluated
-    /// for `decoy_id`, random bytes, and never for the other account's identifier.
-    fn opaque2_registration_response_decoy_at(
-        &self,
-        _epoch: u32,
-        _credential_id: &[u8],
-        _decoy_id: &[u8],
         _request: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         Err(CryptoError::Invalid)

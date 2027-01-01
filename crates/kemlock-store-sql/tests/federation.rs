@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{draft, memory, put, settings_id, user_owner};
+use common::{draft, memory, put, settings_id, unique_email, user, user_owner};
 use kemlock_app::federation_view::{Resolution, SiblingSet};
 use kemlock_app::ports::{Event, EventLog, ItemStore, StoreError, UserRepo};
 use kemlock_app::spaces::{EarlierPromotion, SpaceChainRepo};
@@ -1284,6 +1284,41 @@ async fn an_approval_is_written_only_while_what_was_read_still_waits() {
     );
     assert_eq!(store.get_vault(vault).await.expect("read"), Some(settings));
     assert_eq!(store.offer(vault).await.expect("read"), Some(accepted));
+}
+
+#[tokio::test]
+async fn an_offer_is_refused_when_a_local_account_took_the_id_meanwhile() {
+    use kemlock_federation::extra::StoredOffer;
+    use kemlock_federation::message::OfferState;
+    let store = memory().await;
+    let p = peer(1);
+    store.insert_peer(&p).await.expect("insert");
+    let local = user(&unique_email("taken"));
+    let vault = Owner::User(local.id);
+    let offer = StoredOffer {
+        vault,
+        home: p.id,
+        epoch: 1,
+        replicas: vec![ServerId::random()],
+        state: OfferState::Pending,
+        received_at: 5,
+    };
+    store.put_offer(&offer).await.expect("offered");
+    // The offer arrived while the id was free; the account then registered under it.
+    UserRepo::insert(&store, &local).await.expect("account");
+    let accepted = StoredOffer {
+        state: OfferState::Accepted,
+        ..offer.clone()
+    };
+    let settings = VaultFederation::federated(vault, p.id, offer.replicas.clone());
+    assert_eq!(
+        store
+            .accept_stored_offer(&offer, &accepted, &settings)
+            .await,
+        Ok(OfferWrite::SpokenForHere)
+    );
+    assert_eq!(store.get_vault(vault).await.expect("read"), None);
+    assert_eq!(store.offer(vault).await.expect("read"), Some(offer));
 }
 
 #[tokio::test]

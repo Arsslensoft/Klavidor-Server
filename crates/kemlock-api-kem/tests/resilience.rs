@@ -780,6 +780,38 @@ async fn a_secret_key_copy_is_stored_with_the_password_and_replaced_only_with_it
 }
 
 #[tokio::test]
+async fn each_rekey_start_counts_as_a_password_guess() {
+    let rig = rig();
+    let client = rig.client();
+    let _initial = register_and_sign_in(&client, "epoch@example.org").await;
+    rig.app.crypto.password.rotate_epoch();
+    let (login, _) = rig
+        .sign_in_with_secret(&client, "epoch@example.org", &PASSWORD, test_device())
+        .await
+        .expect("epoch 1 login succeeds");
+    let session = Session::from_tokens(&login.json()["tokens"]);
+
+    rig.app.api.limits.guesses.set_limit(2);
+    let (_, request) =
+        kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("rekey start");
+    let start = || {
+        rig.authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/opaque-epoch/start",
+            Some(json!({"request": b64(&request)})),
+        )
+    };
+    for n in 1..=2 {
+        assert_eq!(start().await.status, StatusCode::OK, "start {n}");
+    }
+    let limited = start().await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.problem(), "rate-limited");
+}
+
+#[tokio::test]
 async fn oprf_epoch_rotation_signals_rekey_and_migrates_account_online() {
     let rig = rig();
     let client = rig.client();

@@ -23,6 +23,7 @@ use kemlock_api_kem::{
 use kemlock_app::notices::{BoxFuture, InvitationNotice, Notice, Outbox};
 use kemlock_app::ports::Clock as _;
 use kemlock_app::ports::ItemStore;
+use kemlock_app::ports::UserRepo;
 use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
 use kemlock_crypto::space_chain::{
     Body, CollectionPerm, Grantee, KeyRef, Policies, Role, b64 as chain_b64, link,
@@ -606,6 +607,48 @@ async fn an_erased_member_gets_no_row_back_and_the_members_still_list() {
     let members = sam.get(&format!("/kem/v1/spaces/{space}/members")).await;
     assert_eq!(members.status, StatusCode::OK, "{:?}", members.json());
     assert_eq!(members.json().as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn an_account_with_a_listed_member_s_id_and_other_keys_gets_no_row() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let mal = rig.person("mal@example.org", 3).await;
+    let zed = rig.person("zed@example.org", 4).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let invite = chain.invite(&sam.person, ana.person.id, Role::Member);
+    let confirm = chain.confirm(&sam.person, &ana.person);
+    let seal = chain.seal_space_key(&sam.person, &ana.person);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    ana.accept(space).await;
+    let reply = sam.post(&uri(space), request(&[&confirm, &seal])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+
+    // Ana's account goes, and one with her id and another's keys takes its place.
+    rig.spaces
+        .apply(SpaceChanges {
+            members_removed: vec![ana.id],
+            ..SpaceChanges::new(SpaceId(space))
+        })
+        .await
+        .expect("her row goes");
+    rig.app.store.remove_user(ana.id);
+    let mut taken = UserRepo::by_id(&rig.app.store, mal.id)
+        .await
+        .expect("a read")
+        .expect("the account");
+    rig.app.store.remove_user(mal.id);
+    taken.id = ana.id;
+    UserRepo::insert(&rig.app.store, &taken)
+        .await
+        .expect("stored");
+
+    let invite = chain.invite(&sam.person, zed.person.id, Role::Member);
+    let reply = sam.post(&uri(space), request(&[&invite])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    assert!(rig.spaces.state(SpaceId(space)).member(ana.id).is_none());
 }
 
 #[tokio::test]

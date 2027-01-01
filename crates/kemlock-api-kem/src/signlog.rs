@@ -3,10 +3,12 @@
 //! `attempt` reads a use case's result as a log row and `log_attempt` writes it, so a route says in
 //! two lines what happened and who it was for.
 
+use crate::ratelimit::ip_key_48;
 use crate::state::{Api, Crypto, Store};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::privacy::{NewSignIn, record_sign_in, sign_in_entry};
 use kemlock_app::{AppError, SignedIn, TokenPair};
+use kemlock_domain::privacy::SignInOutcome;
 use kemlock_domain::{DeviceId, UserId};
 use std::net::IpAddr;
 
@@ -40,7 +42,21 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     }
 
     /// Writes a row from [`attempt`](Self::attempt). A log failure is only logged.
+    ///
+    /// A failure that names no account is one anyone can cause, as often as they like, and each
+    /// row is kept for months: past the limits on those, the row is left out.
     pub(crate) async fn log_attempt(&self, entry: Option<NewSignIn>) {
+        let entry = entry.filter(|entry| self.has_room(entry));
         record_sign_in(&self.store, entry).await;
+    }
+
+    fn has_room(&self, entry: &NewSignIn) -> bool {
+        if entry.user.is_some() || entry.outcome != SignInOutcome::Failure {
+            return true;
+        }
+        let now = self.now();
+        let source = entry.ip.map(ip_key_48).unwrap_or_default();
+        self.limits.nameless_rows.flat(&source, now).is_ok()
+            && self.limits.nameless_rows_all.flat("all", now).is_ok()
     }
 }

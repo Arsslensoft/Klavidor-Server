@@ -95,7 +95,7 @@ impl Modify for SecurityAddon {
 /// every route that takes a DPoP proof (a wrong or expired token, a bad proof, or the
 /// `use-dpop-nonce` problem that carries the server's nonce), 429 where a limiter may refuse and
 /// 500 for a store failure. An answer a route already lists is kept as it is. `GET /openapi.json`
-/// is left alone, and `GET /config` has no limiter.
+/// is left alone.
 ///
 /// `GET /kem/v1/openapi.json` runs it over the merged document.
 #[derive(Debug)]
@@ -171,9 +171,7 @@ impl Modify for CommonAnswers {
                 if takes_proof {
                     add("401", &unauthorized);
                 }
-                if path != "/kem/v1/config" {
-                    add("429", &too_many);
-                }
+                add("429", &too_many);
                 add("500", &internal);
             }
         }
@@ -183,7 +181,7 @@ impl Modify for CommonAnswers {
 #[utoipa::path(
     get, path = "/kem/v1/config", tag = "server",
     params(
-        ("vault" = Option<Vec<String>>, Query, description = "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). Only a signed-in caller gets `vaults`; a vault that isn't federated here is left out", style = Form, explode),
+        ("vault" = Option<Vec<String>>, Query, description = "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). No sign-in is needed: the apps read it before they sign in on a replica, so whoever knows a vault's id gets its servers. A vault that isn't federated here is left out", style = Form, explode),
     ),
     responses((status = 200, description = "What a client reads before signing in", body = ConfigResponse))
 )]

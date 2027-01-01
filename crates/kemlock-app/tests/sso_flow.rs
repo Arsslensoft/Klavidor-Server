@@ -1058,6 +1058,57 @@ async fn linking_by_email_can_be_turned_off() {
 }
 
 #[tokio::test]
+async fn a_copy_of_another_server_is_not_linked_by_email() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.world.store.home_elsewhere(existing);
+    assert_eq!(
+        sso.sign_in("provider-code-1").await,
+        Err(SsoError::LinkingNotAllowed)
+    );
+    assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
+async fn an_sso_session_is_as_old_as_the_sign_in_at_the_provider() {
+    let sso = Sso::new();
+    make_user(&sso.world, "ada@example.org").await;
+    let hours_ago = sso.world.env.now() - time::Duration::hours(3);
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(hours_ago.unix_timestamp());
+    sso.provider.say(said);
+    sso.sign_in("provider-code-1").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started.unix_timestamp(), hours_ago.unix_timestamp());
+
+    // A provider that doesn't say when: the sign-in works, and is never a fresh one.
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = None;
+    sso.provider.say(said);
+    sso.sign_in("provider-code-2").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started, time::OffsetDateTime::UNIX_EPOCH);
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_for_a_link_removed_meanwhile_leaves_no_device_key() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.repos.remove_links_meanwhile();
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-1").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    let devices = sso.world.store.devices_of(existing);
+    assert!(
+        devices.iter().all(|d| d.dpop_jkt.is_none()),
+        "{devices:?}"
+    );
+}
+
+#[tokio::test]
 async fn allowing_one_removed_link_lets_that_identity_through_and_no_other() {
     let sso = Sso::new();
     let existing = make_user(&sso.world, "ada@example.org").await;

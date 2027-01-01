@@ -2537,6 +2537,16 @@ async fn sso_settings_are_saved_and_the_secret_is_never_returned() {
         .json();
     assert_eq!(cleared["clientSecretSet"], false);
     assert_eq!(rig.admin.actions(), ["admin.sso.update"; 3]);
+    // The event says what was changed, not only that something was.
+    let last = rig.admin.events().pop().expect("the last save");
+    let said = last.target.expect("what changed");
+    for part in [
+        "issuer https://idp.example.org/realms/kemlock",
+        "unverified email accepted",
+        "client secret cleared",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
 }
 
 #[tokio::test]

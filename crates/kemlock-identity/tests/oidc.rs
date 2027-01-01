@@ -118,6 +118,9 @@ async fn the_authorization_url_carries_pkce_nonce_state_scopes_and_the_callback(
     assert!(scopes.contains(&"openid"));
     assert!(scopes.contains(&"email"));
     assert!(scopes.contains(&"profile"));
+    // The person signs in at the provider now, and the ID token says when.
+    assert_eq!(query["prompt"], "login");
+    assert_eq!(query["max_age"], "0");
     assert!(
         !query.contains_key("code_verifier"),
         "the verifier stays with the server"
@@ -501,6 +504,29 @@ async fn a_rotation_is_still_found_once_the_floor_has_passed() {
     oidc.validate_logout_token(&rp.config, &token)
         .await
         .expect("after the floor the keys are fetched again");
+}
+
+#[tokio::test]
+async fn logout_tokens_arriving_together_share_one_discovery() {
+    let rp = rp().await;
+    let token = rp.provider.logout_token(Some("a"), None);
+    let check = || rp.oidc.validate_logout_token(&rp.config, &token);
+    let (a, b, c, d) = tokio::join!(check(), check(), check(), check());
+    assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+    assert_eq!(rp.provider.discovery_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_token_for_another_client_asks_the_provider_nothing() {
+    let rp = rp().await;
+    let mut claims = rp.provider.logout_claims(Some("sub-ada"), None);
+    claims["aud"] = json!("another-client");
+    let token = rp.provider.sign(&claims);
+    assert!(matches!(
+        rp.oidc.validate_logout_token(&rp.config, &token).await,
+        Err(SsoError::Token(_))
+    ));
+    assert_eq!(rp.provider.discovery_requests(), 0);
 }
 
 #[tokio::test]

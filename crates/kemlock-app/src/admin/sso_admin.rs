@@ -20,6 +20,8 @@ use url::{Host, Url};
 
 const MAX_GROUP_RULES: usize = 500;
 const MAX_SCOPES: usize = 20;
+/// How many of the group rules added, and removed, a change's record names.
+const MAX_NAMED_RULES: usize = 10;
 
 /// What the console does with the stored client secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -291,11 +293,7 @@ fn issuer_ok(issuer: &str, allow_private: bool) -> bool {
 /// secret.
 fn change_summary(previous: Option<&SsoSettings>, issuer: &str, input: &SsoInput) -> String {
     let onoff = |on: bool| if on { "on" } else { "off" };
-    let mut text = String::from("changed the single sign-on settings");
-    if !input.enabled {
-        text.push_str(" (sign-in is off)");
-    }
-    text.push_str(&format!(": issuer {issuer}"));
+    let mut text = format!("issuer {issuer}");
     match previous {
         Some(old) if old.issuer != issuer => {
             text.push_str(&format!(" (was {})", old.issuer));
@@ -303,14 +301,31 @@ fn change_summary(previous: Option<&SsoSettings>, issuer: &str, input: &SsoInput
         None => text.push_str(" (new connection)"),
         _ => {}
     }
+    let client_id = input.client_id.trim();
+    text.push_str(&format!("; client id {client_id}"));
+    if let Some(old) = previous
+        && old.client_id != client_id
+    {
+        text.push_str(&format!(" (was {})", old.client_id));
+    }
     let link = |label: &str, now: bool, was: Option<bool>| match was {
         Some(was) if was != now => format!("; {label} {} (was {})", onoff(now), onoff(was)),
         _ => format!("; {label} {}", onoff(now)),
     };
     text.push_str(&link(
+        "sign-in",
+        input.enabled,
+        previous.map(|p| p.enabled),
+    ));
+    text.push_str(&link(
         "link by email",
         input.link_by_email,
         previous.map(|p| p.link_by_email),
+    ));
+    text.push_str(&link(
+        "unverified email accepted",
+        input.allow_unknown_email_verification,
+        previous.map(|p| p.allow_unknown_email_verification),
     ));
     text.push_str(&link(
         "verified domain required",
@@ -322,6 +337,28 @@ fn change_summary(previous: Option<&SsoSettings>, issuer: &str, input: &SsoInput
         input.create_accounts,
         previous.map(|p| p.create_accounts),
     ));
+    let scopes = input.scopes.join(" ");
+    text.push_str(&format!("; scopes {scopes}"));
+    let before = previous.map_or(&[][..], |p| p.group_rules.as_slice());
+    text.push_str(&format!("; group rules {}", input.group_rules.len()));
+    for (label, rules, others) in [
+        ("added", input.group_rules.as_slice(), before),
+        ("removed", before, input.group_rules.as_slice()),
+    ] {
+        let changed: Vec<&GroupRule> = rules.iter().filter(|r| !others.contains(r)).collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let named: Vec<String> = changed
+            .iter()
+            .take(MAX_NAMED_RULES)
+            .map(|r| format!("{} as {} of {}", r.group, r.role.as_str(), r.space))
+            .collect();
+        text.push_str(&format!("; {label}: {}", named.join(", ")));
+        if changed.len() > named.len() {
+            text.push_str(&format!(" and {} more", changed.len() - named.len()));
+        }
+    }
     match &input.client_secret {
         SecretChange::Keep => {}
         SecretChange::Clear => text.push_str("; client secret cleared"),
@@ -460,8 +497,10 @@ where
             SecretChange::Set(secret) => settings.set_client_secret(&self.env, secret),
         }
         self.sso.put_sso_settings(&settings).await?;
+        // Kept in the event too: the mail goes only where mail is set up, and may be deleted.
+        let told = format!("changed the single sign-on settings: {summary}");
         self.audit()
-            .record(actor, ip, "admin.sso.update", None, &summary)
+            .record(actor, ip, "admin.sso.update", Some(summary), &told)
             .await;
         Ok(self.view(Some(settings)))
     }

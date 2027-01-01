@@ -294,7 +294,7 @@ where
         if step_up.login_state_user(&login_state)? != caller.actor.user {
             return Err(AdminError::StepUpFailed.into());
         }
-        match env.api.spend_state(&login_state, now) {
+        match env.api.spend_state(caller.actor.user, &login_state, now) {
             Ok(true) => {}
             Ok(false) => return Err(bad("the login state was already used")),
             Err(Full) => return Err(ApiError(Problem::overloaded())),
@@ -386,7 +386,7 @@ where
         // Only a genuine, fresh challenge for this admin and device is remembered as used, so
         // made-up ones take no room.
         stepper.check_challenge(&caller.actor, &challenge)?;
-        match env.api.used_states.insert(&challenge, now) {
+        match env.api.spend_state(caller.actor.user, &challenge, now) {
             Ok(true) => {}
             Ok(false) => return Err(bad("the passkey challenge was already used")),
             Err(Full) => return Err(ApiError(Problem::overloaded())),

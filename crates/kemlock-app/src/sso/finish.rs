@@ -17,7 +17,7 @@ use crate::ports::{
 use crate::privacy::ensure_not_pending;
 use crate::register::MAX_NAME_LEN;
 use crate::sealed::{Challenge, PURPOSE_CHALLENGE, SsoOrigin};
-use crate::session::{DeviceInfo, Sessions};
+use crate::session::{DeviceInfo, Sessions, provider_sign_in};
 use crate::sign_in::{SecondStep, SignedIn};
 use crate::sso::claims::{EmailTrust, amr_shows_mfa, email_domain, email_trust};
 use crate::sso::config::{SsoConfig, valid_verifier};
@@ -239,6 +239,7 @@ where
                     session_id: claims.session_id.clone(),
                     email: Some(email.as_str().to_owned()),
                     groups: pending_groups,
+                    auth_time: claims.auth_time,
                 }),
                 approval: None,
                 mover: None,
@@ -287,11 +288,15 @@ where
             issuer: claims.issuer.clone(),
             subject: claims.subject.clone(),
             session_id: claims.session_id.clone(),
-            started_at: now,
+            started_at: provider_sign_in(claims.auth_time, now),
         };
         // A session no logout could end is not one to hand out: a failed write fails the sign-in.
         // So does a link removed while this sign-in was under way.
-        match self.repos.record_sso_session(&started).await {
+        let recorded = self.repos.record_sso_session(&started).await;
+        if recorded.is_err() {
+            self.sessions.unregister_key(&device).await;
+        }
+        match recorded {
             Ok(()) => {}
             Err(StoreError::SignInRemoved) => {
                 return Err(SsoError::LinkRemoved {
@@ -419,6 +424,10 @@ where
             // Nothing is linked to an account an admin has not allowed yet.
             if self.users.awaits_admin(user.id).await? {
                 return Err(AppError::AwaitsAdmin.into());
+            }
+            // A copy's address is the other server's word, which nothing here proved.
+            if self.users.copy_of_another_server(user.id).await? {
+                return Err(SsoError::LinkingNotAllowed);
             }
             // An account whose address was never confirmed may have been made by someone who
             // doesn't own it.

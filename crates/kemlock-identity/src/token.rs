@@ -53,6 +53,11 @@ pub fn flexible_bool(value: Option<&Value>) -> Option<bool> {
     }
 }
 
+fn seconds(value: &Value) -> Option<i64> {
+    let fraction = || value.as_f64().filter(|at| at.is_finite()).map(|at| at as i64);
+    value.as_i64().or_else(fraction)
+}
+
 fn text(payload: &Value, name: &str) -> Option<String> {
     payload
         .get(name)
@@ -77,6 +82,8 @@ pub fn identity_claims(payload: &Value) -> Result<IdentityClaims, SsoError> {
         amr: string_list(payload.get("amr")),
         groups: string_list(payload.get("groups")),
         session_id: text(payload, "sid"),
+        // A number of seconds, which a provider may write with a fraction.
+        auth_time: payload.get("auth_time").and_then(seconds),
     })
 }
 

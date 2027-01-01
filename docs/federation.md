@@ -1555,7 +1555,8 @@ needs edit on its collection, checked again as they are dropped.
 `/config` needs no sign-in, so whoever knows the id of an account or a space learns the current
 servers of its vault and, from `earlierPromotions`, its former homes too: their ids, their identity
 keys and when each took over (the time in the signed record). It lists at most 8 earlier records for
-a vault, and one call asks about at most 32 vaults.
+a vault, and one call asks about at most 32 vaults. Each address may read `/config` 120 times a
+minute.
 
 ### What a device does with a changed server list
 

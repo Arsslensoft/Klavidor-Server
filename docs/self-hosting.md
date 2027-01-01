@@ -160,11 +160,16 @@ page is left. If the authenticator already holds a credential the options exclud
 
 **Password sign-ins that are never finished.** The server counts, per address asked for and over
 every source, the password sign-ins begun and not finished. Past 30 in a day the account's owner
-gets a mail and the admins an alert, at most once a day, and further starts from addresses that
-never signed in to the account are answered three seconds later. None of them is refused and the
-account is never locked, so nobody can keep an owner out, and the owner's own devices sign in at
-once. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
+gets a mail and the admins an alert, at most once a day, and further starts are answered three
+seconds later, unless the request is signed by the key of a device of that account. None of them
+is refused and the account is never locked, so nobody can keep an owner out, and a device that is
+still signed in signs in again at once. The network a request comes from makes no difference, so
+the wait tells nobody whether the address has an account. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
 that anyone got in. The mails need `KEMLOCK_SMTP_HOST`.
+
+**What the sign-in log leaves out.** A failed sign-in that names no account is one anyone can
+cause, so past 100 an hour from one address (600 over all of them) such failures are answered as
+ever and not written. A refresh with a token that belongs to no session is never written.
 
 **Approving a new device.** A signed-in device proves who is holding it before it approves a
 request, with the master password, the second step or a passkey. An approved device of an account
@@ -304,6 +309,13 @@ holds no one back. Without it anyone can register any address first: with sign-u
 are open to people you don't know, or limited to a domain.
 
 ### Single sign-on and linking by email (`KEMLOCK_SSO_*`)
+
+**Every sign-in asks the person to sign in at the provider** (`prompt=login`, `max_age=0`), so a
+browser left signed in there gets nobody into Klavidor by itself. The ID token's `auth_time` says
+when they did. An account with no master password and no passkey proves who is asking (to delete
+the account, or to add its first passkey) with a sign-in of the last few minutes, counted from that
+time. A provider that sends no `auth_time` still signs people in, but those requests are refused for
+such an account until it has a master password.
 
 `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL` (default `false` for a new install) lets a
 person's first sign-in with the provider link to the account that already has the email the provider
@@ -473,15 +485,17 @@ address until a right password follows: 10 in 15 minutes, then waits that double
 and never keep the owner out.
 
 Password checks per account. The second message costs the server a check. However many addresses
-these come from, one account has at most one password check in flight on a replica, and the next
-starts a second after the last ended; the others wait their turn in order (up to 16 waiting, past
-which a request skips the line and is held back 3 seconds). A wrong password that gets this far
+these come from, one account has at most one wrong password being checked on a replica, and the
+next starts a second after the last ended; the others wait their turn in order (up to 16 waiting,
+past which a request is refused with 429 and asked to try again in 3 seconds). Right passwords
+wait in a line of their own, one at a time a second apart, so wrong ones from elsewhere can't
+fill it. A wrong password that gets this far
 slows the account (a few seconds, once 10 wrong in 15 minutes or 100 an hour have come from
 anywhere). The right password is only ever later, and no number of guesses from other addresses
 refuses it.
 
 Rate limits and replay checks. Each replica keeps these in its own memory: the per-address limits
-(sign-in starts, DPoP proofs, registration, device-approval requests), the per-address-and-account
+(sign-in starts, DPoP proofs, registration, device-approval requests, `/config`), the per-address-and-account
 limit on wrong passwords, and the replay sets of DPoP proofs and spent login states. With several
 replicas behind one load balancer every per-address limit therefore multiplies by the number of
 replicas (a client that spreads its tries over all of them gets that many), and a proof or login

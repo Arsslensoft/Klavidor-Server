@@ -27,7 +27,7 @@ use kemlock_app::{
     AppError, FinishBothInput, Finished, MAX_OFFERED_EPOCHS, MoveOutcome, MoveProof,
     StartBothInput, b64url,
 };
-use kemlock_domain::{Email, Owner};
+use kemlock_domain::{Email, Owner, UserId};
 use std::collections::BTreeSet;
 
 /// The length of `opaque1`'s `CredentialRequest`.
@@ -100,7 +100,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         let started = api
             .sign_in()
             .start_both(StartBothInput {
@@ -166,28 +166,24 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             request.protocol,
             request.epoch,
         )?;
-        let attempt = attempts::begin_password_attempt(
-            &api,
-            "acct",
-            &credential_id(&request.email),
-            proof.ip,
-        )
-        .await?;
+        let credential = credential_id(&request.email);
+        let input = FinishBothInput {
+            email: request.email,
+            login_state,
+            protocol: request.protocol,
+            epoch: request.epoch,
+            finalization,
+            device_mac,
+            device,
+            jkt: proof.jkt,
+            strong_sign_in: api.live.strong_sign_in(),
+        };
+        let proven = api.sign_in().proves_password_both(&input);
+        let attempt =
+            attempts::begin_password_attempt(&api, "acct", &credential, proof.ip, proven).await?;
         let mut sign_in = api.sign_in();
         sign_in.sessions.second_key = second_key;
-        let finished = sign_in
-            .finish_both(FinishBothInput {
-                email: request.email,
-                login_state,
-                protocol: request.protocol,
-                epoch: request.epoch,
-                finalization,
-                device_mac,
-                device,
-                jkt: proof.jkt,
-                strong_sign_in: api.live.strong_sign_in(),
-            })
-            .await;
+        let finished = sign_in.finish_both(input).await;
         attempts::end_password_attempt(&api, &attempt, &finished).await;
         api.record_password_attempt(&finished, address, proof.ip, |finished: &Finished| {
             signed_in_ids(&finished.signed_in)
@@ -208,8 +204,8 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     }
 
     /// Spends a grant or a ticket of a move: its first use, whatever becomes of it.
-    fn spend_move(&self, value: &[u8]) -> Result<(), Problem> {
-        match self.spend_state(value, self.now()) {
+    fn spend_move(&self, user: UserId, value: &[u8]) -> Result<(), Problem> {
+        match self.spend_state(user, value, self.now()) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Problem::bad_request("the move can't go on")),
             Err(Full) => Err(Problem::overloaded()),
@@ -230,7 +226,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let user = authed.actor.user;
         api.settled(user).await?;
         let opened = api.sign_in().open_move_grant(&grant, user, &authed.jkt)?;
-        api.spend_move(&grant)?;
+        api.spend_move(user, &grant)?;
         let started = api
             .sign_in()
             .move_start(opened, &registration, api.live.strong_sign_in())
@@ -266,7 +262,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         let user = authed.actor.user;
         api.settled(user).await?;
         let opened = api.sign_in().open_move_ticket(&ticket, user, &authed.jkt)?;
-        api.spend_move(&ticket)?;
+        api.spend_move(user, &ticket)?;
         let proved = api
             .sign_in()
             .move_prove(opened, proof, api.live.strong_sign_in())
