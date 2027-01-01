@@ -258,7 +258,9 @@ impl SqlStore {
             Some((state, records)) => (Some(state), records),
             None => (None, self.chain_records(space, 0).await?),
         };
-        let long = records.len() > INLINE_REPLAY_RECORDS;
+        // A kept state can be large, and applying even a few records on top of it copies that
+        // state. Only a replay that starts from nothing and stays short runs here.
+        let long = from.is_some() || records.len() > INLINE_REPLAY_RECORDS;
         let replay = move || match from {
             Some(state) => replay_from(space, Arc::unwrap_or_clone(state), &records),
             None => replay_records(space, &records),
@@ -620,7 +622,9 @@ async fn signed_bytes_since<C: ConnectionTrait>(
     let sum: Option<i64> = records::Entity::find()
         .select_only()
         .column_as(
-            Expr::cust(format!("CAST(COALESCE(SUM(LENGTH(entry)), 0) AS {integer})")),
+            Expr::cust(format!(
+                "CAST(COALESCE(SUM(LENGTH(entry)), 0) AS {integer})"
+            )),
             "total",
         )
         .filter(records::Column::SpaceId.eq(space.0))
