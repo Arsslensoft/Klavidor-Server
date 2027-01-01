@@ -1126,14 +1126,27 @@ async fn erase_in(
         .exec(txn)
         .await
         .store()?;
-    // Emergency access the account gave, and what others gave it (by id or by its email).
+    // Emergency access the account gave, and what others gave it. An invitation that only names
+    // an email stays its writer's unless the address is known to be this account's: anyone can
+    // register an address somebody else was invited by. So not while the address waits to be
+    // confirmed, and never one written before the account was made.
+    let mut theirs = Condition::any()
+        .add(emergency_access::Column::GrantorId.eq(uid))
+        .add(emergency_access::Column::GranteeId.eq(uid));
+    let held = email_confirmations::Entity::find_by_id(uid)
+        .one(txn)
+        .await
+        .store()?
+        .is_some();
+    if !held {
+        theirs = theirs.add(
+            Condition::all()
+                .add(emergency_access::Column::GranteeEmail.eq(user.email.as_str()))
+                .add(emergency_access::Column::CreatedAt.gte(utc(user.created_at))),
+        );
+    }
     emergency_access::Entity::delete_many()
-        .filter(
-            Condition::any()
-                .add(emergency_access::Column::GrantorId.eq(uid))
-                .add(emergency_access::Column::GranteeId.eq(uid))
-                .add(emergency_access::Column::GranteeEmail.eq(user.email.as_str())),
-        )
+        .filter(theirs)
         .exec(txn)
         .await
         .store()?;

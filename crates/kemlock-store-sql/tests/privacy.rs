@@ -5,6 +5,7 @@ mod common;
 
 use common::{MADE_AT, device, draft, file, file_url, memory, put, tombstone, unique_email, user};
 use kemlock_app::Actor;
+use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::manifests::ManifestRepo;
 use kemlock_app::policies::PolicyRepo;
@@ -23,11 +24,13 @@ use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::privacy::{Retention, SignInOutcome};
 use kemlock_domain::sends::{SendFile, SendFileFormat, SendId, SendKind, SendRecord};
+use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, GrantId};
 use kemlock_domain::spaces::{
     CollectionId, CollectionPermission, CustomPermissions, SEALED_KEY_LEN, SpaceRole,
 };
 use kemlock_domain::{
-    Attachment, AttachmentId, AttachmentStatus, BlobId, DeviceId, ItemId, Owner, SpaceId, UserId,
+    Attachment, AttachmentId, AttachmentStatus, BlobId, DeviceId, Email, ItemId, Owner, SpaceId,
+    UserId,
 };
 use kemlock_store_sql::SqlStore;
 use std::collections::BTreeSet;
@@ -1011,6 +1014,83 @@ async fn raw(url: &str, sql: String) -> i64 {
     .expect("the statement runs");
     row.and_then(|row| row.try_get::<i64>("", "n").ok())
         .unwrap_or_default()
+}
+
+/// Registering the address somebody was invited by must not be a way to remove the invitation.
+#[tokio::test]
+async fn an_invitation_to_an_address_goes_only_with_an_account_it_was_written_to() {
+    let store = memory().await;
+    let ada = person(&store, 1, &unique_email("ada"), "Ada Lovelace").await;
+    let invite = |email: &str, at: OffsetDateTime| {
+        EmergencyGrant::invite(
+            GrantId::random(),
+            ada.user.id,
+            Email::parse(email).expect("a valid email"),
+            EmergencyKind::View,
+            7,
+            at,
+        )
+        .expect("a grant")
+    };
+
+    // A stranger registers an address and never confirms it: an invitation to it stays.
+    let waiting = unique_email("waiting");
+    let mut stranger = user(&waiting);
+    stranger.created_at = MADE_AT;
+    UserRepo::insert_held(
+        &store,
+        &stranger,
+        [4; 32],
+        MADE_AT,
+        MADE_AT + Duration::days(1),
+    )
+    .await
+    .expect("held");
+    let unanswered = invite(&waiting, MADE_AT + Duration::days(1));
+    EmergencyRepo::insert_grant(&store, &unanswered)
+        .await
+        .expect("invited");
+    AccountEraser::erase_user(&store, &stranger)
+        .await
+        .expect("erased");
+
+    // One written before anyone had the address stays too, confirmation or none.
+    let early = unique_email("early");
+    let before = invite(&early, MADE_AT - Duration::days(1));
+    EmergencyRepo::insert_grant(&store, &before)
+        .await
+        .expect("invited");
+    let mut later = user(&early);
+    later.created_at = MADE_AT;
+    UserRepo::insert(&store, &later).await.expect("account");
+    AccountEraser::erase_user(&store, &later)
+        .await
+        .expect("erased");
+    for grant in [unanswered.id, before.id] {
+        assert_eq!(
+            EmergencyRepo::grant(&store, grant)
+                .await
+                .map(|g| g.is_some()),
+            Ok(true)
+        );
+    }
+
+    // Written to an account that has the address: it goes with the account.
+    let bob = user(&unique_email("bob"));
+    UserRepo::insert(&store, &bob).await.expect("account");
+    let after = invite(bob.email.as_str(), MADE_AT + Duration::days(1));
+    EmergencyRepo::insert_grant(&store, &after)
+        .await
+        .expect("invited");
+    AccountEraser::erase_user(&store, &bob)
+        .await
+        .expect("erased");
+    assert_eq!(
+        EmergencyRepo::grant(&store, after.id)
+            .await
+            .map(|g| g.is_some()),
+        Ok(false)
+    );
 }
 
 /// The change log has no bound, so its keys are read a page at a time: every page's lineage rows
