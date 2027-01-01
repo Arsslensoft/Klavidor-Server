@@ -131,6 +131,7 @@ mod tests {
 
     fn claims(email_verified: Option<bool>) -> IdentityClaims {
         IdentityClaims {
+            auth_time: None,
             issuer: "https://idp.test".into(),
             subject: "s".into(),
             email: Some("a@b.co".into()),

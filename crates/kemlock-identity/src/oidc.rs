@@ -13,7 +13,9 @@ use crate::logout::{self, SignatureError};
 use crate::token::{decode_object, identity_claims, split};
 use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange};
 use kemlock_app::sso::{ClientConfig, IdentityClaims, LogoutClaims, OidcProvider, SsoError};
-use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata};
+use openidconnect::core::{
+    CoreAuthPrompt, CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata,
+};
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
@@ -574,7 +576,13 @@ impl OidcProvider for OidcClient {
                 move || CsrfToken::new(state),
                 move || Nonce::new(nonce),
             )
-            .set_pkce_challenge(challenge);
+            .set_pkce_challenge(challenge)
+            // A sign-in asks the person to sign in at the provider, not only for the provider's
+            // cookie: without this anyone at an unlocked browser, or an app on the phone that
+            // started the flow itself, gets a session with no one doing anything. The ID token
+            // then says when that was (`auth_time`).
+            .add_prompt(CoreAuthPrompt::Login)
+            .set_max_age(Duration::ZERO);
         // `openid` is always asked for; the others are the admin's.
         for scope in client.scopes.iter().filter(|s| s.as_str() != "openid") {
             builder = builder.add_scope(Scope::new(scope.clone()));

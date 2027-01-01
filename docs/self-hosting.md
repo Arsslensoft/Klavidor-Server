@@ -307,6 +307,13 @@ are open to people you don't know, or limited to a domain.
 
 ### Single sign-on and linking by email (`KEMLOCK_SSO_*`)
 
+**Every sign-in asks the person to sign in at the provider** (`prompt=login`, `max_age=0`), so a
+browser left signed in there gets nobody into Klavidor by itself. The ID token's `auth_time` says
+when they did. An account with no master password and no passkey proves who is asking (to delete
+the account, or to add its first passkey) with a sign-in of the last few minutes, counted from that
+time. A provider that sends no `auth_time` still signs people in, but those requests are refused for
+such an account until it has a master password.
+
 `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL` (default `false` for a new install) lets a
 person's first sign-in with the provider link to the account that already has the email the provider
 vouches for. A new install also asks for a proven domain (`KEMLOCK_SSO_REQUIRE_VERIFIED_DOMAIN`, default

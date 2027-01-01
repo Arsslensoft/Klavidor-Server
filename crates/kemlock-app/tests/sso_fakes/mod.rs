@@ -360,6 +360,8 @@ struct ProviderInner {
 pub(crate) struct ScriptedProvider(Arc<Mutex<ProviderInner>>);
 
 pub(crate) const ISSUER: &str = "https://idp.test";
+/// The last second of the year 9999.
+pub(crate) const JUST_NOW: i64 = 253_402_300_799;
 
 pub(crate) fn claims(subject: &str, email: &str) -> IdentityClaims {
     IdentityClaims {
@@ -371,6 +373,8 @@ pub(crate) fn claims(subject: &str, email: &str) -> IdentityClaims {
         amr: Vec::new(),
         groups: Vec::new(),
         session_id: Some("provider-session-1".to_owned()),
+        // Later than any test clock: the server takes it as just now.
+        auth_time: Some(JUST_NOW),
     }
 }
 

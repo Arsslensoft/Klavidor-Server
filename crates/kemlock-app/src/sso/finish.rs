@@ -17,7 +17,7 @@ use crate::ports::{
 use crate::privacy::ensure_not_pending;
 use crate::register::MAX_NAME_LEN;
 use crate::sealed::{Challenge, PURPOSE_CHALLENGE, SsoOrigin};
-use crate::session::{DeviceInfo, Sessions};
+use crate::session::{DeviceInfo, Sessions, provider_sign_in};
 use crate::sign_in::{SecondStep, SignedIn};
 use crate::sso::claims::{EmailTrust, amr_shows_mfa, email_domain, email_trust};
 use crate::sso::config::{SsoConfig, valid_verifier};
@@ -239,6 +239,7 @@ where
                     session_id: claims.session_id.clone(),
                     email: Some(email.as_str().to_owned()),
                     groups: pending_groups,
+                    auth_time: claims.auth_time,
                 }),
                 approval: None,
                 mover: None,
@@ -287,7 +288,7 @@ where
             issuer: claims.issuer.clone(),
             subject: claims.subject.clone(),
             session_id: claims.session_id.clone(),
-            started_at: now,
+            started_at: provider_sign_in(claims.auth_time, now),
         };
         // A session no logout could end is not one to hand out: a failed write fails the sign-in.
         // So does a link removed while this sign-in was under way.

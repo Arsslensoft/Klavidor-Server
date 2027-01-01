@@ -118,6 +118,9 @@ async fn the_authorization_url_carries_pkce_nonce_state_scopes_and_the_callback(
     assert!(scopes.contains(&"openid"));
     assert!(scopes.contains(&"email"));
     assert!(scopes.contains(&"profile"));
+    // The person signs in at the provider now, and the ID token says when.
+    assert_eq!(query["prompt"], "login");
+    assert_eq!(query["max_age"], "0");
     assert!(
         !query.contains_key("code_verifier"),
         "the verifier stays with the server"

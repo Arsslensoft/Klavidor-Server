@@ -262,6 +262,9 @@ pub struct IdentityClaims {
     pub amr: Vec<String>,
     pub groups: Vec<String>,
     pub session_id: Option<String>,
+    /// When the person signed in at the provider (`auth_time`), in Unix seconds; `None` when the
+    /// token doesn't say.
+    pub auth_time: Option<i64>,
 }
 
 /// What a validated back-channel logout token names.

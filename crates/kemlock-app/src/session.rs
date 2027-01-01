@@ -16,6 +16,15 @@ use kemlock_domain::{Device, DeviceId, DeviceKind, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// When the person signed in at the SSO provider, as its `auth_time` says and never later than
+/// `now`. A provider that doesn't say gets the Unix epoch: the sign-in works, and no proof of the
+/// owner takes it as fresh.
+pub(crate) fn provider_sign_in(auth_time: Option<i64>, now: OffsetDateTime) -> OffsetDateTime {
+    auth_time
+        .and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok())
+        .map_or(OffsetDateTime::UNIX_EPOCH, |at| at.min(now))
+}
+
 /// What a client says about the device it signs in from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -247,7 +256,7 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 issuer: origin.issuer.clone(),
                 subject: origin.subject.clone(),
                 session_id: origin.session_id.clone(),
-                started_at: now,
+                started_at: provider_sign_in(origin.auth_time, now),
             })
             .await
         {

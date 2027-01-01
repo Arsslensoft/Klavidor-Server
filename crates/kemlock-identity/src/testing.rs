@@ -497,6 +497,7 @@ fn id_token(shared: &Shared, issued: &Issued) -> String {
         "aud": [audience],
         "exp": now + inner.id_token_lifetime,
         "iat": now,
+        "auth_time": now,
     });
     if let Some(nonce) = &issued.nonce {
         claims["nonce"] = json!(nonce);

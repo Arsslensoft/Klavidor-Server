@@ -40,7 +40,7 @@ use axum::{Extension, Json, Router};
 use kemlock_app::notices::{Notice, Notices, TwoStepChangedNotice};
 
 use kemlock_app::passkeys::ChallengeRepo;
-use kemlock_app::ports::{Clock, TokenSigner, TwoFactorMethod, TwoFactorRepo};
+use kemlock_app::ports::{Clock, DeviceRepo, TokenSigner, TwoFactorMethod, TwoFactorRepo};
 use kemlock_app::two_step::{
     ProtectedError, TwoStep, TwoStepInput, TwoStepSettings, TwoStepSignIn,
 };
@@ -481,7 +481,26 @@ pub(crate) enum Adding {
 /// only its first passkey, and only on a session that is fresh. A second step is refused until
 /// there is a passkey: with nothing the owner can prove it with, a step a stolen session added
 /// would lock the owner out (single sign-on would ask for it), and the passkey comes first.
-fn add_without_proof(api_now: i64, authed: &Authed, adding: Adding) -> Result<(), Problem> {
+///
+/// A session that single sign-on began is as old as the person's sign-in at the provider, whenever
+/// the server handed out its tokens.
+async fn add_without_proof<S, P, K>(
+    api: &Api<S, P, K>,
+    authed: &Authed,
+    adding: Adding,
+) -> Result<(), Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let signed_in_at = DeviceRepo::sso_session_of(&api.store, authed.actor.device)
+        .await
+        .map_err(AppError::from)?
+        .filter(|session| session.user == authed.actor.user)
+        .map_or(authed.auth_time, |session| {
+            authed.auth_time.min(session.started_at.unix_timestamp())
+        });
     match adding {
         Adding::SecondStep => Err(Problem::new(
             StatusCode::BAD_REQUEST,
@@ -489,7 +508,7 @@ fn add_without_proof(api_now: i64, authed: &Authed, adding: Adding) -> Result<()
             "Add a passkey first",
         )
         .detail("this account has nothing to prove it with yet: add a passkey first")),
-        Adding::Passkey if api_now - authed.auth_time <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
+        Adding::Passkey if api.now() - signed_in_at <= FIRST_PASSKEY_FRESH_SECS => Ok(()),
         Adding::Passkey => {
             Err(
                 Problem::new(StatusCode::BAD_REQUEST, "sign-in-again", "Sign in again")
@@ -575,7 +594,7 @@ where
     }
     match proof.filter(|p| !p.is_blank()) {
         Some(proof) => require_proof(api, authed, steps, user, proof).await,
-        None if !can_prove(api, user, &on).await? => add_without_proof(api.now(), authed, adding),
+        None if !can_prove(api, user, &on).await? => add_without_proof(api, authed, adding).await,
         None => Err(AppError::Invalid(PROOF_NEEDED).into()),
     }
 }
@@ -873,7 +892,7 @@ where
     }
     match proof.filter(|p| !p.is_blank()) {
         Some(proof) => require_proof_via_api(api, authed, user, proof, true).await,
-        None if !can_prove(api, user, &on).await? => add_without_proof(api.now(), authed, adding),
+        None if !can_prove(api, user, &on).await? => add_without_proof(api, authed, adding).await,
         None => Err(AppError::Invalid(PROOF_NEEDED).into()),
     }
 }
