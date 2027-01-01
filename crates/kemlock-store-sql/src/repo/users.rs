@@ -213,7 +213,8 @@ pub(super) async fn release_address<C: sea_orm::ConnectionTrait>(
 /// Refuses a registration under an id this server still holds something for: an account or a
 /// vault erased here, another server's account or personal vault, or a place in a space. The
 /// person who registers chooses the id, and the new account would get what it names. Call after
-/// the row is written, so that an erasure that was removing the id's old row has committed.
+/// the row is written, and after [`lock_meta`], so that an erasure that was removing the id's
+/// old row has committed and this transaction sees the mark it left.
 pub(super) async fn refuse_used_id<C: sea_orm::ConnectionTrait>(
     conn: &C,
     id: UserId,
@@ -448,6 +449,8 @@ impl UserRepo for SqlStore {
 
     async fn insert(&self, user: &User) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        // First, so a later read sees an erasure that committed while this insert waited.
+        lock_meta(&txn).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         insert_account(&txn, user, self.columns()).await?;
         refuse_used_id(&txn, user.id).await?;
@@ -462,6 +465,8 @@ impl UserRepo for SqlStore {
         copy: Option<&SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        // First, so a later read sees an erasure that committed while this insert waited.
+        lock_meta(&txn).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active_with_resilience(
             user,
@@ -565,6 +570,8 @@ impl UserRepo for SqlStore {
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        // First, so a later read sees an erasure that committed while this insert waited.
+        lock_meta(&txn).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active(user, self.columns())?)
             .exec(&txn)
@@ -596,6 +603,8 @@ impl UserRepo for SqlStore {
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        // First, so a later read sees an erasure that committed while this insert waited.
+        lock_meta(&txn).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active_with_resilience(
             user,
