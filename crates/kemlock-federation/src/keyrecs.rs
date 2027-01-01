@@ -254,10 +254,11 @@ pub struct StoredKeyRecord {
 /// What federation needs from storage for key records. The defaults answer "nothing", so a store
 /// that keeps none needs only an empty `impl`.
 pub trait KeyStore: Send + Sync {
-    /// Keeps the record unless a record of the same server and kind that is as new or newer is
-    /// held. True when it was kept. The records it follows are kept too, while
-    /// [`still_kept`] and at most [`MAX_KEPT_RECORDS`] of them: a peer that missed one rotation
-    /// needs it before the next.
+    /// Keeps the record unless one of the same server and kind that names the same key (see
+    /// [`record_key`]) and is as new or newer is held. True when it was kept. Records of other
+    /// keys, and those it follows, are kept beside the newest: rotations while [`still_kept`] (a
+    /// peer that missed one needs it before the next), revocations at any age, since a revoked key
+    /// stays revoked, and at most [`MAX_KEPT_RECORDS`] of a kind.
     fn put_key_record(&self, _record: &StoredKeyRecord) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
@@ -480,6 +481,17 @@ pub fn rotation_old_key(envelope: &[u8]) -> Option<Vec<u8>> {
     let signed = Signed::decode(envelope).ok()?;
     match KeyRecord::from_body(&signed.body) {
         Ok(KeyRecord::Rotation { old_key, .. }) => Some(old_key),
+        _ => None,
+    }
+}
+
+/// The key a record is about: the one a rotation replaces, or the one a revocation revokes. `None`
+/// for bytes that are no record.
+pub fn record_key(envelope: &[u8]) -> Option<Vec<u8>> {
+    let signed = Signed::decode(envelope).ok()?;
+    match KeyRecord::from_body(&signed.body) {
+        Ok(KeyRecord::Rotation { old_key, .. }) => Some(old_key),
+        Ok(KeyRecord::Revocation { key, .. }) => Some(key),
         _ => None,
     }
 }
@@ -716,14 +728,10 @@ impl<S: FedStore> Replica<S> {
                 // again, and must not trust a key its owner has since revoked.
                 let live = peer.as_ref().is_some_and(|p| p.state != PeerState::Revoked);
                 // A replaced key's word is taken once. The record goes on being passed around,
-                // and sent again, after the admin settled what it said.
+                // and sent again, after the admin settled what it said. Each key has its own:
+                // what was settled for one says nothing of another's, however they are dated.
                 if revoker.as_ref().is_some_and(|revoker| *revoker != held)
-                    && (self.revoked_keys(server).await?.contains(key)
-                        || self.store.key_records().await?.iter().any(|stored| {
-                            stored.server == server
-                                && stored.kind == record.kind()
-                                && stored.issued_at >= record.issued_at()
-                        }))
+                    && self.revoked_keys(server).await?.contains(key)
                 {
                     return Ok(KeyRecordOutcome::Known);
                 }
@@ -1070,15 +1078,23 @@ impl<S: FedStore> Replica<S> {
         if rotation.identity.server != self.server_id() || record.server() != self.server_id() {
             return Err(FedError::Invalid("a rotation keeps the server id"));
         }
-        let stored = self
-            .store
-            .put_key_record(&StoredKeyRecord {
-                server: record.server(),
-                kind: record.kind().to_owned(),
-                issued_at: record.issued_at(),
-                envelope: signed,
-            })
-            .await?;
+        // Peers take this server's rotations in the order of their times, so a new one must be
+        // newer than every one kept, whatever key each replaced.
+        let as_new = self.store.key_records().await?.iter().any(|stored| {
+            stored.server == record.server()
+                && stored.kind == record.kind()
+                && stored.issued_at >= record.issued_at()
+        });
+        let stored = !as_new
+            && self
+                .store
+                .put_key_record(&StoredKeyRecord {
+                    server: record.server(),
+                    kind: record.kind().to_owned(),
+                    issued_at: record.issued_at(),
+                    envelope: signed,
+                })
+                .await?;
         if !stored {
             return Err(FedError::Refused(
                 "a key record as new is kept already: was the server's clock set back?",
@@ -1982,6 +1998,48 @@ mod tests {
             );
             assert_eq!(peer_of(&p).await.state, PeerState::Paired);
         }
+    }
+
+    #[tokio::test]
+    async fn a_settled_revocation_of_one_key_does_not_swallow_anothers_dated_before_it() {
+        let p = pair().await;
+        let second = next(&p.old, 5);
+        let third = next(&p.old, 6);
+        for (old, new) in [(&p.old, &second), (&second, &third)] {
+            let (_, rotation) = rotation_record(old, new, NOW).expect("a record");
+            p.b.accept_key_record(&rotation.encode(), NOW)
+                .await
+                .expect("rotated");
+        }
+        let (_, first) = revocation_record(&p.old, NOW + 200).expect("a record");
+        p.b.accept_key_record(&first.encode(), NOW + 200)
+            .await
+            .expect("taken");
+        p.b.clear_contest(p.old.server)
+            .await
+            .expect("trusted again");
+
+        // The other replaced key's, dated earlier and delivered late.
+        let (_, late) = revocation_record(&second, NOW + 100).expect("a record");
+        assert_eq!(
+            p.b.accept_key_record(&late.encode(), NOW + 201).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        assert_eq!(peer_of(&p).await.state, PeerState::Contested);
+        let revoked = p.b.revoked_keys(p.old.server).await.expect("keys");
+        assert_eq!(revoked.len(), 2);
+
+        // Settled too, neither contests again.
+        p.b.clear_contest(p.old.server)
+            .await
+            .expect("trusted again");
+        for record in [first, late] {
+            assert_eq!(
+                p.b.accept_key_record(&record.encode(), NOW + 202).await,
+                Ok(KeyRecordOutcome::Known)
+            );
+        }
+        assert_eq!(peer_of(&p).await.state, PeerState::Paired);
     }
 
     #[tokio::test]

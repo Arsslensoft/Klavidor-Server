@@ -15,7 +15,7 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::ServerId;
 use kemlock_federation::keyrecs::{
     HeldRotation, KeyStore, MAX_HELD_ROTATIONS, MAX_KEPT_RECORDS, PastKey, PendingAddresses,
-    StoredKeyRecord, fingerprint_of, rotation_old_key, still_kept,
+    StoredKeyRecord, fingerprint_of, record_key, rotation_old_key, still_kept,
 };
 use kemlock_federation::relay::{LearnedKey, OriginKeys};
 use sea_orm::ActiveValue::Set;
@@ -23,7 +23,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 
 /// What the `kind` column of an earlier record starts with: the newest of a kind is under the
-/// kind's own name, and those before it under this and their time.
+/// kind's own name, and the others under this and their time.
 fn earlier_prefix(kind: &str) -> &'static str {
     if kind == "revocation" { "v:" } else { "r:" }
 }
@@ -67,19 +67,60 @@ impl KeyStore for SqlStore {
     async fn put_key_record(&self, record: &StoredKeyRecord) -> Result<bool, StoreError> {
         let issued_at = to_i64(record.issued_at, "key record time")?;
         let server = record.server.0;
+        let prefix = earlier_prefix(&record.kind);
         let txn = self.writer().begin().await.store()?;
         lock_meta(&txn).await?;
-        let held = key_records::Entity::find_by_id((server, record.kind.clone()))
+        let head = key_records::Entity::find_by_id((server, record.kind.clone()))
             .one(&txn)
             .await
             .store()?;
-        match held {
-            Some(row) if row.issued_at >= issued_at => return Ok(false),
+        let before = key_records::Entity::find()
+            .filter(key_records::Column::Server.eq(server))
+            .filter(key_records::Column::Kind.starts_with(prefix))
+            .all(&txn)
+            .await
+            .store()?;
+        let key = record_key(&record.envelope);
+        let known = head
+            .iter()
+            .chain(&before)
+            .any(|row| row.issued_at >= issued_at && record_key(&row.envelope) == key);
+        if known {
+            return Ok(false);
+        }
+        // Records of two keys can bear one time: the second takes a number after it.
+        let taken: Vec<&str> = before.iter().map(|row| row.kind.as_str()).collect();
+        let earlier_name = |at: i64| {
+            let base = format!("{prefix}{at}");
+            let mut name = base.clone();
+            let mut n = 0;
+            while taken.contains(&name.as_str()) {
+                n += 1;
+                name = format!("{base}.{n}");
+            }
+            name
+        };
+        let newest = head
+            .as_ref()
+            .map_or(issued_at, |row| row.issued_at.max(issued_at));
+        match head {
+            // Older than the newest, and of another key: kept beside it.
+            Some(row) if row.issued_at >= issued_at => {
+                key_records::Entity::insert(key_records::ActiveModel {
+                    server: Set(server),
+                    kind: Set(earlier_name(issued_at)),
+                    issued_at: Set(issued_at),
+                    envelope: Set(record.envelope.clone()),
+                })
+                .exec(&txn)
+                .await
+                .store()?;
+            }
             Some(row) => {
                 // The one it replaces is kept beside it, under its time.
                 key_records::Entity::insert(key_records::ActiveModel {
                     server: Set(server),
-                    kind: Set(format!("{}{}", earlier_prefix(&record.kind), row.issued_at)),
+                    kind: Set(earlier_name(row.issued_at)),
                     issued_at: Set(row.issued_at),
                     envelope: Set(row.envelope),
                 })
@@ -112,15 +153,18 @@ impl KeyStore for SqlStore {
         }
         let earlier = key_records::Entity::find()
             .filter(key_records::Column::Server.eq(server))
-            .filter(key_records::Column::Kind.starts_with(earlier_prefix(&record.kind)))
+            .filter(key_records::Column::Kind.starts_with(prefix))
             .order_by_desc(key_records::Column::IssuedAt)
             .all(&txn)
             .await
             .store()?;
+        let newest = from_i64(newest, "key record time")?;
         for (newer, row) in earlier.into_iter().enumerate() {
             let at = from_i64(row.issued_at, "key record time")?;
+            // A revocation has no age: a revoked key stays revoked.
+            let stale = record.kind == "rotation" && !still_kept(at, newest);
             // The newest is one of those counted.
-            if newer + 1 >= MAX_KEPT_RECORDS || !still_kept(at, record.issued_at) {
+            if newer + 1 >= MAX_KEPT_RECORDS || stale {
                 key_records::Entity::delete_by_id((server, row.kind))
                     .exec(&txn)
                     .await

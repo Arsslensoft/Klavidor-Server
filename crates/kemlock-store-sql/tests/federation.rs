@@ -1424,6 +1424,39 @@ async fn the_rotations_before_the_newest_are_kept_to_pass_on() {
 }
 
 #[tokio::test]
+async fn an_older_record_of_another_key_is_kept_beside_the_newest() {
+    use kemlock_federation::identity::LocalIdentity;
+    use kemlock_federation::keyrecs::{KeyStore, StoredKeyRecord, revocation_record};
+    use kemlock_federation::suite::Suite;
+    use kemlock_federation::testing::identity;
+    let store = memory().await;
+    let server = ServerId::random();
+    let now = 1_800_000_000;
+    let keys = [1, 2, 3].map(|seed| identity(seed, now, &Suite::IMPLEMENTED));
+    let record = |key: &LocalIdentity, issued_at: u64| {
+        let (_, revocation) = revocation_record(key, issued_at).expect("a record");
+        StoredKeyRecord {
+            server,
+            kind: "revocation".to_owned(),
+            issued_at,
+            envelope: revocation.encode(),
+        }
+    };
+    let newest = record(&keys[0], now + 200);
+    // Two more keys, both dated before it and at one time.
+    let others = [record(&keys[1], now + 100), record(&keys[2], now + 100)];
+    for one in [&newest, &others[0], &others[1]] {
+        assert_eq!(store.put_key_record(one).await, Ok(true));
+    }
+    assert_eq!(store.put_key_record(&others[1]).await, Ok(false));
+    let kept = store.key_records().await.expect("records");
+    assert_eq!(kept.len(), 3);
+    for one in [&newest, &others[0], &others[1]] {
+        assert!(kept.contains(one));
+    }
+}
+
+#[tokio::test]
 async fn waiting_versions_are_counted_by_what_the_vector_leaves_out() {
     let store = memory().await;
     let owner = user_owner();

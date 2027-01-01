@@ -25,6 +25,7 @@ use crate::error::{FedError, Result};
 use crate::extra::Leases;
 use crate::health::{HealthConfig, HealthStatus, PeerHealth, random_bits};
 use crate::home::{Policy, VaultFederation};
+use crate::keyrecs::fingerprint_of;
 use crate::message::OfferState;
 use crate::ports::{Peer, PeerState};
 use crate::replicate::{Channel, Counts, FedStore, NOT_IN_SET, Replica};
@@ -265,10 +266,11 @@ struct RunnerState {
     announced: HashSet<(ServerId, Owner, u64)>,
     /// Peers that nudged us since the last run.
     dirty: HashSet<ServerId>,
-    /// Key records already delivered: (peer, the server the record is about, kind, issued at).
-    told_keys: HashSet<(ServerId, ServerId, String, u64)>,
+    /// Key records already delivered: (peer, the server the record is about, kind, the record's
+    /// SHA-256).
+    told_keys: HashSet<(ServerId, ServerId, String, String)>,
     /// Key records a peer turned down, and when each may be offered to it again.
-    refused_keys: HashMap<(ServerId, ServerId, String, u64), u64>,
+    refused_keys: HashMap<(ServerId, ServerId, String, String), u64>,
     /// The peers that answered a key record with neither a yes nor a no, and when to ask again.
     key_waits: HashMap<ServerId, KeyWait>,
     /// What the probes and visits found of each peer.
@@ -928,11 +930,12 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
             if record.server == peer.id {
                 continue;
             }
+            // By its bytes: two keys of a server can have signed records of one time.
             let told = (
                 peer.id,
                 record.server,
                 record.kind.clone(),
-                record.issued_at,
+                fingerprint_of(&record.envelope),
             );
             {
                 let state = self.state();

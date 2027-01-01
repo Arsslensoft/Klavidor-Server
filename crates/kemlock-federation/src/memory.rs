@@ -1754,18 +1754,26 @@ impl KeyStore for MemoryStore {
     async fn put_key_record(&self, record: &StoredKeyRecord) -> Result<bool, StoreError> {
         let mut extras = self.extras();
         let same = |r: &StoredKeyRecord| r.server == record.server && r.kind == record.kind;
-        if extras
-            .key_records
-            .iter()
-            .any(|r| same(r) && r.issued_at >= record.issued_at)
-        {
+        let key = keyrecs::record_key(&record.envelope);
+        if extras.key_records.iter().any(|r| {
+            same(r) && r.issued_at >= record.issued_at && keyrecs::record_key(&r.envelope) == key
+        }) {
             return Ok(false);
         }
-        extras
-            .key_records
-            .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, record.issued_at));
         extras.key_records.push(record.clone());
+        if record.kind == "rotation" {
+            let newest = extras
+                .key_records
+                .iter()
+                .filter(|r| same(r))
+                .map(|r| r.issued_at)
+                .fold(record.issued_at, u64::max);
+            extras
+                .key_records
+                .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, newest));
+        }
         // Oldest first, so the ones over the count are the oldest.
+        extras.key_records.sort_by_key(|r| r.issued_at);
         let mut over = extras
             .key_records
             .iter()
