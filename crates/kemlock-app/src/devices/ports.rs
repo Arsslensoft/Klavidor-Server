@@ -49,7 +49,9 @@ pub trait ApprovalRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<AuthRequest>, StoreError>> + Send;
 
     /// A compare-and-set: writes the request's state, sealed key and answer time only when the
-    /// stored state is `from`, and says whether it did. Of two racing answers, one wins.
+    /// stored state is `from`, and says whether it did. Of two racing answers, one wins. An
+    /// approval is written only while the account still has its `approver_stamp`, checked under
+    /// the account's lock.
     fn save_request(
         &self,
         request: &AuthRequest,

@@ -1119,7 +1119,38 @@ async fn other_keys_at_one_version_are_noted_once(store: &SqlStore) {
     assert_eq!(notes.events.len(), 1);
 }
 
+/// What an account's new home says is applied over the account as it is once the lock is held,
+/// not as it was read before: a write that lands between the two stays.
+async fn a_followed_home_keeps_a_write_it_did_not_see(store: &SqlStore) {
+    let sam = user(&unique_email("followed-home"));
+    UserRepo::insert(store, &sam).await.expect("the account");
+    let (home, me) = (ServerId::random(), ServerInfo::server_id(store));
+    let vault = Owner::User(sam.id);
+    let mut handed = VaultFederation::federated(vault, home, vec![me]);
+    handed.epoch = 2;
+    handed.home_history = vec![(1, me)];
+    store.put_vault(&handed).await.expect("handed over");
+    let mut record = copy_of(sam.id, sam.email.as_str());
+    record.wrapped_root_key = vec![9; 100];
+    record.updated_at = sam.updated_at.unix_timestamp() + 3600;
+
+    let stamp = uuid::Uuid::new_v4();
+    let hold = kemlock_store_sql::AccountHold::take(store, sam.id, sam.key_version)
+        .await
+        .expect("the lock");
+    hold.restamp(sam.id, stamp).await.expect("a new stamp");
+    let (applied, ()) = tokio::join!(store.apply_member_account(vault, home, &record), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        hold.commit().await.expect("commits");
+    });
+    assert_eq!(applied, Ok(MemberApply::Applied));
+    let kept = found(store, sam.id).await.expect("the account");
+    assert_eq!(kept.security_stamp, stamp);
+    assert_eq!(kept.wrapped_root_key, record.wrapped_root_key);
+}
+
 async fn run_all(store: &SqlStore) {
+    a_followed_home_keeps_a_write_it_did_not_see(store).await;
     other_keys_at_one_version_are_noted_once(store).await;
     a_copy_made_through_a_space_holds_no_address(store).await;
     a_space_copy_set_aside_is_still_followed(store).await;

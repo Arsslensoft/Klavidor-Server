@@ -201,6 +201,40 @@ async fn a_box_for_another_key_version_is_a_409_and_stores_nothing() {
 }
 
 #[tokio::test]
+async fn a_box_without_a_key_version_is_refused_when_the_keys_are_replaced_inside_it() {
+    let s = scene().await;
+    let id = s.invite("view", 7).await;
+    let accepted = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/accept"),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+    let grantor = s.app.store.user_by_email(GRANTOR).expect("the grantor").id;
+    let store = s.app.store.clone();
+    s.app.store.before_wrap_check(move || {
+        let mut user = store.user(grantor).expect("the grantor");
+        user.key_version += 1;
+        store.put_user(user);
+    });
+
+    let refused = s
+        .sam(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/confirm"),
+            Some(json!({"sealedKey": sealed_box()})),
+        )
+        .await;
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
+    assert_eq!(refused.problem(), "key-version-stale");
+    let list = s.sam("GET", "/kem/v1/emergency", None).await.json();
+    assert_eq!(list["trustedContacts"][0]["grant"]["state"], "accepted");
+}
+
+#[tokio::test]
 async fn the_whole_path_from_invitation_to_the_sealed_key() {
     let mut s = scene().await;
 

@@ -64,7 +64,8 @@ pub(crate) struct EmergencyConfirmRequest {
     /// The root key sealed to the contact's `kx1` key, base64url.
     pub(crate) sealed_key: String,
     /// The key version of the root key in the box. A box for a version that is no longer the
-    /// account's is refused with `409 key-version-stale`; absent (an old client) is accepted.
+    /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
+    /// version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
 }
 
@@ -363,7 +364,8 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
                 &authed.actor,
                 id,
                 decode("sealedKey", &request.sealed_key)?,
-                request.key_version,
+                // A client that doesn't say made the box for the keys its session saw.
+                request.key_version.or(Some(authed.key_version)),
             )
             .await?;
         // A confirmed contact can come to open the vault, so the grantor is told by mail.

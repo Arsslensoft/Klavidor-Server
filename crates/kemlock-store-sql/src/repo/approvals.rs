@@ -2,7 +2,7 @@
 
 use crate::convert::utc;
 use crate::error::StoreResult;
-use crate::owner_lock::begin_locked;
+use crate::owner_lock::{begin_locked, lock_account_row};
 use crate::store::SqlStore;
 use crate::tables::auth_requests::{self, state_str};
 use kemlock_app::devices::{ApprovalRepo, RecentRequest};
@@ -10,7 +10,9 @@ use kemlock_app::ports::StoreError;
 use kemlock_domain::UserId;
 use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest};
 use sea_orm::ActiveValue::{NotSet, Set};
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+};
 use time::OffsetDateTime;
 
 impl ApprovalRepo for SqlStore {
@@ -101,8 +103,17 @@ impl ApprovalRepo for SqlStore {
             created_at: NotSet,
             expires_at: NotSet,
         };
-        // An approval holds the root key sealed to the new device: written under the lock.
-        let txn = begin_locked(self, request.user).await?;
+        // An approval holds the root key sealed to the new device: written under the lock, and
+        // only while the account has the stamp of the session that approved. A refusal drops the
+        // transaction, which rolls it back.
+        let txn = self.writer().begin().await.store()?;
+        let account = lock_account_row(&txn, request.user).await?;
+        if request.state == ApprovalState::Approved
+            && let Some(stamp) = request.approver_stamp
+            && account.map(|row| row.security_stamp) != Some(stamp)
+        {
+            return Ok(false);
+        }
         let result = auth_requests::Entity::update_many()
             .set(answer)
             .filter(auth_requests::Column::Id.eq(request.id.0))

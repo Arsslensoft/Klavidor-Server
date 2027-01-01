@@ -31,7 +31,14 @@ impl<U: UserRepo, P: PasskeyRepo, K: RecoveryKitRepo, E: Platform> RemovePasswor
     /// again; asked on its own before a one-time proof is spent on a removal that can't happen.
     pub async fn check(&self, user: UserId) -> Result<User, ProfileError> {
         let before = account(&self.users, user).await?;
-        if !has_password(&before) {
+        self.allow(&before).await?;
+        Ok(before)
+    }
+
+    /// Whether the password of the account, as `before` read it, can be removed.
+    async fn allow(&self, before: &User) -> Result<(), ProfileError> {
+        let user = before.id;
+        if !has_password(before) {
             return Err(ProfileError::NoPassword);
         }
 
@@ -54,12 +61,18 @@ impl<U: UserRepo, P: PasskeyRepo, K: RecoveryKitRepo, E: Platform> RemovePasswor
         if prf_count < 2 || !has_current_kit {
             return Err(ProfileError::PasswordlessNotReady);
         }
-        Ok(before)
+        Ok(())
     }
 
     pub async fn execute(&self, user: UserId) -> Result<User, ProfileError> {
-        let before = self.check(user).await?;
+        let before = account(&self.users, user).await?;
+        self.execute_of(before).await
+    }
 
+    /// [`RemovePassword::execute`] for the account as it was read before the password was proven:
+    /// a password or keys replaced since are not removed.
+    pub async fn execute_of(&self, before: User) -> Result<User, ProfileError> {
+        self.allow(&before).await?;
         let now = self.env.now();
         let after = User {
             opaque_record: None,
@@ -171,6 +184,20 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         jkt: &str,
     ) -> Result<RekeyedEpoch, ProfileError> {
         let before = account(&self.users, user).await?;
+        self.finish_of(before, upload, wrapped_root_key, ticket, jkt)
+            .await
+    }
+
+    /// [`RekeyOpaqueEpoch::finish`] for the account as it was read before the password was
+    /// proven. It is not read again: a write that lands in between refuses this one.
+    pub async fn finish_of(
+        &self,
+        before: User,
+        upload: Vec<u8>,
+        wrapped_root_key: Vec<u8>,
+        ticket: &[u8],
+        jkt: &str,
+    ) -> Result<RekeyedEpoch, ProfileError> {
         let mut resilience = self.refuse_unless_stale(&before).await?;
         if wrapped_root_key.len() != WRAPPED_ROOT_KEY_LEN {
             return Err(AppError::Invalid("the wrapped root key is malformed").into());

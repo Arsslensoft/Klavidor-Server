@@ -21,13 +21,16 @@ use axum::Router;
 use axum::http::StatusCode;
 use common::fakes::profile::FakeProfile;
 use common::{
-    App, Client, PASSWORD, Reply, Req, Session, b64, register_and_sign_in, test_device, unb64,
+    App, Client, PASSWORD, Reply, Req, Session, b64, register_and_sign_in, test_device, totp_now,
+    unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{profile_router, resilience_router};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::passkeys::PasskeyRepo;
-use kemlock_app::ports::{Clock, PasswordAuth, StoreError};
+use kemlock_app::ports::{
+    Clock, PasswordAuth, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo,
+};
 use kemlock_app::profile::ProfileRepo;
 use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::register::WRAPPED_ROOT_KEY_LEN;
@@ -45,6 +48,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 fn next_peer() -> SocketAddr {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -75,6 +79,13 @@ impl ProfileRepo for ResilienceRepos {
     }
     async fn put_email_change(&self, change: &EmailChange) -> Result<(), StoreError> {
         self.profile.put_email_change(change).await
+    }
+    async fn put_email_change_for(
+        &self,
+        before: &User,
+        change: &EmailChange,
+    ) -> Result<bool, StoreError> {
+        self.profile.put_email_change_for(before, change).await
     }
     async fn email_change_of(&self, user: UserId) -> Result<Option<EmailChange>, StoreError> {
         self.profile.email_change_of(user).await
@@ -1804,4 +1815,246 @@ async fn opaque2_sk2_sig2_registration_login_upgrade_downgrade_and_epoch_rotatio
         .await;
     assert_eq!(rk_fin.status, StatusCode::OK);
     assert_eq!(rk_fin.json()["epoch"], 2);
+}
+
+// Writes that bring a password record or a wrap, with the account replaced inside them.
+
+/// Turns the authenticator app on or off for the account of `email`.
+async fn set_totp(rig: &Rig, email: &str, enabled: bool) {
+    const TOTP_SECRET: &[u8] = b"12345678901234567890";
+    let user = rig.app.store.user_by_email(email).expect("the account").id;
+    rig.app
+        .store
+        .put(&TwoFactor {
+            user,
+            method: TwoFactorMethod::Totp,
+            sealed_secret: rig
+                .app
+                .crypto
+                .seal(kemlock_app::sealed::PURPOSE_TOTP, TOTP_SECRET),
+            enabled,
+            created_at: rig.app.clock.now(),
+        })
+        .await
+        .expect("the second step is stored");
+}
+
+/// Expects `reply` to refuse a write that the account changed under.
+fn assert_account_changed(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.json());
+    assert_eq!(reply.problem(), "account-changed");
+}
+
+/// Turns the authenticator app on for `email`, and writes what a key replacement writes right after
+/// its next code is taken. Returns the code, and the row as that write left it once it ran.
+async fn replace_keys_after_the_code(rig: &Rig, email: &str) -> (String, Arc<Mutex<Option<User>>>) {
+    set_totp(rig, email, true).await;
+    let written = Arc::new(Mutex::new(None));
+    let (store, seen) = (rig.app.store.clone(), written.clone());
+    let id = store.user_by_email(email).expect("the account").id;
+    rig.app.store.after_totp_step(move || {
+        let mut user = store.user(id).expect("the account");
+        user.wrapped_root_key = vec![0x64; WRAPPED_ROOT_KEY_LEN];
+        user.key_version += 1;
+        user.security_stamp = Uuid::new_v4();
+        user.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("the lock") = Some(user.clone());
+        store.put_user(user);
+    });
+    let code = totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    (code, written)
+}
+
+fn assert_refused_and_untouched(
+    rig: &Rig,
+    email: &str,
+    reply: &Reply,
+    written: &Mutex<Option<User>>,
+) {
+    assert_account_changed(reply);
+    let written = written.lock().expect("the lock").clone();
+    assert!(written.is_some(), "the write ran");
+    assert_eq!(rig.app.store.user_by_email(email), written);
+}
+
+/// A registration of `PASSWORD` over `credentials/start`, for `address` when the address changes.
+async fn new_record(
+    rig: &Rig,
+    client: &Client,
+    session: &Session,
+    address: Option<&str>,
+) -> (Value, Vec<u8>) {
+    let (state, request) =
+        kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("registration start");
+    let mut body = json!({"request": b64(&request)});
+    if let Some(address) = address {
+        body["email"] = json!(address);
+    }
+    let started = rig
+        .authed(
+            client,
+            session,
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(body),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let (upload, _) = kemlock_crypto::opaque::client_registration_finish(
+        state,
+        &PASSWORD,
+        &unb64(started["response"].as_str().expect("response")),
+    )
+    .expect("registration finish");
+    (started, upload)
+}
+
+#[tokio::test]
+async fn a_password_change_is_refused_when_the_keys_are_replaced_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "change-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let (started, upload) = new_record(&rig, &client, &session, None).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/password",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "kdf": default_kdf_json(&[0x46; 16]),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+}
+
+#[tokio::test]
+async fn a_key_renewal_is_refused_when_the_keys_are_replaced_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "renewal-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    assert_eq!(rig.app.crypto.password.rotate_epoch(), 2);
+    let (started, upload) = start_rekey_on(&rig, &client, &session).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "PUT",
+            "/kem/v1/account/opaque-epoch/finish",
+            Some(json!({
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+}
+
+#[tokio::test]
+async fn an_address_change_is_not_kept_when_the_keys_are_replaced_inside_it() {
+    let rig = rig_over(App::mailing(true, Arc::new(Mailbox::default())));
+    let client = rig.client();
+    let email = "address-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let address = "address-inside-new@example.org";
+    let (started, upload) = new_record(&rig, &client, &session, Some(address)).await;
+    let (code, written) = replace_keys_after_the_code(&rig, email).await;
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "POST",
+            "/kem/v1/account/email",
+            Some(json!({
+                "email": address,
+                "loginState": login_state,
+                "finalization": finalization,
+                "upload": b64(&upload),
+                "kdf": default_kdf_json(&[0x46; 16]),
+                "wrappedRootKey": b64(&[0x66; WRAPPED_ROOT_KEY_LEN]),
+                "ticket": started["ticket"],
+                "proof": code,
+            })),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
+    let user = rig.app.store.user_by_email(email).expect("the account").id;
+    assert_eq!(rig.repos.profile.email_change_of(user).await, Ok(None));
+}
+
+#[tokio::test]
+async fn a_password_removal_is_refused_when_the_password_is_changed_inside_it() {
+    let rig = rig();
+    let client = rig.client();
+    let email = "removal-inside@example.org";
+    let session = register_and_sign_in(&client, email).await;
+    let user_id = UserId(session.user_id.parse().expect("a user id"));
+    for (name, cred) in [("Key A", b"cred-a"), ("Key B", b"cred-b")] {
+        rig.repos.passkeys.insert_for_test(user_id, name, cred);
+    }
+    for passkey in rig.repos.passkeys.of(user_id) {
+        let wrap = PrfWrap {
+            wrapped_key: vec![0x55; WRAPPED_ROOT_KEY_LEN],
+            key_version: 1,
+            version: 2,
+        };
+        rig.repos
+            .passkeys
+            .set_passkey_wrap(user_id, passkey.id, Some(&wrap))
+            .await
+            .expect("the wrap");
+    }
+    let kit = RecoveryKit {
+        kit_id: "ABCD2345".to_owned(),
+        wrapped_key: vec![0x66; 92],
+        key_version: 1,
+        created_at: rig.app.clock.now(),
+    };
+    rig.repos
+        .insert_recovery_kit(user_id, &kit)
+        .await
+        .expect("the kit");
+
+    set_totp(&rig, email, true).await;
+    let written = Arc::new(Mutex::new(None));
+    let (store, seen) = (rig.app.store.clone(), written.clone());
+    rig.app.store.after_totp_step(move || {
+        let mut user = store.user(user_id).expect("the account");
+        user.opaque_record = Some(vec![0x63; 192]);
+        user.security_stamp = Uuid::new_v4();
+        user.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("the lock") = Some(user.clone());
+        store.put_user(user);
+    });
+    let code = totp_now(&rig.app, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    let (login_state, finalization) = rig.reauth(&client, email, &PASSWORD).await;
+    let reply = rig
+        .authed(
+            &client,
+            &session,
+            "DELETE",
+            "/kem/v1/account/password",
+            Some(json!({"loginState": login_state, "finalization": finalization, "proof": code})),
+        )
+        .await;
+    assert_refused_and_untouched(&rig, email, &reply, &written);
 }

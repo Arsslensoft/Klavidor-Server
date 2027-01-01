@@ -67,6 +67,7 @@ impl Scene {
             .execute(
                 &self.open,
                 self.world.env.now(),
+                self.world.store.stamp_of(self.open.user),
                 requested.id,
                 Answer::Approve {
                     sealed_key: vec![0x5b; SEALED_BOX_OVERHEAD + 64],
@@ -190,7 +191,13 @@ async fn no_challenge_before_approval_or_after_a_denial() {
     );
 
     answer_approval(&s.world)
-        .execute(&s.open, s.world.env.now(), pending.id, Answer::Deny)
+        .execute(
+            &s.open,
+            s.world.env.now(),
+            s.world.store.stamp_of(s.open.user),
+            pending.id,
+            Answer::Deny,
+        )
         .await
         .expect("denies");
     assert_eq!(

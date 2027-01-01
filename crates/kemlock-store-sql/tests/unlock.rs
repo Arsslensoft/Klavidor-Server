@@ -18,6 +18,7 @@ use kemlock_domain::{DeviceId, DeviceKind, Email, UserId};
 use kemlock_store_sql::SqlStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 const T0: OffsetDateTime = datetime!(2026-11-22 10:00:00 UTC);
 
@@ -538,7 +539,47 @@ async fn emergency(store: &SqlStore) {
         .expect("removing again is fine");
 }
 
+/// An approval waits for a change of the account's stamp that is under way, then finds the stamp
+/// of the session that approved gone.
+async fn an_approval_racing_a_new_stamp(store: &SqlStore) {
+    let owner = account(store, "approval-race").await;
+    let held = UserRepo::by_id(store, owner)
+        .await
+        .expect("read")
+        .expect("the account");
+    let mut approved = request(owner, T0);
+    ApprovalRepo::insert_request(store, &approved)
+        .await
+        .expect("insert");
+    approved
+        .approve(vec![1, 2, 3], T0, T0 + Duration::minutes(1))
+        .expect("pending");
+    approved.approver_stamp = Some(held.security_stamp);
+
+    let hold = kemlock_store_sql::AccountHold::take(store, owner, held.key_version)
+        .await
+        .expect("the lock");
+    hold.restamp(owner, Uuid::new_v4())
+        .await
+        .expect("a new stamp");
+    let (saved, ()) = tokio::join!(
+        ApprovalRepo::save_request(store, &approved, ApprovalState::Pending),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            hold.commit().await.expect("commits");
+        }
+    );
+    assert!(!saved.expect("save"), "the session has ended");
+    let stored = ApprovalRepo::request(store, approved.id)
+        .await
+        .expect("read")
+        .expect("the request");
+    assert_eq!(stored.state, ApprovalState::Pending);
+    assert_eq!(stored.sealed_key, None);
+}
+
 async fn run_all(store: &SqlStore) {
+    an_approval_racing_a_new_stamp(store).await;
     approvals(store).await;
     key_copies(store).await;
     emergency(store).await;

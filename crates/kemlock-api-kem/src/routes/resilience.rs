@@ -115,7 +115,7 @@ where
             if let Some(proof) = &proof {
                 require_proof_via_api(&api, &authed, user, proof, true).await?;
             }
-            let updated = remove.execute(user).await?;
+            let updated = remove.execute_of(account).await?;
             let tokens = other_devices(&api)
                 .renew(&authed.actor, &updated, &authed.jkt)
                 .await
@@ -216,7 +216,7 @@ where
                 require_proof_via_api(&api, &authed, user, proof, true).await?;
             }
             let rekeyed = rekey
-                .finish(user, upload, wrapped_root_key, &ticket, &authed.jkt)
+                .finish_of(account, upload, wrapped_root_key, &ticket, &authed.jkt)
                 .await?;
             // The write ended every session of the account, this device's too: it gets new tokens,
             // or signs in again with the password.

@@ -47,6 +47,16 @@ impl<U: UserRepo, D: DeviceRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
     Authenticate<U, D, F, K, C>
 {
     pub async fn execute(&self, token: &str, jkt: &str) -> Result<Actor, AppError> {
+        Ok(self.execute_with_key_version(token, jkt).await?.0)
+    }
+
+    /// [`execute`](Self::execute), with the account's key version as read together with the
+    /// stamp the token was checked against.
+    pub async fn execute_with_key_version(
+        &self,
+        token: &str,
+        jkt: &str,
+    ) -> Result<(Actor, u32), AppError> {
         let claims = self
             .signer
             .verify(token, self.clock.now())
@@ -85,12 +95,13 @@ impl<U: UserRepo, D: DeviceRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
                     })
             })
             .ok_or(AppError::SessionEnded("signed-out"))?;
-        Ok(Actor {
+        let actor = Actor {
             user: claims.user,
             device: claims.device,
             // The account's role now, not the role it had when the token was issued, and only
             // with a confirmed two-step method.
             admin: is_effective_admin(&user, &self.two_factor).await?,
-        })
+        };
+        Ok((actor, user.key_version))
     }
 }

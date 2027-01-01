@@ -292,7 +292,19 @@ async fn a_send_sealed_for_another_key_version_is_a_409_with_the_current_one() {
     assert_eq!(stale.problem(), "key-version-stale");
     assert_eq!(stale.json()["currentKeyVersion"], 2);
     assert_eq!(edit(Some(2)).await.status, StatusCode::OK);
-    // An old client sends none, and is accepted.
+    // An old client sends none, so its edit is held to the version its session was authenticated
+    // at (1 here): one that a rotation overtakes is refused.
+    let overtaken = edit(None).await;
+    assert_eq!(
+        overtaken.status,
+        StatusCode::CONFLICT,
+        "{:?}",
+        overtaken.json()
+    );
+    assert_eq!(overtaken.problem(), "key-version-stale");
+    assert_eq!(overtaken.json()["currentKeyVersion"], 2);
+    // With no rotation in between, it is accepted.
+    rig.sends.set_account_key_version(1);
     assert_eq!(edit(None).await.status, StatusCode::OK);
 }
 

@@ -1018,8 +1018,11 @@ where
                 crate::limits::check_resealed(&api.store, &api.live, Owner::User(user), &staged)
                     .await?;
             }
+            // The account as it is when the password is checked: the install writes only while the
+            // row is still this one.
+            let before = rotation.check(user, &request).await?;
             spend(&api, &authed, gated).await?;
-            let after = rotation.install(&authed.actor, request).await?;
+            let after = rotation.install(&authed.actor, before, request).await?;
             // Immediately close any open Agent Access runner WebSockets for this account.
             api.hub.revoke_user_runners(user);
             // The keys are rotated: nothing from here on can say they were not. The new security

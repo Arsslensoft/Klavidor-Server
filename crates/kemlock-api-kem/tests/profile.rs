@@ -1482,8 +1482,10 @@ async fn only_an_account_taken_over_without_a_password_takes_a_first_one() {
 }
 
 /// An account that began here and came back without its password; the flag says whether the
-/// calling device registered here.
-struct Returned(AtomicBool);
+/// calling device registered here. The closure, when set, runs once as that is asked: between a
+/// request's read of the account and its write.
+#[derive(Default)]
+struct Returned(AtomicBool, Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl FederationView for Returned {
     fn vault_servers(&self, _vault: Owner) -> BoxFut<'_, Result<Option<VaultServers>, StoreError>> {
@@ -1517,16 +1519,21 @@ impl FederationView for Returned {
         _device: DeviceId,
         _jkt: &'a str,
     ) -> BoxFut<'a, Result<bool, StoreError>> {
+        let then = self.1.lock().expect("the lock").take();
+        if let Some(then) = then {
+            then();
+        }
         Box::pin(async move { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 
-#[tokio::test]
-async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys() {
+/// An account that signed up with a signing key of its own and is now without a password, on a
+/// server that became its home; its device has not registered here yet.
+async fn returned_without_password() -> (Rig, Person, sig1::SigningKey, Arc<Returned>) {
     let mailbox = Mailbox::default();
     let app = App::mailing(true, Arc::new(mailbox.clone()));
     let repo = FakeProfile::over(&app.store);
-    let returned = Arc::new(Returned(AtomicBool::new(false)));
+    let returned = Arc::new(Returned::default());
     let view: SharedView = returned.clone();
     let router = app
         .router
@@ -1564,6 +1571,12 @@ async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys()
     UserRepo::update(&rig.app.store, &account)
         .await
         .expect("the password is gone");
+    (rig, sam, key, returned)
+}
+
+#[tokio::test]
+async fn an_account_with_nothing_to_prove_takes_a_first_password_with_its_keys() {
+    let (rig, sam, key, returned) = returned_without_password().await;
 
     let (state, request) =
         kemlock_crypto::opaque::client_registration_start(&NEW_PASSWORD).expect("start");
@@ -1834,4 +1847,70 @@ async fn an_account_made_and_a_password_changed_leave_no_start_counted() {
         .await
         .expect("the counts are read");
     assert!(counted.is_empty(), "{counted:?}");
+}
+
+#[tokio::test]
+async fn a_first_password_is_refused_when_the_account_changes_inside_it() {
+    let (rig, sam, key, returned) = returned_without_password().await;
+    returned.0.store(true, Ordering::SeqCst);
+    let (state, request) =
+        kemlock_crypto::opaque::client_registration_start(&NEW_PASSWORD).expect("start");
+    let started = sam
+        .call(
+            "POST",
+            "/kem/v1/account/password/first/start",
+            Some(json!({"request": b64(&request)})),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let response = unb64(started.json()["response"].as_str().expect("response"));
+    let (upload, _) =
+        kemlock_crypto::opaque::client_registration_finish(state, &NEW_PASSWORD, &response)
+            .expect("client registration finish");
+    let ticket = unb64(started.json()["ticket"].as_str().expect("a ticket"));
+    let wrapped = [2u8; WRAPPED_ROOT_KEY_LEN];
+    let message = first_password::message(&FirstPassword {
+        ticket: &ticket,
+        upload: &upload,
+        wrapped_root_key: &wrapped,
+        salt: &[8; 16],
+        memory_kib: 65536,
+        iterations: 3,
+        parallelism: 4,
+        secret_key_version: 0,
+        auth_protocol_version: 1,
+    });
+    let signature = key
+        .sign_sig(sig1::context::FIRST_PASSWORD, &message)
+        .expect("signs");
+
+    // Another write lands after the account was read and before the password is stored.
+    let written = Arc::new(Mutex::new(None));
+    let (store, seen, id) = (rig.app.store.clone(), written.clone(), sam.id);
+    *returned.1.lock().expect("the lock") = Some(Box::new(move || {
+        let mut account = store.user(id).expect("the account");
+        account.wrapped_root_key = vec![0x64; WRAPPED_ROOT_KEY_LEN];
+        account.security_stamp = uuid::Uuid::new_v4();
+        account.updated_at += time::Duration::seconds(1);
+        *seen.lock().expect("the lock") = Some(account.clone());
+        store.put_user(account);
+    }));
+    let refused = sam
+        .call(
+            "POST",
+            "/kem/v1/account/password/first",
+            Some(json!({
+                "upload": b64(&upload),
+                "kdf": kdf(),
+                "wrappedRootKey": b64(&wrapped),
+                "ticket": b64(&ticket),
+                "keyProof": b64(&signature),
+            })),
+        )
+        .await;
+
+    assert_eq!(refused.problem(), "account-changed", "{:?}", refused.json());
+    let written = written.lock().expect("the lock").clone();
+    assert!(written.is_some(), "the write ran");
+    assert_eq!(rig.app.store.user(sam.id), written);
 }
