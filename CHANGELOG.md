@@ -10,6 +10,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Added
 
 - An owner can delete a space from its page in the web vault, after typing its name and proving who they
@@ -1218,7 +1220,8 @@ The first release.
   - Contributing guide, DCO, code of conduct, governance, maintainers, support page, issue forms,
     a pull request template and code owners.
 
-[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Arsslensoft/Klavidor-Server/compare/v0.5.2...v0.6.0
