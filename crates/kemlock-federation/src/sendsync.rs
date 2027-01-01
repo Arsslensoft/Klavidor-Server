@@ -55,6 +55,9 @@ pub const MAX_SEND_ENTRIES: u32 = 50;
 pub const MAX_REPLICATED_SENDS: usize = 2_000;
 /// The Sends read from the store at a time for a response.
 const SEND_READ_STEP: u32 = 8;
+/// After this many new Sends refused for room in one visit, the rest are left out without asking
+/// again: each ask is a sum over several tables.
+const ROOM_REFUSALS: usize = 3;
 /// A response stops growing past this many bytes of Sends, so a frame stays far below its cap.
 const PAGE_BYTES: usize = 1_500_000;
 /// The longest sealed part (name and notes, payload) of a Send a replica reads. Of those it reads,
@@ -648,6 +651,7 @@ impl<S: FedStore> Replica<S> {
         let mut after = [0u8; 16];
         // Whether the peer's list was read to its end: only then is `seen` all of it.
         let mut listed = false;
+        let mut room_refusals = 0usize;
         for _ in 0..MAX_PAGES_PER_VISIT {
             let response = channel
                 .call(&Request::Sends {
@@ -713,8 +717,16 @@ impl<S: FedStore> Replica<S> {
                 }
                 // Whether its file could be had has no bearing on deleting what the peer dropped:
                 // `seen` is the peer's whole list.
-                self.take_send(channel, peer, entry, held.as_ref(), until, &mut report)
-                    .await?;
+                self.take_send(
+                    channel,
+                    peer,
+                    entry,
+                    held.as_ref(),
+                    until,
+                    &mut report,
+                    &mut room_refusals,
+                )
+                .await?;
             }
             if !more {
                 listed = true;
@@ -760,6 +772,7 @@ impl<S: FedStore> Replica<S> {
         held: Option<&SendRecord>,
         until: Instant,
         report: &mut SendReport,
+        room_refusals: &mut usize,
     ) -> Result<bool> {
         if !within_bounds(entry) {
             tracing::info!(%peer, send = %entry.id, "a Send is longer than this server takes");
@@ -783,10 +796,18 @@ impl<S: FedStore> Replica<S> {
                 report.deferred += 1;
                 return Ok(false);
             }
-            if entry.file.is_some_and(|f| f.size > self.largest_file())
-                || !self.send_takes(owner, cost).await
-            {
+            if *room_refusals >= ROOM_REFUSALS {
+                report.skipped += 1;
+                return Ok(false);
+            }
+            if entry.file.is_some_and(|f| f.size > self.largest_file()) {
                 tracing::info!(%peer, send = %entry.id, "no room for a Send");
+                report.skipped += 1;
+                return Ok(false);
+            }
+            if !self.send_takes(owner, cost).await {
+                tracing::info!(%peer, send = %entry.id, "no room for a Send");
+                *room_refusals += 1;
                 report.skipped += 1;
                 return Ok(false);
             }
@@ -1255,6 +1276,25 @@ mod tests {
         assert_eq!(t.sync().await.expect("sync").updated, 1);
         let held = t.b.store.send(note.id).expect("held");
         assert_eq!((held.payload, held.disabled), (kept, true));
+    }
+
+    #[tokio::test]
+    async fn after_a_few_refusals_for_room_the_other_new_sends_are_left_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut t = pair().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        t.b = t.b.with_send_room(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { false })
+        });
+        for _ in 0..10 {
+            t.a.store.put_send(t.send(None));
+        }
+        let report = t.sync().await.expect("sync");
+        assert_eq!(report.rows, 0);
+        assert_eq!(report.skipped, 10);
+        assert_eq!(asked.load(Ordering::SeqCst), ROOM_REFUSALS);
     }
 
     #[tokio::test]
