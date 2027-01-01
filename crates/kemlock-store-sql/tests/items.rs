@@ -6,9 +6,11 @@
 
 mod common;
 
-use common::{MADE_AT, draft, external, file, memory, put, put_err, tombstone, user_owner};
-use kemlock_app::ports::{ItemStore, ServerInfo, StoreError};
-use kemlock_domain::{Hlc, ItemId, Revision, VersionVector};
+use common::{
+    MADE_AT, draft, external, file, memory, put, put_err, tombstone, unique_email, user, user_owner,
+};
+use kemlock_app::ports::{ItemStore, ServerInfo, StoreError, UserRepo};
+use kemlock_domain::{Hlc, ItemId, Owner, Revision, UserId, VersionVector};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
 use time::Duration;
@@ -712,7 +714,47 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
     assert_eq!((each.items.len(), each.more), (3, true));
 }
 
+/// The id of `user`'s report settings item, as clients compute it.
+fn settings_id(user: UserId) -> ItemId {
+    let digest =
+        kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{}", user.0).as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    ItemId(uuid::Uuid::from_bytes(bytes))
+}
+
+/// No one but the account stores the item at the id its report settings take.
+async fn the_settings_id_of_an_account_is_kept_for_it(store: &SqlStore) {
+    let account = user(&unique_email("settings"));
+    UserRepo::insert(store, &account).await.expect("insert");
+    let id = settings_id(account.id);
+
+    assert_eq!(
+        put_err(store, draft(id, user_owner(), None, 1)).await,
+        StoreError::ItemTaken { item: id }
+    );
+    assert_eq!(get(store, id).await, None);
+    // A batch holding it stores nothing.
+    let other = ItemId::random();
+    let owner = user_owner();
+    assert_eq!(
+        ItemStore::put_batch(
+            store,
+            vec![draft(other, owner, None, 1), draft(id, owner, None, 1)]
+        )
+        .await,
+        Err(StoreError::ItemTaken { item: id })
+    );
+    assert_eq!(get(store, other).await, None);
+
+    let stored = put(store, draft(id, Owner::User(account.id), None, 1)).await;
+    assert_eq!(get(store, id).await, Some(stored));
+}
+
 async fn run_all(store: &SqlStore) {
+    the_settings_id_of_an_account_is_kept_for_it(store).await;
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
     conflicts(store).await;
