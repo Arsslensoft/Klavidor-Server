@@ -57,4 +57,3 @@ describe('an address too long to be a host', () => {
     expect(normaliseWebsite(`${'ü'.repeat(40)}.com`)).toBe(`xn--${punycodeEncode('ü'.repeat(40))}.com`);
   });
 });
-

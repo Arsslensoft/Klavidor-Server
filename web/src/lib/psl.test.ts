@@ -63,4 +63,3 @@ describe('text too long to be a host', () => {
     expect(registrableDomain(long)).toBe(long);
   });
 });
-

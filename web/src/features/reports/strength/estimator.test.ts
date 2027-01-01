@@ -92,4 +92,3 @@ describe('a password with every substitution', () => {
     expect(estimate(all.repeat(5)).score).toBe(4);
   });
 });
-
