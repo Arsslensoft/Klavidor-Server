@@ -497,9 +497,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> FromRequestParts<Api
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, api: &Api<S, P, K>) -> Result<Self, Problem> {
-        if let Some(authed) = parts.extensions.get::<Authed>() {
+        if let Some(authed) = parts.extensions.get::<Authed>().cloned() {
             parts.extensions.insert(authed.actor.user);
-            return Ok(authed.clone());
+            return Ok(authed);
         }
         let token = dpop_auth_token(&parts.headers)
             .ok_or_else(|| dpop_challenge("send Authorization: DPoP <access token>"))?;
