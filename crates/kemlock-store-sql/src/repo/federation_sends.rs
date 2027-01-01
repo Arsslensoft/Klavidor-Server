@@ -253,32 +253,54 @@ impl SendSync for SqlStore {
         if revision.is_none() && !more_views {
             return Ok(SendApply::Unchanged);
         }
-        let mut row = untouched();
-        if let Some(send) = revision {
+        let mut wrote = false;
+        if let Some(next) = revision {
             // The wrap of the link key is replaced when the account replaces its keys.
-            row.sealed_key = Set(send.sealed_key.clone());
-            row.meta = Set(send.meta.clone());
-            row.payload = Set(send.payload.clone());
-            row.password_salt = Set(send.password.as_ref().map(|p| p.salt.clone()));
-            row.password_hash = Set(send.password.as_ref().map(|p| p.hash.clone()));
-            row.password_format = Set(send.password.as_ref().map(|p| i64::from(p.format.number())));
-            row.max_access = Set(send.max_access.map(i64::from));
-            row.hide_email = Set(send.hide_email);
-            row.disabled = Set(send.disabled);
-            row.expires_at = Set(send.expires_at.map(utc));
-            row.deletion_at = Set(utc(send.deletion_at));
-            row.revised_at = Set(utc(send.revised_at));
+            let row = sends::ActiveModel {
+                sealed_key: Set(next.sealed_key.clone()),
+                meta: Set(next.meta.clone()),
+                payload: Set(next.payload.clone()),
+                password_salt: Set(next.password.as_ref().map(|p| p.salt.clone())),
+                password_hash: Set(next.password.as_ref().map(|p| p.hash.clone())),
+                password_format: Set(next.password.as_ref().map(|p| i64::from(p.format.number()))),
+                max_access: Set(next.max_access.map(i64::from)),
+                hide_email: Set(next.hide_email),
+                disabled: Set(next.disabled),
+                expires_at: Set(next.expires_at.map(utc)),
+                deletion_at: Set(utc(next.deletion_at)),
+                revised_at: Set(utc(next.revised_at)),
+                ..untouched()
+            };
+            // Only where the row is still the one that was read: an edit or a view in between
+            // is left to the next visit.
+            let written = sends::Entity::update_many()
+                .set(row)
+                .filter(sends::Column::Id.eq(send.id.0))
+                .filter(sends::Column::RevisedAt.eq(utc(held.revised_at)))
+                .exec(self.writer())
+                .await
+                .store()?;
+            wrote |= written.rows_affected > 0;
         }
         if more_views {
-            row.access_count = Set(i64::from(send.access_count));
+            let row = sends::ActiveModel {
+                access_count: Set(i64::from(send.access_count)),
+                ..untouched()
+            };
+            let written = sends::Entity::update_many()
+                .set(row)
+                .filter(sends::Column::Id.eq(send.id.0))
+                .filter(sends::Column::AccessCount.lt(i64::from(send.access_count)))
+                .exec(self.writer())
+                .await
+                .store()?;
+            wrote |= written.rows_affected > 0;
         }
-        sends::Entity::update_many()
-            .set(row)
-            .filter(sends::Column::Id.eq(send.id.0))
-            .exec(self.writer())
-            .await
-            .store()?;
-        Ok(SendApply::Updated)
+        Ok(if wrote {
+            SendApply::Updated
+        } else {
+            SendApply::Unchanged
+        })
     }
 
     async fn replicated_send_ids(

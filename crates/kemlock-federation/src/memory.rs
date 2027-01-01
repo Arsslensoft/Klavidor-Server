@@ -2215,14 +2215,19 @@ impl SendSync for MemoryStore {
         // A limited Send is opened at its home only: see the SQL store.
         let more_views = send.access_count > held.access_count
             && (may_revise || was_home || held.max_access.is_none());
-        let newer = revision.is_some();
-        if let Some(next) = revision {
+        let seen = held.revised_at;
+        let mut wrote = false;
+        if let Some(next) = revision
+            && held.revised_at == seen
+        {
             *held = next;
+            wrote = true;
         }
-        if more_views {
+        if more_views && send.access_count > held.access_count {
             held.access_count = send.access_count;
+            wrote = true;
         }
-        Ok(if newer || more_views {
+        Ok(if wrote {
             SendApply::Updated
         } else {
             SendApply::Unchanged

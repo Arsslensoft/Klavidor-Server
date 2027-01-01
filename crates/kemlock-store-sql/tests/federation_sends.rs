@@ -205,6 +205,20 @@ async fn a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store: &Sql
     assert_eq!(held.revised_at, MADE + Duration::hours(2));
     assert_eq!(held.file, copied.file, "the file never changes");
 
+    // A view counted here is not overwritten by a lower count from the home.
+    SendRepo::count_send_view(store, copied.id, MADE)
+        .await
+        .expect("view");
+    let mut stale = at_home.clone();
+    stale.access_count = 1;
+    stale.revised_at = MADE + Duration::hours(3);
+    assert_eq!(
+        store.apply_replicated_send(home, &stale).await,
+        Ok(SendApply::Updated)
+    );
+    let held = store.send_row(copied.id).await.expect("row").expect("held");
+    assert_eq!(held.access_count, 2, "the view counted here stays");
+
     // The same id under another owner is refused.
     let other = owner(store).await;
     let hijack = SendRecord {
