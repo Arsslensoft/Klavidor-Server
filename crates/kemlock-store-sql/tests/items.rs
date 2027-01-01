@@ -799,6 +799,44 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
     assert_eq!((each.items.len(), each.more), (3, true));
 }
 
+/// A page still holds only the rows its lengths named, after those rows have been written again.
+async fn a_page_loads_only_the_rows_it_measured(store: &SqlStore) {
+    let owner = user_owner();
+    let tiny: Vec<ItemId> = (0..4).map(|_| ItemId::random()).collect();
+    for id in &tiny {
+        put(store, draft(*id, owner, None, 1)).await;
+    }
+    let large: Vec<ItemId> = (0..4).map(|_| ItemId::random()).collect();
+    for id in &large {
+        let mut item = draft(*id, owner, None, 1);
+        item.ciphertext = Some(vec![7; 1024 * 1024 + 1]);
+        put(store, item).await;
+    }
+    // Rewrite the tiny ones so they move behind the large ones.
+    for id in &tiny {
+        put(store, draft(*id, owner, Some(1), 2)).await;
+    }
+    let page = ItemStore::changes_since(store, &[owner], &VersionVector::new(), 500)
+        .await
+        .expect("changes_since");
+    let bytes: usize = page
+        .items
+        .iter()
+        .map(|item| item.ciphertext.as_ref().map_or(0, Vec::len))
+        .sum();
+    assert!(bytes <= 4 * 1024 * 1024 || page.items.len() == 1);
+    assert!(page.items.len() <= 4);
+    let each = ItemStore::changes_since_each(store, &[(owner, VersionVector::new())], 500)
+        .await
+        .expect("changes_since_each");
+    let bytes: usize = each
+        .items
+        .iter()
+        .map(|item| item.ciphertext.as_ref().map_or(0, Vec::len))
+        .sum();
+    assert!(bytes <= 4 * 1024 * 1024 || each.items.len() == 1);
+}
+
 async fn run_all(store: &SqlStore) {
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
@@ -810,6 +848,7 @@ async fn run_all(store: &SqlStore) {
     sequence_has_no_gaps(store).await;
     paging(store).await;
     pages_are_cut_by_bytes(store).await;
+    a_page_loads_only_the_rows_it_measured(store).await;
     latest_per_origin(store).await;
     owner_cursors(store).await;
     tombstones(store).await;

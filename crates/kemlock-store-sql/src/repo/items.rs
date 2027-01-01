@@ -236,16 +236,19 @@ impl ItemStore for SqlStore {
         let query = query
             .order_by_asc(items::Column::Origin)
             .order_by_asc(items::Column::Seq);
-        let limit = self.rows_within_budget(query.clone(), limit).await?;
+        let (limit, last, mut more) = self.rows_within_budget(query.clone(), limit).await?;
         let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-        // One row more than the page, to know whether another page follows.
-        let mut rows = query
-            .limit(u64::from(limit) + 1)
-            .all(self.reader())
-            .await
-            .store()?;
-        let more = rows.len() > page_len;
-        rows.truncate(page_len);
+        // Only the rows the first query measured: a write in between moves a row to the end.
+        let mut held = query.limit(u64::from(limit));
+        if let Some((origin, seq)) = last {
+            held = held.filter(through(origin, seq));
+        }
+        let rows = if limit == 0 {
+            Vec::new()
+        } else {
+            held.all(self.reader()).await.store()?
+        };
+        more |= rows.len() < page_len;
 
         let mut next = since.clone();
         let mut page = Vec::with_capacity(rows.len());
@@ -559,27 +562,41 @@ impl SqlStore {
         &self,
         query: Select<items::Entity>,
         limit: u32,
-    ) -> Result<u32, StoreError> {
-        let sizes: Vec<i64> = query
+    ) -> Result<(u32, Option<(Uuid, i64)>, bool), StoreError> {
+        let rows: Vec<(Uuid, i64, i64)> = query
             .select_only()
+            .column(items::Column::Origin)
+            .column(items::Column::Seq)
             .column_as(Expr::cust(self.ciphertext_length()), "bytes")
-            .limit(u64::from(limit))
+            .limit(u64::from(limit) + 1)
             .into_tuple()
             .all(self.reader())
             .await
             .store()?;
+        let page_cap = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut bytes = 0u64;
-        let fitting = sizes
+        let fitting = rows
             .iter()
-            .take_while(|size| {
-                bytes = bytes.saturating_add(u64::try_from(**size).unwrap_or(0));
+            .take(page_cap)
+            .take_while(|(_, _, size)| {
+                bytes = bytes.saturating_add(u64::try_from(*size).unwrap_or(0));
                 bytes <= MAX_PAGE_BYTES
             })
             .count();
-        if fitting == sizes.len() {
-            return Ok(limit);
-        }
-        Ok(u32::try_from(fitting.max(1)).unwrap_or(limit))
+        let page = if fitting == rows.len().min(page_cap) {
+            fitting
+        } else {
+            fitting.max(1)
+        };
+        let last = page
+            .checked_sub(1)
+            .and_then(|at| rows.get(at))
+            .map(|(origin, seq, _)| (*origin, *seq));
+        Ok((
+            u32::try_from(page).unwrap_or(limit),
+            last,
+            rows.len() > page,
+        ))
     }
 
     /// How long a row's ciphertext is, in SQL.
@@ -629,22 +646,30 @@ impl SqlStore {
             first.truncate(page_len);
         }
         let mut counts = vec![0u64; queries.len()];
+        let mut lasts = vec![None; queries.len()];
         let mut bytes = 0u64;
         let mut picked = 0usize;
-        for (_, _, length, at) in first {
+        for (origin, seq, length, at) in first {
             bytes = bytes.saturating_add(u64::try_from(length).unwrap_or(0));
             if picked > 0 && bytes > MAX_PAGE_BYTES {
                 break;
             }
             counts[at] += 1;
+            lasts[at] = Some((origin, seq));
             picked += 1;
         }
         let mut parts = Vec::with_capacity(queries.len());
-        for (query, count) in queries.into_iter().zip(counts) {
+        for ((query, count), last) in queries.into_iter().zip(counts).zip(lasts) {
             let rows = if count == 0 {
                 Vec::new()
             } else {
-                query.limit(count).all(self.reader()).await.store()?
+                // Bound by the last position picked, so a write in between cannot put a later,
+                // larger row in a measured one's place.
+                let mut held = query.limit(count);
+                if let Some((origin, seq)) = last {
+                    held = held.filter(through(origin, seq));
+                }
+                held.all(self.reader()).await.store()?
             };
             parts.push(rows);
         }
@@ -1287,6 +1312,17 @@ fn owner_condition_on<T: ColumnTrait, I: ColumnTrait>(
         );
     }
     any
+}
+
+/// Rows at or before `(origin, seq)` in the page order.
+fn through(origin: Uuid, seq: i64) -> Condition {
+    Condition::any()
+        .add(items::Column::Origin.lt(origin))
+        .add(
+            Condition::all()
+                .add(items::Column::Origin.eq(origin))
+                .add(items::Column::Seq.lte(seq)),
+        )
 }
 
 /// Rows whose change `since` does not cover: for an origin the vector knows, a higher sequence
