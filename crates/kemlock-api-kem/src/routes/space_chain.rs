@@ -733,7 +733,7 @@ where
     if let Ok(Some((_, state))) = env.spaces.chain_state(space).await {
         people.extend(state.members.keys().copied());
         if body.large.is_some() {
-            may_replace = replaceable_marked(state, actor.user.as_bytes());
+            may_replace = replaceable_marked(&state, actor.user.as_bytes());
         }
     }
     let rotates = request
