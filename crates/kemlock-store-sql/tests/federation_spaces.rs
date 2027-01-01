@@ -1432,4 +1432,25 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
             .await,
         Ok(true)
     );
+
+    // The person left C's space: an older confirmed record is not the current one.
+    let mut gone = row(space_c);
+    gone.state = MemberState::Revoked;
+    gone.revoked_at = Some(AT);
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            4,
+            "space-member",
+            encode_member(&gone),
+        ))
+        .await
+        .expect("removed");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(true)
+    );
 }

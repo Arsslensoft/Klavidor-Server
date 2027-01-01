@@ -1226,20 +1226,25 @@ impl SqlStore {
             let records = ReplicaStore::home_records(self, settings.owner, 0, u32::MAX).await?;
             let belongs = match settings.owner {
                 Owner::User(owner) => owner == user,
-                Owner::Space(space) => records.iter().rev().any(|stored| {
-                    stored.status == HomeStatus::Applied
-                        && stored.record.signer == settings.home
-                        && stored.record.kind == KIND_MEMBER
-                        && matches!(
-                            SpaceRecord::from_record(
-                                space,
-                                &stored.record.kind,
-                                &stored.record.payload
-                            ),
-                            Ok(Some(SpaceRecord::Member(m)))
-                                if m.user == user && m.state == MemberState::Confirmed
-                        )
-                }),
+                Owner::Space(space) => records.iter().rev().find_map(|stored| {
+                    if stored.status != HomeStatus::Applied
+                        || stored.record.signer != settings.home
+                        || stored.record.kind != KIND_MEMBER
+                    {
+                        return None;
+                    }
+                    match SpaceRecord::from_record(
+                        space,
+                        &stored.record.kind,
+                        &stored.record.payload,
+                    ) {
+                        Ok(Some(SpaceRecord::Member(m))) if m.user == user => {
+                            Some(m.state == MemberState::Confirmed)
+                        }
+                        Ok(Some(SpaceRecord::MemberGone(id))) if id == user => Some(false),
+                        _ => None,
+                    }
+                }) == Some(true),
             };
             if !belongs {
                 continue;
