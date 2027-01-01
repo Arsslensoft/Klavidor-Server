@@ -1058,6 +1058,18 @@ async fn linking_by_email_can_be_turned_off() {
 }
 
 #[tokio::test]
+async fn a_copy_of_another_server_is_not_linked_by_email() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.world.store.home_elsewhere(existing);
+    assert_eq!(
+        sso.sign_in("provider-code-1").await,
+        Err(SsoError::LinkingNotAllowed)
+    );
+    assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
 async fn an_sso_session_is_as_old_as_the_sign_in_at_the_provider() {
     let sso = Sso::new();
     make_user(&sso.world, "ada@example.org").await;

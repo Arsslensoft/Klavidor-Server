@@ -604,6 +604,10 @@ impl UserRepo for FakeStore {
         Ok(self.lock().users.get(&id).cloned())
     }
 
+    async fn copy_of_another_server(&self, id: UserId) -> Result<bool, StoreError> {
+        Ok(self.lock().homed_elsewhere.contains(&id))
+    }
+
     async fn by_email(&self, email: &kemlock_domain::Email) -> Result<Option<User>, StoreError> {
         self.lock().account_reads.push("by_email");
         Ok(self

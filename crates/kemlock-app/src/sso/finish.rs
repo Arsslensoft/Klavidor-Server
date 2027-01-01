@@ -425,6 +425,10 @@ where
             if self.users.awaits_admin(user.id).await? {
                 return Err(AppError::AwaitsAdmin.into());
             }
+            // A copy's address is the other server's word, which nothing here proved.
+            if self.users.copy_of_another_server(user.id).await? {
+                return Err(SsoError::LinkingNotAllowed);
+            }
             // An account whose address was never confirmed may have been made by someone who
             // doesn't own it.
             if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {

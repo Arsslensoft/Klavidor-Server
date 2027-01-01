@@ -543,6 +543,20 @@ impl UserRepo for SqlStore {
             .is_some_and(|copy| copy.home == me.0 && copy.origin.is_some()))
     }
 
+    async fn copy_of_another_server(&self, id: UserId) -> Result<bool, StoreError> {
+        let me = self.origin();
+        Ok(replicated_accounts::Entity::find_by_id(id.0)
+            .one(self.writer())
+            .await
+            .store()?
+            .is_some_and(|copy| {
+                // Another server still speaks for it, or this one kept it after that server
+                // was unpaired and no admin has allowed it yet: the address is still that
+                // server's word.
+                copy.home != me.0 || copy.origin.is_some()
+            }))
+    }
+
     async fn has_confirmed_sso(&self, id: UserId) -> Result<bool, StoreError> {
         Ok(identities::Entity::find()
             .filter(identities::Column::UserId.eq(id.0))
