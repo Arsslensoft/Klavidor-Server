@@ -337,6 +337,16 @@ pub trait FederationView: Send + Sync {
     /// member), so that it has no OPAQUE record here and signs in with its device key.
     fn is_replica_account(&self, user: UserId) -> BoxFut<'_, Result<bool, StoreError>>;
 
+    /// Whether every server that publishes this account lists `device` with thumbprint `jkt`.
+    fn device_listed_by_every_home(
+        &self,
+        _user: UserId,
+        _device: DeviceId,
+        _jkt: &str,
+    ) -> BoxFut<'_, Result<bool, StoreError>> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Whether this server became the home of `user`'s account and holds no password record of
     /// it: it came here as a copy, or began here and was away under another home, and this
     /// server speaks for it now. Such an account signs in with its device key and may be given

@@ -801,6 +801,18 @@ impl FederationView for View {
         Box::pin(async move { MemberStore::is_replica_account(self.replica.store(), user).await })
     }
 
+    fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> BoxFut<'_, Result<bool, StoreError>> {
+        let jkt = jkt.to_owned();
+        Box::pin(async move {
+            MemberStore::device_listed_by_every_home(self.replica.store(), user, device, &jkt).await
+        })
+    }
+
     fn became_home(&self, user: UserId) -> BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async move { MemberStore::became_home(self.replica.store(), user).await })
     }

@@ -867,7 +867,22 @@ impl<S: FedStore> Replica<S> {
                 user = %account.id,
                 "a member's account was not copied: this server has an account with that id or email"
             ),
-            Ok(MemberApply::Applied | MemberApply::Unchanged) => {}
+            Ok(MemberApply::Applied | MemberApply::Unchanged) => {
+                for device in &account.devices {
+                    if let Some(jkt) = &device.dpop_jkt
+                        && !self
+                            .store
+                            .device_listed_by_every_home(account.id, device.id, jkt)
+                            .await
+                            .unwrap_or(true)
+                    {
+                        tracing::warn!(
+                            user = %account.id,
+                            "two servers that publish this account do not list the same devices"
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "a member account could not be stored");
                 return false;

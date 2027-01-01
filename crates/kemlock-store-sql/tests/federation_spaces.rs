@@ -1037,3 +1037,132 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .expect("applied");
     assert_eq!(SpaceRepo::copy_acts_in(&store, space, user).await, Ok(false));
 }
+
+/// Two servers that both publish the same account must list a device with the same thumbprint
+/// before that device signs in here.
+#[tokio::test]
+async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
+    use kemlock_domain::{DeviceId, DeviceKind};
+    use kemlock_federation::home::HomeRecord;
+    use kemlock_federation::members::{MemberAccount, MemberDevice};
+    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::spaces::encode_member;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (home_a, home_c) = (ServerId::random(), ServerId::random());
+    let (space_a, space_c, user) = (SpaceId::random(), SpaceId::random(), UserId::random());
+    let phone = DeviceId::random();
+    let jkt = format!("jkt-{}", phone.0);
+    for (space, home) in [(space_a, home_a), (space_c, home_c)] {
+        store
+            .put_vault(&VaultFederation::federated(
+                kemlock_domain::Owner::Space(space),
+                home,
+                vec![me],
+            ))
+            .await
+            .expect("federated");
+    }
+    let listed = |id, thumb: &str| MemberDevice {
+        id,
+        name: "Phone".to_owned(),
+        kind: DeviceKind::KemlockAndroid,
+        dpop_jkt: Some(thumb.to_owned()),
+        second_key: None,
+        created_at: AT.unix_timestamp(),
+    };
+    let account = |devices: Vec<MemberDevice>| {
+        let template = common::user(&common::unique_email("homes"));
+        MemberAccount {
+            id: user,
+            email: template.email.as_str().to_owned(),
+            name: None,
+            kdf: template.kdf.clone(),
+            wrapped_root_key: template.wrapped_root_key.clone(),
+            public_bundle: template.public_bundle.clone(),
+            bundle_signature: template.bundle_signature.clone(),
+            sealed_private_keys: template.sealed_private_keys.clone(),
+            key_version: template.key_version,
+            created_at: AT.unix_timestamp(),
+            updated_at: AT.unix_timestamp(),
+            past_bundles: Vec::new(),
+            devices,
+        }
+    };
+    let put = |space, home, index, kind: &str, payload: Vec<u8>| StoredHomeRecord {
+        signed: vec![index as u8; 8],
+        record: HomeRecord {
+            vault: kemlock_domain::Owner::Space(space),
+            index,
+            epoch: 1,
+            kind: kind.to_owned(),
+            payload,
+            signer: home,
+        },
+        status: HomeStatus::Applied,
+    };
+    let row = |space| member(space, user, SpaceRole::Member, MemberState::Confirmed);
+    store
+        .put_home_record(&put(
+            space_a,
+            home_a,
+            1,
+            "space-member",
+            encode_member(&row(space_a)),
+        ))
+        .await
+        .expect("member a");
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            1,
+            "space-member",
+            encode_member(&row(space_c)),
+        ))
+        .await
+        .expect("member c");
+    store
+        .put_home_record(&put(
+            space_a,
+            home_a,
+            2,
+            "member-account",
+            account(vec![listed(phone, &jkt)]).to_payload(),
+        ))
+        .await
+        .expect("account a");
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            2,
+            "member-account",
+            account(vec![listed(DeviceId::random(), "other")]).to_payload(),
+        ))
+        .await
+        .expect("account c");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(false)
+    );
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            3,
+            "member-account",
+            account(vec![listed(phone, &jkt)]).to_payload(),
+        ))
+        .await
+        .expect("account c again");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(true)
+    );
+}

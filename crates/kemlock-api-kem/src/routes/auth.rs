@@ -19,6 +19,7 @@ use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::ip_key;
 use crate::replay::Full;
 use crate::signlog::{signed_in_ids, token_ids};
+use crate::routes::view::MaybeView;
 use crate::state::{Api, Crypto, Store};
 use axum::Json;
 use axum::extract::State;
@@ -765,6 +766,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         State(api): State<Self>,
         proof: RefreshProof,
         dpop: DpopText,
+        MaybeView(view): MaybeView,
         body: Body,
     ) -> Result<Json<TokenResponse>, Problem> {
         let request: RefreshRequest = body.json()?;
@@ -797,6 +799,18 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.log_attempt(api.attempt("refresh", None, &refreshed, proof.ip, token_ids))
             .await;
         let tokens = refreshed?;
+        if let Some(view) = view
+            && view
+                .is_replica_account(tokens.user)
+                .await
+                .map_err(|e| Problem::from(AppError::from(e)))?
+            && !view
+                .device_listed_by_every_home(tokens.user, tokens.device, &proof.jkt)
+                .await
+                .map_err(|e| Problem::from(AppError::from(e)))?
+        {
+            return Err(AppError::Unauthorized.into());
+        }
         Ok(Json(token_response(&tokens, api.now())))
     }
 

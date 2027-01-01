@@ -983,7 +983,9 @@ confirmation means no. The copy's origin does not count. The admin is told by an
 space has on record gets its place without a new member record. A server that makes the copy with
 the member's real, public bundle and devices of its own still passes this where the keys match:
 ruling that out needs the account's own server to vouch for what a space's home says, which the
-records do not carry.
+records do not carry. When two servers both publish a `member-account` of the same person, a
+device-key sign-in and a token refresh ask that each of those servers lists the device with the
+same thumbprint. The admin is told once (`federation.account_homes_differ`).
 
 **A named id is not free.** A replica can hold a member's place in a space before, or without, the
 account it names. Registration lets the client choose the id, so no account made on a server takes

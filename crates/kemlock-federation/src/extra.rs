@@ -512,6 +512,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// Whether every server that publishes this account lists `device` with thumbprint `jkt`.
+    /// The default says yes, for a store that keeps no home records.
+    fn device_listed_by_every_home(
+        &self,
+        _user: UserId,
+        _device: DeviceId,
+        _jkt: &str,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(true))
+    }
+
     /// Whether `user` came here as a copy from another server, whoever speaks for it now: it
     /// signs in with its device keys.
     fn is_replica_account(&self, _user: UserId) -> impl Future<Output = R<bool>> + Send {

@@ -1199,6 +1199,95 @@ async fn report_dropped(
     Ok(())
 }
 
+impl SqlStore {
+    /// Whether every server that now publishes a `member-account` of `user`, as the home of a
+    /// vault held here that has the person in it, lists `device` with thumbprint `jkt`.
+    ///
+    /// One server's lists are joined over its vaults first. Two servers that both claim the
+    /// account and do not list the same device are told to the admin once.
+    pub async fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> Result<bool, StoreError> {
+        use kemlock_federation::home::Policy;
+        use kemlock_federation::members::{self, MemberAccount};
+        use kemlock_federation::ports::{HomeStatus, VaultRepo};
+        use kemlock_federation::spaces::{KIND_MEMBER, SpaceRecord};
+        use std::collections::BTreeMap;
+
+        let vaults = VaultRepo::list_vaults(self).await?;
+        let mut by_home: BTreeMap<ServerId, Vec<members::MemberDevice>> = BTreeMap::new();
+        for settings in vaults {
+            if settings.policy != Policy::Federated {
+                continue;
+            }
+            let records = ReplicaStore::home_records(self, settings.owner, 0, u32::MAX).await?;
+            let belongs = match settings.owner {
+                Owner::User(owner) => owner == user,
+                Owner::Space(space) => records.iter().rev().any(|stored| {
+                    stored.status == HomeStatus::Applied
+                        && stored.record.signer == settings.home
+                        && stored.record.kind == KIND_MEMBER
+                        && matches!(
+                            SpaceRecord::from_record(
+                                space,
+                                &stored.record.kind,
+                                &stored.record.payload
+                            ),
+                            Ok(Some(SpaceRecord::Member(m)))
+                                if m.user == user && m.state == MemberState::Confirmed
+                        )
+                }),
+            };
+            if !belongs {
+                continue;
+            }
+            let Some(stored) = records.iter().rev().find(|stored| {
+                stored.status == HomeStatus::Applied
+                    && stored.record.signer == settings.home
+                    && stored.record.kind == members::KIND
+                    && MemberAccount::from_payload(&stored.record.payload)
+                        .ok()
+                        .is_some_and(|account| account.id == user)
+            }) else {
+                continue;
+            };
+            let Ok(account) = MemberAccount::from_payload(&stored.record.payload) else {
+                continue;
+            };
+            by_home
+                .entry(settings.home)
+                .or_default()
+                .extend(account.devices);
+        }
+        if by_home.len() < 2 {
+            return Ok(true);
+        }
+        let lists: Vec<(ServerId, bool)> = by_home
+            .iter()
+            .map(|(home, devices)| {
+                let listed = devices
+                    .iter()
+                    .any(|d| d.id == device && d.dpop_jkt.as_deref() == Some(jkt));
+                (*home, listed)
+            })
+            .collect();
+        if lists.iter().all(|(_, listed)| *listed) {
+            return Ok(true);
+        }
+        let names: Vec<String> = lists.iter().map(|(home, _)| home.0.to_string()).collect();
+        note_once(
+            self.writer(),
+            "federation.account_homes_differ",
+            format!("{}:{}", user.0, names.join(",")),
+        )
+        .await?;
+        Ok(false)
+    }
+}
+
 impl MemberStore for SqlStore {
     async fn latest_manifest(&self, vault: Owner) -> Result<Option<SignedManifest>, StoreError> {
         ManifestRepo::manifest(self, vault).await
@@ -1555,6 +1644,15 @@ impl MemberStore for SqlStore {
             .filter(|copy| copy.home == me.0)
             .and_then(|copy| copy.origin)
             .map(ServerId))
+    }
+
+    async fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> Result<bool, StoreError> {
+        SqlStore::device_listed_by_every_home(self, user, device, jkt).await
     }
 
     async fn is_replica_account(&self, user: UserId) -> Result<bool, StoreError> {
