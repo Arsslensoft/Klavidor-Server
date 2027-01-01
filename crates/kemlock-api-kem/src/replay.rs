@@ -158,9 +158,9 @@ impl TimedSet {
     pub fn forget(&self, value: &[u8]) {
         let key = digest(value);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(bucket) = state.buckets.iter_mut().find(|b| b.values.remove(&key)) else {
+        if !state.buckets.iter_mut().any(|b| b.values.remove(&key)) {
             return;
-        };
+        }
         state.len = state.len.saturating_sub(1);
         if let Some(source) = state.holders.remove(&key) {
             if let Some(count) = state.by_source.get_mut(&source) {
@@ -169,7 +169,12 @@ impl TimedSet {
                     state.by_source.remove(&source);
                 }
             }
-            if let Some(at) = bucket.sources.iter().position(|held| *held == source) {
+            if let Some(bucket) = state
+                .buckets
+                .iter_mut()
+                .find(|b| b.sources.iter().any(|held| *held == source))
+                && let Some(at) = bucket.sources.iter().position(|held| *held == source)
+            {
                 bucket.sources.swap_remove(at);
             }
         }
