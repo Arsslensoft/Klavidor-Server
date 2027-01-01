@@ -80,6 +80,8 @@ could have addresses sent to Have I Been Pwned through the operator's key.
   15-second timeout, a cap of 8 MiB on the body and a check of its shape (it parses, it has the shape
   its source gives, and, made into core's file, it has at least half as many entries as the bundled copy). It keeps the last good
   fetch for a day.
+- An answer is cut down to the members a list is made of while it is read, and one with more than
+  20,000 entries is refused. Reading and converting run off the request workers.
 - Otherwise, and whenever a fetch fails any of that, it serves the copy bundled in the release.
 
 The body is **always core's processed file** (section 8 of the contract): `{"generated", "source",
