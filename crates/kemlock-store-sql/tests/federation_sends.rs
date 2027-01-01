@@ -237,6 +237,11 @@ async fn a_copy_is_added_updated_and_dropped_but_a_local_send_is_not(store: &Sql
     );
     assert_eq!(store.send_row(copied.id).await, Ok(None));
     assert_eq!(store.replicated_send_ids(vault, home).await, Ok(vec![]));
+    // Dropped, not deleted for good: the home may list it again.
+    assert_eq!(
+        store.apply_replicated_send(home, &copied).await,
+        Ok(SendApply::Added)
+    );
 }
 
 async fn only_the_server_a_copy_came_from_can_change_it(store: &SqlStore) {
@@ -502,6 +507,18 @@ async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
     assert_eq!(listed.len(), 2);
     assert!(listed.contains(&kept), "the copy is listed as it is");
     assert!(listed.iter().any(|s| s.id == gone.id && is_removal(s)));
+
+    // A Send made here, once deleted, is named as gone too.
+    let own = note(user);
+    SendRepo::add_send(store, &own).await.expect("own");
+    SendRepo::remove_send_for_good(store, own.id)
+        .await
+        .expect("deleted");
+    let listed = store
+        .sends_after_as_home(vault, nil, 10)
+        .await
+        .expect("as the home");
+    assert!(listed.iter().any(|s| s.id == own.id && is_removal(s)));
     assert_eq!(store.sends_after(vault, nil, 10, from).await, Ok(Vec::new()));
     // Deleted for good: nothing brings it back.
     assert_eq!(

@@ -1956,4 +1956,120 @@ mod tests {
         assert_eq!((report.rows, report.skipped), (0, 1));
         assert!(b.store.send(late_from_old_home.id).is_none());
     }
+
+    /// Three servers of one vault, each reading removal entries.
+    async fn trio() -> (
+        Replica<MemoryStore>,
+        Replica<MemoryStore>,
+        Replica<MemoryStore>,
+        ServerId,
+        ServerId,
+        ServerId,
+        Owner,
+        UserId,
+    ) {
+        use crate::testing::identity_advertising;
+        let extras = [SENDS_CAPABILITY, SEND_REMOVALS_CAPABILITY];
+        let ia = identity_advertising(1, NOW, &Suite::IMPLEMENTED, &extras);
+        let ib = identity_advertising(2, NOW, &Suite::IMPLEMENTED, &extras);
+        let ic = identity_advertising(3, NOW, &Suite::IMPLEMENTED, &extras);
+        let a = Replica::new(MemoryStore::new(ia.server), Arc::new(ia.clone()));
+        let b = Replica::new(MemoryStore::new(ib.server), Arc::new(ib.clone()));
+        let c = Replica::new(MemoryStore::new(ic.server), Arc::new(ic.clone()));
+        for (server, peers) in [
+            (&a, [&ib.descriptor, &ic.descriptor]),
+            (&b, [&ia.descriptor, &ic.descriptor]),
+            (&c, [&ia.descriptor, &ib.descriptor]),
+        ] {
+            for desc in peers {
+                server.pin_peer(desc, NOW).await.expect("pin");
+            }
+        }
+        let user = UserId::random();
+        let vault = Owner::User(user);
+        a.federate(vault, vec![ib.server, ic.server])
+            .await
+            .expect("federate");
+        for replica in [&b, &c] {
+            replica
+                .accept_vault(vault, ia.server, vec![ib.server, ic.server])
+                .await
+                .expect("accept");
+        }
+        (a, b, c, ia.server, ib.server, ic.server, vault, user)
+    }
+
+    async fn visit(
+        from: &Replica<MemoryStore>,
+        to: &Replica<MemoryStore>,
+        caller: ServerId,
+        peer: ServerId,
+        vault: Owner,
+    ) -> SendReport {
+        let mut channel = Direct {
+            remote: from,
+            caller,
+        };
+        to.sync_sends(&mut channel, peer, vault)
+            .await
+            .expect("sync")
+    }
+
+    #[tokio::test]
+    async fn a_send_deleted_at_the_home_is_named_gone_after_the_home_is_lost() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+        visit(&a, &c, c_id, a_id, vault).await;
+        assert!(c.store.send(send.id).is_some());
+
+        // The owner deletes at A. B visits and drops its copy. A is then lost, and B is home.
+        a.store.remove_send(send.id);
+        visit(&a, &b, b_id, a_id, vault).await;
+        assert!(b.store.send(send.id).is_none());
+        for store in [&b.store, &c.store] {
+            store
+                .put_vault(&VaultFederation::federated(vault, b_id, vec![a_id, c_id]))
+                .await
+                .expect("settings");
+        }
+        let report = visit(&b, &c, c_id, b_id, vault).await;
+        assert_eq!(report.removed, 1);
+        assert!(c.store.send(send.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_send_deleted_at_the_home_again_is_named_gone_to_a_copy_from_elsewhere() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+
+        // B is home, C copies from B, then A is home again and the owner deletes there.
+        for store in [&a.store, &b.store, &c.store] {
+            store
+                .put_vault(&VaultFederation::federated(vault, b_id, vec![a_id, c_id]))
+                .await
+                .expect("settings");
+        }
+        visit(&b, &c, c_id, b_id, vault).await;
+        assert!(c.store.send(send.id).is_some());
+        for store in [&a.store, &c.store] {
+            store
+                .put_vault(&VaultFederation::federated(vault, a_id, vec![b_id, c_id]))
+                .await
+                .expect("settings");
+        }
+        a.store.remove_send(send.id);
+        let report = visit(&a, &c, c_id, a_id, vault).await;
+        assert_eq!(report.removed, 1);
+        assert!(c.store.send(send.id).is_none());
+    }
 }

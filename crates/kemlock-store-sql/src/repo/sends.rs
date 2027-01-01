@@ -4,7 +4,6 @@ use crate::convert::{from_i64, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
-use crate::tables::federation_wiring::federation_replicated_sends as replicated;
 use crate::tables::sends::{self, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
@@ -70,9 +69,8 @@ pub(crate) enum Gone {
 }
 
 impl SqlStore {
-    /// Takes a Send's row out, and says so on the record of its id: when a copy went (or one the
-    /// home says is gone), so that this server, as the home, can say it, and whether it was
-    /// deleted for good.
+    /// Takes a Send's row out, and says so on the record of its id: when it went, so that this
+    /// server, as the home, can say it, and whether it was deleted for good.
     pub(crate) async fn take_out_send(&self, id: SendId, why: Gone) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
         let Some(owner) = sends::Entity::find_by_id(id.0)
@@ -89,13 +87,7 @@ impl SqlStore {
             .exec(&txn)
             .await
             .store()?;
-        let copy = replicated::Entity::find_by_id(id.0)
-            .one(&txn)
-            .await
-            .store()?
-            .is_some();
-        let removed_at =
-            (copy || why == Gone::SaidByHome).then(|| utc(OffsetDateTime::now_utc()));
+        let removed_at = Some(utc(OffsetDateTime::now_utc()));
         let deleted = why != Gone::Purged;
         // A Send restored from a backup may have no record yet.
         let recorded = used::Entity::find_by_id(id.0).one(&txn).await.store()?;

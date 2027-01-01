@@ -2186,7 +2186,11 @@ impl SendSync for MemoryStore {
             if !from_home || taken.is_some_and(|used| used.refuses(send)) {
                 return Ok(SendApply::Unchanged);
             }
-            extras.used_send_ids.insert(send.id, UsedId::of(send.owner));
+            extras
+                .used_send_ids
+                .entry(send.id)
+                .and_modify(|used| used.removed_at = None)
+                .or_insert_with(|| UsedId::of(send.owner));
             extras.sends.insert(send.id, send.clone());
             extras.send_marks.insert(send.id, from);
             return Ok(SendApply::Added);
@@ -2259,11 +2263,21 @@ impl SendSync for MemoryStore {
         if extras.send_marks.remove(&id).is_none() {
             return Ok(None);
         }
-        Ok(extras
-            .sends
-            .remove(&id)
-            .and_then(|s| s.file)
-            .map(|f| f.blob))
+        let gone = extras.sends.remove(&id);
+        if let Some(send) = &gone {
+            extras
+                .used_send_ids
+                .entry(id)
+                .and_modify(|used| {
+                    used.removed_at = Some(OffsetDateTime::now_utc());
+                })
+                .or_insert(UsedId {
+                    owner: send.owner,
+                    removed_at: Some(OffsetDateTime::now_utc()),
+                    deleted: false,
+                });
+        }
+        Ok(gone.and_then(|s| s.file).map(|f| f.blob))
     }
 }
 
@@ -2274,10 +2288,7 @@ impl MemoryStore {
         if let Some(send) = extras.sends.remove(&id) {
             let used = UsedId {
                 owner: send.owner,
-                removed_at: extras
-                    .send_marks
-                    .contains_key(&id)
-                    .then(OffsetDateTime::now_utc),
+                removed_at: Some(OffsetDateTime::now_utc()),
                 deleted: true,
             };
             extras.used_send_ids.insert(id, used);

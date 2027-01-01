@@ -14,7 +14,9 @@ use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::sendsync::{REMOVALS_KEPT, SendApply, SendSync, revised, with_removals};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+};
 use time::OffsetDateTime;
 
 impl SendSync for SqlStore {
@@ -158,25 +160,36 @@ impl SendSync for SqlStore {
             if !from_home || self.refuses_new_send(send).await? {
                 return Ok(SendApply::Unchanged);
             }
-            match sends::Entity::insert(active(send)?)
-                .exec(self.writer())
-                .await
-            {
+            // The row, the id and the mark go in together: a stop between them would leave a
+            // copy that looks as if it had been made here.
+            let txn = self.writer().begin().await.store()?;
+            match sends::Entity::insert(active(send)?).exec(&txn).await {
                 Ok(_) => {}
                 // Another visit added it first.
-                Err(err) if is_unique_violation(&err) => return Ok(SendApply::Unchanged),
+                Err(err) if is_unique_violation(&err) => {
+                    let _ = txn.rollback().await;
+                    return Ok(SendApply::Unchanged);
+                }
                 Err(err) => return Err(map_db(err)),
             }
-            let taken = used::ActiveModel {
-                send_id: Set(send.id.0),
-                owner_id: Set(send.owner.0),
-                removed_at: Set(None),
-                deleted: Set(false),
-            };
-            match used::Entity::insert(taken).exec(self.writer()).await {
-                Ok(_) => {}
-                // Purged here before and held again: it is not gone.
-                Err(err) if is_unique_violation(&err) => {
+            let taken = used::Entity::find_by_id(send.id.0)
+                .one(&txn)
+                .await
+                .store()?;
+            match taken {
+                None => {
+                    used::Entity::insert(used::ActiveModel {
+                        send_id: Set(send.id.0),
+                        owner_id: Set(send.owner.0),
+                        removed_at: Set(None),
+                        deleted: Set(false),
+                    })
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                }
+                // Dropped here before and held again: it is not gone.
+                Some(_) => {
                     let back = used::ActiveModel {
                         removed_at: Set(None),
                         ..Default::default()
@@ -184,21 +197,25 @@ impl SendSync for SqlStore {
                     used::Entity::update_many()
                         .set(back)
                         .filter(used::Column::SendId.eq(send.id.0))
-                        .exec(self.writer())
+                        .exec(&txn)
                         .await
                         .store()?;
                 }
-                Err(err) => return Err(map_db(err)),
             }
-            let mark = replicated::ActiveModel {
-                send_id: Set(send.id.0),
-                from_server: Set(from.0),
-            };
-            match replicated::Entity::insert(mark).exec(self.writer()).await {
-                Ok(_) => {}
-                Err(err) if is_unique_violation(&err) => {}
-                Err(err) => return Err(map_db(err)),
+            let marked = replicated::Entity::find_by_id(send.id.0)
+                .one(&txn)
+                .await
+                .store()?;
+            if marked.is_none() {
+                replicated::Entity::insert(replicated::ActiveModel {
+                    send_id: Set(send.id.0),
+                    from_server: Set(from.0),
+                })
+                .exec(&txn)
+                .await
+                .store()?;
             }
+            txn.commit().await.store()?;
             return Ok(SendApply::Added);
         };
         if held.owner != send.owner {
@@ -310,8 +327,9 @@ impl SendSync for SqlStore {
     }
 
     async fn drop_replicated_send(&self, id: SendId) -> Result<Option<BlobId>, StoreError> {
+        let txn = self.writer().begin().await.store()?;
         let marked = replicated::Entity::delete_by_id(id.0)
-            .exec(self.writer())
+            .exec(&txn)
             .await
             .store()?;
         if marked.rows_affected == 0 {
@@ -319,13 +337,44 @@ impl SendSync for SqlStore {
             return Ok(None);
         }
         let row = sends::Entity::find_by_id(id.0)
-            .one(self.writer())
+            .one(&txn)
             .await
             .store()?;
         sends::Entity::delete_by_id(id.0)
-            .exec(self.writer())
+            .exec(&txn)
             .await
             .store()?;
+        // The copy is gone here, but not deleted for good: the home may still list it.
+        if let Some(row) = &row {
+            let removed_at = Some(utc(OffsetDateTime::now_utc()));
+            let recorded = used::Entity::find_by_id(id.0).one(&txn).await.store()?;
+            match recorded {
+                None => {
+                    used::Entity::insert(used::ActiveModel {
+                        send_id: Set(id.0),
+                        owner_id: Set(row.owner_id),
+                        removed_at: Set(removed_at),
+                        deleted: Set(false),
+                    })
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                }
+                Some(recorded) => {
+                    let record = used::ActiveModel {
+                        removed_at: Set(removed_at.or(recorded.removed_at)),
+                        ..Default::default()
+                    };
+                    used::Entity::update_many()
+                        .set(record)
+                        .filter(used::Column::SendId.eq(id.0))
+                        .exec(&txn)
+                        .await
+                        .store()?;
+                }
+            }
+        }
+        txn.commit().await.store()?;
         Ok(row.and_then(|r| r.file_blob_id).map(BlobId::from_uuid))
     }
 }

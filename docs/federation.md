@@ -815,9 +815,11 @@ A server lists the Sends made on it, plus the copies it holds of other servers' 
 copy to the server it came from, so a Send deleted at its origin can't come back. The exception is
 the vault's home asked by a peer that lists `x-kemlock-send-removals1`: it lists every Send, copies
 to their origin too (after a promotion, that is how the former home learns what the owner changed),
-and for 31 days a removal entry for each copy it deleted, by the owner's word or by its date. A
+and for 31 days a removal entry for each Send it no longer holds, whether it was made there or
+copied, by the owner's word, by its date, or because the server it came from no longer lists it. A
 removal entry is a note that is disabled, with empty meta, sealed key and payload, which no real
-Send is; it is believed from the home alone. Every server keeps the id of a Send its owner deleted
+Send is; it is believed from the home alone. A copy dropped because its source no longer lists it
+may still come back if the home lists it again; one the owner or the home deleted does not. Every server keeps the id of a Send its owner deleted
 (table `used_send_ids`), so that none is handed back to it. A peer without that name in its
 descriptor is sent neither, and after a promotion it keeps serving the Sends made on it. A copy is deleted
 when the server it came from no longer lists it, whether or not another Send's file could be copied.
