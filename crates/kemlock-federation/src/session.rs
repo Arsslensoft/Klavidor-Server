@@ -173,8 +173,9 @@ impl<S: FedStore> SessionServer<S> {
 }
 
 impl<S: FedStore> Replica<S> {
-    /// Opens a session to a paired peer: checks its descriptor against the pinned key, sends the
-    /// hello through `transport` and finishes the handshake with the reply.
+    /// Opens a session to a paired peer: checks that its descriptor names that peer and is signed
+    /// by the pinned key, sends the hello through `transport` and finishes the handshake with the
+    /// reply.
     pub async fn connect<T: Transport>(
         &self,
         peer: ServerId,
@@ -189,6 +190,7 @@ impl<S: FedStore> Replica<S> {
             .filter(|p| p.state == PeerState::Paired)
             .ok_or(FedError::UnknownPeer)?;
         let pinned = stored.key()?;
+        descriptor.names(peer)?;
         let (initiator, hello) = Initiator::start(&self.identity(), descriptor, &pinned, now)?;
         // A server that read the hello and closed without a reply turns this one away: it ended
         // or revoked the pairing, or refuses the hello (clocks far apart, too many sessions).
@@ -252,6 +254,7 @@ impl<S: FedStore> Replica<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptor::Descriptor;
     use crate::memory::MemoryStore;
     use crate::suite::Suite;
     use crate::testing::{draft, identity};
@@ -511,6 +514,26 @@ mod tests {
         async fn exchange(&mut self, _message: Vec<u8>) -> Result<Vec<u8>> {
             Err(FedError::Frame(CLOSED))
         }
+    }
+
+    #[tokio::test]
+    async fn a_peers_descriptor_naming_another_server_opens_no_session() {
+        let w = world().await;
+        let honest = w.a.identity();
+        let other = ServerId::random();
+        let renamed = SignedDescriptor::sign(
+            Descriptor {
+                server: other,
+                ..honest.descriptor.descriptor.clone()
+            },
+            &honest.signing,
+        )
+        .expect("sign");
+        let refused =
+            w.b.connect(w.a.server_id(), &renamed, transport(&w.a), NOW)
+                .await
+                .map(|_| ());
+        assert!(matches!(refused, Err(FedError::Invalid(_))), "{refused:?}");
     }
 
     #[tokio::test]

@@ -1464,7 +1464,7 @@ impl<S: FedStore + Leases, C: Connector> Federation<S, C> {
                     let offered = signed.descriptor.identity_key.as_bytes().to_vec();
                     self.note_mismatch(&peer, &offered, None, now).await?;
                     kem_first_seen = None;
-                } else if signed.verify(now, Some(&pinned)).is_ok() {
+                } else if signed.verify(now, Some(&pinned)).is_ok() && signed.names(id).is_ok() {
                     let key_id = kem_key_id(&signed.descriptor.kem_key);
                     let first_seen = if kept_key_id.as_deref() == Some(key_id.as_slice()) {
                         kem_first_seen.unwrap_or(now)
