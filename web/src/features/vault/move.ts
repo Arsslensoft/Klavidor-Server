@@ -117,21 +117,31 @@ export function targetRefusal(
   return undefined;
 }
 
+/** The passkeys a login of an older app holds in a list of its own. */
+function heldPasskeys(item: VaultItem): unknown[] {
+  const list = item.data?.['passkeys'];
+  return Array.isArray(list) ? list : [];
+}
+
 /**
  * Whether moving `item` to `target` makes a passkey available to a space's members: a passkey going into a
  * collection of a space it is not in. The dialog says so before the move: "everyone in this space who can see
  * this item can sign in as you on the site".
  */
 export function sharesPasskey(item: VaultItem, target: MoveTarget): boolean {
-  return item.kind === 'passkey' && spaceOf(target.owner) !== null && !isHere(item, target);
+  const passkey = item.kind === 'passkey' || heldPasskeys(item).length > 0;
+  return passkey && spaceOf(target.owner) !== null && !isHere(item, target);
 }
 
 /** The site a passkey is for (its relying party), or its name when the body has none. */
 export function passkeySite(item: VaultItem): string {
   const data = item.data;
-  for (const key of ['rpId', 'rp']) {
-    const value = data?.[key];
-    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  for (const holder of [data, ...heldPasskeys(item)]) {
+    if (typeof holder !== 'object' || holder === null) continue;
+    for (const key of ['rpId', 'rp']) {
+      const value = (holder as Record<string, unknown>)[key];
+      if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    }
   }
   const name = data?.['name'];
   return typeof name === 'string' ? name : '';
@@ -154,6 +164,9 @@ export interface MoveOptions {
    */
   refresh?: (() => Promise<boolean>) | undefined;
 }
+
+/** What holds an item's earlier versions and passwords. */
+const EARLIER = ['history', 'previousPasswords', 'passwordHistory'];
 
 /**
  * Moves `item` to `target` and returns it in its new place. Between two collections of one space
@@ -197,10 +210,12 @@ export async function moveItem(
   if (relinks.length > MAX_RELINKS) throw new MoveError('too-many-links');
 
   // The body is kept as it is; its own id is dropped so the new one is stamped in. Into a space the
-  // item wasn't in it goes without its earlier versions: the members could read what it held before
-  // (kemlock-core docs/item-history.md, section 6).
+  // item wasn't in it goes without its earlier versions and passwords: the members could read what
+  // it held before (kemlock-core docs/item-history.md, section 6).
   const body: ItemData = { ...item.data, id: undefined };
-  if (spaceOf(target.owner) !== null) delete body['history'];
+  if (spaceOf(target.owner) !== null) {
+    for (const key of EARLIER) delete body[key];
+  }
   const oldFiles = serverFileIds(item.data);
   if (oldFiles.length === 0) {
     const [moved] = await saveBatch(
