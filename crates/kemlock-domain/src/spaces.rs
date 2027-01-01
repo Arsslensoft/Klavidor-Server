@@ -104,6 +104,8 @@ pub const MAX_COLLECTION_DEPTH: usize = 16;
 /// of either (docs/crypto.md, "Limits"), and what a request costs grows with both.
 pub const MAX_COLLECTIONS: usize = 1_000;
 pub const MAX_GROUPS: usize = 1_000;
+/// The most grants a space takes more of.
+pub const MAX_GRANTS: usize = 100_000;
 /// The first version of a space key or a collection key.
 pub const FIRST_KEY_VERSION: u32 = 1;
 

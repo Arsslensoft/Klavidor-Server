@@ -13,7 +13,7 @@ use crate::ports::{Clock, EventLog};
 
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, FIRST_KEY_VERSION, Grantee,
-    KeyDelta, MAX_COLLECTIONS, MemberState, SpaceError, SpaceState, check_sealed_name,
+    KeyDelta, MAX_COLLECTIONS, MAX_GRANTS, MemberState, SpaceError, SpaceState, check_sealed_name,
 };
 use kemlock_domain::{SpaceId, UserId};
 use std::collections::BTreeSet;
@@ -120,6 +120,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> CreateCollection<R,
             });
         }
 
+        if state.grants.len() + grants.len() > MAX_GRANTS {
+            return Err(SpaceError::Invalid("a space holds at most 100,000 grants").into());
+        }
         let mut after = state.clone();
         after.collections.push(collection.clone());
         after.grants.extend(grants.iter().copied());

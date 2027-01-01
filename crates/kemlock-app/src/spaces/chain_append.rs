@@ -31,7 +31,9 @@ use kemlock_crypto::space_chain::{
     self as sc, Body, ChainError, KeyRef, Limits, NameTarget, Reason, Record, SignedRecord,
 };
 use kemlock_domain::policies::is_exempt;
-use kemlock_domain::spaces::{CollectionId, MemberState, SpaceRole, apply_space_write};
+use kemlock_domain::spaces::{
+    CollectionId, MAX_GRANTS, MemberState, SpaceRole, apply_space_write,
+};
 use kemlock_domain::{
     ItemDraft, ItemFormat, ItemId, ItemLimits, ItemWrite, Owner, SpaceId, UserId,
 };
@@ -154,11 +156,6 @@ const MEMBER_BYTES_PER_DAY: u64 = 8 * 1024 * 1024;
 const ADMIN_BYTES_PER_DAY: u64 = 32 * 1024 * 1024;
 const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
-
-/// The most grants a space holds. Only the server applies this and [`GRANT_REACH`], and only to a
-/// record that adds to them, so every stored chain still verifies and can still be cut back
-/// (docs/crypto.md, A15).
-const SPACE_GRANTS: usize = 100_000;
 
 /// The most members a space's grants reach, counted once for each grant: a grant to a group reaches
 /// each of its members. It is every collection granted to every member once, and it bounds the work
@@ -1123,9 +1120,11 @@ fn grant_reach(state: &sc::State) -> u64 {
 }
 
 /// Why the server refuses the record that leads from `before` to `after`, when it adds to a space's
-/// grants past what the server takes ([`SPACE_GRANTS`], [`GRANT_REACH`]).
+/// grants past what the server takes ([`MAX_GRANTS`], [`GRANT_REACH`]). Only the server applies
+/// these, and only to a record that adds to the grants, so every stored chain still verifies and
+/// can still be cut back (docs/crypto.md, A15).
 fn over_limits(before: &sc::State, after: &sc::State) -> Option<&'static str> {
-    if after.grants.len() > SPACE_GRANTS && after.grants.len() > before.grants.len() {
+    if after.grants.len() > MAX_GRANTS && after.grants.len() > before.grants.len() {
         return Some("a space holds at most 100,000 grants");
     }
     let reach = grant_reach(after);

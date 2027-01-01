@@ -15,7 +15,7 @@ use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog};
 use kemlock_domain::SpaceId;
 use kemlock_domain::spaces::{
-    CollectionGrant, CollectionId, CollectionPermission, Grantee, SpaceError,
+    CollectionGrant, CollectionId, CollectionPermission, Grantee, MAX_GRANTS, SpaceError,
 };
 
 #[derive(Debug)]
@@ -55,6 +55,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> GrantAccess<R, V, C
             .grants
             .retain(|g| !(g.collection == collection && g.grantee == grantee));
         after.grants.push(grant);
+        if after.grants.len() > MAX_GRANTS && after.grants.len() > state.grants.len() {
+            return Err(SpaceError::Invalid("a space holds at most 100,000 grants").into());
+        }
         authority::check(&state, &after, actor.user, None)?;
 
         let holders = self.spaces.holders(space).await?;
