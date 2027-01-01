@@ -392,7 +392,10 @@ record checks, before it applies it:
    name another collection than the one the receiver has it in also needs its writer to be able to
    edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So
    a move and a later edit made on one replica before it syncs, by two people of whom the second
-   can't edit the first collection, are refused.) Any record of a space that names a collection (signed or not)
+   can't edit the first collection, are refused. Nothing a replica sends tells that from a write
+   that takes an item out of reach, so the refusal stands: the two servers then keep different
+   copies of the item until someone who may edit both collections changes it. The admin is told
+   once for the space (`federation.servers_left_apart`).) Any record of a space that names a collection (signed or not)
    must name one of that space: another space's is refused, one not known yet waits.
    A record's revision is refused above 4,294,967,295 or more than 10,000 above the highest the
    receiver holds of the item, so no record can take the head of an item for good. A signed record of a space without

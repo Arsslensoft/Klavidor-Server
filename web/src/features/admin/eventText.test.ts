@@ -44,7 +44,7 @@ const SERVER_ACTIONS = [
   'emergency.revoke',
   'federation.account_keys_differ', 'federation.erasure_forwarded', 'federation.vault_erased', 'federation.waiting_cancelled',
   'federation.waiting_resumed', 'federation.collection_id_taken', 'federation.item_id_taken',
-  'federation.member_keys_differ',
+  'federation.member_keys_differ', 'federation.servers_left_apart',
   'incident.export',
   'item.batch', 'item.delete', 'item.put',
   'passkey.delete', 'passkey.register', 'passkey.wrap',

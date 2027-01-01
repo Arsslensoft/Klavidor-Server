@@ -871,6 +871,9 @@ async fn apply_in(
         return Ok(ApplyOutcome::Refused);
     }
     if merge.head == key && moves_out_of_reach(txn, record).await? {
+        if let Owner::Space(space) = record.owner {
+            note_once(txn, "federation.servers_left_apart", space.0.to_string()).await?;
+        }
         return Ok(ApplyOutcome::Refused);
     }
     // One under replaced keys that is not kept still joins the log, so it is not taken again.

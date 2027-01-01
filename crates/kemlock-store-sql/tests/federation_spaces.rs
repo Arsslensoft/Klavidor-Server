@@ -813,6 +813,23 @@ async fn a_replicated_change_moves_no_item_out_of_a_collection_its_writer_may_no
         ReplicaStore::apply(&store, &moved, b"signature").await,
         Ok(ApplyOutcome::Refused)
     );
+    let filter = EventFilter {
+        action: Some("federation.servers_left_apart".to_owned()),
+        target: Some(space.0.to_string()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Refused)
+    );
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
 
     // The same change, accepted by the vault's home, has been asked there.
     let home = ServerInfo::server_id(&other);
