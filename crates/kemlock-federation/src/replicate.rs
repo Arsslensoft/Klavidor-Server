@@ -1132,13 +1132,7 @@ impl<S: FedStore> Replica<S> {
             tracing::warn!(error = %failure, "a change that does not parse was left out");
             return Ok(Err(false));
         };
-        let past: Vec<(Vec<u8>, u64)> = self
-            .store
-            .past_keys(origin)
-            .await?
-            .into_iter()
-            .map(|past| (past.key, past.replaced_at))
-            .collect();
+        let past = self.usable_past_keys(origin).await?;
         if !past.is_empty()
             && let Ok(record) = change::open_with_past_keys(envelope, &past)
         {
@@ -1162,6 +1156,28 @@ impl<S: FedStore> Replica<S> {
         tracing::warn!(%origin, error = %failure, "a change that can't be verified was left out");
         // An origin whose key may still arrive (a peer vouches for it) is worth asking for again.
         Ok(Err(!keys.contains_key(&origin)))
+    }
+
+    /// The keys `origin` replaced that may still verify what it signed before, each with when it
+    /// was replaced. None for a peer this server has revoked or holds contested, and never one
+    /// whose revocation it holds: a revoked key verifies nothing.
+    async fn usable_past_keys(&self, origin: ServerId) -> Result<Vec<(Vec<u8>, u64)>> {
+        let past = self.store.past_keys(origin).await?;
+        if past.is_empty()
+            || self
+                .store
+                .get_peer(origin)
+                .await?
+                .is_some_and(|peer| peer.state != PeerState::Paired)
+        {
+            return Ok(Vec::new());
+        }
+        let revoked = self.revoked_keys(origin).await?;
+        Ok(past
+            .into_iter()
+            .filter(|past| !revoked.contains(&past.key))
+            .map(|past| (past.key, past.replaced_at))
+            .collect())
     }
 
     /// Verifies and applies records of `vault`. A record that no key of its origin verifies is left
@@ -2201,6 +2217,84 @@ mod tests {
         let report = t.b.pull(&mut channel, a, t.vault).await.expect("pull");
         assert_eq!((report.counts.applied, report.counts.refused), (0, 1));
         assert_eq!(t.b.store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_key_verifies_nothing_once_it_or_its_peer_is_revoked() {
+        use crate::keyrecs::{KeyRecord, KeyStore, StoredKeyRecord};
+        let t = two().await;
+        let a = t.a.server_id();
+        let now = crate::session::unix_now();
+        let item = ItemId::random();
+        t.a.store
+            .put(draft(item, t.vault, None, 1, 1_000))
+            .expect("put");
+        let old = t.a.identity().public.as_bytes().to_vec();
+        let new =
+            crate::crypto::sign_public(&sig1::SigningKey::from_bytes(&[9; 64])).expect("a key");
+        t.b.store
+            .set_peer_identity(a, new.as_bytes())
+            .await
+            .expect("pinned");
+        t.b.store
+            .push_past_key(a, &old, now - 10_000)
+            .await
+            .expect("kept");
+        let entry =
+            t.a.store
+                .export_items(t.vault, &[item])
+                .await
+                .expect("read")
+                .remove(0);
+        let record = ChangeRecord::from_item(&entry.item, entry.lineage.clone());
+        let envelope = Signed {
+            body: record.to_body(),
+            signature: record
+                .sign(&t.a.identity().signing)
+                .expect("signed")
+                .signature,
+        }
+        .encode();
+        let envelopes = [envelope];
+
+        t.b.store
+            .set_peer_state(a, PeerState::Contested)
+            .await
+            .expect("contested");
+        let counts =
+            t.b.apply_envelopes(a, t.vault, &envelopes)
+                .await
+                .expect("read");
+        assert_eq!((counts.applied, counts.refused), (0, 1));
+
+        t.b.store
+            .set_peer_state(a, PeerState::Paired)
+            .await
+            .expect("paired");
+        let revocation = KeyRecord::Revocation {
+            server: a,
+            key: old.clone(),
+            issued_at: now,
+        };
+        t.b.store
+            .put_key_record(&StoredKeyRecord {
+                server: a,
+                kind: "revocation".to_owned(),
+                issued_at: now,
+                envelope: Signed {
+                    body: revocation.to_body(),
+                    signature: vec![0; 1],
+                }
+                .encode(),
+            })
+            .await
+            .expect("kept");
+        let counts =
+            t.b.apply_envelopes(a, t.vault, &envelopes)
+                .await
+                .expect("read");
+        assert_eq!((counts.applied, counts.refused), (0, 1));
+        assert_eq!(t.b.store.len(), 0);
     }
 
     #[tokio::test]
