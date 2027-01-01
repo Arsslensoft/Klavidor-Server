@@ -7,15 +7,22 @@
 //! it stores a new random mark, which every sync cursor given from then on carries: a cursor
 //! without it was made before the restore and is refused (`full-sync-required`).
 //!
+//! A restore also brings back whatever was revoked since the backup: a device signed out, an
+//! agent removed. So it ends every session: the refresh tokens go, and every device signs in
+//! again, as it must after a password change; the agents' runners are revoked and have to be
+//! paired again.
+//!
 //! It also drops the withdrawals the backup had queued for other servers. They say what an admin
 //! stopped then, which may have been taken up again since; the admin can stop it again. The
 //! erasures of vaults that are gone stay.
 
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
+use crate::convert::utc;
+use crate::tables::agents::runners;
 use crate::tables::federation::vault_federation;
 use crate::tables::federation_wiring::federation_erasures;
-use crate::tables::{job_leases, server_meta, settings};
+use crate::tables::{job_leases, refresh_tokens, server_meta, settings};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::ServerId;
 use sea_orm::ActiveValue::Set;
@@ -24,6 +31,8 @@ use sea_orm::{
     ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter,
     TransactionTrait,
 };
+use sea_orm_migration::SchemaManager;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// The `settings` key of the mark.
@@ -40,7 +49,7 @@ async fn mark(db: &DatabaseConnection) -> Result<(), StoreError> {
     txn.commit().await.store()
 }
 
-/// The two changes of a restore mark, inside the caller's transaction.
+/// The changes of a restore mark, inside the caller's transaction.
 pub(crate) async fn mark_in(txn: &DatabaseTransaction) -> Result<(), StoreError> {
     // Only here: with `ExprTrait` in scope, `Column::eq` would be ambiguous.
     let ahead = {
@@ -54,7 +63,37 @@ pub(crate) async fn mark_in(txn: &DatabaseTransaction) -> Result<(), StoreError>
         .await
         .store()?;
     drop_restored_withdrawals(txn).await?;
+    end_restored_sessions(txn).await?;
     put(txn, MARK_KEY, Uuid::new_v4().to_string()).await
+}
+
+/// Ends the sessions the rows bring back, some of which were revoked after the backup was made.
+async fn end_restored_sessions(txn: &DatabaseTransaction) -> Result<(), StoreError> {
+    refresh_tokens::Entity::delete_many()
+        .exec(txn)
+        .await
+        .store()?;
+    // A copy from before an upgrade may be older than the agents' tables or their newest columns.
+    if !SchemaManager::new(txn)
+        .has_column("agent_runners", "revoked_at")
+        .await
+        .store()?
+    {
+        return Ok(());
+    }
+    runners::Entity::update_many()
+        .set(runners::ActiveModel {
+            revoked: Set(true),
+            revoked_at: Set(Some(utc(OffsetDateTime::now_utc()))),
+            access_token_hash: Set(vec![0u8; 32]),
+            refresh_token_hash: Set(vec![0u8; 32]),
+            ..Default::default()
+        })
+        .filter(runners::Column::Revoked.eq(false))
+        .exec(txn)
+        .await
+        .store()?;
+    Ok(())
 }
 
 /// A queued entry whose vault is still held here asks a server to remove its copy of a vault that

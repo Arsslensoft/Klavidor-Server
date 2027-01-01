@@ -569,6 +569,12 @@ pub async fn restore(config: &Config, options: &RestoreOptions) -> Result<Restor
     if manifest.attachments == Attachments::External {
         notes.push("the archive's attachments were in a bucket and are not part of it".to_owned());
     }
+    notes.push(
+        "every device has to sign in again and every agent has to be paired again. Anything else \
+         changed since the archive was made is undone: check disabled and removed accounts, \
+         removed passkeys and two-step methods, space members and changed passwords"
+            .to_owned(),
+    );
     Ok(RestoreReport {
         created_at: manifest.created_at.clone(),
         tables: manifest.tables.len(),

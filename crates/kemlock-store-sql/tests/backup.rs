@@ -5,7 +5,9 @@
 mod common;
 
 use common::{MADE_AT, device, draft, external, file, file_url, memory, put, unique_email, user};
-use kemlock_app::ports::{DeviceRepo, ItemStore, StoreError, UserRepo};
+use kemlock_app::ports::{
+    DeviceRepo, ItemStore, RefreshToken, StoreError, TokenRepo, UserRepo,
+};
 use kemlock_app::privacy::{NewSignIn, PrivacyLog, PrivacySettings};
 use kemlock_domain::privacy::{Retention, SignInOutcome};
 use kemlock_domain::{ItemId, Owner, ServerId};
@@ -320,6 +322,32 @@ async fn a_restored_database_is_marked_and_gives_no_sequence_number_twice() {
 
     store.mark_restored().await.expect("marked again");
     assert_ne!(store.restore_mark().await, Ok(Some(first)));
+}
+
+/// A session revoked after the backup was made would otherwise be live again.
+#[tokio::test]
+async fn a_restore_ends_every_session() {
+    let store = memory().await;
+    let account = user(&unique_email("sessions"));
+    UserRepo::insert(&store, &account).await.expect("account");
+    let phone = device(account.id, "Pixel", MADE_AT);
+    DeviceRepo::upsert(&store, &phone).await.expect("device");
+    let token = RefreshToken {
+        hash: [7; 32],
+        family: uuid::Uuid::new_v4(),
+        user: account.id,
+        device: phone.id,
+        security_stamp: uuid::Uuid::new_v4(),
+        created_at: MADE_AT,
+        expires_at: MADE_AT + time::Duration::days(30),
+        used_at: None,
+        successor_salt: None,
+    };
+    TokenRepo::insert(&store, &token).await.expect("a session");
+
+    store.mark_restored().await.expect("marked");
+
+    assert_eq!(TokenRepo::find(&store, token.hash).await, Ok(None));
 }
 
 #[tokio::test]
