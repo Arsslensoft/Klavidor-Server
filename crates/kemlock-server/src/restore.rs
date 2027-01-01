@@ -594,7 +594,7 @@ fn stage_files(
             } else {
                 notes.push(skipped_data_file_note(name));
             }
-        } else if let Some(relative) = entry.path.strip_prefix("attachments/") {
+        } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
             match attachments_folder {
                 Some(folder) => staged.push(stage(&from, &folder.join(relative))?),
                 None => {
@@ -783,7 +783,7 @@ pub async fn restore_check(
                 copy_file(&from, &data.join(name))?;
                 files += 1;
             }
-        } else if let Some(relative) = entry.path.strip_prefix("attachments/") {
+        } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
             copy_file(&from, &data.join("attachments").join(relative))?;
             files += 1;
         }

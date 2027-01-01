@@ -452,6 +452,16 @@ fn safe_relative(path: &Path) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+/// A manifest's path for a file, when it is written the one way this server writes it: names with
+/// a single `/` between them. `Path` reads `attachments//etc/x` as if the empty name were not
+/// there, but what is left of the text after `attachments/` starts at the root.
+fn manifest_file_path(path: &str) -> Option<PathBuf> {
+    path.split('/')
+        .all(|name| !matches!(name, "" | "." | ".."))
+        .then(|| safe_relative(Path::new(path)))
+        .flatten()
+}
+
 /// How much an archive may unpack to. Backups are age-encrypted to a public key, so anyone who can
 /// write the backup destination can make an archive; without a limit a small one (zstd squeezes
 /// zeros a thousandfold) fills the disk of whoever restores it.
@@ -596,7 +606,7 @@ pub fn verify_unpacked(dir: &Path) -> Result<Manifest, BackupError> {
     manifest.check_names()?;
 
     for entry in &manifest.files {
-        let relative = safe_relative(Path::new(&entry.path)).ok_or_else(|| {
+        let relative = manifest_file_path(&entry.path).ok_or_else(|| {
             BackupError::Verify(format!("{} isn't a path inside the archive", entry.path))
         })?;
         let path = dir.join(relative);
@@ -1231,6 +1241,20 @@ mod tests {
         assert_eq!(safe_relative(Path::new("/etc/passwd")), None);
         assert_eq!(safe_relative(Path::new("a/../../x")), None);
         assert_eq!(safe_relative(Path::new("")), None);
+        assert_eq!(
+            manifest_file_path("attachments/ab/abcdef"),
+            Some(PathBuf::from("attachments/ab/abcdef"))
+        );
+        for bad in [
+            "attachments//etc/cron.d/job",
+            "attachments/./x",
+            "attachments/../x",
+            "/attachments/x",
+            "attachments/x/",
+            "",
+        ] {
+            assert_eq!(manifest_file_path(bad), None, "{bad}");
+        }
     }
 
     #[cfg(unix)]
