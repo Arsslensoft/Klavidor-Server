@@ -486,12 +486,12 @@ That is acceptable because none of them is the only thing standing in the way: a
 second-step challenge are sealed with the shared server key and bound to the DPoP key of the device
 that asked for them, an access token is bound to its device's key too, so a captured proof or state
 is no use without that key, and the part that decides whether a guess may be made is shared. The
-count of second-step attempts (authenticator codes, security keys, recovery codes, and the proofs
-for changing a method) is kept in the database, per account: an attempt is reserved there before
-the code is checked, so the limit (5 in 15 minutes by default, then doubling waits) holds across
-replicas and restarts and parallel guesses can't all pass it. Open second-step challenges per
-account, the admin console's step-up, mailed setup codes, and the slowdown after many wrong
-passwords for one account are per replica. To keep a per-address limit as set, send each client
+count of second-step attempts (authenticator codes, security keys, recovery codes, the proofs for
+changing a method, and the admin console's step-ups, by password too) is kept in the database, per
+account: an attempt is reserved there before the code is checked, so the limit (5 in 15 minutes by
+default, then doubling waits) holds across replicas and restarts and parallel guesses can't all
+pass it. Open second-step challenges per account, mailed setup codes, and the slowdown after many
+wrong passwords for one account are per replica. To keep a per-address limit as set, send each client
 address to one replica (a load balancer's source-address affinity) or divide the limit by the
 number of replicas in the console. Prefer the affinity: a sign-in is counted by the replica that
 takes its first message, and given back by the one that takes the second, so without it a person

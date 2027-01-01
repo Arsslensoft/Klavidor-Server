@@ -269,8 +269,10 @@ where
             .map_err(rate_limited)?;
         Self::password_may_step_up(&env, &caller).await?;
         let message = decode("request", &request.request)?;
-        // Each start answered is a guess at the password until a right one follows, as at sign-in,
-        // and counts for the address it came from.
+        // Each start answered is a guess at the password until a right one follows: a client that
+        // finds it wrong in the answer sends no finish. So it counts against the account, from
+        // whatever address it comes, and for the address as well, as at sign-in.
+        reserve_step_up(&env.api, caller.actor.user, now).await?;
         let guesses = &env.api.limits.guesses;
         let source = step_up_source(&caller);
         guesses.reserve(&source, now).map_err(rate_limited)?;
@@ -320,6 +322,7 @@ where
             .password_finish(&caller.actor, &login_state, &finalization)
             .await;
         if finished.is_ok() {
+            forget_step_up(&env.api, caller.actor.user).await;
             env.api.limits.account.clear(&account);
             env.api.limits.guesses.clear(&step_up_source(&caller));
         }

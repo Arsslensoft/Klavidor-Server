@@ -637,6 +637,28 @@ async fn wrong_passkey_answers_are_slowed_down_with_the_codes() {
     assert_eq!(waiting.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// The answer to a start already says whether the password was right, so starts alone are counted
+/// against the account.
+#[tokio::test]
+async fn password_step_up_starts_left_unfinished_count_against_the_account() {
+    let rig = Rig::new();
+    let root = rig.password_admin(ADMIN).await;
+    let (_, request) =
+        kemlock_crypto::opaque::client_login_start(&common::PASSWORD).expect("start");
+    let start = || {
+        root.send(
+            "POST",
+            "/admin/v1/step-up/password/start",
+            Some(json!({"request": b64(&request)})),
+            None,
+        )
+    };
+    for _ in 0..5 {
+        assert_eq!(start().await.status, StatusCode::OK);
+    }
+    assert_eq!(start().await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn a_step_up_login_state_finishes_once_and_only_for_its_admin() {
     let rig = Rig::new();
