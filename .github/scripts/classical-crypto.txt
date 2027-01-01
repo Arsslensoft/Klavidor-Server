@@ -109,3 +109,4 @@ web/src/features/vault/CryptoWarningNotices.tsx  Shows the weak RSA warning.
 web/src/features/admin/PeerSecurity.tsx  Names the server-to-server suites, each with ML-KEM-1024.
 web/src/features/admin/fingerprint.ts  Names sig1 and sig2: ML-DSA + Ed25519.
 web/src/features/admin/fixtures.ts  Sample server-to-server suites for the console's tests.
+web/src/features/vault/forms/certFixture.ts  Makes the sample certificates of the key tests.
