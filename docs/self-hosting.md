@@ -581,6 +581,14 @@ first starts with this release. A release before this one made new ones in every
 signed in to such a pod may have pinned an identity key that no longer exists, and refuse the one
 the replicas now share.
 
+### Upgrading a chart up to 0.7.1 with `database.url`
+
+Those charts wrote a hash of the database URL, password included, on the pod template, and
+Kubernetes keeps the ten last ReplicaSets with their templates. Whoever may read them but not
+Secrets (the built-in `view` role) can test password guesses against it. If a release had
+`database.url` set, change the database password after upgrading, or delete the old ReplicaSets
+(`kubectl get rs` lists them; the ones with no pods are old).
+
 ### Kubernetes without a volume
 
 With `persistence.enabled=false`, `/data` goes with the pod, so the chart also needs
