@@ -57,6 +57,10 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
     /// `GET /kem/v1/config`: what a client reads before signing in. With `?vault=user:<uuid>` (or
     /// `space:<uuid>`, repeated up to 32 times) it also lists the servers of those vaults that
     /// are federated here, the home first.
+    ///
+    /// The lists are given with no sign-in, unlike the rest of a vault: a device whose home is
+    /// gone reads them from a replica where it has no session yet. Only the random id of the
+    /// vault stands in the way.
     pub(crate) async fn handle_config(
         State(api): State<Self>,
         MaybeView(view): MaybeView,

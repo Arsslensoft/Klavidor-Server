@@ -4,14 +4,17 @@
 //! per-source limits stop one address; many addresses together are slowed by the account's own
 //! limits. This gate bounds what is left: for one account at most one finish is in flight, and
 //! the next starts at least [`MIN_INTERVAL`] after the last ended. A finish that finds another in
-//! flight waits its turn (in order), so the right password is only ever later, never refused.
+//! flight waits its turn (in order).
 //!
-//! So that the owner is not queued behind an unbounded line, at most [`MAX_WAITING`] finishes wait
-//! per account, and at most [`MAX_PER_SOURCE`] of them from one source, so that no one or two
-//! senders fill it; one that arrives past that gets no turn, and the caller answers it 429 with a
+//! At most [`MAX_WAITING`] finishes wait in a line, and at most [`MAX_PER_SOURCE`] of them from one
+//! source; one that arrives past that gets no turn, and the caller answers it 429 with a
 //! `Retry-After` without running it (see `attempts::begin_password_attempt`). That keeps both
-//! the rate and the number of checks in flight for the account bounded by the queue, not by how
-//! many requests arrive.
+//! the rate and the number of checks in flight bounded by the queue, not by how many requests
+//! arrive.
+//!
+//! Strangers can fill a line, so a finish that already proves the password waits in a second line
+//! of the account, which only whoever holds the password can join: the right password is only ever
+//! later, never refused.
 
 use kemlock_crypto::hash;
 use std::collections::HashMap;

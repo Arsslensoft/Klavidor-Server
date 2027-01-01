@@ -35,8 +35,8 @@ pub struct SsoConfig {
     /// `KEMLOCK_BROWSER_EXTENSION_IDS`: the ids of the Klavidor browser extensions whose redirect
     /// addresses a `KemlockBrowser` device may use, lower case. Empty: none may.
     pub browser_extension_ids: Vec<String>,
-    /// `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK`: take a sign-in that was asked to be made anew when
-    /// the provider says nothing of when it happened. Off by default.
+    /// `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK`: take a sign-in as made anew when the provider says
+    /// nothing of when it happened. Off by default. An old time is refused either way.
     pub allow_unproven_unlock: bool,
 }
 

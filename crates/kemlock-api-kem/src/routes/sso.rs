@@ -94,9 +94,10 @@ pub(crate) struct StartRequest {
     /// device.
     #[schema(value_type = Option<String>)]
     pub kind: Option<DeviceKind>,
-    /// The provider is to ask the person to sign in again, even where it still holds a session
-    /// for them. `finish` then refuses (`sso-sign-in-not-fresh`) unless the provider shows it
-    /// did. The web vault asks this to open a vault that was locked.
+    /// Every sign-in asks the provider to have the person sign in again. With this, `finish`
+    /// also refuses the sign-in unless the provider shows that they did: `sso-sign-in-not-fresh`
+    /// when it names an earlier time, `sso-sign-in-time-missing` when it names none. The web
+    /// vault asks this to open a vault that was locked.
     #[serde(default)]
     pub fresh_login: Option<bool>,
 }
@@ -139,6 +140,9 @@ pub(crate) struct FinishResponse {
     /// The provider did multi-factor authentication, so Klavidor's own second step was skipped:
     /// show "Via SSO".
     pub mfa_via_sso: bool,
+    /// The provider showed that the person signed in for this request. A client that had locked
+    /// its vault opens it again on this sign-in only when true.
+    pub proven_fresh: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -201,6 +205,10 @@ impl From<SsoError> for Problem {
             SsoError::NotFresh => forbidden(
                 "sso-sign-in-not-fresh",
                 "The identity provider didn't ask you to sign in again",
+            ),
+            SsoError::NoSignInTime => forbidden(
+                "sso-sign-in-time-missing",
+                "The identity provider didn't say when you signed in",
             ),
             SsoError::NoAccount => forbidden(
                 "sso-no-account",
@@ -431,6 +439,7 @@ where
     }
     let signed_in = finished?;
     let (new_account, mfa_via_sso) = (signed_in.new_account, signed_in.mfa_via_sso);
+    let proven_fresh = signed_in.proven_fresh;
     if let Some(provider) = signed_in.linked_to.clone() {
         tell_owner(
             &api,
@@ -450,6 +459,7 @@ where
             methods: None,
             new_account,
             mfa_via_sso,
+            proven_fresh,
         },
         SignedIn::SecondStep(step) => FinishResponse {
             status: "two_factor_required".to_owned(),
@@ -463,6 +473,7 @@ where
             ),
             new_account,
             mfa_via_sso,
+            proven_fresh,
         },
     }))
 }

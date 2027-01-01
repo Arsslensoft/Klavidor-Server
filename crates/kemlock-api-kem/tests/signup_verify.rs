@@ -9,6 +9,7 @@ use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::ports::{Clock, UserRepo};
 use kemlock_domain::UserId;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use time::Duration;
 
@@ -164,6 +165,41 @@ async fn a_token_of_an_account_held_after_signing_in_stops_working() {
     assert_eq!(freed.status, StatusCode::OK, "{:?}", freed.json());
 }
 
+/// A mail server that stops answering once told to.
+#[derive(Clone, Default)]
+struct Stuck(Arc<AtomicBool>);
+
+impl Outbox for Stuck {
+    fn deliver(&self, _notice: Notice) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if self.0.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn asking_for_a_new_link_is_answered_without_waiting_for_the_mail() {
+    let mail = Stuck::default();
+    let app = App::mailing(true, Arc::new(mail.clone()));
+    app.api.live.set_signups_verify(true);
+    let client = app.client();
+    let (made, _user) = register(&client, EMAIL, None).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    mail.0.store(true, Ordering::SeqCst);
+    app.clock.advance(Duration::minutes(6));
+
+    let asked = client.post(
+        "/kem/v1/accounts/confirm-email/resend",
+        json!({"email": EMAIL}),
+    );
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+        .await
+        .expect("a held account's answer doesn't wait for its mail");
+    assert_eq!(asked.status, StatusCode::ACCEPTED);
+}
+
 #[tokio::test]
 async fn a_new_link_is_mailed_on_asking_and_only_when_one_is_due() {
     let (app, mailbox) = app(true);
@@ -180,13 +216,16 @@ async fn a_new_link_is_mailed_on_asking_and_only_when_one_is_due() {
     };
     // Too soon: the answer is the same, and nothing is sent.
     assert_eq!(ask(EMAIL).await.status, StatusCode::ACCEPTED);
+    app.api.background.drain().await;
     assert_eq!(mailbox.tokens(EMAIL).len(), 1);
     // An address with no account gets the same answer and no mail.
     assert_eq!(ask("nobody@example.org").await.status, StatusCode::ACCEPTED);
+    app.api.background.drain().await;
     assert!(mailbox.tokens("nobody@example.org").is_empty());
 
     app.clock.advance(Duration::minutes(6));
     assert_eq!(ask(EMAIL).await.status, StatusCode::ACCEPTED);
+    app.api.background.drain().await;
     let tokens = mailbox.tokens(EMAIL);
     assert_eq!(tokens.len(), 2);
 

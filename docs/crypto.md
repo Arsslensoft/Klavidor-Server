@@ -339,8 +339,10 @@ pending change of address, which was made from the old password and would put it
 account deletes it. Events carry no address.
 
 **No account enumeration.** Asking for an address another account has looks, to whoever asks, like
-asking for a free one. `credentials/start` evaluates the server's half of OPAQUE for random bytes
-instead of that address and never for another account's identifier, and the ticket has the same size;
+asking for a free one. `credentials/start` evaluates the server's half of OPAQUE for the address
+asked for, whether or not an account has it, as a registration's start does: the same request gets
+the same answer each time. Each such start counts as a password guess at that address, and the
+ticket has the same size;
 `POST /account/email` answers `202` with the same body, keeps a pending change that shows on the
 profile as any other does, and tells the old address as ever. The address itself is mailed a notice
 that it already has an account, that nothing was changed, and no link; the pending change that

@@ -8,11 +8,12 @@ use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
 use crate::tables::admin::user_state;
 use crate::tables::federation::vault_federation;
-use crate::tables::federation_wiring::replicated_accounts;
+use crate::tables::federation_wiring::{erased_accounts, replicated_accounts};
+use crate::tables::space_tables::members;
 use crate::tables::sso::identities;
 use crate::tables::{
-    account_bundles, email_changes, email_confirmations, passkeys, pending_erasures, recovery_kits,
-    users,
+    account_bundles, email_changes, email_confirmations, erased_owners, passkeys, pending_erasures,
+    recovery_kits, users,
 };
 use kemlock_app::ports::{EmailConfirmation, FirstCopy, StoreError, StoredBundle, UserRepo};
 use kemlock_domain::{
@@ -209,6 +210,47 @@ pub(super) async fn release_address<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// Refuses a registration under an id this server still holds something for: an account or a
+/// vault erased here, another server's account or personal vault, or a place in a space. The
+/// person who registers chooses the id, and the new account would get what it names. Call after
+/// the row is written, so that an erasure that was removing the id's old row has committed.
+pub(super) async fn refuse_used_id<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    id: UserId,
+) -> Result<(), StoreError> {
+    let vault = (i16::from(Owner::TYPE_USER), id.0);
+    let used = erased_accounts::Entity::find_by_id(id.0)
+        .one(conn)
+        .await
+        .store()?
+        .is_some()
+        || erased_owners::Entity::find_by_id(vault)
+            .one(conn)
+            .await
+            .store()?
+            .is_some()
+        || vault_federation::Entity::find_by_id(vault)
+            .one(conn)
+            .await
+            .store()?
+            .is_some()
+        || replicated_accounts::Entity::find_by_id(id.0)
+            .one(conn)
+            .await
+            .store()?
+            .is_some()
+        || members::Entity::find()
+            .filter(members::Column::UserId.eq(id.0))
+            .count(conn)
+            .await
+            .store()?
+            > 0;
+    if used {
+        return Err(StoreError::Duplicate);
+    }
+    Ok(())
+}
+
 /// The account's row and its first bundle, in the caller's transaction.
 pub(crate) async fn insert_account(
     txn: &DatabaseTransaction,
@@ -343,18 +385,19 @@ impl UserRepo for SqlStore {
 
     /// The account that holds `email` here: never a space copy, which holds no address.
     async fn by_email(&self, email: &Email) -> Result<Option<User>, StoreError> {
-        let Some(row) = users::Entity::find()
+        let row = users::Entity::find()
             .filter(users::Column::Email.eq(email.as_str()))
             .one(self.reader())
             .await
-            .store()?
-        else {
-            return Ok(None);
-        };
-        if is_space_copy(self.reader(), self.origin(), row.id).await? {
-            return Ok(None);
+            .store()?;
+        // Asked for an address with no account too, under an id nothing has: sign-in answers alike
+        // for both, and one query more for an account would tell them apart by time.
+        let id = row.as_ref().map_or_else(Uuid::nil, |row| row.id);
+        let copy = is_space_copy(self.reader(), self.origin(), id).await?;
+        match row {
+            Some(row) if !copy => row.into_domain(self.columns()).map(Some),
+            _ => Ok(None),
         }
-        row.into_domain(self.columns()).map(Some)
     }
 
     async fn bundle_at(
@@ -407,6 +450,7 @@ impl UserRepo for SqlStore {
         let txn = self.writer().begin().await.store()?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         insert_account(&txn, user, self.columns()).await?;
+        refuse_used_id(&txn, user.id).await?;
         // A failure above drops the transaction, which rolls it back.
         txn.commit().await.store()
     }
@@ -429,6 +473,7 @@ impl UserRepo for SqlStore {
         .await
         .store()?;
         keep_bundle(&txn, user).await?;
+        refuse_used_id(&txn, user.id).await?;
         sign_from_the_start(&txn, user, resilience).await?;
         txn.commit().await.store()
     }
@@ -526,6 +571,7 @@ impl UserRepo for SqlStore {
             .await
             .store()?;
         keep_bundle(&txn, user).await?;
+        refuse_used_id(&txn, user.id).await?;
         email_confirmations::Entity::insert(email_confirmations::ActiveModel {
             user_id: Set(user.id.0),
             token_hash: Set(token_hash.to_vec()),
@@ -561,6 +607,7 @@ impl UserRepo for SqlStore {
         .await
         .store()?;
         keep_bundle(&txn, user).await?;
+        refuse_used_id(&txn, user.id).await?;
         sign_from_the_start(&txn, user, resilience).await?;
         email_confirmations::Entity::insert(email_confirmations::ActiveModel {
             user_id: Set(user.id.0),

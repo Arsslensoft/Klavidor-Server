@@ -10,6 +10,15 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+### Upgrading
+
+**Single sign-on now asks the person to sign in at the provider.** A locked web vault opens with it
+only when the ID token says that sign-in is of now. Microsoft Entra ID needs `auth_time` as an
+optional claim on the ID token. Google is asked for that claim, and is not sent `prompt=login`. A
+provider that never says when the person signed in leaves a locked vault to a passkey, another
+device or the Recovery Kit, unless `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true`. See "Single sign-on"
+in [the self-hosting guide](docs/self-hosting.md#single-sign-on-and-linking-by-email-kemlock_sso_).
+
 ### Added
 
 - An owner can delete a space from its page in the web vault, after typing its name and proving who they

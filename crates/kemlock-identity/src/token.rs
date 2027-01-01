@@ -53,6 +53,11 @@ pub fn flexible_bool(value: Option<&Value>) -> Option<bool> {
     }
 }
 
+fn seconds(value: &Value) -> Option<i64> {
+    let fraction = || value.as_f64().filter(|at| at.is_finite()).map(|at| at as i64);
+    value.as_i64().or_else(fraction)
+}
+
 fn text(payload: &Value, name: &str) -> Option<String> {
     payload
         .get(name)
@@ -77,7 +82,8 @@ pub fn identity_claims(payload: &Value) -> Result<IdentityClaims, SsoError> {
         amr: string_list(payload.get("amr")),
         groups: string_list(payload.get("groups")),
         session_id: text(payload, "sid"),
-        auth_time: payload.get("auth_time").and_then(Value::as_i64),
+        // A number of seconds, which a provider may write with a fraction.
+        auth_time: payload.get("auth_time").and_then(seconds),
     })
 }
 
@@ -158,6 +164,25 @@ mod tests {
         assert!(claims.amr.is_empty());
         assert!(claims.groups.is_empty());
         assert_eq!(claims.session_id, None);
+        assert_eq!(claims.auth_time, None);
+    }
+
+    #[test]
+    fn auth_time_may_be_written_with_a_fraction() {
+        let claims = identity_claims(&json!({
+            "iss": "i",
+            "sub": "s",
+            "auth_time": 1_800_000_000.7,
+        }))
+        .expect("valid");
+        assert_eq!(claims.auth_time, Some(1_800_000_000));
+        let whole = identity_claims(&json!({
+            "iss": "i",
+            "sub": "s",
+            "auth_time": 1_800_000_000,
+        }))
+        .expect("valid");
+        assert_eq!(whole.auth_time, Some(1_800_000_000));
     }
 
     #[test]

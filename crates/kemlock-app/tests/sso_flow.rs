@@ -347,7 +347,6 @@ async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn,
         .await
         .expect("start works");
     let asked = sso.provider.last_request().expect("the provider was asked");
-    assert!(asked.fresh_login, "the provider is asked for a new login");
     let redirect = sso
         .callback()
         .execute(CallbackInput {
@@ -365,17 +364,32 @@ async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn,
 async fn a_sign_in_to_be_made_anew_needs_a_login_of_now() {
     let sso = Sso::new();
     let now = sso.world.env.now().unix_timestamp();
-    // A session the provider kept from an hour ago, and a provider that says nothing.
-    for stale in [Some(now - 3600), None] {
-        let refused = fresh_sign_in(&Sso::new(), stale).await;
-        assert_eq!(refused.map(|_| ()), Err(SsoError::NotFresh), "{stale:?}");
+    // A session the provider kept from an hour ago, and a provider that says nothing: each is
+    // told apart, as the second is for the admin to set right.
+    for (said, refusal) in [
+        (Some(now - 3600), SsoError::NotFresh),
+        (None, SsoError::NoSignInTime),
+    ] {
+        let refused = fresh_sign_in(&Sso::new(), said).await;
+        assert_eq!(refused.map(|_| ()), Err(refusal), "{said:?}");
     }
-    assert!(fresh_sign_in(&sso, Some(now)).await.is_ok());
+    assert!(
+        fresh_sign_in(&sso, Some(now))
+            .await
+            .expect("it is of now")
+            .proven_fresh
+    );
 
-    // The admin may take a provider that says nothing, never one that says an old login.
+    // The admin may take a provider that says nothing, never one that was asked for a new login
+    // and says an old one.
     let mut allowing = Sso::new();
     allowing.config = allowing.config.with_unproven_unlock(true);
-    assert!(fresh_sign_in(&allowing, None).await.is_ok());
+    assert!(
+        fresh_sign_in(&allowing, None)
+            .await
+            .expect("the setting takes it")
+            .proven_fresh
+    );
     let mut allowing = Sso::new();
     allowing.config = allowing.config.with_unproven_unlock(true);
     assert_eq!(
@@ -384,13 +398,58 @@ async fn a_sign_in_to_be_made_anew_needs_a_login_of_now() {
     );
 }
 
+/// Google is asked with the account chooser, not a new login. An old time is still no proof of
+/// this request; a missing one is taken only when the admin allows it.
+#[tokio::test]
+async fn google_is_held_to_the_same_proof_as_any_other_provider() {
+    const GOOGLE: &str = "https://accounts.google.com";
+
+    let sso = Sso::new();
+    sso.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(allowing.world.env.now().unix_timestamp() - 3600);
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(
+        !signed_in.proven_fresh,
+        "an old time is refused even with the setting"
+    );
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = None;
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(signed_in.proven_fresh);
+}
+
 #[tokio::test]
 async fn an_ordinary_sign_in_takes_a_session_the_provider_kept() {
     let sso = Sso::new();
     let mut said = claims("sub-1", "ada@example.org");
     said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
     sso.provider.say(said);
-    assert!(sso.sign_in("provider-code-1").await.is_ok());
+    // It signs in, and says it is no proof for opening a locked vault.
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let sso = Sso::new();
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(signed_in.proven_fresh, "a login of now needs no second trip");
 }
 
 #[tokio::test]
@@ -1116,6 +1175,45 @@ async fn linking_by_email_can_be_turned_off() {
         Err(SsoError::LinkingNotAllowed)
     );
     assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
+async fn an_sso_session_is_as_old_as_the_sign_in_at_the_provider() {
+    let sso = Sso::new();
+    make_user(&sso.world, "ada@example.org").await;
+    let hours_ago = sso.world.env.now() - time::Duration::hours(3);
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(hours_ago.unix_timestamp());
+    sso.provider.say(said);
+    sso.sign_in("provider-code-1").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started.unix_timestamp(), hours_ago.unix_timestamp());
+
+    // A provider that doesn't say when: the sign-in works, and is never a fresh one.
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = None;
+    sso.provider.say(said);
+    sso.sign_in("provider-code-2").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started, time::OffsetDateTime::UNIX_EPOCH);
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_for_a_link_removed_meanwhile_leaves_no_device_key() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.repos.remove_links_meanwhile();
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-1").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    let devices = sso.world.store.devices_of(existing);
+    assert!(
+        devices.iter().all(|d| d.dpop_jkt.is_none()),
+        "{devices:?}"
+    );
 }
 
 #[tokio::test]

@@ -445,14 +445,32 @@ where
         );
         // An account erased since the chain listed it stays in the chain until an Admin removes it.
         // It gets no row back: that would be a confirmed member (perhaps an owner) who doesn't
-        // exist.
+        // exist. Neither does an account that has the id but not the keys the chain lists for it:
+        // it is someone else's.
         let mut gone = BTreeSet::new();
         for row in &changes.members {
             let known = existing
                 .as_ref()
                 .is_some_and(|s| s.member(row.user).is_some());
-            if !known && self.users.by_id(row.user).await?.is_none() {
+            if known {
+                continue;
+            }
+            if self.users.by_id(row.user).await?.is_none() {
                 gone.insert(row.user);
+                continue;
+            }
+            // A space being made has no row to get back.
+            let listed = state
+                .members
+                .get(row.user.0.as_bytes())
+                .and_then(|m| m.bundle.as_ref())
+                .filter(|_| existing.is_some())
+                .map(kemlock_crypto::bundle::Bundle::to_bytes);
+            if let Some(listed) = listed {
+                let held = self.users.bundles_of(row.user).await?;
+                if !held.iter().any(|b| b.public_bundle == listed) {
+                    gone.insert(row.user);
+                }
             }
         }
         changes.members.retain(|m| !gone.contains(&m.user));

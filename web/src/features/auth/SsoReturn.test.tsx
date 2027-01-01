@@ -79,9 +79,9 @@ describe('the address single sign-on came back to', () => {
 });
 
 describe('back from single sign-on to a vault that was locked here', () => {
-  const signedIn = (fresh?: boolean) => async () => {
+  const signedIn = (proven?: boolean) => async () => {
     session.signedIn({ email: 'ada@example.co', userId: 'user-1', deviceId: 'device-1', admin: false });
-    return { status: 'signed-in', email: 'ada@example.co', admin: false, fresh };
+    return { status: 'signed-in', email: 'ada@example.co', admin: false, proven };
   };
 
   beforeEach(() => {
@@ -91,7 +91,7 @@ describe('back from single sign-on to a vault that was locked here', () => {
     mocks.unlockWithTrustedDevice.mockResolvedValue(false);
   });
 
-  it('opens nothing with a sign-in the provider did not ask for anew', async () => {
+  it('opens nothing with a sign-in the provider did not show to be a new one', async () => {
     markLocked('user-1');
     mocks.search = { code: 'stale', state: 'state' };
     mocks.completeSso.mockImplementation(signedIn());
@@ -106,5 +106,13 @@ describe('back from single sign-on to a vault that was locked here', () => {
     mocks.completeSso.mockImplementation(signedIn(true));
     renderWithIntl(<SsoReturn />);
     await waitFor(() => expect(mocks.unlockWithTrustedDevice).toHaveBeenCalled());
+  });
+
+  it('opens nothing with a sign-in the server says was not a new one', async () => {
+    mocks.search = { code: 'kept', state: 'state' };
+    mocks.completeSso.mockImplementation(signedIn(false));
+    renderWithIntl(<SsoReturn />);
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith(expect.objectContaining({ to: '/unlock' })));
+    expect(mocks.unlockWithTrustedDevice).not.toHaveBeenCalled();
   });
 });

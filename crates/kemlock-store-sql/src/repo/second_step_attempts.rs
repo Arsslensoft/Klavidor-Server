@@ -15,11 +15,10 @@
 
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
-use crate::tables::{second_step_attempts, sign_in_log, sign_in_starts, step_up_attempts};
+use crate::tables::{second_step_attempts, sign_in_starts, step_up_attempts};
 use kemlock_app::ports::StoreError;
 use kemlock_app::second_step_guard::{Attempts, Reservation, SecondStepGuard};
 use kemlock_domain::UserId;
-use kemlock_domain::privacy::SignInOutcome;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
@@ -237,17 +236,6 @@ impl SecondStepGuard for SqlStore {
             .await
             .store()?;
         Ok(())
-    }
-
-    async fn signed_in_from(&self, user: UserId, address: &str) -> Result<bool, StoreError> {
-        Ok(sign_in_log::Entity::find()
-            .filter(sign_in_log::Column::UserId.eq(user.0))
-            .filter(sign_in_log::Column::Ip.eq(address))
-            .filter(sign_in_log::Column::Outcome.eq(SignInOutcome::Success.as_str()))
-            .one(self.reader())
-            .await
-            .store()?
-            .is_some())
     }
 
     async fn take_start_alerts(

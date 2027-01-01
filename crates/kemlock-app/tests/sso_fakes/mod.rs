@@ -29,6 +29,8 @@ struct ReposInner {
     /// By claim token: when a re-check first missed the record.
     proofs_missing: HashMap<String, time::OffsetDateTime>,
     sessions: Vec<SsoSession>,
+    /// Refuses every session, as the store does for a link removed while the sign-in was under way.
+    removed_meanwhile: bool,
     /// The removed identities, each with when its owner was last told of a try, and whether it
     /// has been allowed again.
     removed: Vec<(RemovedIdentity, Option<OffsetDateTime>, bool)>,
@@ -58,6 +60,10 @@ impl FakeSsoRepos {
             g.sessions.retain(|s| s.device != session.device);
             g.sessions.push(session);
         }
+    }
+
+    pub(crate) fn remove_links_meanwhile(&self) {
+        self.lock().removed_meanwhile = true;
     }
 
     pub(crate) fn sessions(&self) -> Vec<SsoSession> {
@@ -240,6 +246,9 @@ impl SsoIdentityRepo for FakeSsoRepos {
 
     async fn record_sso_session(&self, session: &SsoSession) -> Result<(), StoreError> {
         let mut g = self.lock();
+        if g.removed_meanwhile {
+            return Err(StoreError::SignInRemoved);
+        }
         // As the store: the identity allowed again has signed in, so its removal is settled.
         g.removed.retain(|(r, _, allowed)| {
             !(*allowed
@@ -351,6 +360,8 @@ struct ProviderInner {
 pub(crate) struct ScriptedProvider(Arc<Mutex<ProviderInner>>);
 
 pub(crate) const ISSUER: &str = "https://idp.test";
+/// The last second of the year 9999.
+pub(crate) const JUST_NOW: i64 = 253_402_300_799;
 
 pub(crate) fn claims(subject: &str, email: &str) -> IdentityClaims {
     IdentityClaims {
@@ -362,7 +373,8 @@ pub(crate) fn claims(subject: &str, email: &str) -> IdentityClaims {
         amr: Vec::new(),
         groups: Vec::new(),
         session_id: Some("provider-session-1".to_owned()),
-        auth_time: None,
+        // Later than any test clock: the server takes it as just now.
+        auth_time: Some(JUST_NOW),
     }
 }
 

@@ -6,6 +6,7 @@
 //! PUT    /kem/v1/account/opaque-epoch/finish  commits re-keyed opaque_record & wrappedRootKey
 //! ```
 
+use super::attempts;
 use super::devices::token_response;
 use super::guard;
 use super::profile::{account_of, other_devices, proof_needed, record};
@@ -26,6 +27,7 @@ use kemlock_app::passkeys::PasskeyRepo;
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::profile::{ProfileRepo, RekeyOpaqueEpoch, RemovePassword};
 use kemlock_app::recovery_kit::RecoveryKitRepo;
+use kemlock_app::sign_in::credential_id;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
@@ -166,14 +168,18 @@ where
 {
     guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
     let req: OpaqueEpochStartRequest = body.json()?;
+    let message = decode("request", &req.request)?;
     let rekey = rekey_of(&api, &repos);
-    let (epoch, started) = rekey
-        .start(
-            authed.actor.user,
-            &decode("request", &req.request)?,
-            &authed.jkt,
-        )
-        .await?;
+    // The answer tests one password of the account's address, as a sign-in's does: whoever holds
+    // a stolen session would guess here instead. The finish asks for the password and gives the
+    // count back.
+    let account = account_of(&api, &authed).await?;
+    let credential = credential_id(account.email.as_str());
+    attempts::begin_guess(&api, &credential, authed.ip)?;
+    attempts::count_start(&api, &credential, Some(&authed.jkt)).await?;
+    let started = rekey.start(authed.actor.user, &message, &authed.jkt).await;
+    attempts::settle_guess(&api, &credential, authed.ip, &started);
+    let (epoch, started) = started?;
     Ok(Json(OpaqueEpochStartResponse {
         epoch,
         response: b64url::encode(&started.response),
@@ -215,9 +221,11 @@ where
             if let Some(proof) = &proof {
                 require_proof_via_api(&api, &authed, user, proof, true).await?;
             }
+            let credential = credential_id(account.email.as_str());
             let rekeyed = rekey
                 .finish_of(account, upload, wrapped_root_key, &ticket, &authed.jkt)
                 .await?;
+            attempts::give_start_back(&api, &credential).await;
             // The write ended every session of the account, this device's too: it gets new tokens,
             // or signs in again with the password.
             let tokens = other_devices(&api)

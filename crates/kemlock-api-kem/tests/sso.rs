@@ -310,6 +310,7 @@ async fn a_full_sign_in_makes_an_account_and_issues_tokens_the_api_accepts() {
     let json = reply.json();
     assert_eq!(json["newAccount"], true);
     assert_eq!(json["mfaViaSso"], false);
+    assert_eq!(json["provenFresh"], true);
     assert_eq!(json["tokens"]["tokenType"], "DPoP");
     let session = session_of(&reply);
 

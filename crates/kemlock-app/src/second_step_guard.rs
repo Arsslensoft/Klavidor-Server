@@ -17,8 +17,8 @@ use std::future::Future;
 pub const MAX_DELAY_SECS: i64 = 3600;
 
 /// Password sign-ins one address may have left unfinished in a day before its account's owner and
-/// the admins are told, and before further starts from addresses that never signed in to it wait
-/// in line. Nothing is refused past it: the address is asked for by anyone.
+/// the admins are told, and before further starts that show no key of one of its account's devices
+/// wait in line. Nothing is refused past it: the address is asked for by anyone.
 pub const START_CEILING: i64 = 30;
 /// The window the unfinished starts are counted in, in seconds.
 pub const START_WINDOW_SECS: i64 = 24 * 60 * 60;
@@ -127,16 +127,6 @@ pub trait SecondStepGuard: Send + Sync {
     fn finish_start(&self, subject: &str) -> impl Future<Output = Result<(), StoreError>> + Send {
         let _ = subject;
         async { Ok(()) }
-    }
-
-    /// Whether the account signed in from this truncated address before.
-    fn signed_in_from(
-        &self,
-        user: UserId,
-        address: &str,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        let _ = (user, address);
-        async { Ok(false) }
     }
 
     /// The accounts with more than `ceiling` unfinished starts in the current window that were

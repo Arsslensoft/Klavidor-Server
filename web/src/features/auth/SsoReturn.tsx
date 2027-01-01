@@ -42,8 +42,8 @@ const finishing = new Map<string, Promise<SsoOutcome>>();
  * vault opens with no master password: a new account makes its keys here and keeps this browser's
  * copy of the root key; an account this browser already trusts opens with that copy. In any other
  * browser an account with a master password goes to the unlock screen, and one without asks an
- * open device to approve it. SSO itself holds no vault key. A vault that was locked in this
- * browser goes to the unlock screen unless the provider asked for the sign-in anew.
+ * open device to approve it. SSO itself holds no vault key. The trusted copy opens only when
+ * the provider showed that the person signed in for this request.
  */
 export default function SsoReturn() {
   const t = useT();
@@ -62,9 +62,12 @@ export default function SsoReturn() {
       await enrolNewAccountKeys({ keys, crypto: vaultCrypto, session });
       await afterSignIn(router, { status: 'signed-in', admin: result.admin }, result.next);
     } else if (result.status === 'signed-in') {
-      // A session left at the provider does not open what was locked here: the unlock screen
-      // asks for a sign-in the provider makes anew, or another way in.
-      if (!result.fresh && lockedHere(session.getState().userId)) {
+      // The trusted copy opens only when the provider showed a sign-in of now. An older server
+      // says nothing: then a vault locked here still stays shut.
+      if (
+        result.proven === false ||
+        (result.proven !== true && lockedHere(session.getState().userId))
+      ) {
         await navigate({ to: '/unlock', search: { next: result.next }, replace: true });
         return;
       }

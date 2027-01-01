@@ -167,6 +167,14 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> AccountErasure for T
 
 /// The most spent login states remembered at once, like the DPoP proof ids.
 const MAX_USED_STATES: usize = 100_000;
+/// How many spent login states of a signed-in caller one account may hold (kept about six minutes
+/// each): far more password proofs than a person's apps make. The set has no cap of its own, so
+/// no group of accounts can fill it for everybody else.
+const USED_STATES_PER_ACCOUNT: usize = 250;
+/// How many finished second-step challenges one account may hold. Each is kept an hour or more, so
+/// this is also the most second steps one account finishes in that time: a person signs in a
+/// handful of times. That set has no cap of its own either.
+const USED_CHALLENGES_PER_ACCOUNT: usize = 60;
 /// The most spent login states remembered at once from unauthenticated finishes, which anyone can
 /// fill through opaque/start and passkey options: they have a set of their own, so filling it
 /// refuses new sign-ins and nothing else (see [`crate::dpop::MAX_OPEN_JTIS`]).
@@ -240,7 +248,8 @@ pub struct Limits {
     pub guesses: Limiter,
     /// What every source's wrong passwords add up to for one account: 10 in 15 minutes, then
     /// doubling slowdowns of at most a few seconds. It never refuses a right password; the hard
-    /// limit is `account`, per account and source.
+    /// limit is `account`, per account and source. It runs out by time only, so nobody can tell
+    /// from it that the owner signed in.
     pub account_slow: Limiter,
     /// What every source's password checks add up to for one account: 100 an hour, then doubling
     /// waits. Past it every password check for the account is held back a few seconds (at most),
@@ -248,11 +257,12 @@ pub struct Limits {
     /// out. Right passwords are given back, so only wrong ones add up. In memory, per replica.
     pub account_cap: Limiter,
     /// One password check at a time for an account, a second apart, from all sources together: the
-    /// others wait their turn and a right password is only later, never refused (see
-    /// `finish_gate`). In memory, per replica.
+    /// others wait their turn. A right password waits in a line of its own, which strangers can't
+    /// fill (see `finish_gate`). In memory, per replica.
     pub finish_gate: crate::finish_gate::PasswordGate,
     /// How long, in milliseconds, a sign-in's start is held back once its address has many
-    /// unfinished ones and the source never signed in to it. Nothing is refused for them.
+    /// unfinished ones and the request shows no key of a device of its account. Nothing is refused
+    /// for them.
     pub start_wait_ms: std::sync::atomic::AtomicU64,
     /// Second-step attempts per account, 5 in 15 minutes, then doubling delays, whichever address
     /// or challenge they come from. The limit and window the Klavidor API's second steps count
@@ -320,6 +330,12 @@ pub struct Limits {
     /// Requests for access on one emergency grant: 3 a day. Each one mails the grantor; a
     /// contact whose request is refused and asks again would otherwise do it as often as it likes.
     pub emergency_initiate: Limiter,
+    /// Sign-in log rows for failures that name no account, by source (IPv4, or IPv6 /48): 100 an
+    /// hour. Past it such a failure is answered as ever and not logged.
+    pub nameless_rows: Limiter,
+    /// The same rows over every source: 600 an hour, which bounds what strangers can make the
+    /// log hold.
+    pub nameless_rows_all: Limiter,
 }
 
 impl Limits {
@@ -367,6 +383,8 @@ impl Default for Limits {
             emergency_invite: Limiter::new(10, 86_400),
             emergency_target: Limiter::new(5, 86_400),
             emergency_initiate: Limiter::new(3, 86_400),
+            nameless_rows: Limiter::new(100, 3600),
+            nameless_rows_all: Limiter::new(600, 3600),
         }
     }
 }
@@ -407,13 +425,15 @@ pub struct Inner<S, P, K> {
     /// OPAQUE login states that were finished (rightly or wrongly) by a signed-in caller (the
     /// password check before an erase or a change, the admin console's step-up): each is good
     /// once, and not at all after a sign-in finished it (nor a sign-in after this), see
-    /// [`Api::spend_state`]. Use `spend_state`, not this set alone.
-    pub used_states: TimedSet,
+    /// [`Api::spend_state`]. Use `spend_state`, not this set alone. Each account may take only its
+    /// share of the set.
+    pub(crate) used_states: TimedSet,
     /// The same for the finishes nobody is signed in for (the password sign-in, a passkey sign-in),
     /// which anyone can start: a set of their own, so a flood of them can't refuse the other.
     pub used_states_open: TimedSet,
     /// Two-step sign-in challenges that have already succeeded, remembered for at least their
     /// lifetime so a consumed `Challenge` blob cannot be replayed across second-step endpoints.
+    /// Each account may take only its share of the set.
     pub(crate) used_challenges: TimedSet,
     /// The `/live` sockets each account holds open, which are capped per account.
     pub(crate) live_sockets: crate::live::LiveSockets,
@@ -491,11 +511,17 @@ impl<S, P, K> Api<S, P, K> {
         Ok(fresh && !self.used_states.contains(state, now))
     }
 
-    /// Remembers a login state finished by a signed-in caller, as the proof of the password before
-    /// a sensitive change. `Ok(false)` for a state already spent, here or at a sign-in, and
-    /// `Err(Full)` when the set is full.
-    pub fn spend_state(&self, state: &[u8], now: i64) -> Result<bool, Full> {
-        let fresh = self.used_states.insert(state, now)?;
+    /// Remembers a login state finished by a signed-in caller of `account`, as the proof of the
+    /// password before a sensitive change. `Ok(false)` for a state already spent, here or at a
+    /// sign-in, and `Err(Full)` when the set or the account's share of it is full, so that no few
+    /// accounts can fill it for everyone.
+    pub fn spend_state(&self, account: UserId, state: &[u8], now: i64) -> Result<bool, Full> {
+        let fresh = self.used_states.insert_from(
+            account.as_bytes(),
+            USED_STATES_PER_ACCOUNT,
+            state,
+            now,
+        )?;
         Ok(fresh && !self.used_states_open.contains(state, now))
     }
 
@@ -504,9 +530,20 @@ impl<S, P, K> Api<S, P, K> {
         self.used_challenges.contains(challenge, now)
     }
 
-    /// Marks a two-step `Challenge` blob as consumed upon successful 2FA completion.
-    pub(crate) fn consume_challenge(&self, challenge: &[u8], now: i64) -> Result<bool, Full> {
-        self.used_challenges.insert(challenge, now)
+    /// Marks a two-step `Challenge` blob of `account` as consumed upon successful 2FA completion.
+    /// `Err(Full)` when the set or the account's share of it is full.
+    pub(crate) fn consume_challenge(
+        &self,
+        account: UserId,
+        challenge: &[u8],
+        now: i64,
+    ) -> Result<bool, Full> {
+        self.used_challenges.insert_from(
+            account.as_bytes(),
+            USED_CHALLENGES_PER_ACCOUNT,
+            challenge,
+            now,
+        )
     }
 
     /// Raises `used_challenges`'s TTL so consumed challenges stay remembered for at least
@@ -565,9 +602,9 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             dpop,
             limits: Limits::default(),
             live,
-            used_states: TimedSet::new(states_ttl, MAX_USED_STATES),
+            used_states: TimedSet::new(states_ttl, usize::MAX),
             used_states_open: TimedSet::new(states_ttl, MAX_OPEN_USED_STATES),
-            used_challenges: TimedSet::new(states_ttl.max(3660), MAX_USED_STATES),
+            used_challenges: TimedSet::new(states_ttl.max(3660), usize::MAX),
             live_sockets: crate::live::LiveSockets::default(),
             recorded_use: TimedSet::new(USE_GRANULARITY.whole_seconds(), MAX_USED_STATES),
             resent_invitations: TimedSet::new(RESEND_WINDOW_SECS, MAX_USED_STATES),

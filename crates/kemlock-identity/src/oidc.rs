@@ -11,9 +11,11 @@
 
 use crate::logout::{self, SignatureError};
 use crate::token::{decode_object, identity_claims, split};
-use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange};
+use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange, takes_prompt_login};
 use kemlock_app::sso::{ClientConfig, IdentityClaims, LogoutClaims, OidcProvider, SsoError};
-use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata};
+use openidconnect::core::{
+    CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata,
+};
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
@@ -40,6 +42,14 @@ pub const DEFAULT_REFRESH_FLOOR: Duration = Duration::from_secs(60);
 
 /// How long a request to the provider may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The largest answer read from a provider: discovery documents, key sets and token answers are
+/// a few kilobytes.
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+/// How long a failed discovery is answered from memory, so that a provider that is down is asked
+/// once in a while and not by every request.
+const FAILURE_MEMORY: Duration = Duration::from_secs(15);
 
 /// How long a DNS lookup for an OIDC endpoint may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -380,8 +390,31 @@ impl<'c> AsyncHttpClient<'c> for SafeHttpClient {
         Box::pin(async move {
             let url = request.uri().to_string();
             validate_outbound_url(&url, self.allow_private).map_err(SafeHttpError::Refused)?;
-            AsyncHttpClient::call(&self.inner, request)
-                .await
+            let failed = |e: reqwest::Error| SafeHttpError::Request(Box::new(e));
+            let request = reqwest::Request::try_from(request).map_err(failed)?;
+            let mut response = self.inner.execute(request).await.map_err(failed)?;
+            let too_large = || {
+                SafeHttpError::Refused("the provider's answer is larger than 1 MiB".to_owned())
+            };
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_RESPONSE as u64)
+            {
+                return Err(too_large());
+            }
+            let mut answer = openidconnect::http::Response::builder().status(response.status());
+            for (name, value) in response.headers() {
+                answer = answer.header(name, value);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(failed)? {
+                if body.len() + chunk.len() > MAX_RESPONSE {
+                    return Err(too_large());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            answer
+                .body(body)
                 .map_err(|e| SafeHttpError::Request(Box::new(e)))
         })
     }
@@ -403,11 +436,35 @@ struct Cached {
     metadata: Arc<CoreProviderMetadata>,
 }
 
+/// The turn to discover one issuer, holding its last failure: when, and what it said.
+type Discovery = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
+/// What asks the provider at `issuer` to have the person sign in for this request. These two
+/// parameters are added here and nowhere else, so each is sent once.
+fn sign_in_params(issuer: &str) -> [(&'static str, &'static str); 2] {
+    if takes_prompt_login(issuer) {
+        // Both, as some providers know only one of them.
+        [("prompt", "login"), ("max_age", "0")]
+    } else {
+        // The account chooser is the most Google makes a person do, and it says when they signed
+        // in (`auth_time`) only when asked for that claim by name.
+        [
+            ("prompt", "select_account"),
+            (
+                "claims",
+                r#"{"id_token":{"auth_time":{"essential":true}}}"#,
+            ),
+        ]
+    }
+}
+
 /// An OpenID Connect relying party. Cheap to share; clone the `Arc` it lives in.
 pub struct OidcClient {
     http: SafeHttpClient,
     cache: Mutex<HashMap<String, Cached>>,
     ttl: Duration,
+    /// One discovery per issuer at a time. Issuers come from the settings, so there are few.
+    discoveries: Mutex<HashMap<String, Discovery>>,
     /// When each issuer's keys were last fetched again because a logout token didn't verify.
     forced: Mutex<HashMap<String, Instant>>,
     /// The least time between two such fetches for one issuer.
@@ -473,6 +530,7 @@ impl OidcClient {
             },
             cache: Mutex::new(HashMap::new()),
             ttl: DEFAULT_CACHE_TTL,
+            discoveries: Mutex::new(HashMap::new()),
             forced: Mutex::new(HashMap::new()),
             refresh_floor: DEFAULT_REFRESH_FLOOR,
         })
@@ -507,9 +565,15 @@ impl OidcClient {
     }
 
     fn cached(&self, issuer: &str) -> Option<Arc<CoreProviderMetadata>> {
+        self.cached_at(issuer).map(|(metadata, _)| metadata)
+    }
+
+    /// [`OidcClient::cached`] with when it was fetched.
+    fn cached_at(&self, issuer: &str) -> Option<(Arc<CoreProviderMetadata>, Instant)> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(issuer)?;
-        (entry.fetched.elapsed() < self.ttl).then(|| Arc::clone(&entry.metadata))
+        (entry.fetched.elapsed() < self.ttl)
+            .then(|| (Arc::clone(&entry.metadata), entry.fetched))
     }
 
     /// The provider's metadata and keys: from the cache, or discovered. `fresh` skips the cache.
@@ -522,11 +586,37 @@ impl OidcClient {
         if !fresh && let Some(metadata) = self.cached(issuer) {
             return Ok((metadata, false));
         }
+        let asked = Instant::now();
+        let turn = self
+            .discoveries
+            .lock()
+            .map_err(|_| SsoError::Provider("discovery state is unusable".to_owned()))?
+            .entry(issuer.to_owned())
+            .or_default()
+            .clone();
+        let mut failed = turn.lock().await;
+        // Whoever had the turn may have done the fetch while this one waited for it.
+        if let Some((metadata, fetched)) = self.cached_at(issuer)
+            && (!fresh || fetched >= asked)
+        {
+            return Ok((metadata, fetched >= asked));
+        }
+        if let Some((at, why)) = &*failed
+            && at.elapsed() < FAILURE_MEMORY
+        {
+            return Err(SsoError::Provider(why.clone()));
+        }
         let issuer_url = IssuerUrl::new(issuer.to_owned())
             .map_err(|e| SsoError::Provider(format!("the issuer URL is invalid: {e}")))?;
-        let metadata = CoreProviderMetadata::discover_async(issuer_url, &self.http)
-            .await
-            .map_err(|e| SsoError::Provider(format!("discovery failed: {}", describe(&e))))?;
+        let metadata = match CoreProviderMetadata::discover_async(issuer_url, &self.http).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let why = format!("discovery failed: {}", describe(&error));
+                *failed = Some((Instant::now(), why.clone()));
+                return Err(SsoError::Provider(why));
+            }
+        };
+        *failed = None;
         let metadata = Arc::new(metadata);
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
@@ -575,11 +665,12 @@ impl OidcProvider for OidcClient {
                 move || Nonce::new(nonce),
             )
             .set_pkce_challenge(challenge);
-        // Both, as some providers know only one of them.
-        if request.fresh_login {
-            builder = builder
-                .add_extra_param("prompt", "login")
-                .add_extra_param("max_age", "0");
+        // Every sign-in is asked to be made anew, not only for the provider's cookie: without
+        // this anyone at an unlocked browser, or an app on the phone that started the flow itself,
+        // gets a session with no one doing anything. The ID token then says when that was
+        // (`auth_time`).
+        for (name, value) in sign_in_params(&client.issuer) {
+            builder = builder.add_extra_param(name, value);
         }
         // `openid` is always asked for; the others are the admin's.
         for scope in client.scopes.iter().filter(|s| s.as_str() != "openid") {
@@ -639,6 +730,9 @@ impl OidcProvider for OidcClient {
         client: &ClientConfig,
         token: &str,
     ) -> Result<LogoutClaims, SsoError> {
+        // Anyone can post a token here: one that isn't even meant for this client costs the
+        // provider nothing.
+        logout::check_addressed(token, &client.issuer, &client.client_id)?;
         let (metadata, fetched_now) = self.metadata(&client.issuer, false).await?;
         let mut payload = logout::verify_signature(token, metadata.jwks());
         let mut issuer = metadata.issuer().to_string();
@@ -664,6 +758,36 @@ impl OidcProvider for OidcClient {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// A server on this machine that answers one request with `size` bytes.
+    fn answers(size: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let url = format!("http://{}/", listener.local_addr().expect("an address"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            // No length: the answer ends when the connection does.
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![b'a'; size]);
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_not_read_into_memory() {
+        let client = OidcClient::allowing_private(true).expect("builds");
+        let get = |url: String| {
+            openidconnect::http::Request::get(url)
+                .body(Vec::new())
+                .expect("a request")
+        };
+        let small = AsyncHttpClient::call(&client.http, get(answers(64))).await;
+        assert_eq!(small.expect("read").body().len(), 64);
+        let large = AsyncHttpClient::call(&client.http, get(answers(MAX_RESPONSE + 1))).await;
+        assert!(matches!(large, Err(SafeHttpError::Refused(_))));
+    }
 
     fn ip(s: &str) -> IpAddr {
         IpAddr::from_str(s).expect("valid IP")
@@ -812,7 +936,6 @@ mod tests {
             nonce: "nonce".to_owned(),
             code_verifier: "verifier-0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
             redirect_uri: "https://kemlock.test/kem/v1/auth/sso/callback".to_owned(),
-            fresh_login: false,
         };
         let err = client
             .authorization_url(&cfg, &req)
@@ -822,6 +945,28 @@ mod tests {
             matches!(&err, SsoError::Provider(msg) if msg.contains("KEMLOCK_SSO_ALLOW_PRIVATE")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn google_is_never_sent_the_prompt_it_does_not_document() {
+        for issuer in ["https://accounts.google.com", "https://accounts.google.com/"] {
+            let sent = sign_in_params(issuer);
+            assert_eq!(sent[0], ("prompt", "select_account"), "{issuer}");
+            assert_eq!(sent[1].0, "claims");
+            let claims: serde_json::Value = serde_json::from_str(sent[1].1).expect("JSON");
+            assert_eq!(claims["id_token"]["auth_time"]["essential"], true);
+        }
+        for issuer in [
+            "https://login.microsoftonline.com/tenant/v2.0",
+            "https://accounts.google.com.example.org",
+            "https://id.example.co",
+        ] {
+            assert_eq!(
+                sign_in_params(issuer),
+                [("prompt", "login"), ("max_age", "0")],
+                "{issuer}"
+            );
+        }
     }
 
     #[test]
@@ -888,7 +1033,6 @@ mod tests {
             nonce: "nonce".to_owned(),
             code_verifier: "verifier-0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
             redirect_uri: "https://kemlock.test/kem/v1/auth/sso/callback".to_owned(),
-            fresh_login: false,
         };
         let err = client
             .authorization_url(&cfg, &req)

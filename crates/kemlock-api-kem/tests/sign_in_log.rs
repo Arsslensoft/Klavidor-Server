@@ -158,6 +158,40 @@ async fn a_refresh_is_logged_and_so_is_a_refused_one() {
 }
 
 #[tokio::test]
+async fn a_made_up_refresh_token_is_not_logged() {
+    let app = App::new(true);
+    let client = app.client();
+    let made_up = client
+        .post(
+            "/kem/v1/auth/token",
+            json!({"grantType": "refresh_token", "refreshToken": b64(&[7u8; 32])}),
+        )
+        .await;
+    assert_eq!(made_up.status, StatusCode::UNAUTHORIZED, "{:?}", made_up.json());
+    assert!(app.store.sign_ins().is_empty());
+}
+
+#[tokio::test]
+async fn the_rows_strangers_can_cause_are_bounded() {
+    let app = App::new(true);
+    let client = app.client();
+    register(&client, "sam@example.org", None).await;
+    app.api.limits.nameless_rows_all.set_limit(2);
+
+    for n in 1..=4 {
+        let peer = from(&format!("198.51.{n}.4"));
+        let reply = sign_in_from(&client, "sam@example.org", &[9u8; 32], peer).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
+    }
+    assert_eq!(app.store.sign_ins().len(), 2);
+
+    // What names an account is still written.
+    let ok = sign_in_from(&client, "sam@example.org", &PASSWORD, from("203.0.113.5")).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+    assert_eq!(app.store.sign_ins().len(), 3);
+}
+
+#[tokio::test]
 async fn a_malformed_request_is_not_an_attempt() {
     let app = App::new(true);
     let client = app.client();

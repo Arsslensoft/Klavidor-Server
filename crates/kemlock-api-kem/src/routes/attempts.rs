@@ -11,14 +11,14 @@ use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::{ip_key, ip_key_64};
 use crate::state::{Api, Crypto, Store};
 use kemlock_app::AppError;
-use kemlock_app::ports::TokenSigner;
+use kemlock_app::ports::{DeviceRepo, TokenSigner};
 use kemlock_app::second_step_guard::{
     Reservation, START_CEILING, START_WINDOW_SECS, SecondStepGuard,
 };
 use kemlock_crypto::hash;
-use kemlock_domain::unlock::truncate_ip;
 use kemlock_domain::{Email, UserId};
 use std::sync::PoisonError;
+use uuid::Uuid;
 
 /// Reserves one second-step attempt for `user` under the limit the console sets (5 in 15 minutes
 /// by default, then doubling waits, whichever challenge or address the attempt comes from). A 429
@@ -133,8 +133,9 @@ pub(crate) struct PasswordAttempt {
     account: String,
     /// What the store counts the account's unfinished sign-ins under.
     subject: String,
-    /// Whether the soft cap counted this attempt. It doesn't while the account is over the cap:
-    /// the attempt is held back instead, and so has nothing to give back.
+    /// Whether the soft cap counted this attempt. It doesn't while the account is over the cap
+    /// (the attempt is held back instead) nor for a proven password, and then there is nothing
+    /// to give back.
     counted: bool,
     /// The attempt's turn at the account's gate, until it ends (`None` once it has).
     turn: std::sync::Mutex<Option<GateGuard>>,
@@ -166,15 +167,19 @@ fn subject_of(credential: &str) -> String {
 }
 
 /// Counts a sign-in's first message for the address `credential` across every source, and holds it
-/// back a few seconds once the address has many unfinished ones in a day and this source never
-/// signed in to its account. The owner's own devices keep signing in at once, and nobody is refused:
-/// whatever others start, the owner's sign-in from a new place is only later.
+/// back a few seconds once the address has many unfinished ones in a day, unless `jkt`, the DPoP
+/// key that signed the request, is one a device of its account signed in with. Nobody is refused:
+/// whatever others start, the owner's sign-in from a new device is only later.
+///
+/// Only a key tells the owner apart. Where the request comes from doesn't: a stranger on the same
+/// network would be answered at once for an address whose account had signed in there, and so
+/// learn that it has one.
 ///
 /// A count that can't be kept never stops a sign-in.
 pub(crate) async fn count_start<S, P, K>(
     api: &Api<S, P, K>,
     credential: &str,
-    ip: std::net::IpAddr,
+    jkt: Option<&str>,
 ) -> Result<(), Problem>
 where
     S: Store,
@@ -200,16 +205,19 @@ where
     if count <= START_CEILING {
         return Ok(());
     }
-    if let Some(user) = user
-        && api
-            .store
-            .signed_in_from(user, &truncate_ip(ip))
+    // Timed from here, so that the wait is the same whatever the reads below take.
+    let until = tokio::time::Instant::now() + api.limits.start_wait();
+    if let Some(jkt) = jkt {
+        // Read for an address with no account too, for the same work.
+        let id = user.unwrap_or(UserId(Uuid::nil()));
+        let devices = DeviceRepo::list(&api.store, id)
             .await
-            .map_err(AppError::from)?
-    {
-        return Ok(());
+            .map_err(AppError::from)?;
+        if devices.iter().any(|d| d.dpop_jkt.as_deref() == Some(jkt)) {
+            return Ok(());
+        }
     }
-    tokio::time::sleep(api.limits.start_wait()).await;
+    tokio::time::sleep_until(until).await;
     Ok(())
 }
 
@@ -294,11 +302,16 @@ fn proved_the_password(error: &AppError) -> bool {
 ///
 /// However many addresses the guesses come from, one account has at most one password check in
 /// flight and a second between two of them ([`PasswordGate`](crate::finish_gate::PasswordGate)): the others wait their turn, in
-/// order, and a right password is only later. Past [`MAX_WAITING`](crate::finish_gate::MAX_WAITING) waiting, or past one
+/// order. Past [`MAX_WAITING`](crate::finish_gate::MAX_WAITING) waiting, or past one
 /// source's share of the line ([`MAX_PER_SOURCE`](crate::finish_gate::MAX_PER_SOURCE)), a request is
 /// answered 429 with a `Retry-After` of a few seconds, without running, so the number of password
-/// checks for one account stays bounded however many requests arrive, and the owner is never
-/// queued behind an unbounded line. It asks again and takes its turn once the line has shortened.
+/// checks for one account stays bounded however many requests arrive.
+///
+/// `proven` says that the request's finalization already proves the password
+/// ([`SignIn::proves_password`](kemlock_app::SignIn::proves_password)), which costs one MAC and
+/// tells the sender nothing they didn't know. Such a request waits in a line of its own, which
+/// only whoever holds the password can join, and counts nothing under the account's cap:
+/// strangers can fill the other line, and never refuse the owner.
 ///
 /// Whoever calls this must spend the request's login state first, so that a replayed one is
 /// refused before it takes a place in the line, and end the attempt with
@@ -308,6 +321,7 @@ pub(crate) async fn begin_password_attempt<S, P, K>(
     scope: &str,
     credential: &str,
     ip: std::net::IpAddr,
+    proven: bool,
 ) -> Result<PasswordAttempt, Problem>
 where
     S: Store,
@@ -322,13 +336,15 @@ where
         .reserve(&source, now)
         .map_err(rate_limited)?;
     let mut hold = 0;
-    let counted = match api.limits.account_cap.reserve(&account, now) {
-        Ok(()) => true,
-        Err(wait) => {
-            hold = wait.min(MAX_SLOWDOWN_SECS);
-            false
-        }
+    let cap = if proven {
+        api.limits.account_cap.blocked(&account, now)
+    } else {
+        api.limits.account_cap.reserve(&account, now)
     };
+    if let Err(wait) = cap {
+        hold = wait.min(MAX_SLOWDOWN_SECS);
+    }
+    let counted = !proven && cap.is_ok();
     if let Err(wait) = api.limits.account_slow.blocked(&account, now) {
         hold = hold.max(wait.min(MAX_SLOWDOWN_SECS));
     }
@@ -336,7 +352,12 @@ where
         tokio::time::sleep(std::time::Duration::from_secs(hold)).await;
     }
     // Then the account's turn: one at a time, a second apart.
-    let Some(turn) = api.limits.finish_gate.enter(&account, &ip_key(ip)).await else {
+    let line = if proven {
+        format!("proven:{account}")
+    } else {
+        account.clone()
+    };
+    let Some(turn) = api.limits.finish_gate.enter(&line, &ip_key(ip)).await else {
         // The line is full: the request is refused, not run beside the others, so the number of
         // password checks for one account stays bounded. It checked nothing, so what it reserved
         // goes back. The guess its start counted does not: the start was answered, and whoever
@@ -356,11 +377,14 @@ where
     })
 }
 
-/// Ends a password attempt: a right password clears the source's count and the account's
-/// slowdown and is given back to the account's cap; a wrong one stays counted against its source
-/// (it was reserved) and the cap, and adds to the account's slowdown. Either way the attempt's
-/// turn at the account's gate ends. A right password also finishes one of the account's counted
-/// sign-in starts.
+/// Ends a password attempt: a right password clears the source's count; a wrong one stays
+/// counted against its source (it was reserved) and the cap, and adds to the account's slowdown.
+/// Either way the attempt's turn at the account's gate ends. A right password also finishes one of
+/// the account's counted sign-in starts.
+///
+/// The account's slowdown, which every source's wrong passwords add up to, runs out by time only.
+/// Were a right password to clear it, a stranger watching it end would learn that the address has
+/// an account and that its owner has just typed the password.
 pub(crate) async fn end_password_attempt<S, P, K, T>(
     api: &Api<S, P, K>,
     attempt: &PasswordAttempt,
@@ -375,7 +399,6 @@ pub(crate) async fn end_password_attempt<S, P, K, T>(
         Ok(_) => {
             api.limits.account.clear(&attempt.source);
             api.limits.guesses.clear(&attempt.source);
-            api.limits.account_slow.clear(&attempt.account);
             give_back_cap(api, attempt, now);
         }
         Err(AppError::Unauthorized) => api.limits.account_slow.fail(&attempt.account, now),

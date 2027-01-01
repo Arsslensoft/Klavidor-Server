@@ -23,6 +23,8 @@ export interface SsoFinishResponse {
   newAccount: boolean;
   /** The provider did multi-factor authentication, so Klavidor's own second step was skipped. */
   mfaViaSso: boolean;
+  /** The provider showed that the person signed in for this request. Absent from an older server. */
+  provenFresh?: boolean;
 }
 
 export function createSsoApi(http: Http) {

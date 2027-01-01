@@ -186,7 +186,7 @@ where
         })?;
     // A login state finishes once, whether the password was right or not, and is spent before
     // the request takes a place in the account's line: a replayed one costs nobody anything.
-    match api.spend_state(&login_state, api.now()) {
+    match api.spend_state(user.id, &login_state, api.now()) {
         Ok(true) => {}
         Ok(false) => {
             let detail = "the login state was already used";
@@ -195,12 +195,16 @@ where
         Err(Full) => return Err(Problem::overloaded()),
     }
     // A wrong password counts against the account like a wrong sign-in does, from this address,
-    // and is reserved before the password is looked at.
+    // and is reserved before the password is looked at. A right one doesn't queue behind them.
+    let proven = api
+        .sign_in()
+        .proves_password(&login_state, &authed.jkt, &finalization, None);
     let attempt = attempts::begin_password_attempt(
         api,
         "acct",
         &credential_id(user.email.as_str()),
         authed.ip,
+        proven,
     )
     .await?;
     let checked = Reauthenticate {

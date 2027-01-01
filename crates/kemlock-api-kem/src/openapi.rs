@@ -183,7 +183,7 @@ impl Modify for CommonAnswers {
 #[utoipa::path(
     get, path = "/kem/v1/config", tag = "server",
     params(
-        ("vault" = Option<Vec<String>>, Query, description = "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). Only a signed-in caller gets `vaults`; a vault that isn't federated here is left out", style = Form, explode),
+        ("vault" = Option<Vec<String>>, Query, description = "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). No sign-in is needed: the apps read it before they sign in on a replica, so whoever knows a vault's id gets its servers. A vault that isn't federated here is left out", style = Form, explode),
     ),
     responses((status = 200, description = "What a client reads before signing in", body = ConfigResponse))
 )]
