@@ -141,6 +141,15 @@ describe('PairView, with a connected server', () => {
     expect(screen.getByText('9F14 D6A2 3C78 E05B')).toBeInTheDocument();
   });
 
+  it('asks whether it is the same server when the identifier is known, without saying it changed', async () => {
+    view({ code: null, session: { ...SESSION, knownIdVaults: 1 } });
+    expect(
+      await screen.findByRole('heading', { name: 'This server already knows the identifier Office server gives' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/can't tell whether it is the same server\. 1 vault here names that identifier\./)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /^It is the same server/ })).not.toBeChecked();
+  });
+
   it('stays closed until the words match and every acknowledgement is given', async () => {
     const { onConfirm } = await ready();
     const user = userEvent.setup();
