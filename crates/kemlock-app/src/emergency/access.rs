@@ -53,7 +53,8 @@ pub(crate) fn grant_error(e: EmergencyError) -> AppError {
     }
 }
 
-/// The contact's public keys, for the grantor's app to check and seal to.
+/// One party's public keys, as the other checks them: the contact's, which the grantor seals to,
+/// and the grantor's, whose signatures the contact checks on what is handed over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContactKeys {
     pub public_bundle: Vec<u8>,
@@ -69,6 +70,8 @@ pub struct GrantView {
     pub grantor_email: Option<Email>,
     /// The contact's keys, on the grantor's side while the grant waits for confirmation.
     pub contact_keys: Option<ContactKeys>,
+    /// The grantor's keys, on the contact's side once the contact has accepted.
+    pub grantor_keys: Option<ContactKeys>,
     /// When the owner was first warned of the running request; `None` when they weren't, or when
     /// no request runs.
     pub warned_at: Option<OffsetDateTime>,
@@ -459,6 +462,7 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 grant,
                 grantor_email: None,
                 contact_keys,
+                grantor_keys: None,
                 warned_at,
             });
         }
@@ -469,13 +473,24 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 continue;
             }
             grant.sealed_key = None;
-            let grantor_email = self.users.by_id(grant.grantor).await?.map(|u| u.email);
+            let grantor = self.users.by_id(grant.grantor).await?;
+            // Only to the account that is the contact, not to whoever holds the invited address.
+            let grantor_keys = grantor
+                .as_ref()
+                .filter(|_| grant.grantee == Some(me.id))
+                .map(|u| ContactKeys {
+                    public_bundle: u.public_bundle.clone(),
+                    bundle_signature: u.bundle_signature.clone(),
+                    key_version: u.key_version,
+                });
+            let grantor_email = grantor.map(|u| u.email);
             // The contact's reading warns nobody.
             let warned_at = self.warned_at(&grant).await?;
             grantors.push(GrantView {
                 grant,
                 grantor_email,
                 contact_keys: None,
+                grantor_keys,
                 warned_at,
             });
         }

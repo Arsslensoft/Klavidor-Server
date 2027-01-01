@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useState } from 'react';
+import { type FormEvent, Fragment, type ReactNode, useState } from 'react';
 import type { EmergencyKind, GrantViewDto } from '@/api/emergency';
 import { useT } from '@/i18n';
 import '@/i18n/account';
@@ -44,6 +44,8 @@ export interface EmergencyCardProps {
   /** The grantor whose vault is open, and what shows it. */
   released: { grantor: string; kind: EmergencyKind } | null;
   releasedVault?: ReactNode;
+  /** Comparing the fingerprint of a person who named you, under their row. */
+  grantorCheck?: ((view: GrantViewDto) => ReactNode) | undefined;
   /** What approving early asks: a fresh proof, as replacing the Recovery Kit does. */
   keyProof?: KeyProof | undefined;
   /** No second step is on, so the master password is the proof. */
@@ -63,6 +65,7 @@ export function EmergencyCard({
   confirming,
   released,
   releasedVault,
+  grantorCheck,
   keyProof,
   passwordProof = false,
   askProof,
@@ -301,55 +304,58 @@ export function EmergencyCard({
             const { grant } = view;
             const who = view.grantorEmail ?? grant.grantorId;
             return (
-              <div className="row" key={grant.id}>
-                <div className="grow">
-                  <div>{who}</div>
-                  <div className="hint">
-                    {t('emergency.line', {
-                      kind: t(`emergency.kind.${grant.kind}`),
-                      days: grant.waitDays,
-                    })}
-                    {awaitsWarning(grant, now) ? ` · ${t('emergency.needsWarning')}` : ''}
+              <Fragment key={grant.id}>
+                <div className="row">
+                  <div className="grow">
+                    <div>{who}</div>
+                    <div className="hint">
+                      {t('emergency.line', {
+                        kind: t(`emergency.kind.${grant.kind}`),
+                        days: grant.waitDays,
+                      })}
+                      {awaitsWarning(grant, now) ? ` · ${t('emergency.needsWarning')}` : ''}
+                    </div>
+                  </div>
+                  <div className="row-acts">
+                    <span className={grant.state === 'approved' || grant.state === 'confirmed' ? 'tag ok' : 'tag warn'}>
+                      {t(grant.state === 'accepted' ? 'emergency.state.acceptedByYou' : `emergency.state.${grant.state}`)}
+                    </span>
+                    {grant.state === 'invited' ? (
+                      <Button
+                        size="small"
+                        variant="primary"
+                        isDisabled={busy}
+                        aria-label={t('emergency.acceptFor', { name: who })}
+                        onPress={() => actions.accept(grant.id)}
+                      >
+                        {t('emergency.accept')}
+                      </Button>
+                    ) : null}
+                    {/* A refused request may be made again: the server takes it from either state. */}
+                    {grant.state === 'confirmed' || grant.state === 'rejected' ? (
+                      <Button
+                        size="small"
+                        isDisabled={busy}
+                        aria-label={t('emergency.askFor', { name: who })}
+                        onPress={() => actions.initiate(grant.id)}
+                      >
+                        {t('emergency.ask')}
+                      </Button>
+                    ) : null}
+                    {grant.state === 'approved' ? (
+                      <Button
+                        size="small"
+                        isDisabled={busy}
+                        aria-label={t('emergency.keyFor', { name: who })}
+                        onPress={() => actions.getKey(grant.id)}
+                      >
+                        {t('emergency.key')}
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
-                <div className="row-acts">
-                  <span className={grant.state === 'approved' || grant.state === 'confirmed' ? 'tag ok' : 'tag warn'}>
-                    {t(grant.state === 'accepted' ? 'emergency.state.acceptedByYou' : `emergency.state.${grant.state}`)}
-                  </span>
-                  {grant.state === 'invited' ? (
-                    <Button
-                      size="small"
-                      variant="primary"
-                      isDisabled={busy}
-                      aria-label={t('emergency.acceptFor', { name: who })}
-                      onPress={() => actions.accept(grant.id)}
-                    >
-                      {t('emergency.accept')}
-                    </Button>
-                  ) : null}
-                  {/* A refused request may be made again: the server takes it from either state. */}
-                  {grant.state === 'confirmed' || grant.state === 'rejected' ? (
-                    <Button
-                      size="small"
-                      isDisabled={busy}
-                      aria-label={t('emergency.askFor', { name: who })}
-                      onPress={() => actions.initiate(grant.id)}
-                    >
-                      {t('emergency.ask')}
-                    </Button>
-                  ) : null}
-                  {grant.state === 'approved' ? (
-                    <Button
-                      size="small"
-                      isDisabled={busy}
-                      aria-label={t('emergency.keyFor', { name: who })}
-                      onPress={() => actions.getKey(grant.id)}
-                    >
-                      {t('emergency.key')}
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
+                {grantorCheck?.(view)}
+              </Fragment>
             );
           })}
         </>

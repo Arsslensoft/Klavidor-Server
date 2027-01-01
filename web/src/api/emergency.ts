@@ -41,6 +41,8 @@ export interface GrantViewDto {
   grantorEmail: string | null;
   /** On the grantor's side, while the contact waits for confirmation. */
   contactKeys: ContactKeysDto | null;
+  /** On the contact's side once accepted. Absent on a server that doesn't send it. */
+  grantorKeys?: ContactKeysDto | null;
 }
 
 export interface EmergencyOverviewDto {
@@ -68,6 +70,10 @@ export interface EmergencyItemDto {
   ciphertext: string;
   itemKey: string;
   updatedAt: string;
+  /** The write signature: all three, or none on an item written without one. */
+  writer?: string | null;
+  writerKeyVersion?: number | null;
+  writeSignature?: string | null;
 }
 
 export interface EmergencyItemsDto {

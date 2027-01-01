@@ -22,6 +22,7 @@ import type { EmergencyConfirmState } from './EmergencyCard';
 import { bundleIsGranteesOwn, confirmEmergencyContact } from './emergencyModel';
 import { gatedPasskeyDeps } from './keyGate';
 import { EmergencyVault } from './EmergencyVault';
+import { GrantorFingerprint } from './GrantorFingerprint';
 import { passwordlessKind } from './passwordless';
 import type { ReleasedGrant } from './emergencyVault';
 import { useDeleteAccount } from './useDeleteAccount';
@@ -371,9 +372,11 @@ export default function Security() {
               grant={released}
               api={emergencyApi}
               crypto={keyWorker}
+              accountId={state.userId}
               onClose={() => setReleased(null)}
             />
           ) : undefined,
+          grantorCheck: (view) => <GrantorFingerprint view={view} accountId={state.userId} crypto={keyWorker} />,
           keyProof: secondSteps.props.keyProof,
           passwordProof,
           askProof: () => void secondSteps.props.actions.askProof(),
@@ -418,6 +421,7 @@ export default function Security() {
                   grantorId: release.grantorId,
                   sealedKey: release.sealedKey,
                   grantor: view?.grantorEmail ?? release.grantorId,
+                  grantorKeys: view?.grantorKeys ?? null,
                   kind: release.kind,
                 });
               }),

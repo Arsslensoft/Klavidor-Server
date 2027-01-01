@@ -258,6 +258,8 @@ async fn the_whole_path_from_invitation_to_the_sealed_key() {
     let kim_list = s.kim("GET", "/kem/v1/emergency", None).await.json();
     assert_eq!(kim_list["grantors"][0]["grant"]["id"], id);
     assert_eq!(kim_list["grantors"][0]["grantorEmail"], GRANTOR);
+    // Nothing of the grantor's keys before the invitation is accepted.
+    assert_eq!(kim_list["grantors"][0]["grantorKeys"], Value::Null);
     let accepted = s
         .kim(
             "POST",
@@ -268,11 +270,19 @@ async fn the_whole_path_from_invitation_to_the_sealed_key() {
     assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
     assert_eq!(accepted.json()["state"], "accepted");
 
+    // The contact gets the grantor's keys, to check what will be handed over against them.
+    let kim_list = s.kim("GET", "/kem/v1/emergency", None).await.json();
+    let keys = &kim_list["grantors"][0]["grantorKeys"];
+    assert!(keys["publicBundle"].is_string(), "{kim_list:?}");
+    assert!(keys["bundleSignature"].is_string());
+    assert_eq!(keys["keyVersion"], 1);
+
     // The grantor sees the contact's keys to check and seal to.
     let sam_list = s.sam("GET", "/kem/v1/emergency", None).await.json();
     let view = &sam_list["trustedContacts"][0];
     assert_eq!(view["grant"]["id"], id);
     assert!(view["contactKeys"]["publicBundle"].as_str().is_some());
+    assert_eq!(view["grantorKeys"], Value::Null);
     assert!(view["contactKeys"]["keyVersion"].is_number());
 
     let confirmed = s
@@ -929,6 +939,88 @@ async fn the_contact_reads_the_grantors_vault_only_while_the_key_is_released() {
         s.kim("GET", &file_uri, None).await.status,
         StatusCode::FORBIDDEN
     );
+}
+
+/// A new item of the vault of `user` with the write signature their device would make.
+fn signed_item(user: &str) -> (String, Value) {
+    use kemlock_crypto::{item_write, owner::Owner};
+    let writer = user.parse::<kemlock_domain::UserId>().expect("a user id");
+    let id = new_item_id();
+    let mut item = item_json(user, &id, 1);
+    let ciphertext = unb64(item["ciphertext"].as_str().expect("a ciphertext"));
+    let item_key = unb64(item["itemKey"].as_str().expect("an item key"));
+    let statement = item_write::Statement {
+        owner: Owner::user(*writer.as_bytes()),
+        item_id: *id
+            .parse::<kemlock_domain::ItemId>()
+            .expect("an item id")
+            .as_bytes(),
+        kind: "login",
+        revision: 1,
+        deleted: false,
+        envelope: item_write::envelope_hash(1, Some((&ciphertext, &item_key))).expect("the hash"),
+        writer: *writer.as_bytes(),
+        writer_key_version: 1,
+        collection: None,
+    };
+    item["writer"] = json!(user);
+    item["writerKeyVersion"] = json!(1);
+    item["writeSignature"] = json!(b64(&statement.sign(&fakes::bundle_key()).expect("signs")));
+    (id, item)
+}
+
+#[tokio::test]
+async fn the_contact_gets_each_items_write_signature() {
+    let s = scene().await;
+    let user = s.sam_session.user_id.clone();
+    let unsigned = grantors_item(&s).await;
+    let (id, item) = signed_item(&user);
+    let signature = item["writeSignature"].clone();
+    let written = s
+        .sam
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                access_token: Some(&s.sam_session.access_token),
+                headers: vec![("if-none-match", "*".to_owned())],
+                body: Some(item),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::CREATED, "{:?}", written.json());
+
+    let grant = s.confirmed("view", 30).await;
+    let initiated = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{grant}/initiate"),
+            None,
+        )
+        .await;
+    assert_eq!(initiated.status, StatusCode::OK, "{:?}", initiated.json());
+    assert_eq!(s.approve(&grant).await.status, StatusCode::OK);
+    let page = s
+        .kim(
+            "GET",
+            &format!("/kem/v1/emergency/grants/{grant}/items"),
+            None,
+        )
+        .await
+        .json();
+    let items = page["items"].as_array().expect("items");
+    let shown = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("the item")
+    };
+    assert_eq!(shown(&id)["writer"], user);
+    assert_eq!(shown(&id)["writerKeyVersion"], 1);
+    assert_eq!(shown(&id)["writeSignature"], signature);
+    assert!(shown(&unsigned).get("writer").is_none());
+    assert!(shown(&unsigned).get("writeSignature").is_none());
 }
 
 #[tokio::test]
