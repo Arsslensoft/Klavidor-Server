@@ -20,8 +20,8 @@ use axum::response::Response;
 use kemlock_backup::{
     Attachments, BACKUP_PREFIX, BackupIdentity, DRILL_WORK, INSPECT_WORK, MacKey, Manifest,
     RESTORE_WORK, UNFINISHED_RESTORE_FILE, archive_time, check_manifest_mac, create_private_file,
-    is_never_restored, is_restorable_config_name, is_restorable_data_file, parse_backup_identity,
-    read_archive, verify_unpacked, work_folder,
+    dated_ahead, is_never_restored, is_restorable_config_name, is_restorable_data_file,
+    parse_backup_identity, read_archive, verify_unpacked, work_folder,
 };
 use kemlock_store_sql::{SnapshotTable, SqlStore};
 use std::net::SocketAddr;
@@ -381,7 +381,9 @@ pub fn archive_warnings(archive: &Path, created_at: &str) -> Vec<String> {
             .flatten()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(BACKUP_PREFIX))
+            .filter(|n| {
+                n.starts_with(BACKUP_PREFIX) && !dated_ahead(n, OffsetDateTime::now_utc())
+            })
             .filter_map(|n| archive_time(&n).map(|at| (at, n)))
             .max();
         if let Some((at, newer)) = newest

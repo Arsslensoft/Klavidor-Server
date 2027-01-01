@@ -34,7 +34,7 @@ pub use error::BackupError;
 pub use job::{
     ARCHIVE_SUFFIX, BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Kind,
     PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, archive_name, archive_time, create_backup,
-    plan_prune, prune, status_json,
+    dated_ahead, plan_prune, prune, status_json,
 };
 pub use keys::{
     ArchiveIdentity, ArchiveRecipient, BackupIdentity, BackupRecipient, new_backup_key,

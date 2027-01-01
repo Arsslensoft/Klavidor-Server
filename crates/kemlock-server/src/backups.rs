@@ -24,7 +24,8 @@ use kemlock_app::privacy::PrivacySettings;
 pub use kemlock_backup::new_backup_key;
 use kemlock_backup::{
     BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Destination, DestinationConfig, Kind,
-    MacKey, S3Destination, STATUS_KEY, Schedule, Source, archive_time, create_backup, status_json,
+    MacKey, S3Destination, STATUS_KEY, Schedule, Source, archive_time, create_backup, dated_ahead,
+    status_json,
 };
 use kemlock_blob::{Backend, BlobConfig};
 use kemlock_crypto::seal::ServerSeal;
@@ -600,6 +601,7 @@ fn missed(schedule: Schedule, newest: Option<OffsetDateTime>, now: OffsetDateTim
 }
 
 /// When the newest scheduled archive in the destination was made; an error when it can't be read.
+/// A name dated ahead of the clock is not one of this server's.
 async fn newest_archive(
     settings: &BackupSettings,
 ) -> Result<Option<OffsetDateTime>, kemlock_backup::BackupError> {
@@ -607,7 +609,10 @@ async fn newest_archive(
         .list()
         .await?
         .iter()
-        .filter(|archive| archive.name.starts_with(BACKUP_PREFIX))
+        .filter(|archive| {
+            archive.name.starts_with(BACKUP_PREFIX)
+                && !dated_ahead(&archive.name, OffsetDateTime::now_utc())
+        })
         .filter_map(|archive| archive_time(&archive.name))
         .max())
 }
