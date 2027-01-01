@@ -758,7 +758,10 @@ adds a row for each it lacks and, for a file of at most 50 MiB, fetches it with 
 at most 2 MiB each and stores it (the blob store checks it is a `KMA1` file as it does for an
 upload). A larger file gets its row only, and its bytes are fetched from a peer the first time it
 is downloaded. A peer serves a blob only of a vault it may read, and the file's owner must be that
-vault. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
+vault. A fetch at first use runs to its end even when the download that asked for it is dropped,
+is held to this server's limit on a file and to its free-space floor, takes at most 4 GiB an hour
+from one peer (counted apart from what copying takes), and a file that no peer could give is not
+asked for again for five minutes. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
 another row (an attachment, or a Send's file) already holds, and never deletes a file another row
 holds when an erasure or an unpairing removes the rows of a vault.
 
@@ -807,7 +810,7 @@ A replica adds a row for each Send it lacks that the home lists, with the same i
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
 serves the blob of a Send of the vault's owner whose bytes have arrived), only up to 50 MiB, and a
 larger file gets its row only and is fetched from a peer the first time someone opens the Send. A file of more than 512
-MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
+MiB is not taken, and no new Send is taken whose file is larger than this server takes. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
 visit, and the other Sends go on. A row already held takes the larger of the two view counts, so
@@ -1739,7 +1742,8 @@ Nothing is open.
 A paired peer can ask for things that cost this server much more than they cost it. Each is bounded:
 
 - **Blob reads.** A chunk is read as a range of the stored file. What a peer's `Blob` requests ask
-  for is counted over an hour (32 GiB by default), an offset of 512 MiB or more is refused, and an
+  for is counted over an hour (32 GiB by default; a request for a file this server doesn't hold
+  costs nothing), an offset of 512 MiB or more is refused, and an
   offset past the end of the file is answered empty without reading it. The receiver writes the
   chunks to storage as they arrive, and requests for one file that isn't there yet share one
   transfer.

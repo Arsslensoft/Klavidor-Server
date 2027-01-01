@@ -290,7 +290,7 @@ impl<C: Channel> Channel for Watched<'_, C> {
 }
 
 /// What a server answers for a file it has no bytes of.
-const NO_SUCH_FILE: &str = "no such file";
+pub(crate) const NO_SUCH_FILE: &str = "no such file";
 
 fn blob_error(e: &BlobError) -> FedError {
     tracing::warn!(error = %e, "blob storage failed during replication");
@@ -368,15 +368,7 @@ impl<S: FedStore> Replica<S> {
                 "an offset past any file this server serves",
             ));
         }
-        let cost = u64::from(len.min(MAX_CHUNK));
-        if !self
-            .work
-            .allow_blob_read(&self.work_limits, peer, cost, now)
-        {
-            return Err(FedError::Refused(
-                "too much of this server's storage was read for this peer: try later",
-            ));
-        }
+        // Looked up before anything is counted: asking for a file that isn't here costs nothing.
         let held = match self
             .store
             .attachment_of_blob(blob)
@@ -395,12 +387,24 @@ impl<S: FedStore> Replica<S> {
                 .map(|f| f.blob)
                 .ok_or(FedError::Refused(NO_SUCH_FILE))?,
         };
+        let cost = u64::from(len.min(MAX_CHUNK));
+        if !self
+            .work
+            .allow_blob_read(&self.work_limits, peer, cost, now)
+        {
+            return Err(FedError::Refused(
+                "too much of this server's storage was read for this peer: try later",
+            ));
+        }
         // A row without its file is one this server only listed: said apart from a failure.
         let (size, data) = files
             .read_chunk(held, offset, len.min(MAX_CHUNK))
             .await
             .map_err(|e| match e {
-                BlobError::NotFound => FedError::Refused(NO_SUCH_FILE),
+                BlobError::NotFound => {
+                    self.work.refund_blob_read(peer, cost);
+                    FedError::Refused(NO_SUCH_FILE)
+                }
                 e => blob_error(&e),
             })?;
         Ok(Response::BlobChunk {
@@ -1085,6 +1089,11 @@ mod tests {
         });
 
         let chunk = |offset: u64| me.serve_blob_chunk(peer, vault, blob, offset, MAX_CHUNK, NOW);
+        // Asking for files that aren't here uses up nothing.
+        for _ in 0..4 {
+            let unknown = me.serve_blob_chunk(peer, vault, BlobId::random(), 0, MAX_CHUNK, NOW);
+            assert!(unknown.await.is_err());
+        }
         assert!(chunk(0).await.is_ok());
         assert!(chunk(2 * 1024 * 1024).await.is_ok());
         // The window is used up: the next read is refused, and so is an offset no file reaches,

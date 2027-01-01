@@ -21,6 +21,7 @@
 //! growing delay), or a few minutes passed. Nothing here is needed for correctness: a peer that
 //! is down just misses its turn, and the hash-tree comparison finds anything a missed nudge left.
 
+use crate::blobs::NO_SUCH_FILE;
 use crate::error::{FedError, Result};
 use crate::extra::Leases;
 use crate::health::{HealthConfig, HealthStatus, PeerHealth, random_bits};
@@ -1401,11 +1402,23 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
     }
 }
 
+/// How long a file that couldn't be brought is not asked for again.
+const FETCH_FAILED_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How many failed files are remembered before the ones whose wait is over are forgotten.
+const FETCH_FAILED_KEPT: usize = 4096;
+
 /// Brings one file from the first peer that holds it, for [`crate::blobs::OnDemandBlobs`].
 pub struct PeerBlobFetcher<S, C> {
+    fetches: Arc<Fetches<S, C>>,
+}
+
+/// What the transfers share. Each runs as its own task, so it holds this by itself.
+struct Fetches<S, C> {
     runner: Arc<PeerRunner<S, C>>,
     /// One turn per file being brought, so requests for the same one share a transfer.
     fetching: Mutex<HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The files no peer could give, each with when that was.
+    failed: Mutex<HashMap<BlobId, Instant>>,
 }
 
 impl<S, C> std::fmt::Debug for PeerBlobFetcher<S, C> {
@@ -1417,22 +1430,71 @@ impl<S, C> std::fmt::Debug for PeerBlobFetcher<S, C> {
 impl<S, C> PeerBlobFetcher<S, C> {
     pub fn new(runner: Arc<PeerRunner<S, C>>) -> PeerBlobFetcher<S, C> {
         PeerBlobFetcher {
-            runner,
-            fetching: Mutex::new(HashMap::new()),
+            fetches: Arc::new(Fetches {
+                runner,
+                fetching: Mutex::new(HashMap::new()),
+                failed: Mutex::new(HashMap::new()),
+            }),
         }
-    }
-
-    fn turns(&self) -> MutexGuard<'_, HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>> {
-        self.fetching.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl<S, C> PeerBlobFetcher<S, C>
+impl<S, C> Fetches<S, C> {
+    fn turns(&self) -> MutexGuard<'_, HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>> {
+        self.fetching.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed(&self) -> MutexGuard<'_, HashMap<BlobId, Instant>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed_lately(&self, blob: BlobId) -> bool {
+        self.failed()
+            .get(&blob)
+            .is_some_and(|at| at.elapsed() < FETCH_FAILED_WAIT)
+    }
+
+    fn note_failed(&self, blob: BlobId) {
+        let mut failed = self.failed();
+        if failed.len() >= FETCH_FAILED_KEPT {
+            failed.retain(|_, at| at.elapsed() < FETCH_FAILED_WAIT);
+        }
+        failed.insert(blob, Instant::now());
+    }
+}
+
+impl<S, C> Fetches<S, C>
 where
     S: FedStore + Leases + 'static,
     C: Connector + 'static,
 {
-    /// Brings `blob` from a peer of its vault.
+    /// Brings `blob` unless it is here by now, one transfer at a time for each file.
+    async fn fetch(&self, blob: BlobId) -> std::result::Result<(), BlobError> {
+        let turn = self.turns().entry(blob).or_default().clone();
+        let fetched = {
+            let _held = turn.lock().await;
+            // The request this one waited for may have brought it, or found that no peer can.
+            let here = match &self.runner.replica.files {
+                Some(files) => files.has(blob).await,
+                None => Ok(false),
+            };
+            match here {
+                Ok(true) => Ok(()),
+                Ok(false) if self.failed_lately(blob) => Err(BlobError::NotFound),
+                Ok(false) => self.bring(blob).await,
+                Err(e) => Err(e),
+            }
+        };
+        let mut turns = self.turns();
+        // The map and this request: nobody else waits for this file.
+        if Arc::strong_count(&turn) == 2 {
+            turns.remove(&blob);
+        }
+        fetched
+    }
+
+    /// Brings `blob` from a peer of its vault, held to the same room and size limits as a file
+    /// copied by the job, and to so many bytes an hour from each peer.
     async fn bring(&self, blob: BlobId) -> std::result::Result<(), BlobError> {
         let replica = &self.runner.replica;
         let backend = |e: &dyn std::fmt::Display| BlobError::Backend(e.to_string());
@@ -1462,6 +1524,14 @@ where
             .map_err(|e| backend(&e))?
             .filter(|v| v.policy == Policy::Federated)
             .ok_or(BlobError::NotFound)?;
+        if file_size > replica.largest_file() {
+            return Err(BlobError::TooLarge);
+        }
+        if !replica.may_store_peer_data() {
+            return Err(BlobError::Backend(
+                "no room to take files from peers".to_owned(),
+            ));
+        }
         // The home first, then the replicas in order.
         for server in vault.order() {
             if server == replica.server_id() {
@@ -1476,9 +1546,14 @@ where
             else {
                 continue;
             };
+            if !replica.reserve_opened(server, file_size) {
+                tracing::info!(peer = %server, "this hour's files from a peer are used up");
+                continue;
+            }
             let mut channel = match self.runner.connector.connect(&peer).await {
                 Ok(channel) => channel,
                 Err(e) => {
+                    replica.refund_opened(server, file_size);
                     tracing::info!(peer = %server, error = %e, "can't reach a peer for a file");
                     continue;
                 }
@@ -1492,10 +1567,15 @@ where
             match fetched {
                 Ok(()) => return Ok(()),
                 Err(e) => {
+                    // A peer without the file sent none of it.
+                    if matches!(&e, FedError::Remote(detail) if detail == NO_SUCH_FILE) {
+                        replica.refund_opened(server, file_size);
+                    }
                     tracing::info!(peer = %server, error = %e, "a peer couldn't give a file")
                 }
             }
         }
+        self.note_failed(blob);
         Err(BlobError::NotFound)
     }
 }
@@ -1505,27 +1585,17 @@ where
     S: FedStore + Leases + 'static,
     C: Connector + 'static,
 {
+    /// The transfer runs as its own task: a download that is dropped doesn't throw away what
+    /// already came, and the next one finds the file here.
     fn fetch(
         &self,
         blob: BlobId,
     ) -> kemlock_app::federation_view::BoxFut<'_, std::result::Result<(), BlobError>> {
+        let fetches = Arc::clone(&self.fetches);
         Box::pin(async move {
-            let turn = self.turns().entry(blob).or_default().clone();
-            let fetched = {
-                let _held = turn.lock().await;
-                // The request this one waited for may have brought it.
-                let here = match &self.runner.replica.files {
-                    Some(files) => files.has(blob).await?,
-                    None => false,
-                };
-                if here { Ok(()) } else { self.bring(blob).await }
-            };
-            let mut turns = self.turns();
-            // The map and this request: nobody else waits for this file.
-            if Arc::strong_count(&turn) == 2 {
-                turns.remove(&blob);
-            }
-            fetched
+            tokio::spawn(async move { fetches.fetch(blob).await })
+                .await
+                .map_err(|e| BlobError::Backend(e.to_string()))?
         })
     }
 }

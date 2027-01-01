@@ -224,6 +224,9 @@ pub struct Replica<S> {
     taken_back: Mutex<HashMap<ServerId, (Instant, u64)>>,
     /// The most bytes taken back from one peer in an hour ([`TAKE_BACK_PER_HOUR`]).
     take_back_budget: u64,
+    /// The bytes of files fetched at their first use from each peer in the hour that started at
+    /// the instant.
+    opened: Mutex<HashMap<ServerId, (Instant, u64)>>,
 }
 
 impl<S> std::fmt::Debug for Replica<S> {
@@ -236,6 +239,9 @@ impl<S> std::fmt::Debug for Replica<S> {
 /// goes on offering files can't fill the disk.
 const TAKE_BACK_PER_HOUR: u64 = 2 << 30;
 const TAKE_BACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// The most bytes of files fetched from one peer in an hour because someone opened them. Counted
+/// apart from what copying takes, so downloads can't use up the replication job's share.
+const FIRST_USE_PER_HOUR: u64 = 4 << 30;
 
 type LargestFile = Box<dyn Fn() -> u64 + Send + Sync>;
 type AttachmentQuota = Box<dyn Fn(Owner) -> Option<u64> + Send + Sync>;
@@ -256,6 +262,26 @@ fn error_response(e: &FedError) -> Response {
             Response::error(code::INTERNAL, "internal error")
         }
     }
+}
+
+/// Counts `bytes` of `peer` in `held`'s current hour, unless they would pass `budget`.
+fn reserve_hour(
+    held: &Mutex<HashMap<ServerId, (Instant, u64)>>,
+    peer: ServerId,
+    bytes: u64,
+    budget: u64,
+) -> bool {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = held.entry(peer).or_insert((Instant::now(), 0));
+    if entry.0.elapsed() >= TAKE_BACK_WINDOW {
+        *entry = (Instant::now(), 0);
+    }
+    let used = entry.1.saturating_add(bytes);
+    if used > budget {
+        return false;
+    }
+    entry.1 = used;
+    true
 }
 
 /// What reading these versions cost.
@@ -328,6 +354,7 @@ impl<S: FedStore> Replica<S> {
             on_arrival: None,
             taken_back: Mutex::default(),
             take_back_budget: TAKE_BACK_PER_HOUR,
+            opened: Mutex::default(),
         }
     }
 
@@ -484,20 +511,20 @@ impl<S: FedStore> Replica<S> {
     /// says there is not that much left. Asked and counted in one step, so two takes that run at
     /// once can't both fit into the same room.
     pub(crate) fn reserve_taken(&self, peer: ServerId, bytes: u64) -> bool {
-        let mut held = self
-            .taken_back
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let entry = held.entry(peer).or_insert((Instant::now(), 0));
-        if entry.0.elapsed() >= TAKE_BACK_WINDOW {
-            *entry = (Instant::now(), 0);
+        reserve_hour(&self.taken_back, peer, bytes, self.take_back_budget)
+    }
+
+    /// [`reserve_taken`](Self::reserve_taken) for a file fetched because someone opened it.
+    pub(crate) fn reserve_opened(&self, peer: ServerId, bytes: u64) -> bool {
+        reserve_hour(&self.opened, peer, bytes, FIRST_USE_PER_HOUR)
+    }
+
+    /// Gives back what [`reserve_opened`](Self::reserve_opened) counted and was never sent.
+    pub(crate) fn refund_opened(&self, peer: ServerId, bytes: u64) {
+        let mut held = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = held.get_mut(&peer) {
+            entry.1 = entry.1.saturating_sub(bytes);
         }
-        let used = entry.1.saturating_add(bytes);
-        if used > self.take_back_budget {
-            return false;
-        }
-        entry.1 = used;
-        true
     }
 
     /// Gives back what was reserved and did not come from `peer`.

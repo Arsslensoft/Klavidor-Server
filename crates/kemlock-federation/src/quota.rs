@@ -190,6 +190,15 @@ impl WorkMeter {
         true
     }
 
+    /// Gives back what [`allow_blob_read`](Self::allow_blob_read) counted for a read that found
+    /// nothing to read.
+    pub fn refund_blob_read(&self, peer: ServerId, bytes: u64) {
+        let mut blobs = self.blobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(work) = blobs.get_mut(&peer) {
+            work.blob_bytes = work.blob_bytes.saturating_sub(bytes);
+        }
+    }
+
     /// Counts `bytes` of items read for the peer; false when it had already used its window. Asked
     /// with nothing before the read, and told what it read after.
     pub fn allow_export(&self, limits: &WorkLimits, peer: ServerId, bytes: u64, now: u64) -> bool {
