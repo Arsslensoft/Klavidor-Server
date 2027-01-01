@@ -33,8 +33,8 @@ pub use destination::{ArchiveInfo, Destination, DestinationConfig, S3Destination
 pub use error::BackupError;
 pub use job::{
     ARCHIVE_SUFFIX, BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Kind,
-    PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, archive_name, archive_time, create_backup,
-    dated_ahead, plan_prune, prune, status_json,
+    PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, WRITTEN_KEY, archive_name, archive_time,
+    create_backup, dated_ahead, plan_prune, prune, status_json,
 };
 pub use keys::{
     ArchiveIdentity, ArchiveRecipient, BackupIdentity, BackupRecipient, new_backup_key,

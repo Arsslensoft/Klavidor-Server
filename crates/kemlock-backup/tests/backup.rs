@@ -202,6 +202,37 @@ async fn old_archives_are_pruned_as_new_ones_arrive() {
     assert_eq!(fourth.pruned, vec![names[1].clone()]);
 }
 
+/// Names planted at the destination, even dated in the past, must not fill `keep` and push the
+/// archives this server wrote out.
+#[tokio::test]
+async fn planted_names_dated_in_the_past_displace_nothing() {
+    let store = SqlStore::connect("sqlite::memory:").await.expect("a store");
+    let s = setup(2);
+    let first = datetime!(2026-11-20 03:00 UTC);
+    let one = backup(&store, &s, first).await;
+    let two = backup(&store, &s, first + Duration::days(1)).await;
+    let planted: Vec<String> = (1..4)
+        .map(|m| {
+            kemlock_backup::archive_name(
+                Kind::Backup,
+                first + Duration::days(1) + Duration::minutes(m),
+            )
+        })
+        .collect();
+    for name in &planted {
+        std::fs::write(s.destination.join(name), b"planted").expect("planted");
+    }
+    let third = backup(&store, &s, first + Duration::days(2)).await;
+    let left = archives(&s.destination);
+    assert!(!left.contains(&one.name), "{left:?}");
+    assert!(left.contains(&two.name), "{left:?}");
+    assert!(left.contains(&third.name), "{left:?}");
+    for name in &planted {
+        assert!(left.contains(name), "{left:?}");
+    }
+    assert_eq!(third.pruned, vec![one.name]);
+}
+
 #[tokio::test]
 async fn a_bad_recipient_stops_before_anything_is_stored() {
     let store = SqlStore::connect("sqlite::memory:").await.expect("a store");

@@ -216,10 +216,11 @@ and takes `KEMLOCK_BACKUP_S3_ENDPOINT`, `KEMLOCK_BACKUP_S3_REGION` (default `us-
 `KEMLOCK_BACKUP_S3_PATH_STYLE` (default `true`). A folder inside the data folder is lost with the
 disk it is on: send backups to another machine or a bucket.
 
-An archive whose name is dated ahead of the server's clock is not one the server made: it counts for
-nothing when old archives are pruned, it is left where it is, and the log says so. Anyone who can
-write to the destination can still delete what is there, so give it a bucket or a share that keeps
-earlier versions.
+Only the archives this server wrote count when old ones are pruned. The names are kept in the
+database; the first run after an upgrade takes in the archives already at the destination. Any
+other file, including one whose name is dated ahead of the clock, is left where it is, and the log
+says so. Anyone who can write to the destination can still delete what is there, so give it a
+bucket or a share that keeps earlier versions.
 
 A scheduled backup that fails is tried twice more, five minutes apart, and a server that was off
 when one was due makes it a couple of minutes after it starts. On PostgreSQL and MySQL an archive
