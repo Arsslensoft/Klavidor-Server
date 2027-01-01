@@ -148,7 +148,7 @@ Does not ship: `crates/kemlock-loadgen`, `perf/`, `test-vectors/`, `web/e2e/`, `
 - input: Git refs/tags, Helm values, Docker build args, upstream toolchains/crates/npm packages, reverse-proxy forwarded headers.
 - invariants:
   - I27 Release builds pin base images by SHA-256 digest, verify downloaded Zig/wasm-pack/binaryen tarballs by SHA-256, build with `cargo --locked` and `npm ci --ignore-scripts`, and ship static musl binaries as non-root (`65532`) on a minimal rootfs. Enforced: `docker/Dockerfile`.
-  - I28 Helm deployments disable Kubernetes API token automounting (`automountServiceAccountToken: false`), fail template rendering if `ipHeader` is set without `trustedProxies`, and guard multi-replica settings via `kemlock.validate`. Enforced: `deploy/helm/kemlock-server/templates/deployment.yaml`, `deploy/helm/kemlock-server/templates/_helpers.tpl`.
+  - I28 Helm deployments disable Kubernetes API token automounting (`automountServiceAccountToken: false`), fail template rendering if `ipHeader` is set without `trustedProxies`, can limit who reaches the server with an optional `NetworkPolicy` (off by default), and guard multi-replica settings via `kemlock.validate`. Enforced: `deploy/helm/kemlock-server/templates/deployment.yaml`, `deploy/helm/kemlock-server/templates/_helpers.tpl`.
   - I29 Release workflows pin GitHub Actions by commit SHA, disable `persist-credentials`, avoid build caches for release jobs, and refuse version tags not on the default branch. Enforced: `.github/workflows/release.yml` `plan`, `notices`.
 - sinks: Published OCI images and release archives (cosign/SLSA), Kubernetes pod security context, host installation scripts.
 

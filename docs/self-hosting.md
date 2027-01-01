@@ -546,17 +546,27 @@ helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].pathType=Prefix' \
-  --set 'trustedProxies={10.244.0.0/16}'
+  --set 'trustedProxies={10.244.0.0/16}' \
+  --set networkPolicy.enabled=true \
+  --set 'networkPolicy.from[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ingress-nginx'
 kubectl logs deploy/kemlock-kemlock-server | grep -i "setup code"
 ```
 
 The chart is published from 0.6.0 on, signed with cosign as this repository's `chart.yml`. From a
 checkout of the repository, use `deploy/helm/kemlock-server` in place of the address and the version.
 
-With the ingress on, `trustedProxies` is required: the network of your ingress controller's pods
-(`kubectl get pods -A -o wide` shows their addresses). The server believes `X-Forwarded-For` from
-there only, so rate limits and connection caps count each client's own address. An upgrade of a
-release that left it unset stops with that message and changes nothing.
+With the ingress on, `trustedProxies` is required: the addresses of your ingress controller
+(`kubectl get pods -A -o wide` shows them). The server believes `X-Forwarded-For` from there only,
+so rate limits and connection caps count each client's own address. An upgrade of a release that
+left it unset stops with that message and changes nothing.
+
+Every address listed is believed, so any other pod in a listed block can claim any client address.
+A controller's pod addresses change, and a block wide enough to hold them, such as the pod network
+`10.244.0.0/16` above, holds other pods too: give such a block only with `networkPolicy.enabled`,
+which admits the sources in `networkPolicy.from` alone (the command above names the `ingress-nginx`
+namespace). That needs a network plugin that enforces NetworkPolicy; Flannel alone does not. Without
+one, list nothing but the controller's own addresses, or the node addresses of a controller on the
+host network.
 
 Probes: `/alive` for liveness, `/health` for readiness (it also checks the database, migrations and
 file storage and answers 503 naming what failed). The chart refuses `replicaCount > 1` unless the
@@ -751,7 +761,7 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   them (`10.0.0.1, 10.244.0.0/16, fd00::/8`; `/0` is refused), and when
   `KEMLOCK_IP_HEADER` is set with no trusted proxy, Klavidor still starts but ignores the header and logs a warning at start . `compose.yaml` gives its network a fixed
   subnet and trusts `X-Forwarded-For` from that network's gateway, where the host's proxy arrives
-  from; with the Helm chart's ingress on, `trustedProxies` names your controller's network. A
+  from; with the Helm chart's ingress on, `trustedProxies` names your controller's addresses. A
   compose file of an earlier release that trusts `172.16.0.0/12` believes every container on the
   host: narrow it the same way. Klavidor reads every line of the header and takes
   the right-most address that is not a trusted proxy; have the outermost proxy drop any
