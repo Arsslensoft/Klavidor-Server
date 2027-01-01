@@ -3790,6 +3790,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_records_still_apply_after_the_plan_holds_chain_records() {
+        let (a, b, _, _) = stale_world().await;
+        let vault = Owner::Space(kemlock_domain::SpaceId::random());
+        let settings = VaultFederation {
+            epoch: 2,
+            ..VaultFederation::federated(vault, a.server_id(), vec![b.server_id()])
+        };
+        a.store.put_vault(&settings).await.expect("put");
+        b.store.put_vault(&settings).await.expect("put");
+        let a_id = a.server_id();
+        let b = b.with_home_record_cap(1);
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 1, 0, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        keep(
+            &a,
+            &a.identity(),
+            &of_chain(vault, a_id, 2, 1, 32),
+            HomeStatus::Applied,
+        )
+        .await;
+        let mut channel = Direct {
+            remote: &a,
+            caller: b.server_id(),
+        };
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 2);
+        keep(
+            &a,
+            &a.identity(),
+            &of_entity(vault, a_id, 3, 1, 0),
+            HomeStatus::Applied,
+        )
+        .await;
+        let sync = b
+            .pull_home_records(&mut channel, a_id, vault)
+            .await
+            .expect("the visit goes on");
+        assert!(!sync.held_back);
+        assert_eq!(sync.applied, 1);
+        assert_eq!(b.store.home_record_count(vault).await.expect("count"), 3);
+    }
+
+    #[tokio::test]
     async fn an_unparsed_chain_payload_counts_against_the_ordinary_bound() {
         let (a, b, _, vault) = stale_world().await;
         let a_id = a.server_id();

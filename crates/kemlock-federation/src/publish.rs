@@ -216,7 +216,12 @@ fn plan_of(records: &[Seen]) -> HomePlan {
             plan.unknown_bytes = plan.unknown_bytes.saturating_add(record.bytes);
         }
         if record.applied {
-            *plan.per_signer.entry(record.signer).or_insert(0) += 1;
+            // Chain records skip the count on the visit that stores them; the plan
+            // rebuilt from the vault must leave them out the same way.
+            if !record.chain {
+                *plan.per_signer.entry(record.signer).or_insert(0) += 1;
+                plan.applied += 1;
+            }
             let held = if record.chain {
                 plan.chain_bytes_per_signer
                     .entry(record.signer)
@@ -225,7 +230,6 @@ fn plan_of(records: &[Seen]) -> HomePlan {
                 plan.bytes_per_signer.entry(record.signer).or_insert(0)
             };
             *held = held.saturating_add(record.bytes);
-            plan.applied += 1;
         }
     }
     plan.heads = heads;

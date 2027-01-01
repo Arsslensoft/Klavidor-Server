@@ -791,7 +791,8 @@ limits allow: the member, collection and group records a space may hold. Chain r
 parts that carry them, are counted apart, up to what a chain of 64 MiB of signed records can
 carry with its signatures, boxes and sealed names, so a later key change is still taken. Only a
 space payload the chain keeps or is waiting to keep counts there; any other `space-chain`
-payload, and a personal vault's, counts with the other records. A record
+payload, and a personal vault's, counts with the other records. Chain records and their
+parts do not count toward the number of home records a signer or a vault may hold. A record
 that replaces an older one of the same subject is counted net of what it replaces. A removal is
 taken even at the bound when it replaces a record already held; a gone payload for a new entity
 counts like any other record. When a new record does not fit, later ones wait, the admin is told,
