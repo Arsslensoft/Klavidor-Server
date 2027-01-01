@@ -262,6 +262,9 @@ pub struct IdentityClaims {
     pub amr: Vec<String>,
     pub groups: Vec<String>,
     pub session_id: Option<String>,
+    /// When the person last signed in at the provider (`auth_time`, Unix seconds); `None` when
+    /// the provider sent none.
+    pub auth_time: Option<i64>,
 }
 
 /// What a validated back-channel logout token names.
@@ -282,6 +285,9 @@ pub struct AuthorizationRequest {
     pub code_verifier: String,
     /// The server's callback address.
     pub redirect_uri: String,
+    /// The provider is to ask the person to sign in again (`prompt=login`, `max_age=0`), even
+    /// where it still holds a session for them.
+    pub fresh_login: bool,
 }
 
 /// The code exchange the server makes after the callback.

@@ -4,6 +4,7 @@ import { ApiError } from '@/api/errors';
 import type { TokenResponse } from '@/api/types';
 import { clearCopiedSecret } from '@/lib/clipboard';
 import { forgetLoaded, beforeLeaving } from './forget';
+import { markLocked } from './lockMarks';
 import { vaultCrypto } from '@/crypto-port';
 import { forgetGrant } from '@/features/admin/reauth';
 import { deviceKeys, queryClient, session } from './services';
@@ -27,6 +28,8 @@ function forgetCachedData(): void {
 export async function lockVault(): Promise<void> {
   // A write made a moment ago is listed while the keys are still here.
   const last = beforeLeaving();
+  // A session left at a single sign-on provider must not open what is being locked.
+  markLocked(session.getState().userId);
   // First, so that nothing syncs the vault while the keys go, and nothing of it stays on screen
   // while that write is waited for.
   session.locked();

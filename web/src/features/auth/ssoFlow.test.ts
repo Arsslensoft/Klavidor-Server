@@ -75,6 +75,23 @@ async function begin(env: ReturnType<typeof setup>): Promise<Started> {
 }
 
 describe('single sign-on', () => {
+  it('asks the provider for a new login only when told to, and remembers that it did', async () => {
+    const ordinary = setup({});
+    const first = await begin(ordinary);
+    expect(first).not.toHaveProperty('freshLogin');
+    const done = await completeSso(ordinary.deps, { code: 'c', state: first.state });
+    expect(done.status === 'signed-in' && done.fresh).toBeFalsy();
+
+    const env = setup({});
+    await beginSso(env.deps, 'sam@example.co', '/vault', { freshLogin: true });
+    const body = env.sso.start.mock.calls[0]?.[0];
+    expect(body).toHaveProperty('freshLogin', true);
+    expect(await completeSso(env.deps, { code: 'c', state: body!.state })).toMatchObject({
+      status: 'signed-in',
+      fresh: true,
+    });
+  });
+
   it('starts with a PKCE challenge, a state of its own and a redirect to a path of this server', async () => {
     const env = setup({});
     expect(await beginSso(env.deps, 'sam@example.co')).toBe('https://idp.example.org/auth?x=1');

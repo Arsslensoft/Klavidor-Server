@@ -3,6 +3,7 @@ import { vaultCrypto } from '@/crypto-port';
 import { fakeCalls } from '@/test/fake-crypto';
 import { ApiError } from '@/api/errors';
 import { onLeaving } from './forget';
+import { lockedHere } from './lockMarks';
 import { REVOKE_RETRY_MS, SERVER_SIGN_OUT_MS, forgetEndedSession, keepRevoking, lockVault, signOut } from './actions';
 import { queryClient, session } from './services';
 
@@ -52,6 +53,22 @@ describe('locking the vault', () => {
       lock.mockRestore();
       session.end();
     }
+  });
+});
+
+describe('the mark a lock leaves', () => {
+  it('stays until the vault is opened again, signing out included', async () => {
+    session.signedIn({ email: 'sam@example.co', userId: 'marked', deviceId: 'd', admin: false });
+    session.unlocked();
+    expect(lockedHere('marked')).toBe(false);
+    await lockVault();
+    expect(lockedHere('marked')).toBe(true);
+    await signOut({ server: false });
+    expect(lockedHere('marked')).toBe(true);
+    session.signedIn({ email: 'sam@example.co', userId: 'marked', deviceId: 'd', admin: false });
+    session.unlocked();
+    expect(lockedHere('marked')).toBe(false);
+    session.end();
   });
 });
 

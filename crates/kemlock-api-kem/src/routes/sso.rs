@@ -94,6 +94,11 @@ pub(crate) struct StartRequest {
     /// device.
     #[schema(value_type = Option<String>)]
     pub kind: Option<DeviceKind>,
+    /// The provider is to ask the person to sign in again, even where it still holds a session
+    /// for them. `finish` then refuses (`sso-sign-in-not-fresh`) unless the provider shows it
+    /// did. The web vault asks this to open a vault that was locked.
+    #[serde(default)]
+    pub fresh_login: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -193,6 +198,10 @@ impl From<SsoError> for Problem {
                 "sso-linking-off",
                 "A sign-in from this provider was removed from the account, which hasn't allowed it again",
             ),
+            SsoError::NotFresh => forbidden(
+                "sso-sign-in-not-fresh",
+                "The identity provider didn't ask you to sign in again",
+            ),
             SsoError::NoAccount => forbidden(
                 "sso-no-account",
                 "There is no account for this sign-in, and accounts aren't made automatically",
@@ -239,7 +248,9 @@ fn method_name(method: TwoFactorMethod) -> &'static str {
 // Handlers
 
 fn config<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(api: &Api<S, P, K>) -> SsoConfig {
-    SsoConfig::new(&api.config.domain).with_browser_extensions(&api.config.browser_extension_ids)
+    SsoConfig::new(&api.config.domain)
+        .with_browser_extensions(&api.config.browser_extension_ids)
+        .with_unproven_unlock(api.config.sso_allow_unproven_unlock)
 }
 
 /// `POST /kem/v1/auth/sso/start`: the provider's address for a device to open in the system
@@ -273,6 +284,7 @@ where
         redirect: request.redirect.unwrap_or_else(|| APP_REDIRECT.to_owned()),
         jkt: proof.jkt,
         device_kind: request.kind.unwrap_or(DeviceKind::Other),
+        fresh_login: request.fresh_login.unwrap_or(false),
     })
     .await?;
     Ok(Json(StartResponse {

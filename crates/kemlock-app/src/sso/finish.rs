@@ -164,6 +164,17 @@ where
                 "the ID token's issuer isn't the configured one".to_owned(),
             ));
         }
+        // A sign-in that was asked to be made anew must say it was, or a session left at the
+        // provider would open what the person locked.
+        if let Some(after) = code.fresh_after {
+            let proven = match claims.auth_time {
+                Some(at) => at >= after,
+                None => self.config.allow_unproven_unlock,
+            };
+            if !proven {
+                return Err(SsoError::NotFresh);
+            }
+        }
         let email = self.trusted_email(&settings, &claims).await?;
 
         // 3. The account: linked, linkable by email, or new.

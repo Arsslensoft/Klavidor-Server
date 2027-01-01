@@ -40,6 +40,9 @@ pub enum SsoError {
         provider: String,
         tell: bool,
     },
+    /// The sign-in was to be made anew at the provider, and the ID token doesn't show that it was.
+    #[error("the provider didn't ask the person to sign in again")]
+    NotFresh,
     /// No account matches and the admin turned automatic sign-up off.
     #[error("no account matches and new accounts aren't created")]
     NoAccount,
@@ -74,7 +77,10 @@ impl From<SsoError> for AppError {
             SsoError::NotConfigured => AppError::NotFound,
             SsoError::Invalid(why) => AppError::Invalid(why),
             SsoError::BadState => AppError::Invalid("the sign-in has expired or is invalid"),
-            SsoError::Provider(_) | SsoError::Token(_) | SsoError::Unauthorized => {
+            SsoError::Provider(_)
+            | SsoError::Token(_)
+            | SsoError::Unauthorized
+            | SsoError::NotFresh => {
                 AppError::Unauthorized
             }
             SsoError::EmailNotVerified

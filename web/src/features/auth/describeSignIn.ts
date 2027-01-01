@@ -67,6 +67,7 @@ const SSO_REFUSALS: Record<string, Described['id']> = {
   'sso-not-configured': 'sso.notConfigured',
   'sso-provider-failed': 'sso.providerFailed',
   'sso-token-refused': 'sso.tokenRefused',
+  'sso-sign-in-not-fresh': 'sso.notFresh',
   'sso-email-not-verified': 'sso.emailNotVerified',
   'sso-domain-not-verified': 'sso.domainNotVerified',
   'sso-linking-off': 'sso.linkingOff',

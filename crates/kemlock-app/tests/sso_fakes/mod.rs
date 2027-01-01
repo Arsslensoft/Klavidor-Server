@@ -362,6 +362,7 @@ pub(crate) fn claims(subject: &str, email: &str) -> IdentityClaims {
         amr: Vec::new(),
         groups: Vec::new(),
         session_id: Some("provider-session-1".to_owned()),
+        auth_time: None,
     }
 }
 

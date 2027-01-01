@@ -11,6 +11,7 @@ import '@/i18n/account';
 import { thisDevice } from '@/lib/device';
 import { safeNext } from '@/lib/safe-next';
 import { AuthPage } from '@/ui/AuthPage';
+import { Button } from '@/ui/Button';
 import { Icon, type IconName } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
@@ -22,6 +23,7 @@ import { kitAccount } from './kitUnlock';
 import { RecoveryKitUnlock } from './RecoveryKitUnlock';
 import { SecondStep } from './SecondStep';
 import { type SignInStatus, createSignIn } from './signIn';
+import { signInAgainWithSso } from './signInAgain';
 
 const route = getRouteApi('/unlock');
 const securityKey = createSecurityKeyStepApi(api);
@@ -100,6 +102,8 @@ export default function Unlock() {
   const [useKit, setUseKit] = useState(kit === true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReturnType<typeof describeSignInError>>();
+  // The provider's name, once a password was refused because a space asks for single sign-on.
+  const [ssoInstead, setSsoInstead] = useState<string>();
   // What the tab already knows, so the form of a password that does not exist is never shown first.
   const [noPassword, setNoPassword] = useState<NoPassword | undefined>(() =>
     session.passwordless.get() ? { email, provider: undefined } : undefined,
@@ -141,9 +145,22 @@ export default function Unlock() {
       if (step === 'code' && secondStepIsOver(caught, described)) setStep('password');
       // Only a password was asked here: no address and no code to be wrong about.
       // This screen has no single sign-on button, and one would only lead back here.
-      if (described.id === 'error.ssoRequired') setError({ id: 'unlock.ssoRequired' });
-      else setError(step === 'password' && described.id === 'error.credentials' ? { id: 'unlock.wrong' } : described);
+      if (described.id === 'error.ssoRequired') {
+        setError({ id: 'unlock.ssoRequired' });
+        const info = await api.methodsInfo(email).catch(() => undefined);
+        setSsoInstead(info?.sso?.providerName);
+      } else setError(step === 'password' && described.id === 'error.credentials' ? { id: 'unlock.wrong' } : described);
     } finally {
+      setPending(false);
+    }
+  }
+
+  async function withSso() {
+    setPending(true);
+    try {
+      await signInAgainWithSso(email, next);
+    } catch (caught) {
+      setError(describeSignInError(caught));
       setPending(false);
     }
   }
@@ -185,6 +202,12 @@ export default function Unlock() {
               void run(() => signIn.password(email, password, secretKey, options))
             }
           />
+          {ssoInstead !== undefined ? (
+            <Button block isDisabled={pending} onPress={() => void withSso()}>
+              <Icon name="key" />
+              {t('signIn.ssoNamed', { provider: ssoInstead })}
+            </Button>
+          ) : null}
         </section>
       ) : (
         <SecondStep

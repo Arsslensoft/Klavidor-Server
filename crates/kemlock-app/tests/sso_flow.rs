@@ -151,6 +151,7 @@ impl Sso {
             redirect: "kemlock://sso".to_owned(),
             jkt: JKT.to_owned(),
             device_kind: DeviceKind::Other,
+            fresh_login: false,
         }
     }
 
@@ -330,6 +331,66 @@ async fn start_refuses_a_bad_challenge_state_or_redirect() {
         sso.provider.last_request().is_none(),
         "the provider wasn't asked"
     );
+}
+
+/// A sign-in that asks for a new login, where the provider says the person signed in at
+/// `auth_time`.
+async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn, SsoError> {
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = auth_time;
+    sso.provider.say(said);
+    sso.start()
+        .execute(StartInput {
+            fresh_login: true,
+            ..sso.start_input()
+        })
+        .await
+        .expect("start works");
+    let asked = sso.provider.last_request().expect("the provider was asked");
+    assert!(asked.fresh_login, "the provider is asked for a new login");
+    let redirect = sso
+        .callback()
+        .execute(CallbackInput {
+            state: asked.state,
+            code: Some("provider-code-fresh".to_owned()),
+            error: None,
+        })
+        .expect("the callback works");
+    sso.finish()
+        .execute(sso.finish_input(code_of(&redirect)))
+        .await
+}
+
+#[tokio::test]
+async fn a_sign_in_to_be_made_anew_needs_a_login_of_now() {
+    let sso = Sso::new();
+    let now = sso.world.env.now().unix_timestamp();
+    // A session the provider kept from an hour ago, and a provider that says nothing.
+    for stale in [Some(now - 3600), None] {
+        let refused = fresh_sign_in(&Sso::new(), stale).await;
+        assert_eq!(refused.map(|_| ()), Err(SsoError::NotFresh), "{stale:?}");
+    }
+    assert!(fresh_sign_in(&sso, Some(now)).await.is_ok());
+
+    // The admin may take a provider that says nothing, never one that says an old login.
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert!(fresh_sign_in(&allowing, None).await.is_ok());
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert_eq!(
+        fresh_sign_in(&allowing, Some(now - 3600)).await.map(|_| ()),
+        Err(SsoError::NotFresh)
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_sign_in_takes_a_session_the_provider_kept() {
+    let sso = Sso::new();
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    assert!(sso.sign_in("provider-code-1").await.is_ok());
 }
 
 #[tokio::test]

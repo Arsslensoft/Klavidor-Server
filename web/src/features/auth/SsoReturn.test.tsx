@@ -1,6 +1,8 @@
 import { waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearLockMark, markLocked } from '@/app/lockMarks';
+import { session } from '@/app/services';
 import { renderWithIntl } from '@/test/render';
 import SsoReturn from './SsoReturn';
 
@@ -73,5 +75,36 @@ describe('the address single sign-on came back to', () => {
     renderWithIntl(<SsoReturn />);
     await waitFor(() => expect(mocks.completeSso).toHaveBeenCalledTimes(2));
     expect(mocks.unlockWithTrustedDevice).toHaveBeenCalledOnce();
+  });
+});
+
+describe('back from single sign-on to a vault that was locked here', () => {
+  const signedIn = (fresh?: boolean) => async () => {
+    session.signedIn({ email: 'ada@example.co', userId: 'user-1', deviceId: 'device-1', admin: false });
+    return { status: 'signed-in', email: 'ada@example.co', admin: false, fresh };
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearLockMark('user-1');
+    mocks.profile.mockResolvedValue({ hasPassword: false });
+    mocks.unlockWithTrustedDevice.mockResolvedValue(false);
+  });
+
+  it('opens nothing with a sign-in the provider did not ask for anew', async () => {
+    markLocked('user-1');
+    mocks.search = { code: 'stale', state: 'state' };
+    mocks.completeSso.mockImplementation(signedIn());
+    renderWithIntl(<SsoReturn />);
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith(expect.objectContaining({ to: '/unlock' })));
+    expect(mocks.unlockWithTrustedDevice).not.toHaveBeenCalled();
+  });
+
+  it('goes on with one it did', async () => {
+    markLocked('user-1');
+    mocks.search = { code: 'anew', state: 'state' };
+    mocks.completeSso.mockImplementation(signedIn(true));
+    renderWithIntl(<SsoReturn />);
+    await waitFor(() => expect(mocks.unlockWithTrustedDevice).toHaveBeenCalled());
   });
 });

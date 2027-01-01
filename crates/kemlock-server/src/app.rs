@@ -654,6 +654,7 @@ where
         trusted_proxies: config.trusted_proxies.clone(),
         ip_header: config.ip_header.clone(),
         browser_extension_ids: config.browser_extension_ids.clone(),
+        sso_allow_unproven_unlock: config.sso_allow_unproven_unlock,
     };
     let mut secrets = derive_secrets(&server_key);
     // A replaced server.key keeps the salts shown for addresses that have no account: salts that

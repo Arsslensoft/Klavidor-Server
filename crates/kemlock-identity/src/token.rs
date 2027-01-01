@@ -77,6 +77,7 @@ pub fn identity_claims(payload: &Value) -> Result<IdentityClaims, SsoError> {
         amr: string_list(payload.get("amr")),
         groups: string_list(payload.get("groups")),
         session_id: text(payload, "sid"),
+        auth_time: payload.get("auth_time").and_then(Value::as_i64),
     })
 }
 

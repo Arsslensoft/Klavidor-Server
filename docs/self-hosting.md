@@ -334,6 +334,16 @@ Safer settings: set `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL=false` and let SSO make its
 account then stays out of SSO and the sign-in answers `sso-linking-off`); or keep it on, require a
 proven domain (the console's "Only accept people whose email domain is verified here") and turn `KEMLOCK_SIGNUPS_VERIFY` on.
 
+**A locked web vault asks the provider for a new sign-in.** When someone opens a vault that was locked in
+their browser with single sign-on, the server asks the provider to show its sign-in again
+(`prompt=login`, `max_age=0`), even where the provider still holds a session, and takes the answer only
+when the ID token's `auth_time` shows that it did. Keycloak, Authentik and other providers that follow
+OpenID Connect send it. A provider that never sends `auth_time` (some need it turned on in their
+settings) leaves those people with their passkey, another device or their Recovery Kit. If your
+provider can't send it, set `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true` (`sso_allow_unproven_unlock = true`
+in `kemlock.toml`): the locked vault then opens after whatever the provider does, so a session left at
+the provider may open it. An `auth_time` that is too old is refused either way.
+
 **A provider on your own network (`KEMLOCK_SSO_ALLOW_PRIVATE`).** By default the server only talks to
 a provider at a public address. A provider on a private network (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`, `fc00::/7`), on Tailscale or behind carrier-grade NAT (`100.64.0.0/10`) or on the

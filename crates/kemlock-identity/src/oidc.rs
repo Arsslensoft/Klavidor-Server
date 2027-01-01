@@ -575,6 +575,12 @@ impl OidcProvider for OidcClient {
                 move || Nonce::new(nonce),
             )
             .set_pkce_challenge(challenge);
+        // Both, as some providers know only one of them.
+        if request.fresh_login {
+            builder = builder
+                .add_extra_param("prompt", "login")
+                .add_extra_param("max_age", "0");
+        }
         // `openid` is always asked for; the others are the admin's.
         for scope in client.scopes.iter().filter(|s| s.as_str() != "openid") {
             builder = builder.add_scope(Scope::new(scope.clone()));
@@ -806,6 +812,7 @@ mod tests {
             nonce: "nonce".to_owned(),
             code_verifier: "verifier-0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
             redirect_uri: "https://kemlock.test/kem/v1/auth/sso/callback".to_owned(),
+            fresh_login: false,
         };
         let err = client
             .authorization_url(&cfg, &req)
@@ -881,6 +888,7 @@ mod tests {
             nonce: "nonce".to_owned(),
             code_verifier: "verifier-0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
             redirect_uri: "https://kemlock.test/kem/v1/auth/sso/callback".to_owned(),
+            fresh_login: false,
         };
         let err = client
             .authorization_url(&cfg, &req)

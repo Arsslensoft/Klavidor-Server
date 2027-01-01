@@ -49,6 +49,7 @@ fn request() -> AuthorizationRequest {
         nonce: "nonce-123".to_owned(),
         code_verifier: b64url::encode(&[7u8; 32]),
         redirect_uri: CALLBACK.to_owned(),
+        fresh_login: false,
     }
 }
 
@@ -83,6 +84,33 @@ async fn login(rp: &Rp, request: &AuthorizationRequest) -> String {
         .get("code")
         .expect("the redirect carries a code")
         .clone()
+}
+
+#[tokio::test]
+async fn a_sign_in_to_be_made_anew_asks_the_provider_for_a_new_login() {
+    let rp = rp().await;
+    for (fresh_login, prompt, max_age) in [(false, None, None), (true, Some("login"), Some("0"))] {
+        let url = rp
+            .oidc
+            .authorization_url(
+                &rp.config,
+                &AuthorizationRequest {
+                    fresh_login,
+                    ..request()
+                },
+            )
+            .await
+            .expect("built");
+        let parsed = url::Url::parse(&url).expect("a URL");
+        let value = |name: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(value("prompt").as_deref(), prompt);
+        assert_eq!(value("max_age").as_deref(), max_age);
+    }
 }
 
 #[tokio::test]

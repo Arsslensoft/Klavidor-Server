@@ -6,6 +6,7 @@ import { Root } from '@/app/Root';
 import { wireKeys } from '@/app/keyWiring';
 import { restoreSession } from '@/app/persistence';
 import { createAppRouter } from '@/app/router';
+import { markLocked } from '@/app/lockMarks';
 import { forgetEndedSession, lockVault, signOut } from '@/app/actions';
 import { startAutoLock } from '@/app/autoLock';
 import { spaced, startLive } from '@/app/live';
@@ -94,6 +95,8 @@ void restored.then(() => {
     holdHidden: hasUnsavedItemForm,
     expire: (action) => {
       if (action === 'logOut') {
+        // Timed out all the same: single sign-on must ask again before the vault opens here.
+        markLocked(session.getState().userId);
         void signOut().then(() => router.navigate({ to: '/sign-in' }));
         return;
       }

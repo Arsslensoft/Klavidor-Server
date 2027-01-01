@@ -5,6 +5,7 @@ import { createKeysApi } from '@/api/keys';
 import { createSecurityKeyStepApi } from '@/api/passkeys';
 import { createProfileApi } from '@/api/profile';
 import { createSsoApi } from '@/api/sso';
+import { lockedHere } from '@/app/lockMarks';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
@@ -41,7 +42,8 @@ const finishing = new Map<string, Promise<SsoOutcome>>();
  * vault opens with no master password: a new account makes its keys here and keeps this browser's
  * copy of the root key; an account this browser already trusts opens with that copy. In any other
  * browser an account with a master password goes to the unlock screen, and one without asks an
- * open device to approve it. SSO itself holds no vault key.
+ * open device to approve it. SSO itself holds no vault key. A vault that was locked in this
+ * browser goes to the unlock screen unless the provider asked for the sign-in anew.
  */
 export default function SsoReturn() {
   const t = useT();
@@ -60,6 +62,12 @@ export default function SsoReturn() {
       await enrolNewAccountKeys({ keys, crypto: vaultCrypto, session });
       await afterSignIn(router, { status: 'signed-in', admin: result.admin }, result.next);
     } else if (result.status === 'signed-in') {
+      // A session left at the provider does not open what was locked here: the unlock screen
+      // asks for a sign-in the provider makes anew, or another way in.
+      if (!result.fresh && lockedHere(session.getState().userId)) {
+        await navigate({ to: '/unlock', search: { next: result.next }, replace: true });
+        return;
+      }
       const opened = await unlockWithTrustedDevice({ devices, api, crypto: vaultCrypto, session });
       if (opened) {
         await afterSignIn(router, { status: 'signed-in', admin: result.admin }, result.next);
