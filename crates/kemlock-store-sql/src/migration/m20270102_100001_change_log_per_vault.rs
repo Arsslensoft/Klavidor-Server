@@ -259,3 +259,217 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migration::Migrator;
+    use sea_orm_migration::sea_orm::{ConnectionTrait, Database, Statement};
+    use uuid::Uuid;
+
+    fn id(n: u8) -> Uuid {
+        Uuid::from_bytes([n; 16])
+    }
+
+    async fn migrate_to_before(db: &sea_orm_migration::sea_orm::DatabaseConnection) {
+        let me = MigrationName::name(&Migration);
+        loop {
+            let pending = Migrator::get_pending_migrations(db)
+                .await
+                .expect("pending");
+            let next = pending.first().expect("this migration is pending");
+            if next.name() == me {
+                break;
+            }
+            Migrator::up(db, Some(1))
+                .await
+                .expect("an earlier migration");
+        }
+    }
+
+    async fn fill_old_rows(db: &sea_orm_migration::sea_orm::DatabaseConnection) {
+        let manager = SchemaManager::new(db);
+        let at = time::OffsetDateTime::from_unix_timestamp(1_780_315_200).expect("a time");
+        manager
+            .exec_stmt(
+                Query::insert()
+                    .into_table(Alias::new("changes"))
+                    .columns([
+                        Alias::new("origin"),
+                        Alias::new("seq"),
+                        Alias::new("hlc"),
+                        Alias::new("item_id"),
+                        Alias::new("owner_type"),
+                        Alias::new("owner_id"),
+                        Alias::new("revision"),
+                        Alias::new("deleted"),
+                        Alias::new("at"),
+                    ])
+                    .values_panic([
+                        id(1).into(),
+                        1i64.into(),
+                        1i64.into(),
+                        id(2).into(),
+                        1i16.into(),
+                        id(3).into(),
+                        1i64.into(),
+                        false.into(),
+                        at.into(),
+                    ])
+                    .to_owned(),
+            )
+            .await
+            .expect("a change");
+        manager
+            .exec_stmt(
+                Query::insert()
+                    .into_table(Alias::new("change_meta"))
+                    .columns([
+                        Alias::new("origin"),
+                        Alias::new("seq"),
+                        Alias::new("lineage"),
+                        Alias::new("signature"),
+                    ])
+                    .values_panic([
+                        id(1).into(),
+                        1i64.into(),
+                        vec![9u8; 24].into(),
+                        vec![8u8; 8].into(),
+                    ])
+                    .to_owned(),
+            )
+            .await
+            .expect("a lineage");
+        manager
+            .exec_stmt(
+                Query::insert()
+                    .into_table(Alias::new("change_meta"))
+                    .columns([
+                        Alias::new("origin"),
+                        Alias::new("seq"),
+                        Alias::new("lineage"),
+                        Alias::new("signature"),
+                    ])
+                    .values_panic([
+                        id(1).into(),
+                        9i64.into(),
+                        vec![7u8; 24].into(),
+                        Option::<Vec<u8>>::None.into(),
+                    ])
+                    .to_owned(),
+            )
+            .await
+            .expect("an orphan lineage");
+        manager
+            .exec_stmt(
+                Query::insert()
+                    .into_table(Alias::new("item_siblings"))
+                    .columns([
+                        Alias::new("origin"),
+                        Alias::new("seq"),
+                        Alias::new("item_id"),
+                        Alias::new("owner_type"),
+                        Alias::new("owner_id"),
+                        Alias::new("kind"),
+                        Alias::new("format"),
+                        Alias::new("revision"),
+                        Alias::new("key_version"),
+                        Alias::new("ciphertext"),
+                        Alias::new("item_key"),
+                        Alias::new("deleted"),
+                        Alias::new("updated_at_ms"),
+                        Alias::new("hlc"),
+                        Alias::new("write_sig"),
+                    ])
+                    .values_panic([
+                        id(1).into(),
+                        2i64.into(),
+                        id(2).into(),
+                        1i16.into(),
+                        id(3).into(),
+                        "login".into(),
+                        "kem1".into(),
+                        1i64.into(),
+                        1i64.into(),
+                        vec![1u8; 4].into(),
+                        vec![2u8; 4].into(),
+                        false.into(),
+                        1i64.into(),
+                        1i64.into(),
+                        Option::<Vec<u8>>::None.into(),
+                    ])
+                    .to_owned(),
+            )
+            .await
+            .expect("a sibling");
+    }
+
+    async fn assert_migrated(db: &sea_orm_migration::sea_orm::DatabaseConnection) {
+        let backend = db.get_database_backend();
+        let meta = db
+            .query_all(Statement::from_string(
+                backend,
+                "SELECT owner_type, owner_id, origin, seq FROM change_meta".to_owned(),
+            ))
+            .await
+            .expect("lineages");
+        assert_eq!(meta.len(), 1, "the orphan lineage is let go");
+        let siblings = db
+            .query_all(Statement::from_string(
+                backend,
+                "SELECT owner_id, seq FROM item_siblings".to_owned(),
+            ))
+            .await
+            .expect("siblings");
+        assert_eq!(siblings.len(), 1);
+        let changes = db
+            .query_all(Statement::from_string(
+                backend,
+                "SELECT owner_id, seq FROM changes".to_owned(),
+            ))
+            .await
+            .expect("changes");
+        assert_eq!(changes.len(), 1);
+    }
+
+    async fn run_on(url: &str) {
+        let mut options = sea_orm_migration::sea_orm::ConnectOptions::new(url.to_owned());
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        let db = Database::connect(options).await.expect("a database");
+        migrate_to_before(&db).await;
+        fill_old_rows(&db).await;
+        Migrator::up(&db, Some(1)).await.expect("this migration");
+        assert_migrated(&db).await;
+        Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("run again");
+        assert_migrated(&db).await;
+    }
+
+    #[tokio::test]
+    async fn the_log_is_kept_for_each_vault_on_existing_rows() {
+        run_on("sqlite::memory:").await;
+    }
+
+    #[tokio::test]
+    async fn the_log_is_kept_for_each_vault_on_postgres_when_configured() {
+        if let Ok(url) = std::env::var("KEMLOCK_TEST_POSTGRES_URL")
+            && !url.is_empty()
+        {
+            run_on(&url).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_is_kept_for_each_vault_on_mysql_when_configured() {
+        if let Ok(url) = std::env::var("KEMLOCK_TEST_MYSQL_URL")
+            && !url.is_empty()
+        {
+            run_on(&url).await;
+        }
+    }
+}
