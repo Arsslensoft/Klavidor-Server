@@ -778,8 +778,10 @@ another server in the set introduces is left out, so that a replica can't make S
 name. A replica answers `POST /kem/v1/sends` with 503 (`send-home-unavailable`, naming the home by
 its address, or by its server id when no address is known) before it stores anything. It answers the
 same to an edit, a deletion or a file upload of a Send it holds as a copy, which would never reach
-the home. A Send made on a server, while it was the home, is still changed there, and the change
-travels with the copies. A promotion moves all this to the new home.
+the home. A promotion moves all this to the new home. A Send made on a server while it was the home
+can still be changed or deleted there. Of such a change the new home takes only what closes the Send
+further (switched off, an earlier expiry or deletion date), and it takes the deletion; any other
+edit stays on that server and is replaced by the home's next revision.
 
 A replica adds a row for each Send it lacks that the home lists, with the same id and so the same
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
@@ -793,17 +795,25 @@ a view limit used up at one server stays used up at the others: from any server 
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server
 opens it. It takes a newer revision (the
-options and the password, never the owner, key or file) only from the server the copy came from or
-from the vault's current home, which a promotion moves. A view is not a revision: counting one
+options and the password, never the owner or file) only from the vault's current home, which a
+promotion moves; from the server a copy came from, once that is no longer the home, it takes only a
+newer revision's switch-off and earlier expiry and deletion dates. A view is not a revision: counting one
 leaves the revision time alone, and a copy takes what the home holds even where its own time is
 later, as a view once made it. Any other server's revision, or any
 revision of a Send made here by a server that isn't its home, changes nothing: a server in the
 vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica
 deletes the copies it made that the home no longer holds (the owner deleted the Send there) and
-their files; a Send made at the replica itself is never deleted this way (table
-`federation_replicated_sends` records which rows are copies).
-A server lists only the Sends made on it, plus the copies it holds of other servers' Sends: never a
-copy to the server it came from, so a Send deleted at its origin can't come back. A copy is deleted
+their files (table `federation_replicated_sends` records which rows are copies). A Send made at the
+replica itself is deleted only when the home says so by name, in a removal entry.
+A server lists the Sends made on it, plus the copies it holds of other servers' Sends: never a
+copy to the server it came from, so a Send deleted at its origin can't come back. The exception is
+the vault's home asked by a peer that lists `x-kemlock-send-removals1`: it lists every Send, copies
+to their origin too (after a promotion, that is how the former home learns what the owner changed),
+and for 31 days a removal entry for each copy it deleted, by the owner's word or by its date. A
+removal entry is a note that is disabled, with empty meta, sealed key and payload, which no real
+Send is; it is believed from the home alone. Every server keeps the id of a Send its owner deleted
+(table `used_send_ids`), so that none is handed back to it. A peer without that name in its
+descriptor is sent neither, and after a promotion it keeps serving the Sends made on it. A copy is deleted
 when the server it came from no longer lists it, whether or not another Send's file could be copied.
 A copy never takes a file another Send or an attachment already holds, and deleting one never
 deletes a file another row holds. Notes copy where file storage isn't configured; a file Send is

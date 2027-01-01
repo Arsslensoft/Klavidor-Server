@@ -1046,9 +1046,11 @@ impl<S: FedStore> Replica<S> {
                 after,
                 limit,
             } => {
-                self.authorize(peer, *vault).await?;
+                let settings = self.authorize(peer, *vault).await?;
+                let as_home = settings.home == self.server_id();
                 Ok(answer(
-                    self.serve_sends(peer, *vault, *after, *limit).await?,
+                    self.serve_sends(peer, *vault, *after, *limit, as_home)
+                        .await?,
                 ))
             }
             Request::Manifest { vault, have } => {

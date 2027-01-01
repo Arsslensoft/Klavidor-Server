@@ -507,6 +507,7 @@ fn advertising_identity(
     let mut extras = vec![
         kemlock_federation::sendsync::SENDS_CAPABILITY,
         kemlock_federation::sendsync::SEND_FORMAT_CAPABILITY,
+        kemlock_federation::sendsync::SEND_REMOVALS_CAPABILITY,
         kemlock_federation::writes::SIGNED_WRITES_CAPABILITY,
         kemlock_federation::writes::PAST_BUNDLES_CAPABILITY,
         kemlock_federation::writes::ROTATION_CAPABILITY,

@@ -111,6 +111,11 @@ pub(crate) mod used {
         #[sea_orm(primary_key, auto_increment = false)]
         pub send_id: Uuid,
         pub owner_id: Uuid,
+        /// When a copy of a Send was removed here, so that this server, as the vault's home, can
+        /// say it is gone.
+        pub removed_at: Option<TimeDateTimeWithTimeZone>,
+        /// Deleted by its owner, here or at the home: no server brings it back.
+        pub deleted: bool,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

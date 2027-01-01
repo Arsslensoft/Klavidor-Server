@@ -10,8 +10,9 @@
 //! a `KMA1` file (for the format that says it is) as it does for an upload.
 //!
 //! A space has no Sends. A Send that the owner deleted at the home is deleted at a replica that
-//! copied it, at that replica's next visit to the home; a Send made at the replica itself is never
-//! touched by that.
+//! copied it, at that replica's next visit to the home. After a promotion the new home holds copies
+//! of Sends that were made elsewhere, so it also says what became of them to the server that made
+//! them: it lists its copies back, and an entry for each it deleted ([`removal`]).
 
 use crate::blobs::{MAX_FETCH, ON_DEMAND_THRESHOLD};
 use crate::cbor::{Fields, Value};
@@ -38,6 +39,11 @@ pub const SENDS_CAPABILITY: &str = "x-kemlock-sends1";
 /// What a server lists to say it reads the format of a Send with a password (field 15). A format
 /// 2 Send goes to no other server: one that doesn't know the field refuses the whole page.
 pub const SEND_FORMAT_CAPABILITY: &str = "x-kemlock-send-format1";
+/// What a server lists to say it reads a removal entry, and takes its own Sends back from the
+/// vault's home without bringing a deleted one to life. Only such a peer is sent either.
+pub const SEND_REMOVALS_CAPABILITY: &str = "x-kemlock-send-removals1";
+/// How long the home says that a Send is gone: longer than any Send lives.
+pub const REMOVALS_KEPT: time::Duration = time::Duration::days(31);
 /// The most Sends one `Sends` response carries.
 pub const MAX_SEND_ENTRIES: u32 = 50;
 /// The most Sends one vault copies from one peer. A legitimate account holds far fewer; the cap
@@ -186,6 +192,96 @@ pub fn send_from_value(value: &Value, owner: UserId) -> Result<SendRecord> {
     })
 }
 
+/// The entry that says the Send `id` was deleted at `at`: a note that is off, past its deletion
+/// date and with nothing sealed in it, which no real Send is.
+pub fn removal(owner: UserId, id: SendId, at: OffsetDateTime) -> SendRecord {
+    SendRecord {
+        id,
+        owner,
+        kind: SendKind::Text,
+        meta: Vec::new(),
+        sealed_key: Vec::new(),
+        payload: Vec::new(),
+        file: None,
+        password: None,
+        max_access: None,
+        access_count: 0,
+        hide_email: true,
+        disabled: true,
+        expires_at: None,
+        deletion_at: at,
+        created_at: at,
+        revised_at: at,
+    }
+}
+
+/// Whether `send` is a [`removal`] entry.
+pub fn is_removal(send: &SendRecord) -> bool {
+    send.disabled && send.meta.is_empty() && send.sealed_key.is_empty() && send.payload.is_empty()
+}
+
+/// The page of a home: `rows` and the removal entries of `gone`, together in id order, at most
+/// `limit`. Each of the two lists must hold its first `limit` in id order.
+pub fn with_removals(
+    mut rows: Vec<SendRecord>,
+    owner: UserId,
+    gone: Vec<(SendId, OffsetDateTime)>,
+    limit: u32,
+) -> Vec<SendRecord> {
+    let held: HashSet<SendId> = rows.iter().map(|s| s.id).collect();
+    rows.extend(
+        gone.into_iter()
+            .filter(|(id, _)| !held.contains(id))
+            .map(|(id, at)| removal(owner, id, at)),
+    );
+    rows.sort_by_key(|s| s.id);
+    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    rows
+}
+
+/// The row `held` with what `offered`, from the server `from`, changes about it, or `None` when
+/// nothing is taken. The owner, the file and the view count are never changed here.
+///
+/// The vault's home says what a Send is: its revision is taken when it is newer, and a copy
+/// (`copied_from` names the server it came from) takes it also when its own time is later. The
+/// server a copy came from, once it is not the home, may only close the Send further: switch it
+/// off, or end it sooner.
+pub fn revised(
+    held: &SendRecord,
+    offered: &SendRecord,
+    from: ServerId,
+    from_home: bool,
+    copied_from: Option<ServerId>,
+) -> Option<SendRecord> {
+    let newer = offered.revised_at > held.revised_at;
+    if from_home && (newer || (copied_from.is_some() && offered.revised_at != held.revised_at)) {
+        return Some(SendRecord {
+            id: held.id,
+            owner: held.owner,
+            kind: held.kind,
+            file: held.file,
+            access_count: held.access_count,
+            created_at: held.created_at,
+            ..offered.clone()
+        });
+    }
+    if copied_from != Some(from) || !newer {
+        return None;
+    }
+    let mut next = held.clone();
+    next.disabled |= offered.disabled;
+    next.expires_at = match (held.expires_at, offered.expires_at) {
+        (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+        (ours, theirs) => ours.or(theirs),
+    };
+    next.deletion_at = held.deletion_at.min(offered.deletion_at);
+    if next == *held {
+        return None;
+    }
+    next.revised_at = offered.revised_at;
+    Some(next)
+}
+
 /// What keeping a replicated Send did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendApply {
@@ -212,6 +308,18 @@ pub trait SendSync: Send + Sync {
         ready(Ok(Vec::new()))
     }
 
+    /// As [`sends_after`](Self::sends_after), for a server that is the vault's home, asked by one
+    /// that lists [`SEND_REMOVALS_CAPABILITY`]: the copies are listed to the server they came from
+    /// too, with a [`removal`] entry for each copy deleted here within [`REMOVALS_KEPT`].
+    fn sends_after_as_home(
+        &self,
+        _owner: Owner,
+        _after: SendId,
+        _limit: u32,
+    ) -> impl Future<Output = R<Vec<SendRecord>>> + Send {
+        ready(Ok(Vec::new()))
+    }
+
     /// The Send whose file is stored as `blob`, if any.
     fn send_of_blob(&self, _blob: BlobId) -> impl Future<Output = R<Option<SendRecord>>> + Send {
         ready(Ok(None))
@@ -223,14 +331,14 @@ pub trait SendSync: Send + Sync {
     }
 
     /// Whether no row may be added for `send`, which this server doesn't hold: its id is one
-    /// another account's Send had here.
+    /// another account's Send had here, or one whose Send was deleted for good.
     fn refuses_new_send(&self, _send: &SendRecord) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
 
     /// Keeps a Send a peer holds: adds the row (only when `from` is the vault's federated home),
-    /// marking it as copied from `from`, or takes the peer's newer revision and larger view count
-    /// into the row held. Never changes the owner, the key or the file of a row.
+    /// marking it as copied from `from`, or takes what [`revised`] allows and a larger view count
+    /// into the row held. Never changes the owner or the file of a row.
     fn apply_replicated_send(
         &self,
         _from: ServerId,
@@ -253,6 +361,16 @@ pub trait SendSync: Send + Sync {
         ready(Ok(false))
     }
 
+    /// Deletes a Send of `owner` that the vault's home says is gone, made here or copied, for
+    /// good: returns the row it was. The file's bytes are the caller's to delete.
+    fn forget_send(
+        &self,
+        _owner: UserId,
+        _id: SendId,
+    ) -> impl Future<Output = R<Option<SendRecord>>> + Send {
+        ready(Ok(None))
+    }
+
     /// Deletes a Send that was copied from a peer, returning its file's blob if it had one. The
     /// file's bytes are the caller's to delete.
     fn drop_replicated_send(&self, _id: SendId) -> impl Future<Output = R<Option<BlobId>>> + Send {
@@ -273,35 +391,37 @@ pub struct SendReport {
     pub deferred: usize,
     /// Sends left out: a file that couldn't be fetched, was too large or didn't check.
     pub skipped: usize,
-    /// Copies deleted because the home no longer holds the Send.
+    /// Sends deleted because the home or the server they came from no longer holds them.
     pub removed: usize,
 }
 
 impl<S: FedStore> Replica<S> {
-    /// Serves a page of the Sends of `vault` to a peer.
+    /// Serves a page of the Sends of `vault` to a peer. `as_home` says this server is the vault's
+    /// home.
     pub(crate) async fn serve_sends(
         &self,
         peer: ServerId,
         vault: Owner,
         after: [u8; 16],
         limit: u32,
+        as_home: bool,
     ) -> Result<Response> {
         let page = limit.clamp(1, MAX_SEND_ENTRIES) as usize;
-        let reads_format = self
-            .store
-            .list_peers()
-            .await?
-            .iter()
-            .any(|p| p.id == peer && p.advertises(SEND_FORMAT_CAPABILITY));
+        let peers = self.store.list_peers().await?;
+        let asker = peers.iter().find(|p| p.id == peer);
+        let reads_format = asker.is_some_and(|p| p.advertises(SEND_FORMAT_CAPABILITY));
+        let tell_all = as_home && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
         let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
         let mut more;
         loop {
-            let rows = self
-                .store
-                .sends_after(vault, from, (page as u32).saturating_add(1), peer)
-                .await?;
+            let ask = (page as u32).saturating_add(1);
+            let rows = if tell_all {
+                self.store.sends_after_as_home(vault, from, ask).await?
+            } else {
+                self.store.sends_after(vault, from, ask, peer).await?
+            };
             more = rows.len() > page;
             for row in rows.into_iter().take(page) {
                 from = row.id;
@@ -383,10 +503,23 @@ impl<S: FedStore> Replica<S> {
             }
             after = *last.id.as_bytes();
             for entry in &entries {
-                seen.insert(entry.id);
                 if entry.owner != owner {
                     return Err(FedError::Malformed("a Send names another owner"));
                 }
+                // Only the home's word deletes a Send that was made here. From any other server
+                // the entry says no more than a list that leaves the Send out.
+                if is_removal(entry) {
+                    if from_home
+                        && let Some(gone) = self.store.forget_send(owner, entry.id).await?
+                    {
+                        if let Some(file) = gone.file {
+                            self.delete_unheld_file(file.blob).await?;
+                        }
+                        report.removed += 1;
+                    }
+                    continue;
+                }
+                seen.insert(entry.id);
                 // Only the vault's home may introduce a new Send for its account: another replica
                 // in the set may only bring higher view counts (or revisions of copies it
                 // previously provided as home), never create a Send in the account's name.
@@ -402,8 +535,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 // A peer can't fill the disk with Sends: past the share a vault may hold from one
                 // peer, only the copies already here are kept up to date.
-                if !known.contains(&entry.id)
-                    && known.len().saturating_add(report.rows) >= MAX_REPLICATED_SENDS
+                if !have_row && known.len().saturating_add(report.rows) >= MAX_REPLICATED_SENDS
                 {
                     report.skipped += 1;
                     continue;
@@ -426,19 +558,25 @@ impl<S: FedStore> Replica<S> {
         let mut ids = self.store.replicated_send_ids(vault, peer).await?;
         ids.retain(|id| !seen.contains(id) && (listed || *id.as_bytes() <= read_to));
         for id in ids {
-            let dropped = self.store.drop_replicated_send(id).await?;
-            if let Some(blob) = dropped
-                && let Some(files) = &self.files
-                // Only a file no other row holds: a copy never deletes what it doesn't own.
-                && self.store.send_of_blob(blob).await?.is_none()
-                && self.store.attachment_of_blob(blob).await?.is_none()
-                && let Err(e) = files.delete(blob).await
-            {
-                tracing::info!(error = %e, "a deleted Send's file stayed in storage");
+            if let Some(blob) = self.store.drop_replicated_send(id).await? {
+                self.delete_unheld_file(blob).await?;
             }
             report.removed += 1;
         }
         Ok(report)
+    }
+
+    /// Deletes the file of a Send that is gone, only when no other row holds it: a copy never
+    /// deletes what it doesn't own.
+    async fn delete_unheld_file(&self, blob: BlobId) -> Result<()> {
+        if let Some(files) = &self.files
+            && self.store.send_of_blob(blob).await?.is_none()
+            && self.store.attachment_of_blob(blob).await?.is_none()
+            && let Err(e) = files.delete(blob).await
+        {
+            tracing::info!(error = %e, "a deleted Send's file stayed in storage");
+        }
+        Ok(())
     }
 
     /// Keeps one Send of a peer, with its file. `false` when the file couldn't be had.
@@ -995,6 +1133,124 @@ mod tests {
             Ok(SendApply::Updated)
         );
         assert!(!t.b.store.send(copied.id).expect("held").disabled);
+    }
+
+    #[test]
+    fn a_removal_entry_survives_the_wire_and_no_send_reads_as_one() {
+        let owner = UserId::random();
+        let entry = removal(owner, SendId::random(), datetime!(2026-11-25 10:00:00 UTC));
+        let bytes = send_to_value(&entry).encode();
+        let back = send_from_value(&Value::decode(&bytes).expect("decode"), owner);
+        assert_eq!(back, Ok(entry.clone()));
+        assert!(is_removal(&entry));
+        let mut off = sample(None);
+        off.disabled = true;
+        assert!(!is_removal(&off));
+    }
+
+    #[tokio::test]
+    async fn what_the_new_home_does_reaches_the_server_a_send_was_made_on() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        use crate::testing::identity_advertising;
+        let extras = [SENDS_CAPABILITY, SEND_REMOVALS_CAPABILITY];
+        let ia = identity_advertising(1, NOW, &Suite::IMPLEMENTED, &extras);
+        let ib = identity_advertising(2, NOW, &Suite::IMPLEMENTED, &extras);
+        let a = Replica::new(MemoryStore::new(ia.server), Arc::new(ia.clone()));
+        let b = Replica::new(MemoryStore::new(ib.server), Arc::new(ib.clone()));
+        a.pin_peer(&ib.descriptor, NOW).await.expect("pin");
+        b.pin_peer(&ia.descriptor, NOW).await.expect("pin");
+        let user = UserId::random();
+        let vault = Owner::User(user);
+        a.federate(vault, vec![ib.server]).await.expect("federate");
+        b.accept_vault(vault, ia.server, vec![ib.server])
+            .await
+            .expect("accept");
+
+        let mut gone = sample(None);
+        gone.owner = user;
+        let mut off = sample(None);
+        off.owner = user;
+        a.store.put_send(gone.clone());
+        a.store.put_send(off.clone());
+        let mut from_a = Direct {
+            remote: &a,
+            caller: ib.server,
+        };
+        b.sync_sends(&mut from_a, ia.server, vault)
+            .await
+            .expect("copied");
+
+        // B is promoted, and the owner deletes one Send there and switches the other off.
+        for store in [&a.store, &b.store] {
+            store
+                .put_vault(&VaultFederation::federated(vault, ib.server, vec![ia.server]))
+                .await
+                .expect("settings");
+        }
+        b.store.remove_send(gone.id);
+        let mut switched = off.clone();
+        switched.disabled = true;
+        switched.revised_at += time::Duration::hours(1);
+        b.store.put_send(switched.clone());
+
+        let mut from_b = Direct {
+            remote: &b,
+            caller: ia.server,
+        };
+        let report = a
+            .sync_sends(&mut from_b, ib.server, vault)
+            .await
+            .expect("sync from the new home");
+        assert_eq!((report.removed, report.updated, report.rows), (1, 1, 0));
+        assert_eq!(a.store.send(gone.id), None);
+        assert_eq!(a.store.send(off.id), Some(switched));
+        // Nothing more to do, and the deleted one stays deleted.
+        let again = a
+            .sync_sends(&mut from_b, ib.server, vault)
+            .await
+            .expect("again");
+        assert_eq!(again, SendReport::default());
+    }
+
+    #[tokio::test]
+    async fn the_former_home_can_only_close_a_send_further() {
+        use crate::home::VaultFederation;
+        use crate::ports::VaultRepo as _;
+        let t = pair().await;
+        let send = t.send(None);
+        t.a.store.put_send(send.clone());
+        t.sync().await.expect("sync");
+        t.b.store
+            .put_vault(&VaultFederation::federated(t.vault, t.b_id, vec![t.a_id]))
+            .await
+            .expect("settings");
+
+        let mut looser = send.clone();
+        looser.revised_at += time::Duration::hours(1);
+        looser.password = None;
+        looser.expires_at = None;
+        looser.deletion_at += time::Duration::days(1);
+        assert_eq!(
+            t.b.store.apply_replicated_send(t.a_id, &looser).await,
+            Ok(SendApply::Unchanged)
+        );
+        let mut closing = looser;
+        closing.disabled = true;
+        closing.deletion_at = send.deletion_at - time::Duration::days(1);
+        assert_eq!(
+            t.b.store.apply_replicated_send(t.a_id, &closing).await,
+            Ok(SendApply::Updated)
+        );
+        assert_eq!(
+            t.b.store.send(send.id),
+            Some(SendRecord {
+                disabled: true,
+                deletion_at: closing.deletion_at,
+                revised_at: closing.revised_at,
+                ..send
+            })
+        );
     }
 
     #[tokio::test]

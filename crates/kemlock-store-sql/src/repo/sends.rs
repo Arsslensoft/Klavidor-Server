@@ -4,6 +4,7 @@ use crate::convert::{from_i64, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
+use crate::tables::federation_wiring::federation_replicated_sends as replicated;
 use crate::tables::sends::{self, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
@@ -14,6 +15,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use time::OffsetDateTime;
@@ -47,11 +49,83 @@ async fn take_id<C: ConnectionTrait>(conn: &C, send: &SendRecord) -> Result<(), 
     used::Entity::insert(used::ActiveModel {
         send_id: Set(send.id.0),
         owner_id: Set(send.owner.0),
+        removed_at: Set(None),
+        deleted: Set(false),
     })
     .exec(conn)
     .await
     .store()?;
     Ok(())
+}
+
+/// Why a Send's row goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// Its date came, or it never got its file.
+    Purged,
+    /// Its owner deleted it here.
+    ByOwner,
+    /// The vault's home says it is gone.
+    SaidByHome,
+}
+
+impl SqlStore {
+    /// Takes a Send's row out, and says so on the record of its id: when a copy went (or one the
+    /// home says is gone), so that this server, as the home, can say it, and whether it was
+    /// deleted for good.
+    pub(crate) async fn take_out_send(&self, id: SendId, why: Gone) -> Result<(), StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        let Some(owner) = sends::Entity::find_by_id(id.0)
+            .select_only()
+            .column(sends::Column::OwnerId)
+            .into_tuple::<Uuid>()
+            .one(&txn)
+            .await
+            .store()?
+        else {
+            return Ok(());
+        };
+        sends::Entity::delete_by_id(id.0)
+            .exec(&txn)
+            .await
+            .store()?;
+        let copy = replicated::Entity::find_by_id(id.0)
+            .one(&txn)
+            .await
+            .store()?
+            .is_some();
+        let removed_at =
+            (copy || why == Gone::SaidByHome).then(|| utc(OffsetDateTime::now_utc()));
+        let deleted = why != Gone::Purged;
+        // A Send restored from a backup may have no record yet.
+        let recorded = used::Entity::find_by_id(id.0).one(&txn).await.store()?;
+        match recorded {
+            None => {
+                let record = used::ActiveModel {
+                    send_id: Set(id.0),
+                    owner_id: Set(owner),
+                    removed_at: Set(removed_at),
+                    deleted: Set(deleted),
+                };
+                used::Entity::insert(record).exec(&txn).await.store()?;
+            }
+            Some(recorded) => {
+                let record = used::ActiveModel {
+                    removed_at: Set(removed_at.or(recorded.removed_at)),
+                    deleted: Set(deleted || recorded.deleted),
+                    ..Default::default()
+                };
+                used::Entity::update_many()
+                    .set(record)
+                    .filter(used::Column::SendId.eq(id.0))
+                    .exec(&txn)
+                    .await
+                    .store()?;
+            }
+        }
+        txn.commit().await.store()?;
+        Ok(())
+    }
 }
 
 impl SendRepo for SqlStore {
@@ -276,11 +350,11 @@ impl SendRepo for SqlStore {
     }
 
     async fn remove_send(&self, id: SendId) -> Result<(), StoreError> {
-        sends::Entity::delete_by_id(id.0)
-            .exec(self.writer())
-            .await
-            .store()?;
-        Ok(())
+        self.take_out_send(id, Gone::Purged).await
+    }
+
+    async fn remove_send_for_good(&self, id: SendId) -> Result<(), StoreError> {
+        self.take_out_send(id, Gone::ByOwner).await
     }
 
     async fn sends_to_delete(

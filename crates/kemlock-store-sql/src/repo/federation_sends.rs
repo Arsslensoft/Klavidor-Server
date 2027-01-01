@@ -3,15 +3,18 @@
 
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
+use crate::repo::sends::Gone;
 use crate::store::SqlStore;
 use crate::tables::federation_wiring::federation_replicated_sends as replicated;
 use crate::tables::sends::{self, active, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{SendId, SendRecord};
-use kemlock_domain::{BlobId, Owner, ServerId};
+use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
-use kemlock_federation::sendsync::{SendApply, SendSync};
+use kemlock_federation::sendsync::{
+    REMOVALS_KEPT, SendApply, SendSync, revised, with_removals,
+};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use time::OffsetDateTime;
@@ -59,6 +62,47 @@ impl SendSync for SqlStore {
             .collect()
     }
 
+    async fn sends_after_as_home(
+        &self,
+        owner: Owner,
+        after: SendId,
+        limit: u32,
+    ) -> Result<Vec<SendRecord>, StoreError> {
+        let Owner::User(user) = owner else {
+            return Ok(Vec::new());
+        };
+        let rows = sends::Entity::find()
+            .filter(sends::Column::OwnerId.eq(user.0))
+            .filter(sends::Column::Id.gt(after.0))
+            .filter(
+                Condition::any()
+                    .add(sends::Column::FileBlobId.is_null())
+                    .add(sends::Column::FileReady.eq(true)),
+            )
+            .order_by_asc(sends::Column::Id)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(sends::Model::into_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        let since = utc(OffsetDateTime::now_utc() - REMOVALS_KEPT);
+        let gone = used::Entity::find()
+            .filter(used::Column::OwnerId.eq(user.0))
+            .filter(used::Column::SendId.gt(after.0))
+            .filter(used::Column::RemovedAt.gte(since))
+            .order_by_asc(used::Column::SendId)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .filter_map(|record| Some((SendId(record.send_id), record.removed_at?)))
+            .collect();
+        Ok(with_removals(rows, user, gone, limit))
+    }
+
     async fn send_of_blob(&self, blob: BlobId) -> Result<Option<SendRecord>, StoreError> {
         sends::Entity::find()
             .filter(sends::Column::FileBlobId.eq(blob.to_uuid()))
@@ -83,7 +127,7 @@ impl SendSync for SqlStore {
             .one(self.writer())
             .await
             .store()?
-            .is_some_and(|taken| taken.owner_id != send.owner.0))
+            .is_some_and(|taken| taken.deleted || taken.owner_id != send.owner.0))
     }
 
     async fn apply_replicated_send(
@@ -128,10 +172,24 @@ impl SendSync for SqlStore {
             let taken = used::ActiveModel {
                 send_id: Set(send.id.0),
                 owner_id: Set(send.owner.0),
+                removed_at: Set(None),
+                deleted: Set(false),
             };
             match used::Entity::insert(taken).exec(self.writer()).await {
                 Ok(_) => {}
-                Err(err) if is_unique_violation(&err) => {}
+                // Purged here before and held again: it is not gone.
+                Err(err) if is_unique_violation(&err) => {
+                    let back = used::ActiveModel {
+                        removed_at: Set(None),
+                        ..Default::default()
+                    };
+                    used::Entity::update_many()
+                        .set(back)
+                        .filter(used::Column::SendId.eq(send.id.0))
+                        .exec(self.writer())
+                        .await
+                        .store()?;
+                }
                 Err(err) => return Err(map_db(err)),
             }
             let mark = replicated::ActiveModel {
@@ -160,20 +218,17 @@ impl SendSync for SqlStore {
             .store()?
             .map(|mark| mark.from_server);
         let may_revise = copied_from == Some(from.0) || from_home;
-        // A copy holds what its home holds, whatever its own revision time says: older versions
-        // moved it at every view. A Send made here takes only a later revision.
-        let behind = from_home && copied_from.is_some() && send.revised_at != held.revised_at;
-        let newer = may_revise && (send.revised_at > held.revised_at || behind);
+        let revision = revised(&held, send, from, from_home, copied_from.map(ServerId));
         let mut more_views = send.access_count > held.access_count;
         if more_views && !may_revise && !was_home && held.max_access.is_some() {
             tracing::warn!(%from, send = ?send.id, "a server that opens no limited Send reports more views of one: not taken");
             more_views = false;
         }
-        if !newer && !more_views {
+        if revision.is_none() && !more_views {
             return Ok(SendApply::Unchanged);
         }
         let mut row = untouched();
-        if newer {
+        if let Some(send) = revision {
             // The wrap of the link key is replaced when the account replaces its keys.
             row.sealed_key = Set(send.sealed_key.clone());
             row.meta = Set(send.meta.clone());
@@ -236,6 +291,24 @@ impl SendSync for SqlStore {
             .await
             .store()?
             .is_some())
+    }
+
+    async fn forget_send(
+        &self,
+        owner: UserId,
+        id: SendId,
+    ) -> Result<Option<SendRecord>, StoreError> {
+        let held = sends::Entity::find_by_id(id.0)
+            .filter(sends::Column::OwnerId.eq(owner.0))
+            .one(self.writer())
+            .await
+            .store()?
+            .map(sends::Model::into_domain)
+            .transpose()?;
+        if held.is_some() {
+            self.take_out_send(id, Gone::SaidByHome).await?;
+        }
+        Ok(held)
     }
 
     async fn drop_replicated_send(&self, id: SendId) -> Result<Option<BlobId>, StoreError> {

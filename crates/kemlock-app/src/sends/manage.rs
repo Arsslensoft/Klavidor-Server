@@ -119,7 +119,7 @@ impl<S: SendRepo, B: BlobStore, V: EventLog, C: Clock> DeleteSend<S, B, V, C> {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.sends.remove_send(id).await?;
+        self.sends.remove_send_for_good(id).await?;
         if let Some(file) = send.file {
             match self.blobs.delete(file.blob).await {
                 Ok(()) | Err(BlobError::NotFound) => {}

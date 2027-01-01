@@ -157,6 +157,15 @@ pub trait SendRepo: Send + Sync {
     /// Deletes the row. A row that is already gone is not an error.
     fn remove_send(&self, id: SendId) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// [`remove_send`](Self::remove_send) for a Send its owner deleted: no other server of the
+    /// vault brings it back.
+    fn remove_send_for_good(
+        &self,
+        id: SendId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.remove_send(id)
+    }
+
     /// Sends whose deletion date is at or before `now`, and file Sends whose bytes never arrived
     /// and that were made before `abandoned_before`. At most `limit`, oldest first.
     fn sends_to_delete(
