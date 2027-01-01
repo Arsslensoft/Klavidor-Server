@@ -558,16 +558,23 @@ pub async fn limit_proxied_client(
             None => return rate_limited(1).into_response(),
         }
     };
-    // An upgrade is not an answer going out: the socket leaves HTTP, and counting it would
-    // refuse the upgrade while the client already holds its share of answers.
-    if request.headers().contains_key(axum::http::header::UPGRADE) {
-        return next.run(request).await;
+    // An upgrade attempt may still run while the client holds its share of answers, so a
+    // live socket can open. The header alone does not exempt a normal answer: a GET that
+    // only claims to upgrade is counted, and refused when that share is full.
+    let upgrade_attempt = request.headers().contains_key(axum::http::header::UPGRADE)
+        || request.method() == axum::http::Method::CONNECT;
+    let answer = clients.admit_answer(key);
+    if answer.is_none() && !upgrade_attempt {
+        return rate_limited(1).into_response();
     }
-    let Some(answer) = clients.admit_answer(key) else {
+    let response = next.run(request).await;
+    if upgraded(&response) {
+        return response;
+    }
+    let Some(answer) = answer else {
         return rate_limited(1).into_response();
     };
-    let response = next.run(request).await;
-    if upgraded(&response) || response.body().is_end_stream() {
+    if response.body().is_end_stream() {
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -1958,6 +1965,18 @@ mod tests {
         // Another client is answered, and an upgraded socket is left out of the count.
         let other = ask(ip("198.51.100.8"), "/").await.expect("response");
         assert_eq!(other.status(), 200);
+        let mut claimed = Request::builder()
+            .method("GET")
+            .uri("/")
+            .header(axum::http::header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .expect("request");
+        claimed
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip("10.0.0.1"), 40_000)));
+        claimed.extensions_mut().insert(ClientAddr(client));
+        let claimed = app.clone().oneshot(claimed).await.expect("response");
+        assert_eq!(claimed.status(), 429);
         let upgrade = ask(client, "/upgrade").await.expect("response");
         assert_eq!(
             upgrade.status(),
