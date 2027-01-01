@@ -473,6 +473,15 @@ pub trait UserRepo: Send + Sync {
         async { Ok(false) }
     }
 
+    /// Whether the account is another server's, held here as a copy: its address is that
+    /// server's word, which nothing here proved.
+    fn copy_of_another_server(
+        &self,
+        _id: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(false) }
+    }
+
     /// Whether the account has at least one confirmed single sign-on identity.
     fn has_confirmed_sso(
         &self,

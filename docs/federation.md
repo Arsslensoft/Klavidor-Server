@@ -962,6 +962,11 @@ thief's key; a person with one device has no way in at that server. The alternat
 device whose hash is not known, would lock out all the devices that weren't copied before the home
 died.
 
+**A copy's address is its server's word.** The address in a member account record is proved to
+nobody here: the server that speaks for the account may give it any address no other account here
+holds. A server therefore takes no address alone as a claim: another server's account neither sees
+nor accepts an emergency access invitation sent to its address.
+
 **A copy made on one server's word.** Any server whose space a server accepted can be first to make
 the copy of an account there, with keys and devices of its choosing. A copy that follows neither a
 space's home nor the account's own federated vault is given no place in that space unless its bundle

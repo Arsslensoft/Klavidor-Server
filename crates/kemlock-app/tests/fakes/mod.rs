@@ -58,6 +58,8 @@ struct StoreInner {
     /// The running writes to accounts' keys that are marked.
     key_writes: HashSet<(UserId, String)>,
     restore_mark: Option<ServerId>,
+    /// The accounts that are copies of another server's.
+    copies: HashSet<UserId>,
     sso_sessions: Vec<kemlock_app::sso::SsoSession>,
     device_approvers: HashMap<DeviceId, DeviceId>,
     sign_in_starts: HashMap<String, Starts>,
@@ -271,6 +273,10 @@ impl FakeStore {
     }
 
     /// Marks whether the account has a confirmed single sign-on identity.
+    pub(crate) fn set_copy(&self, id: UserId) {
+        self.lock().copies.insert(id);
+    }
+
     pub(crate) fn set_confirmed_sso(&self, id: UserId, confirmed: bool) {
         let mut g = self.lock();
         if confirmed {
@@ -602,6 +608,10 @@ impl UserRepo for FakeStore {
 
     async fn by_id(&self, id: UserId) -> Result<Option<User>, StoreError> {
         Ok(self.lock().users.get(&id).cloned())
+    }
+
+    async fn copy_of_another_server(&self, id: UserId) -> Result<bool, StoreError> {
+        Ok(self.lock().copies.contains(&id))
     }
 
     async fn by_email(&self, email: &kemlock_domain::Email) -> Result<Option<User>, StoreError> {

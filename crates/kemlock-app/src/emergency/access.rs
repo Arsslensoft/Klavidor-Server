@@ -160,6 +160,11 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         if grant.grantee_email != me.email {
             return Err(AppError::NotFound);
         }
+        // Being named by an address is the whole of the claim here, and another server's account
+        // has whatever address that server gave it.
+        if self.users.copy_of_another_server(me.id).await? {
+            return Err(AppError::Forbidden);
+        }
         let from = grant.state;
         grant.accept(me.id, self.env.now()).map_err(grant_error)?;
         self.save(&grant, from).await?;
@@ -463,9 +468,11 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
             });
         }
         let mut grantors = Vec::new();
+        let copy = self.users.copy_of_another_server(me.id).await?;
         for mut grant in self.grants.grants_for_email(&me.email).await? {
-            // A grant the account hasn't accepted yet is still shown, so it can be.
-            if grant.grantee.is_some_and(|g| g != me.id) {
+            // A grant the account hasn't accepted yet is still shown, so it can be, but not to
+            // another server's account, which can't accept it.
+            if grant.grantee.is_some_and(|g| g != me.id) || (copy && grant.grantee.is_none()) {
                 continue;
             }
             grant.sealed_key = None;
