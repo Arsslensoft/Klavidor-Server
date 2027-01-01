@@ -169,6 +169,8 @@ struct Extras {
     mismatches: HashMap<ServerId, MismatchRecord>,
     sends: BTreeMap<SendId, SendRecord>,
     send_marks: HashMap<SendId, ServerId>,
+    /// Every Send id stored here, and for whom: it outlives the row.
+    used_send_ids: HashMap<SendId, UserId>,
     withheld: HashMap<(ServerId, Owner), Withheld>,
     /// The members `member_ids` answers with, by vault.
     members: HashMap<Owner, Vec<UserId>>,
@@ -2040,7 +2042,9 @@ impl EventSync for MemoryStore {
 impl MemoryStore {
     /// Adds a Send as the owner made it here.
     pub fn put_send(&self, send: SendRecord) {
-        self.extras().sends.insert(send.id, send);
+        let mut extras = self.extras();
+        extras.used_send_ids.insert(send.id, send.owner);
+        extras.sends.insert(send.id, send);
     }
 
     /// A Send held here, copied or made here.
@@ -2089,6 +2093,14 @@ impl SendSync for MemoryStore {
         Ok(self.send(id))
     }
 
+    async fn refuses_new_send(&self, send: &SendRecord) -> Result<bool, StoreError> {
+        Ok(self
+            .extras()
+            .used_send_ids
+            .get(&send.id)
+            .is_some_and(|owner| *owner != send.owner))
+    }
+
     async fn apply_replicated_send(
         &self,
         from: ServerId,
@@ -2114,9 +2126,11 @@ impl SendSync for MemoryStore {
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
-            if !from_home {
+            let taken = extras.used_send_ids.get(&send.id);
+            if !from_home || taken.is_some_and(|owner| *owner != send.owner) {
                 return Ok(SendApply::Unchanged);
             }
+            extras.used_send_ids.insert(send.id, send.owner);
             extras.sends.insert(send.id, send.clone());
             extras.send_marks.insert(send.id, from);
             return Ok(SendApply::Added);

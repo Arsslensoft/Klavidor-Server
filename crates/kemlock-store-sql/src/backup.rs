@@ -253,6 +253,7 @@ fn registry() -> Result<Vec<TableSpec>, StoreError> {
         sync_horizon::Entity,
         attachments::Entity,
         sends::Entity,
+        sends::used::Entity,
         signed_manifests::Entity,
         signed_writes::Entity,
         account_bundles::Entity,

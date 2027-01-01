@@ -222,6 +222,12 @@ pub trait SendSync: Send + Sync {
         ready(Ok(None))
     }
 
+    /// Whether no row may be added for `send`, which this server doesn't hold: its id is one
+    /// another account's Send had here.
+    fn refuses_new_send(&self, _send: &SendRecord) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
     /// Keeps a Send a peer holds: adds the row (only when `from` is the vault's federated home),
     /// marking it as copied from `from`, or takes the peer's newer revision and larger view count
     /// into the row held. Never changes the owner, the key or the file of a row.
@@ -444,6 +450,11 @@ impl<S: FedStore> Replica<S> {
         have_row: bool,
         report: &mut SendReport,
     ) -> Result<bool> {
+        // Asked before its file is fetched, which no row would then name.
+        if !have_row && self.store.refuses_new_send(entry).await? {
+            report.skipped += 1;
+            return Ok(false);
+        }
         if let Some(file) = entry.file {
             // A file Send needs file storage, and a server without it takes the notes only.
             if self.files.is_none() || file.size > MAX_FETCH {

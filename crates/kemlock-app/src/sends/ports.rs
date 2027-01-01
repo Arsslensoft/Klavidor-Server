@@ -19,7 +19,8 @@ pub fn file_send_bytes(sends: &[SendRecord]) -> u64 {
 
 /// The `sends` table.
 pub trait SendRepo: Send + Sync {
-    /// Stores a new Send; `Duplicate` when the id is taken, `NotFound` when the owner is gone.
+    /// Stores a new Send; `Duplicate` when the id is taken, by a Send stored now or by one that
+    /// is gone (a link must never start opening another Send), `NotFound` when the owner is gone.
     fn add_send(&self, send: &SendRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Stores a new Send, as [`add_send`](SendRepo::add_send), when the bytes the owner's file Sends

@@ -5,7 +5,7 @@ use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
 use crate::tables::federation_wiring::federation_replicated_sends as replicated;
-use crate::tables::sends::{self, active, untouched};
+use crate::tables::sends::{self, active, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{SendId, SendRecord};
 use kemlock_domain::{BlobId, Owner, ServerId};
@@ -78,6 +78,14 @@ impl SendSync for SqlStore {
             .transpose()
     }
 
+    async fn refuses_new_send(&self, send: &SendRecord) -> Result<bool, StoreError> {
+        Ok(used::Entity::find_by_id(send.id.0)
+            .one(self.writer())
+            .await
+            .store()?
+            .is_some_and(|taken| taken.owner_id != send.owner.0))
+    }
+
     async fn apply_replicated_send(
         &self,
         from: ServerId,
@@ -105,7 +113,7 @@ impl SendSync for SqlStore {
         let Some(held) = held else {
             // Only the vault's home may add a new Send for its account: a non-home replica in the
             // set may only sync higher view counts onto Sends already held here.
-            if !from_home {
+            if !from_home || self.refuses_new_send(send).await? {
                 return Ok(SendApply::Unchanged);
             }
             match sends::Entity::insert(active(send)?)
@@ -115,6 +123,15 @@ impl SendSync for SqlStore {
                 Ok(_) => {}
                 // Another visit added it first.
                 Err(err) if is_unique_violation(&err) => return Ok(SendApply::Unchanged),
+                Err(err) => return Err(map_db(err)),
+            }
+            let taken = used::ActiveModel {
+                send_id: Set(send.id.0),
+                owner_id: Set(send.owner.0),
+            };
+            match used::Entity::insert(taken).exec(self.writer()).await {
+                Ok(_) => {}
+                Err(err) if is_unique_violation(&err) => {}
                 Err(err) => return Err(map_db(err)),
             }
             let mark = replicated::ActiveModel {

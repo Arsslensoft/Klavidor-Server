@@ -100,6 +100,25 @@ impl Model {
     }
 }
 
+/// `used_send_ids`: every Send id this server has stored, and for which account. It outlives the
+/// Send, so a link that stopped working never starts opening another one.
+pub(crate) mod used {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "used_send_ids")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub send_id: Uuid,
+        pub owner_id: Uuid,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 /// An update that touches nothing: start from it and `Set` what changes.
 pub(crate) fn untouched() -> ActiveModel {
     ActiveModel {

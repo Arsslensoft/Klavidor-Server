@@ -4,7 +4,7 @@ use crate::convert::{from_i64, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{begin_locked, begin_locked_at};
 use crate::store::SqlStore;
-use crate::tables::sends::{self, untouched};
+use crate::tables::sends::{self, untouched, used};
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{QuotaRefusal, check};
 use kemlock_app::sends::SendRepo;
@@ -41,10 +41,24 @@ async fn file_send_total_in<C: ConnectionTrait>(
         })
 }
 
+/// Records that `send` has its id, before its row is added: `Duplicate` when the id was ever
+/// stored here, also by a Send that is gone.
+async fn take_id<C: ConnectionTrait>(conn: &C, send: &SendRecord) -> Result<(), StoreError> {
+    used::Entity::insert(used::ActiveModel {
+        send_id: Set(send.id.0),
+        owner_id: Set(send.owner.0),
+    })
+    .exec(conn)
+    .await
+    .store()?;
+    Ok(())
+}
+
 impl SendRepo for SqlStore {
     async fn add_send(&self, send: &SendRecord) -> Result<(), StoreError> {
         // A Send's sealed key is a wrap of the owner's root key: written under the owner's lock.
         let txn = begin_locked(self, send.owner).await?;
+        take_id(&txn, send).await?;
         sends::Entity::insert(sends::active(send)?)
             .exec(&txn)
             .await
@@ -78,6 +92,7 @@ impl SendRepo for SqlStore {
                     return Ok(Err(refusal));
                 }
             }
+            take_id(&txn, send).await?;
             sends::Entity::insert(sends::active(send)?)
                 .exec(&txn)
                 .await

@@ -948,6 +948,27 @@ async fn a_send_that_is_stored_is_a_conflict_before_anything_is_made() {
     assert_eq!(again.problem(), "already-exists");
 }
 
+#[tokio::test]
+async fn the_id_of_a_deleted_send_is_not_given_out_again() {
+    let rig = Rig::signed_in().await;
+    let body = rig.note_body(json!({}));
+    let made = rig.make(body.clone()).await;
+    let uri = format!("/kem/v1/sends/{}", made["id"].as_str().expect("an id"));
+    let deleted = rig.call("DELETE", &uri, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    let (client, session) = rig.stranger().await;
+    let request = Req {
+        access_token: Some(&session.access_token),
+        body: Some(body.clone()),
+        ..Req::default()
+    };
+    let theirs = client.send("POST", "/kem/v1/sends", request).await;
+    assert_eq!(theirs.status, StatusCode::CONFLICT, "{:?}", theirs.json());
+    let again = rig.call("POST", "/kem/v1/sends", Some(body)).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{:?}", again.json());
+}
+
 // ---- file Sends ----
 
 #[tokio::test]
