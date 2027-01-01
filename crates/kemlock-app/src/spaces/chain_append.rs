@@ -31,9 +31,7 @@ use kemlock_crypto::space_chain::{
     self as sc, Body, ChainError, KeyRef, Limits, NameTarget, Reason, Record, SignedRecord,
 };
 use kemlock_domain::policies::is_exempt;
-use kemlock_domain::spaces::{
-    CollectionId, MAX_GRANTS, MemberState, SpaceRole, apply_space_write,
-};
+use kemlock_domain::spaces::{CollectionId, MAX_GRANTS, MemberState, SpaceRole, apply_space_write};
 use kemlock_domain::{
     ItemDraft, ItemFormat, ItemId, ItemLimits, ItemWrite, Owner, SpaceId, UserId,
 };
@@ -149,8 +147,8 @@ const MEMBER_RECORDS_PER_HOUR: u64 = 1_024;
 const MEMBER_RECORDS_PER_DAY: u64 = 4_096;
 /// The most record bytes one account signs in a space: a chain is full at 64 MiB too
 /// (`Limits::CHAIN_BYTES`), and a record may be 192 KiB, so the counts alone let one member fill it
-/// in hours. A member who is no Owner or Admin has an hour's and a day's share; an Owner or an Admin
-/// only a day's, which is larger, for the bulk work.
+/// in hours. A member who is no Owner or Admin has an hour's and a day's share; an Owner or an
+/// Admin only a day's, which is larger, for the bulk work.
 const MEMBER_BYTES_PER_HOUR: u64 = 4 * 1024 * 1024;
 const MEMBER_BYTES_PER_DAY: u64 = 8 * 1024 * 1024;
 const ADMIN_BYTES_PER_DAY: u64 = 32 * 1024 * 1024;
@@ -1134,8 +1132,8 @@ fn over_limits(before: &sc::State, after: &sc::State) -> Option<&'static str> {
 }
 
 /// Whether `requested` more records of `bytes` bytes would pass what one account may sign in an
-/// hour or a day. A space's Owners and Admins (`admin`) are not asked for the hour and have a larger
-/// day of bytes; the count of a day is the same for all.
+/// hour or a day. A space's Owners and Admins (`admin`) are not asked for the hour and have a
+/// larger day of bytes; the count of a day is the same for all.
 fn over_quota(usage: &ChainUsage, requested: u64, bytes: u64, admin: bool) -> bool {
     if usage.by_member_day.saturating_add(requested) > MEMBER_RECORDS_PER_DAY {
         return true;
@@ -1154,8 +1152,9 @@ fn id_of_collection(id: kemlock_domain::spaces::CollectionId) -> sc::Id {
 }
 
 /// A4: only the home accepts records, and after a promotion only the `fence`s that name the
-/// promotions the chain hasn't taken yet, oldest first, then records of the current epoch. A `fence`
-/// is taken for a promotion only: where there was none, one would put the chain ahead of the space.
+/// promotions the chain hasn't taken yet, oldest first, then records of the current epoch. A
+/// `fence` is taken for a promotion only: where there was none, one would put the chain ahead of
+/// the space.
 fn check_home(gate: Option<&HomeGate>, state: &sc::State, rec: &Record) -> Result<(), AppendError> {
     let bad = |detail: &'static str| refuse(Some(rec.seq), Reason::BadEpoch, detail);
     let is_fence = matches!(rec.body, Body::Fence { .. });

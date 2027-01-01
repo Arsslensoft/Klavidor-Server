@@ -233,10 +233,7 @@ impl SqlStore {
     /// Brings the kept state of `space` up to its head. One request at a time does it for a space
     /// and the others take what it made; it applies only the records past the kept state, when
     /// that state is of this chain.
-    async fn catch_up(
-        self,
-        space: SpaceId,
-    ) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
+    async fn catch_up(self, space: SpaceId) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
         let turn = self.chain_states().turn_of(space);
         let _turn = turn.lock().await;
         let Some(head) = head_in(self.reader(), space).await? else {
