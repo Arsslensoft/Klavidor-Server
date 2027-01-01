@@ -51,6 +51,8 @@ pub const MAX_SEND_ENTRIES: u32 = 50;
 /// The most Sends one vault copies from one peer. A legitimate account holds far fewer; the cap
 /// keeps a peer from filling this server's disk and database with Sends.
 pub const MAX_REPLICATED_SENDS: usize = 2_000;
+/// The Sends read from the store at a time for a response.
+const SEND_READ_STEP: u32 = 8;
 /// A response stops growing past this many bytes of Sends, so a frame stays far below its cap.
 const PAGE_BYTES: usize = 1_500_000;
 /// The longest sealed part (name and notes, payload) of a Send a replica reads. Of those it reads,
@@ -452,7 +454,9 @@ impl<S: FedStore> Replica<S> {
         after: [u8; 16],
         limit: u32,
         as_home: bool,
+        now: u64,
     ) -> Result<Response> {
+        self.meter_export(peer, 0, now)?;
         let page = limit.clamp(1, MAX_SEND_ENTRIES) as usize;
         let peers = self.store.list_peers().await?;
         let asker = peers.iter().find(|p| p.id == peer);
@@ -461,33 +465,46 @@ impl<S: FedStore> Replica<S> {
         let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        let mut more;
-        loop {
-            let ask = (page as u32).saturating_add(1);
+        let sealed = |s: &SendRecord| s.meta.len() + s.payload.len() + s.sealed_key.len();
+        // What was read for this answer, which the peer is held to like any other read.
+        let mut read = 0u64;
+        // A few rows at a time: a whole page of long Sends is far more than one answer carries.
+        let more = loop {
+            let ask = SEND_READ_STEP + 1;
             let rows = if tell_all {
                 self.store.sends_after_as_home(vault, from, ask).await?
             } else {
                 self.store.sends_after(vault, from, ask, peer).await?
             };
-            more = rows.len() > page;
-            for row in rows.into_iter().take(page) {
+            read = rows
+                .iter()
+                .fold(read, |total, row| total.saturating_add(sealed(row) as u64));
+            let further = rows.len() > SEND_READ_STEP as usize;
+            let mut full = false;
+            for row in rows.into_iter().take(SEND_READ_STEP as usize) {
+                if entries.len() >= page {
+                    full = true;
+                    break;
+                }
                 from = row.id;
                 // Left out for a peer that can't read it, which then drops a copy it held.
                 if row.format() == SendFormat::V2 && !reads_format {
                     continue;
                 }
-                bytes += row.meta.len() + row.payload.len() + row.sealed_key.len() + 200;
+                bytes += sealed(&row) + 200;
                 if !entries.is_empty() && bytes > PAGE_BYTES {
-                    more = true;
+                    full = true;
                     break;
                 }
                 entries.push(row);
             }
-            // A page that was left out whole must not read as the end of the list.
-            if !entries.is_empty() || !more {
-                break;
+            // A page that was left out whole must not read as the end of the list, so the
+            // reading goes on until there is an entry or the list ends.
+            if full || !further || entries.len() >= page {
+                break full || further;
             }
-        }
+        };
+        self.meter_export(peer, read, now)?;
         Ok(Response::Sends {
             vault,
             entries,
@@ -1173,6 +1190,33 @@ mod tests {
         assert_eq!((report.fetched, report.deferred), (0, 1));
         assert!(t.b.store.send(send.id).is_none());
         assert_eq!(t.b_files.get(send.file.expect("file").blob), None);
+    }
+
+    #[tokio::test]
+    async fn a_list_is_read_in_pages_and_counted_against_the_peer() {
+        use crate::quota::WorkLimits;
+        let t = pair().await;
+        for _ in 0..MAX_SEND_ENTRIES + 3 {
+            t.a.store.put_send(t.send(None));
+        }
+        let asked = Request::Sends {
+            vault: t.vault,
+            after: [0; 16],
+            limit: MAX_SEND_ENTRIES,
+        };
+        let page = t.a.serve(t.b_id, &asked, NOW).await.response;
+        assert!(
+            matches!(&page, Response::Sends { entries, more: true, .. }
+                if entries.len() == MAX_SEND_ENTRIES as usize),
+            "{page:?}"
+        );
+        // A peer that has had its share of reads is refused.
+        let a = t.a.with_work_limits(WorkLimits {
+            export_bytes_per_window: 1,
+            ..WorkLimits::default()
+        });
+        let refused = a.serve(t.b_id, &asked, NOW).await.response;
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
     }
 
     #[tokio::test]

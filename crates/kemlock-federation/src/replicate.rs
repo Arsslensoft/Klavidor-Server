@@ -723,7 +723,7 @@ impl<S: FedStore> Replica<S> {
     // ---- serving ----
 
     /// Counts what `peer` made this server read, and refuses it once it has had its share.
-    fn meter_export(&self, peer: ServerId, bytes: u64, now: u64) -> Result<()> {
+    pub(crate) fn meter_export(&self, peer: ServerId, bytes: u64, now: u64) -> Result<()> {
         if self.work.allow_export(&self.work_limits, peer, bytes, now) {
             Ok(())
         } else {
@@ -1070,7 +1070,7 @@ impl<S: FedStore> Replica<S> {
                 let settings = self.authorize(peer, *vault).await?;
                 let as_home = settings.home == self.server_id();
                 Ok(answer(
-                    self.serve_sends(peer, *vault, *after, *limit, as_home)
+                    self.serve_sends(peer, *vault, *after, *limit, as_home, now)
                         .await?,
                 ))
             }

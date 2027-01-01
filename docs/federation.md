@@ -764,7 +764,7 @@ so a Send link keeps working when the vault fails over to a replica. `Sends` pag
 Sends of the vault's owner in Send id order, 50 a page and about 1.5 MB at most; only a note, or a
 file Send whose bytes have arrived, is listed. An entry is a deterministic CBOR map: 0 Send id (16
 bytes, the access id of the link), 1 kind (0 note, 1 file), 2 meta, 3 sealed key, 4 payload (the
-sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 256 bytes for the key), 5 file
+sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 2 KiB for the key), 5 file
 (absent for a note: `{0: blob id, 1: size in bytes, 2: "kma1" or "opaque"}`), 6 password (absent
 when none: `{0: salt, 1: hash}`, 32 bytes each), 7 view limit (absent for none), 8 view count,
 9 hide email, 10 disabled, 11 expires at (absent for none), 12 deletion at, 13 created at, 14
@@ -1746,6 +1746,8 @@ A paired peer can ask for things that cost this server much more than they cost 
 - **Item reads.** `Pull` and `Fetch` read from a snapshot, without the write lock (it is taken only
   to fix the lineage of a change at its first export), stop reading once a page is full, and count
   what they read: 16 GiB of ciphertext an hour for one peer.
+- **Send lists.** `Sends` reads a few rows at a time, stops once its page is full, and counts what
+  it read to the same 16 GiB an hour.
 - **Hash-tree diff.** The two lists of leaves are compared by item id, in time linear in their size.
 - **CBOR.** A message decodes to at most 131,072 values (the existing limits on depth and on a count
   being no larger than the bytes left stay), so a few MiB of one-byte integers can't take hundreds of
