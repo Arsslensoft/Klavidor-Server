@@ -1250,6 +1250,184 @@ async fn a_lost_grant_needs_only_its_collection_key_replaced() {
         .expect("writes resume under the new key");
 }
 
+#[tokio::test]
+async fn an_admin_without_edit_on_a_collection_cannot_replace_its_key() {
+    let c = Ctx::new().await;
+    let private = c.private_collection().await;
+    let item = c.new_item(c.sam, private).await;
+    let mia = c.w.user("mia@example.org").await;
+    c.w.join(c.space, c.sam, c.sam, mia, SpaceRole::Admin, Vec::new())
+        .await;
+    // Lee loses a grant on the private collection, so its key awaits replacement.
+    c.w.grant()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            private,
+            Grantee::Member(c.lee),
+            CollectionPermission::View,
+            vec![key_for(private, c.lee, 3)],
+        )
+        .await
+        .expect("Lee is granted it");
+    c.w.revoke_grant()
+        .execute(&actor(c.sam), c.space, private, Grantee::Member(c.lee))
+        .await
+        .expect("and loses it");
+
+    let rekey = |keys| ReplacementInput {
+        space_key_version: 1,
+        space_name: None,
+        sealed_space_keys: Vec::new(),
+        collection_names: Vec::new(),
+        group_names: Vec::new(),
+        collections: vec![CollectionRekey {
+            collection: private,
+            key_version: 2,
+            keys,
+        }],
+        writes: vec![(private, c.w.item_write(c.space, item, Some(1), 2, 2))],
+    };
+    let none =
+        c.w.replace_keys()
+            .execute(
+                &actor(mia),
+                c.space,
+                rekey(vec![key_for(private, c.sam, 1)]),
+            )
+            .await;
+    assert!(matches!(
+        none.err(),
+        Some(SpacesError::Rule(SpaceError::Forbidden(_)))
+    ));
+
+    // A View grant reads the items and doesn't write them.
+    c.w.grant()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            private,
+            Grantee::Member(mia),
+            CollectionPermission::View,
+            vec![key_for(private, mia, 4)],
+        )
+        .await
+        .expect_err("a collection awaiting a new key takes no grant");
+    c.w.grant()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            c.everyone,
+            Grantee::Member(mia),
+            CollectionPermission::View,
+            vec![key_for(c.everyone, mia, 4)],
+        )
+        .await
+        .expect("Mia views Everyone");
+    c.w.revoke_grant()
+        .execute(&actor(c.sam), c.space, c.everyone, Grantee::Member(c.ana))
+        .await
+        .expect("Ana's grant is revoked");
+    let view_only =
+        c.w.replace_keys()
+            .execute(
+                &actor(mia),
+                c.space,
+                ReplacementInput {
+                    space_key_version: 1,
+                    space_name: None,
+                    sealed_space_keys: Vec::new(),
+                    collection_names: Vec::new(),
+                    group_names: Vec::new(),
+                    collections: vec![CollectionRekey {
+                        collection: c.everyone,
+                        key_version: 2,
+                        keys: vec![
+                            key_for(c.everyone, c.sam, 1),
+                            key_for(c.everyone, c.lee, 1),
+                            key_for(c.everyone, mia, 1),
+                        ],
+                    }],
+                    writes: Vec::new(),
+                },
+            )
+            .await;
+    assert!(matches!(
+        view_only.err(),
+        Some(SpacesError::Rule(SpaceError::Forbidden(_)))
+    ));
+    assert_eq!(c.collection(private).key_version, 1);
+    assert_eq!(c.collection(c.everyone).key_version, 1);
+}
+
+#[tokio::test]
+async fn the_space_key_and_a_collection_key_are_replaced_apart() {
+    let c = Ctx::new().await;
+    let item = c.new_item(c.ana, c.everyone).await;
+    c.w.grant()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            c.everyone,
+            Grantee::Member(c.ana),
+            CollectionPermission::Manage,
+            Vec::new(),
+        )
+        .await
+        .expect("Ana manages Everyone");
+    c.w.offboard()
+        .revoke(&actor(c.sam), c.space, c.lee)
+        .await
+        .expect("Lee is revoked");
+
+    // The owner replaces the space key alone: the collection goes on waiting.
+    c.w.replace_keys()
+        .execute(
+            &actor(c.sam),
+            c.space,
+            ReplacementInput {
+                space_key_version: 2,
+                space_name: Some(name(40)),
+                sealed_space_keys: vec![space_key_for(c.sam, 20), space_key_for(c.ana, 21)],
+                collection_names: vec![(c.everyone, name(41))],
+                group_names: Vec::new(),
+                collections: Vec::new(),
+                writes: Vec::new(),
+            },
+        )
+        .await
+        .expect("the space key is replaced");
+    assert_eq!(c.state().space.keys_pending_since, None);
+    assert!(c.collection(c.everyone).stale_since.is_some());
+
+    // Its manager, a plain member, replaces the collection's.
+    c.w.replace_keys()
+        .execute(
+            &actor(c.ana),
+            c.space,
+            ReplacementInput {
+                space_key_version: 2,
+                space_name: None,
+                sealed_space_keys: Vec::new(),
+                collection_names: Vec::new(),
+                group_names: Vec::new(),
+                collections: vec![CollectionRekey {
+                    collection: c.everyone,
+                    key_version: 2,
+                    keys: vec![
+                        key_for(c.everyone, c.sam, 50),
+                        key_for(c.everyone, c.ana, 51),
+                    ],
+                }],
+                writes: vec![(c.everyone, c.w.item_write(c.space, item, Some(1), 2, 2))],
+            },
+        )
+        .await
+        .expect("the collection key is replaced");
+    assert_eq!(c.collection(c.everyone).key_version, 2);
+    assert_eq!(c.collection(c.everyone).stale_since, None);
+}
+
 /// Tags for an item at revision 1, under dedup key version `version`.
 async fn tag_item(c: &Ctx, item: ItemId, version: u32) {
     let tags = TagSet::new(version, [DedupTag([7; 32])]).expect("a small set");

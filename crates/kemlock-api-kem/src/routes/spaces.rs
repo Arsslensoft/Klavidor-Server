@@ -2385,6 +2385,7 @@ fn doc_revoke_grant() {}
     responses(
         (status = 200, description = "New keys, names and re-wrapped items landed as one transaction", body = BatchResponse),
         (status = 400, description = "The replacement is incomplete"),
+        (status = 403, description = "The space key takes an owner or admin; a collection key takes edit on the collection, as its manager, an owner or an admin"),
     )
 )]
 #[allow(dead_code)]

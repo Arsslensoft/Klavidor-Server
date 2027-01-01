@@ -3390,6 +3390,13 @@ two key replacement routes, only this one requires it: the route that replaces k
 an admin in a signed-only space, so that no client is left at `423 space-keys-pending` for want of
 one that signs; a re-write there that carries a signature is checked like any other.
 
+**Who replaces keys without a chain.** The space key is an owner's or admin's to replace. A
+collection's key takes edit on the collection, held by its manager or by an owner or admin, which
+are those whose boxes clients accept ("Signed key boxes"); the items re-written are those of the
+collections replaced, and no others. One request may replace some of the waiting keys and leave
+the rest (`spaceKeyVersion` unchanged leaves the space key waiting), so no one person need be able
+to replace them all. A collection that nobody may edit in one of those roles stays paused.
+
 **Who may write items here, and how many.** A request re-writes each item once, at most 6,000 of
 them. Before any signature is checked, the server reads the chain's state: the caller must be a
 confirmed member with edit on the collection of every item (`404` for a stranger, `422`
