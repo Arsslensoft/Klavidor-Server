@@ -392,20 +392,21 @@ where
                 }
                 _ => {}
             }
-            if let Body::Keys { rotate, .. } = &rec.body {
-                unwritable.extend(rotate.iter().filter_map(|commitment| match commitment.key {
-                    KeyRef::Collection(id)
-                        if !state.access(&me, &id).is_some_and(|rights| rights.edit)
-                            && has_editor(&state, &id) =>
-                    {
-                        Some((CollectionId(Uuid::from_bytes(id)), rec.seq))
-                    }
-                    _ => None,
-                }));
-            }
+            let replaced: Vec<sc::Id> = match &rec.body {
+                Body::Keys { rotate, .. } => rotate
+                    .iter()
+                    .filter_map(|commitment| match commitment.key {
+                        KeyRef::Collection(id) => Some(id),
+                        KeyRef::Space => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let seq = rec.seq;
             // Applying a record reads the whole state: off the async workers, which every request
-            // of the server shares.
-            let (applied, over) = {
+            // of the server shares. Whether the signer may replace a key is asked there too, and
+            // only of a record that verified, so a bad signature costs no walk of the grants.
+            let (applied, over, refused) = {
                 let state = Arc::clone(&state);
                 let signed = signed.clone();
                 admission
@@ -413,7 +414,12 @@ where
                         state.apply(&space_bytes, &signed).map(|mut applied| {
                             drop_replaced_keys(&mut applied.state);
                             let over = over_limits(&state, &applied.state);
-                            (applied, over)
+                            let refused = replaced
+                                .into_iter()
+                                .filter(|id| !may_replace_collection_key(&state, &me, id))
+                                .map(|id| (CollectionId(Uuid::from_bytes(id)), seq))
+                                .collect::<Vec<_>>();
+                            (applied, over, refused)
                         })
                     })
                     .await?
@@ -422,6 +428,7 @@ where
                         detail: None,
                     })?
             };
+            unwritable.extend(refused);
             if let Some(why) = over {
                 return Err(refuse(at, Reason::Invalid, why));
             }
@@ -498,7 +505,8 @@ where
         // What is under the old version of a replaced key opens no more: while someone can write the
         // items again, only such a member replaces the key of a collection that holds some. The
         // chain lets any member entitled to a marked key sign its replacement, so this is the
-        // server's rule. With no editor left the others still may, or it would stay paused.
+        // server's rule. With no editor left, an Owner or an Admin still may; another member may
+        // only when no Owner or Admin is entitled to the key, or it would stay paused.
         if !unwritable.is_empty() {
             let with_items = self.with_items(space).await?;
             if let Some((_, seq)) = unwritable
@@ -538,18 +546,31 @@ where
         let newest = writes.last().map(|(draft, _)| draft.id);
 
         let holders = self.spaces.holders(space).await?;
-        let mut changes = project(
-            space,
-            existing.as_ref(),
-            &holders,
-            &state,
-            Batch {
-                seals: &seals,
-                names: &names,
-                invited: &invited_here,
-            },
-            now,
-        );
+        // Projecting rebuilds every group, grant and seal of the space: off the async workers.
+        let mut changes = {
+            let existing = existing.clone();
+            let holders = holders.clone();
+            let state = Arc::clone(&state);
+            let seals = seals.clone();
+            let names = names.clone();
+            let invited = invited_here.clone();
+            admission
+                .run(move || {
+                    project(
+                        space,
+                        existing.as_ref(),
+                        &holders,
+                        &state,
+                        Batch {
+                            seals: &seals,
+                            names: &names,
+                            invited: &invited,
+                        },
+                        now,
+                    )
+                })
+                .await?
+        };
         // An account erased since the chain listed it stays in the chain until an Admin removes it.
         // It gets no row back: that would be a confirmed member (perhaps an owner) who doesn't
         // exist.
@@ -664,9 +685,7 @@ where
         before: Arc<sc::State>,
         after: Arc<sc::State>,
     ) -> Result<Vec<CollectionId>, AppendError> {
-        let lost = admission
-            .run(move || lost_editors(&before, &after))
-            .await?;
+        let lost = admission.run(move || lost_editors(&before, &after)).await?;
         if lost.is_empty() {
             return Ok(Vec::new());
         }
@@ -1066,6 +1085,33 @@ fn matches_pending<'a>(
     }
 }
 
+/// Whether `member` may replace `collection`'s key under the server's rule. A member with edit
+/// may. With no editor left, an Owner or an Admin may; another member may only when no Owner or
+/// Admin is entitled to the key.
+fn may_replace_collection_key(state: &sc::State, member: &sc::Id, collection: &sc::Id) -> bool {
+    if state
+        .access(member, collection)
+        .is_some_and(|rights| rights.edit)
+    {
+        return true;
+    }
+    if has_editor(state, collection) {
+        return false;
+    }
+    let owner_or_admin = |id: &sc::Id| {
+        state.members.get(id).is_some_and(|m| {
+            matches!(m.role, sc::Role::Owner | sc::Role::Admin) && state.confirmed(id).is_some()
+        })
+    };
+    if owner_or_admin(member) {
+        return true;
+    }
+    !state
+        .entitled(&KeyRef::Collection(*collection))
+        .iter()
+        .any(owner_or_admin)
+}
+
 /// Whether a confirmed member may edit `collection`.
 fn has_editor(state: &sc::State, collection: &sc::Id) -> bool {
     state
@@ -1097,10 +1143,9 @@ fn grant_reach(state: &sc::State) -> u64 {
         .keys()
         .map(|(_, grantee)| match grantee {
             sc::Grantee::User(_) => 1,
-            sc::Grantee::Group(id) => state
-                .groups
-                .get(id)
-                .map_or(0, |group| u64::try_from(group.members.len()).unwrap_or(u64::MAX)),
+            sc::Grantee::Group(id) => state.groups.get(id).map_or(0, |group| {
+                u64::try_from(group.members.len()).unwrap_or(u64::MAX)
+            }),
         })
         .sum()
 }

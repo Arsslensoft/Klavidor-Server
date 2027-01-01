@@ -1397,6 +1397,13 @@ async fn only_a_member_with_edit_replaces_the_key_of_a_collection_that_holds_ite
     );
     let reply = sam.post(&uri(space), request(&[&keys])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    // The state handed over to be kept holds no replaced version.
+    let kept = rig.spaces.appended_state().expect("a state");
+    assert!(
+        kept.seals
+            .keys()
+            .all(|(key, version, _)| kept.key_version(key) == Some(*version))
+    );
 }
 
 #[tokio::test]
@@ -1446,6 +1453,74 @@ async fn a_marked_key_with_no_editor_left_is_still_replaced() {
     }
 
     let keys = chain.rotate_collection(&ana.person, id, 2, &[&ana.person]);
+    let reply = ana.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
+async fn a_viewer_does_not_replace_a_marked_key_while_an_admin_is_entitled() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+    let lee = rig.person("lee@example.org", 3).await;
+    let pat = rig.person("pat@example.org", 4).await;
+    let (space, collection, mut chain, _) = make(&rig, &sam).await;
+    let id = *collection.as_bytes();
+    // Pat may edit. Ana, an Admin, and Lee may only view.
+    for (who, role, permission) in [
+        (&pat, Role::Member, CollectionPerm::Edit),
+        (&ana, Role::Admin, CollectionPerm::View),
+        (&lee, Role::Member, CollectionPerm::View),
+    ] {
+        let invite = chain.invite(&sam.person, who.person.id, role);
+        let reply = sam.post(&uri(space), request(&[&invite])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        who.accept(space).await;
+        let confirm = chain.confirm(&sam.person, &who.person);
+        let space_key = chain.seal_space_key(&sam.person, &who.person);
+        let grant = chain.record(
+            &sam.person,
+            Body::Grant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                permission,
+            },
+        );
+        let key = chain.seal_collection_key(&sam.person, id, &who.person);
+        let reply = sam
+            .post(&uri(space), request(&[&confirm, &space_key, &grant, &key]))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+    made_item(&sam, space, collection).await;
+
+    // Pat's access ends, which marks the key; then Sam, the last editor, gives up theirs.
+    for who in [&pat, &sam] {
+        let ungrant = chain.record(
+            &sam.person,
+            Body::Ungrant {
+                collection: id,
+                grantee: Grantee::User(who.person.id),
+                replace: vec![KeyRef::Collection(id)],
+            },
+        );
+        let reply = sam.post(&uri(space), request(&[&ungrant])).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    }
+
+    let head = chain.head;
+    let keys = chain.rotate_collection(&lee.person, id, 2, &[&ana.person, &lee.person]);
+    let refused = lee.post(&uri(space), request(&[&keys])).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.json()["reason"], "not allowed");
+
+    chain.head = head;
+    let keys = chain.rotate_collection(&ana.person, id, 2, &[&ana.person, &lee.person]);
     let reply = ana.post(&uri(space), request(&[&keys])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }
