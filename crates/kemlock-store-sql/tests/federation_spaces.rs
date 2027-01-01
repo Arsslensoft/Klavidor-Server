@@ -5,7 +5,7 @@ mod common;
 
 use common::{draft, memory, put};
 use kemlock_app::policies::PolicyRepo;
-use kemlock_app::ports::ServerInfo;
+use kemlock_app::ports::{ServerInfo, StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::spaces::{
@@ -683,4 +683,43 @@ async fn an_offered_space_is_not_accepted_over_one_made_here_since() {
         Ok(OfferWrite::HeldHere)
     );
     assert_eq!(store.get_vault(vault).await, Ok(None));
+}
+
+/// A replica holds a member's rows before, or without, the account they name. Registration lets
+/// the client choose the id, and no account made here takes one that is already named.
+#[tokio::test]
+async fn no_new_account_takes_the_id_of_a_member_without_one() {
+    let store = memory().await;
+    let (space, user) = (SpaceId::random(), UserId::random());
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                user,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let mut taken = common::user(&common::unique_email("named"));
+    taken.id = user;
+    assert_eq!(
+        UserRepo::insert(&store, &taken).await,
+        Err(StoreError::Duplicate)
+    );
+    taken.id = UserId::random();
+    UserRepo::insert(&store, &taken).await.expect("account");
 }

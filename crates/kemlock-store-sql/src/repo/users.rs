@@ -1,5 +1,6 @@
 //! `UserRepo` on `users`.
 
+use super::federation_spaces::refuse_named_id;
 use super::items::{lock_meta, mark_signed_only};
 use crate::column_seal::{Column as Sealed, Columns, is_unopened};
 use crate::convert::{from_i64_u32, utc};
@@ -405,6 +406,7 @@ impl UserRepo for SqlStore {
 
     async fn insert(&self, user: &User) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         insert_account(&txn, user, self.columns()).await?;
         // A failure above drops the transaction, which rolls it back.
@@ -418,6 +420,7 @@ impl UserRepo for SqlStore {
         copy: Option<&SecretKeyCopy>,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active_with_resilience(
             user,
@@ -520,6 +523,7 @@ impl UserRepo for SqlStore {
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active(user, self.columns())?)
             .exec(&txn)
@@ -550,6 +554,7 @@ impl UserRepo for SqlStore {
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         users::Entity::insert(users::active_with_resilience(
             user,

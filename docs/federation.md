@@ -949,6 +949,11 @@ thief's key; a person with one device has no way in at that server. The alternat
 device whose hash is not known, would lock out all the devices that weren't copied before the home
 died.
 
+**A named id is not free.** A replica can hold a member's place in a space before, or without, the
+account it names. Registration lets the client choose the id, so no account made on a server takes
+one that the server already names: in a space's member, group, grant or key rows, as a federated
+personal vault, or as an erased account.
+
 **Members of a space that changed homes.** A space's new home holds the members of a former home as
 copies that it does not speak for. It publishes such a copy as a `member-heir` record, `{0: 1, 1:
 user id, 2: the server the copy follows, 3: the account as a member-account payload}`, only when it

@@ -8,7 +8,12 @@
 
 use crate::error::StoreResult;
 use crate::store::SqlStore;
-use crate::tables::space_tables::{collections, groups};
+use crate::tables::federation::vault_federation;
+use crate::tables::federation_wiring::erased_accounts;
+use crate::tables::items::owner_parts;
+use crate::tables::space_tables::{
+    collection_grants, collection_keys, collections, group_members, groups, members,
+};
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
@@ -17,10 +22,59 @@ use kemlock_domain::{Owner, SpaceId, UserId};
 use kemlock_federation::home::Policy;
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{PolicyState, SpaceMirror, SpaceRecord, SpaceSnapshot};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Refuses (`Duplicate`) a new account under an id this server already names with no account to it:
+/// a space's member, group, grant or key row, a federated personal vault, or the mark of an erased
+/// account. Whoever registers chooses the id, and would take what goes with it.
+pub(super) async fn refuse_named_id<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = owner_parts(Owner::User(user));
+    let named = members::Entity::find()
+        .filter(members::Column::UserId.eq(user.0))
+        .one(db)
+        .await
+        .store()?
+        .is_some()
+        || group_members::Entity::find()
+            .filter(group_members::Column::UserId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || collection_grants::Entity::find()
+            .filter(collection_grants::Column::GranteeType.eq(collection_grants::GRANTEE_MEMBER))
+            .filter(collection_grants::Column::GranteeId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || collection_keys::Entity::find()
+            .filter(collection_keys::Column::UserId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || vault_federation::Entity::find_by_id((owner_type, owner_id))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || erased_accounts::Entity::find_by_id(user.0)
+            .one(db)
+            .await
+            .store()?
+            .is_some();
+    if named {
+        return Err(StoreError::Duplicate);
+    }
+    Ok(())
+}
 
 impl SqlStore {
     /// Whether `user` is an un-federated local account that a foreign home of `space` has no

@@ -4,6 +4,7 @@ use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
 use crate::repo::passkeys::has_password;
+use crate::repo::federation_spaces::refuse_named_id;
 use crate::repo::users::{insert_account, release_address};
 use crate::store::SqlStore;
 use crate::tables::space_chain::pending;
@@ -115,6 +116,7 @@ impl SsoIdentityRepo for SqlStore {
         identity: &SsoIdentity,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         insert_account(&txn, user, self.columns()).await?;
         identities::Entity::insert(identities::active(identity))
