@@ -17,7 +17,7 @@ use crate::ports::{
 };
 use crate::relay::{LearnedKey, OriginKeys};
 use crate::sendsync::{
-    REMOVALS_KEPT, SendApply, SendSync, promotion_issued_at, revised, with_removals,
+    REMOVALS_KEPT, SendApply, SendSync, full_revision_until, revised, with_removals,
 };
 use crate::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
 use crate::tagsync::{ItemTags, TagSync};
@@ -2113,6 +2113,7 @@ impl SendSync for MemoryStore {
         owner: Owner,
         after: SendId,
         limit: u32,
+        deleted_only: bool,
     ) -> Result<Vec<SendRecord>, StoreError> {
         let Owner::User(user) = owner else {
             return Ok(Vec::new());
@@ -2130,7 +2131,9 @@ impl SendSync for MemoryStore {
         let mut gone: Vec<(SendId, OffsetDateTime)> = extras
             .used_send_ids
             .iter()
-            .filter(|(id, used)| used.owner == user && **id > after)
+            .filter(|(id, used)| {
+                used.owner == user && **id > after && (!deleted_only || used.deleted)
+            })
             .filter_map(|(id, used)| Some((*id, used.removed_at.filter(|at| *at >= since)?)))
             .collect();
         gone.sort_by_key(|(id, _)| *id);
@@ -2182,6 +2185,16 @@ impl SendSync for MemoryStore {
                 crate::home::former_home_still_counts(v, from, now),
             )
         });
+        let full_until = match vault.as_ref() {
+            Some(vault) => {
+                let earlier = self
+                    .earlier_promotions(vault.owner)
+                    .await
+                    .unwrap_or_default();
+                full_revision_until(vault, &earlier, from)
+            }
+            None => None,
+        };
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
@@ -2209,7 +2222,7 @@ impl SendSync for MemoryStore {
             from_home,
             copied_from,
             was_home,
-            vault.as_ref().and_then(promotion_issued_at),
+            full_until,
             OffsetDateTime::now_utc(),
         );
         // A limited Send is opened at its home only: see the SQL store.
@@ -2301,12 +2314,21 @@ impl SendSync for MemoryStore {
 impl MemoryStore {
     /// Deletes a Send, as its owner did here.
     pub fn remove_send(&self, id: SendId) {
+        self.take_send(id, true);
+    }
+
+    /// Takes a Send out because its date came. The id may be used again if the home still lists it.
+    pub fn purge_send(&self, id: SendId) {
+        self.take_send(id, false);
+    }
+
+    fn take_send(&self, id: SendId, deleted: bool) {
         let mut extras = self.extras();
         if let Some(send) = extras.sends.remove(&id) {
             let used = UsedId {
                 owner: send.owner,
                 removed_at: Some(OffsetDateTime::now_utc()),
-                deleted: true,
+                deleted,
             };
             extras.used_send_ids.insert(id, used);
         }

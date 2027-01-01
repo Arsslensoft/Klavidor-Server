@@ -13,7 +13,7 @@ use kemlock_domain::{BlobId, Owner, ServerId, UserId};
 use kemlock_federation::home::{Policy, former_home_still_counts};
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::sendsync::{
-    REMOVALS_KEPT, SendApply, SendSync, promotion_issued_at, revised, with_removals,
+    REMOVALS_KEPT, SendApply, SendSync, full_revision_until, revised, with_removals,
 };
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
@@ -69,6 +69,7 @@ impl SendSync for SqlStore {
         owner: Owner,
         after: SendId,
         limit: u32,
+        deleted_only: bool,
     ) -> Result<Vec<SendRecord>, StoreError> {
         let Owner::User(user) = owner else {
             return Ok(Vec::new());
@@ -90,10 +91,14 @@ impl SendSync for SqlStore {
             .map(sends::Model::into_domain)
             .collect::<Result<Vec<_>, _>>()?;
         let since = utc(OffsetDateTime::now_utc() - REMOVALS_KEPT);
-        let gone = used::Entity::find()
+        let mut gone = used::Entity::find()
             .filter(used::Column::OwnerId.eq(user.0))
             .filter(used::Column::SendId.gt(after.0))
-            .filter(used::Column::RemovedAt.gte(since))
+            .filter(used::Column::RemovedAt.gte(since));
+        if deleted_only {
+            gone = gone.filter(used::Column::Deleted.eq(true));
+        }
+        let gone = gone
             .order_by_asc(used::Column::SendId)
             .limit(u64::from(limit))
             .all(self.reader())
@@ -242,7 +247,16 @@ impl SendSync for SqlStore {
             from_home,
             copied_from.map(ServerId),
             was_home,
-            vault.as_ref().and_then(promotion_issued_at),
+            match vault.as_ref() {
+                Some(vault) => {
+                    let earlier = self
+                        .earlier_promotions(vault.owner)
+                        .await
+                        .unwrap_or_default();
+                    full_revision_until(vault, &earlier, from)
+                }
+                None => None,
+            },
             OffsetDateTime::now_utc(),
         );
         let mut more_views = send.access_count > held.access_count;
@@ -369,14 +383,8 @@ impl SendSync for SqlStore {
             // Not a copy: a Send made here is not ours to delete on a peer's say.
             return Ok(None);
         }
-        let row = sends::Entity::find_by_id(id.0)
-            .one(&txn)
-            .await
-            .store()?;
-        sends::Entity::delete_by_id(id.0)
-            .exec(&txn)
-            .await
-            .store()?;
+        let row = sends::Entity::find_by_id(id.0).one(&txn).await.store()?;
+        sends::Entity::delete_by_id(id.0).exec(&txn).await.store()?;
         // The copy is gone here, but not deleted for good: the home may still list it.
         if let Some(row) = &row {
             let removed_at = Some(utc(OffsetDateTime::now_utc()));

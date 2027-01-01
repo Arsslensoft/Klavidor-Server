@@ -515,7 +515,7 @@ async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
 
     let nil = SendId(uuid::Uuid::nil());
     let listed = store
-        .sends_after_as_home(vault, nil, 10)
+        .sends_after_as_home(vault, nil, 10, false)
         .await
         .expect("as the home");
     assert_eq!(listed.len(), 2);
@@ -529,11 +529,28 @@ async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
         .await
         .expect("deleted");
     let listed = store
-        .sends_after_as_home(vault, nil, 10)
+        .sends_after_as_home(vault, nil, 10, false)
         .await
         .expect("as the home");
     assert!(listed.iter().any(|s| s.id == own.id && is_removal(s)));
     assert_eq!(store.sends_after(vault, nil, 10, from).await, Ok(Vec::new()));
+
+    // A purge is named while this server is the home, and not when it is only a former home.
+    let purged = note(user);
+    SendRepo::add_send(store, &purged).await.expect("purged");
+    SendRepo::remove_send(store, purged.id)
+        .await
+        .expect("date came");
+    let as_home = store
+        .sends_after_as_home(vault, nil, 10, false)
+        .await
+        .expect("as the home");
+    assert!(as_home.iter().any(|s| s.id == purged.id && is_removal(s)));
+    let as_former = store
+        .sends_after_as_home(vault, nil, 10, true)
+        .await
+        .expect("as a former home");
+    assert!(!as_former.iter().any(|s| s.id == purged.id));
     // Deleted for good: nothing brings it back.
     assert_eq!(
         store.apply_replicated_send(from, &gone).await,

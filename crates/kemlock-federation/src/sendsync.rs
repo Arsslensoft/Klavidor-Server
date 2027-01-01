@@ -317,11 +317,31 @@ fn closed_further(
     Some(next)
 }
 
-/// When the promotion that made the current home was issued, if this vault has one.
-pub fn promotion_issued_at(vault: &crate::home::VaultFederation) -> Option<OffsetDateTime> {
-    let issued = crate::home::peek_promotion(vault.promotion.as_deref()?)
-        .ok()?
-        .issued_at;
+/// When the promotion that replaced `from` was issued, if this vault still has that record.
+/// A copy may take a full revision from the server it came from only up to that time. The latest
+/// promotion is not that time: after two promotions the first former home was replaced earlier.
+pub fn full_revision_until(
+    vault: &crate::home::VaultFederation,
+    earlier: &[Vec<u8>],
+    from: ServerId,
+) -> Option<OffsetDateTime> {
+    let mut replaced = None;
+    let mut consider = |envelope: &[u8]| {
+        let Ok(record) = crate::home::peek_promotion(envelope) else {
+            return;
+        };
+        if record.previous_home == from {
+            replaced =
+                Some(replaced.map_or(record.issued_at, |held: u64| held.max(record.issued_at)));
+        }
+    };
+    for envelope in earlier {
+        consider(envelope);
+    }
+    if let Some(envelope) = vault.promotion.as_deref() {
+        consider(envelope);
+    }
+    let issued = replaced?;
     OffsetDateTime::from_unix_timestamp(i64::try_from(issued).ok()?).ok()
 }
 
@@ -397,7 +417,11 @@ impl SendCost {
         SendCost {
             new: held.is_none(),
             vault_bytes: if file { 0 } else { bytes },
-            file_bytes: if file { bytes.saturating_add(upload) } else { 0 },
+            file_bytes: if file {
+                bytes.saturating_add(upload)
+            } else {
+                0
+            },
             upload,
         }
     }
@@ -446,11 +470,14 @@ pub trait SendSync: Send + Sync {
     /// As [`sends_after`](Self::sends_after), for a server that is the vault's home, asked by one
     /// that lists [`SEND_REMOVALS_CAPABILITY`]: the copies are listed to the server they came from
     /// too, with a [`removal`] entry for each copy deleted here within [`REMOVALS_KEPT`].
+    /// `deleted_only` leaves out a purge and a copy dropped because a list no longer named it:
+    /// a former home may say a Send is gone for good only when it was deleted.
     fn sends_after_as_home(
         &self,
         _owner: Owner,
         _after: SendId,
         _limit: u32,
+        _deleted_only: bool,
     ) -> impl Future<Output = R<Vec<SendRecord>>> + Send {
         ready(Ok(Vec::new()))
     }
@@ -552,8 +579,8 @@ impl<S: FedStore> Replica<S> {
             .get_vault(vault)
             .await?
             .is_some_and(|v| former_home_still_counts(&v, self.server_id(), now));
-        let tell_all = (as_home || former)
-            && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
+        let tell_all =
+            (as_home || former) && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
         let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
@@ -564,7 +591,9 @@ impl<S: FedStore> Replica<S> {
         let more = loop {
             let ask = SEND_READ_STEP + 1;
             let rows = if tell_all {
-                self.store.sends_after_as_home(vault, from, ask).await?
+                self.store
+                    .sends_after_as_home(vault, from, ask, !as_home)
+                    .await?
             } else {
                 self.store.sends_after(vault, from, ask, peer).await?
             };
@@ -1244,15 +1273,17 @@ mod tests {
     async fn a_note_of_a_peer_needs_room_on_the_server_and_in_the_account() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut t = pair().await;
-        let (disk, account) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (disk, account) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
         let (has_disk, has_room) = (disk.clone(), account.clone());
-        t.b = t
-            .b
-            .with_room(move || has_disk.load(Ordering::SeqCst))
-            .with_send_room(move |_, _| {
-                let room = has_room.load(Ordering::SeqCst);
-                Box::pin(async move { room })
-            });
+        t.b =
+            t.b.with_room(move || has_disk.load(Ordering::SeqCst))
+                .with_send_room(move |_, _| {
+                    let room = has_room.load(Ordering::SeqCst);
+                    Box::pin(async move { room })
+                });
         let mut note = t.send(None);
         t.a.store.put_send(note.clone());
 
@@ -1300,10 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn a_peers_send_file_is_held_to_the_largest_file_and_the_hourly_share() {
         let mut t = pair().await;
-        t.b = t
-            .b
-            .with_largest_file(|| 1_000)
-            .with_take_back_budget(1_000);
+        t.b = t.b.with_largest_file(|| 1_000).with_take_back_budget(1_000);
         let large = t.file_send(1_001, SendFileFormat::Kma1);
         let first = t.file_send(600, SendFileFormat::Kma1);
         let second = t.file_send(600, SendFileFormat::Kma1);
@@ -1328,11 +1356,10 @@ mod tests {
             remote: &t.a,
             caller: t.b_id,
         };
-        let report = t
-            .b
-            .sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
-            .await
-            .expect("sync");
+        let report =
+            t.b.sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
+                .await
+                .expect("sync");
         assert_eq!((report.fetched, report.deferred), (0, 1));
         assert!(t.b.store.send(send.id).is_none());
         assert_eq!(t.b_files.get(send.file.expect("file").blob), None);
@@ -1347,11 +1374,10 @@ mod tests {
             remote: &t.a,
             caller: t.b_id,
         };
-        let report = t
-            .b
-            .sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
-            .await
-            .expect("sync");
+        let report =
+            t.b.sync_sends_until(&mut channel, t.a_id, t.vault, Instant::now())
+                .await
+                .expect("sync");
         assert_eq!((report.fetched, report.deferred), (0, 1));
         assert!(t.b.store.send(send.id).is_none());
         // The share is untouched: a later visit can still take the file.
@@ -1608,7 +1634,11 @@ mod tests {
         // B is promoted, and the owner deletes one Send there and switches the other off.
         for store in [&a.store, &b.store] {
             store
-                .put_vault(&VaultFederation::federated(vault, ib.server, vec![ia.server]))
+                .put_vault(&VaultFederation::federated(
+                    vault,
+                    ib.server,
+                    vec![ia.server],
+                ))
                 .await
                 .expect("settings");
         }
@@ -2350,8 +2380,7 @@ mod tests {
 
         let mut guarded = send.clone();
         guarded.password = sample(None).password;
-        guarded.revised_at =
-            OffsetDateTime::from_unix_timestamp(NOW as i64 + 3_600).expect("time");
+        guarded.revised_at = OffsetDateTime::from_unix_timestamp(NOW as i64 + 3_600).expect("time");
         t.a.store.put_send(guarded);
         let mut from_a = Direct {
             remote: &t.a,
@@ -2408,5 +2437,49 @@ mod tests {
         let report = visit(&b, &c, c_id, b_id, vault).await;
         assert_eq!(report.removed, 1);
         assert!(c.store.send(send.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_first_former_home_cannot_reopen_a_send_after_two_promotions() {
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+        visit(&a, &c, c_id, a_id, vault).await;
+
+        promote_to(&b, &[&a, &c], vault, b_id).await;
+        let mut off = send.clone();
+        off.disabled = true;
+        off.revised_at += time::Duration::hours(1);
+        b.store.put_send(off);
+        visit(&b, &c, c_id, b_id, vault).await;
+        assert!(c.store.send(send.id).expect("held").disabled);
+
+        promote_to(&c, &[&a, &b], vault, c_id).await;
+        // A offers the open row again, dated at the second promotion.
+        let mut open = send.clone();
+        open.revised_at = OffsetDateTime::from_unix_timestamp(NOW as i64 + 7_200).expect("time");
+        a.store.put_send(open);
+        visit(&a, &c, c_id, a_id, vault).await;
+        assert!(c.store.send(send.id).expect("held").disabled);
+    }
+
+    #[tokio::test]
+    async fn a_purge_at_a_former_home_does_not_keep_the_homes_send_from_coming_back() {
+        let (a, b, c, a_id, b_id, c_id, vault, user) = trio().await;
+        let mut send = sample(None);
+        send.owner = user;
+        a.store.put_send(send.clone());
+        visit(&a, &b, b_id, a_id, vault).await;
+        visit(&a, &c, c_id, a_id, vault).await;
+
+        promote_to(&b, &[&a, &c], vault, b_id).await;
+        a.store.purge_send(send.id);
+        visit(&a, &c, c_id, a_id, vault).await;
+        // The copy came from A, so C drops it when A no longer lists it. That is not a deletion
+        // for good: the home still has the Send.
+        visit(&b, &c, c_id, b_id, vault).await;
+        assert!(c.store.send(send.id).is_some());
     }
 }
