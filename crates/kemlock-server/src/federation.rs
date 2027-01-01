@@ -686,6 +686,23 @@ impl FederationView for View {
         })
     }
 
+    fn siblings_of_except<'a>(
+        &'a self,
+        owners: &'a [Owner],
+        exclude_kinds: &'a std::collections::BTreeSet<String>,
+    ) -> BoxFut<'a, Result<Vec<SiblingSet>, StoreError>> {
+        Box::pin(async move {
+            let kinds: Vec<String> = exclude_kinds.iter().cloned().collect();
+            let versions = FedAdminRepo::siblings_of_owners_except(
+                self.replica.store(),
+                owners,
+                &kinds,
+            )
+            .await?;
+            Ok(SiblingSet::group(self.openable(versions).await?))
+        })
+    }
+
     fn siblings(&self, owner: Owner) -> BoxFut<'_, Result<Vec<SiblingSet>, StoreError>> {
         Box::pin(async move {
             let store = self.replica.store();

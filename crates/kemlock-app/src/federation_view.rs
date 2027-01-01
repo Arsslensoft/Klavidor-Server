@@ -14,6 +14,7 @@ use crate::notices::SignInHint;
 use crate::ports::StoreError;
 use kemlock_domain::sends::SendId;
 use kemlock_domain::{DeviceId, Item, ItemId, Owner, Revision, ServerId, UserId};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,6 +22,22 @@ use time::OffsetDateTime;
 
 /// How long a change that could not be kept is told of.
 pub const NOT_KEPT_FOR: time::Duration = time::Duration::days(90);
+
+/// The most ciphertext the sibling sets of one sync answer carry together, and the most versions
+/// of one set: the apps read no set of more, and refuse the whole page that holds one.
+pub const MAX_SIBLING_BYTES: usize = 2 * 1024 * 1024;
+/// The most versions of one sibling set a sync answer lists.
+pub const MAX_SIBLING_VERSIONS: usize = 64;
+/// The most bytes the items, the cursor and the sibling sets of one answer take together. The
+/// apps read no answer over 8 MiB; the rest is for what wraps them.
+pub const MAX_SIBLING_ANSWER_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
+
+/// Whether a sync answer can hold a sibling set of `ciphertext` bytes at all: base64 of that
+/// many bytes, and a little wrapping, must fit in [`MAX_SIBLING_ANSWER_BYTES`].
+pub fn sibling_set_fits_an_answer(ciphertext: u64) -> bool {
+    let encoded = ciphertext.div_ceil(3).saturating_mul(4).saturating_add(1024);
+    encoded <= MAX_SIBLING_ANSWER_BYTES as u64
+}
 
 /// A change of a personal vault made on a server under keys its account had since replaced, which
 /// therefore could not be kept.
@@ -281,6 +298,26 @@ pub trait FederationView: Send + Sync {
             let mut sets = Vec::new();
             for owner in owners {
                 sets.extend(self.siblings(*owner).await?);
+            }
+            Ok(sets)
+        })
+    }
+
+    /// As [`siblings_of`](Self::siblings_of), leaving out sets of these kinds so they spend none
+    /// of the read.
+    fn siblings_of_except<'a>(
+        &'a self,
+        owners: &'a [Owner],
+        exclude_kinds: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<Vec<SiblingSet>, StoreError>> {
+        Box::pin(async move {
+            let mut sets = self.siblings_of(owners).await?;
+            if !exclude_kinds.is_empty() {
+                sets.retain(|set| {
+                    set.siblings
+                        .first()
+                        .is_none_or(|i| !exclude_kinds.contains(i.kind.as_str()))
+                });
             }
             Ok(sets)
         })

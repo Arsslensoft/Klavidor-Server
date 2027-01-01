@@ -15,7 +15,9 @@ pub const MAX_SIBLINGS: usize = 64;
 pub const MAX_SIBLINGS_PER_ORIGIN: usize = 16;
 
 /// The most ciphertext those of one server hold between them; its first is held whatever its size.
-pub const MAX_SIBLING_BYTES_PER_ORIGIN: u64 = 8 * 1024 * 1024;
+/// An honest origin has one or two versions, and a set larger than a sync answer can list is of
+/// no use beside a head.
+pub const MAX_SIBLING_BYTES_PER_ORIGIN: u64 = 2 * 1024 * 1024;
 
 /// Cuts `siblings`, given highest ranked first, to those that are held.
 pub fn bound(siblings: &mut Vec<Item>) {

@@ -22,7 +22,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kemlock_app::agents::{hash_token, is_runner_access_token};
-use kemlock_app::federation_view::{FederationView, NotKept, Resolution, SharedView, SiblingSet};
+use kemlock_app::federation_view::{
+    FederationView, MAX_SIBLING_ANSWER_BYTES, MAX_SIBLING_BYTES, MAX_SIBLING_VERSIONS, NotKept,
+    Resolution, SharedView, SiblingSet,
+};
 use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
@@ -63,14 +66,6 @@ fn expected_revision(headers: &HeaderMap) -> Result<Option<Revision>, Problem> {
         )),
     }
 }
-
-/// The most ciphertext the sibling sets of one answer carry together, and the most versions of one
-/// set: the apps read no set of more, and refuse the whole page that holds one.
-const MAX_SIBLING_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SIBLING_VERSIONS: usize = 64;
-/// The most bytes the items, the cursor and the sibling sets of one answer take together. The apps
-/// read no answer over 8 MiB; the rest is for what wraps them.
-const MAX_SIBLING_ANSWER_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
 
 /// The longest cursor repeated as an ETag. A cursor grows with the spaces and servers it covers,
 /// and a header of many KiB is refused by proxies; the body has the cursor whatever its length.
@@ -666,16 +661,9 @@ where
 {
     let owners = owners_of(&env.spaces, user).await?;
     let mut sets = view
-        .siblings_of(&owners)
+        .siblings_of_except(&owners, exclude_kinds)
         .await
         .map_err(|e| Problem::from(AppError::from(e)))?;
-    if !exclude_kinds.is_empty() {
-        sets.retain(|set| {
-            set.siblings
-                .first()
-                .is_none_or(|i| !exclude_kinds.contains(i.kind.as_str()))
-        });
-    }
     let shared: Vec<ItemId> = sets
         .iter()
         .filter(|set| matches!(set.siblings.first(), Some(i) if matches!(i.owner, Owner::Space(_))))

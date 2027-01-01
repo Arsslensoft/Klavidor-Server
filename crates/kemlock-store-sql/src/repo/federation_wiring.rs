@@ -32,6 +32,7 @@ use crate::tables::{
     account_bundles, auth_requests, device_key_copies, email_changes, emergency_access,
     recovery_kits, refresh_tokens, rotation_previous_keys, rotation_staged_items, space_recovery,
 };
+use kemlock_app::federation_view::sibling_set_fits_an_answer;
 use kemlock_app::manifests::{ManifestRepo, space_manifest_writer};
 use kemlock_app::ports::{DeviceRepo, Event, StoreError, UserRepo};
 use kemlock_app::spaces::SpaceRepo;
@@ -268,14 +269,21 @@ impl SqlStore {
     /// The items among the versions `which` selects whose versions an answer has use for: the
     /// account's own vault's first, then each space's, by item, until the budget is spent. Only
     /// lengths are read, so nothing is loaded that won't be answered with.
-    async fn sibling_sets_to_read(&self, which: Condition) -> Result<Vec<Uuid>, StoreError> {
+    async fn sibling_sets_to_read(
+        &self,
+        which: Condition,
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Uuid>, StoreError> {
         // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
         let size = match self.reader().get_database_backend() {
             DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
             _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
         };
-        let rows: Vec<(i16, Uuid, i64)> = item_siblings::Entity::find()
-            .filter(which)
+        let mut query = item_siblings::Entity::find().filter(which);
+        if !exclude_kinds.is_empty() {
+            query = query.filter(item_siblings::Column::Kind.is_not_in(exclude_kinds.to_vec()));
+        }
+        let rows: Vec<(i16, Uuid, i64)> = query
             .select_only()
             .column(item_siblings::Column::OwnerType)
             .column(item_siblings::Column::ItemId)
@@ -303,6 +311,10 @@ impl SqlStore {
         for (item, count, bytes) in sets {
             // The answer lists no set of more versions than that.
             if count > siblings::MAX_SIBLINGS {
+                continue;
+            }
+            // A set no answer can hold is passed over, and spends none of the budget.
+            if !sibling_set_fits_an_answer(bytes) {
                 continue;
             }
             if !read.is_empty()
@@ -987,6 +999,14 @@ impl FedAdminRepo for SqlStore {
     }
 
     async fn siblings_of_owners(&self, owners: &[Owner]) -> Result<Vec<Item>, StoreError> {
+        self.siblings_of_owners_except(owners, &[]).await
+    }
+
+    async fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Item>, StoreError> {
         if owners.is_empty() {
             return Ok(Vec::new());
         }
@@ -999,12 +1019,16 @@ impl FedAdminRepo for SqlStore {
                     .add(item_siblings::Column::OwnerId.eq(owner_id)),
             );
         }
-        let items = self.sibling_sets_to_read(any.clone()).await?;
+        let items = self.sibling_sets_to_read(any.clone(), exclude_kinds).await?;
         let mut versions = Vec::new();
         for chunk in items.chunks(SIBLING_ITEMS_AT_ONCE) {
-            let rows = item_siblings::Entity::find()
+            let mut query = item_siblings::Entity::find()
                 .filter(any.clone())
-                .filter(item_siblings::Column::ItemId.is_in(chunk.iter().copied()))
+                .filter(item_siblings::Column::ItemId.is_in(chunk.iter().copied()));
+            if !exclude_kinds.is_empty() {
+                query = query.filter(item_siblings::Column::Kind.is_not_in(exclude_kinds.to_vec()));
+            }
+            let rows = query
                 .order_by_asc(item_siblings::Column::ItemId)
                 .order_by_asc(item_siblings::Column::Origin)
                 .order_by_asc(item_siblings::Column::Seq)

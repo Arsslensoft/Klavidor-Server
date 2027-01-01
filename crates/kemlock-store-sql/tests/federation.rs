@@ -1739,3 +1739,71 @@ async fn the_siblings_of_several_owners_come_as_one_set_for_each_item() {
             .is_empty()
     );
 }
+
+/// Leaves one version of `id` beside the head written here, of `bytes` ciphertext.
+async fn conflict_of(here: &SqlStore, owner: Owner, id: ItemId, bytes: usize) {
+    let mut mine = draft(id, owner, None, 1);
+    mine.ciphertext = Some(vec![1; bytes.max(40)]);
+    ItemStore::put(here, mine).await.expect("written here");
+    let elsewhere = memory().await;
+    let mut theirs = draft(id, owner, None, 1);
+    theirs.ciphertext = Some(vec![2; bytes]);
+    ItemStore::put(&elsewhere, theirs)
+        .await
+        .expect("written there");
+    let page = ReplicaStore::export_since(&elsewhere, owner, &VersionVector::new(), 10)
+        .await
+        .expect("export");
+    let entry = &page.entries[0];
+    let record = ChangeRecord::from_item(&entry.item, entry.lineage.clone());
+    ReplicaStore::apply(here, &record, b"signature")
+        .await
+        .expect("applied");
+}
+
+/// Two sets that no sync answer can hold used to spend the read, and every other conflict of
+/// the account was then left out. They are passed over, and spend none of the budget.
+#[tokio::test]
+async fn two_sets_no_answer_can_hold_do_not_hide_the_other_conflicts() {
+    let here = memory().await;
+    let owner = user_owner();
+    let large = 7 * 1024 * 1024;
+    let (first, second, honest) = (ItemId::random(), ItemId::random(), ItemId::random());
+    conflict_of(&here, owner, first, large).await;
+    conflict_of(&here, owner, second, large).await;
+    conflict_of(&here, owner, honest, 40).await;
+
+    let versions = FedAdminRepo::siblings_of_owners(&here, &[owner])
+        .await
+        .expect("read");
+    let sets = SiblingSet::group(versions);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].item, honest);
+}
+
+/// A flood of large versions beside one item does not keep a later honest conflict from being
+/// read, and a kind the client left out spends none of the budget.
+#[tokio::test]
+async fn a_flood_beside_one_item_leaves_room_for_an_honest_edit() {
+    let here = memory().await;
+    let owner = user_owner();
+    let flooded = ItemId::random();
+    let honest = ItemId::random();
+    conflict_of(&here, owner, flooded, 7 * 1024 * 1024).await;
+    conflict_of(&here, owner, honest, 40).await;
+
+    let versions = FedAdminRepo::siblings_of_owners(&here, &[owner])
+        .await
+        .expect("read");
+    let sets = SiblingSet::group(versions);
+    assert!(sets.iter().any(|set| set.item == honest));
+
+    let without_login = FedAdminRepo::siblings_of_owners_except(
+        &here,
+        &[owner],
+        &["login".to_owned()],
+    )
+    .await
+    .expect("read");
+    assert!(without_login.is_empty());
+}

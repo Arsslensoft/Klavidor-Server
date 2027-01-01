@@ -208,6 +208,15 @@ pub trait FedAdminRepo: Send + Sync {
         ready(Ok(Vec::new()))
     }
 
+    /// As [`siblings_of_owners`](Self::siblings_of_owners), leaving out versions of these kinds.
+    fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        _exclude_kinds: &[String],
+    ) -> impl Future<Output = R<Vec<Item>>> + Send {
+        self.siblings_of_owners(owners)
+    }
+
     /// The items of `owner` that have versions held beside their head.
     fn items_with_siblings(&self, _owner: Owner) -> impl Future<Output = R<Vec<ItemId>>> + Send {
         ready(Ok(Vec::new()))

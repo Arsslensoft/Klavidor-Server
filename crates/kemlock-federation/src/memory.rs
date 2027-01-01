@@ -1143,12 +1143,22 @@ impl MemoryStore {
 
 impl crate::extra::FedAdminRepo for MemoryStore {
     async fn siblings_of_owners(&self, owners: &[Owner]) -> Result<Vec<Item>, StoreError> {
+        self.siblings_of_owners_except(owners, &[]).await
+    }
+
+    async fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Item>, StoreError> {
         let mut found: Vec<Item> = self
             .lock()
             .siblings
             .values()
             .flatten()
-            .filter(|i| owners.contains(&i.owner))
+            .filter(|i| {
+                owners.contains(&i.owner) && !exclude_kinds.iter().any(|k| k == i.kind.as_str())
+            })
             .cloned()
             .collect();
         found.sort_by_key(|i| (i.id, i.change.origin, i.change.seq));
