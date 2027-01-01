@@ -8,6 +8,8 @@ use kemlock_app::ports::ItemStore;
 use kemlock_app::quota::StorageUse;
 use kemlock_domain::{ItemId, ItemWrite, Owner, UserId};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use tokio::sync::{Mutex, MutexGuard};
 
 /// What a value sealed again may gain over the one it replaces without being counted as growth.
@@ -19,9 +21,21 @@ static GATES: [Mutex<()>; 64] = [const { Mutex::const_new(()) }; 64];
 
 /// `user`'s turn to check the limits and write; hold it until the write is done.
 pub(crate) async fn gate(user: UserId) -> MutexGuard<'static, ()> {
-    GATES[usize::from(user.0.as_bytes()[15]) % GATES.len()]
-        .lock()
-        .await
+    GATES[stripe(user, GATES.len())].lock().await
+}
+
+/// `user`'s turn to have duplicates listed: one listing of an account runs at a time. Which
+/// accounts share a turn depends on a key of this process, so nobody can choose it.
+pub(crate) async fn listing_turn(user: UserId) -> MutexGuard<'static, ()> {
+    static TURNS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
+    TURNS[stripe(user, TURNS.len())].lock().await
+}
+
+/// Which of `stripes` turns is `user`'s, by a hash keyed for this process: a client picks its
+/// account's id, and must not pick whom it takes turns with.
+fn stripe(user: UserId, stripes: usize) -> usize {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    usize::try_from(KEY.hash_one(user) % stripes as u64).unwrap_or(0)
 }
 
 /// 413 `storage-limit-exceeded`.

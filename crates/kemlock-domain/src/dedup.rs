@@ -9,7 +9,7 @@
 use crate::ids::{ItemId, UserId};
 use crate::owner::Owner;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -192,9 +192,25 @@ pub fn without_dismissed(
     groups: Vec<DuplicateGroup>,
     dismissals: &[Dismissal],
 ) -> Vec<DuplicateGroup> {
+    // A covering answer names every item of the group, so only the answers naming the item of the
+    // group that the fewest name need looking at.
+    let mut naming: HashMap<ItemId, Vec<&Dismissal>> = HashMap::new();
+    for dismissal in dismissals {
+        for item in &dismissal.items {
+            naming.entry(*item).or_default().push(dismissal);
+        }
+    }
     groups
         .into_iter()
-        .filter(|group| !dismissals.iter().any(|d| d.covers(group)))
+        .filter(|group| {
+            let candidates = group
+                .items
+                .iter()
+                .map(|item| naming.get(item).map_or(&[][..], Vec::as_slice))
+                .min_by_key(|answers| answers.len())
+                .unwrap_or_default();
+            !candidates.iter().any(|d| d.covers(group))
+        })
         .collect()
 }
 
@@ -237,6 +253,29 @@ mod tests {
         let mut ids: Vec<ItemId> = (0..n).map(|_| ItemId::random()).collect();
         ids.sort();
         ids
+    }
+
+    #[test]
+    fn a_group_is_hidden_only_by_one_answer_naming_all_of_it() {
+        let items = ids(4);
+        let (a, b, c, d) = (items[0], items[1], items[2], items[3]);
+        let owner = Owner::User(UserId::random());
+        let answer = |named: [ItemId; 2]| {
+            Dismissal::new(owner, named, UserId::random(), OffsetDateTime::UNIX_EPOCH)
+                .expect("two items")
+        };
+        let group = |n: u8, items: &[ItemId]| DuplicateGroup {
+            tag: tag(n),
+            items: items.to_vec(),
+        };
+        let groups = vec![
+            group(1, &[a, b]),
+            group(2, &[a, c]),
+            group(3, &[a, b, c]),
+            group(4, &[c, d]),
+        ];
+        let kept = without_dismissed(groups, &[answer([a, b]), answer([c, d])]);
+        assert_eq!(kept, vec![group(2, &[a, c]), group(3, &[a, b, c])]);
     }
 
     #[test]

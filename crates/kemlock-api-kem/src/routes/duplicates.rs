@@ -492,6 +492,8 @@ where
     Q: SpaceRepo + Clone + 'static,
 {
     let owner = owner_of(query)?;
+    // One at a time for an account: a listing reads and groups everything the owner tagged.
+    let _turn = crate::limits::listing_turn(caller.actor().user).await;
     let report = ListDuplicates {
         tags: env.store.clone(),
         dismissals: env.store.clone(),

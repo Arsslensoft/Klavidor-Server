@@ -273,11 +273,16 @@ impl TagStore for SqlStore {
 
     async fn groups(&self, owner: Owner, version: u32) -> Result<Vec<DuplicateGroup>, StoreError> {
         let rows = valid_rows(self.reader(), owner, version).await?;
-        let pairs = rows
-            .iter()
-            .map(|row| Ok((tag_of(row)?, ItemId(row.item_id))))
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        Ok(group_pairs(pairs))
+        // Grouping a large vault's tags is all computation: off the async workers.
+        tokio::task::spawn_blocking(move || {
+            let pairs = rows
+                .iter()
+                .map(|row| Ok((tag_of(row)?, ItemId(row.item_id))))
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            Ok::<_, StoreError>(group_pairs(pairs))
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("grouping stopped: {e}")))?
     }
 
     async fn waiting(&self, owner: Owner, version: u32) -> Result<u64, StoreError> {
