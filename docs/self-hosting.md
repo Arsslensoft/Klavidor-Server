@@ -405,7 +405,8 @@ an empty body for both, so it only syncs. The endpoint must be `https` on port 4
 refuses any address that is not public (loopback, private, link-local and the like), follows no
 redirect, ignores `HTTPS_PROXY` and `ALL_PROXY`, and gives up on a push after a few seconds, so an
 endpoint can't be used to reach your own network. Slow endpoints are pushed to in a task of their
-own and never delay other pushes. Without a distributor, the app keeps its live connection while it
+own and, once found slow, wait apart from the others, so they don't delay other pushes; sign-in
+requests and agent alerts have room of their own. Without a distributor, the app keeps its live connection while it
 is open and syncs when opened.
 
 | Setting | Default | Meaning |

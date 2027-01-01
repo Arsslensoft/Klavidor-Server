@@ -20,8 +20,9 @@ use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use url::{Host, Url};
 
 /// How many endpoints are pushed to at once, across every send in flight.
@@ -30,6 +31,21 @@ const MAX_IN_FLIGHT: usize = 32;
 /// How many of them one account's sends may be: an account with endpoints that never answer
 /// holds these and waits for itself, and everyone else's pushes go on.
 const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
+
+/// Permits beyond [`MAX_IN_FLIGHT`] that only urgent pushes (a sign-in request, an agent's alert)
+/// take, so that a queue of syncs doesn't hold one back.
+const RESERVED_FOR_URGENT: usize = 8;
+
+/// How many sends to slow endpoints run at once. They queue behind one another, apart from
+/// everyone else's.
+const MAX_IN_FLIGHT_SLOW: usize = 8;
+
+/// A send that takes this long marks its account and its host as slow. A distributor answers in a
+/// fraction of it.
+const SLOW_AFTER: Duration = Duration::from_secs(2);
+
+/// How long an account or a host stays marked.
+const SLOW_FOR: Duration = Duration::from_secs(300);
 
 /// How long a name lookup may take.
 #[cfg(test)]
@@ -194,6 +210,128 @@ impl Subscription {
     }
 }
 
+/// What a mark of slowness is on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SlowKey {
+    Account(UserId),
+    Host(String),
+}
+
+fn slow_keys(account: Option<UserId>, endpoint: &str) -> Vec<SlowKey> {
+    let host = Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    account
+        .map(SlowKey::Account)
+        .into_iter()
+        .chain(host.map(SlowKey::Host))
+        .collect()
+}
+
+/// The permits sends run under. An endpoint is anyone's server and may be as slow as it likes, and
+/// many accounts may point at such ones: sends to those that have lately been slow share a few
+/// permits of their own, and the others stay free.
+#[derive(Debug)]
+struct Lanes {
+    shared: Semaphore,
+    urgent: Semaphore,
+    slow: Semaphore,
+    /// Until when each is marked.
+    marked: Mutex<HashMap<SlowKey, Instant>>,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Lanes {
+            shared: Semaphore::new(MAX_IN_FLIGHT),
+            urgent: Semaphore::new(RESERVED_FOR_URGENT),
+            slow: Semaphore::new(MAX_IN_FLIGHT_SLOW),
+            marked: Mutex::default(),
+        }
+    }
+}
+
+impl Lanes {
+    fn is_slow(&self, keys: &[SlowKey]) -> bool {
+        let marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        keys.iter()
+            .any(|key| marked.get(key).is_some_and(|until| *until > now))
+    }
+
+    fn mark_slow(&self, keys: &[SlowKey]) {
+        let mut marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        marked.retain(|_, until| *until > now);
+        for key in keys {
+            marked.insert(key.clone(), now + SLOW_FOR);
+        }
+    }
+
+    /// Clears the host among `keys`: it may only have had a bad moment. The account stays marked.
+    fn clear_host(&self, keys: &[SlowKey]) {
+        let mut marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in keys.iter().filter(|k| matches!(k, SlowKey::Host(_))) {
+            marked.remove(key);
+        }
+    }
+
+    /// Waits for a permit to send under. `None` only if the permits are closed, which they never
+    /// are.
+    async fn permit(&self, keys: &[SlowKey], urgent: bool) -> Option<SemaphorePermit<'_>> {
+        loop {
+            if self.is_slow(keys) {
+                return self.slow.acquire().await.ok();
+            }
+            let permit = if urgent {
+                tokio::select! {
+                    biased;
+                    permit = self.urgent.acquire() => permit,
+                    permit = self.shared.acquire() => permit,
+                }
+            } else {
+                self.shared.acquire().await
+            };
+            // It may have been found slow while this send waited its turn.
+            if !self.is_slow(keys) {
+                return permit.ok();
+            }
+        }
+    }
+}
+
+/// Times one send and marks it if it was slow, also when the flush's deadline cuts it short.
+struct Timed<'a> {
+    lanes: &'a Lanes,
+    keys: &'a [SlowKey],
+    began: Instant,
+}
+
+impl<'a> Timed<'a> {
+    fn start(lanes: &'a Lanes, keys: &'a [SlowKey]) -> Self {
+        Timed {
+            lanes,
+            keys,
+            began: Instant::now(),
+        }
+    }
+
+    /// The send ended by itself.
+    fn ended(self) {
+        if self.began.elapsed() < SLOW_AFTER {
+            self.lanes.clear_host(self.keys);
+        }
+    }
+}
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        if self.began.elapsed() >= SLOW_AFTER {
+            self.lanes.mark_slow(self.keys);
+        }
+    }
+}
+
 /// Sends pushes to UnifiedPush endpoints. Cheap to clone. Reuses a persistent pooled HTTP/2
 /// client with [`SsrfDnsResolver`] enforcing SSRF IP rules on every outbound connection.
 #[derive(Clone, Debug)]
@@ -205,7 +343,7 @@ pub struct UnifiedPushSender {
     /// Persistent pooled HTTP/2 client configured for the current SSRF policy.
     http: Option<reqwest::Client>,
     /// Limits the sends in flight; clones share it.
-    in_flight: Arc<Semaphore>,
+    lanes: Arc<Lanes>,
     /// The same for each account with a send under way; clones share it.
     accounts: Arc<Mutex<HashMap<UserId, Weak<Semaphore>>>>,
 }
@@ -248,7 +386,7 @@ impl UnifiedPushSender {
             allow_local: false,
             allow_private: false,
             http: Self::build_client(false, false),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            lanes: Arc::default(),
             accounts: Arc::default(),
         }
     }
@@ -284,7 +422,7 @@ impl UnifiedPushSender {
             allow_local: true,
             allow_private: false,
             http: Self::build_client(true, false),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            lanes: Arc::default(),
             accounts: Arc::default(),
         }
     }
@@ -313,8 +451,7 @@ impl UnifiedPushSender {
         phones: Vec<Subscription>,
         nudge: Nudge,
     ) -> SendOutcome {
-        self.send_bounded(Some(self.account_permits(account)), phones, nudge)
-            .await
+        self.send_bounded(Some(account), phones, nudge).await
     }
 
     /// Sends a fast-path Agent Access alert to Android UnifiedPush endpoints (`docs/agent-access.md`
@@ -363,12 +500,15 @@ impl UnifiedPushSender {
             let endpoint = endpoint.clone();
             let permits = permits.clone();
             let ttl = ttl.clone();
+            let keys = slow_keys(Some(account), &endpoint);
             sends.spawn(async move {
                 let _own = permits.acquire().await.ok();
-                let _permit = sender.in_flight.acquire().await.ok();
+                let _permit = sender.lanes.permit(&keys, urgency == "high").await;
+                let timed = Timed::start(&sender.lanes, &keys);
                 let delivery = sender
                     .send_one_empty(&endpoint, urgency, &ttl, retry_transient)
                     .await;
+                timed.ended();
                 (endpoint, delivery)
             });
         }
@@ -465,24 +605,29 @@ impl UnifiedPushSender {
 
     async fn send_bounded(
         &self,
-        account: Option<Arc<Semaphore>>,
+        account: Option<UserId>,
         phones: Vec<Subscription>,
         nudge: Nudge,
     ) -> SendOutcome {
         let mut outcome = SendOutcome::default();
         let mut sends = JoinSet::new();
+        let own = account.map(|account| self.account_permits(account));
+        let urgent = matches!(nudge, Nudge::Approval { .. });
         for phone in phones {
             let sender = self.clone();
-            let account = account.clone();
+            let own = own.clone();
+            let keys = slow_keys(account, &phone.endpoint);
             sends.spawn(async move {
                 // The account's permit first: a send waiting for it holds none of the others.
-                let _own = match &account {
+                let _own = match &own {
                     Some(permits) => permits.acquire().await.ok(),
                     None => None,
                 };
-                // At most `MAX_IN_FLIGHT` sends run at once across every clone of this sender.
-                let _permit = sender.in_flight.acquire().await.ok();
+                // Then one of the permits every clone of this sender shares.
+                let _permit = sender.lanes.permit(&keys, urgent).await;
+                let timed = Timed::start(&sender.lanes, &keys);
                 let delivery = sender.send_one(&phone.endpoint, phone.body(nudge)).await;
+                timed.ended();
                 (phone.endpoint, delivery)
             });
         }
@@ -777,6 +922,10 @@ mod tests {
             .expect("lock")
             .push((method, path.clone(), headers, body.len()));
         match path.as_str() {
+            "/slow" => {
+                tokio::time::sleep(SLOW_AFTER).await;
+                StatusCode::CREATED.into_response()
+            }
             "/gone" => StatusCode::GONE.into_response(),
             "/missing" => StatusCode::NOT_FOUND.into_response(),
             "/broken" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -822,6 +971,73 @@ mod tests {
         assert_eq!(other.accepted, 1);
         assert_eq!(seen.requests.lock().expect("lock").len(), 1);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_slow_account_waits_in_a_lane_of_its_own() {
+        let sender = UnifiedPushSender::allowing_local();
+        let slow = UserId::random();
+        sender.lanes.mark_slow(&[SlowKey::Account(slow)]);
+        let held = sender
+            .lanes
+            .slow
+            .acquire_many(MAX_IN_FLIGHT_SLOW as u32)
+            .await
+            .expect("taken");
+        let (seen, base) = fake().await;
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(200),
+            sender.send_sync_for(slow, &[format!("{base}/mine")]),
+        )
+        .await;
+        assert!(waiting.is_err());
+        let other = sender
+            .send_sync_for(UserId::random(), &[format!("{base}/theirs")])
+            .await;
+        assert_eq!(other.accepted, 1);
+        assert_eq!(seen.requests.lock().expect("lock").len(), 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn an_urgent_push_does_not_queue_behind_syncs() {
+        let sender = UnifiedPushSender::allowing_local();
+        let held = sender
+            .lanes
+            .shared
+            .acquire_many(MAX_IN_FLIGHT as u32)
+            .await
+            .expect("taken");
+        let (_, base) = fake().await;
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(200),
+            sender.send_sync_for(UserId::random(), &[format!("{base}/sync")]),
+        )
+        .await;
+        assert!(waiting.is_err());
+        let alert = sender
+            .send_agent_alert_for(UserId::random(), &[format!("{base}/alert")], 300)
+            .await;
+        assert_eq!(alert.accepted, 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_marks_the_account_and_the_host() {
+        let sender = UnifiedPushSender::allowing_local();
+        let (_, base) = fake().await;
+        let account = UserId::random();
+        let host = SlowKey::Host("127.0.0.1".to_owned());
+        let outcome = sender
+            .send_sync_for(account, &[format!("{base}/slow")])
+            .await;
+        assert_eq!(outcome.accepted, 1);
+        assert!(sender.lanes.is_slow(&[SlowKey::Account(account)]));
+        assert!(sender.lanes.is_slow(std::slice::from_ref(&host)));
+        // A quick answer clears the host, not the account.
+        sender.send_sync(&[format!("{base}/quick")]).await;
+        assert!(!sender.lanes.is_slow(&[host]));
+        assert!(sender.lanes.is_slow(&[SlowKey::Account(account)]));
     }
 
     #[tokio::test]
