@@ -331,6 +331,32 @@ async fn a_method_that_is_on_is_not_begun_again() {
 }
 
 #[tokio::test]
+async fn a_setup_checked_before_the_method_came_on_does_not_replace_it() {
+    let fx = Fx::new();
+    let user = fx.user().await.id;
+    fx.steps()
+        .email_begin(user, "other@example.org")
+        .await
+        .expect("a code is sent");
+    let checked = fx
+        .steps()
+        .email_check(user, "other@example.org", &fx.mailbox.last_code())
+        .await
+        .expect("the right code");
+    // The method is turned on for another address while that one's proof is looked at.
+    fx.enable_email(user).await;
+
+    assert_eq!(
+        fx.steps().email_store(user, checked).await,
+        Err(AppError::Duplicate)
+    );
+    assert_eq!(
+        fx.steps().email_address(user).await,
+        Ok(Some(EMAIL.to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn a_server_without_a_mailer_offers_no_email_codes() {
     let mut fx = Fx::new();
     fx.settings.email_enabled = false;

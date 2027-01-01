@@ -177,20 +177,27 @@ where
         Ok(())
     }
 
-    /// Turns the method on with what [`TwoStep::email_check`] accepted.
+    /// Turns the method on with what [`TwoStep::email_check`] accepted. `Duplicate` when it was
+    /// turned on since: that enrolment stays, with its mailbox.
     pub async fn email_store(&self, user: UserId, checked: EmailChecked) -> Result<(), AppError> {
         let EmailChecked { mut data, now } = checked;
         data.use_up();
+        let row = TwoFactor {
+            user,
+            method: TwoFactorMethod::Email,
+            sealed_secret: sealed_row(&self.seal, PURPOSE_EMAIL, user, &data),
+            enabled: true,
+            created_at: now,
+        };
+        // Read and written under the account's lock.
         self.two_factor
-            .put(&TwoFactor {
-                user,
-                method: TwoFactorMethod::Email,
-                sealed_secret: sealed_row(&self.seal, PURPOSE_EMAIL, user, &data),
-                enabled: true,
-                created_at: now,
+            .update_method(user, TwoFactorMethod::Email, move |held| {
+                if held.is_some_and(|held| held.enabled) {
+                    return Err(AppError::Duplicate);
+                }
+                Ok((TwoFactorWrite::Put(row), ()))
             })
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Takes the method off: the enrolment made at `enrolled`, the one the owner's proof was
