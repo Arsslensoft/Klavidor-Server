@@ -565,9 +565,9 @@ where
                 let Some(target) = state.member(user) else {
                     return Ok(());
                 };
-                if !matches!(target.state, MemberState::Accepted | MemberState::Confirmed)
-                    || !can_confirm_member(actor, target)
-                {
+                // Confirming a confirmed member again (their keys changed, say) brings nobody
+                // in, so no rule for joining is asked of it, as for a chained space.
+                if target.state != MemberState::Accepted || !can_confirm_member(actor, target) {
                     return Ok(());
                 }
                 target.role
