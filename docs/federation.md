@@ -387,8 +387,10 @@ record checks, before it applies it:
    stay with their row and whose record is dated (by its origin's HLC) no later than when they were
    taken out plus 300 seconds, as the receiver's copy of the space says (that date is the origin's own
    word, so such a change is also refused when its number is higher than the newest change held from
-   the origin and it is dated more than 300 seconds before that one); a collection it doesn't
-   know yet is left out for now. A signed record that would become the newest version of an item and
+   the origin and it is dated more than 300 seconds before that one). A change of a member who
+   has left is taken at a replica only from the space's home, or when the home is its origin;
+   the home refuses one whose number is not above what it has already pulled from that origin.
+   A collection it doesn't know yet is left out for now. A signed record that would become the newest version of an item and
    name another collection than the one the receiver has it in also needs its writer to be able to
    edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So
    a move and a later edit made on one replica before it syncs, by two people of whom the second

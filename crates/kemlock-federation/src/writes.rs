@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::extra::MemberStore;
 use crate::ports::ReplicaStore;
 use kemlock_crypto::{item_write, owner::Owner as CryptoOwner};
-use kemlock_domain::Owner;
+use kemlock_domain::{Owner, ServerId};
 
 /// What a server says in its descriptor when it understands a record with a writer signature
 /// (field 15 of a change record, `docs/federation.md`, "Writer signatures") and ranks the head of an
@@ -236,6 +236,51 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     )
 }
 
+/// What a server does with a change of a member who is no longer in the space.
+///
+/// A replica takes such a change only from the space's home, or when the home is its origin:
+/// the home relays all it holds, so a new replica still gets a former member's old entries.
+/// The home refuses one whose number is not above what it has already pulled from that origin:
+/// an honest origin sends its numbers in order.
+pub async fn after_removal<S: ReplicaStore + MemberStore>(
+    store: &S,
+    record: &ChangeRecord,
+    from: ServerId,
+    home: ServerId,
+    me: ServerId,
+) -> Result<Verdict> {
+    let (Owner::Space(_), Some(write)) = (record.owner, &record.write) else {
+        return Ok(Verdict::Accept);
+    };
+    if store
+        .member_ids(record.owner)
+        .await?
+        .contains(&write.writer)
+    {
+        return Ok(Verdict::Accept);
+    }
+    if me != home {
+        if from == home || record.change.origin == home {
+            return Ok(Verdict::Accept);
+        }
+        return Ok(Verdict::Defer(
+            "a change of a removed member that the space's home has not sent",
+        ));
+    }
+    let cursor = store.peer_cursor(record.change.origin, record.owner).await?;
+    if record.change.seq <= cursor.get(record.change.origin) {
+        tracing::warn!(
+            origin = %record.change.origin,
+            seq = record.change.seq,
+            "a change of a removed member whose number the origin's cursor already covers was left out"
+        );
+        return Ok(Verdict::Refuse(
+            "a change of a removed member whose number its origin already sent",
+        ));
+    }
+    Ok(Verdict::Accept)
+}
+
 /// Whether `record`'s date contradicts its origin: a later sequence number than a change this
 /// server holds from it, and an earlier time. An origin's own changes are never so.
 async fn backdated<S: ReplicaStore>(store: &S, record: &ChangeRecord) -> Result<bool> {
@@ -258,6 +303,7 @@ mod tests {
     use super::*;
     use crate::members::MemberAccount;
     use crate::memory::MemoryStore;
+    use crate::ports::ReplicaStore;
     use kemlock_crypto::{bundle::Bundle, kx1, sig1};
     use kemlock_domain::spaces::CollectionId;
     use kemlock_domain::{
@@ -702,6 +748,84 @@ mod tests {
         // A member who is still in the space is not held to it.
         store.set_members(space, vec![writer]);
         assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
+    }
+
+    #[tokio::test]
+    async fn a_reserved_number_of_a_removed_member_is_refused_at_the_home() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let origin = ServerId::random();
+        let mut cursor = kemlock_domain::VersionVector::new();
+        cursor.observe(&kemlock_domain::ChangeId {
+            origin,
+            seq: 4,
+            hlc: Hlc::from_parts(1_800_000_000_000, 0),
+        });
+        store
+            .set_peer_cursor(origin, space, &cursor)
+            .await
+            .expect("cursor");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 3;
+        let home = store.server_id();
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Refuse(_))
+        ));
+        record.change.seq = 5;
+        assert_eq!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Accept)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_takes_a_removed_members_change_from_the_home_and_not_from_the_origin() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let home = ServerId::random();
+        let origin = ServerId::random();
+        let me = store.server_id();
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, me).await,
+            Ok(Verdict::Defer(_))
+        ));
+        assert_eq!(
+            after_removal(&store, &record, home, home, me).await,
+            Ok(Verdict::Accept)
+        );
+        record.change.origin = home;
+        assert_eq!(
+            after_removal(&store, &record, origin, home, me).await,
+            Ok(Verdict::Accept)
+        );
+    }
+
+    #[tokio::test]
+    async fn old_entries_of_a_former_member_reach_a_new_replica_from_the_home() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let home = ServerId::random();
+        let origin = ServerId::random();
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 1;
+        assert_eq!(
+            after_removal(&store, &record, home, home, store.server_id()).await,
+            Ok(Verdict::Accept)
+        );
     }
 
     #[tokio::test]

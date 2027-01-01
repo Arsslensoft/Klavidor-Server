@@ -1283,6 +1283,20 @@ impl<S: FedStore> Replica<S> {
                     continue;
                 }
             }
+            match writes::after_removal(&self.store, &record, from, settings.home, me).await? {
+                writes::Verdict::Accept => {}
+                writes::Verdict::Refuse(why) => {
+                    tracing::warn!(%origin, why, "a change was refused");
+                    counts.refused += 1;
+                    continue;
+                }
+                writes::Verdict::Defer(why) => {
+                    tracing::warn!(%origin, why, "a change was left out for now");
+                    counts.refused += 1;
+                    counts.retry += 1;
+                    continue;
+                }
+            }
             let signature = Signed::decode(envelope)?.signature;
             match self.store.apply_ranked(&record, &signature, rank).await {
                 Ok(ApplyOutcome::Applied) => counts.applied += 1,
