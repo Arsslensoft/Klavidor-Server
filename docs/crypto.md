@@ -3498,6 +3498,10 @@ The server refuses a record unless all of these hold:
   member with edit on the collection (`422`, **not allowed**), whether the key is marked or not: what
   stays under the old version opens no more, and only such a member can write it again. The chain
   alone lets any member entitled to a marked key replace it.
+- A19. A bundle a `create`, `confirm` or `rekey` carries has a `kx1` key that can be sealed to: a
+  trial encapsulation refuses an invalid ML-KEM key and a low-order X25519 half (`422`, **bad
+  bundle**). The server asks the same of a bundle when an account registers, enrols or rotates its
+  keys. The chain's own rules don't, so a chain stored before this verifies as before.
 
 **Items**
 

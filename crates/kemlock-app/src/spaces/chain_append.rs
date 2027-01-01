@@ -24,7 +24,9 @@ use crate::authenticate::Actor;
 use crate::dedup::TagStore;
 use crate::policies::{PoliciesError, check_join};
 use crate::ports::{Clock, EventLog, ItemStore, Notifier, StoreError, TwoFactorRepo, UserRepo};
+use crate::register::can_seal_to;
 use crate::sso::{SsoSettingsRepo, ensure_sso_set_up};
+use kemlock_crypto::bundle::Bundle;
 use kemlock_crypto::space_chain::{
     self as sc, Body, ChainError, KeyRef, Limits, NameTarget, Reason, Record, SignedRecord,
 };
@@ -691,7 +693,8 @@ where
             .collect())
     }
 
-    /// A10: a bundle a record carries is byte for byte the account's registered bundle.
+    /// A10: a bundle a record carries is byte for byte the account's registered bundle, and (A19)
+    /// one a key can be sealed to: an account registered before that was asked may hold another.
     async fn registered(
         &self,
         account: UserId,
@@ -700,7 +703,17 @@ where
     ) -> Result<(), AppendError> {
         let user = self.users.by_id(account).await?;
         match user {
-            Some(u) if u.public_bundle == bundle => Ok(()),
+            Some(u) if u.public_bundle == bundle => {
+                if Bundle::from_bytes(bundle).is_ok_and(|b| can_seal_to(&b)) {
+                    Ok(())
+                } else {
+                    Err(refuse(
+                        seq,
+                        Reason::BadBundle,
+                        "no key can be sealed to the account's encryption key",
+                    ))
+                }
+            }
             _ => Err(refuse(
                 seq,
                 Reason::BadBundle,
