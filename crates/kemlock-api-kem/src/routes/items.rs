@@ -938,7 +938,7 @@ where
         }
         env.api
             .dpop
-            .record_for_account(&pending, format!("user:{user}").as_bytes(), now_unix)
+            .record_for_account(&pending, runner_key.as_bytes(), now_unix)
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(LiveCaller::Runner {
             runner_id,

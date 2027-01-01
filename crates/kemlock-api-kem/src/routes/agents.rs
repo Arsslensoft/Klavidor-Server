@@ -109,6 +109,8 @@ struct AgentLimits {
     result_hour: Limiter,
     /// 1 lease-wake/hour per runner (`POST /kem/v1/agents/runner/lease-wake`).
     lease_wake: Limiter,
+    /// 10 token renewals a minute per runner: an honest one renews about every ten minutes.
+    refresh: Limiter,
     /// Unauthenticated pairing polling/commits per IP: flat 60/min (no exponential backoff on
     /// honest 1-second pairing polls).
     pair_open: Limiter,
@@ -126,6 +128,7 @@ impl Default for AgentLimits {
             cancel_hour: Limiter::new(MAX_REQUESTS_PER_HOUR_PER_RUNNER, 3_600),
             result_hour: Limiter::new(MAX_RESULTS_PER_HOUR_PER_RUNNER, 3_600),
             lease_wake: Limiter::new(1, LEASE_WAKE_WINDOW_SECS),
+            refresh: Limiter::new(10, 60),
             pair_open: Limiter::new(60, 60),
             sas_start: Limiter::new(10, 60),
             sas_live: Limiter::new(SAS_SLOTS_PER_SOURCE, SAS_TTL_SECS),
@@ -560,13 +563,10 @@ where
             env.api.limits.device_proof.refund(&runner_key, now_unix);
             return Err(rate_limited(wait));
         }
+        // A runner's proofs have a share of their own: they take no room from the owner's devices.
         env.api
             .dpop
-            .record_for_account(
-                &pending,
-                format!("user:{}", runner.user).as_bytes(),
-                now_unix,
-            )
+            .record_for_account(&pending, runner_key.as_bytes(), now_unix)
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(RunnerAuthed { runner })
     }
@@ -2026,7 +2026,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{}", slot.user).as_bytes(),
+            format!("runner-pairing:{}", slot.user).as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2094,7 +2094,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{}", slot.user).as_bytes(),
+            format!("runner-pairing:{}", slot.user).as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2348,7 +2348,7 @@ where
         .dpop
         .record_for_account(
             &dpop.pending,
-            format!("user:{user}").as_bytes(),
+            format!("runner-pairing:{user}").as_bytes(),
             env.api.now(),
         )
         .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2626,7 +2626,7 @@ where
             .dpop
             .record_for_account(
                 &dpop.pending,
-                format!("user:{user}").as_bytes(),
+                format!("runner-pairing:{user}").as_bytes(),
                 env.api.now(),
             )
             .map_err(|e| dpop_problem(&env.api, e))?;
@@ -2999,13 +2999,14 @@ where
     }
     require_home_server(view.as_ref(), runner.user).await?;
 
+    let runner_key = format!("runner:{}", runner.runner_id.0);
+    env.limits
+        .refresh
+        .flat(&runner_key, now_unix)
+        .map_err(rate_limited)?;
     env.api
         .dpop
-        .record_for_account(
-            &dpop.pending,
-            format!("user:{}", runner.user).as_bytes(),
-            now_unix,
-        )
+        .record_for_account(&dpop.pending, runner_key.as_bytes(), now_unix)
         .map_err(|e| dpop_problem(&env.api, e))?;
 
     // Only the server the account lives on gets this far, so it is the one that enrols.

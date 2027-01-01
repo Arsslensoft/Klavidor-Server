@@ -1290,6 +1290,28 @@ async fn a_spent_runner_refresh_token_after_its_grace_or_with_another_key_revoke
     }
 }
 
+#[tokio::test]
+async fn one_runner_renews_only_so_often() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-often@example.org").await;
+    let runner = h.eddsa_client();
+    let rc = RunnerCrypto::generate(0x23);
+    let (_, _, mut refresh) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x23).await;
+    for _ in 0..10 {
+        let renewed = refresh_runner(&runner, &refresh, None).await;
+        assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+        refresh = renewed.json()["refreshToken"]
+            .as_str()
+            .expect("refresh")
+            .to_owned();
+    }
+    let over = refresh_runner(&runner, &refresh, None).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 /// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
 async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
     const PATH: &str = "/kem/v1/agents/runner/token/refresh";
