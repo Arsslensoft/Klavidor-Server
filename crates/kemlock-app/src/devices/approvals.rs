@@ -22,8 +22,14 @@ use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-/// The asking device's name as a mail shows it. Whoever asks chose it and knows the request's
-/// words, so a name holding one of them, or letters that only look like plain ones, is left out.
+/// The most words a device name may have in a mail. Apps use short names ("Web vault, a browser
+/// on macOS" is six words); anything longer is a sentence.
+const MAIL_NAME_WORDS: usize = 6;
+
+/// The asking device's name as a mail shows it. Whoever asks chose it, with no account of their
+/// own, and knows the request's words. So a name is left out when it holds one of those words,
+/// letters that only look like plain ones, more words than a device's name has, or something a
+/// mail program could turn into a link.
 fn mail_name(name: &str, phrase: &str) -> String {
     fn letters(text: &str) -> String {
         text.chars()
@@ -40,7 +46,18 @@ fn mail_name(name: &str, phrase: &str) -> String {
         .split(' ')
         .map(letters)
         .any(|word| !word.is_empty() && (shown.contains(&word) || reversed.contains(&word)));
-    if plain && !quotes {
+    let words = name
+        .split(|c: char| c.is_whitespace() || ",_()-".contains(c))
+        .filter(|word| !word.is_empty())
+        .count();
+    // A dot before a letter is how a web address looks ("example.com"), and three dots how an IP
+    // address does.
+    let address = name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'.' && pair[1].is_ascii_alphabetic())
+        || name.matches('.').count() >= 3;
+    if plain && !quotes && !address && words <= MAIL_NAME_WORDS {
         name.to_owned()
     } else {
         "(name not shown)".to_owned()
@@ -557,6 +574,27 @@ mod tests {
             "pilut",
             "Chr\u{43e}me",
             "type: anchor!",
+        ] {
+            assert_eq!(mail_name(name, phrase), "(name not shown)", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_reads_as_a_message_or_an_address_is_left_out_of_a_mail() {
+        let phrase = "tulip anchor t-shirt mint ladle";
+        for name in [
+            "Web vault, a browser on macOS",
+            "Klavidor for browsers, Chrome",
+            "Klavidor on iPhone 15.2.1",
+        ] {
+            assert_eq!(mail_name(name, phrase), name);
+        }
+        for name in [
+            "klavidor-help.com",
+            "See Example.COM",
+            "Go to 203.0.113.9",
+            "Blocked. Confirm your account with us today",
+            "Your-account-is-locked-call-us-today",
         ] {
             assert_eq!(mail_name(name, phrase), "(name not shown)", "{name}");
         }
