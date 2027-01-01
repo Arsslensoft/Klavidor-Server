@@ -76,7 +76,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use time::OffsetDateTime;
 
@@ -479,27 +479,12 @@ pub(super) async fn delete_owner_data(
         .await
         .store()?;
 
-    // The lineage rows of the owner's changes are keyed by (origin, seq).
-    let log = changes::Entity::find()
-        .filter(changes::Column::OwnerType.eq(owner_type))
-        .filter(changes::Column::OwnerId.eq(owner_id))
-        .all(txn)
+    change_meta::Entity::delete_many()
+        .filter(change_meta::Column::OwnerType.eq(owner_type))
+        .filter(change_meta::Column::OwnerId.eq(owner_id))
+        .exec(txn)
         .await
         .store()?;
-    let mut by_origin: HashMap<Uuid, Vec<i64>> = HashMap::new();
-    for change in &log {
-        by_origin.entry(change.origin).or_default().push(change.seq);
-    }
-    for (origin, seqs) in by_origin {
-        for chunk in seqs.chunks(CHUNK) {
-            change_meta::Entity::delete_many()
-                .filter(change_meta::Column::Origin.eq(origin))
-                .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
-                .exec(txn)
-                .await
-                .store()?;
-        }
-    }
 
     let removed = items::Entity::delete_many()
         .filter(items::Column::OwnerType.eq(owner_type))

@@ -343,6 +343,11 @@ pub(crate) mod change_meta {
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "change_meta")]
     pub struct Model {
+        /// The vault whose change this is, as its row of `changes` names it.
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub owner_type: i16,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub owner_id: Uuid,
         #[sea_orm(primary_key, auto_increment = false)]
         pub origin: Uuid,
         #[sea_orm(primary_key, auto_increment = false)]
@@ -444,7 +449,9 @@ pub(crate) mod item_siblings {
         #[sea_orm(primary_key, auto_increment = false)]
         pub seq: i64,
         pub item_id: Uuid,
+        #[sea_orm(primary_key, auto_increment = false)]
         pub owner_type: i16,
+        #[sea_orm(primary_key, auto_increment = false)]
         pub owner_id: Uuid,
         pub kind: String,
         pub format: String,

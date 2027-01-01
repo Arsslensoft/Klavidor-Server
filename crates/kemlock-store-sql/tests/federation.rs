@@ -733,10 +733,10 @@ async fn a_signature_is_kept_once_and_an_item_id_of_another_owner_is_refused() {
     let id = ItemId::random();
     let item = put(&a, draft(id, owner, None, 1)).await;
     let key = ChangeKey::of(&item.change);
-    ReplicaStore::store_signature(&a, key, &[], b"first")
+    ReplicaStore::store_signature(&a, owner, key, &[], b"first")
         .await
         .expect("store");
-    ReplicaStore::store_signature(&a, key, &[], b"second")
+    ReplicaStore::store_signature(&a, owner, key, &[], b"second")
         .await
         .expect("store");
     let page = ReplicaStore::export_since(&a, owner, &VersionVector::new(), 10)
@@ -749,6 +749,41 @@ async fn a_signature_is_kept_once_and_an_item_id_of_another_owner_is_refused() {
     let records = records_of(&a, owner).await;
     let outcome = ReplicaStore::apply(&b, &records[0].0, &records[0].1).await;
     assert!(matches!(outcome, Err(StoreError::Duplicate)));
+}
+
+/// Each vault's log has its own (origin, sequence) numbers: a record that takes the number a
+/// server gives another vault's change does not stop that change from being applied.
+#[tokio::test]
+async fn the_same_origin_and_sequence_number_names_a_change_in_each_vault() {
+    let a = memory().await;
+    let b = memory().await;
+    let (theirs, ours) = (user_owner(), user_owner());
+    put(&a, draft(ItemId::random(), ours, None, 1)).await;
+    put(&a, draft(ItemId::random(), theirs, None, 1)).await;
+    let honest = records_of(&a, ours).await.remove(0);
+    let mut claiming = records_of(&a, theirs).await.remove(0);
+    claiming.0.change = honest.0.change;
+    let honest = (honest.0, b"ours".to_vec());
+    claiming.1 = b"theirs".to_vec();
+
+    let key = honest.0.key();
+    assert_eq!(
+        ReplicaStore::apply(&b, &claiming.0, &claiming.1).await,
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(ReplicaStore::holds_change(&b, ours, key).await, Ok(false));
+    assert_eq!(
+        ReplicaStore::apply(&b, &honest.0, &honest.1).await,
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(ReplicaStore::holds_change(&b, ours, key).await, Ok(true));
+    // Each vault still gets back its own record with its own signature.
+    for (vault, sent) in [(theirs, &claiming), (ours, &honest)] {
+        let held = records_of(&b, vault).await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0.item, sent.0.item);
+        assert_eq!(held[0].1, sent.1);
+    }
 }
 
 /// A peer's record with an HLC time at the top of the range used to raise `last_hlc` to it, and

@@ -499,12 +499,52 @@ fn keys_of(items: &[Item]) -> HashSet<ChangeKey> {
     items.iter().map(|i| ChangeKey::of(&i.change)).collect()
 }
 
+/// The row of `key` in `owner`'s log. Each vault's log has its own (origin, seq) numbers: what
+/// one vault's records claim says nothing of another's.
+fn change_in(owner: Owner, key: ChangeKey) -> Result<Condition, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(Condition::all()
+        .add(changes::Column::OwnerType.eq(owner_type))
+        .add(changes::Column::OwnerId.eq(owner_id))
+        .add(changes::Column::Origin.eq(key.origin.0))
+        .add(changes::Column::Seq.eq(to_i64(key.seq, "sequence number")?)))
+}
+
+/// The lineage and signature of `key` in `owner`'s log.
+fn meta_in(owner: Owner, key: ChangeKey) -> Result<Condition, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(Condition::all()
+        .add(change_meta::Column::OwnerType.eq(owner_type))
+        .add(change_meta::Column::OwnerId.eq(owner_id))
+        .add(change_meta::Column::Origin.eq(key.origin.0))
+        .add(change_meta::Column::Seq.eq(to_i64(key.seq, "sequence number")?)))
+}
+
+fn new_meta(
+    owner: Owner,
+    key: ChangeKey,
+    lineage: &[ChangeKey],
+    signature: Option<Vec<u8>>,
+) -> Result<change_meta::ActiveModel, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(change_meta::ActiveModel {
+        owner_type: Set(owner_type),
+        owner_id: Set(owner_id),
+        origin: Set(key.origin.0),
+        seq: Set(to_i64(key.seq, "sequence number")?),
+        lineage: Set(pack_keys(lineage)),
+        signature: Set(signature),
+    })
+}
+
 /// A change's stored lineage and signature.
 async fn meta_of(
     txn: &DatabaseTransaction,
+    owner: Owner,
     key: ChangeKey,
 ) -> Result<Option<(Vec<ChangeKey>, Option<Vec<u8>>)>, StoreError> {
-    let row = change_meta::Entity::find_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
+    let row = change_meta::Entity::find()
+        .filter(meta_in(owner, key)?)
         .one(txn)
         .await
         .store()?;
@@ -557,20 +597,15 @@ async fn ensure_meta(
     siblings: &HashSet<ChangeKey>,
 ) -> Result<(Vec<ChangeKey>, Option<Vec<u8>>), StoreError> {
     let key = ChangeKey::of(&item.change);
-    if let Some(meta) = meta_of(txn, key).await? {
+    if let Some(meta) = meta_of(txn, item.owner, key).await? {
         return Ok(meta);
     }
     if item.change.origin != server {
         return Ok((Vec::new(), None));
     }
     let lineage = derive_lineage(txn, item, siblings).await?;
-    change_meta::Entity::insert(change_meta::ActiveModel {
-        origin: Set(key.origin.0),
-        seq: Set(to_i64(key.seq, "sequence number")?),
-        lineage: Set(pack_keys(&lineage)),
-        signature: Set(None),
-    })
-    .exec(txn)
+    change_meta::Entity::insert(new_meta(item.owner, key, &lineage, None)?)
+        .exec(txn)
     .await
     .store()?;
     Ok((lineage, None))
@@ -587,7 +622,7 @@ async fn export_meta(
     if write {
         return ensure_meta(txn, server, item, siblings).await.map(Some);
     }
-    if let Some(meta) = meta_of(txn, ChangeKey::of(&item.change)).await? {
+    if let Some(meta) = meta_of(txn, item.owner, ChangeKey::of(&item.change)).await? {
         return Ok(Some(meta));
     }
     Ok((item.change.origin != server).then(|| (Vec::new(), None)))
@@ -738,13 +773,14 @@ async fn export_items_in(
 
 async fn store_signature_in(
     txn: &DatabaseTransaction,
+    owner: Owner,
     key: ChangeKey,
     lineage: &[ChangeKey],
     signature: &[u8],
 ) -> Result<(), StoreError> {
     lock_meta(txn).await?;
-    let seq = to_i64(key.seq, "sequence number")?;
-    let row = change_meta::Entity::find_by_id((key.origin.0, seq))
+    let row = change_meta::Entity::find()
+        .filter(meta_in(owner, key)?)
         .one(txn)
         .await
         .store()?;
@@ -755,23 +791,15 @@ async fn store_signature_in(
                     change_meta::Column::Signature,
                     Expr::value(signature.to_vec()),
                 )
-                .filter(change_meta::Column::Origin.eq(key.origin.0))
-                .filter(change_meta::Column::Seq.eq(seq))
+                .filter(meta_in(owner, key)?)
                 .exec(txn)
                 .await
                 .store()?;
         }
         Some(_) => {}
         None => {
-            change_meta::Entity::insert(change_meta::ActiveModel {
-                origin: Set(key.origin.0),
-                seq: Set(seq),
-                lineage: Set(pack_keys(lineage)),
-                signature: Set(Some(signature.to_vec())),
-            })
-            .exec(txn)
-            .await
-            .store()?;
+            let row = new_meta(owner, key, lineage, Some(signature.to_vec()))?;
+            change_meta::Entity::insert(row).exec(txn).await.store()?;
         }
     }
     Ok(())
@@ -786,9 +814,9 @@ async fn apply_in(
 ) -> Result<ApplyOutcome, StoreError> {
     lock_meta(txn).await?;
     let key = record.key();
-    let seq = to_i64(key.seq, "sequence number")?;
-    // Every change is applied once: one that is in the log, held or since replaced, is done.
-    if changes::Entity::find_by_id((key.origin.0, seq))
+    // Every change is applied once: one that is in the vault's log, held or since replaced, is done.
+    if changes::Entity::find()
+        .filter(change_in(record.owner, key)?)
         .one(txn)
         .await
         .store()?
@@ -898,15 +926,8 @@ async fn apply_in(
         .exec(txn)
         .await
         .store()?;
-    change_meta::Entity::insert(change_meta::ActiveModel {
-        origin: Set(key.origin.0),
-        seq: Set(seq),
-        lineage: Set(pack_keys(&record.lineage)),
-        signature: Set(Some(signature.to_vec())),
-    })
-    .exec(txn)
-    .await
-    .store()?;
+    let meta = new_meta(record.owner, key, &record.lineage, Some(signature.to_vec()))?;
+    change_meta::Entity::insert(meta).exec(txn).await.store()?;
 
     // A later write here must carry an HLC time after the one just received.
     let meta = server_meta::Entity::find_by_id(server_meta::ROW_ID)
@@ -1029,8 +1050,7 @@ async fn resolve_in(
             change_meta::Column::Lineage,
             Expr::value(pack_keys(&combined)),
         )
-        .filter(change_meta::Column::Origin.eq(head_key.origin.0))
-        .filter(change_meta::Column::Seq.eq(to_i64(head_key.seq, "sequence number")?))
+        .filter(meta_in(owner, head_key)?)
         .exec(txn)
         .await
         .store()?;
@@ -1196,12 +1216,13 @@ impl ReplicaStore for SqlStore {
 
     async fn store_signature(
         &self,
+        owner: Owner,
         key: ChangeKey,
         lineage: &[ChangeKey],
         signature: &[u8],
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        let result = store_signature_in(&txn, key, lineage, signature).await;
+        let result = store_signature_in(&txn, owner, key, lineage, signature).await;
         finish(txn, result).await
     }
 
@@ -1216,14 +1237,13 @@ impl ReplicaStore for SqlStore {
         finish(txn, result).await
     }
 
-    async fn holds_change(&self, key: ChangeKey) -> Result<bool, StoreError> {
-        Ok(
-            changes::Entity::find_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
-                .one(self.reader())
-                .await
-                .store()?
-                .is_some(),
-        )
+    async fn holds_change(&self, owner: Owner, key: ChangeKey) -> Result<bool, StoreError> {
+        Ok(changes::Entity::find()
+            .filter(change_in(owner, key)?)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some())
     }
 
     async fn newest_change_of(
@@ -1233,6 +1253,7 @@ impl ReplicaStore for SqlStore {
         changes::Entity::find()
             .filter(changes::Column::Origin.eq(origin.0))
             .order_by_desc(changes::Column::Seq)
+            .order_by_desc(changes::Column::Hlc)
             .one(self.reader())
             .await
             .store()?

@@ -62,7 +62,7 @@ use sea_orm::{
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::Value as Json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -99,6 +99,43 @@ const EXCLUDED: [&str; 7] = [
 /// named a vault. A restore passes over such rows: a visit to each peer learns them again.
 fn of_old_shape(table: &SnapshotTable) -> bool {
     table.name == "learned_keys" && !table.columns.iter().any(|c| c == "owner_type")
+}
+
+/// `change_meta` from before the log was kept for each vault. A restore gives each row the vault
+/// its change is logged under.
+fn without_vault(table: &SnapshotTable) -> bool {
+    table.name == "change_meta" && !table.columns.iter().any(|c| c == "owner_type")
+}
+
+/// The vault each change of the log belongs to, by (origin, seq), which named one change on the
+/// whole server in the snapshots that need this.
+async fn logged_vaults(
+    txn: &sea_orm::DatabaseTransaction,
+) -> Result<HashMap<(Uuid, i64), (i16, Uuid)>, StoreError> {
+    let select = Query::select()
+        .columns([
+            Alias::new("origin"),
+            Alias::new("seq"),
+            Alias::new("owner_type"),
+            Alias::new("owner_id"),
+        ])
+        .from(Alias::new("changes"))
+        .to_owned();
+    let mut vaults = HashMap::new();
+    for row in txn.query_all(&select).await.store()? {
+        let key = (
+            row.try_get("", "origin").store()?,
+            row.try_get("", "seq").store()?,
+        );
+        vaults.insert(
+            key,
+            (
+                row.try_get("", "owner_type").store()?,
+                row.try_get("", "owner_id").store()?,
+            ),
+        );
+    }
+    Ok(vaults)
 }
 
 /// Rows read or inserted at a time.
@@ -409,11 +446,16 @@ async fn plan<C: ConnectionTrait>(db: &C) -> Result<Vec<(TableSpec, Vec<ColumnSp
         )));
     }
     let mut out = Vec::new();
-    for table in registry {
+    for mut table in registry {
         if !live.contains(table.name) {
             continue;
         }
         let have = live_columns(db, table.name).await?;
+        // The copy made before the upgrade that keeps the log for each vault still takes the
+        // lineages, which had no vault yet.
+        if table.name == "change_meta" && !have.contains("owner_type") {
+            table.key.retain(|key| have.contains(*key));
+        }
         // A table of an older schema without its key (`learned_keys` before it named a vault),
         // met by the backup before a migration: its rows fit no restore.
         if table.key.iter().any(|key| !have.contains(*key)) {
@@ -826,7 +868,7 @@ async fn check_counts(
     tables: &[SnapshotTable],
 ) -> Result<(), StoreError> {
     for table in tables {
-        if EXCLUDED.contains(&table.name.as_str()) || of_old_shape(table) {
+        if EXCLUDED.contains(&table.name.as_str()) || of_old_shape(table) || without_vault(table) {
             continue;
         }
         let found = count_rows(txn, &table.name).await?;
@@ -912,7 +954,28 @@ async fn restore_in(
             )));
         }
 
+        // Rows from before the log was kept for each vault get their vault's columns.
+        let owners = if without_vault(table) {
+            Some(logged_vaults(txn).await?)
+        } else {
+            None
+        };
+        let mut into = columns.clone();
+        if owners.is_some() {
+            into.extend([
+                ColumnSpec {
+                    name: "owner_type",
+                    kind: Kind::I16,
+                },
+                ColumnSpec {
+                    name: "owner_id",
+                    kind: Kind::Uuid,
+                },
+            ]);
+        }
         let mut inserted = 0u64;
+        // Rows whose change no log holds: they belong to nothing and are let go.
+        let mut left_out = 0u64;
         let mut batch: Vec<Vec<Value>> = Vec::new();
         for line in lines {
             let line = line.map_err(|e| io_error("can't read a snapshot file", e))?;
@@ -927,19 +990,35 @@ async fn restore_in(
                 .ok_or_else(|| {
                     StoreError::Backend(format!("{}: a row has the wrong width", path.display()))
                 })?;
-            let mut row = Vec::with_capacity(columns.len());
+            let mut row = Vec::with_capacity(into.len());
+            let (mut origin, mut seq) = (None, None);
             for (column, value) in columns.iter().zip(cells) {
                 let cell = json_to_cell(column.kind, column.name, value)?;
+                match (column.name, &cell) {
+                    ("origin", Cell::Uuid(id)) => origin = Some(*id),
+                    ("seq", Cell::I64(n)) => seq = Some(*n),
+                    _ => {}
+                }
                 row.push(cell_value(column.kind, cell));
+            }
+            if let Some(owners) = &owners {
+                let Some((owner_type, owner_id)) = origin
+                    .zip(seq)
+                    .and_then(|key| owners.get(&key).copied())
+                else {
+                    left_out += 1;
+                    continue;
+                };
+                row.push(cell_value(Kind::I16, Cell::I16(owner_type)));
+                row.push(cell_value(Kind::Uuid, Cell::Uuid(owner_id)));
             }
             batch.push(row);
             if batch.len() as u64 >= BATCH {
-                inserted +=
-                    insert_rows(txn, spec.name, &columns, std::mem::take(&mut batch)).await?;
+                inserted += insert_rows(txn, spec.name, &into, std::mem::take(&mut batch)).await?;
             }
         }
-        inserted += insert_rows(txn, spec.name, &columns, batch).await?;
-        if inserted != table.rows {
+        inserted += insert_rows(txn, spec.name, &into, batch).await?;
+        if inserted + left_out != table.rows {
             return Err(StoreError::Backend(format!(
                 "{}: the manifest says {} rows, the file has {inserted}",
                 spec.name, table.rows

@@ -1085,7 +1085,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 let signed = record.sign(&self.identity().signing)?;
                 self.store
-                    .store_signature(record.key(), &record.lineage, &signed.signature)
+                    .store_signature(record.owner, record.key(), &record.lineage, &signed.signature)
                     .await?;
                 signed.signature
             }
@@ -1245,7 +1245,7 @@ impl<S: FedStore> Replica<S> {
             // A change is applied once: one already held costs nothing, so a peer that sends the
             // same records again (a comparison fetches whatever differs) can't use up the quota of
             // the origin it relays, which would keep that origin's new changes out.
-            if self.store.holds_change(record.key()).await? {
+            if self.store.holds_change(record.owner, record.key()).await? {
                 counts.duplicates += 1;
                 continue;
             }
