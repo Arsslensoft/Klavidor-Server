@@ -273,6 +273,15 @@ impl KeyCopyRepo for FakeStore {
     }
 }
 
+/// As the SQL store writes a grant: the box only with a confirmation.
+fn write_grant(stored: &mut EmergencyGrant, grant: &EmergencyGrant) {
+    let held = stored.sealed_key.take();
+    *stored = grant.clone();
+    if grant.state != EmergencyState::Confirmed {
+        stored.sealed_key = held;
+    }
+}
+
 impl EmergencyRepo for FakeStore {
     async fn insert_grant(&self, grant: &EmergencyGrant) -> Result<(), StoreError> {
         let mut g = self.unlock.lock();
@@ -325,7 +334,7 @@ impl EmergencyRepo for FakeStore {
         let mut g = self.unlock.lock();
         match g.grants.get_mut(&grant.id) {
             Some(stored) if stored.state == from => {
-                *stored = grant.clone();
+                write_grant(stored, grant);
                 g.forget_warnings(grant, from);
                 Ok(true)
             }
@@ -347,7 +356,7 @@ impl EmergencyRepo for FakeStore {
                 if stored.state == from
                     && version.is_none_or(|version| stored.updated_at == version) =>
             {
-                *stored = grant.clone();
+                write_grant(stored, grant);
                 g.forget_warnings(grant, from);
                 Ok(true)
             }

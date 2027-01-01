@@ -160,9 +160,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         if grant.grantee_email != me.email {
             return Err(AppError::NotFound);
         }
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.accept(me.id, self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.accept", actor, id).await;
         if let Some(grantor) = self.users.by_id(grant.grantor).await? {
             self.notify(grantor.email, &grant, EmergencyEvent::Accepted)
@@ -235,9 +235,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         if !self.grantor_is_active(grant.grantor).await? {
             return Err(AppError::Forbidden);
         }
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.initiate(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.initiate", actor, id).await;
         self.notices.nudge(grant.grantor);
         if let Some(grantor) = self.users.by_id(grant.grantor).await? {
@@ -278,9 +278,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
     /// takes a fresh proof of the grantor first: a session alone is not enough.
     pub async fn approve(&self, actor: &Actor, id: GrantId) -> Result<EmergencyGrant, AppError> {
         let mut grant = self.owned(actor, id).await?;
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.approve_early(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.approve", actor, id).await;
         self.notify(
             grant.grantee_email.clone(),
@@ -294,9 +294,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
     /// The grantor refuses a running request, or takes back an approval.
     pub async fn reject(&self, actor: &Actor, id: GrantId) -> Result<EmergencyGrant, AppError> {
         let mut grant = self.owned(actor, id).await?;
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.reject(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.reject", actor, id).await;
         self.notify(
             grant.grantee_email.clone(),
@@ -525,8 +525,18 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         Ok(grant)
     }
 
-    async fn save(&self, grant: &EmergencyGrant, from: EmergencyState) -> Result<(), AppError> {
-        if self.grants.save_grant(grant, from).await? {
+    /// Writes a step of the grant as it was read at `read`: refused when anything wrote it since.
+    async fn save(
+        &self,
+        grant: &EmergencyGrant,
+        from: EmergencyState,
+        read: OffsetDateTime,
+    ) -> Result<(), AppError> {
+        if self
+            .grants
+            .save_grant_at(grant, from, Some(read), None)
+            .await?
+        {
             Ok(())
         } else {
             Err(AppError::Invalid("the grant changed; look again and retry"))

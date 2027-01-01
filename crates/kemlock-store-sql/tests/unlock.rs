@@ -346,8 +346,11 @@ async fn emergency(store: &SqlStore) {
     );
     let started = T0 + Duration::days(1);
     grant.initiate(started).expect("confirmed");
+    // Read before a key replacement sealed the box the store holds now: the step writes no box.
+    let mut stale = grant.clone();
+    stale.sealed_key = Some(vec![0x11; 1693]);
     assert!(
-        EmergencyRepo::save_grant(store, &grant, EmergencyState::Confirmed)
+        EmergencyRepo::save_grant(store, &stale, EmergencyState::Confirmed)
             .await
             .expect("save")
     );
