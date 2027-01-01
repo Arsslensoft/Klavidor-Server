@@ -32,8 +32,9 @@ use kemlock_domain::spaces::{CollectionId, MemberState, SpaceRole, apply_space_w
 use kemlock_domain::{
     ItemDraft, ItemFormat, ItemId, ItemLimits, ItemWrite, Owner, SpaceId, UserId,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 
 /// A sealed key a request carries: the box of the commitment of record `seq` for `member`.
@@ -143,6 +144,45 @@ const MEMBER_RECORDS_PER_DAY: u64 = 4_096;
 const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
 
+/// The most grants a space holds. Only the server applies this and [`GRANT_REACH`], and only to a
+/// record that adds to them, so every stored chain still verifies and can still be cut back
+/// (docs/crypto.md, A15).
+const SPACE_GRANTS: usize = 100_000;
+
+/// The most members a space's grants reach, counted once for each grant: a grant to a group reaches
+/// each of its members. It is every collection granted to every member once, and it bounds the work
+/// of reading who may open what, which every record and many routes do.
+const GRANT_REACH: u64 = (Limits::COLLECTIONS * Limits::MEMBERS) as u64;
+
+/// How many appends are applied at once on this server. Each one keeps a copy or two of its space's
+/// state and a core busy, so the rest wait.
+static APPLYING: Semaphore = Semaphore::const_new(4);
+
+/// The accounts with an append running or waiting, and the lock each one's next append waits on.
+static TURNS: LazyLock<Mutex<HashMap<UserId, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Waits until no other append of `account` is running, so that one account can't keep every place
+/// of [`APPLYING`], or a copy of a state for each request it sends at once.
+async fn turn_of(account: UserId) -> OwnedMutexGuard<()> {
+    let turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(turns.entry(account).or_default())
+    };
+    turn.lock_owned().await
+}
+
+/// One record of a request that passed, without the state it led to: a state is large, and only the
+/// one before the request and the last one are needed.
+struct Accepted<'a> {
+    rec: Record,
+    link: [u8; 32],
+    seals: Vec<sc::SealCommit>,
+    names: Vec<sc::NameCommit>,
+    signed: &'a SignedRecord,
+}
+
 /// Appends records to a space's chain.
 #[derive(Debug)]
 pub struct AppendChain<R, U, V, C, I, T, N> {
@@ -231,6 +271,11 @@ where
             ));
         }
         let space_bytes = *space.as_bytes();
+        let _turn = turn_of(actor.user).await;
+        let _slot = APPLYING
+            .acquire()
+            .await
+            .map_err(|e| AppendError::Store(e.to_string()))?;
 
         // The verified state at the stored head: a store keeps it, so this applies only the new
         // records and doesn't replay the chain (which one member could make long).
@@ -238,7 +283,7 @@ where
             Some((head, state)) => (Some(head), state),
             None => (None, Arc::new(sc::State::empty())),
         };
-        let mut state = (*before).clone();
+        let mut state = Arc::clone(&before);
 
         // G3: a space that exists is for its members; an outsider is told nothing of it, not even
         // its head.
@@ -301,7 +346,7 @@ where
             ));
         }
 
-        let mut accepted: Vec<(Record, sc::Applied, &SignedRecord)> = Vec::new();
+        let mut accepted: Vec<Accepted> = Vec::new();
         // The members this request invites: they accept again before a confirm.
         let mut invited_here: BTreeSet<sc::Id> = BTreeSet::new();
         for signed in &request.records {
@@ -351,13 +396,27 @@ where
                 }
                 _ => {}
             }
-            let applied =
-                state
-                    .apply(&space_bytes, signed)
-                    .map_err(|error| AppendError::Refused {
-                        error,
-                        detail: None,
-                    })?;
+            // Applying a record reads the whole state: off the async workers, which every request
+            // of the server shares.
+            let (applied, over) = {
+                let state = Arc::clone(&state);
+                let signed = signed.clone();
+                tokio::task::spawn_blocking(move || {
+                    state.apply(&space_bytes, &signed).map(|applied| {
+                        let over = over_limits(&state, &applied.state);
+                        (applied, over)
+                    })
+                })
+                .await
+                .map_err(|e| AppendError::Store(format!("applying a record: {e}")))?
+                .map_err(|error| AppendError::Refused {
+                    error,
+                    detail: None,
+                })?
+            };
+            if let Some(why) = over {
+                return Err(refuse(at, Reason::Invalid, why));
+            }
             // A12: the invitee consents, by the server's own accept step, before a confirm.
             match &rec.body {
                 Body::Invite { member, .. } => {
@@ -404,19 +463,33 @@ where
                 }
                 _ => {}
             }
-            state = applied.state.clone();
-            accepted.push((rec, applied, signed));
+            let sc::Applied {
+                state: next,
+                link,
+                seals,
+                names,
+            } = applied;
+            state = Arc::new(next);
+            accepted.push(Accepted {
+                rec,
+                link,
+                seals,
+                names,
+                signed,
+            });
         }
 
         if let Some(queued) = answering
-            && !matches_pending(accepted.iter().map(|(rec, _, _)| rec), queued)
+            && !matches_pending(accepted.iter().map(|a| &a.rec), queued)
         {
             return Err(AppendError::Mismatch(
                 "the records aren't exactly the queued change: send one record of its kind for the same account, role or grant",
             ));
         }
 
-        let orphaned = self.left_without_editor(space, &before, &state).await?;
+        let orphaned = self
+            .left_without_editor(space, Arc::clone(&before), Arc::clone(&state))
+            .await?;
         if !orphaned.is_empty() {
             return Err(AppendError::NoEditorLeft(orphaned));
         }
@@ -462,34 +535,30 @@ where
         // chain says, and nothing else sets it on a chained space (M14).
         if accepted
             .iter()
-            .any(|(rec, _, _)| matches!(rec.body, Body::Create { .. } | Body::Policies { .. }))
+            .any(|a| matches!(a.rec.body, Body::Create { .. } | Body::Policies { .. }))
         {
             changes.policies = Some((policies_of(&state.policies), actor.user));
         }
-        let creating = matches!(accepted[0].0.body, Body::Create { .. });
-        let state_after = Arc::new(state.clone());
+        let creating = matches!(accepted[0].rec.body, Body::Create { .. });
         let records: Vec<StoredRecord> = accepted
             .iter()
-            .map(|(rec, applied, signed)| StoredRecord {
-                seq: rec.seq,
-                link: applied.link,
-                epoch: rec.epoch,
+            .map(|a| StoredRecord {
+                seq: a.rec.seq,
+                link: a.link,
+                epoch: a.rec.epoch,
                 by: actor.user,
-                at: rec.at,
-                entry: signed.entry.clone(),
-                signature: signed.signature.clone(),
-                cosignature: signed.cosignature.clone(),
+                at: a.rec.at,
+                entry: a.signed.entry.clone(),
+                signature: a.signed.signature.clone(),
+                cosignature: a.signed.cosignature.clone(),
             })
             .collect();
-        let kinds: Vec<&str> = accepted
-            .iter()
-            .map(|(rec, _, _)| rec.kind().as_str())
-            .collect();
+        let kinds: Vec<&str> = accepted.iter().map(|a| a.rec.kind().as_str()).collect();
         // Replacing the space key moves the dedup key version, as `ReplaceKeys` does: before the
         // records land, so a failure costs a needless re-tag, never tags of two keys under one
         // version.
-        let rotates_space_key = accepted.iter().any(|(rec, _, _)| {
-            matches!(&rec.body, Body::Keys { rotate, .. } if rotate.iter().any(|c| c.key == KeyRef::Space))
+        let rotates_space_key = accepted.iter().any(|a| {
+            matches!(&a.rec.body, Body::Keys { rotate, .. } if rotate.iter().any(|c| c.key == KeyRef::Space))
         });
         if rotates_space_key {
             self.tags
@@ -511,7 +580,7 @@ where
                     held,
                     writes,
                     answers: answering.map(|p| p.id),
-                    state: Some(state_after),
+                    state: Some(state),
                 },
             )
             .await
@@ -557,38 +626,29 @@ where
     async fn left_without_editor(
         &self,
         space: SpaceId,
-        before: &sc::State,
-        after: &sc::State,
+        before: Arc<sc::State>,
+        after: Arc<sc::State>,
     ) -> Result<Vec<CollectionId>, AppendError> {
-        let edited = |state: &sc::State, collection: &sc::Id| {
-            state
-                .access_map(collection)
-                .iter()
-                .any(|(member, rights)| rights.edit && state.confirmed(member).is_some())
-        };
-        let lost: BTreeSet<CollectionId> = before
-            .collections
-            .iter()
-            .filter(|(id, info)| {
-                !info.marked
-                    && after.collections.contains_key(*id)
-                    && !edited(after, id)
-                    && edited(before, id)
-            })
-            .map(|(id, _)| CollectionId(Uuid::from_bytes(*id)))
-            .collect();
+        let lost = tokio::task::spawn_blocking(move || lost_editors(&before, &after))
+            .await
+            .map_err(|e| AppendError::Store(format!("comparing two states: {e}")))?;
         if lost.is_empty() {
             return Ok(Vec::new());
         }
-        let with_items: BTreeSet<CollectionId> = self
+        let with_items = self.with_items(space).await?;
+        Ok(lost.intersection(&with_items).copied().collect())
+    }
+
+    /// The collections of `space` that hold a live item.
+    async fn with_items(&self, space: SpaceId) -> Result<BTreeSet<CollectionId>, AppendError> {
+        Ok(self
             .spaces
             .space_items(space)
             .await?
             .into_iter()
             .filter(|item| !item.deleted)
             .filter_map(|item| item.collection)
-            .collect();
-        Ok(lost.intersection(&with_items).copied().collect())
+            .collect())
     }
 
     /// A10: a bundle a record carries is byte for byte the account's registered bundle.
@@ -614,7 +674,7 @@ where
     fn cover(
         &self,
         space: &[u8; 16],
-        accepted: &[(Record, sc::Applied, &SignedRecord)],
+        accepted: &[Accepted<'_>],
         request: &AppendRequest,
     ) -> Result<(Vec<StoredSeal>, Vec<StoredName>), AppendError> {
         let mut boxes: BTreeMap<(u64, KeyRef, u32, UserId), &Vec<u8>> = BTreeMap::new();
@@ -640,9 +700,10 @@ where
         }
         let mut seals = Vec::new();
         let mut names = Vec::new();
-        for (rec, applied, _) in accepted {
+        for record in accepted {
+            let rec = &record.rec;
             let at = Some(rec.seq);
-            for commit in &applied.seals {
+            for commit in &record.seals {
                 let mut entries = Vec::with_capacity(commit.recipients.len());
                 for (member, bundle_version) in &commit.recipients {
                     let user = user_of(member);
@@ -680,7 +741,7 @@ where
                     ));
                 }
             }
-            for name in &applied.names {
+            for name in &record.names {
                 let sealed = sealed_names
                     .remove(&(rec.seq, name.target))
                     .ok_or_else(|| {
@@ -720,7 +781,7 @@ where
     async fn writes(
         &self,
         space: SpaceId,
-        accepted: &[(Record, sc::Applied, &SignedRecord)],
+        accepted: &[Accepted<'_>],
         request: &AppendRequest,
         state: &sc::State,
         actor: UserId,
@@ -736,8 +797,8 @@ where
             ));
         }
         let mut new_versions: BTreeMap<CollectionId, u32> = BTreeMap::new();
-        for (rec, _, _) in accepted {
-            if let Body::Keys { rotate, .. } = &rec.body {
+        for record in accepted {
+            if let Body::Keys { rotate, .. } = &record.rec.body {
                 for commitment in rotate {
                     if let KeyRef::Collection(id) = commitment.key {
                         new_versions.insert(CollectionId(Uuid::from_bytes(id)), commitment.version);
@@ -821,7 +882,7 @@ where
     async fn held(
         &self,
         space: SpaceId,
-        accepted: &[(Record, sc::Applied, &SignedRecord)],
+        accepted: &[Accepted<'_>],
         request: &AppendRequest,
     ) -> Result<Vec<ItemId>, AppendError> {
         if request.held.is_empty() {
@@ -829,13 +890,13 @@ where
         }
         if !accepted
             .iter()
-            .any(|(rec, _, _)| matches!(rec.body, Body::Keys { .. }))
+            .any(|a| matches!(a.rec.body, Body::Keys { .. }))
         {
             return Err(AppendError::Invalid("only a keys record leaves items held"));
         }
         let rotated: BTreeSet<CollectionId> = accepted
             .iter()
-            .filter_map(|(rec, _, _)| match &rec.body {
+            .filter_map(|a| match &a.rec.body {
                 Body::Keys { rotate, .. } => Some(rotate),
                 _ => None,
             })
@@ -957,6 +1018,55 @@ fn matches_pending<'a>(
         ) => *c == id_of_collection(*collection) && *grantee == sc::Grantee::User(account),
         _ => false,
     }
+}
+
+/// The collections that had a member who may edit them in `before` and have none in `after`, and
+/// whose key wasn't marked already.
+fn lost_editors(before: &sc::State, after: &sc::State) -> BTreeSet<CollectionId> {
+    let edited = |state: &sc::State, collection: &sc::Id| {
+        state
+            .access_map(collection)
+            .iter()
+            .any(|(member, rights)| rights.edit && state.confirmed(member).is_some())
+    };
+    before
+        .collections
+        .iter()
+        .filter(|(id, info)| {
+            !info.marked
+                && after.collections.contains_key(*id)
+                && !edited(after, id)
+                && edited(before, id)
+        })
+        .map(|(id, _)| CollectionId(Uuid::from_bytes(*id)))
+        .collect()
+}
+
+/// How many members the grants of `state` reach, each grant counted on its own.
+fn grant_reach(state: &sc::State) -> u64 {
+    state
+        .grants
+        .keys()
+        .map(|(_, grantee)| match grantee {
+            sc::Grantee::User(_) => 1,
+            sc::Grantee::Group(id) => state
+                .groups
+                .get(id)
+                .map_or(0, |group| u64::try_from(group.members.len()).unwrap_or(u64::MAX)),
+        })
+        .sum()
+}
+
+/// Why the server refuses the record that leads from `before` to `after`, when it adds to a space's
+/// grants past what the server takes ([`SPACE_GRANTS`], [`GRANT_REACH`]).
+fn over_limits(before: &sc::State, after: &sc::State) -> Option<&'static str> {
+    if after.grants.len() > SPACE_GRANTS && after.grants.len() > before.grants.len() {
+        return Some("a space holds at most 100,000 grants");
+    }
+    let reach = grant_reach(after);
+    (reach > GRANT_REACH && reach > grant_reach(before)).then_some(
+        "the space's grants reach too many members: grant fewer collections to large groups",
+    )
 }
 
 /// Whether `requested` more records would pass what one account may sign in an hour or a day. The
@@ -1180,6 +1290,53 @@ mod tests {
             reason(check_home(Some(&GATE), &fresh, &first)),
             Some(Reason::BadEpoch)
         );
+    }
+
+    #[tokio::test]
+    async fn one_account_appends_one_request_at_a_time() {
+        let account = UserId::random();
+        let wait = std::time::Duration::from_millis(20);
+        let first = turn_of(account).await;
+        assert!(
+            tokio::time::timeout(wait, turn_of(account)).await.is_err(),
+            "the second waits for the first"
+        );
+        let other = turn_of(UserId::random()).await;
+        drop(first);
+        drop(turn_of(account).await);
+        drop(other);
+    }
+
+    #[test]
+    fn the_server_refuses_what_grows_a_space_past_its_grants() {
+        let mut few = sc::State::empty();
+        let group = [7u8; 16];
+        few.groups.insert(
+            group,
+            sc::state::GroupInfo {
+                name_hash: [0; 32],
+                name_version: 1,
+                members: (0..10_000u128).map(u128::to_be_bytes).collect(),
+            },
+        );
+        let granted = |collections: u128| {
+            let mut state = few.clone();
+            for c in 0..collections {
+                state.grants.insert(
+                    (c.to_be_bytes(), sc::Grantee::Group(group)),
+                    sc::CollectionPerm::View,
+                );
+            }
+            state
+        };
+        // Every collection granted to every member once is taken; one grant more isn't.
+        let full = granted(1_000);
+        let over = granted(1_001);
+        assert_eq!(over_limits(&few, &full), None);
+        assert!(over_limits(&full, &over).is_some());
+        // A space already past the limit can still be changed without adding to it, and cut back.
+        assert_eq!(over_limits(&over, &over), None);
+        assert_eq!(over_limits(&over, &full), None);
     }
 
     #[test]

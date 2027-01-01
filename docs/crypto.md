@@ -3484,6 +3484,12 @@ The server refuses a record unless all of these hold:
   refused whole (`429` `space-chain-quota`). Owners and Admins are not asked for the hour, because
   they do the bulk work (invites, confirms, seals) and are who removes a member who sends too many.
   The day is asked of everyone, so a stolen Owner or Admin key can't fill a chain either.
+- A15. The records don't add grants past what the server takes: at most 100,000 in a space, and at
+  most 10,000,000 members reached, where each grant to a member counts one and each grant to a group
+  counts the group's members (`422`, **invalid**). It is asked only of a record that adds to either,
+  so a space past them can still be changed and cut back. Only the server applies it.
+- A16. The server applies one request of an account at a time, and a few requests at once; the others
+  wait for their turn.
 
 **Items**
 
