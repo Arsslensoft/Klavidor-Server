@@ -24,6 +24,7 @@ use crate::authenticate::Actor;
 use crate::dedup::TagStore;
 use crate::policies::{PoliciesError, check_join};
 use crate::ports::{Clock, EventLog, ItemStore, Notifier, StoreError, TwoFactorRepo, UserRepo};
+use crate::sso::{SsoSettingsRepo, ensure_sso_set_up};
 use kemlock_crypto::space_chain::{
     self as sc, Body, ChainError, KeyRef, Limits, NameTarget, Reason, Record, SignedRecord,
 };
@@ -89,7 +90,8 @@ pub enum AppendError {
     /// The member has signed as many records lately as one member may (`429`).
     Quota(&'static str),
     /// A `confirm` would bring in a member the space's policies (or those of a space they are in)
-    /// refuse: two-step login, one space per member (`403`).
+    /// refuse: two-step login, one space per member (`403`). Or a record turns "Require SSO" on
+    /// where single sign-on isn't set up (`409` `sso-not-set-up`).
     JoinRefused(PoliciesError),
     /// The records are fine but aren't the queued change they were sent to answer (`422`).
     Mismatch(&'static str),
@@ -202,7 +204,7 @@ pub struct AppendChain<R, U, V, C, I, T, N> {
 impl<R, U, V, C, I, T, N> AppendChain<R, U, V, C, I, T, N>
 where
     R: SpaceRepo + SpaceChainRepo,
-    U: UserRepo + TwoFactorRepo,
+    U: UserRepo + TwoFactorRepo + SsoSettingsRepo,
     V: EventLog,
     C: Clock,
     I: ItemStore,
@@ -485,6 +487,14 @@ where
             return Err(AppendError::Mismatch(
                 "the records aren't exactly the queued change: send one record of its kind for the same account, role or grant",
             ));
+        }
+
+        // Require SSO closes the password to the members, as on the policies route: a record turns
+        // it on only where they can sign in another way.
+        if state.policies.require_sso && !before.policies.require_sso {
+            ensure_sso_set_up(&self.users)
+                .await
+                .map_err(AppendError::JoinRefused)?;
         }
 
         let orphaned = self

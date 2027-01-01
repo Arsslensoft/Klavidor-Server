@@ -1957,6 +1957,34 @@ async fn an_account_past_its_record_quota_is_told_to_wait() {
 }
 
 #[tokio::test]
+async fn a_record_turns_require_sso_on_only_where_sso_is_set_up() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org", 1).await;
+    let (space, _, mut chain, _) = make(&rig, &sam).await;
+    let policies = Policies {
+        require_sso: true,
+        ..Policies::default()
+    };
+    let turn_on = chain.record(&sam.person, Body::Policies { policies });
+
+    let refused = sam.post(&uri(space), request(&[&turn_on])).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.json());
+    assert!(problem_type(&refused).ends_with("sso-not-set-up"));
+    assert_eq!(
+        sam.get(&uri(space)).await.json().as_array().map(Vec::len),
+        Some(1)
+    );
+
+    rig.app.store.set_sso(kemlock_app::sso::SsoSettings::new(
+        "https://idp.test",
+        "kemlock",
+        time::OffsetDateTime::UNIX_EPOCH,
+    ));
+    let reply = sam.post(&uri(space), request(&[&turn_on])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+}
+
+#[tokio::test]
 async fn a_role_record_that_demotes_an_admin_meets_the_join_policies() {
     use kemlock_crypto::space_chain::Body;
     use kemlock_domain::policies::SpacePolicies;
