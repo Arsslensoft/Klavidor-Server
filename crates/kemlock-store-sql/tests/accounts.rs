@@ -607,6 +607,17 @@ async fn two_factor(store: &SqlStore) {
         .await
         .expect("remove");
 
+    // Five ML-DSA-87 security keys seal to about 40 KiB in the one row: every backend holds 48.
+    let large = TwoFactor {
+        sealed_secret: vec![3; 48 * 1024],
+        ..webauthn.clone()
+    };
+    TwoFactorRepo::put(store, &large).await.expect("put");
+    assert_eq!(
+        TwoFactorRepo::list(store, owner.id).await.expect("list"),
+        vec![large]
+    );
+
     // An enrolment needs its account.
     let orphan = TwoFactor {
         user: UserId::random(),

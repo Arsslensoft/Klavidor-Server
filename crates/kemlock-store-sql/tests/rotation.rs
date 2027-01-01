@@ -17,8 +17,10 @@ use kemlock_app::recovery_kit::RecoveryKitRepo;
 use kemlock_app::rotation::{
     Install, InstallRequest, NewRecords, ResetGrant, RotationError, RotationStore, StagedItem,
 };
+use kemlock_app::sealed::account_mark;
 use kemlock_app::sends::SendRepo;
 use kemlock_app::spaces::{RecoveryBox, SpaceChanges, SpaceRecoveryRepo, SpaceRepo};
+use kemlock_app::{AccountMoveRepo, MoveCommit, MoveOutcome};
 use kemlock_domain::DeviceKind;
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::sends::{SendId, SendKind, SendRecord};
@@ -109,6 +111,29 @@ fn staged(id: ItemId, base: u64) -> StagedItem {
         item_key: vec![0x66; 60],
         signature: None,
     }
+}
+
+/// An install read before a move of the sign-in must not write over it: the wrap it brings is
+/// under the old record's export key.
+async fn a_move_that_landed_refuses_the_install(store: &SqlStore) {
+    let sam = account(store).await;
+    let moved = MoveCommit {
+        user: sam.id,
+        account_mark: account_mark(&sam),
+        key_version: sam.key_version,
+        epoch: 1,
+        active_epoch: 1,
+        record: vec![0x61; 1854],
+        wrapped_root_key: vec![0x62; 92],
+        now: T0,
+    };
+    assert_eq!(store.commit_move(&moved).await, Ok(MoveOutcome::Written));
+    let after = UserRepo::by_id(store, sam.id).await.expect("read");
+    assert_eq!(
+        RotationStore::install(store, install_of(&sam, request())).await,
+        Err(RotationError::AccountChanged)
+    );
+    assert_eq!(UserRepo::by_id(store, sam.id).await.expect("read"), after);
 }
 
 async fn rotation(store: &SqlStore) {
@@ -402,6 +427,7 @@ async fn an_approval_that_holds_the_old_root_key_does_not_survive_the_install(st
         approver_stamp: None,
         created_at: T0,
         expires_at: T0 + time::Duration::minutes(15),
+        client_features: None,
     };
     let waiting = AuthRequest {
         id: ApprovalId::random(),
@@ -1183,6 +1209,7 @@ async fn a_new_secret_key_installs_its_records_and_copy(store: &SqlStore) {
         opaque_record: vec![0x44; 192],
         kdf: KdfParams::new_account([6; 16]),
         opaque_epoch: 1,
+        auth_protocol_version: 1,
     };
     let mut install = install_of(
         &sam,
@@ -1217,6 +1244,7 @@ async fn all(store: &SqlStore) {
     a_vault_that_takes_signed_writes_only_installs_no_unsigned_item(store).await;
     rotation(store).await;
     a_stale_account_row_writes_nothing(store).await;
+    a_move_that_landed_refuses_the_install(store).await;
     staging_is_per_attempt_and_can_be_abandoned(store).await;
     wraps_written_through_the_repos_are_all_seen_and_replaced(store).await;
     an_approval_that_holds_the_old_root_key_does_not_survive_the_install(store).await;

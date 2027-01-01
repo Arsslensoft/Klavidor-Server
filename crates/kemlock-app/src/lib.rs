@@ -10,6 +10,7 @@
 //! a struct literal.
 
 pub mod account_keys;
+pub mod account_move;
 pub mod admin;
 pub mod agents;
 pub mod authenticate;
@@ -61,6 +62,9 @@ pub mod sso;
 pub mod sync_delta;
 pub mod two_step;
 
+pub use account_move::{
+    AccountMoveRepo, MoveCommit, MoveOutcome, MoveProof, MoveProved, MoveStarted, MoveValue,
+};
 pub use authenticate::{Actor, Authenticate};
 pub use config::AuthConfig;
 pub use confirm_totp::{CheckedTotp, ConfirmTotp};
@@ -81,6 +85,9 @@ pub use setup_basics::{
     BackupBasics, JoinPolicy, RECORDED_DOMAIN_KEY, ServerBasics, record_domain, save_basics,
     without_env_set,
 };
-pub use sign_in::{OpaqueFinishInput, OpaqueStartInput, OpaqueStarted, SignIn, SignedIn};
+pub use sign_in::{
+    FinishBothInput, Finished, IdentityProof, MAX_OFFERED_EPOCHS, OpaqueFinishInput,
+    OpaqueStartInput, OpaqueStarted, SignIn, SignedIn, StartBothInput, StartedBoth,
+};
 pub use sign_in::{SecondStep, SecondStepInput};
 pub use sync_delta::{SyncDelta, SyncOutcome, SyncPage};

@@ -23,7 +23,7 @@ use kemlock_domain::agents::{
 };
 use kemlock_domain::{AgentRequestId, ApproverId, ControlId, DeviceId, NoticeId, RunnerId, UserId};
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -1146,6 +1146,7 @@ impl AgentRepo for SqlStore {
                 prev_refresh_hash: Set(None),
                 refresh_salt: Set(None),
                 refresh_rotated_at: Set(None),
+                pq_key_hash: Set(None),
             };
             match runners::Entity::insert(runner_model).exec(&txn).await {
                 Ok(_) => Ok(()),
@@ -1560,6 +1561,7 @@ impl AgentRepo for SqlStore {
                 prev_refresh_hash: Set(None),
                 refresh_salt: Set(None),
                 refresh_rotated_at: Set(None),
+                pq_key_hash: Set(None),
             };
             match runners::Entity::insert(runner_model).exec(&txn).await {
                 Ok(_) => Ok(()),
@@ -1693,6 +1695,38 @@ impl AgentRepo for SqlStore {
         }))
     }
 
+    async fn runner_second_key(&self, runner_id: RunnerId) -> Result<Option<[u8; 32]>, StoreError> {
+        runners::Entity::find_by_id(runner_id.0)
+            .one(self.writer())
+            .await
+            .store()?
+            .and_then(|model| model.pq_key_hash)
+            .map(|hash| array32(&hash, "runner second key hash"))
+            .transpose()
+    }
+
+    async fn enrol_runner_second_key(
+        &self,
+        runner_id: RunnerId,
+        jkt: &str,
+        second_key: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let updated = runners::Entity::update_many()
+            .col_expr(runners::Column::PqKeyHash, Expr::value(second_key.to_vec()))
+            .filter(runners::Column::RunnerId.eq(runner_id.0))
+            .filter(runners::Column::DpopJkt.eq(jkt))
+            .filter(runners::Column::Revoked.eq(false))
+            .filter(
+                Condition::any()
+                    .add(runners::Column::PqKeyHash.is_null())
+                    .add(runners::Column::PqKeyHash.eq(second_key.to_vec())),
+            )
+            .exec(self.writer())
+            .await
+            .store()?;
+        Ok(updated.rows_affected == 1)
+    }
+
     async fn rotate_runner_tokens(
         &self,
         runner_id: RunnerId,
@@ -1702,7 +1736,12 @@ impl AgentRepo for SqlStore {
         new_access_expires_at: OffsetDateTime,
         salt: [u8; 32],
         now: OffsetDateTime,
+        second_key: Option<[u8; 32]>,
     ) -> Result<Option<PairedRunner>, StoreError> {
+        let checked = match second_key {
+            Some(hash) => runners::Column::PqKeyHash.eq(hash.to_vec()),
+            None => runners::Column::PqKeyHash.is_null(),
+        };
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
             let updated = runners::Entity::update_many()
@@ -1718,6 +1757,7 @@ impl AgentRepo for SqlStore {
                 .filter(runners::Column::RunnerId.eq(runner_id.0))
                 .filter(runners::Column::Revoked.eq(false))
                 .filter(runners::Column::RefreshTokenHash.eq(old_refresh_hash.to_vec()))
+                .filter(checked)
                 .exec(&txn)
                 .await
                 .store()?;

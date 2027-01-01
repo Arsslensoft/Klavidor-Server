@@ -9,6 +9,7 @@
 use super::auth::method_name;
 use super::guard;
 use super::two_step::require_fresh_proof;
+use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{DeviceDto, FreshProof, TokenResponse, decode};
 use crate::extract::{Authed, Body, Proof};
 use crate::openapi::ProblemDoc;
@@ -83,6 +84,7 @@ pub(crate) fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 
@@ -137,6 +139,9 @@ pub(crate) struct DeviceChallengeResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DeviceVerifyRequest {
     pub(crate) challenge: String,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -193,6 +198,10 @@ pub(crate) struct ApprovalAnswerRequest {
     /// sign-in of the last ten minutes instead. Denying needs none.
     #[serde(default)]
     pub(crate) proof: Option<FreshProof>,
+    /// The second device key's proof, with `approve` only: from a device that holds such a key it
+    /// is required.
+    #[serde(default)]
+    pub(crate) device_proof: Option<DeviceProofDto>,
 }
 
 /// `/auth/device/verify` for an account with a second step on: the approval is used up and no
@@ -272,6 +281,7 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
             events: self.store.clone(),
             two_factor: self.store.clone(),
             config: self.auth_config(),
+            second_key: None,
         }
     }
 
@@ -464,16 +474,21 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
     pub(crate) async fn handle_device_verify(
         State(api): State<Self>,
         proof: Proof,
+        dpop: DpopText,
         body: Body,
     ) -> Result<Response, Problem> {
         let now = api.now();
         guard(&api.limits.sign_in, &ip_key(proof.ip), now)?;
         let request: DeviceVerifyRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         let challenge = decode("challenge", &request.challenge)?;
         if let Some(user) = api.device_sign_in().holder(&challenge).await? {
             api.settled(user).await?;
         }
-        let verified = api.device_sign_in().verify(&challenge, &proof.jkt).await;
+        let mut sign_in = api.device_sign_in();
+        // A refused device proof leaves the approval to be used.
+        sign_in.sessions.second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
+        let verified = sign_in.verify(&challenge, &proof.jkt).await;
         api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, signed_in_ids))
             .await;
         Ok(match verified? {
@@ -511,10 +526,12 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         State(api): State<Self>,
         authed: Authed,
         Path(id): Path<String>,
+        dpop: DpopText,
         body: Body,
     ) -> Result<StatusCode, Problem> {
         let id = approval_id(&id)?;
         let request: ApprovalAnswerRequest = body.json()?;
+        let second = device_proof::decoded(request.device_proof.as_ref())?;
         let fresh = request.proof;
         let answer = match (request.decision.as_str(), request.sealed_key) {
             ("approve", Some(sealed_key)) => Answer::Approve {
@@ -529,11 +546,25 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
             }
             _ => return Err(Problem::bad_request("decision must be approve or deny")),
         };
+        if matches!(answer, Answer::Deny) && second.is_some() {
+            return Err(Problem::bad_request("deny sends no deviceProof"));
+        }
         // Approving hands the vault to another device: a session alone can't.
         if let Answer::Approve { sealed_key } = &answer {
             guard(&api.limits.proof, &ip_key(authed.ip), api.now())?;
             api.answer_approval()
                 .check_approve(&authed.actor, id, sealed_key)
+                .await?;
+            // Before the fresh proof, which works once.
+            api.sessions()
+                .check_approval_proof(
+                    authed.actor.user,
+                    authed.actor.device,
+                    authed.family,
+                    id.0,
+                    sealed_key,
+                    device_proof::shown(second.as_ref(), &dpop),
+                )
                 .await?;
             require_fresh_proof(&api, &authed, fresh.as_ref()).await?;
         }
@@ -775,6 +806,7 @@ fn doc_approvals_list() {}
     responses(
         (status = 204, description = "Answered"),
         (status = 400, description = "Expired, already answered, or a box of the wrong shape", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "`device-proof-required`, `device-proof-invalid` or `device-proof-mismatch` (which ends the session) for the second key of the device approving", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "Approving takes a fresh proof: `proof-required` (none came) or `proof-refused` (a wrong or used one)", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 404, description = "No such request for this account", body = ProblemDoc, content_type = "application/problem+json"),
     )

@@ -16,6 +16,7 @@
 //! this server) is the API's check, made with the federation view before a challenge is sealed.
 
 use super::approvals::same;
+use super::pq_proof::{self, Purpose, Shown};
 use crate::error::AppError;
 use crate::platform::Platform;
 use crate::ports::{
@@ -166,10 +167,21 @@ where
     /// Checks the challenge came back from the same key, re-reads the registration (a device
     /// signed out since has none) and signs the device in.
     pub async fn verify(&self, challenge: &[u8], jkt: &str) -> Result<TokenPair, AppError> {
+        self.verify_proving(challenge, jkt, None).await
+    }
+
+    /// [`verify`](Self::verify), with the device proof the request showed. Required where the
+    /// device holds a second key; a refusal ends no session.
+    pub async fn verify_proving(
+        &self,
+        sealed: &[u8],
+        jkt: &str,
+        shown: Option<Shown<'_>>,
+    ) -> Result<TokenPair, AppError> {
         let now = self.sessions.env.now();
         let plain = self
             .seal
-            .open(PURPOSE_DEVICE_KEY_CHALLENGE, challenge)
+            .open(PURPOSE_DEVICE_KEY_CHALLENGE, sealed)
             .map_err(|_| AppError::Unauthorized)?;
         let challenge = KeyChallenge::decode(&plain).ok_or(AppError::Unauthorized)?;
         if now.unix_timestamp() >= challenge.expires_at || !same(&challenge.jkt, jkt) {
@@ -182,18 +194,40 @@ where
             .await?
             .ok_or(AppError::Unauthorized)?;
         self.account_allows(&user).await?;
-        // Only the time is written, and only while the device still has this key: sessions may
-        // have been ended since it was read, and writing the whole row back would put its key back.
-        if !self
-            .sessions
-            .devices
-            .touch_seen(device.id, jkt, now)
-            .await?
-        {
-            return Err(AppError::Unauthorized);
+        let held = self.sessions.devices.second_key(device.id).await?;
+        let proven = pq_proof::proven(shown, Purpose::DeviceKeySignIn, sealed)?;
+        if let Err(error) = pq_proof::compare(held.as_ref(), proven.as_ref()) {
+            self.sessions
+                .record_refused_proof(&error, user.id, device.id)
+                .await;
+            return Err(error);
+        }
+        // Only the time and the second key are written, and only while the device still has this
+        // key: sessions may have been ended since it was read, and writing the whole row back
+        // would put its key back. A server that doesn't speak for the account keeps no key.
+        match pq_proof::keep(&self.sessions.devices, &device, jkt, proven, now).await {
+            Ok(true) => {}
+            Ok(false) => return Err(AppError::Unauthorized),
+            Err(error) => {
+                self.sessions
+                    .record_refused_proof(&error, user.id, device.id)
+                    .await;
+                return Err(error);
+            }
+        }
+        self.sessions
+            .record_enrolment(held, proven, user.id, device.id)
+            .await?;
+        // This sign-in carries no features, so it says none; the refresh that follows does.
+        if device.client_features.is_some() {
+            self.sessions
+                .devices
+                .set_client_features(device.id, jkt, None)
+                .await?;
         }
         let device = Device {
             last_seen_at: now,
+            client_features: None,
             ..device
         };
         // Device-key sign-in on a replica proves only possession of a copied device key, with no

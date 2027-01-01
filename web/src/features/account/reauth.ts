@@ -2,12 +2,12 @@
 // login whose last message the server checks. Shared by every change that asks the password and by
 // a password given as a fresh proof. No React in here, so it is tested with fakes.
 import type { PasswordProof } from '@/api/eraseAccount';
-import type { Api } from '@/api/client';
 import type { CryptoPort } from '@/crypto-port';
 import {
-  type PasswordKeyCrypto,
   type PasswordLoginOptions,
-  type PreloginApi,
+  type RecheckApi,
+  type RecheckCrypto,
+  type RecordProtocol,
   passwordLogin,
 } from '@/features/auth/signIn';
 import type { SecretKeyStore } from '@/features/secretKey/store';
@@ -15,9 +15,8 @@ import { encodeB64 } from '@/lib/b64url';
 
 /** What proving the password again needs: the server's KDF settings and OPAQUE login, and the worker. */
 export interface ReauthDeps {
-  api: PreloginApi & Pick<Api, 'opaqueStart'>;
-  crypto: PasswordKeyCrypto &
-    Pick<CryptoPort, 'masterKey' | 'opaqueLoginStart' | 'opaqueLoginFinish' | 'release'>;
+  api: RecheckApi;
+  crypto: RecheckCrypto & Pick<CryptoPort, 'release'>;
   /** The Secret Keys this browser holds; the browser's own store by default. */
   secretKeys?: SecretKeyStore;
 }
@@ -48,13 +47,14 @@ export async function proveWithKey(
   password: string,
   secretKey?: string,
   options?: PasswordLoginOptions,
-): Promise<{ proof: PasswordProof; secretKey: string | undefined }> {
+): Promise<{ proof: PasswordProof; secretKey: string | undefined; record: RecordProtocol }> {
   const login = await passwordLogin(deps, email, password, secretKey, options);
   const { keys } = login;
   try {
     return {
       proof: { loginState: login.loginState, finalization: encodeB64(login.finalization) },
       secretKey: login.secretKey,
+      record: login.record,
     };
   } finally {
     if (keys.opaqueKey !== keys.passwordKey) {

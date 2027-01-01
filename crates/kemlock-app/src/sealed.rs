@@ -7,7 +7,7 @@ use crate::ports::{CryptoError, SecretSeal, Zeroizing};
 use crate::sso::SignInMethod;
 use crate::sso::model::{GroupAssignment, SpaceRole};
 use kemlock_crypto::hash;
-use kemlock_domain::{DeviceId, DeviceKind, SpaceId, User, UserId};
+use kemlock_domain::{Device, DeviceId, DeviceKind, SpaceId, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -15,6 +15,13 @@ use uuid::Uuid;
 pub const PURPOSE_LOGIN: &str = "opaque-login";
 /// `SecretSeal` purpose of the `opaque2` PQ-KEM AKE login state.
 pub const PURPOSE_LOGIN_V2: &str = "opaque2-login";
+/// `SecretSeal` purpose of the login state of a sign-in with either protocol: no other finish and
+/// no re-check opens it.
+pub const PURPOSE_SIGN_IN_BOTH: &str = "sign-in-both";
+/// `SecretSeal` purposes of the three values of a move (docs/opaque2-pq-spec.md 4.10).
+pub const PURPOSE_MOVE_GRANT: &str = "account-move-grant";
+pub const PURPOSE_MOVE_TICKET: &str = "account-move-ticket";
+pub const PURPOSE_MOVE: &str = "account-move";
 /// `SecretSeal` purpose of the two-step challenge.
 pub const PURPOSE_CHALLENGE: &str = "two-factor-challenge";
 /// `SecretSeal` purpose of a stored TOTP secret.
@@ -129,6 +136,9 @@ impl Writer {
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
@@ -172,7 +182,7 @@ impl<'a> Reader<'a> {
 
 /// What a login is started against: the account's security stamp and password record. A new
 /// password, or a sign-out of every device, changes it, and so ends the logins in progress.
-pub(crate) fn account_mark(user: &User) -> [u8; 32] {
+pub fn account_mark(user: &User) -> [u8; 32] {
     let mut data = user.security_stamp.as_bytes().to_vec();
     data.extend_from_slice(user.opaque_record.as_deref().unwrap_or_default());
     hash::sha256(&data)
@@ -227,6 +237,98 @@ impl LoginState {
     }
 }
 
+/// The most parts a [`BothState`] holds: one `opaque1` and one for each of 8 offered epochs.
+const MAX_PARTS: usize = 9;
+
+/// One exchange of a [`BothState`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BothPart {
+    pub(crate) protocol: u8,
+    /// The `opaque2` epoch; 0 for `opaque1`, whose changes show in the account mark.
+    pub(crate) epoch: u32,
+    pub(crate) state: Zeroizing<Vec<u8>>,
+}
+
+/// The server's half of a sign-in with either protocol between `start` and `finish`
+/// (docs/opaque2-pq-spec.md 4.5).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BothState {
+    pub(crate) expires_at: i64,
+    pub(crate) credential_id: String,
+    pub(crate) jkt: String,
+    /// [`account_mark`] of the account, [`NO_ACCOUNT_MARK`] with no account or no record.
+    pub(crate) account: [u8; 32],
+    pub(crate) parts: Vec<BothPart>,
+}
+
+impl BothState {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        // The capacity is for every part, so the buffer doesn't move and leave copies behind.
+        let size = 128
+            + self.credential_id.len()
+            + self.jkt.len()
+            + self
+                .parts
+                .iter()
+                .map(|part| 9 + part.state.len())
+                .sum::<usize>();
+        let mut w = Writer(Vec::with_capacity(size));
+        w.u8(1);
+        w.u64(self.expires_at.max(0) as u64);
+        w.lp(self.credential_id.as_bytes());
+        w.lp(self.jkt.as_bytes());
+        w.raw(&self.account);
+        // At most [`MAX_PARTS`].
+        w.u8(self.parts.len() as u8);
+        for part in &self.parts {
+            w.u8(part.protocol);
+            w.u32(part.epoch);
+            w.lp(&part.state);
+        }
+        Zeroizing::new(w.0)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        if r.u8()? != 1 {
+            return None;
+        }
+        let expires_at = i64::try_from(r.u64()?).ok()?;
+        let credential_id = String::from_utf8(r.lp()?.to_vec()).ok()?;
+        let jkt = String::from_utf8(r.lp()?.to_vec()).ok()?;
+        let account = r.take(32)?.try_into().ok()?;
+        let count = usize::from(r.u8()?);
+        if count == 0 || count > MAX_PARTS {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let protocol = r.u8()?;
+            let epoch = r.u32()?;
+            let state = Zeroizing::new(r.lp()?.to_vec());
+            parts.push(BothPart {
+                protocol,
+                epoch,
+                state,
+            });
+        }
+        r.done().then_some(BothState {
+            expires_at,
+            credential_id,
+            jkt,
+            account,
+            parts,
+        })
+    }
+
+    /// The exchange of `protocol`, under `epoch` for `opaque2`.
+    pub(crate) fn part(&self, protocol: u8, epoch: Option<u32>) -> Option<&BothPart> {
+        self.parts
+            .iter()
+            .find(|part| part.protocol == protocol && part.epoch == epoch.unwrap_or(0))
+    }
+}
+
 /// The SSO identity whose sign-in a challenge belongs to. Sealed with the challenge, so the second
 /// step that finishes it records the session under the issuer, subject and `sid` the ID token
 /// had, and defers identity touch and group sync until after 2FA passes.
@@ -268,6 +370,9 @@ pub(crate) struct Challenge {
     pub(crate) device: DeviceId,
     pub(crate) device_name: String,
     pub(crate) device_kind: DeviceKind,
+    /// What the device said it supports, for the registration that follows this step; `None`
+    /// when it didn't say, and for a challenge sealed before it was kept.
+    pub(crate) client_features: Option<Vec<String>>,
     pub(crate) jkt: String,
     /// The account's security stamp when the first step passed; nil for a challenge sealed
     /// before it was kept, which is refused.
@@ -280,6 +385,22 @@ pub(crate) struct Challenge {
     pub(crate) sso: Option<SsoOrigin>,
     /// Set when the first step was another device's approval of this sign-in.
     pub(crate) approval: Option<Approval>,
+    /// Set when the first step was a password sign-in that may earn a move.
+    pub(crate) mover: Option<Mover>,
+}
+
+/// What ties a new password record to the sign-in that earned the move: a key derived from its
+/// session key, and the account's mark at that finish (docs/opaque2-pq-spec.md 4.10).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Mover {
+    pub(crate) move_key: Zeroizing<[u8; 64]>,
+    pub(crate) account: [u8; 32],
+}
+
+impl std::fmt::Debug for Mover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mover").finish_non_exhaustive()
+    }
 }
 
 /// The session that approved a sign-in: the new one is marked with its device and is no fresher.
@@ -287,6 +408,135 @@ pub(crate) struct Challenge {
 pub(crate) struct Approval {
     pub(crate) device: DeviceId,
     pub(crate) signed_in_at: OffsetDateTime,
+}
+
+/// What each sealed value of a move is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MoveBound {
+    /// When the whole move ends, set when the grant is given.
+    pub(crate) expires_at: i64,
+    pub(crate) user: UserId,
+    pub(crate) jkt: String,
+    /// The account's [`account_mark`].
+    pub(crate) account: [u8; 32],
+}
+
+impl MoveBound {
+    fn write(&self, w: &mut Writer) {
+        w.u8(1);
+        w.u64(self.expires_at.max(0) as u64);
+        w.raw(self.user.as_bytes());
+        w.lp(self.jkt.as_bytes());
+        w.raw(&self.account);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        if r.u8()? != 1 {
+            return None;
+        }
+        Some(MoveBound {
+            expires_at: i64::try_from(r.u64()?).ok()?,
+            user: UserId(r.uuid()?),
+            jkt: String::from_utf8(r.lp()?.to_vec()).ok()?,
+            account: r.array()?,
+        })
+    }
+}
+
+/// The grant of a move (`epoch` is `None`) and the ticket that follows it, which names the epoch
+/// the new record is for. `random` makes each one its own, so that each is spent by itself.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MoveKeyed {
+    pub(crate) bound: MoveBound,
+    pub(crate) random: [u8; 16],
+    pub(crate) move_key: Zeroizing<[u8; 64]>,
+    pub(crate) epoch: Option<u32>,
+}
+
+impl std::fmt::Debug for MoveKeyed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveKeyed")
+            .field("bound", &self.bound)
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MoveKeyed {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        // Room for every part, so the buffer doesn't move and leave copies of the key behind.
+        let mut w = Writer(Vec::with_capacity(160 + self.bound.jkt.len()));
+        self.bound.write(&mut w);
+        w.raw(&self.random);
+        w.raw(self.move_key.as_slice());
+        if let Some(epoch) = self.epoch {
+            w.u32(epoch);
+        }
+        Zeroizing::new(w.0)
+    }
+
+    /// `ticket` says which of the two is expected: only a ticket has an epoch.
+    pub(crate) fn decode(bytes: &[u8], ticket: bool) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let bound = MoveBound::read(&mut r)?;
+        let random = r.array()?;
+        let move_key = Zeroizing::new(r.array()?);
+        let epoch = if ticket { Some(r.u32()?) } else { None };
+        r.done().then_some(MoveKeyed {
+            bound,
+            random,
+            move_key,
+            epoch,
+        })
+    }
+}
+
+/// What a move's commit writes, once the trial sign-in against it has finished.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MovePending {
+    pub(crate) bound: MoveBound,
+    pub(crate) epoch: u32,
+    pub(crate) key_version: u32,
+    pub(crate) record: Vec<u8>,
+    pub(crate) wrapped_root_key: Vec<u8>,
+    /// The server's state of the trial sign-in.
+    pub(crate) state: Zeroizing<Vec<u8>>,
+}
+
+impl MovePending {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let size = 128
+            + self.bound.jkt.len()
+            + self.record.len()
+            + self.wrapped_root_key.len()
+            + self.state.len();
+        let mut w = Writer(Vec::with_capacity(size));
+        self.bound.write(&mut w);
+        w.u32(self.epoch);
+        w.u32(self.key_version);
+        w.lp(&self.record);
+        w.lp(&self.wrapped_root_key);
+        w.lp(&self.state);
+        Zeroizing::new(w.0)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let bound = MoveBound::read(&mut r)?;
+        let epoch = r.u32()?;
+        let key_version = r.u32()?;
+        let record = r.lp()?.to_vec();
+        let wrapped_root_key = r.lp()?.to_vec();
+        let state = Zeroizing::new(r.lp()?.to_vec());
+        r.done().then_some(MovePending {
+            bound,
+            epoch,
+            key_version,
+            record,
+            wrapped_root_key,
+            state,
+        })
+    }
 }
 
 fn kind_code(kind: DeviceKind) -> u8 {
@@ -314,8 +564,70 @@ fn kind_from_code(code: u8) -> Option<DeviceKind> {
     })
 }
 
+/// Version 6 of a sealed challenge: the device's features, then a challenge of an older version.
+const CHALLENGE_WITH_FEATURES: u8 = 6;
+/// Version 7: the move key and the account mark, then a challenge of an older version.
+const CHALLENGE_WITH_MOVER: u8 = 7;
+
 impl Challenge {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let rest = self.encode_without_mover();
+        let Some(mover) = &self.mover else {
+            return Zeroizing::new(rest);
+        };
+        // The capacity is for every part, so the buffer doesn't move and leave copies behind.
+        let size = 1 + mover.move_key.len() + mover.account.len() + rest.len();
+        let mut w = Writer(Vec::with_capacity(size));
+        w.u8(CHALLENGE_WITH_MOVER);
+        w.raw(mover.move_key.as_slice());
+        w.raw(&mover.account);
+        w.raw(&rest);
+        Zeroizing::new(w.0)
+    }
+
+    fn encode_without_mover(&self) -> Vec<u8> {
+        let bare = self.encode_bare();
+        let Some(features) = &self.client_features else {
+            return bare;
+        };
+        let mut w = Writer::new();
+        w.u8(CHALLENGE_WITH_FEATURES);
+        w.lp(Device::features_text(features).as_bytes());
+        w.raw(&bare);
+        w.0
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let Some((&CHALLENGE_WITH_MOVER, rest)) = bytes.split_first() else {
+            return Self::decode_without_mover(bytes);
+        };
+        let mut r = Reader(rest);
+        let mover = Mover {
+            move_key: Zeroizing::new(r.array()?),
+            account: r.array()?,
+        };
+        Some(Challenge {
+            mover: Some(mover),
+            ..Self::decode_without_mover(r.0)?
+        })
+    }
+
+    fn decode_without_mover(bytes: &[u8]) -> Option<Self> {
+        match bytes.split_first() {
+            Some((&CHALLENGE_WITH_FEATURES, rest)) => {
+                let mut r = Reader(rest);
+                let text = std::str::from_utf8(r.lp()?).ok()?;
+                let features = Device::features_of_text(text);
+                Some(Challenge {
+                    client_features: Some(features),
+                    ..Self::decode_bare(r.0)?
+                })
+            }
+            _ => Self::decode_bare(bytes),
+        }
+    }
+
+    fn encode_bare(&self) -> Vec<u8> {
         let mut w = Writer::new();
         // Version 3 keeps the account's stamp after the key. Version 2 ends with whether the first step was SSO, and for an SSO sign-in the issuer,
         // subject and `sid` it came from; version 1 (a challenge sealed before that, good for five
@@ -385,7 +697,7 @@ impl Challenge {
         w.0
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode_bare(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
         if !matches!(version, 1..=5) {
@@ -476,11 +788,13 @@ impl Challenge {
             None
         };
         r.done().then_some(Challenge {
+            mover: None,
             expires_at,
             user,
             device,
             device_name,
             device_kind,
+            client_features: None,
             jkt,
             stamp,
             via_sso,
@@ -567,6 +881,37 @@ mod tests {
     }
 
     #[test]
+    fn the_state_of_a_sign_in_with_either_protocol_round_trips() {
+        let state = BothState {
+            expires_at: 1_700_000_000,
+            credential_id: "a@b.co".into(),
+            jkt: "thumbprint".into(),
+            account: [7; 32],
+            parts: vec![
+                BothPart {
+                    protocol: 1,
+                    epoch: 0,
+                    state: Zeroizing::new(vec![1, 2, 3]),
+                },
+                BothPart {
+                    protocol: 2,
+                    epoch: 4,
+                    state: Zeroizing::new(vec![5; 129]),
+                },
+            ],
+        };
+        let mut bytes = state.encode();
+        let read = BothState::decode(&bytes).expect("reads");
+        assert!(read.part(1, None).is_some());
+        assert!(read.part(2, Some(4)).is_some());
+        assert!(read.part(2, Some(5)).is_none());
+        assert!(read.part(2, None).is_none());
+        assert_eq!(read, state);
+        bytes.push(0);
+        assert_eq!(BothState::decode(&bytes), None);
+    }
+
+    #[test]
     fn a_browser_extensions_challenge_keeps_its_kind() {
         for kind in [DeviceKind::KemlockBrowser, DeviceKind::KemlockWeb] {
             let c = Challenge {
@@ -575,11 +920,13 @@ mod tests {
                 device: DeviceId::random(),
                 device_name: "Klavidor for browsers, Chrome".into(),
                 device_kind: kind,
+                client_features: None,
                 jkt: "abc".into(),
                 stamp: Uuid::from_u128(5),
                 via_sso: kind == DeviceKind::KemlockBrowser,
                 sso: None,
                 approval: None,
+                mover: None,
             };
             assert_eq!(Challenge::decode(&c.encode()), Some(c));
         }
@@ -593,11 +940,13 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: false,
             sso: None,
             approval: None,
+            mover: None,
         };
         let bytes = c.encode();
         assert_eq!(Challenge::decode(&bytes), Some(c));
@@ -612,11 +961,13 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
             approval: None,
+            mover: None,
         };
         assert_eq!(Challenge::decode(&c.encode()), Some(c));
         // A challenge sealed before the flag existed has version 1 and no last byte: a password's.
@@ -626,17 +977,20 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
             approval: None,
+            mover: None,
         };
         let mut old = sso.encode();
         old[0] = 1;
         old.pop();
         // Nor did it keep the account's stamp, the 16 bytes before the flag.
-        old.truncate(old.len() - 16);
+        let len = old.len();
+        old.truncate(len - 16);
         let read = Challenge::decode(&old).expect("the old form reads");
         assert!(!read.via_sso);
         assert_eq!(read.jkt, "abc");
@@ -655,6 +1009,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -666,6 +1021,7 @@ mod tests {
                 groups: None,
             }),
             approval: None,
+            mover: None,
         };
         let bytes = with_sid.encode();
         assert_eq!(bytes[0], 3);
@@ -678,6 +1034,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -689,6 +1046,7 @@ mod tests {
                 groups: None,
             }),
             approval: None,
+            mover: None,
         };
         assert_eq!(Challenge::decode(&without_sid.encode()), Some(without_sid));
 
@@ -699,11 +1057,13 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
             sso: None,
             approval: None,
+            mover: None,
         };
         assert_eq!(Challenge::decode(&flag_only.encode()), Some(flag_only));
 
@@ -714,6 +1074,7 @@ mod tests {
             device: DeviceId::random(),
             device_name: "Pixel".into(),
             device_kind: DeviceKind::KemlockAndroid,
+            client_features: None,
             jkt: "abc".into(),
             stamp: Uuid::from_u128(5),
             via_sso: true,
@@ -729,9 +1090,123 @@ mod tests {
                 }]),
             }),
             approval: None,
+            mover: None,
         };
         let encoded = deferred.encode();
         assert_eq!(encoded[0], 5);
         assert_eq!(Challenge::decode(&encoded), Some(deferred));
+    }
+
+    #[test]
+    fn a_challenge_keeps_the_devices_features_and_older_ones_still_read() {
+        let approval = Approval {
+            device: DeviceId::random(),
+            signed_in_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        for (features, approval) in [
+            (Vec::new(), None),
+            (vec!["opaque2".to_owned()], None),
+            (
+                vec!["opaque2".to_owned(), "passkey-mldsa".to_owned()],
+                Some(approval),
+            ),
+        ] {
+            let mut c = Challenge {
+                expires_at: 5,
+                user: UserId::random(),
+                device: DeviceId::random(),
+                device_name: "Pixel".into(),
+                device_kind: DeviceKind::KemlockAndroid,
+                client_features: Some(features),
+                jkt: "abc".into(),
+                stamp: Uuid::from_u128(5),
+                via_sso: false,
+                sso: None,
+                approval,
+                mover: None,
+            };
+            let bytes = c.encode();
+            assert_eq!(bytes[0], CHALLENGE_WITH_FEATURES);
+            assert_eq!(Challenge::decode(&bytes).as_ref(), Some(&c));
+            assert_eq!(Challenge::decode(&bytes[..bytes.len() - 1]), None);
+            // As it was sealed before features were kept.
+            c.client_features = None;
+            let old = c.encode();
+            assert_ne!(old[0], CHALLENGE_WITH_FEATURES);
+            assert_eq!(Challenge::decode(&old), Some(c));
+        }
+    }
+
+    #[test]
+    fn a_challenge_keeps_the_move_key_and_the_account_mark() {
+        let plain = Challenge {
+            expires_at: 5,
+            user: UserId::random(),
+            device: DeviceId::random(),
+            device_name: "Pixel".into(),
+            device_kind: DeviceKind::KemlockAndroid,
+            client_features: Some(vec!["opaque2".to_owned()]),
+            jkt: "abc".into(),
+            stamp: Uuid::from_u128(5),
+            via_sso: false,
+            sso: None,
+            approval: None,
+            mover: None,
+        };
+        let old = plain.encode();
+        let moving = Challenge {
+            mover: Some(Mover {
+                move_key: Zeroizing::new([7; 64]),
+                account: [8; 32],
+            }),
+            ..plain
+        };
+        let bytes = moving.encode();
+        assert_eq!(Challenge::decode(&bytes), Some(moving));
+        assert_eq!(Challenge::decode(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(Challenge::decode(&old).and_then(|c| c.mover), None);
+    }
+
+    #[test]
+    fn the_values_of_a_move_round_trip_and_keep_their_key_out_of_debug() {
+        let bound = MoveBound {
+            expires_at: 9,
+            user: UserId::random(),
+            jkt: "abc".into(),
+            account: [3; 32],
+        };
+        let grant = MoveKeyed {
+            bound: bound.clone(),
+            random: [1; 16],
+            move_key: Zeroizing::new([201; 64]),
+            epoch: None,
+        };
+        let ticket = MoveKeyed {
+            epoch: Some(4),
+            ..grant.clone()
+        };
+        assert_eq!(
+            MoveKeyed::decode(&grant.encode(), false),
+            Some(grant.clone())
+        );
+        assert_eq!(
+            MoveKeyed::decode(&ticket.encode(), true),
+            Some(ticket.clone())
+        );
+        // One is never read as the other.
+        assert_eq!(MoveKeyed::decode(&grant.encode(), true), None);
+        assert_eq!(MoveKeyed::decode(&ticket.encode(), false), None);
+        assert!(!format!("{grant:?}").contains("201"));
+        let pending = MovePending {
+            bound,
+            epoch: 4,
+            key_version: 2,
+            record: vec![5; 10],
+            wrapped_root_key: vec![6; 12],
+            state: Zeroizing::new(vec![7; 14]),
+        };
+        let bytes = pending.encode();
+        assert_eq!(MovePending::decode(&bytes), Some(pending));
+        assert_eq!(MovePending::decode(&bytes[..bytes.len() - 1]), None);
     }
 }

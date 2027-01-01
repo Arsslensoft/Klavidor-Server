@@ -237,6 +237,7 @@ fn account(id: UserId, devices: &[DeviceId]) -> MemberAccount {
                 name: "Pixel".to_owned(),
                 kind: DeviceKind::KemlockAndroid,
                 dpop_jkt: Some("thumbprint".to_owned()),
+                second_key: None,
                 created_at: 1_700_000_050,
             })
             .collect(),

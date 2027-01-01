@@ -123,7 +123,7 @@
   "ph.pgpKeyUrl": "https://example.co/pgp-key.asc",
   "ph.relayUrl": "https://push.example.co",
   "ph.backupFolder": "backups",
-  "ph.ageRecipient": "age1…",
+  "ph.backupKey": "klavidor1-backup-…",
   "ph.clientSecret": "The secret your provider gave you",
   "ph.mailPassword": "The password of that mail account",
   "ph.hibpKey": "Paste your API key",

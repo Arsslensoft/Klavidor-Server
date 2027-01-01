@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import type { SecondKeyWasm } from './dpop';
 import { codeOf, createDispatcher, type Dispatcher } from './protocol';
 import type { WasmFactory } from './wasm';
 
@@ -42,29 +43,56 @@ const b64url = (hex: string) => Buffer.from(hex, 'hex').toString('base64url');
 
 describe.skipIf(!built)('the WebAssembly module', () => {
   let dispatch: Dispatcher;
+  let deviceKey: SecondKeyWasm;
 
   beforeAll(async () => {
-    const module = (await (loaders['./pkg/kemlock_wasm.js'] as () => Promise<unknown>)()) as {
+    const module = (await (loaders['./pkg/kemlock_wasm.js'] as () => Promise<unknown>)()) as SecondKeyWasm & {
       initSync: (input: { module: Uint8Array }) => unknown;
       Vault: new () => import('./wasm').WasmVault;
     };
     const wasm = readFileSync(fileURLToPath(new URL('./pkg/kemlock_wasm_bg.wasm', import.meta.url)));
     module.initSync({ module: wasm });
+    deviceKey = module;
     const factory: WasmFactory = () => new module.Vault();
     dispatch = createDispatcher({
       loadWasm: async () => factory,
-      dpop: { proof: async () => '', reset: async () => undefined },
+      dpop: {
+        proof: async () => '',
+        thumbprint: async () => '',
+        reset: async () => undefined,
+        signed: async () => ({ proof: '', device: { status: 'none' as const } }),
+        forSignIn: async () => undefined,
+        retire: async () => undefined,
+      },
     });
   });
 
+  // Called by the names dpop.ts uses: there a wrong one would pass for a key that can't be used.
+  it('makes, names and signs with the second device key of the vectors', () => {
+    const bytes = (hex: string | undefined) => new Uint8Array(Buffer.from(hex ?? '', 'hex'));
+    for (const vector of vectors('device-proof')) {
+      const seed = () => bytes(vector['mldsa_seed']);
+      const publicKey = deviceKey.deviceKeyPublic(seed());
+      expect(publicKey).toEqual(bytes(vector['public_key']));
+      expect(deviceKey.deviceKeyHash(publicKey)).toEqual(bytes(vector['key_hash']));
+      const signature = deviceKey.deviceProofSign(
+        seed(),
+        Number(vector['purpose']),
+        vector['proof'] ?? '',
+        bytes(vector['subject']),
+      );
+      expect(signature).toHaveLength(4627);
+    }
+  });
+
   it('gives the fingerprint of every bundle vector', async () => {
-    for (const vector of vectors('bundle')) {
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       expect(await dispatch('fingerprint', [b64url(vector.bundle)])).toBe(vector.fingerprint_text);
     }
   });
 
   it('verifies the bundle vectors and nothing altered', async () => {
-    for (const vector of vectors('bundle')) {
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       const bundle = b64url(vector.bundle);
       const signature = b64url(vector.signature);
       expect(await dispatch('verifyBundle', [bundle, signature])).toBe(true);
@@ -72,6 +100,10 @@ describe.skipIf(!built)('the WebAssembly module', () => {
       const badSignature = Buffer.from(vector.signature, 'hex');
       badSignature[3] = (badSignature[3] ?? 0) ^ 1;
       expect(await dispatch('verifyBundle', [bundle, badSignature.toString('base64url')])).toBe(false);
+      // The last 64 bytes are the Ed25519 half, the rest the ML-DSA one: both have to verify.
+      const badClassical = Buffer.from(vector.signature, 'hex');
+      badClassical[badClassical.length - 40] = (badClassical[badClassical.length - 40] ?? 0) ^ 1;
+      expect(await dispatch('verifyBundle', [bundle, badClassical.toString('base64url')])).toBe(false);
 
       const badBundle = Buffer.from(vector.bundle, 'hex');
       badBundle[40] = (badBundle[40] ?? 0) ^ 1;
@@ -139,7 +171,14 @@ describe.skipIf(!built)('the sharing and space operations of the real module', (
     const factory: WasmFactory = () => new module.Vault();
     dispatch = createDispatcher({
       loadWasm: async () => factory,
-      dpop: { proof: async () => '', reset: async () => undefined },
+      dpop: {
+        proof: async () => '',
+        thumbprint: async () => '',
+        reset: async () => undefined,
+        signed: async () => ({ proof: '', device: { status: 'none' as const } }),
+        forSignIn: async () => undefined,
+        retire: async () => undefined,
+      },
     });
   });
 
@@ -183,7 +222,8 @@ describe.skipIf(!built)('the sharing and space operations of the real module', (
 
 describe('the vectors the web vault relies on', () => {
   it('are present and carry the fields the checks read', () => {
-    for (const vector of vectors('bundle')) {
+    expect(vectors('bundle-v2').length).toBeGreaterThan(0);
+    for (const vector of [...vectors('bundle'), ...vectors('bundle-v2')]) {
       expect(vector.fingerprint_text).toMatch(/^(\d{5} ){11}\d{5}$/);
     }
     expect(vectors('argon2id').length).toBeGreaterThan(0);

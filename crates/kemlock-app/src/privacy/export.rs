@@ -163,6 +163,7 @@ impl<U: UserRepo, D: AccountData, L: PrivacyLog, C: Clock> ExportAccount<U, D, L
                 "kind": serde_json::to_value(d.kind).unwrap_or(Value::Null),
                 "createdAt": iso(d.created_at),
                 "lastSeenAt": iso(d.last_seen_at),
+                "clientFeatures": d.client_features,
             })).collect::<Vec<_>>(),
             "twoFactor": two_factor.iter().map(|t| json!({
                 "method": t.method,

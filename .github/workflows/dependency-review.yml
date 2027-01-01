@@ -49,3 +49,6 @@ jobs:
             OFL-1.1,
             Python-2.0,
             Unlicense
+          # The fuzz targets' library: its LLVM part is under NCSA as well, a permissive licence. It is built
+          # only for fuzzing and is in nothing that ships, so NCSA stays off the list above.
+          allow-dependencies-licenses: pkg:cargo/libfuzzer-sys

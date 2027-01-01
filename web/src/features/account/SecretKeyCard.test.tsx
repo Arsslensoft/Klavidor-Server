@@ -6,6 +6,47 @@ import { renderWithIntl } from '@/test/render';
 import { SecretKeyCard, type SecretKeyCardProps } from './SecretKeyCard';
 
 const KEY = fakeSecretKey();
+const NOTICE =
+  "Add a stronger Secret Key. Someone who copied data from your server couldn't guess your password without it.";
+
+describe('the notice to add a stronger Secret Key', () => {
+  const actions = {
+    askProof: vi.fn(async () => true),
+    newKey: vi.fn(async () => KEY),
+    add: vi.fn(async () => true),
+    make: vi.fn(async () => true),
+    look: vi.fn(async () => undefined),
+    useHere: vi.fn(async () => true),
+  } satisfies SecretKeyCardProps['actions'];
+  const card = (state: SecretKeyCardProps['state'], version: number) => (
+    <SecretKeyCard
+      email="ada@example.org"
+      state={state}
+      version={version}
+      secondStep={false}
+      busy={false}
+      actions={actions}
+      replaceKey={vi.fn()}
+    />
+  );
+
+  it('shows for an account with no Secret Key, beside the button that adds one', () => {
+    renderWithIntl(card('add', 0));
+    expect(screen.getByText(NOTICE)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add a Secret Key' })).toBeInTheDocument();
+  });
+
+  it('does not show for the older key, which the web vault cannot read to replace it', () => {
+    renderWithIntl(card('show', 1));
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Replace vault key' })).not.toBeInTheDocument();
+  });
+
+  it('does not show for an account with the stronger key', () => {
+    renderWithIntl(card('show', 2));
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+});
 
 describe('after a Secret Key is added to an account', () => {
   it('offers to replace the vault key too', async () => {

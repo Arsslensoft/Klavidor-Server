@@ -15,6 +15,7 @@ use super::guard;
 use super::new_device::announce;
 use super::profile::record;
 use super::two_step::require_fresh_proof;
+use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{
     DeviceDto, FreshProof, RemovedSignInLinkDto, SignInLinkDto, SignInLinksResponse, TokenResponse,
 };
@@ -39,7 +40,7 @@ use kemlock_app::sso::{
     CallbackInput, FinishInput, GroupSync, OidcProvider, SsoCallback, SsoConfig, SsoError,
     SsoFinish, SsoLogout, SsoOpen, SsoRepos, SsoStart, StartInput,
 };
-use kemlock_app::{Sessions, SignedIn, TokenPair};
+use kemlock_app::{Sessions, SignedIn, TokenPair, b64url};
 use kemlock_domain::DeviceKind;
 use kemlock_domain::{Owner, UserId};
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,9 @@ pub(crate) struct FinishRequest {
     /// The PKCE verifier whose SHA-256 was sent to `start`.
     pub verifier: String,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -223,6 +227,7 @@ fn token_response(tokens: &TokenPair, now: i64) -> TokenResponse {
         user_id: tokens.user.0,
         device_id: tokens.device.0,
         admin: tokens.admin,
+        move_grant: None,
     }
 }
 
@@ -345,6 +350,7 @@ async fn handle_finish<S, P, K, R, O, G>(
     State(api): State<Api<S, P, K>>,
     Extension(runtime): Extension<Arc<SsoRuntime<R, O, G>>>,
     proof: Proof,
+    dpop: DpopText,
     body: Body,
 ) -> Result<Json<FinishResponse>, Problem>
 where
@@ -356,8 +362,15 @@ where
     G: GroupSync + Clone + 'static,
 {
     let request: FinishRequest = body.json()?;
+    let second = device_proof::decoded(request.device_proof.as_ref())?;
     let now = api.now();
     guard(&api.limits.sign_in, &ip_key(proof.ip), now)?;
+    // Before the code is exchanged. One that isn't base64url is not one of ours: it is refused
+    // below, with nothing registered.
+    let second_key = match b64url::decode(&request.code) {
+        Some(code) => device_proof::at_sign_in(second.as_ref(), &dpop, &code)?,
+        None => None,
+    };
     let finished = SsoFinish {
         users: api.store.clone(),
         two_factor: api.store.clone(),
@@ -373,6 +386,7 @@ where
             events: api.store.clone(),
             two_factor: api.store.clone(),
             config: api.auth_config(),
+            second_key,
         },
         config: config(&api),
         steps: api.step_filter(),

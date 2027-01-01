@@ -44,6 +44,7 @@ function peer(patch: Partial<WirePeer> = {}): WirePeer {
     theySendLogs: false,
     signedWrites: true,
     pastBundles: true,
+    deviceProof: true,
     ...patch,
   };
 }

@@ -23,6 +23,9 @@ pub struct DeviceInfo {
     pub id: Option<DeviceId>,
     pub name: String,
     pub kind: DeviceKind,
+    /// What the device says it supports, as [`Device::clean_features`] keeps it; `None` when the
+    /// client didn't say.
+    pub client_features: Option<Vec<String>>,
 }
 
 impl DeviceInfo {
@@ -84,6 +87,9 @@ pub struct Sessions<D, T, K, E, V, F> {
     /// Read to tell whether an admin has the two-step method that admin access needs.
     pub two_factor: F,
     pub config: AuthConfig,
+    /// The second key this request proved, which a registration made now keeps with the device;
+    /// `None` when the request showed no proof ([`pq_proof`](crate::devices::pq_proof)).
+    pub second_key: Option<[u8; 32]>,
 }
 
 impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: TwoFactorRepo>
@@ -139,6 +145,9 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                     kind: info.kind,
                     dpop_jkt: Some(jkt.to_owned()),
                     last_seen_at: now,
+                    // This sign-in's alone: an older app on the same device supports less.
+                    client_features: info.client_features.clone(),
+                    registered_here: true,
                     ..d
                 }
             }
@@ -155,10 +164,24 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                     dpop_jkt: Some(jkt.to_owned()),
                     created_at: now,
                     last_seen_at: now,
+                    client_features: info.client_features.clone(),
+                    registered_here: true,
                 }
             }
         };
-        self.devices.register(&device).await?;
+        // A sign-in that proves the key the device already holds enrols nothing.
+        let enrols = match self.second_key {
+            Some(proved) => self.devices.second_key(id).await? != Some(proved),
+            None => false,
+        };
+        // The same write keeps the second key this sign-in proved, or none.
+        self.devices
+            .register_with_second_key(&device, self.second_key)
+            .await?;
+        if enrols {
+            self.record(crate::devices::pq_proof::EVENT_ENROLLED, user, Some(id))
+                .await;
+        }
         // However this device was signed in before, this sign-in is a new one: it is an SSO session
         // only when [`Sessions::start_sso_session`] says so after. Nor is it an approved one until
         // [`Sessions::issue_approved`] marks it.
@@ -411,11 +434,23 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
     /// Writes an event; a failure is logged, never raised, because what the event describes has
     /// already happened.
     pub async fn record(&self, action: &'static str, user: UserId, device: Option<DeviceId>) {
+        self.record_about(action, user, device, None).await;
+    }
+
+    /// [`record`](Self::record), naming what the event is about where that is no device: an agent
+    /// runner.
+    pub async fn record_about(
+        &self,
+        action: &'static str,
+        user: UserId,
+        device: Option<DeviceId>,
+        target: Option<String>,
+    ) {
         let event = Event {
             actor: Some(user),
             device,
             action,
-            target: None,
+            target,
             at: self.env.now(),
         };
         if let Err(e) = self.events.record(event).await {

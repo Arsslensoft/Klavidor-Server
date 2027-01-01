@@ -46,6 +46,7 @@ Decisions table.
 | `sig1` | Signing keys: key bundles, manifests, member records | ML-DSA-65 + Ed25519, both must verify |
 | `aead1` | Every symmetric seal | AES-256-GCM |
 | `opaque1` | Password sign-in | OPAQUE-3DH, RFC 9807, configuration below |
+| `opaque2` | Password sign-in, off unless an admin turns it on | Three `kx1` encapsulations around the same ristretto255 OPRF ([opaque2-pq-spec.md](./opaque2-pq-spec.md)) |
 
 ### Crypto library
 
@@ -121,7 +122,9 @@ password.
   (`400`, slug `secret-key-required`). An older account keeps what it has, and may add one with
   `PUT /kem/v1/account/password` and `secretKeyVersion: 2`. Changes of password and of address
   keep the key the account has.
-- `authProtocolVersion` stays `1`: sign-in is `opaque1`, over the authentication secret below.
+- The authentication secret below is the password input of either sign-in protocol. New accounts have
+  `authProtocolVersion: 1` (`opaque1`) until the server offers `2` (`opaque2`); a Secret Key and its
+  version don't depend on it.
 - `secretKeyVersion: 1` names an older 16-byte key (`sk1`, `KL1-…`). Nothing new makes one; a
   client that holds one still signs in with it.
 
@@ -168,7 +171,9 @@ master key is the OPAQUE password and the wrap is the one above). It ignores
 made from the password alone for that account again: otherwise a server could ask for one and test
 guesses of the password against it. Prelogin answers every address alike (`secretKeyVersion: 0`,
 `authProtocolVersion: 1`, the active epoch); only a signed-in session is told the account's version
-(`GET /kem/v1/account/profile`).
+(`GET /kem/v1/account/profile`). Which protocol a client signs in with doesn't come from prelogin
+either: it asks for both at once, and a device that has used `opaque2` for the account no longer asks
+for `opaque1` ("Signing in with either protocol", below).
 
 #### The copy for the person's other devices
 
@@ -250,7 +255,11 @@ key. No item format changes.
 The routes need a session (`DPoP` and an access token); the one marked "no session" is opened from
 the mail client. Every change that writes also needs the password again, as erasing the account does:
 `loginState` and `finalization` are the last two messages of a fresh OPAQUE login
-(`POST /kem/v1/auth/opaque/start` first, with the same device key). A login state works once, a
+(`POST /kem/v1/auth/opaque/start` first, with the same device key; for an account on protocol 2,
+`POST /kem/v2/auth/login/start`, with the protocol and epoch of a profile fetched just before). The new
+record keeps the account's protocol: these changes never move an account to `opaque2`, and for one that
+is on it the record goes only to a server key the device has proof of
+([opaque2-pq-spec.md](./opaque2-pq-spec.md), 4.9). A login state works once, a
 wrong password counts against the account like a wrong sign-in. With a second step on, a fresh
 proof of it is asked beside the password, exactly as erasing the account asks it: `proof` is the code mailed by
 `POST /kem/v1/account/two-factor/proof`, a current code of the authenticator app, the recovery code,
@@ -418,6 +427,34 @@ vault is to be opened or a copy made (`prf=0` for second steps and proofs).
 `prf-wrap.json` pins version 1's salt, wrap key, aad and wrapped key; `private-keys.json` does the
 same for the sealed private keys above.
 
+### ML-DSA passkeys on the server
+
+A passkey or security key may sign with ML-DSA (FIPS 204): COSE algorithms −48 (ML-DSA-44), −49
+(ML-DSA-65) and −50 (ML-DSA-87), as RFC 9964 writes them. `webauthn-rs-core` can't read these keys,
+so the server checks their answers itself and leaves every other algorithm to the library
+(`crates/kemlock-identity/src/webauthn_mldsa.rs`, which maps each verification step of WebAuthn
+Level 3 to the line that does it).
+
+- The public key is the COSE key `{1: 7, 3: alg, -1: public key}` and nothing else: 1312, 1952 or
+  2592 bytes.
+- The signature is pure ML-DSA with an empty context over `authData ‖ SHA-256(clientDataJSON)`,
+  raw: 2420, 3309 or 4627 bytes.
+- Attestation is `none` with an empty statement, or `packed` self attestation by the new key.
+- A credential id is at most 1023 bytes. `appid` is never accepted.
+
+The stored credential is JSON that says `"kind": "mldsa"`, with `version` 1, `cred_id` and
+`public_key` in base64url, `alg`, `counter`, `backup_eligible`, `backup_state`, `user_verified` and
+`uv_required`. A credential without `kind` is the library's, as before.
+
+A registration that offers ML-DSA, and a sign-in that lists an ML-DSA credential, keep a state with
+the same tag, which holds the library's state beside what this check needs. Every other state is the
+library's own, a discoverable sign-in's too, so a server without this code can finish it. An ML-DSA
+passkey's answer to a discoverable sign-in is checked against the challenge in that state.
+
+**This release reads ML-DSA credentials and offers none.** Registration offers them once
+`OFFER_ML_DSA` in `crates/kemlock-identity/src/webauthn.rs` is on, in a later release, so that the
+release before the first offer can still sign every passkey in.
+
 ### The Recovery Kit
 
 The Recovery Kit opens the vault without the master password: a random 32-byte **kit key** is split
@@ -499,6 +536,15 @@ WebCrypto's, with `0x04` as the platform byte, so the
 web vault never opens the extension's copy and the extension never opens the web vault's. Its
 wrapping key is a non-extractable key kept in the extension's IndexedDB, which pages and content
 scripts can't read.
+
+An iPhone's `trust3.` copy is the root key sealed under a random `K_td`, followed by
+`u8(3) ‖ u8(slot) ‖ ECIES(inner) (113) ‖ nonce (12) ‖ AES-256-GCM(k, K_td) (48)`, with associated
+data `u8(3) ‖ u8(slot) ‖ tag`. `k = HKDF-SHA-256(inner ‖ local, empty salt,
+"kemlock/v1/trust3" ‖ tag)`. `inner` is random per copy; `local` is a 32-byte secret in a Keychain
+item on that phone only (`WhenPasscodeSetThisDeviceOnly`, not synchronised). `tag` names the
+phone's key, and `slot` is which of its two. Android makes no `trust3.` copy yet.
+
+Copies in old server backups keep the old wrap; replacing the account keys makes them useless.
 
 ### Keys of an account that has no password
 
@@ -937,6 +983,35 @@ old ones do not open under `R′`); the password, kit and passkey wraps of `R′
 same wraps of `R` at `N` do not open at `N′`; the new bundle and sealed private keys at `N′`, and
 the previous private keys sealed under `R′` at `N`.
 
+## What a device supports
+
+Before an account moves to a newer way (a newer password sign-in, a newer kind of passkey), the
+server has to know that every app on the account can use it. Each app says what it supports:
+
+- `clientFeatures` is a list of at most 16 names, each 1 to 32 of `a-z`, `0-9` and `-`, in the
+  `device` object of a sign-in and in the body of a refresh (`POST /kem/v1/auth/token`). The names
+  are `opaque2`, `passkey-mldsa` and `device-proof-2`. The web vault reports `opaque2` and
+  `device-proof-2`; an app that supports none of them yet sends an empty list.
+- A client sends it only to a server whose `/kem/v1/config` lists the feature `client-features`,
+  because an older server refuses a refresh that carries it. When a request that carried it is
+  answered 400 and the config, read again, no longer lists the feature (the server was rolled
+  back), the client sends the request once more without it.
+- A sign-in or a refresh without the member means none, and clears what was kept: an app that was
+  rolled back must not keep what the newer one said.
+- Signing out keeps what the device said last: a signed-out device that can follow a move must not
+  hold the account back, and its next sign-in says it afresh. One that never said anything still
+  counts while it was seen in the last 90 days, because it may sign in again.
+- A sign-in that owes a second step or waits for an approval registers the device later. The
+  features travel in the sealed sign-in challenge and in the stored approval request.
+- `devicesSupport` in `GET /kem/v1/account/profile` holds the names that every counted device
+  reports. A device counts when it was seen in the last 90 days, and a desktop vault
+  (`amethystora`) that never reported anything counts however long ago it was seen, and so does a
+  device copied from another server that has not been seen here yet, since it may be in daily use
+  there. With no device counted the list is empty.
+- A device that signs in to a replica with its device key sends none; the refresh that follows
+  does. Copies of an account between servers carry none either, so a server that takes a vault over
+  counts a copied device as supporting nothing until it has refreshed there.
+
 ## `kx1`: the hybrid exchange key
 
 - Public key: `ML-KEM-1024 encapsulation key (1568) ‖ X25519 public key (32)`, 1600 bytes.
@@ -1028,7 +1103,8 @@ phrase = the five words, lower case, joined by single spaces
   typing the words.
 - **Approving needs proof of the person.** `POST /devices/approvals/{id}` with `approve` takes
   `proof`, the shape an emergency approval takes, on a server that lists `approval-proof`; without it
-  the server answers `403 proof-required`. Denying needs none.
+  the server answers `403 proof-required`. Denying needs none. A device that has a second key signs
+  the approval with it as well ("Device proofs", purpose 4).
 - **The second step still applies.** When the account has one, `/auth/device/verify` answers with the
   same second-step challenge a password sign-in does, before it gives any token.
 - A person can switch sign-in requests off (`allowDeviceRequests` in the profile, on by default;
@@ -1118,13 +1194,19 @@ comes from outside, such as a DPoP proof's key.
 ## Public-key bundle and fingerprint
 
 ```
-bundle      = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
-              ‖ kx1 public key (1600) ‖ sig1 public key (1984)
+bundle_v1   = "kemlock/v1/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig1 public key (1984)        (3621 bytes)
+bundle_v2   = "kemlock/v2/bundle" ‖ account id (16) ‖ u32be(key version)
+              ‖ kx1 public key (1600) ‖ sig2 public key (2624)        (4261 bytes)
 fingerprint = SHA-512("kemlock/v1/fingerprint" ‖ bundle)
 ```
 
-The bundle is signed with the account's own `sig1` key under context `"bundle"`. The server checks
-that signature, under the key the bundle itself carries, when an account registers its keys and
+The label and the length together say which signing suite the account is on: `sig1`, or `sig2`
+([sig2-pq-spec.md](./sig2-pq-spec.md)). Any other label or length is refused. Readers take both,
+so someone on `sig2` is shared with like anyone else.
+
+The bundle is signed with the account's own signing key, the one it carries, under context
+`"bundle"`. The server checks that signature, under the key the bundle itself carries, when an account registers its keys and
 when a device enrols them, and refuses a bundle whose signature does not verify (invalid), so no
 client is ever given a bundle that does not prove its own key. People compare
 the fingerprint as 12 groups of 5 digits: group `i` (0 to 11) is
@@ -1607,6 +1689,13 @@ a contact.
 A passkey item is the body `kemlock-core` writes (`Passkey`): `id`, `credentialId`, `rpId`, `rpName`?,
 `userHandle`, `userName`, `userDisplayName`?, `privateKey` (PKCS#8 DER, base64), `algorithm`, `label`?,
 `note`?, `tags`?, `addedAt`, `updatedAt`?, `links`?, and the keys a later version adds.
+
+`algorithm` is the key's COSE number: -7 (ES256, also what an absent `algorithm` means), or -48, -49
+or -50 (ML-DSA-44, -65 and -87). An ML-DSA `privateKey` holds the seed alone: the 54-byte PKCS#8 of
+RFC 9881. The import parsers (`kemlock-import`) keep ES256 and ML-DSA keys. A file's ML-DSA key that
+holds both the seed and the expanded key is kept, as its seed, only when the seed gives that very
+expanded key; one that holds the expanded key alone is listed as left out, as the seed can't be
+worked out from it.
 
 #### Passkeys in a space
 
@@ -3875,6 +3964,36 @@ RFC 9807's vectors and to the vectors in `test-vectors/opaque.json`.
 
 The server's OPAQUE setup (OPRF seed and server key pair) is sealed with `server.key`.
 
+## Signing in with either protocol
+
+The server has this; no released app uses it yet, and the setting that offers `opaque2`
+(`strong_sign_in`) is `off` by default. [opaque2-pq-spec.md](./opaque2-pq-spec.md), section 4, has the
+messages, the order of checks, the errors and what a device remembers. In short: one request carries an `opaque1` part
+and one `opaque2` part for each key epoch the server offers; the server answers all of them, with a
+stand-in where a part isn't the account's; the client finishes the one that opens. So neither prelogin
+nor the answer tells which protocol an account uses.
+
+With the 64-byte session key of the part that finished, both sides make HMAC-SHA512 values. Labels are
+ASCII, joined to the data without a length:
+
+| Value | Key | Input |
+| --- | --- | --- |
+| `deviceMac`, client to server | session key | `"kemlock/v2/sign-in/device" ‖ jkt` (43 ASCII bytes) |
+| `identity.mac`, server to client, `opaque2` | session key | `"kemlock/v2/opaque2/identity" ‖ sig2 public key` (2,624 bytes) |
+| `identity.mac`, server to client, `opaque1` | session key | `"kemlock/v2/opaque1/identity" ‖ sig2 public key` (2,624 bytes) |
+| move key, sent by neither | session key | `"kemlock/v2/account-move/key"` |
+| `recordMac`, client to server | move key | `"kemlock/v2/account-move/record" ‖ u32be(epoch) ‖ u32be(keyVersion) ‖ lp(upload) ‖ lp(wrappedRootKey)` |
+
+`deviceMac` ties the sign-in to the key the tokens are for: the server checks it before it issues tokens
+or a second-step challenge. `identity.mac` proves the server's long-term `sig2` key, which the device
+then remembers and holds the server to. `recordMac` ties the record an account moves to, to the password
+sign-in just before.
+
+A move to `opaque2`, or to a newer epoch of it, makes a new record and a new password wrap of the same
+root key, because the wrap key contains the export key. The master password, KDF salt, Secret Key and
+its version, key version and security stamp stay, and so does every other wrap. The client opens the new
+wrap through a trial sign-in before the server stores anything.
+
 ## Password-protected exports
 
 Klavidor writes a vault out as a password-protected JSON export in the file format Bitwarden uses
@@ -3952,8 +4071,11 @@ One JSON object, two-space indented, members in this order:
   becomes a custom field. A one-time-password item of a login that has no code of its own becomes
   that login's `totp` (one only: the login's `accountId`, else a `linkedLoginId`, else a two-way
   link), and passkey items linked to a login become its `fido2Credentials`, as Bitwarden has no
-  item that is only a code or a passkey. A code whose settings are not the usual ones is written
-  as an `otpauth://` or `steam://` link. A folder is one entry per path, named by the path, with the id
+  item that is only a code or a passkey. A passkey that is not ES256 is left out of `folders` and
+  `items` whole, as Bitwarden has no place for its key, and the web vault says how many before it
+  writes the file; `kemlock` holds it like any other item. A code whose settings are not the usual
+  ones is written as an `otpauth://` or `steam://` link. A folder is one entry per path, named by
+  the path, with the id
   `uuid4form(SHA-256("kemlock/v1/export-folder" ‖ path)[0..16])`, where `uuid4form` sets the version
   nibble to 4 and the variant bits as RFC 9562 does, so the same vault always names its folders the
   same.
@@ -4159,15 +4281,470 @@ own included. A record given up again is `generation + 1`; verifying a chain tha
 removed again or the person keeps them. The web vault keeps all of this in the browser, sealed
 beside the anchors; the apps sync it with their anchors.
 
+## Device proofs: DPoP and the second device key
+
+**Status: the server and the web vault do this.** A client that sends no `deviceProof` is served as
+before, so its device holds no second key.
+
+Every token is bound to a key of the device it was given to, so a stolen token is of no use alone.
+That key is P-256 or Ed25519, and a quantum computer could work it out from any proof made with it.
+So a device keeps a second key beside it, ML-DSA-87, and signs with both wherever the first key
+alone would start or renew a session, or hand the vault to another device: at sign-in, at a refresh,
+at an approval and at a sign-in with the device key on a replica. Every other request carries the
+first proof only ("What this doesn't stop", below).
+
+A server that does this lists `device-proof-2` in the `features` of `GET /kem/v1/config`. A server
+that doesn't list it knows nothing of this section but "The first proof".
+
+Where a rule here was not settled by the plan it comes from, it is marked **Decided here** with a
+number, so that a review can find it.
+
+### The first proof
+
+A DPoP proof (RFC 9449) is a compact JWS in the one `DPoP` header of a request: `typ` is `dpop+jwt`,
+`alg` is `ES256` or `EdDSA`, and `jwk` is the public key. Its claims are `htm` (the method), `htu`
+(scheme, host and path, no query), `iat` (within 60 seconds of the server's clock), `jti` (used
+once), `nonce` (the server's current one, from the `DPoP-Nonce` header) and, on a request with an
+access token, `ath` (base64url of the token's SHA-256). The key's RFC 7638 SHA-256 thumbprint,
+base64url, is what the server stores for the device (`dpop_jkt`) and what this section calls **the
+thumbprint**.
+
+A proof without the current nonce is answered `401 use-dpop-nonce` with the nonce, and the client
+makes the proof again.
+
+### The second key
+
+- ML-DSA-87 (FIPS 204), the pure form, with an empty context. Not HashML-DSA. Signing may be hedged
+  or deterministic; a verifier takes both.
+- The public key is the raw 2592 bytes of FIPS 204, never an SPKI or COSE wrapping of them. A
+  platform that hands out an SPKI (RFC 9881) puts 22 bytes before them. A signature is 4627 bytes. A
+  stored private key is the 32-byte seed ξ, unless the platform's hardware holds it.
+- The server stores `SHA3-256(public key)`, 32 bytes, called **the hash** here, and never the key.
+- **One second key for each DPoP key (Decided here, 1).** It is made for that DPoP key, is kept for
+  as long as it, and is deleted with it. A client that makes a new DPoP key makes a new second key,
+  and never replaces the second key alone. All tabs, isolates and processes that share the DPoP key
+  share the second one.
+
+### What is signed
+
+```
+message = "kemlock/v1/device-proof" ‖ u8(purpose) ‖ SHA3-256(proof) ‖ SHA3-256(subject)
+```
+
+| Offset | Bytes | |
+| --- | --- | --- |
+| 0 | 23 | the label, ASCII, no terminator |
+| 23 | 1 | the purpose |
+| 24 | 32 | SHA3-256 of the DPoP proof: the ASCII bytes of the `DPoP` header's value in this very request, all three parts and both dots, with no space around them |
+| 56 | 32 | SHA3-256 of the subject |
+
+The message is always 88 bytes, and it is given to ML-DSA as it is. SHA3-256 is the FIPS 202 one,
+not Keccak-256. The proof is hashed as sent: a client signs the string it puts in the header, and a
+server hashes the header it received. Neither decodes it and writes it again.
+
+`device-proof.json` in test-vectors pins this. For each purpose it holds the seed, the public key
+and its hash, the proof string, the subject bytes, the 88-byte message and a deterministic
+signature. The proof string has the shape of a DPoP proof and is not one a server would take: the
+second key hashes it and reads nothing from it.
+
+| Purpose | Used by | Subject, as raw bytes |
+| --- | --- | --- |
+| `1` sign-in | every request that ends a step of a sign-in | the sealed value the server made for this step and the request sends back (the table of routes names it) |
+| `2` refresh | the refresh of a session, and of an agent runner's | the refresh token's 32 bytes |
+| `3` device-key sign-in | `POST /kem/v1/auth/device-key/verify` | the sealed challenge the request sends back |
+| `4` approval | `POST /kem/v1/devices/approvals/{id}` with `approve` | the request id as the UUID's 16 bytes in network order ‖ the sealed answer (the bytes of `sealedKey`) |
+
+No other purpose exists. The purpose is not sent: each side knows it from the route.
+
+**A subject is always the decoded bytes, never the text (Decided here, 2).** Each of these values is
+base64url in the JSON; the subject is what it decodes to. That holds for values a client otherwise
+treats as opaque text, such as the code of a single sign-on. A runner's refresh token is `klv_rr_`
+followed by base64url; its subject is the 32 bytes after the prefix. Nothing is read from inside a
+sealed value.
+
+Why each part is there:
+
+- The **purpose** keeps a signature for one step from being used for another, whatever the subjects
+  are.
+- The **proof** names the method, the address (so the server), the time, a one-time id, the server's
+  nonce and the older key. A signature is therefore good for one request to one route of one server,
+  and joined to one DPoP key. A server that receives one can't use it at another server.
+- The **subject** ties it to this sign-in, this token or this sealed answer. The proof doesn't cover
+  the body.
+
+### Where it travels
+
+As one more member of the request's JSON body, beside the ones the route has:
+
+```json
+"deviceProof": { "publicKey": "<2592 bytes>", "signature": "<4627 bytes>" }
+```
+
+Both are base64url without padding: 3456 and 6170 characters. It is not in a header, because many
+proxies refuse headers over 8 KB. It is not the `proof` member, which is the person's fresh proof
+and stays what it was. A client with nothing to send leaves the member out. The object has these two
+members and no other, and a wrong length, bad base64url or an unknown member is `400
+invalid-request`, before anything is looked up or used up. The runner's refresh route takes a body
+of up to 16 KiB for it (it was 4 KiB).
+
+### Every route that gives out tokens
+
+Each has one entry in one table in the code, and a test fails for a route that gives out tokens and
+has none.
+
+| Route | Purpose | Subject: the decoded value of | Stores the hash |
+| --- | --- | --- | --- |
+| `POST /kem/v1/auth/opaque/finish` | 1 | `loginState` | when it answers tokens |
+| `POST /kem/v2/auth/login/finish` | 1 | `loginStateToken`, or `loginState` where that is the one read | when it answers tokens |
+| `POST /kem/v2/auth/sign-in/finish` (either protocol, "Signing in with either protocol") | 1 | `loginState`, the one value for both | when it answers tokens |
+| `POST /kem/v1/auth/passkey/verify` | 1 | `challenge`, the sealed one, not the WebAuthn challenge inside `options` | yes |
+| `POST /kem/v1/auth/sso/finish` | 1 | `code` | when it answers tokens |
+| `POST /kem/v1/auth/device/verify` (a device collects its approval) | 1 | `challenge`, from `/auth/device/challenge`, not the request id | when it answers tokens |
+| `POST /kem/v1/auth/two-factor` | 1 | `challenge` | yes |
+| `POST /kem/v1/auth/two-factor/email` | 1 | `challenge` | yes |
+| `POST /kem/v1/auth/two-factor/webauthn` | 1 | `challenge`, the sealed one | yes |
+| `POST /kem/v1/auth/two-factor/recovery` | 1 | `challenge` | yes |
+| `POST /kem/v1/auth/token` | 2 | `refreshToken` | only if there is none ("Enrolment") |
+| `POST /kem/v1/auth/device-key/verify` | 3 | `challenge` | only if there is none, at the server that speaks for the account |
+| `POST /kem/v1/agents/runner/token/refresh` | 2 | `refreshToken`, after its prefix | only if there is none |
+| `PUT /kem/v1/account/password`, with the others signed out | none | a fresh proof was just given | no, the hash stays |
+| `DELETE /kem/v1/account/password` | none | a fresh proof was just given | no, the hash stays |
+| `PUT /kem/v1/account/opaque-epoch/finish` | none | a fresh proof was just given | no, the hash stays |
+| `POST /kem/v1/account/rotation`, the install | none | a fresh proof was just given | no, the hash stays |
+| `POST /kem/v1/agents/pair/{pairingId}/claim` | none | the phone approved the runner | no: the first refresh does |
+| `POST /kem/v1/agents/pair/sas/{sasId}/claim` | none | the phone approved the runner | no: the first refresh does |
+
+- Sign-up gives out no tokens, so it takes no proof. Nor do the calls that only fetch something for
+  a sign-in: the `start`, `options`, `request`, `challenge` and `send` routes.
+- **The four that renew this device's tokens after a change (Decided here, 3)** all go through
+  `OtherDevices::renew`. Each was checked. The password change, the removal of the password and the
+  renewal of the OPAQUE record always take the password again, and the second step when one is on.
+  The install of new account keys takes the same, or, for an account without a password, a fresh
+  answer of a passkey or security key. None of them can be reached with a session alone, so none
+  needs a device proof. Their new tokens stay under the hash the device has: the next refresh needs
+  the second key. A route added later that calls `renew` without a fresh proof must take a proof of
+  purpose 2 over the refresh token instead.
+- An admin's `Step-Up-Token` is not a session: it works only beside the access token.
+- **A move of the account's sign-in** (`/kem/v2/account/sign-in/…`) gives out no tokens and takes no
+  device proof, and is no way around one. Its grant comes only beside the tokens of a password
+  sign-in, so a refused proof gives none. The record it writes needs a MAC under a key from that
+  sign-in's password exchange, which neither a session nor a broken DPoP key gives. It writes
+  nothing on any device, so every device keeps its hash.
+
+`POST /kem/v1/devices/approvals/{id}` gives out no tokens but takes purpose 4 with `approve`. A
+`deny` takes no proof, and one sent with it is `400 invalid-request`, as a `sealedKey` is (Decided
+here, 4).
+
+### Signing in
+
+**Send at every step, store at the last.** A client sends a proof with every request of purpose 1,
+because it can't know whether a second step follows. Each has its own subject and its own DPoP
+proof, so each is signed anew. The server stores the hash only in the request that gives out the
+tokens, from that request's own proof. A step answered `two_factor_required` stores nothing and
+remembers nothing of the key.
+
+**A full sign-in is not compared with an earlier key.** The person has just proved who they are, so
+a phone that lost its second key signs in again and that is all.
+
+**A full sign-in writes what it proved (Decided here, 5).** The request that gives out the tokens
+writes the hash and the thumbprint in the same write that registers the device. With no
+`deviceProof` in that request it writes null to both, whatever `clientFeatures` says and whichever
+server it is. An app put back to an older version therefore signs in and refreshes as it always did,
+and the device is enrolled again once it is updated.
+
+**A proof that is there is always checked (Decided here, 6)**, also where its key is then neither
+compared nor stored: a wrong signature is refused at the first step, not at the last. The check
+comes after the route's rate limits and before anything that works once is used up: the login state,
+the code, the challenge, the approval, the recovery code, the count of wrong tries. A refused proof
+costs the person nothing.
+
+### What the server stores
+
+| Table | Column | |
+| --- | --- | --- |
+| `devices` | `pq_key_hash`, `binary(32)`, null | the hash |
+| `devices` | `pq_key_jkt`, 128 characters, null | the thumbprint the device had when the hash was stored |
+| `agent_runners` | `pq_key_hash`, `binary(32)`, null | the hash. A runner's DPoP key never changes, so no thumbprint is kept beside it |
+
+**A hash counts only while `pq_key_jkt` equals `dpop_jkt`.** Anywhere else it counts as none. That
+is what keeps a server right that ran an older version for a while: the older version replaces
+`dpop_jkt` and leaves the two columns.
+
+Only three things write the columns: a full sign-in, an enrolment, and an account record from the
+home (at a replica, [federation.md](./federation.md), "A device's second key"). Every other write of
+a device's row leaves them alone: a new name, the time it was last seen, the end of its session,
+`OtherDevices::renew`.
+
+### A refresh
+
+The client always signs purpose 2, whether or not the server has a hash. The server goes in this
+order:
+
+1. The DPoP proof, as ever. A refusal ends here.
+2. The body and the lengths in `deviceProof`: `400 invalid-request`.
+3. The refresh token is **looked up, not used**. An unknown one is `401 unauthorized`.
+4. The token's device is read. If it is gone, is another account's or has another thumbprint, the
+   device proof is not looked at, and the request goes on to step 6, where today's rules end the
+   session.
+5. The device proof, against the hash the device has:
+
+   | Stored hash | No proof | Signature wrong | Valid, same key | Valid, another key |
+   | --- | --- | --- | --- | --- |
+   | one | `device-proof-required` | `device-proof-invalid` | goes on | `device-proof-mismatch`, session ended |
+   | none | goes on | `device-proof-invalid` | | goes on, to be enrolled at step 7 |
+
+6. The refresh token is used, and today's checks run: used before, expired, too old a session,
+   account disabled or being deleted, security stamp.
+7. The device is written, in one conditional update (below). It confirms the hash, or enrols.
+8. The new tokens are made and the DPoP proof is remembered as used.
+
+- **The proof is checked before the token is used up**, and also before the rules for a token used
+  twice (Decided here, 7). A client that forgot the proof, or signed it badly, still holds a good
+  token and asks again with it. Someone with the token and the older key but not the second gets
+  nothing and ends nothing.
+- **Nothing is enrolled before every check of step 6 has passed.** An expired token, one of an ended
+  session or one that was used twice must never set a device's key.
+- A token used a moment ago is answered again with the same successor, as today. That request passes
+  steps 1 to 7 like the first, with its own DPoP proof and signature.
+- The DPoP proof is still remembered after the tokens are made, and a full memory still doesn't fail
+  the refresh. A copy of the request sent later is refused for its `jti`. Two copies that race get
+  the same successor, which is what they get today.
+
+### Enrolment
+
+A device signed in before this existed has no hash. Its first refresh with a valid proof stores one.
+Nobody is signed out and nobody is asked anything.
+
+It is **one conditional update**, never a read followed by a write. For a request with a valid
+proof:
+
+```sql
+UPDATE devices
+   SET last_seen_at = :now, pq_key_hash = :hash, pq_key_jkt = :jkt
+ WHERE id = :device AND user_id = :user AND dpop_jkt = :jkt
+   AND (pq_key_hash IS NULL OR pq_key_jkt IS NULL OR pq_key_jkt <> :jkt OR pq_key_hash = :hash)
+```
+
+If no row matched (or MySQL says so for a row that already had these values), the row is read again:
+
+| The row now | The answer |
+| --- | --- |
+| gone, or another thumbprint | the session has ended, as today (`session-ended`, `signed-out`) |
+| this hash, for this thumbprint | goes on: another request enrolled the same key first |
+| another hash, for this thumbprint | `device-proof-mismatch`, session ended |
+| no hash, this thumbprint | goes on: nothing was to be stored, or a full sign-in cleared the hash just now |
+
+A request **without** a proof that found no hash at step 5 writes only `last_seen_at`, under the
+condition that there still is none (`pq_key_hash IS NULL OR pq_key_jkt IS NULL OR pq_key_jkt <>
+:jkt`). If a hash came in between, the answer is `device-proof-required`. The refresh token was used
+by then, and it is answered again for the same device within its minute (Decided here, 8).
+
+**Only the server that speaks for the account enrols.** That is the home of the account's own
+federated vault, or the server the account lives on where that vault isn't federated: `speaks_for`
+in `repo/devices.rs`. It is decided in the transaction that writes the hash, under the lock that
+every change of a vault's home takes, as the registration mark is. A server that doesn't speak for
+the account and has no hash writes only `last_seen_at`, under the same `WHERE`. If no row matched,
+the row is read again and the table above applies.
+
+Two tabs or tasks at once: both send the same key, because the key was saved before it was first
+sent ("What a client does"). One writes the hash, the other finds its own there. Both go on.
+
+### The other two
+
+**An approval (4).** The device is the one the access token names. With a hash stored, the proof is
+required and compared. With none, it is not required and nothing is enrolled (Decided here, 9). The
+order: rate limit; the sealed answer's length and whether the request can still be answered; the
+device proof; then the person's fresh proof, which works once; then the answer is stored.
+
+**A sign-in with the device key (3).** The order: the sealed challenge opens, is fresh and is for
+this DPoP key; the device still has that thumbprint; the account may sign in this way; the device
+proof, by the table of a refresh's step 5, except that a mismatch ends no session, since none is
+presented; the conditional update; the tokens. Which replica compares, and which enrols, is in
+[federation.md](./federation.md), "A device's second key".
+
+### Agent runners
+
+A runner has its own table, tokens and refresh route, and the same rules with these differences:
+
+- A claim sends no proof and stores none. The runner renews its tokens **at once after the claim**
+  (Decided here, 10), so it is enrolled in seconds rather than after its first ten minutes.
+- The order at the refresh: the DPoP proof; the body; the runner is found by its current or its last
+  refresh token; the DPoP key is the runner's; the device proof; today's rules for a token that was
+  replaced; agent access on, account usable, this is the home; the DPoP proof is remembered;
+  enrolment; rotation. A request whose DPoP key is not the runner's is treated as today.
+- Enrolment is `UPDATE agent_runners SET pq_key_hash = :hash WHERE runner_id = :runner AND dpop_jkt
+  = :jkt AND revoked = false AND (pq_key_hash IS NULL OR pq_key_hash = :hash)`. The loser reads the
+  row again, as above. The rotation's own conditional write also names the hash that was checked, or
+  that there is none. If the rotation matched no row, read the runner again. If it now has a hash
+  and the request had no proof, answer `device-proof-required`; otherwise join the other renewal as
+  today.
+- A mismatch revokes the runner, since a runner is one session. It has to be paired again.
+
+### Answers, and what the client does
+
+All are `application/problem+json` with `type` `urn:kemlock:problem:<slug>`. None of the three new
+ones carries `WWW-Authenticate: DPoP error="invalid_token"`: the access token is not what was
+refused, and renewing it would not help.
+
+| Answer | When | What the server changed | What the client does |
+| --- | --- | --- | --- |
+| `401 use-dpop-nonce` | the DPoP proof has no current nonce | nothing | makes a new DPoP proof with the nonce **and signs the second one again over it**, once |
+| `400 invalid-request` | a server that doesn't know the member, or a malformed one | nothing | if it had sent `deviceProof`: reads `/config` again and sends the request once more without it |
+| `401 device-proof-required` | the device has a hash and no proof came | nothing: the session goes on and the token stays good | if it had sent none: reads `/config` again and sends the request once more with one. If its key is gone: asks the person to sign in |
+| `401 device-proof-invalid` (Decided here, 11) | the signature doesn't verify: another purpose, subject, DPoP proof or key made it | nothing | makes both again, once. Then keeps the session, says that the server refused the request, and offers to sign in again. During a sign-in: reports the error, and the web vault deletes the pair that signed (Decided here, 19), so that the next try makes both keys new |
+| `401 device-proof-mismatch` | a valid proof by another key than the stored one | purposes 2 and 4: the session's refresh tokens are deleted. Purpose 3: nothing | reads its store once more: if another tab has other tokens there, it goes on with those. Else, for purposes 2 and 4, it asks the person to sign in, with both keys new. For purpose 3 it keeps both keys and doesn't use that replica now |
+| no answer, or a 5xx | | not known | purpose 2: sends the same refresh token again, with a new DPoP proof and signature. Others: as that route does today |
+
+- Each of these repeats happens **at most once in a request, in any order**, and never starts
+  another round. A client that was told `400` with the proof and `device-proof-required` without it
+  stops there, keeps the session and reports the error (Decided here, 12).
+- Repeating is safe also for a sign-in: every refusal above comes before anything that works once is
+  used up.
+- **Signed out never means wiped.** On `device-proof-mismatch`, or when it lost its key, a client
+  ends its session with that server and keeps the vault and what wasn't sent yet. The person sees
+  that they have to sign in again, in plain words.
+- A mismatch at an approval ends the session the access token names (Decided here, 13). An old
+  access token that names none is only refused.
+- `device-proof-required` and `device-proof-mismatch` are said only to a caller that showed the
+  device's own DPoP key. A sign-in (purpose 1) never answers either, because it compares with
+  nothing.
+- The server records `auth.second_key_enrolled`, `auth.second_key_missing` and
+  `auth.second_key_mismatch`, with the account and the device and never a key (Decided here, 14).
+
+### What a client does
+
+1. **Send only to a server that lists `device-proof-2`** in a config read from that address since
+   the client started. Older servers refuse a body with a member they don't know. Say
+   `device-proof-2` in `clientFeatures` too; the server decides nothing by it here.
+2. **Save the key before it is first sent.** Look for the key; if there is none, make one, save it
+   so that the first one saved wins (in IndexedDB `add`, or one transaction that reads before it
+   writes, never a `put` alone; elsewhere under the lock the session is saved under), then read back
+   what is stored and use that. Only then send. A key that can't be saved is not used: the request
+   goes without a proof.
+3. For each request, and each repeat of one: make the DPoP proof, take the bytes of that very
+   string, sign, send both. Keep the newest `DPoP-Nonce`, so that the slow signature is seldom made
+   twice.
+4. **Remember being enrolled (Decided here, 15).** With each session, save the hash of the second
+   key the server last answered tokens to. If that key is then gone or can't be read for good, don't
+   make a new one and refresh: that would be a mismatch. Ask the person to sign in, and make **both
+   keys new** for that sign-in, saved together as one record. Do the same after
+   `device-proof-mismatch` for purposes 2 and 4. After a mismatch for purpose 3, keep both keys.
+   Other sessions that used the old pair have to sign in again. If the key can't be used just now
+   (the hardware is busy or locked), try later. Never send a refresh without a proof because the
+   signing failed.
+5. The second key goes when the DPoP key goes. That is at sign-out in the extension, and at the next
+   sign-in or when the vault is removed in the phone app. The web vault keeps its DPoP key at
+   sign-out today, since every account and tab of the browser shares it, and so it keeps both.
+6. A stored second key names the thumbprint of its DPoP key wherever the two are not one record. One
+   that names another is deleted and never used: an older version may have replaced the DPoP key and
+   left it.
+
+**How both keys are made new, by client (Decided here, 19).**
+
+| Client | The DPoP key today | What changes |
+| --- | --- | --- |
+| Phone app | Every sign-in makes a new one under the vault's one tag (`dpop.<vault>`) and replaces the old | Nothing in when: the sign-in makes the second key too. The hardware keeps them as two entries, so the one record is the session's key reference, which names both and is saved with the session. A sign-in cut short between the two starts over. As today, a sign-in that is begun and abandoned ends the session before it, whose key is gone |
+| Extension | Every sign-in makes a new one under the spare one of two tags. The other goes once the sign-in is done, so an abandoned sign-in leaves the session as it was | Nothing in when: both keys are in the one record under the tag |
+| Web vault | One for the browser, shared by every account and tab, and kept from sign-in to sign-in. Each tab's worker also holds it in memory | A sign-in uses the pair it finds. Only a lost second key, a mismatch or a sign-in refused over the signature replaces the pair, as below |
+| Agent runner | Made at pairing | A new pairing makes both, and writes the second key's file before the state file |
+
+In the web vault the pair and the second key are one IndexedDB record, which keeps its name (`dpop`)
+and its members `privateKey` and `publicKey`, so that a tab with older code still reads it.
+
+Keys are made, sealed and opened before the transaction, never inside it. The record holds the
+second public key in the clear, so the transaction compares it without waiting. A save counts only
+at the transaction's `complete`. With several tabs:
+
+- A pair that has no second key yet gets one in **one** `readwrite` transaction, which reads the
+  record, and writes only if it still has none, with the pair it has just read. The tab then reads
+  the record and uses what is there.
+- After a mismatch or a loss, one `readwrite` transaction reads the record and deletes it **only if**
+  it still has the second key this tab used, or none that can be read. "Used" means the key that
+  signed the refused request or, after a loss, the one whose hash the session saved. "Can't be read"
+  means it is missing, malformed or fails to open; a failure of IndexedDB or WebAssembly itself
+  deletes nothing. The unconditional `reset()` is not used for this. If another tab has made a new
+  pair already, that one stays. The next use makes a pair with both keys and saves it with `add`.
+- Every sign-in first drops the pair its worker holds in memory and reads the record again, then uses
+  that pair for all its steps. Else it could bind its tokens to a pair that is no longer stored. A
+  seed that opens but is not that of the stored public key counts as one that can't be read.
+- A sign-in answered `device-proof-invalid` a second time deletes the pair that signed, in the same
+  way. A sign-in keeps every pair it can read, so the next try would else sign with the same key and
+  be refused again. A renewal or an approval refused so keeps the pair.
+- Other tabs of this account on the same device end at once. A tab of another account goes on with
+  the old pair in memory until it is loaded again; its refresh is then `session-ended`. Each signs
+  in with the pair that is there. That answer never makes the keys new, so two tabs can't take turns
+  ending each other.
+
+Where the key is kept, by what the device has when the key is made. A later version of the system
+doesn't move a key: it stays where it is until its DPoP key is replaced.
+
+| Client | Second key |
+| --- | --- |
+| iPhone or iPad with iOS 26 or later | made in the Secure Enclave, never leaves it |
+| Android 17 or later, where the Keystore makes ML-DSA-87 keys in secure hardware | made there, never leaves it |
+| Any other phone or desktop app | the seed, sealed in the device's secure store, signed with in the app |
+| Web vault and extension | the seed, sealed with a non-extractable AES-256-GCM WebCrypto key in IndexedDB, signed with in WebAssembly. The AES key is made for this seed alone and is in the same record. It is never the trusted-device key |
+| Agent runner | the seed, in a file of its own beside the state file (mode 0600), which an older agent leaves alone |
+
+### Older and rolled-back versions
+
+| | What happens |
+| --- | --- |
+| Older app, any server | It never sends a proof and has no hash. Nothing changes for it |
+| New app, older server | The feature isn't listed, so nothing is sent |
+| The server is put back to an older version | The next request with a proof is `400`; the client reads the config and goes on without. The columns stay. After the update the same key matches again |
+| The app is put back to an older version | Its refresh is answered `401 device-proof-required`, which it takes for a session that is over. It signs in, which clears the hash. If the app is updated again before that, its session goes on: the token was never used |
+| The agent is put back to an older version | Its refresh is refused until it is updated again. It is not revoked |
+| A tab of the web vault from before the update, beside a new one | They share the device. Once the new tab has enrolled it, the old tab has to be loaded again and signed in |
+| A phone restored from a backup, a reinstalled app | Neither key is there: it signs in |
+
+A server never treats an old client as an attacker, and never takes a missing proof for an old
+client once the device has a hash. Only a full sign-in lowers a device to one key.
+
+### What this doesn't stop
+
+- **A stolen access token.** Whoever has one and has also broken the device's older key can use it
+  for what is left of its 10 minutes, on every request but the ones above. To get further they need
+  the second key, or the person's password or passkey.
+- **The time before enrolment.** Until a device's first refresh with a proof, its older key and
+  refresh token are enough, as today. A thief who has both could enrol a key of their own first.
+  Only the first key is taken: the real device is then told `device-proof-mismatch`, the session
+  ends for both, and a full sign-in replaces the thief's key.
+- **An end put to a session.** Whoever holds the refresh token and the older key can send another
+  second key and end the session. They gain nothing by it. The same is true today of a refresh token
+  sent with another DPoP key.
+- **A full sign-in without the second key** lowers the device to one key. It takes everything a
+  sign-in takes.
+- **A replica that has no hash yet**, and a home that took over without one
+  ([federation.md](./federation.md), "A device's second key").
+- **Someone in the device itself.** Both keys are used by the same app. A script in the page of the
+  web vault or the extension can ask for signatures as long as it runs, and it can do more: it can
+  open IndexedDB and decrypt the second key's seed with the AES key stored beside it, which can't
+  be exported but can be used. So it can **take the second key away**, though not the DPoP private
+  key. The web vault keeps its pair from sign-in to sign-in: clearing the site's data is what makes
+  new keys after a script did run. Someone who copies an agent's files has its keys and its
+  tokens.
+- **Someone who can write the database** can clear a hash. They can also clear a DPoP key today.
+
 ## Server-side secrets
 
 `server.key` is 32 random bytes in `data/server.key` (mode 0600), an environment variable or a
 mounted secret. Secrets the server must read are sealed as
 `u8(1) ‖ AES-256-GCM(HKDF(server.key, info = "kemlock/v1/server-seal" ‖ lp(purpose)), nonce, value,
-aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"token-signing-key"`,
-`"smtp-password"`.
+aad = lp(purpose))`, with purposes such as `"opaque-setup"`, `"totp"`, `"smtp-password"`.
 
-One key is derived from `server.key` and stored nowhere, so every replica has the same: the one that
+**Access tokens** are compact JWS that only this server checks, so they carry a MAC and no
+signature. The protected header is exactly `{"alg":"HS512","typ":"at+jwt"}`, and the tag is
+HMAC-SHA-512 over `base64url(header) ‖ "." ‖ base64url(claims)` under
+`HKDF-SHA-512(ikm = server.key, no salt, info = "kemlock/v1/access-token-mac")`, 64 bytes. The key
+is stored nowhere, so every replica has the same, and a new `server.key` ends every access token.
+A release before this one signed them with Ed25519 (`alg: EdDSA`), under a key kept sealed in
+`token-signing-key.sealed` (purpose `"token-signing-key"`): the file stays for one release, unread,
+so that the server can be rolled back, and a key rotation still moves it. A token from before the
+change gets `401` with `error="invalid_token"`, and the client renews its session with its refresh
+token.
+
+Another key derived from `server.key` and stored nowhere is the one that
 signs what the **connector page** (`/kem/v1/webauthn`, where the extension and the app run a passkey
 ceremony) may make a credential from. It is a P-256 key whose private scalar is
 `HMAC-SHA-256(server.key, "kemlock/v1/connector-signing-key")`, hashed with SHA-256 again while it
@@ -4177,6 +4754,21 @@ those bytes with ECDSA P-256 and SHA-256 (`r ‖ s`, 64 bytes), handing out both
 `connector`. The page carries the public key (the uncompressed point) and makes a credential only
 from options whose signature verifies and that have not run out, allowing ten minutes for a fast
 device clock.
+
+What the page answers the **app** with is sealed, because any Android app can claim the app's
+callback scheme. The app names a one-time P-256 public key `rk`; the page makes its own, `epk`, and
+encrypts with AES-256-GCM (random 12-byte nonce, additional data the UTF-8 `state`, `result` being
+nonce, ciphertext and tag) under HKDF-SHA-256 with salt `epk ‖ rk` (both 65-byte points):
+
+| Seal | Asked with | HKDF input | HKDF info | Answer |
+| --- | --- | --- | --- | --- |
+| first | `rk` | ECDH x coordinate (32) | `kemlock-webauthn-result-v1` | `epk`, `result`, `state` |
+| second | `rk`, `v=2`, `rs` (32 random bytes) | ECDH x coordinate ‖ `rs` | `kemlock-webauthn-result-v2` | `v=2`, `epk`, `result`, `state` |
+
+`rs` travels in the fragment only, so a recorded callback can't be opened by working out an ECDH
+private key. Neither side falls back from the second seal to the first. The server lists
+`webauthn-seal-2`; a known answer is `web/src/lib/webauthnSeal2.vector.json`. The rules for both
+sides are in [self-hosting.md](./self-hosting.md).
 
 Secrets that belong to one account (its TOTP seed, the sealed lists and settings of its email
 and security-key methods, any stored YubiKey or Duo row that is kept but never used, and its
@@ -4188,7 +4780,10 @@ are sealed under the bare purpose; they open as before and are sealed again, bou
 used for a sign-in (the TOTP seed) or written again (the other methods and the recovery code). The
 server also keeps the state of a mailed code that confirms a change, a new address or a report's
 lookup sealed for its account. The short-lived states handed to a client (login states, challenges)
-keep a bare purpose: each carries its own expiry and the account it is for.
+keep a bare purpose: each carries its own expiry and the account it is for. The login state of the
+combined sign-in has the purpose `"sign-in-both"`, and the three steps of a move
+`"account-move-grant"`, `"account-move-ticket"` and `"account-move"`
+([opaque2-pq-spec.md](./opaque2-pq-spec.md), 4.5 and 4.10), so none opens in another's place.
 
 The password records, wrapped vault keys and sealed copies of Secret Keys are kept sealed in their
 columns: `opaque_record`, `opaque2_record`, `wrapped_root_key` and `sealed_secret_key` of `users`,
@@ -4247,6 +4842,10 @@ JavaScript heap (what that does and doesn't stop is below):
   Kit pieces, device-approval boxes, or the browser's non-extractable device/tab AES-GCM keys; and
   mint DPoP proofs (`typ: dpop+jwt`, `alg: ES256`) for API requests. The Secret Key is a handle
   too; it leaves as formatted text only for the sheet and the person's own storage of it.
+- **The second device key** ("Device proofs"): make a DPoP proof and, over it, the second key's
+  signature for a sign-in, a refresh or an approval, with a subject the page names (`dpopSign`);
+  read the stored pair anew before a sign-in, deleting one whose second key can't be read
+  (`dpopForSignIn`); and delete the pair that held a lost or refused key (`dpopRetire`).
 - **Items, Sends and local browser state**: seal and open personal vault items (`kem1`), space
   items under opened collection keys, encrypted space/collection/group names and space security
   reports, Sends (payloads, metadata, `KMA1` files, password proofs, and wrapped link keys), and
@@ -4281,6 +4880,8 @@ JavaScript heap (what that does and doesn't stop is below):
   - There is no raw `"space-chain"` signing operation. Every space-chain record is constructed
     from the worker's own verified chain state, signed under `"space-chain"`, and checked by
     applying it through the shared `kemlock-crypto` verifier before leaving the worker.
+  - `dpopSign` signs with the second device key only the `kemlock/v1/device-proof` message, over a
+    DPoP proof the worker has just made itself, for a purpose and a subject the page names.
   - `signStatement` signs only a 134-byte statement starting with `kemlock/v1/confirm` whose
     confirmer id is the unlocked account, under context `"confirm"` or `"unchained-confirm"`.
   - `manifestSign` signs only bytes that parse as a canonical manifest under context `"manifest"`
@@ -4317,8 +4918,8 @@ in the page can't print a key, and keys don't linger in the page's memory. It is
 **not** a barrier against hostile script running in the vault's origin. Such script can call
 everything the worker offers, so it reads decrypted items, and it can use what the origin keeps in
 IndexedDB and `sessionStorage` without the worker: the non-extractable keys there can't be exported,
-but any script of the origin can use them to decrypt the sealed device or tab copy of the root key.
-It can then take the root key away. Keeping untrusted script out is the job of the delivery controls
+but any script of the origin can use them to decrypt the sealed device or tab copy of the root key,
+and the second device key's seed. It can then take the root key, and that key, away. Keeping untrusted script out is the job of the delivery controls
 below, and replacing the vault key is what to do after a script did run.
 
 **The server serves the web vault's code.** Every time the web vault opens, the browser runs what
@@ -4384,4 +4985,4 @@ web vault.
 its format version and a description, and `SHA256SUMS` lists them. The folder is CC0-1.0 so any
 client may copy it.
 
-Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key), `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give), `prf-wrap-v2.json` (the passkey wrap, version 2), `secret-key-copy.json` (the sealed copy of the Secret Key) and `send-v2.json` (Sends with a password, format 2); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).
+Its files are `account-keys.json`, `password-wrap.json`, `argon2id.json`, `kx1.json`, `sealed-box.json`, `sig1.json`, `sig1-edge.json` (the Ed25519 verification rule's edge cases and their verdicts), `bundle.json`, `kem1.json`, `manifest.json`, `dedup.json`, `dedup-normalise.json`, `server-seal.json`, `opaque.json`, `legacy-ids.json`, `phrase.json`, `private-keys.json`, `prf-wrap.json`, `confirm.json` (member confirmation statements, their signatures and the statements a signature must not cover), `key-box.json` (signed key box statements for a space key and a collection key, their signatures and the statements a signature must not cover), `item-write.json` (signed item writes: envelope hashes, statements, signatures and the statements a signature must not cover), `send.json`, `space-names.json` (names of a space, a collection and a group sealed under a fixed space key), `space-chain.json` (the space chain: a valid chain with every kind, the record encoding, the labelled link, and one chain per refusal with the `seq` and reason a verifier must give), `prf-wrap-v2.json` (the passkey wrap, version 2), `secret-key-copy.json` (the sealed copy of the Secret Key), `send-v2.json` (Sends with a password, format 2), `sign-in.json` (what both sides make from a password sign-in's session key: `deviceMac`, the two `identity.mac`, the move key and `recordMac`) and `device-proof.json` (the second device key's signatures, one per purpose); the `federation-*.json` files of the federation wire formats, listed in `federation-SHA256SUMS`; and `public_suffix_list.dat`, the Public Suffix List snapshot the dedup site rule uses (MPL-2.0, not CC0).

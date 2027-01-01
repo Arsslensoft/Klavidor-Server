@@ -6,7 +6,7 @@ import { clearCopiedSecret } from '@/lib/clipboard';
 import { forgetLoaded, beforeLeaving } from './forget';
 import { vaultCrypto } from '@/crypto-port';
 import { forgetGrant } from '@/features/admin/reauth';
-import { queryClient, session } from './services';
+import { deviceKeys, queryClient, session } from './services';
 
 /** How long signing out waits for the server before switching to background retries. */
 export const SERVER_SIGN_OUT_MS = 3000;
@@ -110,6 +110,7 @@ function createDetachedDevicesApi(held: Tokens) {
       },
     },
     dpop: (htm, htu, nonce, accessToken) => vaultCrypto.dpopProof(htm, htu, nonce, accessToken),
+    device: deviceKeys,
     onSessionEnded: () => {
       tokens = undefined;
     },

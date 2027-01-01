@@ -10,12 +10,14 @@ mod passkey_fakes;
 use axum::Router;
 use axum::http::StatusCode;
 use common::{
-    App, Client, Reply, Req, Session, b64, register_and_sign_in, sign_in_reply, test_device, unb64,
+    App, Client, Reply, Req, Session, b64, finish_body, post_proving, register_and_sign_in,
+    sign_in_reply, signs_in_proving, test_device, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_api_kem::{
     PasskeyRuntime, TwoStepApiDoc, TwoStepRuntime, passkeys_router, two_step_router,
 };
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
 use kemlock_app::ports::{Clock, SecretSeal, TwoFactor, TwoFactorMethod, TwoFactorRepo};
 use kemlock_app::sealed::PURPOSE_TOTP;
@@ -1951,4 +1953,134 @@ async fn a_wrong_code_after_a_right_password_says_so_and_nothing_else_changes() 
         .await;
     assert_eq!(waiting.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(waiting.problem(), "rate-limited");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second device key at a second step (`docs/crypto.md`, "Device proofs").
+
+/// Answers the second step of `challenge` at `path`, proving the second key.
+async fn answers_proving(rig: &Rig, device: &Client, path: &str, challenge: &Value, body: Value) {
+    let subject = unb64(challenge.as_str().expect("a challenge"));
+    signs_in_proving(
+        &rig.app,
+        device,
+        path,
+        &body,
+        &subject,
+        Purpose::Refresh,
+        Purpose::SignIn,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_app_code_step_takes_the_proof_and_the_password_step_stores_nothing() {
+    let rig = rig();
+    // The server keeps the secret's bytes; the app shows them in base32.
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let first = rig
+        .account_with(TwoFactorMethod::Totp, PURPOSE_TOTP, "12345678901234567890")
+        .await;
+    let user = UserId(uuid::Uuid::parse_str(&first.user_id).expect("a UUID"));
+
+    // The password step with a proof gives no tokens, so nothing is registered or kept.
+    let device = rig.device();
+    let (body, login_state) = finish_body(&device, EMAIL).await;
+    let owed = post_proving(
+        &device,
+        "/kem/v1/auth/opaque/finish",
+        None,
+        &body,
+        1,
+        Purpose::SignIn,
+        &unb64(&login_state),
+    )
+    .await;
+    assert_eq!(owed.status, StatusCode::OK, "{:?}", owed.json());
+    assert_eq!(owed.json()["status"], "two_factor_required");
+    let registered = rig.app.store.devices_of(user);
+    assert_eq!(registered.len(), 1);
+    assert_eq!(rig.app.store.second_key_of(registered[0].id), None);
+
+    let challenge = owed.json()["challenge"].clone();
+    let code = common::totp_now(&rig.app, secret);
+    let body = json!({"challenge": challenge, "method": "totp", "code": code});
+    answers_proving(&rig, &device, "/kem/v1/auth/two-factor", &challenge, body).await;
+}
+
+#[tokio::test]
+async fn an_emailed_code_step_takes_the_proof() {
+    let rig = rig();
+    rig.account_with(
+        TwoFactorMethod::Email,
+        PURPOSE_EMAIL,
+        r#"{"email":"old.address@example.org","last_token":null,"token_sent":1700000000,"attempts":0}"#,
+    )
+    .await;
+    let (device, challenge) = rig.asked(json!(["email"])).await;
+    let sent = rig
+        .call(
+            &device,
+            "/kem/v1/auth/two-factor/email/send",
+            json!({"challenge": challenge}),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::NO_CONTENT);
+    let (_, code) = rig.mailbox.last();
+    let body = json!({"challenge": challenge, "code": code});
+    answers_proving(
+        &rig,
+        &device,
+        "/kem/v1/auth/two-factor/email",
+        &challenge,
+        body,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_recovery_code_step_takes_the_proof() {
+    let rig = rig();
+    let (device, session) = rig.plain().await;
+    let token = session.access_token.as_str();
+    let enrol = rig
+        .authed(&device, "POST", &format!("{FACTOR}/totp"), token, None)
+        .await;
+    let secret = enrol.json()["secret"]
+        .as_str()
+        .expect("a secret")
+        .to_owned();
+    let proof = common::password_proof(&device, EMAIL).await;
+    let on = rig
+        .authed(
+            &device,
+            "POST",
+            &format!("{FACTOR}/totp/confirm"),
+            token,
+            Some(json!({"code": common::totp_now(&rig.app, &secret), "proof": proof})),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::NO_CONTENT, "{:?}", on.json());
+    let shown = rig
+        .authed(
+            &device,
+            "POST",
+            &format!("{FACTOR}/recovery-code"),
+            token,
+            Some(json!({"proof": common::totp_now(&rig.app, &secret)})),
+        )
+        .await;
+    assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.json());
+    let code = shown.json()["code"].as_str().expect("a code").to_owned();
+
+    let (other, challenge) = rig.asked(json!(["totp"])).await;
+    let body = json!({"challenge": challenge, "code": code});
+    answers_proving(
+        &rig,
+        &other,
+        "/kem/v1/auth/two-factor/recovery",
+        &challenge,
+        body,
+    )
+    .await;
 }

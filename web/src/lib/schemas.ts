@@ -56,10 +56,10 @@ export const serverBasicsSchema = z.object({
 export type ServerBasicsValues = z.infer<typeof serverBasicsSchema>;
 
 /**
- * What backups can be encrypted to: a Klavidor backup key, as `klavidor-cli backup keygen` prints it
- * (the prefix and 1600 bytes), or an age public key.
+ * What a new backup key may be: a Klavidor backup key, as `klavidor-cli backup keygen` prints it (the
+ * prefix and 1600 bytes). An age key saved before keeps working, and isn't checked while unchanged.
  */
-export const BACKUP_RECIPIENT = /^(?:age1[a-z0-9]{58}|klavidor1-backup-[A-Za-z0-9_-]{2134})$/;
+export const BACKUP_KEY = /^klavidor1-backup-[A-Za-z0-9_-]{2134}$/;
 
 export const serverBasicsResolverSchema = serverBasicsSchema.superRefine((v, ctx) => {
   if (v.join === 'domains' && v.joinDomains === '') {
@@ -74,8 +74,8 @@ export const serverBasicsResolverSchema = serverBasicsSchema.superRefine((v, ctx
     }
   }
   if (v.backups) {
-    if (!BACKUP_RECIPIENT.test(v.backupRecipient)) {
-      ctx.addIssue({ code: 'custom', path: ['backupRecipient'], message: 'error.ageRecipient' });
+    if (!BACKUP_KEY.test(v.backupRecipient)) {
+      ctx.addIssue({ code: 'custom', path: ['backupRecipient'], message: 'error.backupKey' });
     }
     if (!v.serverKeyStored) {
       ctx.addIssue({ code: 'custom', path: ['serverKeyStored'], message: 'error.serverKeyStored' });

@@ -62,8 +62,12 @@ rand_chacha = "0.3.1"
 sha2-opaque = { package = "sha2", version = "0.10.9" }
 
 # Store
-sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-uuid", "with-time", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
-sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+# `runtime-tokio`, not `runtime-tokio-rustls`: that one picks sqlx's TLS on ring, which has no
+# post-quantum key exchange, and sqlx uses ring whenever both are on. The `sqlx` line below picks
+# its TLS on aws-lc-rs instead.
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-uuid", "with-time", "runtime-tokio", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 
 # Web
 axum = { version = "0.8.9", features = ["ws", "macros"] }

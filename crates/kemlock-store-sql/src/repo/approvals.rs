@@ -94,6 +94,7 @@ impl ApprovalRepo for SqlStore {
             public_key: NotSet,
             jkt: NotSet,
             ip: NotSet,
+            client_features: NotSet,
             state: Set(state_str(request.state).to_owned()),
             sealed_key: Set(request.sealed_key.clone()),
             answered_at: Set(request.answered_at.map(utc)),

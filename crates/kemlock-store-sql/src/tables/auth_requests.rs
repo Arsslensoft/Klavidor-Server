@@ -3,7 +3,7 @@
 use crate::convert::{corrupt, utc};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::unlock::{ApprovalId, ApprovalState, AuthRequest};
-use kemlock_domain::{DeviceId, DeviceKind, UserId};
+use kemlock_domain::{Device, DeviceId, DeviceKind, UserId};
 use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
 
@@ -17,6 +17,8 @@ pub struct Model {
     pub device_name: String,
     /// `DeviceKind` as its kebab-case name.
     pub device_kind: String,
+    /// The feature names the new device reported, joined by commas; NULL when it didn't say.
+    pub client_features: Option<String>,
     /// The new device's one-time `kx1` public key.
     pub public_key: Vec<u8>,
     pub jkt: String,
@@ -90,6 +92,10 @@ impl Model {
             device: DeviceId(self.device_id),
             device_name: self.device_name,
             device_kind: kind_from(&self.device_kind)?,
+            client_features: self
+                .client_features
+                .as_deref()
+                .map(Device::features_of_text),
             public_key: self.public_key,
             jkt: self.jkt,
             ip: self.ip,
@@ -113,6 +119,10 @@ pub(crate) fn active(request: &AuthRequest) -> ActiveModel {
         device_id: Set(request.device.0),
         device_name: Set(request.device_name.clone()),
         device_kind: Set(kind_str(request.device_kind).to_owned()),
+        client_features: Set(request
+            .client_features
+            .as_deref()
+            .map(Device::features_text)),
         public_key: Set(request.public_key.clone()),
         jkt: Set(request.jkt.clone()),
         ip: Set(request.ip.clone()),
@@ -175,6 +185,7 @@ mod tests {
             device_id: Uuid::new_v4(),
             device_name: "Firefox".to_owned(),
             device_kind: "kemlock-web".to_owned(),
+            client_features: Some("opaque2".to_owned()),
             public_key: vec![7; 1600],
             jkt: "thumb".to_owned(),
             ip: "203.0.113.0/24".to_owned(),
@@ -190,6 +201,7 @@ mod tests {
         let request = model.clone().into_domain().expect("valid row");
         assert_eq!(request.state, ApprovalState::Approved);
         assert_eq!(request.device_kind, DeviceKind::KemlockWeb);
+        assert_eq!(request.client_features, Some(vec!["opaque2".to_owned()]));
         assert_eq!(request.sealed_key, Some(vec![1, 2, 3]));
         assert_eq!(
             request.approver_auth_time,

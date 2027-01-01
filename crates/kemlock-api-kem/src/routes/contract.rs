@@ -44,7 +44,8 @@ pub(crate) struct ManifestRequest {
     /// The manifest's exact bytes (docs/crypto.md, "Signed manifest"), base64url. The counter is
     /// read from them.
     pub(crate) manifest: String,
-    /// The `sig1` signature over the bytes under context `"manifest"`, 3,373 bytes, base64url.
+    /// The signature over the bytes under context `"manifest"` (`sig1`, 3,373 bytes, or `sig2`,
+    /// 4,691), base64url.
     pub(crate) signature: String,
 }
 
@@ -135,6 +136,12 @@ pub(crate) struct AccountKeysResponse {
     /// The Secret Key sealed under the user key for the person's other devices, when one is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sealed_secret_key: Option<String>,
+    /// The protocol of the account's password record, 1 or 2; absent with no password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_protocol_version: Option<u8>,
+    /// The OPRF epoch of that record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) opaque_epoch: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -256,6 +263,8 @@ where
             bundle_signature: b64url::encode(&keys.bundle_signature),
             sealed_private_keys: b64url::encode(&keys.sealed_private_keys),
             sealed_secret_key: keys.sealed_secret_key.map(|copy| b64url::encode(&copy)),
+            auth_protocol_version: keys.password_record.map(|(protocol, _)| protocol),
+            opaque_epoch: keys.password_record.map(|(_, epoch)| epoch),
         }))
     }
 

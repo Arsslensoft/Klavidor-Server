@@ -17,8 +17,12 @@
 //! The successor of a token is a digest of the token and a random salt stored on it as it is
 //! used. So it can be answered again without being stored, and whether it was used is read from
 //! its own row. The token alone doesn't give it, and neither does a copy of the database.
+//!
+//! A device that holds a second key proves it too (`docs/crypto.md`, "Device proofs"). Its proof
+//! is checked with the token only looked up, so a refused one uses nothing up.
 
 use crate::b64url;
+use crate::devices::pq_proof::{self, KeyHash, Purpose, Shown};
 use crate::error::AppError;
 use crate::platform::{Hasher, Platform};
 use crate::ports::{
@@ -65,18 +69,54 @@ impl<
 > Refresh<U, D, T, K, E, V, F>
 {
     /// `refresh_token` is what the client holds; `jkt` the thumbprint of the DPoP key that signed
-    /// this request, which must be the device's key.
+    /// this request, which must be the device's key. For a client that says nothing of what it
+    /// supports.
     pub async fn execute(&self, refresh_token: &str, jkt: &str) -> Result<TokenPair, AppError> {
+        self.execute_reporting(refresh_token, jkt, None).await
+    }
+
+    /// [`execute`](Self::execute), with what the client says it supports, which replaces what the
+    /// device had. `None` clears it: an app that was rolled back to an older version must not
+    /// keep what the newer one reported.
+    pub async fn execute_reporting(
+        &self,
+        refresh_token: &str,
+        jkt: &str,
+        client_features: Option<Vec<String>>,
+    ) -> Result<TokenPair, AppError> {
+        self.execute_proving(refresh_token, jkt, client_features, None)
+            .await
+    }
+
+    /// [`execute_reporting`](Self::execute_reporting), with the device proof the request showed.
+    /// Required where the device holds a second key, and kept where it holds none and this
+    /// server speaks for the account.
+    pub async fn execute_proving(
+        &self,
+        refresh_token: &str,
+        jkt: &str,
+        client_features: Option<Vec<String>>,
+        shown: Option<Shown<'_>>,
+    ) -> Result<TokenPair, AppError> {
         let raw = b64url::decode(refresh_token)
             .filter(|b| b.len() == 32)
             .ok_or(AppError::Unauthorized)?;
         let now = self.sessions.env.now();
+        let hash = self.sessions.env.sha256(&raw);
+        // Looked at, not used: a proof that is refused costs the token nothing.
+        let found = self
+            .sessions
+            .tokens
+            .find(hash)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        let (held, proven) = self.check_proof(&found, jkt, &raw, shown).await?;
         // Stored on the token if this is its first use.
         let salt = self.sessions.env.bytes::<32>();
         let token = self
             .sessions
             .tokens
-            .take(self.sessions.env.sha256(&raw), now, salt)
+            .take(hash, now, salt)
             .await?
             .ok_or(AppError::Unauthorized)?;
 
@@ -152,18 +192,37 @@ impl<
             return Err(AppError::SessionEnded("security-stamp-changed"));
         }
 
-        // Only the time is written, and only while the device still has this key: sessions may
-        // have been ended since it was read, and writing the whole row back would put its key back.
-        if !self
-            .sessions
-            .devices
-            .touch_seen(device.id, jkt, now)
-            .await?
-        {
-            self.sessions.tokens.revoke_family(token.family).await?;
-            return Err(AppError::SessionEnded("signed-out"));
+        // Only the time and the second key are written, in one conditional write, and only while
+        // the device still has this key: sessions may have been ended since it was read, and
+        // writing the whole row back would put its key back.
+        match pq_proof::keep(&self.sessions.devices, &device, jkt, proven, now).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.sessions.tokens.revoke_family(token.family).await?;
+                return Err(AppError::SessionEnded("signed-out"));
+            }
+            Err(error) => {
+                // Another renewal kept another key since the proof was checked.
+                if matches!(error, AppError::DeviceProofMismatch) {
+                    self.sessions.tokens.revoke_family(token.family).await?;
+                }
+                self.sessions
+                    .record_refused_proof(&error, token.user, token.device)
+                    .await;
+                return Err(error);
+            }
         }
+        self.sessions
+            .record_enrolment(held, proven, token.user, token.device)
+            .await?;
         device.last_seen_at = now;
+        if device.client_features != client_features {
+            self.sessions
+                .devices
+                .set_client_features(device.id, jkt, client_features.as_deref())
+                .await?;
+            device.client_features = client_features;
+        }
         // Only now, with every check passed, does another successor take the old one's place.
         let salt = match again {
             None => salt,
@@ -195,6 +254,37 @@ impl<
             .issue_successor(&user, &device, jkt, rotation(&theirs))
             .await?
             .ok_or(AppError::SessionEnded("refresh-token-reuse"))
+    }
+
+    /// The second key held for the device the token was issued to, and the one the request
+    /// proved, after the two were compared. Neither is looked at where the device is gone or
+    /// has another DPoP key: the checks of the token end that session as they always did.
+    async fn check_proof(
+        &self,
+        token: &RefreshToken,
+        jkt: &str,
+        raw: &[u8],
+        shown: Option<Shown<'_>>,
+    ) -> Result<(Option<KeyHash>, Option<KeyHash>), AppError> {
+        let held = self.sessions.devices.second_key(token.device).await?;
+        // With no hash held and no proof shown there is nothing to check. And a proof is not
+        // looked at for a device that is gone or has another DPoP key: today's rules end that
+        // session.
+        if (held.is_none() && shown.is_none()) || !self.holds_key(token, jkt).await? {
+            return Ok((None, None));
+        }
+        let proven = pq_proof::proven(shown, Purpose::Refresh, raw)?;
+        if let Err(error) = pq_proof::compare(held.as_ref(), proven.as_ref()) {
+            // Another key than the device's: whoever sends it is not the device that enrolled.
+            if matches!(error, AppError::DeviceProofMismatch) {
+                self.sessions.tokens.revoke_family(token.family).await?;
+            }
+            self.sessions
+                .record_refused_proof(&error, token.user, token.device)
+                .await;
+            return Err(error);
+        }
+        Ok((held, proven))
     }
 
     /// Whether `jkt` is the key of the device the token was issued to.

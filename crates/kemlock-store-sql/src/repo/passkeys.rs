@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Whether a password still opens the account's vault.
-fn has_password(account: &users::Model) -> bool {
+pub(super) fn has_password(account: &users::Model) -> bool {
     (account.opaque_record.is_some() || account.opaque2_record.is_some())
         && !account.wrapped_root_key.is_empty()
 }

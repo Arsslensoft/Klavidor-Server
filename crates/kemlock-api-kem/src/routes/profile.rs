@@ -52,7 +52,9 @@ use kemlock_app::AppError;
 use kemlock_app::account_keys::AccountKeys;
 use kemlock_app::devices::{KeyCopyRepo, SignOutDevice};
 use kemlock_app::notices::{Notice, SecurityChange, SecurityChangeNotice};
-use kemlock_app::ports::{Event, EventLog, FirstCopy, TokenSigner, TwoFactorRepo, UserRepo};
+use kemlock_app::ports::{
+    DeviceRepo, Event, EventLog, FirstCopy, TokenSigner, TwoFactorRepo, UserRepo,
+};
 use kemlock_app::profile::{
     ConfirmEmailChange, Credentials, EmailChanges, NewCredentials, OtherDevices, Profile,
     ProfileError, ProfileRepo, ProfileView,
@@ -62,7 +64,7 @@ use kemlock_app::two_step::email_follows;
 use kemlock_crypto::bundle::Bundle;
 use kemlock_crypto::first_password::{self, FirstPassword};
 use kemlock_crypto::sig1;
-use kemlock_domain::{DeviceId, Owner, UserId};
+use kemlock_domain::{Device, DeviceId, Owner, UserId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use time::format_description::well_known::Rfc3339;
@@ -173,6 +175,9 @@ pub(crate) struct ProfileDto {
     auth_protocol_version: u8,
     /// Whether a new device may ask this account to approve its sign-in.
     allow_device_requests: bool,
+    /// The newer ways every device of the account supports: a name is here only when each device
+    /// seen in the last 90 days, and each desktop vault that never reported any, reports it.
+    devices_support: Vec<String>,
 }
 
 impl ProfileDto {
@@ -182,6 +187,7 @@ impl ProfileDto {
         awaits_admin: bool,
         two_step: bool,
         mail: bool,
+        devices_support: Vec<String>,
     ) -> Self {
         Self {
             user_id: view.user.0,
@@ -199,6 +205,7 @@ impl ProfileDto {
             allow_web_vault: view.allow_web_vault,
             auth_protocol_version: view.auth_protocol_version,
             allow_device_requests: view.allow_device_requests,
+            devices_support,
         }
     }
 }
@@ -516,7 +523,9 @@ fn new_credentials(
     })
 }
 
-/// Refuses to move an account to `opaque2`. One that is on it already keeps it: it can't go back.
+/// Refuses to move an account to `opaque2` by writing a password, whatever `strong_sign_in` says:
+/// an account moves only right after a sign-in proved its password, with every device able to
+/// follow (docs/opaque2-pq-spec.md 4.9). One that is on it already keeps it.
 async fn refuse_opaque2<S, P, K>(
     api: &Api<S, P, K>,
     user: UserId,
@@ -527,7 +536,7 @@ where
     P: Crypto,
     K: TokenSigner + Clone + 'static,
 {
-    if asked != Some(2) || api.live.allow_opaque2() {
+    if asked != Some(2) {
         return Ok(());
     }
     let resilience = api.store.resilience(user).await.map_err(AppError::from)?;
@@ -624,6 +633,22 @@ where
 
 // ---- handlers ----
 
+/// `devicesSupport`: what every device of the account that still counts reports.
+async fn devices_support<S, P, K>(api: &Api<S, P, K>, user: UserId) -> Result<Vec<String>, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    let devices = DeviceRepo::list(&api.store, user)
+        .await
+        .map_err(AppError::from)?;
+    Ok(Device::shared_features(
+        &devices,
+        api.crypto.now() - Device::FEATURE_WINDOW,
+    ))
+}
+
 async fn handle_show<S, P, K, R>(
     State(api): State<Api<S, P, K>>,
     Extension(repos): Extension<Arc<Repos<R>>>,
@@ -651,6 +676,7 @@ where
         waits,
         two_step,
         api.hub.notices().mails(),
+        devices_support(&api, authed.actor.user).await?,
     )))
 }
 
@@ -753,6 +779,7 @@ where
         waits,
         two_step,
         api.hub.notices().mails(),
+        devices_support(&api, authed.actor.user).await?,
     )))
 }
 

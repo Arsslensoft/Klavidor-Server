@@ -30,6 +30,18 @@ export interface KdfSettings {
   salt: string;
 }
 
+/** The session key of a finished sign-in; it never leaves the worker. */
+export type SignInHandle = Handle<'sign-in'>;
+/** A move of the account to `opaque2`, with what it keeps of the password; inside the worker. */
+export type MoveHandle = Handle<'account-move'>;
+
+/** One of the server's `opaque2` keys, as prelogin lists them. The binary values are base64url. */
+export interface Opaque2ServerKey {
+  epoch: number;
+  kx1Public: string;
+  signature: string;
+}
+
 export interface OpaqueStart {
   state: OpaqueStateHandle;
   /** base64url, for the server */
@@ -46,6 +58,22 @@ export interface OpaqueLoginFinished {
   /** OPAQUE's `CredentialFinalization`, base64url */
   finalization: string;
   exportKey: ExportKeyHandle;
+}
+
+export interface SignInFinished {
+  /** base64url, for the server */
+  finalization: string;
+  exportKey: ExportKeyHandle;
+  session: SignInHandle;
+}
+
+/** The new record of a move and what goes with it to the server, base64url. */
+export interface MoveRecord {
+  upload: string;
+  wrappedRootKey: string;
+  keyVersion: number;
+  recordMac: string;
+  loginRequest: string;
 }
 
 /** The fields the register route stores, plus the fingerprint to show the owner. */
@@ -584,7 +612,7 @@ export interface ItemWriteFields {
 export interface ItemWriteSignature {
   writer: string;
   writerKeyVersion: number;
-  /** base64url, 3,373 bytes */
+  /** base64url; 3,373 bytes (`sig1`) or 4,691 (`sig2`) */
   writeSignature: string;
 }
 
@@ -738,6 +766,25 @@ export class CryptoError extends Error {
   }
 }
 
+/** What a request needs the second device key for. */
+export interface DeviceAsk {
+  /** 1 sign-in, 2 refresh, 4 approval. */
+  purpose: 1 | 2 | 4;
+  subject: Uint8Array;
+  /** The hash of the key the server last answered this session's tokens to. */
+  enrolled?: string;
+  /** The server refused the request for want of a proof. */
+  required?: boolean;
+}
+
+/**
+ * The second key's part of a request, base64url. `none`: it goes without one. `busy`: the key can't
+ * be used just now. `lost`: the server knows a key this browser no longer has.
+ */
+export type DeviceSigned =
+  | { status: 'signed'; publicKey: string; signature: string; hash: string }
+  | { status: 'none' | 'busy' | 'lost' };
+
 /** The page's view of the worker: `crypto` in index.ts. */
 export interface CryptoApi {
   /** `Argon2id(password, salt, m, t, p)`. A `Uint8Array` is transferred and wiped. */
@@ -754,6 +801,54 @@ export interface CryptoApi {
     masterKey: MasterKeyHandle,
     response: string,
   ): Promise<OpaqueLoginFinished>;
+  /** Fails unless the identity key signed the server's `opaque2` key for its epoch. */
+  verifyOpaque2ServerKey(key: Opaque2ServerKey, identityPublic: string): Promise<void>;
+  /** `opaque2` registration, first message: 1,664 bytes. */
+  opaque2RegisterStart(
+    authSecret: MasterKeyHandle,
+    email: string,
+    server: Opaque2ServerKey,
+  ): Promise<OpaqueStart>;
+  opaque2RegisterFinish(
+    state: OpaqueStateHandle,
+    authSecret: MasterKeyHandle,
+    response: string,
+  ): Promise<OpaqueRegisterFinished>;
+  /** `opaque2` login, first message: 3,296 bytes. */
+  opaque2LoginStart(
+    authSecret: MasterKeyHandle,
+    email: string,
+    server: Opaque2ServerKey,
+  ): Promise<OpaqueStart>;
+  opaque2LoginFinish(
+    state: OpaqueStateHandle,
+    authSecret: MasterKeyHandle,
+    response: string,
+  ): Promise<OpaqueLoginFinished>;
+  /** The last message of a combined sign-in with `opaque1` (1) or `opaque2` (2): the session key
+   * it agreed stays in the worker, behind a handle. */
+  signInFinish(
+    protocol: 1 | 2,
+    state: OpaqueStateHandle,
+    secret: MasterKeyHandle,
+    response: string,
+  ): Promise<SignInFinished>;
+  /** The finish call's `deviceMac`, for this browser's DPoP key. */
+  signInDeviceMac(session: SignInHandle): Promise<string>;
+  /** Whether `mac` is the server's `identity.mac` of this sign-in for `identityPublic`. */
+  signInIdentityOk(session: SignInHandle, identityPublic: string, mac: string): Promise<boolean>;
+  /** Starts a move from a sign-in whose identity check passed; consumes `session`. */
+  accountMoveBegin(
+    session: SignInHandle,
+    passwordKey: MasterKeyHandle,
+    authSecret: MasterKeyHandle,
+  ): Promise<MoveHandle>;
+  /** The move's registration request, made only for a key the proven identity signed. */
+  accountMoveRegisterStart(move: MoveHandle, email: string, server: Opaque2ServerKey): Promise<string>;
+  /** The new record and the open account's root key wrapped for it. */
+  accountMoveRecord(move: MoveHandle, response: string, accountId: string): Promise<MoveRecord>;
+  /** The trial sign-in's last message, given only when the new wrap opened to the same root key. */
+  accountMoveTrial(move: MoveHandle, loginResponse: string): Promise<string>;
   /**
    * Wraps the open account's root key under a new master key and OPAQUE export key, for a change
    * of master password or sign-in address (docs/crypto.md, "Changing the master password and the
@@ -817,6 +912,21 @@ export interface CryptoApi {
    * `htu` may carry a query; it is dropped.
    */
   dpopProof(htm: string, htu: string, nonce?: string, accessToken?: string): Promise<string>;
+  /**
+   * A DPoP proof and, over it, the second device key's signature (docs/crypto.md, "Device
+   * proofs"). The second key never leaves the worker.
+   */
+  dpopSign(
+    htm: string,
+    htu: string,
+    nonce: string | undefined,
+    accessToken: string | undefined,
+    ask: DeviceAsk,
+  ): Promise<{ proof: string; device: DeviceSigned }>;
+  /** Before a sign-in: reads the stored keys anew, dropping a pair whose second key is unreadable. */
+  dpopForSignIn(): Promise<void>;
+  /** After a mismatch or a loss: deletes the pair while it still holds the key of `hash`. */
+  dpopRetire(hash?: string): Promise<void>;
   /** A TOTP enrolment: a fresh secret, or the URI for `secret` (base32) when given. */
   totpUri(secret?: string, options?: TotpOptions): Promise<TotpEnrolment>;
 
@@ -871,6 +981,8 @@ export interface CryptoApi {
       | MasterKeyHandle
       | ExportKeyHandle
       | OpaqueStateHandle
+      | SignInHandle
+      | MoveHandle
       | EmergencyKeyHandle
       | DeviceKeyHandle
       | ApprovedKeyHandle
@@ -1246,6 +1358,18 @@ export interface CryptoApi {
 
 /** Every operation the worker answers, with its arguments and result. */
 export interface Ops {
+  verifyOpaque2ServerKey: { args: Parameters<CryptoApi['verifyOpaque2ServerKey']>; result: Awaited<ReturnType<CryptoApi['verifyOpaque2ServerKey']>> };
+  opaque2RegisterStart: { args: Parameters<CryptoApi['opaque2RegisterStart']>; result: Awaited<ReturnType<CryptoApi['opaque2RegisterStart']>> };
+  opaque2RegisterFinish: { args: Parameters<CryptoApi['opaque2RegisterFinish']>; result: Awaited<ReturnType<CryptoApi['opaque2RegisterFinish']>> };
+  opaque2LoginStart: { args: Parameters<CryptoApi['opaque2LoginStart']>; result: Awaited<ReturnType<CryptoApi['opaque2LoginStart']>> };
+  opaque2LoginFinish: { args: Parameters<CryptoApi['opaque2LoginFinish']>; result: Awaited<ReturnType<CryptoApi['opaque2LoginFinish']>> };
+  signInFinish: { args: Parameters<CryptoApi['signInFinish']>; result: Awaited<ReturnType<CryptoApi['signInFinish']>> };
+  signInDeviceMac: { args: Parameters<CryptoApi['signInDeviceMac']>; result: Awaited<ReturnType<CryptoApi['signInDeviceMac']>> };
+  signInIdentityOk: { args: Parameters<CryptoApi['signInIdentityOk']>; result: Awaited<ReturnType<CryptoApi['signInIdentityOk']>> };
+  accountMoveBegin: { args: Parameters<CryptoApi['accountMoveBegin']>; result: Awaited<ReturnType<CryptoApi['accountMoveBegin']>> };
+  accountMoveRegisterStart: { args: Parameters<CryptoApi['accountMoveRegisterStart']>; result: Awaited<ReturnType<CryptoApi['accountMoveRegisterStart']>> };
+  accountMoveRecord: { args: Parameters<CryptoApi['accountMoveRecord']>; result: Awaited<ReturnType<CryptoApi['accountMoveRecord']>> };
+  accountMoveTrial: { args: Parameters<CryptoApi['accountMoveTrial']>; result: Awaited<ReturnType<CryptoApi['accountMoveTrial']>> };
   masterKey: { args: [password: string | Uint8Array, kdf: KdfSettings]; result: MasterKeyHandle };
   secretKeyV2Generate: { args: []; result: GeneratedSecretKey };
   secretKeyV2Check: { args: [text: string]; result: { problem?: SecretKeyProblem } };
@@ -1325,6 +1449,12 @@ export interface Ops {
     args: [htm: string, htu: string, nonce?: string, accessToken?: string];
     result: string;
   };
+  dpopSign: {
+    args: [htm: string, htu: string, nonce: string | undefined, accessToken: string | undefined, ask: DeviceAsk];
+    result: { proof: string; device: DeviceSigned };
+  };
+  dpopForSignIn: { args: []; result: void };
+  dpopRetire: { args: [hash?: string]; result: void };
   totpUri: { args: [secret?: string, options?: TotpOptions]; result: TotpEnrolment };
   sendNewKey: { args: []; result: string };
   sealSend: { args: [input: SealSendInput]; result: SealedSend };

@@ -26,7 +26,7 @@
 // server without `rotation-2` takes neither an account that is in a space nor one with replicas, and
 // both are refused here or there.
 import { ApiError, isApiError, keysMayHaveChanged } from '@/api/errors';
-import { type Api, tokensFromResponse } from '@/api/client';
+import { type Api, renewedTokens } from '@/api/client';
 import type { Session } from '@/app/session';
 import type { Proof } from '@/api/twoStep';
 import type {
@@ -45,7 +45,8 @@ import type { CryptoPort } from '@/crypto-port';
 import type { ChainView } from '@/crypto/types';
 import {
   type PasswordKeyCrypto,
-  type PreloginApi,
+  type RecheckApi,
+  type RecordProtocol,
   derivePasswordAuthKeys,
   passwordLogin,
 } from '@/features/auth/signIn';
@@ -72,6 +73,7 @@ import {
   moveSpaces,
   prepareSpaces,
 } from './rotationSpaces';
+import { type RecordCrypto, assertCanRecord, registerRecord } from './newRecord';
 
 /** What the server lists when it replaces the key of an account in spaces or with replicas. */
 export const ROTATION_FEATURE = 'rotation-2';
@@ -212,16 +214,17 @@ export function rotationSession(
     keep: (tokens: TokenResponse) => {
       // Sealed for the old key version: a reload asks for the master password.
       session.sealedRoot.clear();
-      session.keepForReload(tokensFromResponse(tokens, now()));
+      session.keepForReload(renewedTokens(tokens, now(), session.tokenStore.get()));
     },
-    use: (tokens: TokenResponse) => session.tokenStore.set(tokensFromResponse(tokens, now())),
+    use: (tokens: TokenResponse) =>
+      session.tokenStore.set(renewedTokens(tokens, now(), session.tokenStore.get())),
   };
 }
 
 export interface RotationDeps {
   api: RotationApi &
-    PreloginApi &
-    Pick<Api, 'opaqueStart' | 'sync'> &
+    RecheckApi &
+    Pick<Api, 'sync'> &
     Partial<Pick<ProfileApi, 'credentialsStart'>>;
   sends: Pick<SendsApi, 'list'>;
   crypto: PasswordKeyCrypto &
@@ -563,7 +566,13 @@ async function sealedCopyOfText(deps: RotationDeps, secretKey: string | undefine
 }
 
 /** A new password record made with a new Secret Key, and the new root key's wrap under it. */
-async function newCredential(deps: RotationDeps, password: string, secretKey: string, salt: Uint8Array) {
+async function newCredential(
+  deps: RotationDeps,
+  password: string,
+  secretKey: string,
+  salt: Uint8Array,
+  account: { record: RecordProtocol; email: string },
+) {
   const { opaqueRegisterStart, opaqueRegisterFinish, rotationWrapPasswordV3, rotationSecretKeyCopySeal } =
     deps.crypto;
   const { credentialsStart } = deps.api;
@@ -576,24 +585,27 @@ async function newCredential(deps: RotationDeps, password: string, secretKey: st
   ) {
     throw new Error('the Secret Key crypto is unavailable');
   }
+  const { record } = account;
+  assertCanRecord(record);
   const keys = await derivePasswordAuthKeys(deps.crypto, password, { ...NEW_ACCOUNT_KDF, salt }, secretKey);
   let exportKey: Uint8Array | undefined;
   let wrapped = false;
   try {
     if (!keys.secretKey) throw new Error('the Secret Key crypto is unavailable');
-    const first = await opaqueRegisterStart(keys.opaqueKey);
-    const started = await credentialsStart(encodeB64(first.request)).catch(async (error: unknown) => {
-      // The registration state is not finished then: the worker drops it.
-      await deps.crypto.release(first.state).catch(() => undefined);
-      throw error;
-    });
-    const second = await opaqueRegisterFinish(first.state, keys.opaqueKey, decodeB64(started.response));
-    exportKey = second.exportKey;
+    const registered = await registerRecord(
+      deps.crypto as RecordCrypto,
+      record,
+      account.email,
+      keys.opaqueKey,
+      (request) =>
+        record.protocol === 2 ? credentialsStart(request, undefined, 2) : credentialsStart(request),
+    );
+    exportKey = registered.exportKey;
     const wrap = await rotationWrapPasswordV3(keys.passwordKey, keys.secretKey, exportKey);
     wrapped = true;
     return {
-      ticket: started.ticket,
-      upload: encodeB64(second.upload),
+      ticket: registered.ticket,
+      upload: registered.upload,
       kdf: { ...NEW_ACCOUNT_KDF, salt: encodeB64(salt) },
       secretKeyVersion: 2 as const,
       wrappedRootKey: encodeB64(wrap),
@@ -627,11 +639,13 @@ async function logIn(deps: RotationDeps, input: RotationInput) {
  * the person, so that a mistyped one costs nothing. The key that did is kept in this browser.
  */
 async function checkPassword(deps: RotationDeps, input: RotationInput): Promise<void> {
-  const { keys, exportKey } = await logIn(deps, input);
+  const { keys, exportKey, record } = await logIn(deps, input);
   if (keys.opaqueKey !== keys.passwordKey) await deps.crypto.release(keys.opaqueKey).catch(() => undefined);
   if (keys.secretKey) await deps.crypto.release(keys.secretKey).catch(() => undefined);
   await deps.crypto.release(keys.passwordKey).catch(() => undefined);
   await deps.crypto.release(exportKey).catch(() => undefined);
+  // Said now rather than once everything is staged: a new Secret Key needs a new record.
+  if (input.newSecretKey !== undefined) assertCanRecord(record);
 }
 
 /**
@@ -646,7 +660,10 @@ async function proveAndWrap(deps: RotationDeps, input: RotationInput, random: (n
   let wrapped = false;
   try {
     if (input.newSecretKey !== undefined) {
-      const made = await newCredential(deps, input.password, input.newSecretKey, random(16));
+      const made = await newCredential(deps, input.password, input.newSecretKey, random(16), {
+        record: login.record,
+        email: input.email,
+      });
       return { passwordOnly, fields: { ...proof, ...made } };
     }
     if (keys.secretKey) {

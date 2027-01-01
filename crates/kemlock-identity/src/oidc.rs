@@ -458,6 +458,7 @@ impl OidcClient {
     /// operator enables `KEMLOCK_SSO_ALLOW_PRIVATE`). Cloud metadata, link-local, `0.0.0.0/8`,
     /// unspecified, multicast, broadcast, and transition forms of those are always refused.
     pub fn allowing_private(allow_private: bool) -> Result<Self, SsoError> {
+        crate::install_crypto_provider();
         let inner = reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

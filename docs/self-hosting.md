@@ -129,6 +129,22 @@ is the UTF-8 `state`. Only the app, which holds the private half of `rk`, can op
 fails the page sends nothing. The extension's addresses are not sealed: they are https addresses of
 an extension on the allowlist that no other app can claim.
 
+P-256 alone would not protect a callback that another app kept: someone with a quantum computer could
+work out the private half of `rk` from the public key and open it later. So a server that lists
+`webauthn-seal-2` in `GET /kem/v1/config` takes a second secret. The app adds `v=2` and `rs`
+(base64url of 32 random bytes, new for each request) to the fragment beside `rk`; the fragment never
+reaches a server. The HKDF input is then the ECDH shared secret followed by `rs`, the info is
+`kemlock-webauthn-result-v2`, the salt, cipher and additional data are as above, and the callback
+also carries `v=2`. **A request for the second seal is never answered under the first**: the page
+does nothing for a `v` it doesn't know, for `rs` without `v=2`, for `v=2` without exactly 32 bytes
+of `rs`, or for either of them with any address but the app's. The app reads nothing but a `v=2`
+answer to a `v=2` request. An app that sends neither is answered as before, and a server without the
+feature is asked as before. So until both the app and the server are updated, the answer has P-256
+alone to protect it. The browser may keep the address it first opened, `rs` included, in its history:
+whoever can read that history and also holds the callback is back to having only P-256 to break.
+The known answer is `web/src/lib/webauthnSeal2.vector.json`
+(`node scripts/webauthn-seal-vector.mjs`, from `web/`).
+
 That address only ever carries the result of creating a credential. On iOS the callback reaches only
 the session that opened the page, but on Android any app can claim the `kemlock` scheme, and an
 assertion (a sign-in answer) plus the PRF output that opens the vault would let it sign in and
@@ -186,8 +202,18 @@ confirms with one of those. The master password alone confirms only for an accou
 page of this server, which takes only options the server signed, for five minutes. The signing key
 comes from `server.key`, so every replica has the same one.
 
-**Older sign-in protocol.** No new account or password can use the `opaque2` protocol: no app signs
-in with it. The setting that allows it only keeps accounts that already use it working.
+**Stronger password sign-in.** `KEMLOCK_STRONG_SIGN_IN`, or `strong_sign_in` in the console
+(Settings, Security), says which accounts get the `opaque2` protocol. It keeps sign-ins recorded
+from now on safe from future quantum computers. Older apps can't sign in to an account that has it.
+
+- `off`, the default: no account is started on it or moved to it;
+- `new-accounts`: new accounts start on it when the app they sign up with can;
+- `everyone`: each other account also moves the next time its owner signs in with the password,
+  once every device that still counts says it can. A phone or browser counts for 90 days after it
+  was last seen.
+
+Accounts that have it keep it, whatever you choose later. Once any account has it, don't go back to
+an older version of this server: it can't sign that account in.
 
 ## Mail, push and live sync
 
@@ -480,8 +506,7 @@ or only behind is written again from the copy. To put a file of your own in its 
 server, replace the file and start it: a file that changed while the database did not is stored.
 To have the copy dropped, stop every server and run
 `klavidor-cli forget-key-copy <file> --yes`; the next start stores the file it finds, or makes a new
-key when there is none. A new token signing key signs everybody out and a new federation identity
-unpairs every peer. Never make `opaque-setup.sealed` or the `opaque2` files anew on a server with
+key when there is none. A new federation identity unpairs every peer. Never make `opaque-setup.sealed` or the `opaque2` files anew on a server with
 accounts: no password would work again. Get those back from a backup.
 
 ## Docker and Compose
@@ -538,7 +563,7 @@ database is PostgreSQL, attachments are in S3 (`blob.type=s3`, settings in `extr
 replica shares one server key (`serverKey.existingSecret`) and persistence is off, because a
 SQLite file and a local folder can't be shared. The PVC is kept when the release is deleted.
 
-The other keys (token signing, OPAQUE, the `opaque2` identity and the federation identity) are
+The other keys (OPAQUE, the `opaque2` identity and the federation identity) are
 files sealed under the server key, with a copy in the database that every replica takes, so they
 agree and survive a pod's replacement. A server that already has the files stores them when it
 first starts with this release. A release before this one made new ones in every pod: a phone that
@@ -704,6 +729,20 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
 | nginx | `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers on the two WebSocket routes; `client_max_body_size` at the file limit |
 | HAProxy | A long `timeout tunnel`, such as `1h`, so idle WebSockets stay open |
 
+- Post-quantum connections. The connections Klavidor opens itself (sign-in provider, database,
+  push, mail, other servers) offer the hybrid key exchange X25519MLKEM768 first, and use an older
+  one where the other side has no more than that. What a phone or a browser negotiates with your
+  server is decided by the proxy or tunnel in front of it. Caddy needs a current release. nginx
+  needs OpenSSL 3.5 or newer, and
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;` beside its certificate. To check, with
+  OpenSSL 3.5 or newer:
+
+  ```sh
+  openssl s_client -connect vault.example.com:443 -groups X25519MLKEM768 </dev/null
+  ```
+
+  The connection opens and names `X25519MLKEM768` when the proxy has it, and the handshake fails
+  when it doesn't. The command offers that group alone; other clients still connect either way.
 - Real client IPs. The header named by `KEMLOCK_IP_HEADER` is trusted only from the addresses in
   `KEMLOCK_TRUSTED_PROXIES`, so rate limits and connection caps see the real client. Set both:
   without them every client looks like the proxy and shares one budget, so a few slow requests

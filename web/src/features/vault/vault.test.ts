@@ -129,6 +129,20 @@ describe('saving', () => {
     expect(old.data?.['addedAt']).toBeUndefined();
   });
 
+  it('leaves an ML-DSA passkey as it was, in an item of its own and inside a login', async () => {
+    const { store, deps } = setup();
+    const passkey = { credentialId: 'Y3JlZA', rpId: 'example.org', privateKey: 'MDQCAQAw', algorithm: -50 };
+    const own = await saveItem(deps, store, { kind: 'passkey', owner: OWNER, fields: { name: 'Site', ...passkey } });
+    const edited = await saveItem(deps, store, { existing: own, kind: 'passkey', owner: OWNER, fields: { links: [] } });
+    expect(edited.data).toMatchObject(passkey);
+    const restored = await restoreItem(deps, store, await trashItem(deps, store, edited));
+    expect(restored.data).toMatchObject(passkey);
+
+    const held = await saveItem(deps, store, { kind: 'login', owner: OWNER, fields: { name: 'Mail', passkeys: [passkey] } });
+    const renamed = await saveItem(deps, store, { existing: held, kind: 'login', owner: OWNER, fields: { name: 'Mail 2' } });
+    expect(renamed.data?.['passkeys']).toEqual([passkey]);
+  });
+
   it('removes a field the form cleared', async () => {
     const { store, deps } = setup();
     const first = await saveItem(deps, store, {

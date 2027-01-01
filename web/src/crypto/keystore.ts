@@ -4,13 +4,64 @@
 
 import { CryptoError } from './types';
 
+/**
+ * The second device key of a DPoP pair (docs/crypto.md, "Device proofs"): its ML-DSA-87 public key
+ * in the clear, so that a transaction can compare it, and its seed sealed under a non-extractable
+ * AES-256-GCM key made for that seed alone.
+ */
+export interface SecondKey {
+  publicKey: Uint8Array;
+  wrapKey: CryptoKey;
+  iv: Uint8Array;
+  sealed: Uint8Array;
+}
+
+/**
+ * One record: the DPoP pair and, beside it, its second key. `privateKey` and `publicKey` keep their
+ * names, so that a tab with older code still reads the record.
+ */
+export interface DeviceKeys extends CryptoKeyPair {
+  second?: SecondKey;
+}
+
+const SECOND_PUBLIC_KEY = 2592;
+const SEALED_SEED = 32 + 16;
+const IV = 12;
+
+const isBytes = (value: unknown, length: number): value is Uint8Array =>
+  ArrayBuffer.isView(value) && value.byteLength === length;
+
+/** Whether a stored second key has all it needs; whether its seed still opens is another matter. */
+export function wellFormedSecond(value: unknown): value is SecondKey {
+  if (typeof value !== 'object' || value === null) return false;
+  const { publicKey, wrapKey, iv, sealed } = value as Partial<SecondKey>;
+  return (
+    isBytes(publicKey, SECOND_PUBLIC_KEY) &&
+    isBytes(iv, IV) &&
+    isBytes(sealed, SEALED_SEED) &&
+    typeof wrapKey === 'object' &&
+    wrapKey !== null
+  );
+}
+
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, at) => byte === b[at]);
+}
+
 export interface KeyStore {
-  load(): Promise<CryptoKeyPair | undefined>;
+  load(): Promise<DeviceKeys | undefined>;
   /**
    * Stores the pair unless one is there already, and says whether it did, as the device key does:
    * two tabs that both find the store empty must end with one key.
    */
-  add(pair: CryptoKeyPair): Promise<boolean>;
+  add(pair: DeviceKeys): Promise<boolean>;
+  /** Gives the stored pair `second` only while it has none, in one transaction. */
+  addSecond(second: SecondKey): Promise<void>;
+  /**
+   * Deletes the pair, in one transaction, only while its second key is the one with `publicKey`, or
+   * one that can't be read (missing or malformed). Another tab's newer pair stays.
+   */
+  retire(publicKey?: Uint8Array): Promise<void>;
   clear(): Promise<void>;
 }
 
@@ -48,24 +99,62 @@ async function withStore<T>(
   }
 }
 
+/**
+ * One read-write transaction, over only when it has committed: a save counts from then, not from
+ * its request's success.
+ */
+async function committed(factory: IDBFactory, step: (store: IDBObjectStore) => void): Promise<void> {
+  const db = await open(factory);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new CryptoError('unavailable'));
+      step(tx.objectStore(STORE));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 /** The key store the worker uses. `factory` is injectable for tests. */
 export function indexedDbKeyStore(factory: IDBFactory = indexedDB): KeyStore {
+  /** Reads the record and lets `step` change it, inside one transaction. */
+  const change = (step: (store: IDBObjectStore, held: DeviceKeys) => void) =>
+    committed(factory, (store) => {
+      const read = store.get(RECORD);
+      read.onsuccess = () => {
+        const held = read.result as DeviceKeys | undefined;
+        if (held) step(store, held);
+      };
+    });
   return {
     async load() {
       const value = await withStore(factory, 'readonly', (s) => s.get(RECORD));
-      return value as CryptoKeyPair | undefined;
+      return value as DeviceKeys | undefined;
     },
     async add(pair) {
       try {
-        await withStore(factory, 'readwrite', (s) => s.add(pair, RECORD));
+        await committed(factory, (s) => void s.add(pair, RECORD));
         return true;
       } catch (error) {
         if ((error as { name?: unknown } | null)?.name === 'ConstraintError') return false;
         throw error;
       }
     },
+    addSecond: (second) =>
+      change((store, held) => {
+        if (!held.second) store.put({ ...held, second }, RECORD);
+      }),
+    retire: (publicKey) =>
+      change((store, held) => {
+        const second = held.second;
+        if (!wellFormedSecond(second) || (publicKey && sameBytes(second.publicKey, publicKey))) {
+          store.delete(RECORD);
+        }
+      }),
     async clear() {
-      await withStore(factory, 'readwrite', (s) => s.delete(RECORD));
+      await committed(factory, (s) => void s.delete(RECORD));
     },
   };
 }

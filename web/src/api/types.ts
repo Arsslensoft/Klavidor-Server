@@ -67,6 +67,115 @@ export interface PreloginResponse {
   kdf: KdfDto;
   secretKeyVersion?: number;
   opaqueEpoch?: number;
+  authProtocolVersion?: number;
+  oprfSuite?: number;
+  serverIdentityPublic?: string | null;
+  /** 2 where the server offers the combined sign-in; absent on older ones. */
+  signIn?: number;
+  /** The `opaque2` keys a sign-in tries, newest first. */
+  serverKeys?: ServerKeyDto[];
+}
+
+export interface ServerKeyDto {
+  epoch: number;
+  kx1Public: string;
+  signature: string;
+}
+
+/** One `opaque2` attempt of a combined sign-in: the members of a login request. */
+export interface SignInAttempt {
+  epoch: number;
+  clientNonce: string;
+  ctS: string;
+  ephCPk: string;
+  sealedOprfReq: string;
+}
+
+/** `POST /kem/v2/auth/sign-in/start`. */
+export interface SignInStartRequest {
+  email: string;
+  opaque1Request: string;
+  attempts: SignInAttempt[];
+}
+
+export interface SignInAnswer {
+  epoch: number;
+  serverNonce: string;
+  ctE: string;
+  ctC: string;
+  sealedOprfAndEnvelope: string;
+  serverMac: string;
+}
+
+export interface SignInStartResponse {
+  loginState: string;
+  opaque1Response?: string | null;
+  answers: SignInAnswer[];
+}
+
+/** `POST /kem/v2/auth/sign-in/finish`. */
+export interface SignInFinishRequest {
+  email: string;
+  loginState: string;
+  protocol: 1 | 2;
+  /** With protocol 2 only. */
+  epoch?: number;
+  finalization: string;
+  deviceMac: string;
+  device: DeviceDto;
+}
+
+/** `POST /kem/v2/auth/register/start`: an `opaque2` registration request. */
+export interface RegisterStart2Request {
+  email: string;
+  epoch: number;
+  request: string;
+  setupGrant?: string | null;
+  inviteToken?: string;
+}
+
+export interface RegisterStart2Response {
+  epoch: number;
+  response: string;
+}
+
+/** `POST /kem/v2/account/sign-in/start`: a move's first step. */
+export interface MoveStartRequest {
+  grant: string;
+  request: string;
+}
+
+export interface MoveStartResponse {
+  epoch: number;
+  response: string;
+  ticket: string;
+}
+
+/** `POST /kem/v2/account/sign-in/prove`: the new record, tried before it is stored. */
+export interface MoveProveRequest {
+  ticket: string;
+  upload: string;
+  wrappedRootKey: string;
+  keyVersion: number;
+  loginRequest: string;
+  recordMac: string;
+}
+
+export interface MoveProveResponse {
+  pending: string;
+  loginResponse: string;
+}
+
+/** `POST /kem/v2/account/sign-in/commit`. */
+export interface MoveCommitRequest {
+  pending: string;
+  finalization: string;
+}
+
+/** The server's proof of its identity key in a finish answer. */
+export interface IdentityDto {
+  publicKey: string;
+  mac: string;
 }
 
 export interface MethodsResponse {
@@ -135,6 +244,8 @@ export interface DeviceDto {
   id?: string | null;
   name: string;
   kind?: DeviceKind | null;
+  /** Only for a server that lists `client-features`. */
+  clientFeatures?: string[];
 }
 
 export interface OpaqueFinishRequest {
@@ -153,6 +264,8 @@ export interface TokenResponse {
   userId: string;
   deviceId: string;
   admin: boolean;
+  /** After a second step of a password sign-in: the account may move to `opaque2`. */
+  moveGrant?: string | null;
 }
 
 export interface SignInResponse {
@@ -161,6 +274,8 @@ export interface SignInResponse {
   challenge?: string | null;
   methods?: string[] | null;
   rekeyOpaqueEpoch?: number | null;
+  identity?: IdentityDto | null;
+  moveGrant?: string | null;
 }
 
 export interface TwoFactorRequest {
@@ -172,6 +287,8 @@ export interface TwoFactorRequest {
 export interface RefreshRequest {
   grantType: 'refresh_token';
   refreshToken: string;
+  /** Only for a server that lists `client-features`. */
+  clientFeatures?: string[];
 }
 
 export interface TotpEnrolResponse {
@@ -268,7 +385,10 @@ export interface AccountKeysResponse {
   /** The exchange and signing private keys sealed under the user key. */
   sealedPrivateKeys: string;
   /** The account's Secret Key sealed under the user key, when the server holds a copy. */
-  sealedSecretKey?: string;
+  sealedSecretKey?: string | null;
+  /** Present when the account has a password record, on a server that offers `opaque2`. */
+  authProtocolVersion?: number | null;
+  opaqueEpoch?: number | null;
 }
 
 /** An RFC 9457 problem. `type` is `urn:kemlock:problem:<slug>`. */

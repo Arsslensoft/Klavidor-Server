@@ -11,6 +11,7 @@ use kemlock_api_kem::agents_router;
 use kemlock_api_kem::state::AgentPushHook;
 use kemlock_api_kem::testing::DpopSigner;
 use kemlock_app::agents::{MemoryAgentRepo, approver_device_pop_message};
+use kemlock_app::devices::pq_proof::Purpose;
 use kemlock_app::federation_view::{
     BoxFut, FederationView, Resolution, SharedView, SiblingSet, VaultServers,
 };
@@ -25,6 +26,7 @@ use kemlock_crypto::agent1::pairing::{
     pairing_check_code, runner_pk_hash, sas_phone_commit, sas_word_indexes, sign_enroll_candidate,
     verify_enroll_candidate,
 };
+use kemlock_crypto::device_proof as wire;
 use kemlock_crypto::hash::sha256;
 use kemlock_crypto::kx1;
 use kemlock_crypto::sig::{SigSigningKey, SigSuite, context as sig_ctx};
@@ -1284,6 +1286,120 @@ async fn a_spent_runner_refresh_token_after_its_grace_or_with_another_key_revoke
                 .status,
             StatusCode::UNAUTHORIZED,
             "the successor goes with the reused token"
+        );
+    }
+}
+
+/// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
+async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
+    const PATH: &str = "/kem/v1/agents/runner/token/refresh";
+    let subject = unb64(
+        refresh_token
+            .strip_prefix("klv_rr_")
+            .expect("a runner token"),
+    );
+    let mut attempt = 0;
+    loop {
+        let dpop = runner.proof_for("POST", PATH, None);
+        let mut body = json!({"refreshToken": refresh_token});
+        if let Some(seed) = seed {
+            let seed = [seed; wire::SEED_LEN];
+            body["deviceProof"] = json!({
+                "publicKey": b64(&wire::public_key(&seed).expect("a public key")),
+                "signature": b64(
+                    &wire::sign(&seed, Purpose::Refresh, &dpop, &subject).expect("a signature")
+                ),
+            });
+        }
+        let reply = runner
+            .once(
+                "POST",
+                PATH,
+                &Req {
+                    proof: Some(dpop),
+                    body: Some(body),
+                    ..Req::default()
+                },
+            )
+            .await;
+        attempt += 1;
+        if attempt == 1
+            && reply.status == StatusCode::UNAUTHORIZED
+            && reply.problem() == "use-dpop-nonce"
+        {
+            continue;
+        }
+        return reply;
+    }
+}
+
+#[tokio::test]
+async fn a_runner_with_a_second_key_must_prove_it() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-second-key@example.org").await;
+    let runner = h.eddsa_client();
+    let rc = RunnerCrypto::generate(0x31);
+    let (_, _, first) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x31).await;
+    let tokens = |reply: &common::Reply| {
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+        let json = reply.json();
+        (
+            json["accessToken"].as_str().expect("access").to_owned(),
+            json["refreshToken"].as_str().expect("refresh").to_owned(),
+        )
+    };
+    let refused = |reply: common::Reply, slug: &str| {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
+        assert_eq!(reply.problem(), slug);
+        assert_eq!(reply.header("www-authenticate"), None);
+    };
+
+    // The first proof enrols.
+    let (_, second) = tokens(&refresh_runner(&runner, &first, Some(1)).await);
+    refused(
+        refresh_runner(&runner, &second, None).await,
+        "device-proof-required",
+    );
+    // Also for the replaced token, which is still within its grace.
+    refused(
+        refresh_runner(&runner, &first, None).await,
+        "device-proof-required",
+    );
+    let (access, third) = tokens(&refresh_runner(&runner, &second, Some(1)).await);
+
+    // Another key revokes the runner: it has to pair again.
+    refused(
+        refresh_runner(&runner, &third, Some(2)).await,
+        "device-proof-mismatch",
+    );
+    assert_eq!(
+        runner
+            .get_authed("/kem/v1/agents/runner/inbox", &access)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh_runner(&runner, &third, Some(1)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Each event names the runner.
+    let runner_id = Uuid::from_bytes(rc.runner_id).to_string();
+    let events = h.app.store.events();
+    for action in [
+        "auth.second_key_enrolled",
+        "auth.second_key_missing",
+        "auth.second_key_mismatch",
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.action == action && e.target.as_deref() == Some(runner_id.as_str())),
+            "{action}"
         );
     }
 }

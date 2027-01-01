@@ -12,6 +12,7 @@ import {
 import { useState } from 'react';
 import { useKindCounts } from '@/features/vault/hooks';
 import { KIND_ORDER, kindIcon, kindPluralLabel } from '@/features/vault/kinds';
+import { DeviceKeyBanner } from '@/features/account/DeviceKeyBanner';
 import { OnlyWayInBanner } from '@/features/account/OnlyWayInBanner';
 import { RecoveryRequestBanner } from '@/features/account/RecoveryRequestBanner';
 import { SecretKeyBanner } from '@/features/secretKey/SecretKeyBanner';
@@ -249,6 +250,7 @@ function OpenVaultShell() {
           </Link>
         </nav>
         <main id="main" className="page" tabIndex={-1}>
+          <DeviceKeyBanner />
           <FailoverBanner />
           <RecoveryRequestBanner />
           <OnlyWayInBanner />
@@ -343,6 +345,7 @@ export function AdminShell() {
           </Link>
         </nav>
         <main id="main" className="page" tabIndex={-1}>
+          <DeviceKeyBanner />
           <Outlet />
         </main>
       </div>

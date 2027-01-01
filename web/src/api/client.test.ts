@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { forgetServerFeatures } from '@/lib/clientFeatures';
 import { jsonResponse, problem } from '@/test/render';
 import { type Tokens, createApi } from './client';
 import { ApiError, NetworkError, SessionRenewedError } from './errors';
@@ -6,7 +7,7 @@ import type { ItemDto, TokenResponse } from './types';
 
 const ORIGIN = 'https://vault.example.org';
 
-function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens) {
+function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens, names?: string[]) {
   let stored = tokens;
   const waited: number[] = [];
   const queue = [...responses];
@@ -26,6 +27,8 @@ function setup(responses: Response[], tokens?: Tokens, meanwhile?: () => Tokens)
     dpop,
     onSessionEnded,
     now: () => 1_000_000,
+    // Nothing to report unless a test says so: a renewal would read the config first.
+    clientFeatures: names ?? [],
     wait: async (ms) => {
       waited.push(ms);
       if (meanwhile) stored = meanwhile();
@@ -249,6 +252,27 @@ describe('tokens', () => {
     ).rejects.toBeInstanceOf(NetworkError);
   });
 
+  it('puts a time limit on reading the config', async () => {
+    const t = setup([jsonResponse({})]);
+    await t.api.config();
+    expect(t.fetch.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('puts a time limit on every call of an account move', async () => {
+    const t = setup([jsonResponse({}), jsonResponse({}), new Response(null, { status: 204 })], fresh);
+    await t.api.accountMoveStart({ grant: 'g', request: 'r' });
+    await t.api.accountMoveProve({
+      ticket: 't',
+      upload: 'u',
+      wrappedRootKey: 'w',
+      keyVersion: 1,
+      loginRequest: 'l',
+      recordMac: 'm',
+    });
+    await t.api.accountMoveCommit({ pending: 'p', finalization: 'f' });
+    for (const call of [0, 1, 2]) expect(t.fetch.mock.calls[call]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it('does not refresh on a 401 unauthorized without WWW-Authenticate error="invalid_token"', async () => {
     const t = setup([problem(401, 'unauthorized')], fresh);
     await expect(t.api.sync()).rejects.toMatchObject({ status: 401, slug: 'unauthorized' });
@@ -311,6 +335,7 @@ describe('tokens', () => {
         return answers.shift()!();
       }) as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       wait: async () => undefined,
       now: () => 1_000_000,
       tokens: {
@@ -365,6 +390,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {
@@ -404,6 +430,7 @@ describe('tokens', () => {
       origin: ORIGIN,
       fetch: doFetch as unknown as typeof globalThis.fetch,
       dpop: async () => 'proof',
+      clientFeatures: [],
       onSessionEnded,
       now: () => 1_000_000,
       tokens: {
@@ -556,5 +583,49 @@ describe('errors', () => {
       tokens: { get: () => undefined, set: () => undefined, clear: () => undefined },
     });
     await expect(api.config()).rejects.toBeInstanceOf(NetworkError);
+  });
+});
+
+describe('what the web vault supports', () => {
+  beforeEach(() => forgetServerFeatures());
+
+  const lists = () => jsonResponse({ server: 'kemlock-server', features: ['client-features'] });
+  const listsNone = () => jsonResponse({ server: 'kemlock-server', features: [] });
+  const renewal = { grantType: 'refresh_token', refreshToken: 'refresh-1' };
+  const sent = (t: ReturnType<typeof setup>, call: number) =>
+    JSON.parse(String(t.fetch.mock.calls[call]?.[1]?.body)) as unknown;
+
+  it('goes with a renewal only to a server that lists client-features', async () => {
+    const newer = setup([lists(), jsonResponse(tokenBody)], fresh);
+    await newer.api.config();
+    await newer.api.refresh();
+    expect(sent(newer, 1)).toEqual({ ...renewal, clientFeatures: [] });
+
+    const older = setup([listsNone(), jsonResponse(tokenBody)], fresh);
+    await older.api.config();
+    await older.api.refresh();
+    expect(sent(older, 1)).toEqual(renewal);
+  });
+
+  it('reads the config before a renewal when there is something to report', async () => {
+    const t = setup([lists(), jsonResponse(tokenBody)], fresh, undefined, ['opaque2']);
+    await t.api.refresh();
+    expect(t.fetch.mock.calls[0]?.[0]).toBe('/kem/v1/config');
+    expect(sent(t, 1)).toEqual({ ...renewal, clientFeatures: ['opaque2'] });
+  });
+
+  it('is dropped, and the call made once more, for a server rolled back since', async () => {
+    const t = setup([lists(), problem(400, 'invalid-request'), listsNone(), jsonResponse(tokenBody)], fresh);
+    await t.api.config();
+    await t.api.refresh();
+    expect(sent(t, 3)).toEqual(renewal);
+    expect(t.tokens()?.refresh).toBe('refresh-2');
+  });
+
+  it('leaves a refusal standing when the server still lists client-features', async () => {
+    const t = setup([lists(), problem(400, 'invalid-request'), lists()], fresh);
+    await t.api.config();
+    await expect(t.api.refresh()).rejects.toMatchObject({ status: 400 });
+    expect(t.fetch).toHaveBeenCalledTimes(3);
   });
 });

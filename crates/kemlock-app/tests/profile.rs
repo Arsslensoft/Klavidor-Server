@@ -1580,7 +1580,7 @@ async fn email_change_with_opaque2_upgrades_protocol_and_opaque2_sign_in_works()
         })
         .await
         .expect("login start_v2");
-    let (client_mac, _session_key, _export_key) = kemlock_crypto::opaque2::client_login_finish(
+    let (client_mac, session_key, _export_key) = kemlock_crypto::opaque2::client_login_finish(
         login_state,
         &NEW_PASSWORD,
         &started_login.response,
@@ -1589,14 +1589,18 @@ async fn email_change_with_opaque2_upgrades_protocol_and_opaque2_sign_in_works()
     let signed_in = s
         .world
         .sign_in()
-        .finish_v2(OpaqueFinishInput {
-            email: NEW_EMAIL.to_owned(),
-            login_state: started_login.login_state,
-            finalization: client_mac.to_vec(),
-            device: device("Pixel"),
-            jkt: JKT.to_owned(),
-        })
-        .await;
+        .finish_v2(
+            OpaqueFinishInput {
+                email: NEW_EMAIL.to_owned(),
+                login_state: started_login.login_state,
+                finalization: client_mac.to_vec(),
+                device: device("Pixel"),
+                jkt: JKT.to_owned(),
+            },
+            &kemlock_crypto::sign_in::device_mac(&session_key, JKT),
+        )
+        .await
+        .map(|finished| finished.signed_in);
     assert!(is_tokens(&signed_in));
 }
 

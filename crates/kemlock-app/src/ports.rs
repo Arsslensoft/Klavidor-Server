@@ -596,7 +596,84 @@ pub trait DeviceRepo: Send + Sync {
         self.upsert(device)
     }
 
+    /// [`DeviceRepo::register`] with the hash of the second key the sign-in proved, written in
+    /// the same write; `None` when it proved none, and the device then holds none
+    /// (`docs/crypto.md`, "Device proofs"). The default keeps no second key.
+    fn register_with_second_key(
+        &self,
+        device: &Device,
+        second_key: Option<[u8; 32]>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = second_key;
+        self.register(device)
+    }
+
+    /// The hash of the second key the device holds for the DPoP key it has now. The default
+    /// holds none.
+    fn second_key(
+        &self,
+        id: DeviceId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// The one conditional write of a renewal that passed every check. It marks the device seen,
+    /// as [`DeviceRepo::touch_seen`], and only while the second key held for `jkt` is none or
+    /// `second_key`; a `second_key` is kept by it at the server that speaks for the account. With
+    /// `None` it writes only where none is held. False when nothing was written. The default
+    /// keeps no second key.
+    fn touch_seen_with_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        second_key: Option<[u8; 32]>,
+        at: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let _ = (user, second_key);
+        self.touch_seen(id, jkt, at)
+    }
+
     fn list(&self, user: UserId) -> impl Future<Output = Result<Vec<Device>, StoreError>> + Send;
+
+    /// Whether every device of the account seen since `seen_since` reports `feature`; a desktop
+    /// vault that never reported anything counts however long ago it was seen. False when no
+    /// device counts. Callers ask about the last [`Device::FEATURE_WINDOW`].
+    fn all_support(
+        &self,
+        user: UserId,
+        feature: &str,
+        seen_since: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            let devices = self.list(user).await?;
+            Ok(Device::shared_features(&devices, seen_since)
+                .iter()
+                .any(|name| name == feature))
+        }
+    }
+
+    /// Writes what the device says it supports, only while it is still registered with the DPoP
+    /// key `jkt`, and nothing else of the row. The default reads and writes in two steps; a store
+    /// that serves requests concurrently overrides it with a conditional write.
+    fn set_client_features(
+        &self,
+        id: DeviceId,
+        jkt: &str,
+        features: Option<&[String]>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            if let Some(mut device) = self.get(id).await?
+                && device.dpop_jkt.as_deref() == Some(jkt)
+            {
+                device.client_features = features.map(<[String]>::to_vec);
+                self.upsert(&device).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Deletes the device, its refresh tokens and any key copy it holds.
     fn remove(&self, id: DeviceId) -> impl Future<Output = Result<(), StoreError>> + Send;
 
@@ -686,8 +763,9 @@ pub trait DeviceRepo: Send + Sync {
     }
 
     /// Clears the device's DPoP key, only while it is still `jkt`, and writes nothing else: a
-    /// device removed meanwhile stays removed, and a key a new sign-in bound stays. Ends what the
-    /// session had approved too. The default reads and writes in two steps; a store that serves
+    /// device removed meanwhile stays removed, and a key a new sign-in bound stays. What the device
+    /// reported stays too: a signed-out device that can follow a move of the account must not hold
+    /// it back, and the next sign-in reports afresh. Ends what the session had approved. The default reads and writes in two steps; a store that serves
     /// requests concurrently overrides it with one conditional update.
     fn clear_key(
         &self,
@@ -1159,11 +1237,20 @@ pub trait PasswordAuth: Send + Sync {
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError>;
     /// Sign-in, last message: the client's `CredentialFinalization` in; the 64-byte session key
     /// out when the password was right.
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError>;
 
     /// Currently active OPRF epoch for new OPAQUE registrations (`1` on single-epoch setups).
     fn active_epoch(&self) -> u32 {
         1
+    }
+
+    /// The OPRF epochs whose keys are loaded, newest first: the active one, then the older ones.
+    fn live_epochs(&self) -> Vec<u32> {
+        vec![self.active_epoch()]
     }
 
     /// Evaluates an OPAQUE registration request under a specific server OPRF `epoch`.
@@ -1247,7 +1334,7 @@ pub trait PasswordAuth: Send + Sync {
         &self,
         _state: &[u8],
         _client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         Err(CryptoError::Invalid)
     }
 }
@@ -1309,6 +1396,11 @@ pub trait OpaqueEpochRepo: Send + Sync {
         &self,
         epoch: u32,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// The addresses of the accounts whose password record is under `epoch`, in order.
+    fn emails_in_opaque_epoch(
+        &self,
+        epoch: u32,
+    ) -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
 }
 
 /// What a Klavidor API access token says. Lives 10 minutes and is bound to a DPoP key.

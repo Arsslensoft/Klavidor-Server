@@ -15,7 +15,7 @@ name: release
 #   environment registry-mirrors: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, QUAY_USERNAME, QUAY_TOKEN, for the
 #              mirrors. Never repository secrets: a workflow on any branch can read those, while only a
 #              version tag can use this environment (tools/repo-settings.sh makes it)
-#   environment web-signing: WEB_MANIFEST_ED25519_KEY, WEB_MANIFEST_MLDSA65_KEY, the keys that sign the
+#   environment web-signing: WEB_MANIFEST_ED25519_KEY, WEB_MANIFEST_MLDSA87_KEY, the keys that sign the
 #              web vault's manifest; without them the release goes out unsigned and says so
 
 on:
@@ -823,7 +823,7 @@ jobs:
       - id: sign
         env:
           WEB_MANIFEST_ED25519_KEY: ${{ secrets.WEB_MANIFEST_ED25519_KEY }}
-          WEB_MANIFEST_MLDSA65_KEY: ${{ secrets.WEB_MANIFEST_MLDSA65_KEY }}
+          WEB_MANIFEST_MLDSA87_KEY: ${{ secrets.WEB_MANIFEST_MLDSA87_KEY }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: node .github/scripts/sign-web-manifest.mjs "$RUNNER_TEMP/web-dist" "$VERSION" "$GITHUB_SHA"
       - name: What the signature is

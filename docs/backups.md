@@ -188,14 +188,11 @@ It writes the secret half to the file, which must not exist yet, and prints the 
 today stays closed to a quantum computer later. The server holds only the public half and cannot
 open its own archives.
 
-An age key still works, and archives made to one stay readable with it:
-
-```bash
-age-keygen -pq=false -o kemlock-backup-identity.txt
-```
-
-It protects against today's computers only. `-pq=false` asks for `age1` and 58 more characters;
-since 1.3 `age-keygen` makes a longer key (`age1pq1…`) without it, which Klavidor can't use.
+An age key (`age1…`) protects against today's computers only, so the admin console and first
+set-up no longer take a new one. One that is already in use keeps working, whether it was saved in
+the console or comes from `KEMLOCK_BACKUP_RECIPIENT` or `--recipient`: backups go on, the server's
+log and `klavidor-cli` warn, and archives made to it stay readable with it. Replace it with a key
+made as above, and keep the age identity file while an archive made to it is left.
 
 An archive made to a `klavidor1-backup-…` key is opened by `klavidor-cli restore` and not by the
 `age` tool. It starts with the line `klavidor-backup/1`, then four bytes of length, then a sealed
@@ -207,7 +204,7 @@ Then, in the admin console (Settings, Backups) or with variables:
 | Setting | Default | Meaning |
 |---|---|---|
 | `KEMLOCK_BACKUP_SCHEDULE` | `off` | `nightly` (03:00 UTC) or `6h` (03:00, 09:00, 15:00, 21:00 UTC) |
-| `KEMLOCK_BACKUP_RECIPIENT` | | the public key of the backup key, `klavidor1-backup-…` or `age1…` |
+| `KEMLOCK_BACKUP_RECIPIENT` | | the public key of the backup key, `klavidor1-backup-…` (an `age1…` key in use still works) |
 | `KEMLOCK_BACKUP_KEEP` | `30` | 7, 14 or 30 archives |
 | `KEMLOCK_BACKUP_DEST` | `<data folder>/backups` | a folder, or `s3://bucket/prefix` |
 
@@ -265,7 +262,7 @@ as uid 10001 or root. We have not tried this.
 
 ```bash
 klavidor-cli backup
-klavidor-cli backup --to /mnt/nas/kemlock --recipient age1…
+klavidor-cli backup --to /mnt/nas/kemlock --recipient klavidor1-backup-…
 ```
 
 The server may be running.

@@ -414,7 +414,46 @@ async fn new_account_with_identity(store: &SqlStore) {
     );
 }
 
+/// A password kept as an `opaque2` record is a way in like any other, so the only link can go.
+async fn an_opaque2_password_is_a_way_in(store: &SqlStore) {
+    let mut record = vec![0x55; kemlock_domain::OPAQUE2_RECORD_LEN];
+    record[0] = 2;
+    let mut account = user(&unique_email("sso-opaque2"));
+    account.opaque_record = Some(record);
+    UserRepo::insert(store, &account)
+        .await
+        .expect("insert user");
+    let link = SsoIdentity {
+        issuer: "https://idp.example.org/realms/opaque2".to_owned(),
+        subject: Uuid::new_v4().to_string(),
+        user: account.id,
+        email: account.email.as_str().to_owned(),
+        linked_at: datetime!(2026-05-06 07:08:09 UTC),
+        last_login_at: datetime!(2026-05-06 07:08:09 UTC),
+        confirmed: true,
+    };
+    SsoIdentityRepo::insert_identity(store, &link)
+        .await
+        .expect("links");
+    store
+        .remove_identity(
+            account.id,
+            &link.issuer,
+            &link.subject,
+            datetime!(2026-05-07 07:08:09 UTC),
+        )
+        .await
+        .expect("the password stays as a way in");
+    assert!(
+        SsoIdentityRepo::identities_of(store, account.id)
+            .await
+            .expect("identities")
+            .is_empty()
+    );
+}
+
 async fn run_all(store: &SqlStore) {
+    an_opaque2_password_is_a_way_in(store).await;
     provider_settings(store).await;
     identities(store).await;
     new_account_with_identity(store).await;

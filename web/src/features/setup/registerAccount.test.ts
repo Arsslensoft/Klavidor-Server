@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/errors';
 import { createSecretKeyStore, memoryBackend } from '@/features/secretKey/store';
-import { decodeB64 } from '@/lib/b64url';
+import { decodeB64, encodeB64 } from '@/lib/b64url';
 import { crypto, fakeCalls, fakeSecretKey, resetFakeCrypto } from '@/test/fake-crypto';
 import { NEW_ACCOUNT_KDF, registerAccount } from './registerAccount';
 
@@ -152,5 +152,58 @@ describe('registerAccount', () => {
     expect(releaseSpy).toHaveBeenCalledTimes(4);
     newAcctSpy.mockRestore();
     releaseSpy.mockRestore();
+  });
+});
+
+describe('registerAccount on a server with opaque2', () => {
+  const zeros = (length: number) => encodeB64(new Uint8Array(length).fill(1));
+  const stronger = {
+    kdf: { memoryKib: 65536, iterations: 3, parallelism: 4, salt: zeros(16) },
+    signIn: 2,
+    opaqueEpoch: 3,
+    serverIdentityPublic: zeros(2624),
+    serverKeys: [3, 2].map((epoch) => ({ epoch, kx1Public: zeros(1600), signature: zeros(4691) })),
+  };
+  const input = { email: 'a@b.co', name: 'A', password: 'hunter2hunter2', secretKey: fakeSecretKey() };
+
+  function setupStronger(features = ['opaque2']) {
+    const made = setup();
+    const api = {
+      ...made.api,
+      prelogin: vi.fn(async () => ({ ...stronger.kdf, stronger })),
+      registerStart2: vi.fn(async () => ({ epoch: 3, response: 'cmVzcG9uc2U' })),
+      registerFinish2: vi.fn(async (body: { userId: string }) => ({ userId: body.userId, admin: false })),
+    };
+    return { ...made, api, deps: { ...made.deps, api, features: async () => features } };
+  }
+
+  it('makes an opaque2 account under the active key', async () => {
+    const { api, deps } = setupStronger();
+    await registerAccount(deps, input);
+    expect(api.registerStart2).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'a@b.co', epoch: 3 }),
+    );
+    expect(api.registerFinish2).toHaveBeenCalledWith(
+      expect.objectContaining({ secretKeyVersion: 2, opaqueEpoch: 3 }),
+    );
+    expect(fakeCalls).toContain('opaque2RegisterFinish');
+    expect(api.registerStart).not.toHaveBeenCalled();
+  });
+
+  it('makes an opaque1 account where the server does not list opaque2', async () => {
+    const { api, deps } = setupStronger([]);
+    await registerAccount(deps, input);
+    expect(api.registerStart).toHaveBeenCalledTimes(1);
+    expect(api.prelogin).not.toHaveBeenCalled();
+  });
+
+  it('makes an opaque1 account where the server has stopped offering opaque2', async () => {
+    const { api, deps } = setupStronger();
+    api.registerStart2.mockRejectedValueOnce(
+      new ApiError(400, { type: 'urn:kemlock:problem:opaque2-not-offered' } as never),
+    );
+    await expect(registerAccount(deps, input)).resolves.toMatchObject({ admin: true });
+    expect(api.registerFinish).toHaveBeenCalledTimes(1);
+    expect(api.registerFinish2).not.toHaveBeenCalled();
   });
 });

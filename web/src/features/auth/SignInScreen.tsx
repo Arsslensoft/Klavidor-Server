@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { createDevicesApi } from '@/api/devices';
 import { createSsoApi } from '@/api/sso';
+import { useProofState } from '@/app/proofState';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { type MessageId, useT } from '@/i18n';
@@ -128,6 +129,8 @@ export default function SignIn() {
   const passkeySignIn = usePasskeySignIn();
   const { next, ended } = route.useSearch();
   const deleted = useLocation({ select: ({ state }) => state.deleted });
+  /** Signed out because this browser's second device key is gone: said instead of `ended`. */
+  const keyLost = useProofState() === 'lost';
   const { config } = route.useRouteContext();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReturnType<typeof describeError>>();
@@ -207,9 +210,9 @@ export default function SignIn() {
         <h1>{t('signIn.title')}</h1>
         <p className="lede">{t('signIn.lede')}</p>
       </div>
-      {(deleted || ended) && !offered ? (
+      {(deleted || ended || keyLost) && !offered ? (
         <Notice tone="info">
-          <p>{t(deleted ? 'signIn.deleted' : 'signIn.ended')}</p>
+          <p>{t(deleted ? 'signIn.deleted' : keyLost ? 'deviceKey.lost' : 'signIn.ended')}</p>
         </Notice>
       ) : null}
       <UnsureNotice {...(offered ? { email: offered.email } : {})} />

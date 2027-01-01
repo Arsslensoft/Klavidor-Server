@@ -31,6 +31,8 @@ pub(crate) const MLKEM_SEED_LEN: usize = 64;
 pub(crate) const MLKEM_PUBLIC_LEN: usize = 1568;
 pub(crate) const MLKEM_CIPHERTEXT_LEN: usize = 1568;
 pub(crate) const MLDSA_SEED_LEN: usize = 32;
+pub(crate) const MLDSA44_PUBLIC_LEN: usize = 1312;
+pub(crate) const MLDSA44_SIGNATURE_LEN: usize = 2420;
 pub(crate) const MLDSA_PUBLIC_LEN: usize = 1952;
 pub(crate) const MLDSA_SIGNATURE_LEN: usize = 3309;
 pub(crate) const MLDSA87_PUBLIC_LEN: usize = 2592;
@@ -98,6 +100,9 @@ pub(crate) trait Backend {
     fn ed25519_public(seed: &[u8; 32]) -> Result<[u8; 32], Error>;
     fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> Result<[u8; 64], Error>;
     fn ed25519_verify(public: &[u8; 32], msg: &[u8], sig: &[u8]) -> Result<(), Error>;
+
+    /// Pure ML-DSA-44 with an empty context. Only verification: nothing here signs at this level.
+    fn mldsa44_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error>;
 
     /// The ML-DSA-65 public key for the 32-byte seed ξ.
     fn mldsa65_public(seed: &[u8; MLDSA_SEED_LEN]) -> Result<Vec<u8>, Error>;

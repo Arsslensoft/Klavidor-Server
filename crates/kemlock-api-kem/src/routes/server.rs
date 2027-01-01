@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use kemlock_app::admin::{FnEnv, Settings, SettingsRepo};
+use kemlock_app::admin::{FnEnv, Settings, SettingsRepo, StrongSignIn};
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::{AppError, SetupPhase, record_domain, save_basics, without_env_set};
 use kemlock_domain::Owner;
@@ -128,13 +128,19 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                     "send-2",
                     "secret-key",
                     "prf-wrap-2",
+                    // The passkey page seals the app's answer under its second secret too.
+                    "webauthn-seal-2",
                     "approval-proof",
                     "reload-share",
                     "rotation-2",
+                    "client-features",
+                    // Refresh, sign-in and approval take a second device key's proof.
+                    "device-proof-2",
                 ]
                 .map(str::to_owned)
                 .to_vec();
-                if api.live.allow_opaque2() {
+                // A client that knows `opaque2` may offer it.
+                if api.live.strong_sign_in() != StrongSignIn::Off {
                     features.push("opaque2".to_owned());
                 }
                 if api.live.agent_access_1() {

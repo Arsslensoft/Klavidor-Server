@@ -12,6 +12,16 @@ pub enum AppError {
     /// Wrong credentials, code or token. Deliberately says nothing more.
     #[error("unauthorized")]
     Unauthorized,
+    /// A renewal or an approval of a device that holds a second key came without its proof
+    /// (`docs/crypto.md`, "Device proofs"). Said only to whoever showed the device's DPoP key.
+    #[error("the device proof is missing")]
+    DeviceProofRequired,
+    /// The signature of a device proof does not verify.
+    #[error("the device proof does not verify")]
+    DeviceProofInvalid,
+    /// A device proof that verifies, by another key than the device's.
+    #[error("the device proof is by another key")]
+    DeviceProofMismatch,
     /// A wrong, used or expired code (authenticator app, mailed or recovery) at the second step of
     /// a sign-in whose first step was right. Logged as a failed attempt, as `Unauthorized` is.
     #[error("the code is wrong or has expired")]
@@ -36,6 +46,10 @@ pub enum AppError {
     /// not be so a moment later. Nothing is known, and the same ask can be made again.
     #[error("a write to the account's keys is still running")]
     AccountBusy,
+    /// The account changed while its sign-in was being moved, so nothing was written. It works as
+    /// before, and its next sign-in may offer the move again.
+    #[error("the account changed")]
+    AccountChanged,
     /// Browser web-vault sessions (`KemlockWeb`) are disabled for this server or account.
     #[error("web vault access is disabled")]
     WebVaultDisabled,

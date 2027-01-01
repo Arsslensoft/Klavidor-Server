@@ -1,15 +1,17 @@
 //! The JSON bodies of `/kem/v1`. Binary values are base64url without padding (docs/crypto.md);
 //! bodies refuse unknown fields.
 
+use crate::device_proof::DeviceProofDto;
 use crate::problem::Problem;
 use kemlock_app::federation_view::{
     EarlierRecord, MergedVersion, NotKept, SiblingSet, VaultServers,
 };
 use kemlock_app::sso::{RemovedLink, SignInLink};
 use kemlock_app::{AppError, DeviceInfo, JoinPolicy, ServerBasics, b64url};
+use kemlock_crypto::{kx1, opaque2};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
-    DeviceId, DeviceKind, Item, ItemFormat, ItemId, ItemKind, ItemWrite, KdfParams, Owner,
+    Device, DeviceId, DeviceKind, Item, ItemFormat, ItemId, ItemKind, ItemWrite, KdfParams, Owner,
     Revision, Sealed, UserId, WriteSignature,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,15 @@ use uuid::Uuid;
 pub fn decode(field: &str, value: &str) -> Result<Vec<u8>, Problem> {
     b64url::decode(value)
         .ok_or_else(|| Problem::bad_request(format!("{field} must be unpadded base64url")))
+}
+
+/// Decodes a base64url field that has exactly `len` bytes.
+pub fn decode_exact(field: &str, value: &str, len: usize) -> Result<Vec<u8>, Problem> {
+    let bytes = decode(field, value)?;
+    if bytes.len() != len {
+        return Err(Problem::bad_request(format!("{field} must be {len} bytes")));
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -200,7 +211,7 @@ pub struct ServerBasicsDto {
     /// `7`, `14` or `30`.
     #[serde(default = "default_backup_keep")]
     pub backup_keep: String,
-    /// The age recipient the backups are encrypted to.
+    /// The Klavidor backup key (`klavidor1-backup-...`) the backups are encrypted to.
     #[serde(default)]
     pub backup_recipient: String,
 }
@@ -302,6 +313,22 @@ pub struct PreloginResponse {
     /// Server's `sig2` identity public key (2,624 B, base64url) for TOFU / pinned verification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_identity_public: Option<String>,
+    /// `2`: the server takes a sign-in with either protocol at `/kem/v2/auth/sign-in/start`.
+    pub sign_in: u8,
+    /// The `kx1` public key of every epoch such a sign-in asks about, newest (the active one)
+    /// first, at most 8.
+    pub server_keys: Vec<ServerKeyDto>,
+}
+
+/// One epoch's key in a prelogin answer.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerKeyDto {
+    pub epoch: u32,
+    /// 1,600 bytes, base64url.
+    pub kx1_public: String,
+    /// The server identity's `sig2` signature over the epoch and the key, base64url.
+    pub signature: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -417,6 +444,23 @@ pub struct DeviceDto {
     /// 4 Opera, 5 Edge, 20 Safari. The server adds the browser's name to the device's name
     /// when it isn't there. Refused with any other kind.
     pub device_type: Option<i32>,
+    /// The newer ways this app supports, such as `"opaque2"`: at most 16 names of 1 to 32 of
+    /// `a-z`, `0-9` and `-`. Send it only to a server that lists `client-features`. Left out,
+    /// the device counts as supporting none.
+    pub client_features: Option<Vec<String>>,
+}
+
+/// `clientFeatures` as it is kept, or a refusal of one that isn't well formed.
+pub(crate) fn client_features(names: Option<Vec<String>>) -> Result<Option<Vec<String>>, Problem> {
+    names
+        .map(|names| {
+            Device::clean_features(names).ok_or_else(|| {
+                Problem::bad_request(
+                    "clientFeatures is at most 16 names of 1 to 32 of a-z, 0-9 and -",
+                )
+            })
+        })
+        .transpose()
 }
 
 impl DeviceDto {
@@ -444,6 +488,7 @@ impl DeviceDto {
             id: self.id.map(DeviceId),
             name,
             kind,
+            client_features: client_features(self.client_features)?,
         })
     }
 }
@@ -456,6 +501,9 @@ pub struct OpaqueFinishRequest {
     /// OPAQUE's `CredentialFinalization`, base64url.
     pub finalization: String,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 const fn default_v2_secret_key_version() -> u8 {
@@ -543,6 +591,9 @@ pub struct Opaque2RegisterFinishRequest {
     /// `epoch` of the start's answer. The finish is refused when it is no longer the server's.
     #[serde(default)]
     pub opaque_epoch: Option<u32>,
+    /// With a Secret Key: it sealed under the user key for the person's other devices, 60 bytes.
+    #[serde(default)]
+    pub sealed_secret_key: Option<String>,
 }
 
 impl Opaque2RegisterFinishRequest {
@@ -642,7 +693,192 @@ pub struct Opaque2LoginFinishRequest {
     pub client_mac: Option<String>,
     #[serde(default)]
     pub finalization: Option<String>,
+    /// HMAC-SHA512 of the DPoP key's thumbprint under the session key, base64url.
+    pub device_mac: String,
     pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
+}
+
+/// `POST /kem/v2/auth/sign-in/start`: a sign-in with either protocol
+/// (docs/opaque2-pq-spec.md 4.4).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInStartRequest {
+    pub email: String,
+    /// `opaque1`'s `CredentialRequest` (96 bytes, base64url), from a device that may still use it.
+    #[serde(default)]
+    pub opaque1_request: Option<String>,
+    /// One `opaque2` login request for each epoch in prelogin's `serverKeys`, in any order.
+    pub attempts: Vec<SignInAttemptDto>,
+}
+
+/// The parts of one `opaque2` login request, each base64url.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInAttemptDto {
+    pub epoch: u32,
+    /// 32 bytes.
+    pub client_nonce: String,
+    /// 1,600 bytes.
+    pub ct_s: String,
+    /// 1,600 bytes.
+    pub eph_c_pk: String,
+    /// 60 bytes.
+    pub sealed_oprf_req: String,
+}
+
+impl SignInAttemptDto {
+    /// The 3,296-byte login request the parts make.
+    pub fn wire_request(&self) -> Result<Vec<u8>, Problem> {
+        let nonce = decode_exact("clientNonce", &self.client_nonce, opaque2::NONCE_LEN)?;
+        let ct_s = decode_exact("ctS", &self.ct_s, kx1::CIPHERTEXT_LEN)?;
+        let eph_c_pk = decode_exact("ephCPk", &self.eph_c_pk, kx1::PUBLIC_KEY_LEN)?;
+        let sealed = decode_exact(
+            "sealedOprfReq",
+            &self.sealed_oprf_req,
+            opaque2::SEALED_OPRF_ELEM_LEN,
+        )?;
+        let mut out = Vec::with_capacity(opaque2::LOGIN_REQUEST_LEN);
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct_s);
+        out.extend_from_slice(&eph_c_pk);
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInStartResponse {
+    /// Send it back to `/kem/v2/auth/sign-in/finish`.
+    pub login_state: String,
+    /// `opaque1`'s `CredentialResponse` (320 bytes), exactly when `opaque1Request` was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opaque1_response: Option<String>,
+    /// One `opaque2` answer for each attempt, in the same order.
+    pub answers: Vec<SignInAnswerDto>,
+}
+
+/// The parts of one `opaque2` login response, each base64url.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInAnswerDto {
+    pub epoch: u32,
+    pub server_nonce: String,
+    pub ct_e: String,
+    pub ct_c: String,
+    pub sealed_oprf_and_envelope: String,
+    pub server_mac: String,
+}
+
+impl SignInAnswerDto {
+    /// The parts of a 3,608-byte login response; `None` for one of another length.
+    pub fn from_wire(epoch: u32, response: &[u8]) -> Option<Self> {
+        if response.len() != opaque2::LOGIN_RESPONSE_LEN {
+            return None;
+        }
+        let (server_nonce, rest) = response.split_at(opaque2::NONCE_LEN);
+        let (ct_e, rest) = rest.split_at(kx1::CIPHERTEXT_LEN);
+        let (ct_c, rest) = rest.split_at(kx1::CIPHERTEXT_LEN);
+        let (sealed, server_mac) = rest.split_at(opaque2::SEALED_OPRF_AND_ENVELOPE_LEN);
+        Some(SignInAnswerDto {
+            epoch,
+            server_nonce: b64url::encode(server_nonce),
+            ct_e: b64url::encode(ct_e),
+            ct_c: b64url::encode(ct_c),
+            sealed_oprf_and_envelope: b64url::encode(sealed),
+            server_mac: b64url::encode(server_mac),
+        })
+    }
+}
+
+/// `POST /kem/v2/account/sign-in/start` (docs/opaque2-pq-spec.md 4.10): a move's first step.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveStartRequest {
+    /// The `moveGrant` the sign-in gave, good once.
+    pub grant: String,
+    /// An `opaque2` registration request for the active epoch (1,664 bytes), base64url.
+    pub request: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveStartResponse {
+    pub epoch: u32,
+    /// The registration response (60 bytes), base64url.
+    pub response: String,
+    /// Send it to `/kem/v2/account/sign-in/prove`, once.
+    pub ticket: String,
+}
+
+/// `POST /kem/v2/account/sign-in/prove`: the new record, tried before it is stored.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveProveRequest {
+    pub ticket: String,
+    /// The `opaque2` record (1,854 bytes), base64url.
+    pub upload: String,
+    /// The root key wrapped under the new export key (92 bytes), base64url.
+    pub wrapped_root_key: String,
+    /// The account's key version, which the wrap is for.
+    pub key_version: u32,
+    /// An `opaque2` login request for the same epoch (3,296 bytes), base64url.
+    pub login_request: String,
+    /// HMAC-SHA512 of the epoch, key version, record and wrap under the move key, base64url.
+    pub record_mac: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveProveResponse {
+    /// Send it to `/kem/v2/account/sign-in/commit` with the finalization.
+    pub pending: String,
+    /// The login response of the trial sign-in (3,608 bytes), base64url.
+    pub login_response: String,
+}
+
+/// `POST /kem/v2/account/sign-in/commit`: writes the record once the trial sign-in finished.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveCommitRequest {
+    pub pending: String,
+    /// The trial sign-in's finalization (64 bytes), base64url.
+    pub finalization: String,
+}
+
+/// `POST /kem/v2/auth/sign-in/finish` (docs/opaque2-pq-spec.md 4.6).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInFinishRequest {
+    pub email: String,
+    pub login_state: String,
+    /// The protocol of the exchange that finished, 1 or 2.
+    pub protocol: u8,
+    /// Its epoch, present exactly for protocol 2.
+    #[serde(default)]
+    pub epoch: Option<u32>,
+    /// 64 bytes, base64url.
+    pub finalization: String,
+    /// HMAC-SHA512 of the DPoP key's thumbprint under the session key, base64url.
+    pub device_mac: String,
+    pub device: DeviceDto,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
+}
+
+/// The server's identity, proved under the sign-in's session key.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityDto {
+    /// The server's `sig2` identity public key (2,624 bytes, base64url).
+    pub public_key: String,
+    /// Its HMAC-SHA512 under the session key, base64url.
+    pub mac: String,
 }
 
 impl Opaque2LoginFinishRequest {
@@ -676,6 +912,10 @@ pub struct TokenResponse {
     pub user_id: Uuid,
     pub device_id: Uuid,
     pub admin: bool,
+    /// From the second step of a password sign-in: the sealed grant of a move of the account's
+    /// sign-in (`/kem/v2/account/sign-in/start`), when one is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_grant: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -692,6 +932,14 @@ pub struct SignInResponse {
     /// the server's active epoch, prompting background re-registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rekey_opaque_epoch: Option<u32>,
+    /// From the sign-ins that prove the server (`/kem/v2/auth/sign-in/finish` and
+    /// `/kem/v2/auth/login/finish`), on every success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentityDto>,
+    /// With tokens from `/kem/v2/auth/sign-in/finish`: the sealed grant of a move of the
+    /// account's sign-in, when one is offered. `rekeyOpaqueEpoch` is never given beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_grant: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -701,6 +949,9 @@ pub struct TwoFactorRequest {
     /// `"totp"`.
     pub method: String,
     pub code: String,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -709,6 +960,12 @@ pub struct RefreshRequest {
     /// Must be `"refresh_token"`.
     pub grant_type: String,
     pub refresh_token: String,
+    /// As `DeviceDto.clientFeatures`. It replaces what the device reported before; left out,
+    /// the device counts as supporting none.
+    pub client_features: Option<Vec<String>>,
+    /// The second device key's proof, from a client that keeps one.
+    #[serde(default)]
+    pub device_proof: Option<DeviceProofDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -800,7 +1057,7 @@ pub struct ItemDto {
     /// The key version of the writer's bundle that signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_key_version: Option<u32>,
-    /// The writer's `sig1` signature of the write, 3373 bytes, base64url.
+    /// The writer's signature of the write (`sig1`, 3373 bytes, or `sig2`, 4691), base64url.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_signature: Option<String>,
 }

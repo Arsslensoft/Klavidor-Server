@@ -114,6 +114,8 @@ mod m20261226_000006_s1_removed_identities;
 mod m20261226_010001_s2_column_seal;
 mod m20261226_010002_s3_removed_identity_allowed;
 mod m20261227_000001_agent_access;
+mod m20270101_000001_device_features;
+mod m20270101_000002_device_second_key;
 
 use sea_orm_migration::prelude::*;
 
@@ -233,6 +235,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_010001_s2_column_seal::Migration),
             Box::new(m20261226_010002_s3_removed_identity_allowed::Migration),
             Box::new(m20261227_000001_agent_access::Migration),
+            Box::new(m20270101_000001_device_features::Migration),
+            Box::new(m20270101_000002_device_second_key::Migration),
         ]
     }
 }

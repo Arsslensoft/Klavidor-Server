@@ -15,6 +15,7 @@ use kemlock_app::privacy::{NewSignIn, PrivacyLog};
 use kemlock_app::register::{
     BUNDLE_LEN, BUNDLE_PREFIX, BUNDLE_SIGNATURE_LEN, FIRST_KEY_VERSION, WRAPPED_ROOT_KEY_LEN,
 };
+use kemlock_app::sealed::account_mark;
 use kemlock_app::spaces::{KeyReplacement, SpaceChanges, SpaceItemInfo, SpaceRepo};
 use kemlock_app::sso::{
     MembershipFacts, RequireSso, SpaceMembership, SsoSettings, SsoSettingsRepo, VerifiedDomain,
@@ -22,10 +23,10 @@ use kemlock_app::sso::{
 };
 use kemlock_app::two_step::{RecoveryCodeRepo, StepFilter};
 use kemlock_app::{
-    Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp, FinishSetup, FirstRun,
-    Hasher, OpaqueFinishInput, OpaqueStartInput, Prelogin, PutBatch, PutItem, Refresh, Register,
-    RegisterInput, RegisterStartInput, Registered, Sessions, SetupState, SignIn, SignedIn,
-    SyncDelta,
+    AccountMoveRepo, Actor, AuthConfig, Authenticate, ConfirmTotp, DeviceInfo, EnrolTotp,
+    FinishSetup, FirstRun, Hasher, MoveCommit, MoveOutcome, OpaqueFinishInput, OpaqueStartInput,
+    Prelogin, PutBatch, PutItem, Refresh, Register, RegisterInput, RegisterStartInput, Registered,
+    Sessions, SetupState, SignIn, SignedIn, SyncDelta,
 };
 use kemlock_crypto::opaque::OpaqueServer;
 use kemlock_crypto::seal::ServerSeal;
@@ -52,6 +53,8 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The account lookups made since they were last taken, to compare the work of two requests.
+    account_reads: Vec<&'static str>,
     /// The running writes to accounts' keys that are marked.
     key_writes: HashSet<(UserId, String)>,
     restore_mark: Option<ServerId>,
@@ -59,8 +62,18 @@ struct StoreInner {
     device_approvers: HashMap<DeviceId, DeviceId>,
     sign_in_starts: HashMap<String, Starts>,
     sign_in_requests_off: HashSet<UserId>,
+    /// When each account's pending change of address runs out, kept by the fake profile port.
+    changes_of_address: HashMap<UserId, OffsetDateTime>,
+    /// The accounts another server is home to.
+    homed_elsewhere: HashSet<UserId>,
     users: HashMap<UserId, User>,
     devices: HashMap<DeviceId, Device>,
+    /// The second key of a device, with the DPoP thumbprint it was written for.
+    second_keys: HashMap<DeviceId, (String, [u8; 32])>,
+    /// Another server speaks for the accounts here, as at a replica: nothing is enrolled.
+    speaks_elsewhere: bool,
+    /// What another request does between a renewal's check and its write.
+    meanwhile: Option<Meanwhile>,
     tokens: HashMap<[u8; 32], RefreshToken>,
     /// Families that were revoked: a token of one is dead whatever rows it has.
     revoked: HashSet<Uuid>,
@@ -116,6 +129,17 @@ struct StoreInner {
     resilience: HashMap<UserId, kemlock_domain::UserResilience>,
 }
 
+/// What happens to a device between a renewal's check of it and its write.
+#[derive(Clone, Copy)]
+pub(crate) enum Meanwhile {
+    /// Another request enrols the key with this hash.
+    Enrolled([u8; 32]),
+    /// The device is signed out.
+    SignedOut,
+    /// The database says it wrote no row, as one may for a row that already had the values.
+    NotReported,
+}
+
 /// What a test runs once, at a chosen point inside another call.
 type Once = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -157,6 +181,39 @@ impl FakeStore {
 
     fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().expect("the store lock isn't poisoned")
+    }
+
+    /// The hash of the second key `device` holds for the DPoP key it has now.
+    pub(crate) fn second_key_of(&self, device: DeviceId) -> Option<[u8; 32]> {
+        let g = self.lock();
+        let (jkt, hash) = g.second_keys.get(&device)?;
+        let now = g.devices.get(&device)?.dpop_jkt.as_deref()?;
+        (now == jkt).then_some(*hash)
+    }
+
+    /// From here on another server speaks for the accounts, as at a replica.
+    pub(crate) fn speak_elsewhere(&self, elsewhere: bool) {
+        self.lock().speaks_elsewhere = elsewhere;
+    }
+
+    /// Holds `hash` for `device`, as a record copied from the home leaves it.
+    pub(crate) fn hold_second_key(&self, device: DeviceId, hash: [u8; 32]) {
+        let mut g = self.lock();
+        let jkt = g.devices[&device]
+            .dpop_jkt
+            .clone()
+            .expect("the device has a key");
+        g.second_keys.insert(device, (jkt, hash));
+    }
+
+    /// Makes `event` happen just before the next write of a renewal.
+    pub(crate) fn before_renewal_write(&self, event: Meanwhile) {
+        self.lock().meanwhile = Some(event);
+    }
+
+    /// The account lookups since this was last asked.
+    pub(crate) fn take_reads(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.lock().account_reads)
     }
 
     /// The devices an SSO sign-in started that a second step finished.
@@ -309,6 +366,20 @@ impl FakeStore {
             }
             None => false,
         }
+    }
+
+    /// Notes the account's pending change of address, or that it has none.
+    pub(crate) fn note_change_of_address(&self, user: UserId, expires_at: Option<OffsetDateTime>) {
+        let mut g = self.lock();
+        match expires_at {
+            Some(expires_at) => g.changes_of_address.insert(user, expires_at),
+            None => g.changes_of_address.remove(&user),
+        };
+    }
+
+    /// Makes another server the account's home.
+    pub(crate) fn home_elsewhere(&self, user: UserId) {
+        self.lock().homed_elsewhere.insert(user);
     }
 
     /// Another request writes the account: its `updated_at` moves on, as any write of the row does.
@@ -469,6 +540,61 @@ impl KeyWriteMarks for FakeStore {
     }
 }
 
+impl AccountMoveRepo for FakeStore {
+    async fn email_change_waits(
+        &self,
+        user: UserId,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .changes_of_address
+            .get(&user)
+            .is_some_and(|expires_at| *expires_at > now))
+    }
+
+    async fn account_homed_here(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(!self.lock().homed_elsewhere.contains(&user))
+    }
+
+    async fn commit_move(&self, commit: &MoveCommit) -> Result<MoveOutcome, StoreError> {
+        let mut g = self.lock();
+        let held = g.resilience.get(&commit.user).copied().unwrap_or_default();
+        let Some(user) = g.users.get(&commit.user).cloned() else {
+            return Ok(MoveOutcome::Refused);
+        };
+        if user.opaque_record.as_ref() == Some(&commit.record)
+            && user.wrapped_root_key == commit.wrapped_root_key
+            && held.auth_protocol_version == 2
+            && held.opaque_epoch == commit.epoch
+        {
+            return Ok(MoveOutcome::AlreadyDone);
+        }
+        if account_mark(&user) != commit.account_mark
+            || user.key_version != commit.key_version
+            || g.changes_of_address
+                .get(&commit.user)
+                .is_some_and(|expires_at| *expires_at > commit.now)
+            || g.homed_elsewhere.contains(&commit.user)
+            || g.disabled.contains(&commit.user)
+            || g.erasing.contains_key(&commit.user)
+            || commit.epoch != commit.active_epoch
+            || (held.auth_protocol_version == 2 && held.opaque_epoch >= commit.epoch)
+        {
+            return Ok(MoveOutcome::Refused);
+        }
+        if let Some(row) = g.users.get_mut(&commit.user) {
+            row.opaque_record = Some(commit.record.clone());
+            row.wrapped_root_key = commit.wrapped_root_key.clone();
+            row.updated_at = commit.now;
+        }
+        let row = g.resilience.entry(commit.user).or_default();
+        row.auth_protocol_version = 2;
+        row.opaque_epoch = commit.epoch;
+        Ok(MoveOutcome::Written)
+    }
+}
+
 impl UserRepo for FakeStore {
     async fn key_write_running(&self, user: UserId) -> Result<bool, StoreError> {
         Ok(self.lock().key_writes.iter().any(|(of, _)| *of == user))
@@ -479,6 +605,7 @@ impl UserRepo for FakeStore {
     }
 
     async fn by_email(&self, email: &kemlock_domain::Email) -> Result<Option<User>, StoreError> {
+        self.lock().account_reads.push("by_email");
         Ok(self
             .lock()
             .users
@@ -641,6 +768,7 @@ impl UserRepo for FakeStore {
     }
 
     async fn resilience(&self, id: UserId) -> Result<kemlock_domain::UserResilience, StoreError> {
+        self.lock().account_reads.push("resilience");
         Ok(self.lock().resilience.get(&id).copied().unwrap_or_default())
     }
 
@@ -722,6 +850,70 @@ impl DeviceRepo for FakeStore {
     async fn upsert(&self, device: &Device) -> Result<(), StoreError> {
         self.lock().devices.insert(device.id, device.clone());
         Ok(())
+    }
+
+    async fn register_with_second_key(
+        &self,
+        device: &Device,
+        second_key: Option<[u8; 32]>,
+    ) -> Result<(), StoreError> {
+        let mut g = self.lock();
+        g.devices.insert(device.id, device.clone());
+        match (second_key, &device.dpop_jkt) {
+            (Some(hash), Some(jkt)) => {
+                g.second_keys.insert(device.id, (jkt.clone(), hash));
+            }
+            _ => {
+                g.second_keys.remove(&device.id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
+        Ok(self.second_key_of(id))
+    }
+
+    async fn touch_seen_with_second_key(
+        &self,
+        id: DeviceId,
+        user: UserId,
+        jkt: &str,
+        second_key: Option<[u8; 32]>,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let mut g = self.lock();
+        match g.meanwhile.take() {
+            Some(Meanwhile::Enrolled(hash)) => {
+                g.second_keys.insert(id, (jkt.to_owned(), hash));
+            }
+            Some(Meanwhile::SignedOut) => {
+                g.devices.remove(&id);
+            }
+            Some(Meanwhile::NotReported) => return Ok(false),
+            None => {}
+        }
+        let held = g
+            .second_keys
+            .get(&id)
+            .filter(|(of, _)| of == jkt)
+            .map(|(_, hash)| *hash);
+        if held.is_some() && held != second_key {
+            return Ok(false);
+        }
+        let speaks = !g.speaks_elsewhere;
+        match g.devices.get_mut(&id) {
+            Some(device) if device.user == user && device.dpop_jkt.as_deref() == Some(jkt) => {
+                device.last_seen_at = at;
+            }
+            _ => return Ok(false),
+        }
+        if let Some(hash) = second_key
+            && speaks
+        {
+            g.second_keys.insert(id, (jkt.to_owned(), hash));
+        }
+        Ok(true)
     }
 
     async fn list(&self, user: UserId) -> Result<Vec<Device>, StoreError> {
@@ -1404,6 +1596,9 @@ struct FakePasswordInner {
     epochs2: Epoch2Map,
     sig2_signing: Arc<kemlock_crypto::sig2::SigningKey>,
     sig2_public: Vec<u8>,
+    /// The login exchanges answered since they were last taken, as `(protocol, epoch)`: each is
+    /// one OPRF evaluation and, for `opaque2`, its KEM operations.
+    logins: Vec<(u8, u32)>,
 }
 
 #[derive(Clone)]
@@ -1435,7 +1630,13 @@ impl FakePassword {
             epochs2: map2,
             sig2_signing: Arc::new(sig2_signing),
             sig2_public,
+            logins: Vec::new(),
         })))
+    }
+
+    /// The login exchanges since this was last asked.
+    pub(crate) fn take_logins(&self) -> Vec<(u8, u32)> {
+        std::mem::take(&mut self.0.lock().expect("the password lock").logins)
     }
 
     pub(crate) fn rotate_epoch(&self) -> u32 {
@@ -1454,6 +1655,13 @@ impl FakePassword {
         g.epochs2.insert(next, (Arc::new(s2), pk_bytes, sig));
         g.active = next;
         next
+    }
+
+    /// Unloads an epoch's keys, as a restart after `opaque-epoch purge` does.
+    pub(crate) fn evict_epoch(&self, epoch: u32) {
+        let mut g = self.0.lock().expect("the password lock");
+        g.epochs.remove(&epoch);
+        g.epochs2.remove(&epoch);
     }
 
     fn server_at(&self, epoch: u32) -> Result<Arc<OpaqueServer>, CryptoError> {
@@ -1476,6 +1684,16 @@ impl FakePassword {
 impl PasswordAuth for FakePassword {
     fn active_epoch(&self) -> u32 {
         self.0.lock().expect("the password lock").active
+    }
+
+    fn live_epochs(&self) -> Vec<u32> {
+        let g = self.0.lock().expect("the password lock");
+        g.epochs2
+            .keys()
+            .rev()
+            .copied()
+            .filter(|epoch| *epoch <= g.active)
+            .collect()
     }
 
     fn registration_response(
@@ -1517,13 +1735,26 @@ impl PasswordAuth for FakePassword {
         record: Option<&[u8]>,
         request: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.0
+            .lock()
+            .expect("the password lock")
+            .logins
+            .push((1, epoch));
         self.server_at(epoch)?
             .login_start(credential_id, record, request)
             .map_err(|_| CryptoError::Invalid)
     }
 
-    fn login_finish(&self, state: &[u8], finalization: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)
+    fn login_finish(
+        &self,
+        state: &[u8],
+        finalization: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
+        let key =
+            OpaqueServer::login_finish(state, finalization).map_err(|_| CryptoError::Invalid)?;
+        <[u8; 64]>::try_from(key.as_slice())
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::Invalid)
     }
 
     fn server_sig2_public(&self) -> Option<Vec<u8>> {
@@ -1589,6 +1820,11 @@ impl PasswordAuth for FakePassword {
         record: Option<&[u8]>,
         request: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.0
+            .lock()
+            .expect("the password lock")
+            .logins
+            .push((2, epoch));
         self.server2_at(epoch)?
             .login_start(credential_id, record, request)
             .map_err(|_| CryptoError::Invalid)
@@ -1598,9 +1834,9 @@ impl PasswordAuth for FakePassword {
         &self,
         state: &[u8],
         client_mac: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<Zeroizing<[u8; 64]>, CryptoError> {
         kemlock_crypto::opaque2::Opaque2ServerSetup::login_finish(state, client_mac)
-            .map(|k| k.to_vec())
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::Invalid)
     }
 }
@@ -1699,6 +1935,8 @@ pub(crate) struct World {
     pub(crate) setup: Arc<SetupState>,
     pub(crate) config: AuthConfig,
     pub(crate) prelogin_secret: [u8; 32],
+    /// The hash of the second key the next sign-in proved, if it proved one.
+    pub(crate) second_key: Option<[u8; 32]>,
 }
 
 impl World {
@@ -1714,6 +1952,7 @@ impl World {
             setup: SetupState::new(),
             config: AuthConfig::default(),
             prelogin_secret: [9u8; 32],
+            second_key: None,
         }
     }
 
@@ -1791,6 +2030,7 @@ impl World {
             events: self.store.clone(),
             two_factor: self.store.clone(),
             config: self.config,
+            second_key: self.second_key,
         }
     }
 
@@ -2051,6 +2291,7 @@ pub(crate) fn device(name: &str) -> DeviceInfo {
         id: None,
         name: name.to_owned(),
         kind: DeviceKind::KemlockAndroid,
+        client_features: None,
     }
 }
 

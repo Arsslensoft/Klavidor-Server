@@ -42,6 +42,9 @@ import {
   type SealedItem,
   type SealedSend,
   type SendKeyHandle,
+  type SignInFinished,
+  type MoveHandle,
+  type MoveRecord,
   type TotpEnrolment,
   type WorkerRequest,
   type WorkerResponse,
@@ -164,6 +167,58 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
       return parse<OpaqueLoginFinished>(
         (await current()).opaqueLoginFinish(state, masterKey, response),
       );
+    },
+    async verifyOpaque2ServerKey(key, identityPublic) {
+      (await current()).verifyOpaque2ServerKey(key.epoch, key.kx1Public, key.signature, identityPublic);
+    },
+    async opaque2RegisterStart(authSecret, email, server) {
+      return parse<OpaqueStart>(
+        (await current()).opaque2RegisterStart(authSecret, email, server.epoch, server.kx1Public),
+      );
+    },
+    async opaque2RegisterFinish(state, authSecret, response) {
+      return parse<OpaqueRegisterFinished>(
+        (await current()).opaque2RegisterFinish(state, authSecret, response),
+      );
+    },
+    async opaque2LoginStart(authSecret, email, server) {
+      return parse<OpaqueStart>(
+        (await current()).opaque2LoginStart(authSecret, email, server.epoch, server.kx1Public),
+      );
+    },
+    async opaque2LoginFinish(state, authSecret, response) {
+      return parse<OpaqueLoginFinished>(
+        (await current()).opaque2LoginFinish(state, authSecret, response),
+      );
+    },
+    async signInFinish(protocol, state, secret, response) {
+      return parse<SignInFinished>((await current()).signInFinish(protocol, state, secret, response));
+    },
+    async signInDeviceMac(session) {
+      // The thumbprint of this worker's own key, never one the page names.
+      const jkt = await deps.dpop.thumbprint();
+      return (await current()).signInDeviceMac(session, jkt);
+    },
+    async signInIdentityOk(session, identityPublic, mac) {
+      return (await current()).signInIdentityOk(session, identityPublic, mac);
+    },
+    async accountMoveBegin(session, passwordKey, authSecret) {
+      return (await current()).accountMoveBegin(session, passwordKey, authSecret) as MoveHandle;
+    },
+    async accountMoveRegisterStart(move, email, server) {
+      return (await current()).accountMoveRegisterStart(
+        move,
+        email,
+        server.epoch,
+        server.kx1Public,
+        server.signature,
+      );
+    },
+    async accountMoveRecord(move, response, accountId) {
+      return parse<MoveRecord>((await current()).accountMoveRecord(move, response, accountId));
+    },
+    async accountMoveTrial(move, loginResponse) {
+      return (await current()).accountMoveTrial(move, loginResponse);
     },
     async newSsoAccount(accountId) {
       return parse<NewAccount>((await current()).newSsoAccount(accountId));
@@ -293,6 +348,15 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
     },
     dpopProof(htm, htu, nonce, accessToken) {
       return deps.dpop.proof(htm, htu, nonce, accessToken);
+    },
+    dpopSign(htm, htu, nonce, accessToken, ask) {
+      return deps.dpop.signed(htm, htu, nonce, accessToken, ask);
+    },
+    dpopForSignIn() {
+      return deps.dpop.forSignIn();
+    },
+    dpopRetire(hash) {
+      return deps.dpop.retire(hash);
     },
     async totpUri(secret, options) {
       return parse<TotpEnrolment>(

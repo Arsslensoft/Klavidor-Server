@@ -17,12 +17,16 @@ mod space_fakes;
 use axum::Router;
 use axum::http::StatusCode;
 use chain_kit::{Chain, Person as Keys, request as chain_request};
+use common::fakes::profile::FakeProfile;
 use common::{
-    App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, register_and_sign_in,
-    register_and_sign_in_with, sign_in_reply, test_device, totp_now, unb64,
+    App, Client, PASSWORD, Req, Session, b64, item_json, new_item_id, on_opaque2, opaque2_public,
+    opaque2_reauth, register_and_sign_in, register_and_sign_in_with, sign_in_reply, test_device,
+    totp_now, unb64,
 };
 use kemlock_api_kem::testing::DpopSigner;
-use kemlock_api_kem::{RotationApiDoc, rotation_router, space_chain_router, spaces_router};
+use kemlock_api_kem::{
+    RotationApiDoc, profile_router, rotation_router, space_chain_router, spaces_router,
+};
 use kemlock_app::notices::{BoxFuture, Notice, Outbox};
 use kemlock_app::ports::{
     Clock, DeviceRepo, KeyWriteMarks, SecretSeal, StoreError, TwoFactor, TwoFactorMethod,
@@ -34,7 +38,7 @@ use kemlock_app::rotation::{
 };
 use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::unlock::{EmergencyState, GrantId};
-use kemlock_domain::{DeviceId, ItemId, Owner, PasskeyId, Revision, User, UserId};
+use kemlock_domain::{DeviceId, ItemId, KdfParams, Owner, PasskeyId, Revision, User, UserId};
 use serde_json::{Value, json};
 use space_fakes::FakeSpaces;
 use std::net::SocketAddr;
@@ -600,6 +604,92 @@ async fn a_stale_version_or_an_unchanged_key_pair_is_refused() {
         .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
     assert_eq!(rig.app.store.user(sam.id).expect("user").key_version, 1);
+}
+
+#[tokio::test]
+async fn a_moved_accounts_key_replacement_accepts_a_password_re_check() {
+    let rig = rig();
+    let sam = rig.person().await;
+    // The body is made while the account can still answer `opaque1`; its proof is replaced below.
+    let mut body = sam.install_body().await;
+    on_opaque2(&rig.app, EMAIL, &PASSWORD, 1).await;
+    let (login_state, finalization) =
+        opaque2_reauth(&rig.app, &sam.client, EMAIL, &PASSWORD, 1).await;
+    body["loginState"] = json!(login_state);
+    body["finalization"] = json!(finalization);
+    let reply = sam
+        .call("POST", "/kem/v1/account/rotation", Some(body))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
+async fn a_new_secret_key_with_new_account_keys_works_after_the_move() {
+    let mailbox = Mailbox::default();
+    let app = App::mailing(true, Arc::new(mailbox.clone()));
+    let repo = fake_rotation(&app);
+    let router = app
+        .router
+        .clone()
+        .merge(profile_router(
+            app.api.clone(),
+            FakeProfile::over(&app.store),
+        ))
+        .merge(rotation_router(app.api.clone(), repo.clone()));
+    let rig = Rig {
+        app,
+        router,
+        repo,
+        mailbox,
+    };
+    let sam = rig.person().await;
+    // The body is made while the account can still answer `opaque1`; its proof is replaced below.
+    let mut body = sam.install_body().await;
+    on_opaque2(&rig.app, EMAIL, &PASSWORD, 1).await;
+
+    // The new password input, under the new Secret Key, registered for the account's protocol.
+    let secret = [0x55u8; 32];
+    let public = opaque2_public(&rig.app, 1);
+    let (state, request) =
+        kemlock_crypto::opaque2::client_registration_start(&secret, EMAIL.as_bytes(), 1, &public)
+            .expect("registration start");
+    let started = sam
+        .call(
+            "POST",
+            "/kem/v1/account/credentials/start",
+            Some(json!({"request": b64(&request), "authProtocolVersion": 2})),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{:?}", started.json());
+    let started = started.json();
+    let response = unb64(started["response"].as_str().expect("response"));
+    let (record, _export_key) =
+        kemlock_crypto::opaque2::client_registration_finish(state, &secret, &response)
+            .expect("registration finish");
+    let kdf = KdfParams::new_account([0x46; 16]);
+    let (login_state, finalization) =
+        opaque2_reauth(&rig.app, &sam.client, EMAIL, &PASSWORD, 1).await;
+    body["loginState"] = json!(login_state);
+    body["finalization"] = json!(finalization);
+    body["upload"] = json!(b64(&record));
+    body["kdf"] = json!({
+        "memoryKib": kdf.memory_kib,
+        "iterations": kdf.iterations,
+        "parallelism": kdf.parallelism,
+        "salt": b64(&kdf.salt),
+    });
+    body["secretKeyVersion"] = json!(2);
+    body["ticket"] = started["ticket"].clone();
+    let reply = sam
+        .call("POST", "/kem/v1/account/rotation", Some(body))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+
+    let account = rig.app.store.user(sam.id).expect("user");
+    assert_eq!(account.key_version, 2);
+    assert_eq!(account.opaque_record.as_deref(), Some(record.as_slice()));
+    // A fresh sign-in with the new input works against the new record.
+    opaque2_reauth(&rig.app, &sam.client, EMAIL, &secret, 1).await;
 }
 
 #[tokio::test]
@@ -1419,6 +1509,15 @@ async fn an_install_around(change: impl FnOnce(&mut User) + Send + 'static) {
         .expect("the change ran");
     assert_eq!(rig.app.store.user(sam.id), Some(written));
     assert_eq!(*rig.repo.installs.lock().expect("lock"), 0);
+}
+
+#[tokio::test]
+async fn an_install_is_refused_when_a_move_of_the_sign_in_lands_inside_it() {
+    an_install_around(|user| {
+        user.opaque_record = Some(vec![0x61; 1854]);
+        user.wrapped_root_key = vec![0x62; 92];
+    })
+    .await;
 }
 
 #[tokio::test]

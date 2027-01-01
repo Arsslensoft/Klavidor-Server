@@ -6,17 +6,20 @@
 //! your data, push tokens, passkeys, Sends, policies and the duplicate cleaner).
 //! `tests/openapi.rs` checks that every routed path is in the merged document.
 
+use crate::device_proof::DeviceProofDto;
 use crate::dto::{
-    BundleAtDto, ClearSignedWritesRequest, ConfigResponse, EmailRequest, ItemDto,
-    ItemWriteAnswerDto, ItemWriteDto, KdfDto, MethodsResponse, Opaque2LoginFinishRequest,
+    BundleAtDto, ClearSignedWritesRequest, ConfigResponse, EmailRequest, IdentityDto, ItemDto,
+    ItemWriteAnswerDto, ItemWriteDto, KdfDto, MethodsResponse, MoveCommitRequest, MoveProveRequest,
+    MoveProveResponse, MoveStartRequest, MoveStartResponse, Opaque2LoginFinishRequest,
     Opaque2LoginStartRequest, Opaque2LoginStartResponse, Opaque2RegisterFinishRequest,
     Opaque2RegisterStartRequest, Opaque2RegisterStartResponse, OpaqueFinishRequest,
     OpaqueStartRequest, OpaqueStartResponse, PreloginResponse, RecoveryCodeRequest,
     RecoveryCodeResponse, RefreshRequest, RegisterFinishRequest, RegisterFinishResponse,
-    RegisterStartRequest, RegisterStartResponse, ServerBasicsDto, SetupFinishRequest,
-    SetupVerifyRequest, SetupVerifyResponse, SignInResponse, SignedWritesDto, SsoOffer, SyncBody,
-    SyncResponse, TagOutcomeDto, TaggedBatchRequest, TaggedBatchResponse, TaggedBatchWriteDto,
-    TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest,
+    RegisterStartRequest, RegisterStartResponse, ServerBasicsDto, ServerKeyDto, SetupFinishRequest,
+    SetupVerifyRequest, SetupVerifyResponse, SignInAnswerDto, SignInAttemptDto,
+    SignInFinishRequest, SignInResponse, SignInStartRequest, SignInStartResponse, SignedWritesDto,
+    SsoOffer, SyncBody, SyncResponse, TagOutcomeDto, TaggedBatchRequest, TaggedBatchResponse,
+    TaggedBatchWriteDto, TokenResponse, TotpConfirmRequest, TotpEnrolResponse, TwoFactorRequest,
 };
 use serde::Serialize;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
@@ -196,7 +199,7 @@ fn doc_openapi() {}
 
 #[utoipa::path(
     get, path = "/kem/v1/webauthn", tag = "auth",
-    responses((status = 200, description = "A static HTML page a client that is not a page of this server (the browser extension) opens to ask for a passkey or security key, with the PRF extension, for this server's relying party, or (with `mode=create`) to make one. It takes the request in the URL fragment (`options`, `state`, `redirect` or `extension`, `rk`, `prf`, `mode`) and answers only an extension redirect address, or opener, named by `KEMLOCK_BROWSER_EXTENSION_IDS`, or the Klavidor app's callback `kemlock://sso` (exact text; it needs `rk` in the fragment, the app's one-time ECDH P-256 public key, base64url of the 65-byte uncompressed point, and the page does nothing without it; the answer is sealed to it with ECDH P-256, HKDF-SHA-256 (salt `epk || rk`, info `kemlock-webauthn-result-v1`) and AES-256-GCM (additional data the `state`), and is in its query, `?epk=...&result=...&state=...`, not a fragment). That callback only ever carries the result of `mode=create`: any app can claim the `kemlock` scheme on Android, so `mode=get` (or no `mode`) for it is refused as `invalid` before any prompt, and no assertion or PRF evaluation of one is ever sent to it. With `mode` left out or `get`, for an extension redirect address or opener, `options` are the PublicKeyCredentialRequestOptions and the answer is `{state, credential, prf?}` with an assertion. With `mode=create`, `options` are the PublicKeyCredentialCreationOptions of `POST /kem/v1/account/passkeys/options` or the security key's (every binary value base64url; an `rp.id` other than this server's host is refused as `invalid`), `prf=0` makes a security key without the PRF extension, and the answer is `{state, credential, prf?}` with `credential` as PublicKeyCredential.toJSON() writes it and the PRF output only in `prf`. A failure is `{state, error}` with `cancelled`, `unavailable`, `invalid` or, in create mode, `exists` (the authenticator already holds a credential the options excluded)", body = String, content_type = "text/html"))
+    responses((status = 200, description = "A static HTML page a client that is not a page of this server (the browser extension) opens to ask for a passkey or security key, with the PRF extension, for this server's relying party, or (with `mode=create`) to make one. It takes the request in the URL fragment (`options`, `state`, `redirect` or `extension`, `rk`, `v`, `rs`, `prf`, `mode`) and answers only an extension redirect address, or opener, named by `KEMLOCK_BROWSER_EXTENSION_IDS`, or the Klavidor app's callback `kemlock://sso` (exact text; it needs `rk` in the fragment, the app's one-time ECDH P-256 public key, base64url of the 65-byte uncompressed point, and the page does nothing without it; the answer is sealed to it with ECDH P-256, HKDF-SHA-256 (salt `epk || rk`, info `kemlock-webauthn-result-v1`) and AES-256-GCM (additional data the `state`), and is in its query, `?epk=...&result=...&state=...`, not a fragment). A server that lists `webauthn-seal-2` also takes a second seal: with `v=2` and `rs` (base64url of 32 random bytes the app makes for this request) in the fragment, the HKDF input is the ECDH secret followed by `rs`, the info is `kemlock-webauthn-result-v2` and the query also carries `v=2`. It never falls back to the first seal: the page does nothing for another `v`, for `rs` without `v=2`, for `v=2` without exactly 32 bytes of `rs`, or for either of them with any other address. That callback only ever carries the result of `mode=create`: any app can claim the `kemlock` scheme on Android, so `mode=get` (or no `mode`) for it is refused as `invalid` before any prompt, and no assertion or PRF evaluation of one is ever sent to it. With `mode` left out or `get`, for an extension redirect address or opener, `options` are the PublicKeyCredentialRequestOptions and the answer is `{state, credential, prf?}` with an assertion. With `mode=create`, `options` are the PublicKeyCredentialCreationOptions of `POST /kem/v1/account/passkeys/options` or the security key's (every binary value base64url; an `rp.id` other than this server's host is refused as `invalid`), `prf=0` makes a security key without the PRF extension, and the answer is `{state, credential, prf?}` with `credential` as PublicKeyCredential.toJSON() writes it and the PRF output only in `prf`. A failure is `{state, error}` with `cancelled`, `unavailable`, `invalid` or, in create mode, `exists` (the authenticator already holds a credential the options excluded)", body = String, content_type = "text/html"))
 )]
 #[allow(dead_code)]
 fn doc_webauthn_page() {}
@@ -394,6 +397,76 @@ fn doc_opaque2_login_start() {}
 fn doc_opaque2_login_finish() {}
 
 #[utoipa::path(
+    post, path = "/kem/v2/auth/sign-in/start", tag = "auth",
+    params(("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key")),
+    request_body = SignInStartRequest,
+    responses(
+        (status = 200, description = "An answer to every exchange asked for, and one sealed login state", body = SignInStartResponse),
+        (status = 409, description = "`sign-in-keys-changed`: the epochs asked about aren't the ones offered; ask prelogin again", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_sign_in_start() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/auth/sign-in/finish", tag = "auth",
+    params(("DPoP" = String, Header, description = "A DPoP proof (RFC 9449) signed by the device key")),
+    request_body = SignInFinishRequest,
+    responses(
+        (status = 200, description = "Signed in, or a second step is needed; `identity` proves the server", body = SignInResponse),
+        (status = 401, description = "Wrong password, device MAC or protocol, `device-proof-invalid`, or a DPoP error", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries for the account: wait Retry-After seconds, then begin again at `sign-in/start`. The login state sent is used up", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "`account-busy`: a change of the account's keys or sign-in is still running; try again after `Retry-After`", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_sign_in_finish() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/start", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveStartRequest,
+    responses(
+        (status = 200, description = "The registration response and the ticket of the next step", body = MoveStartResponse),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_start() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/prove", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveProveRequest,
+    responses(
+        (status = 200, description = "The trial sign-in against the uploaded record; nothing is stored", body = MoveProveResponse),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_prove() {}
+
+#[utoipa::path(
+    post, path = "/kem/v2/account/sign-in/commit", tag = "account",
+    security(("dpop" = [])),
+    request_body = MoveCommitRequest,
+    responses(
+        (status = 204, description = "The record and the wrap are written; also when they already were"),
+        (status = 400, description = "`invalid-request`: a value that is malformed, spent, run out or another device's, or a wrong proof", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "`account-changed`: the account changed, or a move is no longer to be offered; nothing is written", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Too many tries; wait Retry-After seconds", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_move_commit() {}
+
+#[utoipa::path(
     post, path = "/kem/v1/auth/two-factor", tag = "auth",
     params(("DPoP" = String, Header, description = "A DPoP proof signed by the key that passed the password")),
     request_body = TwoFactorRequest,
@@ -413,7 +486,7 @@ fn doc_two_factor() {}
     request_body = RefreshRequest,
     responses(
         (status = 200, description = "A new access token and a new refresh token", body = TokenResponse),
-        (status = 401, description = "The session ended (a refresh token used twice ends it)", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "The session ended (a refresh token used twice ends it). Or, for a device with a second key, `device-proof-required`, `device-proof-invalid` or `device-proof-mismatch` (which ends the session)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
@@ -610,17 +683,21 @@ fn doc_live() {}
         doc_config, doc_openapi, doc_webauthn_page, doc_webauthn_script, doc_webauthn_style, doc_setup_verify, doc_setup_finish, doc_prelogin, doc_methods,
         doc_register_start, doc_register_finish, doc_confirm_email_page, doc_confirm_email, doc_resend_confirm_email, doc_opaque_start, doc_opaque_finish,
         doc_opaque2_register_start, doc_opaque2_register_finish, doc_opaque2_login_start, doc_opaque2_login_finish,
+        doc_sign_in_start, doc_sign_in_finish, doc_move_start, doc_move_prove, doc_move_commit,
         doc_two_factor, doc_token, doc_totp_enrol, doc_totp_confirm, doc_recovery_code,
         doc_put_item, doc_batch, doc_read_signed_writes, doc_signed_writes, doc_clear_signed_writes, doc_bundle_at, doc_sync, doc_sync_post, doc_live
     ),
     components(schemas(
-        ProblemDoc, ConfigResponse, SetupVerifyRequest, SetupVerifyResponse, SetupFinishRequest,
+        ProblemDoc, DeviceProofDto, ConfigResponse, SetupVerifyRequest, SetupVerifyResponse, SetupFinishRequest,
         ServerBasicsDto, EmailRequest, KdfDto,
         PreloginResponse, MethodsResponse, SsoOffer, RegisterStartRequest, RegisterStartResponse,
         RegisterFinishRequest, RegisterFinishResponse, OpaqueStartRequest, OpaqueStartResponse,
         OpaqueFinishRequest, Opaque2RegisterStartRequest, Opaque2RegisterStartResponse,
         Opaque2RegisterFinishRequest, Opaque2LoginStartRequest, Opaque2LoginStartResponse,
-        Opaque2LoginFinishRequest, SignInResponse, TokenResponse, TwoFactorRequest, RefreshRequest,
+        Opaque2LoginFinishRequest, SignInStartRequest, SignInAttemptDto, SignInStartResponse,
+        SignInAnswerDto, SignInFinishRequest, IdentityDto, ServerKeyDto, SignInResponse,
+        MoveStartRequest, MoveStartResponse, MoveProveRequest, MoveProveResponse, MoveCommitRequest,
+        TokenResponse, TwoFactorRequest, RefreshRequest,
         TotpEnrolResponse, TotpConfirmRequest, RecoveryCodeRequest, RecoveryCodeResponse, ItemDto,
         ItemWriteDto, ItemWriteAnswerDto, TaggedBatchWriteDto, TaggedBatchRequest, TagOutcomeDto,
         TaggedBatchResponse, SyncBody, SyncResponse, BundleAtDto, ClearSignedWritesRequest, SignedWritesDto

@@ -2,8 +2,9 @@
 //! written before a migration on PostgreSQL and MySQL, and `klavidor-cli backup`.
 //!
 //! Read: `KEMLOCK_BACKUP_SCHEDULE` (`off`, the default, `nightly` for 03:00 UTC or `6h` for 03:00,
-//! 09:00, 15:00 and 21:00 UTC), `KEMLOCK_BACKUP_RECIPIENT` (the age public key the archives are
-//! encrypted to; `age-keygen` makes the pair, and the secret half stays with the operator),
+//! 09:00, 15:00 and 21:00 UTC), `KEMLOCK_BACKUP_RECIPIENT` (the Klavidor backup key the archives
+//! are encrypted to, made by `klavidor-cli backup keygen`, its secret half staying with the
+//! operator; an age public key set before still works),
 //! `KEMLOCK_BACKUP_KEEP` (7, 14 or 30, default 30), `KEMLOCK_BACKUP_DEST` (a folder, or
 //! `s3://bucket/prefix`; default `<KEMLOCK_DATA_FOLDER>/backups`), and for a bucket
 //! `KEMLOCK_BACKUP_S3_ACCESS_KEY_ID`, `KEMLOCK_BACKUP_S3_SECRET_ACCESS_KEY`,
@@ -118,6 +119,15 @@ pub fn settings_from_env(
         recipient: lookup(env, "KEMLOCK_BACKUP_RECIPIENT").unwrap_or_default(),
         zstd_level: if low_memory { 1 } else { 3 },
     })
+}
+
+/// What to say of backups encrypted to an older kind of key. An age key is still used, since the
+/// setting was there before, though it protects against today's computers only.
+pub fn older_key_warning(recipient: &str) -> Option<&'static str> {
+    recipient.trim().starts_with("age1").then_some(
+        "the backup recipient is an age key, which protects against today's computers only: make \
+         a Klavidor backup key with `klavidor-cli backup keygen`",
+    )
 }
 
 /// The settings from the process environment.
@@ -680,9 +690,11 @@ pub fn spawn_backups(
             let problem = match &settings {
                 Err(e) => e.clone(),
                 Ok(s) if s.schedule != Schedule::Off && s.recipient.is_empty() => {
-                    "backups are scheduled but no age recipient is set; none will be made"
-                        .to_owned()
+                    "backups are scheduled but no backup key is set; none will be made".to_owned()
                 }
+                Ok(s) if s.schedule != Schedule::Off => older_key_warning(&s.recipient)
+                    .unwrap_or_default()
+                    .to_owned(),
                 Ok(_) => String::new(),
             };
             if problem != *told {
@@ -843,6 +855,22 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn a_backup_to_a_saved_age1_recipient_still_runs() {
+        let recipient = age::x25519::Identity::generate().to_public().to_string();
+        assert!(older_key_warning(&recipient).is_some());
+        assert!(older_key_warning("klavidor1-backup-AAAA").is_none());
+        let (folder, config) = migrating(&[], Some(&recipient)).await;
+        let now = time::macros::datetime!(2026-12-22 03:00 UTC);
+        back_up_before_migration(&config, 1, now)
+            .await
+            .expect("written");
+        assert_eq!(
+            archives(folder.path()),
+            [kemlock_backup::archive_name(Kind::PreMigration, now)]
+        );
     }
 
     #[tokio::test]

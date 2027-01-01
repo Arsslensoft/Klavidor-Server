@@ -8,11 +8,11 @@ import { createDeviceWrap } from './devicewrap';
 import { createDpop } from './dpop';
 import { indexedDbDeviceKeyStore, indexedDbKeyStore, indexedDbTabKeyStore } from './keystore';
 import { attachWorker, createDispatcher } from './protocol';
-import { loadWasm } from './wasm';
+import { loadDeviceKeyWasm, loadWasm } from './wasm';
 
 const dispatcher = createDispatcher({
   loadWasm,
-  dpop: createDpop({ store: indexedDbKeyStore() }),
+  dpop: createDpop({ store: indexedDbKeyStore(), wasm: loadDeviceKeyWasm }),
   deviceWrap: createDeviceWrap({ store: indexedDbDeviceKeyStore() }),
   tabWrap: (tabId, purpose) =>
     createDeviceWrap({

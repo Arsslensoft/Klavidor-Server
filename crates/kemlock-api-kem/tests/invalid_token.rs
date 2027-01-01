@@ -7,8 +7,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{App, Req, Session, b64, register_and_sign_in, unb64};
 use kemlock_api_kem::JwsTokenSigner;
-use kemlock_app::ports::{Clock, DeviceRepo, TokenSigner};
-use kemlock_crypto::ed25519;
+use kemlock_app::ports::{Clock, DeviceRepo, TokenSigner, Zeroizing};
 use kemlock_domain::{DeviceId, UserId};
 use serde_json::json;
 use time::Duration;
@@ -60,7 +59,7 @@ async fn malformed_and_invalid_signature_tokens_set_invalid_token() {
         .signer
         .verify(&session.access_token, app.clock.now())
         .expect("the freshly issued token verifies");
-    let foreign_signer = JwsTokenSigner::new(ed25519::SigningKey::from_seed(&[2u8; 32]));
+    let foreign_signer = JwsTokenSigner::new(Zeroizing::new([2u8; 64]));
     let foreign = foreign_signer.sign(&claims);
     let wrong_key = client.get_authed("/kem/v1/sync", &foreign).await;
     assert_invalid_token(&wrong_key);

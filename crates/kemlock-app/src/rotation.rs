@@ -146,6 +146,8 @@ pub struct NewRecords {
     pub opaque_record: Vec<u8>,
     pub kdf: KdfParams,
     pub opaque_epoch: u32,
+    /// The record's protocol, 1 or 2: always the account's own, which a key replacement keeps.
+    pub auth_protocol_version: u8,
 }
 
 impl std::fmt::Debug for NewRecords {
@@ -154,6 +156,7 @@ impl std::fmt::Debug for NewRecords {
         f.debug_struct("NewRecords")
             .field("kdf", &self.kdf)
             .field("opaque_epoch", &self.opaque_epoch)
+            .field("auth_protocol_version", &self.auth_protocol_version)
             .finish_non_exhaustive()
     }
 }
@@ -798,8 +801,8 @@ where
     ///
     /// `before` is the account as [`Rotation::check`] read it before the password was spent, and
     /// it is not read again: the store writes only while the row is still that one. A change of the
-    /// password that lands in between refuses the install, which would otherwise put a wrap made
-    /// under the old record's export key beside the new record.
+    /// password, or a move of the sign-in, that lands in between refuses the install, which would
+    /// otherwise put a wrap made under the old record's export key beside the new record.
     pub async fn install(
         &self,
         actor: &Actor,

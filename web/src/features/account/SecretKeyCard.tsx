@@ -20,6 +20,8 @@ export interface SecretKeyCardProps {
    * account has a key.
    */
   state: 'add' | 'make' | 'show';
+  /** The account's `secretKeyVersion`: 0 is none. */
+  version?: number | undefined;
   /** A second step is on, so a fresh proof is asked beside the password. */
   secondStep: boolean;
   /** Set for an account with no master password: how it proves itself instead. */
@@ -58,6 +60,7 @@ type Step =
 export function SecretKeyCard({
   email,
   state,
+  version,
   secondStep,
   passwordless,
   keyProof,
@@ -145,6 +148,12 @@ export function SecretKeyCard({
       {done ? (
         <Notice icon="check" live>
           <p>{t(done === 'added' ? 'secretKey.card.added' : 'secretKey.card.made')}</p>
+        </Notice>
+      ) : null}
+      {/* Not for the older 128-bit key: nothing in the web vault reads one to replace it. */}
+      {state === 'add' && version === 0 && !done && step.at === 'idle' ? (
+        <Notice>
+          <p>{t('secretKey.card.stronger')}</p>
         </Notice>
       ) : null}
       {done === 'added' && replaceKey ? (

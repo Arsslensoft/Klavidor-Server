@@ -63,6 +63,26 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
     opaqueRegisterFinish: vi.fn(() => JSON.stringify({ upload: 'dXA', exportKey: 9 })),
     opaqueLoginStart: vi.fn(() => JSON.stringify({ state: 10, request: 'bG9naW4' })),
     opaqueLoginFinish: vi.fn(() => JSON.stringify({ finalization: 'Zmlu', exportKey: 11 })),
+    verifyOpaque2ServerKey: vi.fn(),
+    opaque2RegisterStart: vi.fn(() => JSON.stringify({ state: 81, request: 'cmVx' })),
+    opaque2RegisterFinish: vi.fn(() => JSON.stringify({ upload: 'dXA', exportKey: 82 })),
+    opaque2LoginStart: vi.fn(() => JSON.stringify({ state: 83, request: 'cmVx' })),
+    opaque2LoginFinish: vi.fn(() => JSON.stringify({ finalization: 'Zmlu', exportKey: 84 })),
+    signInFinish: vi.fn(() => JSON.stringify({ finalization: 'Zmlu', exportKey: 85, session: 80 })),
+    signInDeviceMac: vi.fn(() => 'bWFj'),
+    signInIdentityOk: vi.fn(() => true),
+    accountMoveBegin: vi.fn(() => 86),
+    accountMoveRegisterStart: vi.fn(() => 'cmVx'),
+    accountMoveRecord: vi.fn(() =>
+      JSON.stringify({
+        upload: 'dXA',
+        wrappedRootKey: 'd3JhcA',
+        keyVersion: 1,
+        recordMac: 'bWFj',
+        loginRequest: 'bG9naW4',
+      }),
+    ),
+    accountMoveTrial: vi.fn(() => 'Zmlu'),
     rewrapRoot: vi.fn(() => 'bmV3d3JhcA'),
     unlock: vi.fn(),
     isUnlocked: vi.fn(() => true),
@@ -216,7 +236,14 @@ function mockVault(overrides: Partial<WasmVault> = {}): WasmVault {
 }
 
 function dpopStub(): Dpop {
-  return { proof: vi.fn(async () => 'proof'), reset: vi.fn(async () => undefined) };
+  return {
+    proof: vi.fn(async () => 'proof'),
+    thumbprint: vi.fn(async () => 'thumbprint'),
+    reset: vi.fn(async () => undefined),
+    signed: vi.fn(async () => ({ proof: 'signed-proof', device: { status: 'none' as const } })),
+    forSignIn: vi.fn(async () => undefined),
+    retire: vi.fn(async () => undefined),
+  };
 }
 
 function setup(vaults: WasmVault[] = [mockVault()]) {
@@ -251,6 +278,13 @@ describe('the dispatcher', () => {
     await expect(dispatch('opaqueLoginStart', [1 as never])).rejects.toMatchObject({
       code: 'unavailable',
     });
+  });
+
+  it('makes a device MAC for its own DPoP key, which the page does not name', async () => {
+    const vault = mockVault();
+    const { dispatch } = setup([vault]);
+    expect(await dispatch('signInDeviceMac', [80 as never])).toBe('bWFj');
+    expect(vault.signInDeviceMac).toHaveBeenCalledWith(80, 'thumbprint');
   });
 
   it('turns a password into an NFC string and returns a handle', async () => {

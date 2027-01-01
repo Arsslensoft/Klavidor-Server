@@ -71,14 +71,14 @@ describe('the settings form', () => {
 
   it('checks what a few texts need, in words that say what to type', () => {
     const text = (key: string, value: string) => errorOf({ ...SETTINGS[0]!, key, kind: 'text', maxLength: 200 }, value);
+    // A new age key of either kind is refused: only a saved one stays.
     const age = 'age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p';
-    expect(text('backup_recipient', age)).toBeUndefined();
-    // What age-keygen makes since 1.3 unless told otherwise
-    expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.ageRecipient');
+    expect(text('backup_recipient', age)).toBe('error.backupKey');
+    expect(text('backup_recipient', `age1pq1${'q'.repeat(1952)}`)).toBe('error.backupKey');
     // What `klavidor-cli backup keygen` prints; cut short it is nothing.
     const long = (value: string) => errorOf({ ...SETTINGS[0]!, key: 'backup_recipient', kind: 'text', maxLength: 4000 }, value);
     expect(long(`klavidor1-backup-${'A'.repeat(2134)}`)).toBeUndefined();
-    expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.ageRecipient');
+    expect(long(`klavidor1-backup-${'A'.repeat(200)}`)).toBe('error.backupKey');
     for (const good of ['backups', 'nas/b', '.hidden']) expect(text('backup_destination', good), good).toBeUndefined();
     for (const bad of ['/mnt/nas', '../up', 'a/../b', 'C:\\b', 's3://bucket']) expect(text('backup_destination', bad), bad).toBe('admin.settings.error.folder');
     expect(text('kemlock_push_relay_url', 'https://push.example.co')).toBeUndefined();
@@ -136,6 +136,16 @@ describe('SettingsView', () => {
     expect(screen.getByLabelText('SMTP security')).toBeDisabled();
   });
 
+  it('says that an age key for backups is worth replacing, and nothing of a Klavidor key', () => {
+    const key = (value: string) => setting({ key: 'backup_recipient', group: 'backups', kind: 'text', maxLength: 2200, value });
+    const words = 'Your backups use an older kind of key. Make a new one so copies stay private for longer.';
+    const current = renderWithIntl(<SettingsView settings={[key(`klavidor1-backup-${'A'.repeat(2134)}`)]} onSave={vi.fn()} />);
+    expect(screen.queryByText(words)).not.toBeInTheDocument();
+    current.unmount();
+    view({ settings: [key('age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p')] });
+    expect(screen.getByText(words)).toBeInTheDocument();
+  });
+
   it('words the web vault switch', () => {
     view({ settings: [setting({ key: 'allow_web_vault', group: 'security', kind: 'bool', value: 'true' })] });
     expect(screen.getByText('Allow the web vault')).toBeInTheDocument();
@@ -158,6 +168,20 @@ describe('SettingsView', () => {
     ]);
     // What it means is said under the field, not in the label.
     expect(screen.getByText(/waits for an Owner or Admin to sign it, or is refused\./)).toBeInTheDocument();
+  });
+
+  it('words the choice of who gets the stronger sign-in', () => {
+    const strong = setting({
+      key: 'strong_sign_in',
+      group: 'security',
+      kind: 'choice',
+      choices: ['off', 'new-accounts', 'everyone'],
+      value: 'off',
+    });
+    view({ settings: [strong] });
+    const select = within(screen.getByLabelText('Stronger password sign-in'));
+    expect(select.getAllByRole('option').map((option) => option.textContent)).toEqual(['Off', 'New accounts only', 'Everyone']);
+    expect(screen.getByText(/don't go back to an older version of this server\./)).toBeInTheDocument();
   });
 
   it('keeps secrets out of the page', () => {

@@ -22,6 +22,9 @@ pub struct AccountKeysView {
     pub sealed_private_keys: Vec<u8>,
     /// The client's sealed copy of the Secret Key, when one is stored for this key version.
     pub sealed_secret_key: Option<Vec<u8>>,
+    /// The protocol and OPRF epoch of the account's password record, when it has one: a device
+    /// that signed in with others learns that the wrap belongs to a newer record.
+    pub password_record: Option<(u8, u32)>,
 }
 
 #[derive(Debug)]
@@ -42,8 +45,19 @@ impl<U: UserRepo> AccountKeys<U> {
             return Err(AppError::NotFound);
         }
         let sealed_secret_key = self.secret_key_copy(&account).await?;
+        let password_record = match &account.opaque_record {
+            Some(_) => {
+                let resilience = self.users.resilience(user).await?;
+                Some((
+                    resilience.auth_protocol_version.max(1),
+                    resilience.opaque_epoch,
+                ))
+            }
+            None => None,
+        };
         Ok(AccountKeysView {
             sealed_secret_key,
+            password_record,
             key_version: account.key_version,
             kdf: account.kdf,
             wrapped_root_key: account.wrapped_root_key,

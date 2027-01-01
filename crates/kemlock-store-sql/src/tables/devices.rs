@@ -21,6 +21,15 @@ pub struct Model {
     pub registered_jkt: Option<String>,
     /// The device that approved this one's sign-in; only `DeviceRepo::set_approved_by` writes it.
     pub approved_by: Option<Uuid>,
+    /// The feature names the device reported, joined by commas; NULL when it didn't say. Only
+    /// `DeviceRepo::register` and `set_client_features` write it.
+    pub client_features: Option<String>,
+    /// SHA3-256 of the second public key (`docs/crypto.md`, "Device proofs"). It counts only
+    /// while `pq_key_jkt` is `dpop_jkt`. Only a full sign-in, an enrolment and a record of the
+    /// account's home write it.
+    pub pq_key_hash: Option<Vec<u8>>,
+    /// The `dpop_jkt` that `pq_key_hash` was stored for.
+    pub pq_key_jkt: Option<String>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub last_seen_at: TimeDateTimeWithTimeZone,
 }
@@ -56,7 +65,20 @@ fn kind_from(s: &str) -> Result<DeviceKind, StoreError> {
 }
 
 impl Model {
+    /// The hash of the second key held for the DPoP key the device has now.
+    pub(crate) fn second_key(&self) -> Result<Option<[u8; 32]>, StoreError> {
+        match &self.pq_key_hash {
+            Some(hash) if self.dpop_jkt.is_some() && self.pq_key_jkt == self.dpop_jkt => hash
+                .as_slice()
+                .try_into()
+                .map(Some)
+                .map_err(|_| corrupt("second key hash")),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn into_domain(self) -> Result<Device, StoreError> {
+        let registered_here = self.registered_jkt.is_some();
         Ok(Device {
             id: DeviceId(self.id),
             user: UserId(self.user_id),
@@ -65,13 +87,18 @@ impl Model {
             dpop_jkt: self.dpop_jkt,
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,
+            client_features: self
+                .client_features
+                .as_deref()
+                .map(Device::features_of_text),
+            registered_here,
         })
     }
 }
 
-/// Every column set, the id included, but `registered_jkt`, which only a registration writes
-/// (`DeviceRepo::register`). An update drops the id with
-/// `ActiveModel { id: NotSet, ..active(device) }`.
+/// Every column set, the id included, but `registered_jkt`, `approved_by`, `client_features`,
+/// `pq_key_hash` and `pq_key_jkt`, which have writes of their own: a list another server sends must not clear them. An update
+/// drops the id with `ActiveModel { id: NotSet, ..active(device) }`.
 pub(crate) fn active(device: &Device) -> ActiveModel {
     ActiveModel {
         id: Set(device.id.0),
@@ -81,6 +108,9 @@ pub(crate) fn active(device: &Device) -> ActiveModel {
         dpop_jkt: Set(device.dpop_jkt.clone()),
         registered_jkt: NotSet,
         approved_by: NotSet,
+        client_features: NotSet,
+        pq_key_hash: NotSet,
+        pq_key_jkt: NotSet,
         created_at: Set(utc(device.created_at)),
         last_seen_at: Set(utc(device.last_seen_at)),
     }
@@ -125,6 +155,9 @@ mod tests {
             dpop_jkt: Some("abc".to_owned()),
             registered_jkt: None,
             approved_by: None,
+            client_features: Some("opaque2,passkey-mldsa".to_owned()),
+            pq_key_hash: None,
+            pq_key_jkt: None,
             created_at: datetime!(2026-01-02 03:04:05 UTC),
             last_seen_at: datetime!(2026-01-03 03:04:05 UTC),
         };
@@ -132,6 +165,8 @@ mod tests {
         assert_eq!(device.id, id);
         assert_eq!(device.user, user);
         assert_eq!(device.kind, DeviceKind::KemlockAndroid);
+        assert!(device.supports("opaque2") && device.supports("passkey-mldsa"));
+        assert!(!device.registered_here);
         assert_eq!(active(&device).kind, Set("kemlock-android".to_owned()));
     }
 }

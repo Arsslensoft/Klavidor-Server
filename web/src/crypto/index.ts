@@ -94,6 +94,25 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     opaqueLoginStart: (masterKey) => call('opaqueLoginStart', [masterKey]),
     opaqueLoginFinish: (state, masterKey, response) =>
       call('opaqueLoginFinish', [state, masterKey, response]),
+    verifyOpaque2ServerKey: (key, identityPublic) => call('verifyOpaque2ServerKey', [key, identityPublic]),
+    opaque2RegisterStart: (authSecret, email, server) =>
+      call('opaque2RegisterStart', [authSecret, email, server]),
+    opaque2RegisterFinish: (state, authSecret, response) =>
+      call('opaque2RegisterFinish', [state, authSecret, response]),
+    opaque2LoginStart: (authSecret, email, server) => call('opaque2LoginStart', [authSecret, email, server]),
+    opaque2LoginFinish: (state, authSecret, response) =>
+      call('opaque2LoginFinish', [state, authSecret, response]),
+    signInFinish: (protocol, state, secret, response) =>
+      call('signInFinish', [protocol, state, secret, response]),
+    signInDeviceMac: (session) => call('signInDeviceMac', [session]),
+    signInIdentityOk: (session, identityPublic, mac) =>
+      call('signInIdentityOk', [session, identityPublic, mac]),
+    accountMoveBegin: (session, passwordKey, authSecret) =>
+      call('accountMoveBegin', [session, passwordKey, authSecret]),
+    accountMoveRegisterStart: (move, email, server) =>
+      call('accountMoveRegisterStart', [move, email, server]),
+    accountMoveRecord: (move, response, accountId) => call('accountMoveRecord', [move, response, accountId]),
+    accountMoveTrial: (move, loginResponse) => call('accountMoveTrial', [move, loginResponse]),
     newSsoAccount: (accountId) => call('newSsoAccount', [accountId]),
     deviceCopySeal: (accountId, deviceId, keyVersion, tabId) =>
       call('deviceCopySeal', [accountId, deviceId, keyVersion, tabId]),
@@ -125,6 +144,9 @@ export function createCryptoClient(factory: () => WorkerPort): CryptoApi {
     sealItem: (input) => call('sealItem', [input]),
     openItem: (input) => call('openItem', [input]),
     dpopProof: (htm, htu, nonce, accessToken) => call('dpopProof', [htm, htu, nonce, accessToken]),
+    dpopSign: (htm, htu, nonce, accessToken, ask) => call('dpopSign', [htm, htu, nonce, accessToken, ask]),
+    dpopForSignIn: () => call('dpopForSignIn', []),
+    dpopRetire: (hash) => call('dpopRetire', [hash]),
     totpUri: (secret, options) => call('totpUri', [secret, options]),
     sendNewKey: () => call('sendNewKey', []),
     sealSend: (input) => call('sealSend', [input]),

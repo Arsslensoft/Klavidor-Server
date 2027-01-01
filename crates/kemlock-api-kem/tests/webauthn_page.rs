@@ -165,6 +165,8 @@ async fn the_script_answers_the_apps_callback_and_only_that_exact_address() {
     assert!(script.contains("var key = recipientKey(params.get('rk'));"));
     assert!(script.contains("'&result=' + encode(box.sealed)"));
     assert!(script.contains("kemlock-webauthn-result-v1"));
+    // And under the app's second secret too, when the request names one.
+    assert!(script.contains("kemlock-webauthn-result-v2"));
     // A browser may not open the app by script, so the page also offers a link the person taps.
     assert!(script.contains("Return to Klavidor"));
     assert!(script.contains("document.createElement('a')"));

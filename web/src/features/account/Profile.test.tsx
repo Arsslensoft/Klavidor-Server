@@ -19,7 +19,7 @@ const profileApi = vi.hoisted(() => ({
 }));
 const session = vi.hoisted(() => ({
   renamed: vi.fn(),
-  tokenStore: { set: vi.fn() },
+  tokenStore: { get: vi.fn(), set: vi.fn() },
   getState: () => ({ userId: 'account-1' }),
 }));
 const model = vi.hoisted(() => ({ changePassword: vi.fn(), requestEmailChange: vi.fn() }));

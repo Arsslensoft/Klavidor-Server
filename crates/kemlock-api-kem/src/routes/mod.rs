@@ -33,6 +33,7 @@ pub(crate) mod resilience;
 pub(crate) mod rotation;
 pub(crate) mod sends;
 mod server;
+mod sign_in;
 mod signup_verify;
 pub(crate) mod space_chain;
 pub(crate) mod space_delete;

@@ -45,6 +45,7 @@ use sha2::{Digest as _, Sha256};
 use crate::bwcrypto::{Kdf, derive_export_key, encrypt_enc_string};
 use crate::error::{ImportError, Result};
 use crate::kdbx::percent_encode;
+use crate::model::COSE_ES256;
 use crate::passkey::{decode_base64_any, encode_base64, encode_base64url};
 use crate::util::{civil_from_days, is_blank, jarr, jbool, jint, jstr, scalar_text};
 
@@ -420,6 +421,10 @@ pub fn plain_json(kind: ExportKind, items: &[ExportItem]) -> Result<String> {
         if folded.inside.contains(item.id.as_str()) {
             continue;
         }
+        // Left out whole: as a secure note it would carry its private key as a field.
+        if item.kind == "passkey" && not_for_bitwarden(&item.data) {
+            continue;
+        }
         let code = folded.codes.get(item.id.as_str()).copied();
         let passkeys = folded.passkeys.get(item.id.as_str());
         out.push(item_out(
@@ -733,11 +738,18 @@ fn history_of(data: &Value) -> Option<Vec<HistoryOut>> {
     (!list.is_empty()).then_some(list)
 }
 
+/// Whether a passkey is of a kind Bitwarden's format can't hold: any but ES256, which is what a
+/// passkey with no `algorithm` is. The `kemlock` member of a Klavidor export holds it all the same;
+/// the page that asks for a Bitwarden export says how many it leaves out.
+fn not_for_bitwarden(passkey: &Value) -> bool {
+    jint(passkey, "algorithm").is_some_and(|a| a != i64::from(COSE_ES256))
+}
+
 /// A passkey as Bitwarden's `fido2Credentials` holds it. A 16-byte credential id is written as a
-/// GUID and any other as `b64.` and base64url; the key is PKCS#8 in base64url. Only ES256 keys,
-/// which are the only ones Klavidor keeps.
+/// GUID and any other as `b64.` and base64url; the key is PKCS#8 in base64url. Only ES256 keys:
+/// Bitwarden has no place for the ML-DSA ones.
 fn passkey_out(p: &Value) -> Option<PasskeyOut> {
-    if jint(p, "algorithm").is_some_and(|a| a != -7) {
+    if not_for_bitwarden(p) {
         return None;
     }
     let id = decode_base64_any(jstr(p, "credentialId")?)?;
@@ -1919,6 +1931,44 @@ mod tests {
         assert_eq!(passkeys[0]["keyAlgorithm"], "ECDSA");
         assert_eq!(passkeys[0]["keyCurve"], "P-256");
         assert_eq!(passkeys[0]["counter"], "0");
+    }
+
+    #[test]
+    fn an_ml_dsa_passkey_is_left_out_and_its_key_is_nowhere_in_bitwardens_part() {
+        let key = encode_base64url(&[7u8; 54]);
+        let passkey = |id: &str, credential: u8, links: Value| {
+            item(
+                id,
+                "passkey",
+                json!({"name": "PQ", "credentialId": encode_base64url(&[credential; 16]),
+                       "rpId": "example.com", "userHandle": encode_base64url(b"u"),
+                       "userName": "ada", "privateKey": key, "algorithm": -50, "links": links}),
+            )
+        };
+        let items = [
+            item(
+                "l",
+                "login",
+                json!({"name": "Mail", "passkeys": [
+                    {"credentialId": encode_base64url(&[3u8; 16]), "rpId": "example.com",
+                     "userHandle": encode_base64url(b"u"), "privateKey": key, "algorithm": -49}
+                ]}),
+            ),
+            passkey("p", 1, json!([{"id": "l"}])),
+            passkey("q", 2, json!([])),
+        ];
+
+        let root = exported(&items);
+        assert_eq!(root["items"].as_array().map(Vec::len), Some(1));
+        assert!(root["items"][0]["login"].get("fido2Credentials").is_none());
+        assert!(!root.to_string().contains(&key));
+
+        // The Klavidor export keeps them whole in its own member.
+        let clear = plain_json(ExportKind::Kemlock, &items).expect("plain");
+        let root: Value = serde_json::from_str(&clear).expect("json");
+        assert_eq!(root["kemlock"]["items"].as_array().map(Vec::len), Some(3));
+        assert_eq!(root["kemlock"]["items"][1]["data"]["algorithm"], -50);
+        assert_eq!(root["kemlock"]["items"][1]["data"]["privateKey"], key);
     }
 
     fn exported(items: &[ExportItem]) -> Value {

@@ -26,16 +26,16 @@ function make(type, name, length) {
 }
 
 const ed25519 = make('ed25519', 'ed25519.pem', 32);
-const mldsa65 = make('ml-dsa-65', 'mldsa65.pem', 1952);
-const keyId = createHash('sha256').update(Buffer.concat([ed25519, mldsa65])).digest('hex').slice(0, 32);
+const mldsa87 = make('ml-dsa-87', 'mldsa87.pem', 2592);
+const keyId = createHash('sha256').update(Buffer.concat([ed25519, mldsa87])).digest('hex').slice(0, 32);
 
 console.log(`Public key line, for docs/web-integrity.md and the extension's WEB_MANIFEST_KEYS:
 
-{ keyId: '${keyId}', ed25519: '${ed25519.toString('base64')}', mldsa65: '${mldsa65.toString('base64')}' },
+{ keyId: '${keyId}', ed25519: '${ed25519.toString('base64')}', mldsa87: '${mldsa87.toString('base64')}' },
 
 Store the private keys in the web-signing environment (tools/repo-settings.sh makes it):
 
   gh secret set WEB_MANIFEST_ED25519_KEY --env web-signing --repo Arsslensoft/Klavidor-Server < ${join(folder, 'ed25519.pem')}
-  gh secret set WEB_MANIFEST_MLDSA65_KEY --env web-signing --repo Arsslensoft/Klavidor-Server < ${join(folder, 'mldsa65.pem')}
+  gh secret set WEB_MANIFEST_MLDSA87_KEY --env web-signing --repo Arsslensoft/Klavidor-Server < ${join(folder, 'mldsa87.pem')}
 
 Keep two offline copies of the folder, then delete it from this machine.`);

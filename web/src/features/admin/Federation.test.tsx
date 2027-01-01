@@ -204,6 +204,12 @@ describe('FederationView', () => {
     expect(screen.getByText(/doesn't read signed writes yet/)).toBeInTheDocument();
   });
 
+  it('names a server that holds back the second keys of devices', () => {
+    view({ ...OVERVIEW, peers: [peer({ deviceProof: false })] });
+    expect(screen.getByText('Upgrade needed')).toBeInTheDocument();
+    expect(screen.getByText(/doesn't read devices' second keys yet/)).toBeInTheDocument();
+  });
+
   it('says nothing of upgrades when every peer reads signed writes and past keys', () => {
     view({ ...OVERVIEW, peers: [peer()] });
     expect(screen.queryByText('Upgrade needed')).toBeNull();

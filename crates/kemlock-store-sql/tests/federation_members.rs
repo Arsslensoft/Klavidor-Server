@@ -55,6 +55,7 @@ fn registration(id: DeviceId) -> MemberDevice {
         name: "A device".to_owned(),
         kind: DeviceKind::KemlockAndroid,
         dpop_jkt: Some(format!("jkt-{}", id.0)),
+        second_key: None,
         created_at: MADE_AT.unix_timestamp(),
     }
 }
@@ -78,6 +79,8 @@ fn device(user: UserId, id: DeviceId) -> Device {
         dpop_jkt: Some(format!("jkt-{}", id.0)),
         created_at: MADE_AT,
         last_seen_at: MADE_AT,
+        client_features: None,
+        registered_here: true,
     }
 }
 
@@ -195,6 +198,8 @@ async fn only_a_real_removal_is_recorded_as_a_sign_out(store: &SqlStore) {
             dpop_jkt: Some("another".to_owned()),
             created_at: MADE_AT,
             last_seen_at: MADE_AT,
+            client_features: None,
+            registered_here: true,
         },
     )
     .await

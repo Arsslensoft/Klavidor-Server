@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { createBundlesApi } from '@/api/bundles';
-import { ApiError, isApiError } from '@/api/errors';
+import { ApiError, isApiError, isDeviceProofRefusal } from '@/api/errors';
 import { createPasskeysApi } from '@/api/passkeys';
 import { createProfileApi } from '@/api/profile';
 import { type RotationPlanDto, createRotationApi } from '@/api/rotation';
@@ -145,7 +145,9 @@ function describeRotation(error: unknown): Described {
   }
   if (isApiError(error, 'proof-refused')) return { id: 'security.rotate.error.proofRefused' };
   // The password was tried before anything started, so this is not a mistyped one.
-  if (error instanceof ApiError && error.status === 401) return { id: 'security.rotate.error.notAccepted' };
+  if (error instanceof ApiError && error.status === 401 && !isDeviceProofRefusal(error)) {
+    return { id: 'security.rotate.error.notAccepted' };
+  }
   if (error instanceof RotationBlockedError) {
     if (error.reason === 'spaces') return { id: 'security.rotate.blocked.spaces' };
     if (error.reason === 'federated') return { id: 'security.rotate.blocked.federated' };
@@ -414,6 +416,8 @@ export function useRotateKeys(email: string, twoStep: boolean, usesSecretKey = f
               api: {
                 ...rotationApi,
                 prelogin: api.prelogin,
+                accountProtocol: api.accountProtocol,
+                loginStart2: api.loginStart2,
                 opaqueStart: api.opaqueStart,
               },
               mover: spaceMover,
@@ -544,6 +548,8 @@ export function useRotateKeys(email: string, twoStep: boolean, usesSecretKey = f
           api: {
             ...rotationApi,
             prelogin: api.prelogin,
+            accountProtocol: api.accountProtocol,
+            loginStart2: api.loginStart2,
             opaqueStart: api.opaqueStart,
             sync: api.sync,
             credentialsStart: profileApi.credentialsStart,

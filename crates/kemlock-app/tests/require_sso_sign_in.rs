@@ -122,6 +122,7 @@ async fn an_approved_device_is_refused_for_a_member_of_a_requiring_space() {
                 id: None,
                 name: "Firefox on Linux".to_owned(),
                 kind: DeviceKind::KemlockWeb,
+                client_features: None,
             },
             public_key: vec![9; KX1_PUBLIC_KEY_LEN],
             jkt: "new-device-jkt".to_owned(),

@@ -63,6 +63,8 @@ pub const FILES: &[&str] = &[
     "prf-wrap-v2",
     "secret-key-copy",
     "send-v2",
+    "device-proof",
+    "sign-in",
 ];
 
 /// The version every file carries; bumping a format means a new label, not a new number here.

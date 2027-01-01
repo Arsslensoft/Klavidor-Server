@@ -3,6 +3,7 @@
 //! record), attachments as federation moves them, the erasures a home owes its replicas and a
 //! replica's deletion of its copy, and the lease a replication job runs under.
 
+use super::devices::KeyWrite;
 use super::federation::{lock_meta, replace_peer_in, write_vault};
 use super::privacy::{erase_replica_vault, withdraw_replica_vault};
 use super::unkept::settle_unkept;
@@ -172,7 +173,7 @@ impl SqlStore {
             if next != current {
                 let txn = self.writer().begin().await.store()?;
                 lock_meta(&txn).await?;
-                // Read before the lock: what was written since, a new password say, must not
+                // Read before the lock: a password changed or a sign-in moved since must not
                 // be written over. The row's own lock holds off the writes that take no other.
                 lock_account(&txn, current.id).await?;
                 let held = users::Entity::find_by_id(current.id.0)
@@ -207,11 +208,19 @@ impl SqlStore {
         }
         for registration in account.devices.iter().filter(|_| !admin) {
             if DeviceRepo::get(self, registration.id).await?.is_some() {
+                // The home may fill in a second key where none is held for the thumbprint it
+                // names, and never replaces one held here.
+                if let (Some(jkt), Some(hash)) = (&registration.dpop_jkt, registration.second_key)
+                    && self
+                        .fill_second_key(registration.id, account.id, jkt, hash)
+                        .await?
+                {
+                    changed = true;
+                }
                 continue;
             }
             let created_at = from_secs(registration.created_at, "a copied device's creation time")?;
-            DeviceRepo::upsert(
-                self,
+            self.upsert_listed(
                 &Device {
                     id: registration.id,
                     user: account.id,
@@ -220,7 +229,10 @@ impl SqlStore {
                     dpop_jkt: registration.dpop_jkt.clone(),
                     created_at,
                     last_seen_at: created_at,
+                    client_features: None,
+                    registered_here: false,
                 },
+                KeyWrite::Set(registration.second_key),
             )
             .await?;
             changed = true;
@@ -1717,9 +1729,24 @@ impl SqlStore {
                 dpop_jkt: registration.dpop_jkt.clone(),
                 created_at,
                 last_seen_at: previous.map_or(created_at, |d| d.last_seen_at),
+                // What this server heard from the device itself; no record carries it.
+                client_features: previous.and_then(|d| d.client_features.clone()),
+                registered_here: previous.is_some_and(|d| d.registered_here),
             };
-            if previous != Some(&device) {
-                DeviceRepo::upsert(self, &device).await?;
+            // For one registration (device id and thumbprint) a record never takes the second
+            // key away; a new thumbprint starts with what the record says.
+            let key = match previous {
+                Some(previous) if previous.dpop_jkt == device.dpop_jkt => {
+                    let held = DeviceRepo::second_key(self, device.id).await?;
+                    match registration.second_key {
+                        Some(said) if held != Some(said) => KeyWrite::Set(Some(said)),
+                        _ => KeyWrite::Keep,
+                    }
+                }
+                _ => KeyWrite::Set(registration.second_key),
+            };
+            if previous != Some(&device) || matches!(key, KeyWrite::Set(_)) {
+                self.upsert_listed(&device, key).await?;
                 changed = true;
             }
         }
@@ -1745,16 +1772,17 @@ impl SqlStore {
         }
         // A copy carries only so many, and a server may allow an account more: the ones used
         // last go.
-        let mut registered = DeviceRepo::list(self, user).await?;
-        registered.sort_by_key(|d| std::cmp::Reverse((d.last_seen_at, d.id)));
+        let mut registered = self.list_with_second_keys(user).await?;
+        registered.sort_by_key(|(d, _)| std::cmp::Reverse((d.last_seen_at, d.id)));
         registered.truncate(members::MAX_DEVICES);
         let devices = registered
             .into_iter()
-            .map(|d| MemberDevice {
+            .map(|(d, second_key)| MemberDevice {
                 id: d.id,
                 name: d.name,
                 kind: d.kind,
                 dpop_jkt: d.dpop_jkt,
+                second_key,
                 created_at: d.created_at.unix_timestamp(),
             })
             .collect();

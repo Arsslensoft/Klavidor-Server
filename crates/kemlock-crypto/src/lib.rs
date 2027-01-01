@@ -78,6 +78,7 @@ pub mod argon2id;
 pub mod bundle;
 pub mod confirm;
 pub mod dedup;
+pub mod device_proof;
 pub mod ed25519;
 #[cfg(feature = "fips")]
 pub mod fips;
@@ -91,6 +92,7 @@ pub mod kma1;
 pub mod kx1;
 pub mod legacy_id;
 pub mod manifest;
+pub mod mldsa;
 pub mod opaque;
 pub mod opaque2;
 pub mod owner;
@@ -109,6 +111,7 @@ pub mod send;
 pub mod sig;
 pub mod sig1;
 pub mod sig2;
+pub mod sign_in;
 pub mod sk1;
 pub mod sk2;
 #[cfg(feature = "vectors")]

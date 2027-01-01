@@ -546,6 +546,10 @@ struct PeerDto {
     /// Whether the peer says it reads the past bundles of a member account
     /// (`x-kemlock-past-bundles1`).
     past_bundles: bool,
+    /// Whether the peer says it reads the hash of a device's second key
+    /// (`x-kemlock-device-proof2`). The home leaves the hashes out of a vault's account records
+    /// while a server of its set doesn't.
+    device_proof: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -877,6 +881,9 @@ fn peer_dto(view: &PeerView) -> PeerDto {
         past_bundles: view
             .peer
             .advertises(kemlock_federation::writes::PAST_BUNDLES_CAPABILITY),
+        device_proof: view
+            .peer
+            .advertises(kemlock_federation::members::DEVICE_PROOF2_CAPABILITY),
     }
 }
 

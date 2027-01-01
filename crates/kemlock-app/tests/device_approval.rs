@@ -53,6 +53,7 @@ fn input(email: &str, key: Vec<u8>) -> ApprovalRequestInput {
             id: None,
             name: "Firefox on Linux".to_owned(),
             kind: DeviceKind::KemlockWeb,
+            client_features: None,
         },
         public_key: key,
         jkt: NEW_JKT.to_owned(),

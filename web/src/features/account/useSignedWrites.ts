@@ -52,6 +52,8 @@ export function useSignedWrites(
       require: owners.require,
       clear: owners.clear,
       prelogin: api.prelogin,
+      accountProtocol: api.accountProtocol,
+      loginStart2: api.loginStart2,
       opaqueStart: api.opaqueStart,
     },
     crypto: vaultCrypto,
