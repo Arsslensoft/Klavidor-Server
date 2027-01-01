@@ -2069,3 +2069,28 @@ async fn a_full_account_adds_nothing_to_a_chain_and_still_removes_from_it() {
     let reply = sam.post(&uri(space), request(&[&remove])).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
 }
+
+#[tokio::test]
+async fn invitations_sent_as_records_are_limited_by_caller_and_by_invitee() {
+    let mailbox = std::sync::Arc::new(Invitations::default());
+    let rig = Rig::mailing(mailbox.clone());
+    let sam = rig.person("sam@example.org", 1).await;
+    let ana = rig.person("ana@example.org", 2).await;
+
+    // A space of its own for every invitation: 30 go through, as by the invite route.
+    for turn in 0..=30 {
+        let space = Uuid::new_v4();
+        let mut chain = rig.chain(space);
+        let create = chain.create(&sam.person, *Uuid::new_v4().as_bytes());
+        let invite = chain.invite(&sam.person, ana.person.id, Role::Member);
+        let reply = sam.post(&uri(space), request(&[&create, &invite])).await;
+        if turn < 30 {
+            assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+    // One inbox gets 10 of them in a day.
+    assert_eq!(mailbox.sent(10).await.len(), 10);
+}

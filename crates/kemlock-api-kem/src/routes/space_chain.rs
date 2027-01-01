@@ -25,6 +25,7 @@
 use super::large_bodies::{LargeBodies, LargeBody};
 use crate::dto::decode;
 use crate::problem::Problem;
+use crate::routes::guard_flat;
 use crate::routes::spaces::{Caller, Env, mail_new_invitations, nonce_header};
 use crate::routes::view::MaybeView;
 use crate::state::{Api, Crypto, Store};
@@ -824,6 +825,17 @@ where
         };
         crate::limits::check_chain(&env.api.store, &env.api.live, owner, chain_bytes(&request))
             .await?;
+    }
+    // Invitations sent as records are counted with those of the invite route. The answer to a
+    // queued change is not: an administrator or the sign-in provider chose whom it invites.
+    if pending.is_none() {
+        for _ in &invited {
+            guard_flat(
+                &env.api.limits.invite,
+                &format!("invite:{}", actor.user),
+                env.api.now(),
+            )?;
+        }
     }
     let head = match pending {
         None => append.execute(actor, space, request).await?,

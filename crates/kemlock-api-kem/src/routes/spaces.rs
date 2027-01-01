@@ -1297,6 +1297,16 @@ pub(crate) async fn mail_invitations<S, P, K, R>(
         }
     };
     for invitee in invitees {
+        let turn = format!("invite-target:{invitee}");
+        if env
+            .api
+            .limits
+            .invite_target
+            .flat(&turn, env.api.now())
+            .is_err()
+        {
+            continue;
+        }
         let user = match UserRepo::by_id(&env.api.store, *invitee).await {
             Ok(Some(user)) => user,
             Ok(None) => continue,
