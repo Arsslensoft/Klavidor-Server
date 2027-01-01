@@ -178,7 +178,7 @@ describe('synced chained-space ids in the personal vault settings item', () => {
     expect(ensureSynced).not.toHaveBeenCalledWith(true);
   });
 
-  it('fails closed when the synced settings item exists but cannot be opened or has an unexpected kind/owner', async () => {
+  it('fails closed when the synced settings item exists but cannot be opened or has an unexpected kind', async () => {
     const id = await settingsItemId(ME);
     for (const bad of [
       { id, owner: OWNER, kind: SETTINGS_KIND, revision: 1, keyVersion: 1, data: null, sizes: { ciphertext: 0, itemKey: 0 } },
@@ -186,8 +186,6 @@ describe('synced chained-space ids in the personal vault settings item', () => {
       { id, owner: OWNER, kind: 'login', revision: 1, keyVersion: 1, data: null, sizes: { ciphertext: 0, itemKey: 0 } },
       // Unexpected kind at settingsItemId(account).
       { id, owner: OWNER, kind: 'login', revision: 1, keyVersion: 1, data: { id }, sizes: { ciphertext: 0, itemKey: 0 } },
-      // Unexpected owner at settingsItemId(account).
-      { id, owner: `space:${SPACE}`, kind: SETTINGS_KIND, revision: 1, keyVersion: 1, data: { id }, sizes: { ciphertext: 0, itemKey: 0 } },
     ]) {
       const store = createVaultChainedSpaceStore({
         ensureSynced: async () => undefined,
@@ -196,6 +194,25 @@ describe('synced chained-space ids in the personal vault settings item', () => {
       });
       await expect(store.load(ME)).rejects.toThrow();
       await expect(store.remember(ME, SPACE)).rejects.toThrow();
+    }
+  });
+
+  it('reads an item of another owner under the settings id as none, and never writes over it', async () => {
+    const id = await settingsItemId(ME);
+    for (const other of [
+      { id, owner: `space:${SPACE}`, kind: SETTINGS_KIND, revision: 1, keyVersion: 1, data: { id }, sizes: { ciphertext: 0, itemKey: 0 } },
+      { id, owner: `space:${SPACE}`, kind: 'login', revision: 1, keyVersion: 1, data: null, sizes: { ciphertext: 0, itemKey: 0 } },
+    ]) {
+      const save = vi.fn();
+      const store = createVaultChainedSpaceStore({
+        ensureSynced: async () => undefined,
+        getItem: (requested) => (requested === id ? other : undefined),
+        save,
+      });
+      await expect(store.load(ME)).resolves.toEqual(new Set());
+      await expect(store.head(ME, SPACE)).resolves.toBeUndefined();
+      await expect(store.remember(ME, SPACE)).rejects.toThrow();
+      expect(save).not.toHaveBeenCalled();
     }
   });
 
