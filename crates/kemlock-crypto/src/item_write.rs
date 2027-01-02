@@ -270,7 +270,9 @@ mod tests {
         // The same hashes in another order are the same statement.
         assert_eq!(
             bytes,
-            statement.to_bytes_v2(&[[1u8; 32], [3u8; 32]]).expect("order")
+            statement
+                .to_bytes_v2(&[[1u8; 32], [3u8; 32]])
+                .expect("order")
         );
         assert!(statement.to_bytes_v2(&[[1u8; 32], [1u8; 32]]).is_err());
     }

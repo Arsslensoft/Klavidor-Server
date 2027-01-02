@@ -150,6 +150,7 @@ impl ItemStore for SqlStore {
         let length = |expression: &str| Expr::cust(format!("CAST({expression} AS {integer})"));
         let mut found = Vec::new();
         for chunk in distinct(ids).chunks(500) {
+            #[allow(clippy::type_complexity)]
             let rows: Vec<(Uuid, i16, Uuid, i64, i64, i64, Option<OffsetDateTime>)> =
                 items::Entity::find()
                     .select_only()
@@ -767,10 +768,7 @@ impl SqlStore {
             // The row goes, so the account can store its settings at that id. Each server that
             // holds the item does the same, and a record that arrives later is left out.
             let txn = self.writer().begin().await.store()?;
-            items::Entity::delete_by_id(id.0)
-                .exec(&txn)
-                .await
-                .store()?;
+            items::Entity::delete_by_id(id.0).exec(&txn).await.store()?;
             changes::Entity::delete_many()
                 .filter(changes::Column::ItemId.eq(id.0))
                 .exec(&txn)

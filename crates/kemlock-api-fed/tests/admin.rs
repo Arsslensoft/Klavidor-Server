@@ -281,7 +281,11 @@ async fn two_servers_pair_through_their_admin_routes() {
         "the key the pairing would pin"
     );
     assert_eq!(awaiting["side"], "typed");
-    assert_eq!(awaiting["knownIdVaults"], Value::Null, "an id nothing here depends on");
+    assert_eq!(
+        awaiting["knownIdVaults"],
+        Value::Null,
+        "an id nothing here depends on"
+    );
     assert_eq!(awaiting["fingerprint"].as_array().expect("words").len(), 6);
 
     // B sees A waiting with the same six words.

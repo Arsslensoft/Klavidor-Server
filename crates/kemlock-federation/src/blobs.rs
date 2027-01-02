@@ -979,6 +979,7 @@ impl<S: FedStore> Replica<S> {
 
     /// Whether the file `held` holds here is the one `peer` serves for the listing.
     /// `None` when `until` passed first. A missing local file does not match.
+    #[allow(clippy::too_many_arguments)]
     async fn held_matches_listing<C: Channel>(
         &self,
         channel: &mut C,

@@ -35,7 +35,10 @@ pub const MAX_SIBLING_ANSWER_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
 /// Whether a sync answer can hold a sibling set of `ciphertext` bytes at all: base64 of that
 /// many bytes, and a little wrapping, must fit in [`MAX_SIBLING_ANSWER_BYTES`].
 pub fn sibling_set_fits_an_answer(ciphertext: u64) -> bool {
-    let encoded = ciphertext.div_ceil(3).saturating_mul(4).saturating_add(1024);
+    let encoded = ciphertext
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(1024);
     encoded <= MAX_SIBLING_ANSWER_BYTES as u64
 }
 

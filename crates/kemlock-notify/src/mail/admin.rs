@@ -146,7 +146,10 @@ mod tests {
 
         *switch.0.lock().expect("lock") = Arc::new(new.clone());
 
-        before.send(notice("about the change")).await.expect("sends");
+        before
+            .send(notice("about the change"))
+            .await
+            .expect("sends");
         assert_eq!(old.sent.lock().expect("lock").len(), 1);
         assert!(new.sent.lock().expect("lock").is_empty());
     }

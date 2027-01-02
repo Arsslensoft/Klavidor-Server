@@ -1051,9 +1051,8 @@ mod tests {
         let rows = |lengths: &[u64]| -> Vec<(ItemId, u64)> {
             lengths.iter().map(|n| (ItemId::random(), *n)).collect()
         };
-        let sizes = |rows: &[(ItemId, u64)]| -> Vec<usize> {
-            pieces(rows).iter().map(Vec::len).collect()
-        };
+        let sizes =
+            |rows: &[(ItemId, u64)]| -> Vec<usize> { pieces(rows).iter().map(Vec::len).collect() };
         let half = WRITE_BYTES / 2;
         assert_eq!(sizes(&rows(&[half, half, half, half, half])), [2, 2, 1]);
         // One longer than a piece goes alone.

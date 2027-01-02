@@ -283,10 +283,7 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
             self.auth.registration_record(&input.upload)?
         };
         let now = self.env.now();
-        let name = input
-            .name
-            .map(|n| clean_name(&n))
-            .filter(|n| !n.is_empty());
+        let name = input.name.map(|n| clean_name(&n)).filter(|n| !n.is_empty());
         let user = User {
             id: input.user,
             email,

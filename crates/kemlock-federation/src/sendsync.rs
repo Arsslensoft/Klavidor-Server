@@ -355,6 +355,7 @@ pub fn full_revision_until(
 /// it may only close the Send further: switch it off, or end it sooner. A server that was the
 /// home and still counts (`was_home`) may also close a Send further. A revision time later
 /// than `now` is stored as `now`.
+#[allow(clippy::too_many_arguments)]
 pub fn revised(
     held: &SendRecord,
     offered: &SendRecord,
@@ -797,6 +798,7 @@ impl<S: FedStore> Replica<S> {
 
     /// Keeps one Send of a peer, with its file, held to what a Send made here is held to. `held`
     /// is the row this server has of it. `false` when it was left out.
+    #[allow(clippy::too_many_arguments)]
     async fn take_send<C: Channel>(
         &self,
         channel: &mut C,
@@ -2425,7 +2427,7 @@ mod tests {
         let promotion = from.promote(vault, NOW).await.expect("promote");
         for target in others {
             let mut channel = Direct {
-                remote: *target,
+                remote: target,
                 caller: new_home,
             };
             from.announce(&mut channel, promotion.clone())

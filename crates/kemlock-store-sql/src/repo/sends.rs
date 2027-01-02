@@ -83,10 +83,7 @@ impl SqlStore {
         else {
             return Ok(());
         };
-        sends::Entity::delete_by_id(id.0)
-            .exec(&txn)
-            .await
-            .store()?;
+        sends::Entity::delete_by_id(id.0).exec(&txn).await.store()?;
         let removed_at = Some(utc(OffsetDateTime::now_utc()));
         let deleted = why != Gone::Purged;
         // A Send restored from a backup may have no record yet.

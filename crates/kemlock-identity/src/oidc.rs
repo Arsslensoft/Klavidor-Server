@@ -13,9 +13,7 @@ use crate::logout::{self, SignatureError};
 use crate::token::{decode_object, identity_claims, split};
 use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange, takes_prompt_login};
 use kemlock_app::sso::{ClientConfig, IdentityClaims, LogoutClaims, OidcProvider, SsoError};
-use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata,
-};
+use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata};
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
@@ -393,9 +391,8 @@ impl<'c> AsyncHttpClient<'c> for SafeHttpClient {
             let failed = |e: reqwest::Error| SafeHttpError::Request(Box::new(e));
             let request = reqwest::Request::try_from(request).map_err(failed)?;
             let mut response = self.inner.execute(request).await.map_err(failed)?;
-            let too_large = || {
-                SafeHttpError::Refused("the provider's answer is larger than 1 MiB".to_owned())
-            };
+            let too_large =
+                || SafeHttpError::Refused("the provider's answer is larger than 1 MiB".to_owned());
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_RESPONSE as u64)
@@ -450,10 +447,7 @@ fn sign_in_params(issuer: &str) -> [(&'static str, &'static str); 2] {
         // in (`auth_time`) only when asked for that claim by name.
         [
             ("prompt", "select_account"),
-            (
-                "claims",
-                r#"{"id_token":{"auth_time":{"essential":true}}}"#,
-            ),
+            ("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#),
         ]
     }
 }
@@ -572,8 +566,7 @@ impl OidcClient {
     fn cached_at(&self, issuer: &str) -> Option<(Arc<CoreProviderMetadata>, Instant)> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(issuer)?;
-        (entry.fetched.elapsed() < self.ttl)
-            .then(|| (Arc::clone(&entry.metadata), entry.fetched))
+        (entry.fetched.elapsed() < self.ttl).then(|| (Arc::clone(&entry.metadata), entry.fetched))
     }
 
     /// The provider's metadata and keys: from the cache, or discovered. `fresh` skips the cache.
@@ -949,7 +942,10 @@ mod tests {
 
     #[test]
     fn google_is_never_sent_the_prompt_it_does_not_document() {
-        for issuer in ["https://accounts.google.com", "https://accounts.google.com/"] {
+        for issuer in [
+            "https://accounts.google.com",
+            "https://accounts.google.com/",
+        ] {
             let sent = sign_in_params(issuer);
             assert_eq!(sent[0], ("prompt", "select_account"), "{issuer}");
             assert_eq!(sent[1].0, "claims");

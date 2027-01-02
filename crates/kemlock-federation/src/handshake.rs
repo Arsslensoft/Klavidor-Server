@@ -57,6 +57,7 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         role: Role,
         id: [u8; 16],

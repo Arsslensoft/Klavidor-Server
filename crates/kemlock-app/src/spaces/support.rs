@@ -86,15 +86,6 @@ pub(crate) async fn load_state_for<R: SpaceRepo>(
     Ok(state)
 }
 
-/// [`load_state_for`] under the name the earlier member reads used.
-pub(crate) async fn load_as<R: SpaceRepo>(
-    spaces: &R,
-    id: SpaceId,
-    user: UserId,
-) -> Result<SpaceState, SpacesError> {
-    load_state_for(spaces, id, user).await
-}
-
 /// Records an event; a failure to record is logged, never returned, as in the item use cases.
 pub(crate) async fn record<V: EventLog>(
     events: &V,

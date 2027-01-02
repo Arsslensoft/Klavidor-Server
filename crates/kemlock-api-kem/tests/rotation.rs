@@ -1554,7 +1554,11 @@ async fn what_earlier_requests_staged_counts_against_the_next() {
             vault: Some(1_000),
         });
     let refused = sam
-        .call("PUT", "/kem/v1/account/rotation/items", Some(staged.clone()))
+        .call(
+            "PUT",
+            "/kem/v1/account/rotation/items",
+            Some(staged.clone()),
+        )
         .await;
     assert_eq!(refused.problem(), "storage-limit-exceeded");
 

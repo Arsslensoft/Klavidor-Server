@@ -1880,7 +1880,6 @@ mod tests {
     #[tokio::test]
     async fn a_slow_peer_gives_way_to_an_honest_one_for_a_first_use_file() {
         use crate::blobs::{BlobFetcher, BlobFiles};
-        use crate::extra::BlobSync as _;
         use kemlock_app::federation_view::BoxFut;
         use kemlock_app::files::BlobError;
         use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, UserId};

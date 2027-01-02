@@ -470,8 +470,8 @@ pub fn safe_relative(path: &Path) -> Option<PathBuf> {
 /// name holds a drive's colon or Windows' separator, and on Windows no name may; an archive made
 /// on Unix can have them elsewhere.
 fn manifest_file_path(path: &str) -> Option<PathBuf> {
-    let windows_only = (cfg!(windows) || path.starts_with("attachments/"))
-        && path.contains([':', '\\']);
+    let windows_only =
+        (cfg!(windows) || path.starts_with("attachments/")) && path.contains([':', '\\']);
     (!windows_only && path.split('/').all(|name| !matches!(name, "" | "." | "..")))
         .then(|| safe_relative(Path::new(path)))
         .flatten()
@@ -1010,12 +1010,11 @@ mod tests {
         let recipient = identity.to_public();
         let out = f._root.path().join("out.age");
         let file = File::create(&out).expect("a file");
-        let encrypted = age::Encryptor::with_recipients(std::iter::once(
-            &recipient as &dyn age::Recipient,
-        ))
-        .expect("an encryptor")
-        .wrap_output(file)
-        .expect("encrypting");
+        let encrypted =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .expect("an encryptor")
+                .wrap_output(file)
+                .expect("encrypting");
         let compressed = zstd::stream::write::Encoder::new(encrypted, 1).expect("compressing");
         let mut tar = tar::Builder::new(compressed);
         let mut append = |kind: tar::EntryType, bytes: &[u8]| {
@@ -1038,8 +1037,8 @@ mod tests {
             .finish()
             .expect("encrypted");
 
-        let err = read_archive(&out, &identity, &f._root.path().join("unpacked"))
-            .expect_err("refused");
+        let err =
+            read_archive(&out, &identity, &f._root.path().join("unpacked")).expect_err("refused");
 
         assert!(matches!(err, BackupError::Io { .. }), "{err}");
     }
@@ -1372,11 +1371,7 @@ mod tests {
         let mut file = create_private_file(&name).expect("made");
         std::io::Write::write_all(&mut file, b"new").expect("written");
         assert_eq!(std::fs::read(&target).expect("there"), b"someone else's");
-        assert!(
-            std::fs::symlink_metadata(&name)
-                .expect("there")
-                .is_file()
-        );
+        assert!(std::fs::symlink_metadata(&name).expect("there").is_file());
     }
 
     #[cfg(unix)]

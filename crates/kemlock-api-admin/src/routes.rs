@@ -1150,7 +1150,11 @@ where
             let was = before.get(key).map_or("", String::as_str);
             let now = settings.get(key).await.ok().flatten().unwrap_or_default();
             if was != now {
-                described.push(format!("{key}: {} -> {}", audit_value(was), audit_value(&now)));
+                described.push(format!(
+                    "{key}: {} -> {}",
+                    audit_value(was),
+                    audit_value(&now)
+                ));
             }
         }
         // Every changed setting is named: the values are cut short, never the list.

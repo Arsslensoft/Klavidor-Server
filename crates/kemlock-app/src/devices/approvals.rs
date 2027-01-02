@@ -239,10 +239,10 @@ impl<U: UserRepo, A: ApprovalRepo, N: DeviceNotices, E: Platform> RequestApprova
         let source = truncate_ip(input.ip);
         // No address has a limit of its own here: one is shared by many (an office, a carrier), and
         // dropping what is past it would let any of them keep the owner's requests out.
-        let (answered, unanswered): (Vec<_>, Vec<_>) =
-            recent.iter().filter(|r| r.ip == source).partition(|r| {
-                matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed)
-            });
+        let (answered, unanswered): (Vec<_>, Vec<_>) = recent
+            .iter()
+            .filter(|r| r.ip == source)
+            .partition(|r| matches!(r.state, ApprovalState::Approved | ApprovalState::Consumed));
         // All addresses together take only so many "normal" ones, and one address only a few of
         // those, or it alone could hold the others back. An address one of whose requests was
         // answered in the last hour is the owner's own: its request is not held back.

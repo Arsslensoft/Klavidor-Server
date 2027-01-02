@@ -280,12 +280,15 @@ impl AgentRepo for MemoryAgentRepo {
             return Err(AgentError::MissingRunnerBoxes(missing));
         }
         for rb in runner_boxes {
-            let waiting = inner.approver_updates.get(&rb.runner_id).map_or(0, |boxes| {
-                boxes
-                    .keys()
-                    .filter(|epoch| **epoch != rb.approver_epoch)
-                    .count()
-            });
+            let waiting = inner
+                .approver_updates
+                .get(&rb.runner_id)
+                .map_or(0, |boxes| {
+                    boxes
+                        .keys()
+                        .filter(|epoch| **epoch != rb.approver_epoch)
+                        .count()
+                });
             if waiting >= MAX_APPROVER_UPDATES_PER_RUNNER {
                 return Err(AgentError::RunnerBacklog(rb.runner_id));
             }
@@ -534,10 +537,7 @@ impl AgentRepo for MemoryAgentRepo {
         let mut inner = self.lock();
         inner.sas_slots.retain(|_, s| s.expires_at > now);
         {
-            let slot = inner
-                .sas_slots
-                .get(&sas_id)
-                .ok_or(AgentError::NotFound)?;
+            let slot = inner.sas_slots.get(&sas_id).ok_or(AgentError::NotFound)?;
             if slot.c_phone.is_some() || slot.c_phone_locked {
                 return Err(AgentError::Conflict("phone commitment already recorded"));
             }

@@ -54,6 +54,7 @@ async fn gate_writer(writer: UserId) -> Turn {
     lock_of(&WRITERS, writer).await
 }
 
+#[allow(clippy::type_complexity)]
 async fn lock_of(
     map: &LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Mutex<()>>>>>,
     account: UserId,
@@ -171,7 +172,12 @@ fn forget_low_disk(live: &Live) {
 
 /// Adds `bytes` to what `account` has written since the disk went low. A deletion may go on
 /// past the allowance; anything else is refused with 507 once the sum would pass it.
-fn charge_low_disk(live: &Live, account: UserId, bytes: u64, deletion: bool) -> Result<(), Problem> {
+fn charge_low_disk(
+    live: &Live,
+    account: UserId,
+    bytes: u64,
+    deletion: bool,
+) -> Result<(), Problem> {
     forget_low_disk(live);
     if !live.storage_low() || bytes == 0 {
         return Ok(());
@@ -321,22 +327,6 @@ pub(crate) async fn check_new_data<S: ItemStore>(
 }
 
 /// Refuses a growth of `owner`'s stored items and text Sends that an edit would be refused.
-pub(crate) async fn check_growth<S: ItemStore>(
-    store: &S,
-    live: &Live,
-    owner: Owner,
-    grown: u64,
-) -> Result<(), Problem> {
-    let writer = match owner {
-        Owner::User(user) => user,
-        Owner::Space(_) => charged(store, owner)
-            .await?
-            .unwrap_or(UserId(uuid::Uuid::nil())),
-    };
-    growth_within(store, live, live.storage_limits(), writer, owner, grown).await
-}
-
-/// [`check_growth`] against `limits`.
 async fn growth_within<S: ItemStore>(
     store: &S,
     live: &Live,
@@ -535,9 +525,9 @@ pub(crate) async fn check_items<S: ItemStore>(
         let bytes = sealed.saturating_add(signature_length(write));
         // Every write over a row stays in the change log; the first deletion of a live item is
         // not held to it, so that deleting always works.
-        if old.is_some_and(|old| {
-            (write.sealed.is_some() || old.tombstone) && old.revision < LOG_KEPT
-        }) {
+        if old
+            .is_some_and(|old| (write.sealed.is_some() || old.tombstone) && old.revision < LOG_KEPT)
+        {
             added.history = added.history.saturating_add(CHANGE_ROW_BYTES);
         }
         if write.sealed.is_some() {
@@ -561,7 +551,9 @@ pub(crate) async fn check_items<S: ItemStore>(
                 added.new = added.new.saturating_add(bytes.saturating_sub(old.bytes()));
             }
             Some(old) => {
-                added.grown = added.grown.saturating_add(bytes.saturating_sub(old.bytes()));
+                added.grown = added
+                    .grown
+                    .saturating_add(bytes.saturating_sub(old.bytes()));
                 let log = if old.revision < LOG_KEPT {
                     CHANGE_ROW_BYTES
                 } else {
@@ -641,11 +633,19 @@ mod tests {
         let writer = UserId(uuid::Uuid::from_u128(0x0300));
         let soon = Duration::from_millis(50);
         let turn = gate_writer(writer).await;
-        assert!(tokio::time::timeout(soon, gate_writer(writer)).await.is_err());
+        assert!(
+            tokio::time::timeout(soon, gate_writer(writer))
+                .await
+                .is_err()
+        );
         // The charged-account turn of the same id is a different lock.
         assert!(tokio::time::timeout(soon, gate(writer)).await.is_ok());
         drop(turn);
-        assert!(tokio::time::timeout(soon, gate_writer(writer)).await.is_ok());
+        assert!(
+            tokio::time::timeout(soon, gate_writer(writer))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

@@ -54,7 +54,12 @@ pub fn flexible_bool(value: Option<&Value>) -> Option<bool> {
 }
 
 fn seconds(value: &Value) -> Option<i64> {
-    let fraction = || value.as_f64().filter(|at| at.is_finite()).map(|at| at as i64);
+    let fraction = || {
+        value
+            .as_f64()
+            .filter(|at| at.is_finite())
+            .map(|at| at as i64)
+    };
     value.as_i64().or_else(fraction)
 }
 

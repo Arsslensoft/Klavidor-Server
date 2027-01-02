@@ -703,7 +703,10 @@ mod tests {
     fn what_a_list_does_not_use_is_not_kept() {
         let body = format!(
             "[{}]",
-            breach("Alpha", r#","Description":"long","Extra":[[{"":0},{"":0}]]"#)
+            breach(
+                "Alpha",
+                r#","Description":"long","Extra":[[{"":0},{"":0}]]"#
+            )
         );
         let read = read_upstream(ReportList::Breaches, body.as_bytes()).expect("reads");
         assert!(read[0].get("Description").is_none() && read[0].get("Extra").is_none());
@@ -725,7 +728,10 @@ mod tests {
             "[{}]",
             vec![r#"["a.example.org",{}]"#; MAX_ENTRIES + 1].join(",")
         );
-        assert_eq!(processed(ReportList::TwoFactor, pairs.as_bytes(), DAY), None);
+        assert_eq!(
+            processed(ReportList::TwoFactor, pairs.as_bytes(), DAY),
+            None
+        );
     }
 
     #[test]

@@ -167,7 +167,12 @@ async fn a_made_up_refresh_token_is_not_logged() {
             json!({"grantType": "refresh_token", "refreshToken": b64(&[7u8; 32])}),
         )
         .await;
-    assert_eq!(made_up.status, StatusCode::UNAUTHORIZED, "{:?}", made_up.json());
+    assert_eq!(
+        made_up.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        made_up.json()
+    );
     assert!(app.store.sign_ins().is_empty());
 }
 

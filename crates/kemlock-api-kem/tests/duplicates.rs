@@ -448,7 +448,9 @@ async fn a_new_answer_is_held_to_the_disk_floor_and_the_storage_limit() {
     let answer = json!({ "owner": sam.owner(), "items": [a, b] });
 
     rig.app.api.live.set_storage_low(true);
-    let low = sam.post("/kem/v1/duplicates/dismissals", answer.clone()).await;
+    let low = sam
+        .post("/kem/v1/duplicates/dismissals", answer.clone())
+        .await;
     assert_eq!(low.status, StatusCode::INSUFFICIENT_STORAGE);
     rig.app.api.live.set_storage_low(false);
 

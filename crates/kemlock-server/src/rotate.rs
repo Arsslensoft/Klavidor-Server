@@ -1607,7 +1607,10 @@ mod tests {
             assert!(refused.contains("link"), "{refused}");
             assert!(!data.join(NEW_KEY_FILE).exists());
             assert_eq!(std::fs::read(&target).expect("there"), b"someone else's");
-            let mode = std::fs::metadata(&target).expect("there").permissions().mode();
+            let mode = std::fs::metadata(&target)
+                .expect("there")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o7777, 0o4755, "{name}");
         }
     }

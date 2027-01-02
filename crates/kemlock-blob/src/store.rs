@@ -647,13 +647,7 @@ mod tests {
         std::fs::read_dir(folder)
             .expect("the folder is read")
             .map(|entry| entry.expect("an entry").path())
-            .map(|path| {
-                if path.is_dir() {
-                    files_under(&path)
-                } else {
-                    1
-                }
-            })
+            .map(|path| if path.is_dir() { files_under(&path) } else { 1 })
             .sum()
     }
 

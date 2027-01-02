@@ -1137,7 +1137,11 @@ mod tests {
 
     #[test]
     fn an_unproven_unlock_is_off_unless_asked_for() {
-        assert!(!config(&[], None).expect("default").sso_allow_unproven_unlock);
+        assert!(
+            !config(&[], None)
+                .expect("default")
+                .sso_allow_unproven_unlock
+        );
         assert!(
             config(&[("KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK", "true")], None)
                 .expect("env")

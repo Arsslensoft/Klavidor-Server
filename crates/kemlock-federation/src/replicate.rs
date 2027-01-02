@@ -359,6 +359,7 @@ fn refund_hour(held: &Mutex<HashMap<ServerId, (Instant, u64)>>, peer: ServerId, 
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn reserve_hour_owner(
     held: &Mutex<HashMap<(ServerId, Owner), (Instant, u64)>>,
     peer: ServerId,

@@ -543,9 +543,21 @@ mod tests {
             let m = merge_ranked(&held, Some(head.key), &replay, rank);
             assert!(m.kept && m.dropped.is_empty(), "{rank:?}");
             // Held first, it doesn't keep the sibling out either.
-            let m = merge_ranked(std::slice::from_ref(&replay), Some(replay.key), &sibling, rank);
+            let m = merge_ranked(
+                std::slice::from_ref(&replay),
+                Some(replay.key),
+                &sibling,
+                rank,
+            );
             assert!(m.kept && m.dropped.is_empty(), "{rank:?}");
-            assert_eq!(m.head, if rank == Rank::Clock { replay.key } else { sibling.key });
+            assert_eq!(
+                m.head,
+                if rank == Rank::Clock {
+                    replay.key
+                } else {
+                    sibling.key
+                }
+            );
         }
         // By revision, one no further along than the sibling doesn't drop it.
         let level = v(3, 10, 99, 3, &[sibling.key]);

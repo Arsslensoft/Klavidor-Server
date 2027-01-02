@@ -18,8 +18,8 @@ use crate::extract::{Authed, Body, ClientIp, Proof, RefreshProof, SecureConnecti
 use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::ip_key;
 use crate::replay::Full;
-use crate::signlog::{signed_in_ids, token_ids};
 use crate::routes::view::MaybeView;
+use crate::signlog::{signed_in_ids, token_ids};
 use crate::state::{Api, Crypto, Store};
 use axum::Json;
 use axum::extract::State;
@@ -899,18 +899,13 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         guard(&api.limits.sign_in, &ip_key(authed.ip), now)?;
         guard(&api.limits.sign_in, &format!("totp:{user}"), now)?;
         // Nothing to turn off is said before the proof is spent.
-        let enrolled =
-            super::two_step::enrolled_at(&api, user, TwoFactorMethod::Totp).await?;
+        let enrolled = super::two_step::enrolled_at(&api, user, TwoFactorMethod::Totp).await?;
         super::two_step::require_proof_via_api(&api, &authed, user, &request.proof, true).await?;
         // The authenticator the proof was asked for, not one set up while it was checked.
-        let removed = TwoFactorRepo::remove_enrolment(
-            &api.store,
-            user,
-            TwoFactorMethod::Totp,
-            enrolled,
-        )
-        .await
-        .map_err(AppError::from)?;
+        let removed =
+            TwoFactorRepo::remove_enrolment(&api.store, user, TwoFactorMethod::Totp, enrolled)
+                .await
+                .map_err(AppError::from)?;
         if !removed {
             return Err(AppError::NotFound.into());
         }

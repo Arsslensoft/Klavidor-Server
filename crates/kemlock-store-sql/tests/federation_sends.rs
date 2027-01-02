@@ -533,7 +533,10 @@ async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
         .await
         .expect("as the home");
     assert!(listed.iter().any(|s| s.id == own.id && is_removal(s)));
-    assert_eq!(store.sends_after(vault, nil, 10, from).await, Ok(Vec::new()));
+    assert_eq!(
+        store.sends_after(vault, nil, 10, from).await,
+        Ok(Vec::new())
+    );
 
     // A purge is named while this server is the home, and not when it is only a former home.
     let purged = note(user);
@@ -560,7 +563,10 @@ async fn the_home_says_what_became_of_its_copies(store: &SqlStore) {
     // The home's word deletes a Send of that account, and of no other.
     let other = owner(store).await;
     assert_eq!(store.forget_send(other, kept.id).await, Ok(None));
-    assert_eq!(store.forget_send(user, kept.id).await, Ok(Some(kept.clone())));
+    assert_eq!(
+        store.forget_send(user, kept.id).await,
+        Ok(Some(kept.clone()))
+    );
     assert_eq!(store.send_row(kept.id).await, Ok(None));
     assert_eq!(
         store.apply_replicated_send(from, &kept).await,

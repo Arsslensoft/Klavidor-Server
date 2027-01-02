@@ -16,9 +16,9 @@
 //! stopped then, which may have been taken up again since; the admin can stop it again. The
 //! erasures of vaults that are gone stay.
 
+use crate::convert::utc;
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
-use crate::convert::utc;
 use crate::tables::agents::runners;
 use crate::tables::federation::vault_federation;
 use crate::tables::federation_wiring::federation_erasures;

@@ -1,7 +1,7 @@
 //! `/config`, `/openapi.json` and first-run setup.
 
-use super::{guard, guard_flat};
 use super::view::MaybeView;
+use super::{guard, guard_flat};
 use crate::dto::{
     ConfigResponse, EarlierPromotionDto, SetupFinishRequest, SetupVerifyRequest,
     SetupVerifyResponse, VaultServersDto,

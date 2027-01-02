@@ -749,12 +749,9 @@ impl FederationView for View {
     ) -> BoxFut<'a, Result<Vec<SiblingSet>, StoreError>> {
         Box::pin(async move {
             let kinds: Vec<String> = exclude_kinds.iter().cloned().collect();
-            let versions = FedAdminRepo::siblings_of_owners_except(
-                self.replica.store(),
-                owners,
-                &kinds,
-            )
-            .await?;
+            let versions =
+                FedAdminRepo::siblings_of_owners_except(self.replica.store(), owners, &kinds)
+                    .await?;
             Ok(SiblingSet::group(self.openable(versions).await?))
         })
     }

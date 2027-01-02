@@ -1411,7 +1411,11 @@ impl Vault {
     /// Opens a root key sealed to this account for emergency access and keeps it behind a handle
     /// (release it with `release`). The key itself never leaves.
     #[wasm_bindgen(js_name = openEmergencyKey)]
-    pub fn open_emergency_key(&mut self, sealed: &str, grantor_bundle: &str) -> Result<u32, JsError> {
+    pub fn open_emergency_key(
+        &mut self,
+        sealed: &str,
+        grantor_bundle: &str,
+    ) -> Result<u32, JsError> {
         let sealed = b64::decode(sealed).map_err(fail)?;
         let bundle = b64::decode(grantor_bundle).map_err(fail)?;
         self.session

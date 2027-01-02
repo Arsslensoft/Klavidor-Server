@@ -312,11 +312,7 @@ fn change_summary(previous: Option<&SsoSettings>, issuer: &str, input: &SsoInput
         Some(was) if was != now => format!("; {label} {} (was {})", onoff(now), onoff(was)),
         _ => format!("; {label} {}", onoff(now)),
     };
-    text.push_str(&link(
-        "sign-in",
-        input.enabled,
-        previous.map(|p| p.enabled),
-    ));
+    text.push_str(&link("sign-in", input.enabled, previous.map(|p| p.enabled)));
     text.push_str(&link(
         "link by email",
         input.link_by_email,

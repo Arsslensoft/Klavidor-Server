@@ -376,7 +376,9 @@ async fn emergency(store: &SqlStore) {
             .await
             .expect("save")
     );
-    grant.confirm(vec![0x77; 1693 + 3373], T0).expect("accepted");
+    grant
+        .confirm(vec![0x77; 1693 + 3373], T0)
+        .expect("accepted");
     assert!(
         EmergencyRepo::save_grant(store, &grant, EmergencyState::Accepted)
             .await

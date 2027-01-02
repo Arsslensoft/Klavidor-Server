@@ -24,10 +24,10 @@ use kemlock_domain::manifest::SignedManifest;
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::privacy::{Retention, SignInOutcome};
 use kemlock_domain::sends::{SendFile, SendFileFormat, SendId, SendKind, SendRecord};
-use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, GrantId};
 use kemlock_domain::spaces::{
     CollectionId, CollectionPermission, CustomPermissions, SEALED_KEY_LEN, SpaceRole,
 };
+use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, GrantId};
 use kemlock_domain::{
     Attachment, AttachmentId, AttachmentStatus, BlobId, DeviceId, Email, ItemId, Owner, SpaceId,
     UserId, UserResilience,
@@ -1129,12 +1129,7 @@ async fn erasing_a_long_change_log_takes_every_lineage_row_of_it() {
             .to_owned(),
     )
     .await;
-    let count = || {
-        raw(
-            &url,
-            "SELECT COUNT(*) AS n FROM change_meta".to_owned(),
-        )
-    };
+    let count = || raw(&url, "SELECT COUNT(*) AS n FROM change_meta".to_owned());
     assert_eq!(count().await, 502);
 
     AccountEraser::erase_user(&store, &ada.user)

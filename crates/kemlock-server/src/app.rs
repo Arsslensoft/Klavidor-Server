@@ -184,7 +184,11 @@ async fn upload_timeout(
         return within(limit, request, next).await;
     }
     let (parts, body) = request.into_parts();
-    match tokio::time::timeout(REQUEST_TIMEOUT, axum::body::to_bytes(body, SEND_ACCESS_BODY)).await
+    match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        axum::body::to_bytes(body, SEND_ACCESS_BODY),
+    )
+    .await
     {
         Ok(Ok(bytes)) => {
             let request = axum::extract::Request::from_parts(parts, bytes.into());
@@ -1420,10 +1424,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         let proof = Body::from(r#"{"password":"cHJvb2Y"}"#);
-        assert_eq!(
-            ask(proof).await.expect("response").status(),
-            StatusCode::OK
-        );
+        assert_eq!(ask(proof).await.expect("response").status(), StatusCode::OK);
     }
 
     /// A request body of which nothing ever arrives.

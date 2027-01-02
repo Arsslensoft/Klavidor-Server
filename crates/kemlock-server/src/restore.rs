@@ -392,9 +392,7 @@ pub fn archive_warnings(archive: &Path, created_at: &str) -> Vec<String> {
             .flatten()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|n| {
-                n.starts_with(BACKUP_PREFIX) && !dated_ahead(n, OffsetDateTime::now_utc())
-            })
+            .filter(|n| n.starts_with(BACKUP_PREFIX) && !dated_ahead(n, OffsetDateTime::now_utc()))
             .filter_map(|n| archive_time(&n).map(|at| (at, n)))
             .max();
         if let Some((at, newer)) = newest

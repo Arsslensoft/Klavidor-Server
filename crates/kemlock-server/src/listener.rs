@@ -118,11 +118,7 @@ fn within_file_limit(max: usize, limit: Option<u64>) -> usize {
 /// A quarter of `pool`, the connection cap the listener runs after the open-file cut. 0 when
 /// the operator asked for no pool cap.
 pub(crate) fn proxied_answer_cap(pool: usize) -> usize {
-    if pool == 0 {
-        0
-    } else {
-        (pool / 4).max(1)
-    }
+    if pool == 0 { 0 } else { (pool / 4).max(1) }
 }
 
 impl ServeLimits {
@@ -1058,9 +1054,7 @@ async fn serve_connection(
         move |mut request: axum::http::Request<hyper::body::Incoming>| {
             started.store(true, Ordering::Relaxed);
             // What `into_make_service_with_connect_info` adds, for the handlers that name the peer.
-            request
-                .extensions_mut()
-                .insert(ConnectInfo(peer));
+            request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(ip_releaser.clone());
             if request.version() == axum::http::Version::HTTP_2 {
                 activity.http2.store(true, Ordering::Relaxed);
@@ -1866,7 +1860,10 @@ mod tests {
         let activity = Arc::new(Activity::new());
         let text = vec![7u8; 3 * BODY_PIECE + 5];
         let body = activity.watch(Body::from(text.clone()), activity.enter());
-        assert!(!activity.idle_for(Duration::ZERO), "in flight with its body");
+        assert!(
+            !activity.idle_for(Duration::ZERO),
+            "in flight with its body"
+        );
         assert_eq!(body.size_hint().exact(), Some(text.len() as u64));
         let read = axum::body::to_bytes(body, usize::MAX).await.expect("read");
         assert_eq!(&read[..], &text[..]);

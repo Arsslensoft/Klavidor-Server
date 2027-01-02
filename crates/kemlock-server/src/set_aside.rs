@@ -256,7 +256,11 @@ mod tests {
         );
         let expected = "[\"\",\"\",\"ada@x.y\"]";
         for at in 0..=text.len() {
-            assert_eq!(filtered(true, &[&text[..at], &text[at..]]), expected, "{at}");
+            assert_eq!(
+                filtered(true, &[&text[..at], &text[at..]]),
+                expected,
+                "{at}"
+            );
         }
         let bytes: Vec<String> = text.chars().map(String::from).collect();
         let pieces: Vec<&str> = bytes.iter().map(String::as_str).collect();

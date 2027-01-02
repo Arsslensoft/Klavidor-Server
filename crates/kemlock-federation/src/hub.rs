@@ -261,7 +261,11 @@ impl<S: FedStore> Pairings<S> {
                 })
                 .ok_or(FedError::Pairing)?;
             state.runs.retain(|run| run.code != code);
-            if state.code.as_ref().is_some_and(|shown| shown.serial == code) {
+            if state
+                .code
+                .as_ref()
+                .is_some_and(|shown| shown.serial == code)
+            {
                 state.code = None;
             }
             paired
@@ -351,7 +355,10 @@ impl<S: FedStore> Pairings<S> {
         let offered = awaiting.descriptor.descriptor.identity_key.as_bytes();
         let store = self.replica.store();
         let row = store.get_peer(id).await?;
-        if row.as_ref().is_some_and(|p| p.identity_key[..] == offered[..]) {
+        if row
+            .as_ref()
+            .is_some_and(|p| p.identity_key[..] == offered[..])
+        {
             return Ok(None);
         }
         let learned: Vec<_> = store
@@ -710,9 +717,7 @@ mod tests {
             .expect("rewritten");
         let (code, _) = shower.new_code(NOW);
         typer.start(typed, &code, NOW).await.expect("exchanged");
-        let refused = typer
-            .confirm(b_id, confirmation(&b.identity()), NOW)
-            .await;
+        let refused = typer.confirm(b_id, confirmation(&b.identity()), NOW).await;
         assert!(matches!(refused, Err(FedError::Refused(_))), "{refused:?}");
         let after = a
             .store()
@@ -799,11 +804,9 @@ mod tests {
         assert!(shower.code_waiting(NOW));
 
         // Between the two messages of the honest run, a stranger starts one under the same id.
-        let (initiator, first) = PairingInitiator::start(
-            &PairingCode::parse(&code).expect("a code"),
-            &a.identity(),
-        )
-        .expect("message 1");
+        let (initiator, first) =
+            PairingInitiator::start(&PairingCode::parse(&code).expect("a code"), &a.identity())
+                .expect("message 1");
         let second = shower.respond(&first, NOW).expect("message 2");
         guess(&shower, &claiming(3, a.server_id(), "Mallory"));
         let (_, third) = initiator.finish(&second, NOW).expect("message 3");

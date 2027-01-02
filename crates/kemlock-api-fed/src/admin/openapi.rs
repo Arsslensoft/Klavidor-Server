@@ -155,11 +155,7 @@ doc!(
             Query,
             description = "The new home of the held promotion that was read"
         ),
-        (
-            "epoch" = u64,
-            Query,
-            description = "Its epoch, as read"
-        ),
+        ("epoch" = u64, Query, description = "Its epoch, as read"),
         (
             "issuedAt" = u64,
             Query,

@@ -3,8 +3,8 @@
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
-use crate::repo::passkeys::has_password;
 use crate::repo::federation_spaces::refuse_named_id;
+use crate::repo::passkeys::has_password;
 use crate::repo::users::{insert_account, release_address};
 use crate::store::SqlStore;
 use crate::tables::space_chain::pending;

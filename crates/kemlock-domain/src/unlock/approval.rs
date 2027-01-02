@@ -47,9 +47,8 @@ pub fn sealed_key_len_ok(len: usize) -> bool {
 /// `None` when none may go.
 pub fn request_to_drop(held: &[AuthRequest], now: OffsetDateTime) -> Option<ApprovalId> {
     let pending = |r: &&AuthRequest| r.state == ApprovalState::Pending;
-    let over = |r: &&AuthRequest| {
-        r.state == ApprovalState::Denied || (pending(r) && r.is_expired(now))
-    };
+    let over =
+        |r: &&AuthRequest| r.state == ApprovalState::Denied || (pending(r) && r.is_expired(now));
     if let Some(done) = held.iter().filter(over).min_by_key(|r| r.created_at) {
         return Some(done.id);
     }

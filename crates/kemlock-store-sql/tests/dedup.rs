@@ -313,7 +313,11 @@ async fn dismissals_are_kept_per_owner(store: &SqlStore) {
 async fn tags_and_answers_count_toward_storage(store: &SqlStore) {
     let owner = user_owner();
     let item = new_item(store, owner).await;
-    let before = store.storage_of(owner).await.expect("counted").expect("use");
+    let before = store
+        .storage_of(owner)
+        .await
+        .expect("counted")
+        .expect("use");
     assert!(
         store
             .put_tags(owner, item, Revision(1), &set(1, &[1, 2]))
@@ -323,7 +327,11 @@ async fn tags_and_answers_count_toward_storage(store: &SqlStore) {
     let answer = Dismissal::new(owner, [item, ItemId::random()], UserId::random(), MADE_AT)
         .expect("two items");
     store.add(&answer).await.expect("add");
-    let after = store.storage_of(owner).await.expect("counted").expect("use");
+    let after = store
+        .storage_of(owner)
+        .await
+        .expect("counted")
+        .expect("use");
     // Two tags of 32 bytes and two item ids of 16.
     assert_eq!(after.vault_bytes - before.vault_bytes, 64 + 32);
 }

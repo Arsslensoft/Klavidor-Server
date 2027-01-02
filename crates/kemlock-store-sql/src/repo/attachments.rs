@@ -10,11 +10,11 @@ use crate::store::SqlStore;
 use crate::tables::attachments::{self, PENDING, READY};
 use crate::tables::space_tables::spaces;
 use crate::tables::{attachment_origins, erased_owners, items, users};
-use sea_orm::ActiveValue::Set;
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::StoreError;
 use kemlock_app::quota::{MAX_FILES_PER_ITEM, MAX_PENDING_UPLOADS, QuotaRefusal, check};
 use kemlock_domain::{Attachment, AttachmentId, Owner};
+use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
@@ -23,10 +23,7 @@ use sea_orm::{
 use time::{Duration, OffsetDateTime};
 
 /// Keeps that `attachment` was uploaded here: no peer, not removed.
-async fn note_local(
-    txn: &DatabaseTransaction,
-    attachment: &Attachment,
-) -> Result<(), StoreError> {
+async fn note_local(txn: &DatabaseTransaction, attachment: &Attachment) -> Result<(), StoreError> {
     let (owner_type, owner_id) = items::owner_parts(attachment.owner);
     attachment_origins::Entity::delete_by_id(attachment.id.0)
         .exec(txn)

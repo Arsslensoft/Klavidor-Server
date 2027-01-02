@@ -298,10 +298,7 @@ async fn a_method_that_is_on_is_not_begun_again() {
     );
 
     let enrolled = fx.world.store.two_factor_of(user)[0].created_at;
-    fx.steps()
-        .email_disable(user, enrolled)
-        .await
-        .expect("off");
+    fx.steps().email_disable(user, enrolled).await.expect("off");
     fx.steps()
         .email_begin(user, "new@example.org")
         .await
@@ -323,10 +320,7 @@ async fn a_method_that_is_on_is_not_begun_again() {
         Err(AppError::NotFound)
     );
     assert_eq!(fx.world.store.two_factor_of(user).len(), 1);
-    fx.steps()
-        .email_disable(user, enrolled)
-        .await
-        .expect("off");
+    fx.steps().email_disable(user, enrolled).await.expect("off");
     assert!(fx.world.store.two_factor_of(user).is_empty());
 }
 

@@ -1027,29 +1027,30 @@ where
         let ids = list.ids(&actor).await.map_err(|e| sends.problem(e))?;
         let held = crate::held::account(actor.user)?;
         let state = (Arc::new(list), Arc::new(actor), ids, 0);
-        Ok(crate::held::hold(crate::stream::json_list(
-            "[".to_owned(),
-            "]",
-            state,
-            |(list, actor, ids, done)| async move {
-                if done >= ids.len() {
-                    return Ok(None);
-                }
-                let end = ids.len().min(done + SEND_READ_BATCH);
-                let found = list
-                    .load(&actor, &ids[done..end])
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
-                let elements = found
-                    .iter()
-                    .map(|send| serde_json::to_string(&SendDto::of(send)))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                Ok(Some((elements, (list, actor, ids, end))))
-            },
-        ),
-        held,
-    ))
+        Ok(crate::held::hold(
+            crate::stream::json_list(
+                "[".to_owned(),
+                "]",
+                state,
+                |(list, actor, ids, done)| async move {
+                    if done >= ids.len() {
+                        return Ok(None);
+                    }
+                    let end = ids.len().min(done + SEND_READ_BATCH);
+                    let found = list
+                        .load(&actor, &ids[done..end])
+                        .await
+                        .map_err(|e| format!("{e:?}"))?;
+                    let elements = found
+                        .iter()
+                        .map(|send| serde_json::to_string(&SendDto::of(send)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some((elements, (list, actor, ids, end))))
+                },
+            ),
+            held,
+        ))
     }
 
     /// `GET /kem/v1/sends/{id}`.

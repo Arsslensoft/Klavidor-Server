@@ -161,7 +161,12 @@ pub(crate) fn seal_emergency_root(
 
 /// The statement a grantor signs over an emergency box: the grantor, the contact, the key
 /// version and the hash of the box.
-fn emergency_statement(grantor: [u8; 16], grantee: [u8; 16], key_version: u32, boxed: &[u8]) -> Vec<u8> {
+fn emergency_statement(
+    grantor: [u8; 16],
+    grantee: [u8; 16],
+    key_version: u32,
+    boxed: &[u8],
+) -> Vec<u8> {
     let mut out = b"kemlock/v1/emergency-box".to_vec();
     out.extend_from_slice(&grantor);
     out.extend_from_slice(&grantee);

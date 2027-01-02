@@ -86,7 +86,9 @@ async fn headers_and_sizes_leave_the_sealed_values(store: &SqlStore) {
     let mut ids = vec![a, missing, b];
     ids.extend((0..600).map(|_| ItemId::random()));
     ids.extend([a, b]);
-    let headers = ItemStore::headers_of(store, &ids).await.expect("headers_of");
+    let headers = ItemStore::headers_of(store, &ids)
+        .await
+        .expect("headers_of");
     assert_eq!(headers.len(), 2);
     let header = headers.iter().find(|i| i.id == a).expect("the live item");
     let mut expected = first;
@@ -98,7 +100,12 @@ async fn headers_and_sizes_leave_the_sealed_values(store: &SqlStore) {
     sizes.sort_by_key(|s| s.tombstone);
     assert_eq!(sizes.len(), 2);
     assert_eq!(
-        (sizes[0].id, sizes[0].owner, sizes[0].sealed, sizes[0].tombstone),
+        (
+            sizes[0].id,
+            sizes[0].owner,
+            sizes[0].sealed,
+            sizes[0].tombstone
+        ),
         (a, owner, 100, false)
     );
     assert_eq!(

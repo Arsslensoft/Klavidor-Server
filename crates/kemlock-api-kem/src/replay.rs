@@ -158,11 +158,7 @@ impl TimedSet {
     pub fn forget(&self, value: &[u8]) {
         let key = digest(value);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(at) = state
-            .buckets
-            .iter()
-            .position(|b| b.values.contains(&key))
-        else {
+        let Some(at) = state.buckets.iter().position(|b| b.values.contains(&key)) else {
             return;
         };
         state.buckets[at].values.remove(&key);

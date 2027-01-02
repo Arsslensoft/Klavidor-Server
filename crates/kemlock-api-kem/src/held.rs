@@ -122,9 +122,10 @@ pub(crate) fn account_file(account: UserId) -> Result<(Guard, Guard), Problem> {
 pub(crate) fn hold(response: Response, guards: impl Send + 'static) -> Response {
     let (parts, body) = response.into_parts();
     let pieces = body.into_data_stream();
-    let stream = futures_util::stream::unfold((pieces, guards), |(mut pieces, guards)| async move {
-        pieces.next().await.map(|piece| (piece, (pieces, guards)))
-    });
+    let stream =
+        futures_util::stream::unfold((pieces, guards), |(mut pieces, guards)| async move {
+            pieces.next().await.map(|piece| (piece, (pieces, guards)))
+        });
     Response::from_parts(parts, Body::from_stream(stream))
 }
 

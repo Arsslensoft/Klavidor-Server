@@ -446,7 +446,7 @@ async fn a_collection_or_group_of_another_space_is_reported_before_a_record_name
 async fn a_collection_left_out_for_a_taken_id_appears_when_the_other_space_goes() {
     use kemlock_app::spaces::SpaceRemoval;
     use kemlock_federation::home::HomeRecord;
-    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::ports::{HomeStatus, StoredHomeRecord};
     use kemlock_federation::spaces::encode_collection;
 
     let store = memory().await;
@@ -875,7 +875,12 @@ async fn a_replicated_change_moves_no_item_out_of_a_collection_its_writer_may_no
                 updated_at: AT,
             }),
             members: vec![
-                member(space, UserId::random(), SpaceRole::Owner, MemberState::Confirmed),
+                member(
+                    space,
+                    UserId::random(),
+                    SpaceRole::Owner,
+                    MemberState::Confirmed,
+                ),
                 member(space, writer, SpaceRole::Member, MemberState::Confirmed),
             ],
             collections: vec![collection(viewed), collection(edited)],
@@ -1041,7 +1046,10 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .apply_space_record(space, &confirmed(1))
         .await
         .expect("applied");
-    assert!(stored(&store, space, user).await, "the member row is stored");
+    assert!(
+        stored(&store, space, user).await,
+        "the member row is stored"
+    );
     assert_eq!(acts(&store, space, user).await, Ok(false));
 
     // The member first, then the copy: the same.
@@ -1149,7 +1157,10 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         .apply_space_record(space, &confirmed(1))
         .await
         .expect("applied");
-    assert_eq!(SpaceRepo::copy_acts_in(&store, space, user).await, Ok(false));
+    assert_eq!(
+        SpaceRepo::copy_acts_in(&store, space, user).await,
+        Ok(false)
+    );
 }
 
 /// A copy whose keys the space did not confirm is refused the space and a batch write. Matching
@@ -1327,7 +1338,7 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
     use kemlock_domain::{DeviceId, DeviceKind};
     use kemlock_federation::home::HomeRecord;
     use kemlock_federation::members::{MemberAccount, MemberDevice};
-    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::ports::{HomeStatus, StoredHomeRecord};
     use kemlock_federation::spaces::encode_member;
 
     let store = memory().await;
@@ -1427,9 +1438,7 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
         .await
         .expect("account c");
     assert_eq!(
-        store
-            .device_listed_by_every_home(user, phone, &jkt)
-            .await,
+        store.device_listed_by_every_home(user, phone, &jkt).await,
         Ok(false)
     );
     store
@@ -1443,9 +1452,7 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
         .await
         .expect("account c again");
     assert_eq!(
-        store
-            .device_listed_by_every_home(user, phone, &jkt)
-            .await,
+        store.device_listed_by_every_home(user, phone, &jkt).await,
         Ok(true)
     );
 
@@ -1464,9 +1471,7 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
         .await
         .expect("removed");
     assert_eq!(
-        store
-            .device_listed_by_every_home(user, phone, &jkt)
-            .await,
+        store.device_listed_by_every_home(user, phone, &jkt).await,
         Ok(true)
     );
 }

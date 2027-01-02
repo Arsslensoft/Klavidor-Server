@@ -101,8 +101,7 @@ impl Meter {
         if window.records >= quota.records_per_window
             || window.bytes.saturating_add(bytes) > quota.bytes_per_window
             || total.records >= quota.records_per_window.saturating_mul(PEER_SHARE)
-            || total.bytes.saturating_add(bytes)
-                > quota.bytes_per_window.saturating_mul(PEER_SHARE)
+            || total.bytes.saturating_add(bytes) > quota.bytes_per_window.saturating_mul(PEER_SHARE)
         {
             return Admission::OverRate;
         }

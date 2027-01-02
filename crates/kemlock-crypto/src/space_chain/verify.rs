@@ -958,8 +958,7 @@ impl State {
             .keys()
             .chain(next.groups.keys())
             .filter(|id| {
-                self.groups.get(*id).map(|g| &g.members)
-                    != next.groups.get(*id).map(|g| &g.members)
+                self.groups.get(*id).map(|g| &g.members) != next.groups.get(*id).map(|g| &g.members)
             })
             .copied()
             .collect();
@@ -968,8 +967,8 @@ impl State {
             if !next.collections.contains_key(collection) {
                 continue;
             }
-            let grants = (*collection, Grantee::Group([0; 16]))
-                ..=(*collection, Grantee::User([0xff; 16]));
+            let grants =
+                (*collection, Grantee::Group([0; 16]))..=(*collection, Grantee::User([0xff; 16]));
             if self
                 .grants
                 .range(grants.clone())

@@ -162,9 +162,7 @@ mod tests {
             let big = big.clone();
             move |n| {
                 let big = big.clone();
-                async move {
-                    Ok::<_, String>((n < 1).then(|| (vec![format!("\"{big}\"")], n + 1)))
-                }
+                async move { Ok::<_, String>((n < 1).then(|| (vec![format!("\"{big}\"")], n + 1))) }
             }
         });
         let mut body = response.into_body().into_data_stream();

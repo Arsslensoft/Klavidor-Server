@@ -1681,7 +1681,11 @@ async fn a_collection_left_without_a_manager_is_given_one_while_its_key_waits() 
         .await
         .expect("Ana holds the key already, so she is made its manager");
     c.w.replace_keys()
-        .execute(&actor(c.ana), c.space, one_key(&c, id, item, &[c.sam, c.ana]))
+        .execute(
+            &actor(c.ana),
+            c.space,
+            one_key(&c, id, item, &[c.sam, c.ana]),
+        )
         .await
         .expect("and replaces it");
     assert_eq!(c.collection(id).stale_since, None);

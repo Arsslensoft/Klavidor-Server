@@ -698,7 +698,7 @@ where
     R: SpaceRepo + Clone + 'static,
 {
     let owners = owners_of(&env.spaces, user).await?;
-    let mut sets = view
+    let sets = view
         .siblings_of_except(&owners, exclude_kinds)
         .await
         .map_err(|e| Problem::from(AppError::from(e)))?;

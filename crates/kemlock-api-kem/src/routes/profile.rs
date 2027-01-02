@@ -32,12 +32,12 @@ use super::attempts;
 use super::auth::opaque2_not_offered;
 use super::devices::token_response;
 use super::failover::may_use_device_key;
-use super::{guard, guard_flat};
 use super::reauth::{owner_proof, reauthenticate};
 use super::two_step::{
     can_prove, methods_on, nonce_header, proof_required, require_fresh_proof, require_proof_via_api,
 };
 use super::view::MaybeView;
+use super::{guard, guard_flat};
 use crate::dto::{FreshProof, KdfDto, TokenResponse, decode};
 use crate::extract::{Authed, Body, ClientIp};
 use crate::openapi::ProblemDoc;

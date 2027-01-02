@@ -273,7 +273,9 @@ pub async fn after_removal<S: ReplicaStore + MemberStore + VaultRepo>(
             "a change of a removed member that the space's home has not sent",
         ));
     }
-    let cursor = store.peer_cursor(record.change.origin, record.owner).await?;
+    let cursor = store
+        .peer_cursor(record.change.origin, record.owner)
+        .await?;
     let held = store
         .newest_change_of(record.owner, record.change.origin)
         .await?

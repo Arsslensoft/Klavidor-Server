@@ -869,7 +869,7 @@ impl<S: FedStore> Replica<S> {
         held_keys: &[Vec<u8>],
         envelope: &[u8],
     ) -> Result<bool> {
-        let new_key: &[u8] = &new.descriptor.identity_key.as_bytes()[..];
+        let new_key: &[u8] = new.descriptor.identity_key.as_bytes();
         let past = self.store.past_keys(server).await?;
         let replaced = past.iter().any(|p| p.key == old_key)
             && (held_keys.iter().any(|key| key.as_slice() == new_key)
@@ -2150,9 +2150,13 @@ mod tests {
             Ok(KeyRecordOutcome::Held)
         );
         // Confirming it leaves what the other key signed waiting.
-        c.accept_held_rotation(p.old.server, Some(&fingerprint_of(new.public.as_bytes())), NOW)
-            .await
-            .expect("confirmed");
+        c.accept_held_rotation(
+            p.old.server,
+            Some(&fingerprint_of(new.public.as_bytes())),
+            NOW,
+        )
+        .await
+        .expect("confirmed");
         assert_eq!(
             c.held_rotations().await.expect("list").len(),
             MAX_HELD_ROTATIONS

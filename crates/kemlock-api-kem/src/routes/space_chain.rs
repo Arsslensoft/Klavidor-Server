@@ -694,9 +694,10 @@ where
 
 /// The bytes an append adds to the chain's tables.
 fn chain_bytes(request: &AppendRequest) -> u64 {
-    let records = request.records.iter().map(|r| {
-        r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len)
-    });
+    let records = request
+        .records
+        .iter()
+        .map(|r| r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len));
     let seals = request.seals.iter().map(|seal| seal.sealed.len());
     let names = request.names.iter().map(|name| name.sealed.len());
     records
@@ -839,11 +840,9 @@ where
             Record::parse(&record.entry)
                 .is_ok_and(|record| matches!(record.body, RecordBody::Create { .. }))
         });
-    let paying = rows
-        .as_ref()
-        .map_or(Some(actor).filter(|_| makes), |rows| {
-            crate::limits::payer(rows, actor)
-        });
+    let paying = rows.as_ref().map_or(makes.then_some(actor), |rows| {
+        crate::limits::payer(rows, actor)
+    });
     Ok((makes, paying))
 }
 

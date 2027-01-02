@@ -20,12 +20,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use kemlock_app::b64url;
 use kemlock_app::emergency::{
     ContactKeys, EmergencyAccess, EmergencyOverview, EmergencyRepo, GrantView, KeyRelease,
 };
 use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
 use kemlock_app::ports::{TokenSigner, UserRepo};
-use kemlock_app::{AppError, b64url};
 use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, EmergencyState, GrantId};
 use kemlock_domain::{Email, Item, VersionVector};
 use serde::{Deserialize, Serialize};

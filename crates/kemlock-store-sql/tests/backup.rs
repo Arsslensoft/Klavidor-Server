@@ -5,9 +5,7 @@
 mod common;
 
 use common::{MADE_AT, device, draft, external, file, file_url, memory, put, unique_email, user};
-use kemlock_app::ports::{
-    DeviceRepo, ItemStore, RefreshToken, StoreError, TokenRepo, UserRepo,
-};
+use kemlock_app::ports::{DeviceRepo, ItemStore, RefreshToken, StoreError, TokenRepo, UserRepo};
 use kemlock_app::privacy::{NewSignIn, PrivacyLog, PrivacySettings};
 use kemlock_domain::privacy::{Retention, SignInOutcome};
 use kemlock_domain::{ItemId, Owner, ServerId};
@@ -335,7 +333,8 @@ async fn change_meta_is_restored_and_an_old_shape_of_it_is_given_its_vault() {
 
     let text = std::fs::read_to_string(dir.path().join("change_meta.jsonl")).expect("the file");
     let mut lines = text.lines();
-    let header: serde_json::Value = serde_json::from_str(lines.next().expect("header")).expect("json");
+    let header: serde_json::Value =
+        serde_json::from_str(lines.next().expect("header")).expect("json");
     let columns: Vec<&str> = header["columns"]
         .as_array()
         .expect("columns")
@@ -374,14 +373,10 @@ async fn change_meta_is_restored_and_an_old_shape_of_it_is_given_its_vault() {
         .restore_from(dir.path(), &snapshot.tables)
         .await
         .expect("the restore gives each lineage its vault");
-    let page = ReplicaStore::export_since(
-        &target,
-        owner,
-        &kemlock_domain::VersionVector::new(),
-        10,
-    )
-    .await
-    .expect("export");
+    let page =
+        ReplicaStore::export_since(&target, owner, &kemlock_domain::VersionVector::new(), 10)
+            .await
+            .expect("export");
     assert!(
         page.entries
             .iter()

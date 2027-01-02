@@ -498,9 +498,8 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 _ => None,
             };
             let warned_at = self.shown_to_owner(&grant).await?;
-            let contact_on_another_server = self
-                .address_on_another_server(&grant.grantee_email)
-                .await?;
+            let contact_on_another_server =
+                self.address_on_another_server(&grant.grantee_email).await?;
             trusted_contacts.push(GrantView {
                 grant,
                 grantor_email: None,

@@ -244,11 +244,7 @@ impl ChangeRecord {
                         if bytes.is_empty() || bytes.len() % 32 != 0 || bytes.len() > 64 * 32 {
                             return Err(FedError::Malformed("the replaced versions are not valid"));
                         }
-                        bytes.chunks_exact(32).map(|c| {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(c);
-                            hash
-                        }).collect()
+                        bytes.as_chunks::<32>().0.to_vec()
                     }
                 }
             },

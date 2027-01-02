@@ -2044,7 +2044,10 @@ async fn an_account_holds_only_so_many_open_slots(store: &SqlStore) {
     // Expired slots give their places back.
     let later = until + Duration::seconds(1);
     store
-        .create_enroll_slot(&enroll_slot(u.id, 0xEE, later + Duration::seconds(180)), later)
+        .create_enroll_slot(
+            &enroll_slot(u.id, 0xEE, later + Duration::seconds(180)),
+            later,
+        )
         .await
         .expect("room again");
 }
@@ -2054,7 +2057,11 @@ async fn a_purge_keeps_going_past_one_batch(store: &SqlStore) {
     store
         .enable_account(
             &make_account_state(u.id, 1, 1),
-            &[make_approver(u.id, ApproverId::random(), DeviceId::random())],
+            &[make_approver(
+                u.id,
+                ApproverId::random(),
+                DeviceId::random(),
+            )],
         )
         .await
         .expect("enable");

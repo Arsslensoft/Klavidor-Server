@@ -350,9 +350,7 @@ fn agent_problem(error: AgentError) -> Problem {
             "agent-conflict",
             "The operation conflicts with current Agent Access state",
         )
-        .detail(
-            "a runner hasn't taken in earlier approver changes: revoke it, or let it catch up",
-        )
+        .detail("a runner hasn't taken in earlier approver changes: revoke it, or let it catch up")
         .with("runnerId", json!(runner.0)),
         AgentError::Gone => Problem::new(
             StatusCode::GONE,
@@ -1426,9 +1424,7 @@ where
     } else {
         body.json()?
     };
-    let is_enrolled = approver_of_session(&env.agents, &authed)
-        .await?
-        .is_some();
+    let is_enrolled = approver_of_session(&env.agents, &authed).await?.is_some();
     if !is_enrolled {
         let has_reauth =
             req.login_state.is_some() || req.finalization.is_some() || req.proof.is_some();

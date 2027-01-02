@@ -113,6 +113,7 @@ static ACCOUNT_BATCHES: LazyLock<std::sync::Mutex<HashMap<UserId, Weak<Semaphore
     LazyLock::new(Default::default);
 
 /// Places held for one batch body, released when the answer is done.
+#[derive(Debug)]
 struct BatchPlace {
     _server: OwnedSemaphorePermit,
     _account: Option<OwnedSemaphorePermit>,
@@ -120,6 +121,7 @@ struct BatchPlace {
 
 /// Request body extractor capped at [`MAX_BATCH_BODY_BYTES`] for batch writes and manifests.
 /// Places are taken before the body is read, and held until the answer.
+#[derive(Debug)]
 pub struct BatchBody {
     body: Body,
     _place: BatchPlace,
@@ -712,7 +714,9 @@ mod tests {
         let third = take_batch_place(Some(account)).await;
         assert!(third.is_err());
         drop(first);
-        let again = take_batch_place(Some(account)).await.expect("after one ends");
+        let again = take_batch_place(Some(account))
+            .await
+            .expect("after one ends");
         drop(second);
         drop(again);
     }

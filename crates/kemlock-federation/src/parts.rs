@@ -87,8 +87,7 @@ pub(crate) fn read<T>(payload: &[u8], with: impl FnOnce(Part<'_>) -> T) -> Optio
     let kind = f.text(2).ok()?;
     // A payload that fits one record is never cut, so a single part is not a part: else every
     // small record could be the last of a payload, and each would be joined.
-    if f.uint(0).ok()? != 1 || !(2..=MAX_PARTS).contains(&total) || index >= total || kind == KIND
-    {
+    if f.uint(0).ok()? != 1 || !(2..=MAX_PARTS).contains(&total) || index >= total || kind == KIND {
         return None;
     }
     Some(with(Part {
