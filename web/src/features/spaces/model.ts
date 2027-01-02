@@ -54,7 +54,9 @@ import {
   nameVersionOf,
   openChainedKey,
   openChainedKeys,
+  openChainedKeysOrFailed,
   overlayChain,
+  type UnopenedKey,
 } from './chain';
 import type { BoxStore } from '@/spaces/boxstore';
 import {
@@ -639,6 +641,8 @@ export interface SpaceDetail {
   formerSealer?: boolean;
   /** Set when the space's home moved and no `fence` of its chain names the move yet. */
   moved?: SpaceMove;
+  /** Keys sealed to this account whose box does not open, and who sealed each. */
+  unopened?: UnopenedKey[];
 }
 
 /**
@@ -701,6 +705,7 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
   let view = served;
   let members = servedMembers;
   let readable = false;
+  let unopened: UnopenedKey[] = [];
   let legacyKeys: string[] = [];
   let compare: string | undefined;
   let unsignedPending = false;
@@ -712,10 +717,13 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
     ({ view, members } = overlayChain(served, servedMembers, chain));
     nameVersion = (kind, id) => nameVersionOf(chain, kind, id);
     try {
-      await openChainedKeys(deps, spaceId, chain, served);
+      const opened = await openChainedKeysOrFailed(deps, spaceId, chain, served);
+      unopened = opened.failed;
       readable = true;
     } catch {
       readable = false;
+      const sealedBy = chain.keys.find((held) => held.key === 'space')?.sealedBy;
+      unopened = [{ key: 'space', ...(sealedBy ? { sealedBy } : {}) }];
     }
   } else if (trust.kind === 'unchained' && served.me.sealedSpaceKey) {
     // Each key opens only after its sealer's signature is checked (boxes.ts); one sealed before keys
@@ -749,6 +757,9 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
       if (error instanceof KeyBoxRefused) {
         if (error.compare) compare = error.compare.user;
         if (error.reason === 'unsigned-unconfirmed') unsignedPending = true;
+      } else {
+        const sealedBy = served.me.sealedBy?.account;
+        unopened = [{ key: 'space', ...(sealedBy ? { sealedBy } : {}) }];
       }
     }
   }
@@ -795,6 +806,7 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
     ...(readOnlyNotes.some((note) => note.reason === 'former') ? { formerSealer: true } : {}),
     ...(unverified.length > 0 ? { unverified } : {}),
     ...(moved ? { moved } : {}),
+    ...(unopened.length > 0 ? { unopened } : {}),
     name: await title('space', space.id, space.name),
     collections: await Promise.all(
       view.collections.map(async (c) => ({ ...c, title: await title('collection', c.id, c.name) })),
@@ -1446,6 +1458,25 @@ export function canReplaceKeys(detail: SpaceDetail): boolean {
   return trust.view.collections.some((c) => c.marked && editsByChain(user, c.id, trust.view));
 }
 
+/** Whether this account may replace a key whose box does not open, from here. */
+export function canReplaceUnopened(detail: SpaceDetail): boolean {
+  const trust = detail.trust;
+  if (trust?.kind !== 'verified' || !detail.readable || !detail.unopened?.length) return false;
+  const { role, user } = detail.view.me;
+  if (role === 'owner' || role === 'admin') return true;
+  return detail.unopened.some((failed) => {
+    if (!failed.key.startsWith('collection:')) return false;
+    const collection = failed.key.slice('collection:'.length);
+    return trust.view.grants.some((grant) => {
+      if (grant.collection !== collection || grant.permission !== 'manage') return false;
+      const [kind, id] = grant.grantee.split(':');
+      if (kind === 'user') return id === user;
+      if (kind === 'group') return trust.view.groups.find((g) => g.id === id)?.members.includes(user) ?? false;
+      return false;
+    });
+  });
+}
+
 export interface ReplaceProgress {
   /** `reading` the space's items, `sealing` them again in the worker, `sending` them. */
   phase: 'reading' | 'sealing' | 'sending';
@@ -1623,16 +1654,18 @@ export async function replaceKeys(
   confirmHeld?: (ids: string[]) => Promise<boolean>,
   confirmUnreadable?: (ids: string[]) => Promise<boolean>,
   /** A copy of this account's previous keys may be out: what they could open is replaced too. */
-  options: { copied?: boolean } = {},
+  options: { copied?: boolean; also?: string[] } = {},
 ): Promise<Replaced> {
   const copied = options.copied === true;
+  const also = options.also ?? [];
   const old = (view: ChainView, key: string) => copied && view.keys.some((k) => k.key === key && k.beforeRekey === true);
   const exposed =
     copied && detail.trust?.kind === 'verified' && detail.trust.view.keys.some((k) => k.beforeRekey === true);
-  if (!isChained(detail) || !(keysAwaitReplacement(detail) || exposed)) return { rewritten: 0, held: 0 };
+  if (!isChained(detail) || !(keysAwaitReplacement(detail) || exposed || also.length > 0)) return { rewritten: 0, held: 0 };
   const spaceId = detail.view.space.id;
   const spaceKeyReplaced =
-    detail.trust?.kind === 'verified' && (detail.trust.view.space.marked || old(detail.trust.view, 'space'));
+    detail.trust?.kind === 'verified' &&
+    (detail.trust.view.space.marked || old(detail.trust.view, 'space') || also.includes('space'));
   let counts: Replaced = { rewritten: 0, held: 0 };
   /** The items the person agreed to have held: a retry after a conflict doesn't ask again. */
   const agreed = new Set<string>();
@@ -1645,7 +1678,14 @@ export async function replaceKeys(
     // New keys would be sealed to whoever a restored server brought back, and items written.
     if (trust.returned) throw new SpaceWritesHeldError();
     const marked = new Set(
-      trust.view.collections.filter((c) => c.marked || old(trust.view, `collection:${c.id}`)).map((c) => c.id),
+      trust.view.collections
+        .filter(
+          (c) =>
+            c.marked ||
+            old(trust.view, `collection:${c.id}`) ||
+            also.includes(`collection:${c.id}`),
+        )
+        .map((c) => c.id),
     );
     const served = await deps.api.get(spaceId);
     const current = new Map<string, ServedItemDto>();
@@ -1672,7 +1712,7 @@ export async function replaceKeys(
     const built = await deps.crypto.buildKeyReplacement({
       spaceId,
       at: unixNow(deps),
-      replacement: { items: accepted, names, ...(copied ? { copied } : {}) },
+      replacement: { items: accepted, names, ...(copied ? { copied } : {}), ...(also.length > 0 ? { also } : {}) },
     });
     // An item the manifest lists that this unlock can't open can't be named held: it is the
     // member's own, and held it would be lost. Only the person may say to set it aside; what is

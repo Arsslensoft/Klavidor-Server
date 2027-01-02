@@ -504,22 +504,46 @@ export async function openChainedKey(
  * must open; a collection key that doesn't is left out of what is returned, as one this account
  * doesn't hold.
  */
+export interface UnopenedKey {
+  /** `space` or `collection:<uuid>`. */
+  key: string;
+  /** The account that sealed it, when the chain names one. */
+  sealedBy?: string;
+}
+
 export async function openChainedKeys(
   deps: ChainDeps,
   spaceId: string,
   chain: ChainView,
   view: Pick<SpaceViewDto, 'me' | 'space' | 'collectionKeys'>,
 ): Promise<Set<string>> {
+  return (await openChainedKeysOrFailed(deps, spaceId, chain, view)).opened;
+}
+
+/** Opens the keys this account holds, and names those whose box does not open. */
+export async function openChainedKeysOrFailed(
+  deps: ChainDeps,
+  spaceId: string,
+  chain: ChainView,
+  view: Pick<SpaceViewDto, 'me' | 'space' | 'collectionKeys'>,
+): Promise<{ opened: Set<string>; failed: UnopenedKey[] }> {
   const sealedSpaceKey = view.me.sealedSpaceKey;
   if (!sealedSpaceKey) throw new Error('the space key is not sealed to this account yet');
-  await openChainedKey(
-    deps,
-    spaceId,
-    chain,
-    null,
-    view.me.keyVersion ?? view.space.keyVersion,
-    sealedSpaceKey,
-  );
+  const sealer = (key: string) => chain.keys.find((held) => held.key === key)?.sealedBy;
+  const failed: UnopenedKey[] = [];
+  try {
+    await openChainedKey(
+      deps,
+      spaceId,
+      chain,
+      null,
+      view.me.keyVersion ?? view.space.keyVersion,
+      sealedSpaceKey,
+    );
+  } catch (error) {
+    failed.push({ key: 'space', ...(sealer('space') ? { sealedBy: sealer('space') } : {}) });
+    throw error;
+  }
   const opened = new Set<string>();
   for (const copy of view.collectionKeys) {
     try {
@@ -527,9 +551,11 @@ export async function openChainedKeys(
       opened.add(copy.collection);
     } catch {
       // A collection whose key doesn't check against the chain is one this account can't open.
+      const key = `collection:${copy.collection}`;
+      failed.push({ key, ...(sealer(key) ? { sealedBy: sealer(key) } : {}) });
     }
   }
-  return opened;
+  return { opened, failed };
 }
 
 const CHAIN_STATE: Record<ChainMember['status'], MemberDto['state']> = {

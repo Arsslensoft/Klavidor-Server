@@ -599,6 +599,20 @@ describe('SpaceDetailView', () => {
     expect(screen.getByText(/can't make or sign keys yet/)).toBeInTheDocument();
   });
 
+  it('says a key does not open and names who sealed it', () => {
+    view({
+      detail: detail({
+        readable: false,
+        name: null,
+        unopened: [{ key: 'space', sealedBy: LEE }],
+      }),
+      actions: { ...actions(), replaceKeys: vi.fn() },
+    });
+    expect(screen.getByText('A key does not open')).toBeInTheDocument();
+    expect(screen.getByText(/Lee Wong sealed it|lee@example.co sealed it/)).toBeInTheDocument();
+    expect(screen.queryByText(/can't make or sign keys yet/)).not.toBeInTheDocument();
+  });
+
   it('says a space can not be checked, and why, instead of the keys notice', () => {
     view({
       detail: detail({

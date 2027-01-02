@@ -436,6 +436,10 @@ pub(crate) struct Replacement {
     names: Vec<NameIn>,
     #[serde(default)]
     copied: bool,
+    /// Keys (`space`, `collection:<uuid>`) to replace even when the chain has not marked them,
+    /// because a box of that key does not open.
+    #[serde(default)]
+    also: Vec<String>,
 }
 
 /// A change the verifier refused, with its reason and the `seq` it would have had.
@@ -805,6 +809,7 @@ impl<'a> Build<'a> {
                 .filter(|key| {
                     self.state.key_marked(key)
                         || (input.copied && before_own_keys(&self.state, key, &self.me))
+                        || input.also.iter().any(|named| named == &key.text())
                 })
                 .collect(),
         );
@@ -820,7 +825,7 @@ impl<'a> Build<'a> {
             }
             // A replacement for a copy takes on only what the chain lets this account replace: one
             // key it may not would refuse the whole record.
-            if input.copied {
+            if input.copied || input.also.iter().any(|named| named == &key.text()) {
                 let allowed = match key {
                     KeyRef::Space => admin,
                     KeyRef::Collection(id) => {

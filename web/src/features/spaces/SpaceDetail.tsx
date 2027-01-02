@@ -419,7 +419,9 @@ export default function SpaceDetail() {
           setReplaced(null);
           setReplacing({ phase: 'reading', done: 0, total: 0 });
           void change(() =>
-            replaceKeys(spaceDeps, detail, setReplacing, confirmHeld(false), confirmHeld(true)).catch((caught: unknown) => {
+            replaceKeys(spaceDeps, detail, setReplacing, confirmHeld(false), confirmHeld(true), {
+              ...(detail.unopened?.length ? { also: detail.unopened.map((failed) => failed.key) } : {}),
+            }).catch((caught: unknown) => {
               // The person said no: nothing was sent, and there is nothing to report.
               if (caught instanceof ReplaceCancelled) return undefined;
               throw caught;

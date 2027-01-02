@@ -28,6 +28,7 @@ import {
   type SpaceDetail,
   canManageUsers,
   canReplaceKeys,
+  canReplaceUnopened,
   isOnlyOwner,
   keysAwaitReplacement,
   memberLabel,
@@ -833,7 +834,35 @@ export function SpaceDetailView({
           ) : null}
         </Notice>
       ) : null}
+      {detail.unopened && detail.unopened.length > 0 ? (
+        <Notice tone="warn" live>
+          <b>{t('space.keys.unopened.title')}</b>
+          {detail.unopened.map((failed) => {
+            const sealer = failed.sealedBy
+              ? detail.members.find((member) => member.user === failed.sealedBy)
+              : undefined;
+            const who = sealer ? memberName(sealer, failed.sealedBy ?? '') : failed.sealedBy;
+            return (
+              <p key={failed.key}>
+                {who
+                  ? t('space.keys.unopened.body', { name: who })
+                  : t('space.keys.unopened.unknown')}
+              </p>
+            );
+          })}
+          {actions.replaceKeys && canReplaceUnopened(detail) ? (
+            <div className="actions">
+              <Button variant="primary" isDisabled={busy || replacing !== null} onPress={actions.replaceKeys}>
+                {t('space.keys.replace')}
+              </Button>
+            </div>
+          ) : (
+            <p>{t('space.keys.unopened.elsewhere')}</p>
+          )}
+        </Notice>
+      ) : null}
       {!detail.readable &&
+      !detail.unopened?.length &&
       !detail.unsignedPending &&
       !detail.compare &&
       (!detail.trust ||

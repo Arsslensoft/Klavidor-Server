@@ -40,6 +40,7 @@ import {
   acceptUnsignedSpace,
   canManageUsers,
   canReplaceKeys,
+  canReplaceUnopened,
   changeRole,
   collectionsOfMember,
   confirmMember,
@@ -1047,6 +1048,16 @@ describe('replacing the keys of a space that has a chain', () => {
     expect(canReplaceKeys(viaGroup)).toBe(true);
     expect(canReplaceKeys({ ...granted, readable: false })).toBe(false);
     expect(canReplaceKeys(detail())).toBe(false);
+  });
+
+  it('lets an owner replace a key whose box does not open', () => {
+    const opened = detail({
+      trust: { kind: 'verified', view: chained() },
+      unopened: [{ key: `collection:${INFRA}`, sealedBy: LEE }],
+    });
+    expect(canReplaceUnopened(opened)).toBe(true);
+    expect(canReplaceUnopened({ ...opened, readable: false })).toBe(false);
+    expect(canReplaceUnopened(detail({ trust: { kind: 'verified', view: chained() } }))).toBe(false);
   });
 
   it('gives the worker the items the manifest lists as they are and every name, in one request', async () => {
