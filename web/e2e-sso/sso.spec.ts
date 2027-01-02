@@ -64,6 +64,10 @@ async function chooseEmail(page: Page, email: string): Promise<void> {
   await page.getByRole('button', { name: 'Continue' }).click();
 }
 
+async function continueSso(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Continue' }).click();
+}
+
 async function keycloakLogin(page: Page, user: { username: string; password: string }): Promise<void> {
   await page.locator('#username').fill(user.username);
   await page.locator('#password').fill(user.password);
@@ -101,6 +105,7 @@ test('an SSO user is made and signed in with no master password, and the server 
   );
   await page.goto(start.body.authorizationUrl);
   await keycloakLogin(page, PROTO_USER);
+  await continueSso(page);
   await page.waitForURL(/\/sso-done\?/, { timeout: 60_000 });
   const returned = new URL(page.url());
   expect(returned.searchParams.get('state')).toBe(state);
@@ -137,6 +142,7 @@ test('a new SSO user gets keys, opens the vault with no password, and opens it a
   await page.getByRole('button', { name: 'Sign in with Keycloak' }).click();
   await page.waitForURL(`${KEYCLOAK}/**`, { timeout: 60_000 });
   await keycloakLogin(page, NEW_USER);
+  await continueSso(page);
   await expect(page).toHaveURL(/\/vault$/, { timeout: 90_000 });
   await expect(page.getByRole('button', { name: 'New item' })).toBeVisible();
   // Profile: the identity provider owns the name and the address, which show locked; this account
@@ -164,6 +170,7 @@ test('a new SSO user gets keys, opens the vault with no password, and opens it a
   } catch {
     // Already signed in at Keycloak.
   }
+  await continueSso(page);
   await expect(page).toHaveURL(/\/vault$/, { timeout: 90_000 });
   await expect(page.getByRole('button', { name: 'New item' })).toBeVisible();
 });
@@ -194,6 +201,7 @@ test('an SSO user signs in from the web vault and another device opens the vault
   await fresh.getByRole('button', { name: 'Sign in with Keycloak' }).click();
   await fresh.waitForURL(`${KEYCLOAK}/**`, { timeout: 60_000 });
   await keycloakLogin(fresh, SAM);
+  await continueSso(fresh);
   await expect(fresh).toHaveURL(/\/sign-in\/sso/, { timeout: 60_000 });
   const field = fresh.getByLabel('Code from your authenticator app');
   await expect(field).toBeVisible({ timeout: 60_000 });
@@ -240,6 +248,7 @@ async function overSso(browser: Browser, after: (page: Page) => Promise<void>): 
   await page.getByRole('button', { name: 'Sign in with Keycloak' }).click();
   await page.waitForURL(`${KEYCLOAK}/**`, { timeout: 60_000 });
   await keycloakLogin(page, LINKED_USER);
+  await continueSso(page);
   await after(page);
   await context.close();
 }

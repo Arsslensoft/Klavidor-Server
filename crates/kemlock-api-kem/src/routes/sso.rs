@@ -1,12 +1,13 @@
 //! Single sign-on: `POST /kem/v1/auth/sso/start`, `GET /kem/v1/auth/sso/open`,
-//! `GET /kem/v1/auth/sso/callback`, `POST /kem/v1/auth/sso/finish` and `POST /kem/v1/auth/sso/backchannel-logout`.
+//! `GET` and `POST /kem/v1/auth/sso/callback`, `POST /kem/v1/auth/sso/finish` and
+//! `POST /kem/v1/auth/sso/backchannel-logout`.
 //!
 //! The flow is the Klavidor app's plan (decision 9 of `add-kemlock-server-sync`): the phone sends
 //! a PKCE challenge, a state of its own and a DPoP proof to `start` and opens the provider's
-//! address in the system browser; the provider redirects to `callback`, which ends the browser's
-//! trip at `kemlock://sso` with a one-time code; the phone sends the code, its PKCE verifier and a
-//! DPoP proof to `finish` and gets the same tokens a password sign-in gives. SSO never hands out
-//! a vault key.
+//! address in the system browser; the provider redirects to `callback`, which names the device
+//! and waits for the person to continue before it ends the browser's trip at `kemlock://sso`
+//! with a one-time code; the phone sends the code, its PKCE verifier and a DPoP proof to `finish`
+//! and gets the same tokens a password sign-in gives. SSO never hands out a vault key.
 //!
 //! The router needs ports the rest of the API doesn't, so it is built apart, from the API state
 //! and an [`SsoRuntime`], and merged into the main router by the server: see [`sso_router`].
@@ -25,8 +26,8 @@ use crate::problem::Problem;
 use crate::ratelimit::{Limiter, ip_key};
 use crate::signlog::signed_in_ids;
 use crate::state::{Api, Crypto, Store};
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::rejection::{FormRejection, QueryRejection};
+use axum::extract::{Form, Path, Query, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -37,8 +38,8 @@ use kemlock_app::ports::{TokenSigner, TwoFactorMethod, UserRepo};
 use kemlock_app::sso::SignInLinks;
 use kemlock_app::sso::config::APP_REDIRECT;
 use kemlock_app::sso::{
-    CallbackInput, FinishInput, GroupSync, OidcProvider, SsoCallback, SsoConfig, SsoError,
-    SsoFinish, SsoLogout, SsoOpen, SsoRepos, SsoStart, StartInput,
+    CallbackInput, CallbackOutcome, FinishInput, GroupSync, OidcProvider, SsoCallback, SsoConfig,
+    SsoError, SsoFinish, SsoLogout, SsoOpen, SsoRepos, SsoStart, StartInput,
 };
 use kemlock_app::{Sessions, SignedIn, TokenPair, b64url};
 use kemlock_domain::DeviceKind;
@@ -100,6 +101,9 @@ pub(crate) struct StartRequest {
     /// vault asks this to open a vault that was locked.
     #[serde(default)]
     pub fresh_login: Option<bool>,
+    /// What the device calls itself. The callback page names it before the code is released.
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -293,6 +297,7 @@ where
         jkt: proof.jkt,
         device_kind: request.kind.unwrap_or(DeviceKind::Other),
         fresh_login: request.fresh_login.unwrap_or(false),
+        device_name: request.device_name,
     })
     .await?;
     Ok(Json(StartResponse {
@@ -337,8 +342,78 @@ fn send_on(address: &str) -> Result<Response, Problem> {
     Ok(response)
 }
 
-/// `GET /kem/v1/auth/sso/callback`: where the provider sends the browser. Redirects on to the
-/// app with a one-time code (or the provider's error); it signs nobody in.
+/// The policy of the callback page: its form may post back to this server and nowhere else.
+const CALLBACK_CSP: &str =
+    "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn hold_shaped(hold: &str) -> bool {
+    !hold.is_empty()
+        && hold.len() <= 8192
+        && hold
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The page that names the device and waits for the person to continue.
+fn continue_page(device: &str, hold: &str) -> Response {
+    let device = escape_html(device);
+    let hold = escape_html(hold);
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>Continue signing in</title></head>\
+         <body><main><h1>Continue signing in</h1>\
+         <p>This sign-in is for {device}. Continue only if you started it on that device.</p>\
+         <form method=\"post\" action=\"/kem/v1/auth/sso/callback\">\
+         <input type=\"hidden\" name=\"hold\" value=\"{hold}\">\
+         <button type=\"submit\">Continue</button></form></main></body></html>"
+    );
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CALLBACK_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
+fn callback_of<S, P, K>(api: &Api<S, P, K>) -> SsoCallback<P, P>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    SsoCallback {
+        seal: api.crypto.clone(),
+        env: api.crypto.clone(),
+        config: config(api),
+    }
+}
+
+/// `GET /kem/v1/auth/sso/callback`: where the provider sends the browser. A provider error is
+/// sent on to the app. A success shows a page that names the device; the one-time code is
+/// released only when the person continues. It signs nobody in.
 async fn handle_callback<S, P, K>(
     State(api): State<Api<S, P, K>>,
     ClientIp(ip): ClientIp,
@@ -351,16 +426,42 @@ where
 {
     guard(&api.limits.sign_in, &ip_key(ip), api.now())?;
     let Query(query) = query.map_err(|_| Problem::bad_request("the query string isn't valid"))?;
-    let redirect = SsoCallback {
-        seal: api.crypto.clone(),
-        env: api.crypto.clone(),
-        config: config(&api),
-    }
-    .execute(CallbackInput {
+    match callback_of(&api).execute(CallbackInput {
         state: query.get("state").cloned().unwrap_or_default(),
         code: query.get("code").cloned(),
         error: query.get("error").cloned(),
-    })?;
+    })? {
+        CallbackOutcome::Redirect(redirect) => send_on(&redirect),
+        CallbackOutcome::Hold { device, hold } => Ok(continue_page(&device, &hold)),
+    }
+}
+
+/// The form the Continue button posts.
+#[derive(Debug, Deserialize)]
+struct ContinueForm {
+    hold: String,
+}
+
+/// `POST /kem/v1/auth/sso/callback`: the Continue button. Releases the one-time code to the
+/// app's redirect.
+async fn handle_callback_continue<S, P, K>(
+    State(api): State<Api<S, P, K>>,
+    ClientIp(ip): ClientIp,
+    form: Result<Form<ContinueForm>, FormRejection>,
+) -> Result<Response, Problem>
+where
+    S: Store,
+    P: Crypto,
+    K: TokenSigner + Clone + 'static,
+{
+    guard(&api.limits.sign_in, &ip_key(ip), api.now())?;
+    let Ok(Form(form)) = form else {
+        return Err(SsoError::BadState.into());
+    };
+    if !hold_shaped(&form.hold) {
+        return Err(SsoError::BadState.into());
+    }
+    let redirect = callback_of(&api).continue_hold(&form.hold)?;
     send_on(&redirect)
 }
 
@@ -715,7 +816,10 @@ where
             post(handle_start::<S, P, K, R, O, G>),
         )
         .route("/kem/v1/auth/sso/open", get(handle_open::<S, P, K>))
-        .route("/kem/v1/auth/sso/callback", get(handle_callback::<S, P, K>))
+        .route(
+            "/kem/v1/auth/sso/callback",
+            get(handle_callback::<S, P, K>).post(handle_callback_continue::<S, P, K>),
+        )
         .route(
             "/kem/v1/auth/sso/finish",
             post(handle_finish::<S, P, K, R, O, G>),
@@ -779,12 +883,24 @@ fn doc_sso_open() {}
         ("error" = Option<String>, Query, description = "The provider's error code, when sign-in failed"),
     ),
     responses(
-        (status = 303, description = "Redirects to the app's redirect with `code` and `state`, or `error` and `state`"),
+        (status = 200, description = "A page that names the device and asks the person to continue; the one-time code is not released yet", body = String, content_type = "text/html"),
+        (status = 303, description = "Redirects to the app's redirect with `error` and `state` when the provider reported a failure"),
         (status = 400, description = "The state has expired or isn't valid", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]
 fn doc_sso_callback() {}
+
+#[utoipa::path(
+    post, path = "/kem/v1/auth/sso/callback", tag = "sso",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded", description = "`hold`, the sealed value from the callback page"),
+    responses(
+        (status = 303, description = "Redirects to the app's redirect with `code` and `state`"),
+        (status = 400, description = "The hold has expired or isn't valid", body = ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+#[allow(dead_code)]
+fn doc_sso_callback_continue() {}
 
 #[utoipa::path(
     post, path = "/kem/v1/auth/sso/finish", tag = "sso",
@@ -857,6 +973,7 @@ fn doc_allow_again() {}
         doc_sso_start,
         doc_sso_open,
         doc_sso_callback,
+        doc_sso_callback_continue,
         doc_sso_finish,
         doc_sso_backchannel_logout,
         doc_sign_in_links,

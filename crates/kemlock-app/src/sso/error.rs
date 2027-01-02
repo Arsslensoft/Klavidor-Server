@@ -85,9 +85,7 @@ impl From<SsoError> for AppError {
             | SsoError::Token(_)
             | SsoError::Unauthorized
             | SsoError::NotFresh
-            | SsoError::NoSignInTime => {
-                AppError::Unauthorized
-            }
+            | SsoError::NoSignInTime => AppError::Unauthorized,
             SsoError::EmailNotVerified
             | SsoError::DomainNotVerified
             | SsoError::LinkingNotAllowed

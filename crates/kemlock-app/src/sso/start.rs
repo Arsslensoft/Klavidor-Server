@@ -45,6 +45,8 @@ pub struct StartInput {
     /// it, as the web vault does to open a vault that was locked. Every sign-in is asked of the
     /// provider that way; this one is refused otherwise.
     pub fresh_login: bool,
+    /// What the device calls itself, shown on the callback page before the code is released.
+    pub device_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +101,11 @@ impl<R: SsoSettingsRepo, O: OidcProvider, S: SecretSeal, E: Platform> SsoStart<R
                 browser: input.device_kind == DeviceKind::KemlockBrowser,
                 fresh_after,
                 must_be_fresh: input.fresh_login,
+                device_name: input
+                    .device_name
+                    .as_deref()
+                    .map(kemlock_domain::Device::clean_name)
+                    .filter(|name| name != "Unnamed device"),
             },
         );
         let authorization_url = self

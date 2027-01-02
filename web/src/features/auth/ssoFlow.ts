@@ -16,7 +16,7 @@ import type { SsoApi } from '@/api/sso';
 import type { DeviceDto, TokenResponse } from '@/api/types';
 import type { Session } from '@/app/session';
 import { encodeB64 } from '@/lib/b64url';
-import { type DeviceAccount, rememberDeviceId } from '@/lib/device';
+import { browserName, type DeviceAccount, rememberDeviceId } from '@/lib/device';
 import { type StepApi, type StepCode, answerStep } from './signIn';
 import { SecurityKeyRejectedError, assertWithPasskey } from '@/lib/passkey';
 import { webAddress } from '@/lib/web-address';
@@ -72,6 +72,7 @@ export async function beginSso(
     challenge,
     state,
     redirect: `${deps.origin}${SSO_RETURN_PATH}`,
+    deviceName: `Web vault, ${browserName()}`,
     ...(options.freshLogin ? { freshLogin: true } : {}),
   });
   const authorizationUrl = webAddress(started.authorizationUrl, { httpsOnly: true });

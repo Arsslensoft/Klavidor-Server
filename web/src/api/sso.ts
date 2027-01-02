@@ -29,7 +29,13 @@ export interface SsoFinishResponse {
 
 export function createSsoApi(http: Http) {
   return {
-    start: (body: { challenge: string; state: string; redirect: string; freshLogin?: boolean }) =>
+    start: (body: {
+      challenge: string;
+      state: string;
+      redirect: string;
+      freshLogin?: boolean;
+      deviceName?: string;
+    }) =>
       http.request<SsoStartResponse>({
         method: 'POST',
         path: '/kem/v1/auth/sso/start',

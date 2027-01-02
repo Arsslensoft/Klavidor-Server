@@ -10,8 +10,9 @@
 //!    answers with the provider's authorization URL. The URL's `state` is the server's, sealed.
 //! 2. The phone opens it in the system browser ([`SsoOpen`] stands in between for Firefox's
 //!    extension, which can't be given the provider's address itself). The provider redirects to the server's callback.
-//! 3. [`SsoCallback`]: the server checks its sealed `state` and redirects the browser to the app
-//!    with a sealed one-time code.
+//! 3. [`SsoCallback`]: the server checks its sealed `state`. A provider error is sent on to the
+//!    app. A success shows a page that names the device; the sealed one-time code is released
+//!    only when the person continues.
 //! 4. [`SsoFinish`]: the phone sends the code, its PKCE verifier and a DPoP proof. The server
 //!    exchanges the provider's code, validates the ID token, finds or makes the account and issues
 //!    the usual tokens, or asks for the second step.
@@ -37,7 +38,7 @@ pub mod rules;
 pub mod start;
 pub mod state;
 
-pub use callback::{CallbackInput, SsoCallback};
+pub use callback::{CallbackInput, CallbackOutcome, SsoCallback};
 pub use config::SsoConfig;
 pub use domains::{DomainProofs, MISSING_RECORD_GRACE, Rechecked};
 pub use error::SsoError;

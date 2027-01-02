@@ -405,8 +405,12 @@ mod tests {
     fn google_is_not_asked_with_prompt_login() {
         assert!(!takes_prompt_login("https://accounts.google.com"));
         assert!(!takes_prompt_login("https://accounts.google.com/"));
-        assert!(takes_prompt_login("https://login.microsoftonline.com/tenant/v2.0"));
-        assert!(takes_prompt_login("https://accounts.google.com.example.org"));
+        assert!(takes_prompt_login(
+            "https://login.microsoftonline.com/tenant/v2.0"
+        ));
+        assert!(takes_prompt_login(
+            "https://accounts.google.com.example.org"
+        ));
         assert!(takes_prompt_login("https://id.example.co"));
     }
 

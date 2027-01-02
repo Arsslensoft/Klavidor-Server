@@ -5,18 +5,16 @@ mod fakes;
 mod sso_fakes;
 
 use fakes::*;
+use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
 use kemlock_app::ports::{
     Clock, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo, UserRepo,
 };
 use kemlock_app::sso::{
-    CallbackInput, FinishInput, GroupRule, LogoutOutcome, SpaceRole, SsoCallback, SsoConfig,
-    SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
+    CallbackInput, CallbackOutcome, FinishInput, GroupRule, LogoutOutcome, SpaceRole, SsoCallback,
+    SsoConfig, SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
     SsoSignedIn, SsoStart, StartInput,
 };
-use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
-use kemlock_app::two_step::{
-    RecoveryCodes, RecoverySignIn, StepFilter, TwoStepSettings,
-};
+use kemlock_app::two_step::{RecoveryCodes, RecoverySignIn, StepFilter, TwoStepSettings};
 use kemlock_app::{AppError, DeviceInfo, SecondStepInput, SignedIn, b64url};
 use kemlock_domain::{DeviceKind, Email, Role, SpaceId, User, UserId};
 use sso_fakes::*;
@@ -155,6 +153,7 @@ impl Sso {
             jkt: JKT.to_owned(),
             device_kind: DeviceKind::Other,
             fresh_login: false,
+            device_name: None,
         }
     }
 
@@ -179,7 +178,7 @@ impl Sso {
             .last_request()
             .expect("the provider was asked")
             .state;
-        let redirect = self
+        let held = self
             .callback()
             .execute(CallbackInput {
                 state,
@@ -187,12 +186,23 @@ impl Sso {
                 error: None,
             })
             .expect("the callback works");
-        code_of(&redirect)
+        code_of(&self.release(held))
     }
 
     async fn sign_in(&self, provider_code: &str) -> Result<SsoSignedIn, SsoError> {
         let code = self.one_time_code(provider_code).await;
         self.finish().execute(self.finish_input(code)).await
+    }
+
+    /// The app's redirect after a successful callback: the hold is continued, as the page does.
+    fn release(&self, outcome: CallbackOutcome) -> String {
+        match outcome {
+            CallbackOutcome::Redirect(url) => url,
+            CallbackOutcome::Hold { hold, .. } => self
+                .callback()
+                .continue_hold(&hold)
+                .expect("the hold is continued"),
+        }
     }
 }
 
@@ -350,7 +360,7 @@ async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn,
         .await
         .expect("start works");
     let asked = sso.provider.last_request().expect("the provider was asked");
-    let redirect = sso
+    let held = sso
         .callback()
         .execute(CallbackInput {
             state: asked.state,
@@ -358,6 +368,7 @@ async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn,
             error: None,
         })
         .expect("the callback works");
+    let redirect = sso.release(held);
     sso.finish()
         .execute(sso.finish_input(code_of(&redirect)))
         .await
@@ -452,17 +463,26 @@ async fn an_ordinary_sign_in_takes_a_session_the_provider_kept() {
 
     let sso = Sso::new();
     let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
-    assert!(signed_in.proven_fresh, "a login of now needs no second trip");
+    assert!(
+        signed_in.proven_fresh,
+        "a login of now needs no second trip"
+    );
 }
 
 #[tokio::test]
-async fn the_callback_redirects_to_the_app_with_a_code_and_the_apps_state() {
+async fn the_callback_holds_the_code_until_the_person_continues() {
     let sso = Sso::new();
     let code = sso.one_time_code("provider-code-1").await;
     assert!(!code.is_empty());
-    sso.start().execute(sso.start_input()).await.expect("start");
+    sso.start()
+        .execute(StartInput {
+            device_name: Some("Pixel".to_owned()),
+            ..sso.start_input()
+        })
+        .await
+        .expect("start");
     let state = sso.provider.last_request().expect("asked").state;
-    let redirect = sso
+    let held = sso
         .callback()
         .execute(CallbackInput {
             state,
@@ -470,6 +490,12 @@ async fn the_callback_redirects_to_the_app_with_a_code_and_the_apps_state() {
             error: None,
         })
         .expect("callback");
+    let CallbackOutcome::Hold { device, hold } = held else {
+        panic!("a success waits for the person: {held:?}");
+    };
+    assert_eq!(device, "Pixel");
+    assert!(!hold.contains("provider-code-2"));
+    let redirect = sso.callback().continue_hold(&hold).expect("continued");
     assert!(redirect.starts_with("kemlock://sso?code="), "{redirect}");
     assert!(
         redirect.ends_with(&format!("&state={APP_STATE}")),
@@ -496,7 +522,9 @@ async fn the_callback_passes_a_provider_error_on_without_a_code() {
         .expect("callback");
     assert_eq!(
         denied,
-        format!("kemlock://sso?error=access_denied&state={APP_STATE}")
+        CallbackOutcome::Redirect(format!(
+            "kemlock://sso?error=access_denied&state={APP_STATE}"
+        ))
     );
 
     // An error code the server doesn't know is not echoed.
@@ -510,7 +538,9 @@ async fn the_callback_passes_a_provider_error_on_without_a_code() {
         .expect("callback");
     assert_eq!(
         odd,
-        format!("kemlock://sso?error=server_error&state={APP_STATE}")
+        CallbackOutcome::Redirect(format!(
+            "kemlock://sso?error=server_error&state={APP_STATE}"
+        ))
     );
 }
 
@@ -609,11 +639,12 @@ impl Sso {
 
     /// The server's redirect for a sign-in that began with `start`.
     fn redirect_after(&self, state: String) -> Result<String, SsoError> {
-        self.callback().execute(CallbackInput {
+        let held = self.callback().execute(CallbackInput {
             state,
             code: Some("provider-code-1".to_owned()),
             error: None,
-        })
+        })?;
+        Ok(self.release(held))
     }
 }
 
@@ -1225,10 +1256,7 @@ async fn a_sign_in_refused_for_a_link_removed_meanwhile_leaves_no_device_key() {
         "{refused:?}"
     );
     let devices = sso.world.store.devices_of(existing);
-    assert!(
-        devices.iter().all(|d| d.dpop_jkt.is_none()),
-        "{devices:?}"
-    );
+    assert!(devices.iter().all(|d| d.dpop_jkt.is_none()), "{devices:?}");
 }
 
 #[tokio::test]
@@ -2181,12 +2209,7 @@ async fn a_recovery_code_after_a_removed_link_is_not_spent_in_silence() {
 
     // Removed before the code is looked at: nothing is spent.
     world.store.remove_link(existing, ISSUER, "sub-1");
-    assert!(
-        recovery
-            .recover(&step.challenge, &code, JKT)
-            .await
-            .is_err()
-    );
+    assert!(recovery.recover(&step.challenge, &code, JKT).await.is_err());
     assert_eq!(world.store.two_factor_of(existing).len(), 1);
     assert!(codes().show(existing).await.expect("read").is_some());
     assert!(!told());
@@ -2221,10 +2244,7 @@ async fn a_link_removed_as_the_code_is_spent_still_tells_the_owner() {
 
     world.store.remove_link_at_spend(existing, ISSUER, "sub-1");
     assert!(
-        recovery
-            .recover(&step.challenge, &code, JKT)
-            .await
-            .is_err(),
+        recovery.recover(&step.challenge, &code, JKT).await.is_err(),
         "the removed link signs nobody in"
     );
     assert!(world.store.two_factor_of(existing).is_empty());
@@ -2236,5 +2256,8 @@ async fn a_link_removed_as_the_code_is_spent_still_tells_the_owner() {
             .any(|e| e.action == "auth.two_step_recovered" && e.actor == Some(existing))
     );
     let sent = mailbox.0.lock().expect("the mailbox lock").clone();
-    assert!(matches!(&sent[..], [Notice::TwoStepRecovered(_)]), "{sent:?}");
+    assert!(
+        matches!(&sent[..], [Notice::TwoStepRecovered(_)]),
+        "{sent:?}"
+    );
 }
