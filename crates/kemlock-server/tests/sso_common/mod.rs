@@ -296,8 +296,8 @@ impl SignIn {
             .strip_prefix(DOMAIN)
             .unwrap_or_else(|| panic!("the provider redirects to the server: {redirect}"));
 
-        // 3. The server's callback ends the browser's trip at the app, with a one-time code.
-        let code = one_time_code(&plain(router, "GET", callback, None).await);
+        // 3. The server's callback names the device; Continue releases the one-time code.
+        let code = one_time_code(&continued(router, callback).await);
 
         // 4. The phone finishes with the code, its verifier and its device key.
         phone
@@ -314,6 +314,25 @@ impl SignIn {
             )
             .await
     }
+}
+
+/// The callback page, then Continue, which redirects to the app with the one-time code.
+pub(crate) async fn continued(router: &Router, callback: &str) -> Reply {
+    let page = plain(router, "GET", callback, None).await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+    let html = String::from_utf8_lossy(&page.body);
+    let hold = html
+        .split("name=\"hold\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the page carries a hold");
+    plain(
+        router,
+        "POST",
+        "/kem/v1/auth/sso/callback",
+        Some(&format!("hold={hold}")),
+    )
+    .await
 }
 
 /// The code in the callback's redirect to the app.

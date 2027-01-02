@@ -129,6 +129,7 @@ async fn an_sso_user_opens_the_vault_with_no_password_through_keycloak() {
         &["email", "profile"],
     )
     .await;
+    built.api.limits.sign_in.set_limit(100);
     let phone = Phone::new(built.router.clone());
     let browser = Keycloak::new("ada", "ada-password-1");
 
@@ -186,6 +187,7 @@ async fn keycloak_users_with_an_unverified_email_are_refused() {
         &["email", "profile"],
     )
     .await;
+    built.api.limits.sign_in.set_limit(100);
     let phone = Phone::new(built.router.clone());
     let browser = Keycloak::new("mallory", "mallory-password-1");
 
