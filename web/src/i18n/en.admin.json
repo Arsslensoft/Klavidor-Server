@@ -242,6 +242,7 @@
   "admin.events.action.federationKeysDiffer": "Kept an account's keys: its home server holds other ones. Replace the vault key again at the home server.",
   "admin.events.action.federationVaultErased": "Erased a federated copy of a vault",
   "admin.events.action.federationMemberKeysDiffer": "Left a member out of a federated space: the account held here has other keys than the space confirmed",
+  "admin.events.action.federationPinnedKeyDiffers": "Kept a paired server's key: another server vouched for a different one",
   "admin.events.action.federationServersLeftApart": "Left a federated space different here and at another server: a move and a later edit could not both be taken",
   "admin.events.action.federationAccountHomesDiffer": "Held a device back: two servers that publish the same account do not list it",
   "admin.events.action.federationCollectionIdHeldBy": "Left out a collection or group: another server's space here already uses its identifier",

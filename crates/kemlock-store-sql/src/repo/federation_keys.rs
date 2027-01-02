@@ -411,9 +411,9 @@ impl KeyStore for SqlStore {
             fingerprint_of(old_key),
             fingerprint.to_owned(),
         ))
-            .exec(self.writer())
-            .await
-            .store()?;
+        .exec(self.writer())
+        .await
+        .store()?;
         Ok(())
     }
 }
@@ -486,5 +486,18 @@ impl OriginKeys for SqlStore {
             .await
             .store()?;
         Ok(())
+    }
+
+    async fn note_pinned_key_differs(
+        &self,
+        server: ServerId,
+        via: ServerId,
+    ) -> Result<(), StoreError> {
+        super::federation_wiring::note_once(
+            self.writer(),
+            "federation.pinned_key_differs",
+            format!("{server} via {via}"),
+        )
+        .await
     }
 }

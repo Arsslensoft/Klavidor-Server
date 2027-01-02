@@ -110,6 +110,7 @@ const ACTIONS: Record<string, MessageId> = {
   [`federation.collection_id_taken`]: 'admin.events.action.federationCollectionIdTaken',
   [`federation.item_id_taken`]: 'admin.events.action.federationItemIdTaken',
   [`federation.member_keys_differ`]: 'admin.events.action.federationMemberKeysDiffer',
+  [`federation.pinned_key_differs`]: 'admin.events.action.federationPinnedKeyDiffers',
   [`federation.servers_left_apart`]: 'admin.events.action.federationServersLeftApart',
   [`federation.account_homes_differ`]: 'admin.events.action.federationAccountHomesDiffer',
   [`federation.collection_id_held_by`]: 'admin.events.action.federationCollectionIdHeldBy',

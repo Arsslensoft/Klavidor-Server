@@ -1456,7 +1456,10 @@ learned this way is kept and used only for servers the receiver isn't paired wit
 enough to act as a home: a home record signed with it is quarantined and a promotion to it is held
 ("Home epochs, promotion and the fence"). A key from
 pairing always wins, a different key from another attester than the first is refused, and a
-rotation or revocation of the server's key (above) updates or drops it. A change from an origin
+rotation or revocation of the server's key (above) updates or drops it. When a peer vouches for a
+key other than the one pinned at pairing, the pinned key stays and the admin is told
+(`federation.pinned_key_differs`); an unconfirmed rotation looks the same, so the pairing is not
+refused. A change from an origin
 that is neither paired, nor in the vault's set, nor known to have left it is refused whatever key
 signed it. The replication
 job asks at each visit, before it pulls.

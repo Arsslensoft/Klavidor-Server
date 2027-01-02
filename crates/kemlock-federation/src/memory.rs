@@ -201,6 +201,8 @@ struct Extras {
     tags: HashMap<(Owner, ItemId), ItemTags>,
     peer_security: HashMap<ServerId, PeerSecurityRecord>,
     mismatches: HashMap<ServerId, MismatchRecord>,
+    /// Admin notices kept for tests.
+    admin_notes: Vec<(String, String)>,
     sends: BTreeMap<SendId, SendRecord>,
     send_marks: HashMap<SendId, ServerId>,
     /// Every Send id stored here: it outlives the row.
@@ -565,6 +567,11 @@ impl MemoryStore {
     /// Sets the events the home's log holds for the members of `vault`, oldest first.
     pub fn set_vault_events(&self, vault: Owner, events: Vec<LogEntry>) {
         self.extras().vault_events.insert(vault, events);
+    }
+
+    /// Admin notices recorded on this store.
+    pub fn admin_notes(&self) -> Vec<(String, String)> {
+        self.extras().admin_notes.clone()
     }
 }
 
@@ -967,10 +974,7 @@ impl ReplicaStore for MemoryStore {
                 revision: item.revision,
                 lineage: st.lineage_of(item),
                 stale: item.ciphertext.is_some() && item.key_version < current,
-                content: crate::conflict::content_of(
-                    item,
-                    st.collections.get(&item.id).copied(),
-                ),
+                content: crate::conflict::content_of(item, st.collections.get(&item.id).copied()),
                 replayed: false,
             })
             .collect();
@@ -993,9 +997,10 @@ impl ReplicaStore for MemoryStore {
         // As the SQL store: a change from a server that isn't the vault's home moves no item out of
         // a collection its writer may not edit.
         if m.head == key
-            && st.collections.get(&record.item).is_some_and(|held| {
-                record.collection != Some(*held) && barred.contains(held)
-            })
+            && st
+                .collections
+                .get(&record.item)
+                .is_some_and(|held| record.collection != Some(*held) && barred.contains(held))
             && st
                 .vaults
                 .get(&record.owner)
@@ -1414,11 +1419,7 @@ impl crate::extra::MemberStore for MemoryStore {
         Ok(revisions)
     }
 
-    async fn item_held_elsewhere(
-        &self,
-        vault: Owner,
-        item: ItemId,
-    ) -> Result<bool, StoreError> {
+    async fn item_held_elsewhere(&self, vault: Owner, item: ItemId) -> Result<bool, StoreError> {
         Ok(self
             .lock()
             .heads
@@ -2170,6 +2171,25 @@ impl OriginKeys for MemoryStore {
         self.extras()
             .learned
             .retain(|l| l.server != server || l.key != key);
+        Ok(())
+    }
+
+    async fn note_pinned_key_differs(
+        &self,
+        server: ServerId,
+        via: ServerId,
+    ) -> Result<(), StoreError> {
+        let target = format!("{server} via {via}");
+        let mut extras = self.extras();
+        if !extras
+            .admin_notes
+            .iter()
+            .any(|(action, held)| action == "federation.pinned_key_differs" && held == &target)
+        {
+            extras
+                .admin_notes
+                .push(("federation.pinned_key_differs".to_owned(), target));
+        }
         Ok(())
     }
 }

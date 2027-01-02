@@ -89,6 +89,16 @@ pub trait OriginKeys: Send + Sync {
     ) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
+
+    /// Tells the admin that `via` vouched for a key other than the one pinned for `server`.
+    /// The pinned key stays. A store that keeps no event log keeps this default.
+    fn note_pinned_key_differs(
+        &self,
+        _server: ServerId,
+        _via: ServerId,
+    ) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
 }
 
 /// One server's key, as an attester signs it.
@@ -300,6 +310,7 @@ impl<S: FedStore> Replica<S> {
                         via = %peer,
                         "a peer vouched for a key other than the one pinned at pairing: ignored"
                     );
+                    self.store.note_pinned_key_differs(a.server, peer).await?;
                 }
                 continue;
             }
@@ -646,6 +657,65 @@ mod tests {
         );
         // A key learned is not a pairing: C still has one peer.
         assert_eq!(t.c.store.list_peers().await.expect("peers").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_home_that_vouches_for_another_key_than_the_pinned_one_is_told_to_the_admin() {
+        let t = chain().await;
+        // C is paired with A as well, so A's key is pinned.
+        t.c.pin_peer(&t.a.identity().descriptor, NOW)
+            .await
+            .expect("pin");
+        let pinned =
+            t.c.store
+                .get_peer(t.a.server_id())
+                .await
+                .expect("peer")
+                .expect("paired");
+        let mut from_b = Direct {
+            remote: &t.b,
+            caller: t.c.server_id(),
+        };
+        t.c.learn_origin_keys(&mut from_b, t.b.server_id(), t.vault)
+            .await
+            .expect("learned");
+        assert!(t.c.store.admin_notes().is_empty());
+
+        // The home later vouches for another key of A. The pinned key stays, and the admin is told.
+        let other_key = identity(9, NOW, &Suite::IMPLEMENTED)
+            .public
+            .as_bytes()
+            .to_vec();
+        let again = Attestation {
+            vault: t.vault,
+            server: t.a.server_id(),
+            key: other_key,
+            attester: t.b.server_id(),
+            issued_at: NOW,
+        };
+        let mut canned = Canned(Some(Response::OriginKeys {
+            vault: t.vault,
+            records: vec![again.sign(&t.b.identity().signing).expect("sign").encode()],
+        }));
+        assert_eq!(
+            t.c.learn_origin_keys(&mut canned, t.b.server_id(), t.vault)
+                .await,
+            Ok(0)
+        );
+        let notes = t.c.store.admin_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|(action, _)| action == "federation.pinned_key_differs"),
+            "{notes:?}"
+        );
+        let held =
+            t.c.store
+                .get_peer(t.a.server_id())
+                .await
+                .expect("peer")
+                .expect("paired");
+        assert_eq!(held.identity_key, pinned.identity_key);
     }
 
     #[tokio::test]
