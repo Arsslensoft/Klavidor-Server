@@ -794,13 +794,18 @@ async fn each_rekey_start_counts_as_a_password_guess() {
     rig.app.api.limits.guesses.set_limit(2);
     let (_, request) =
         kemlock_crypto::opaque::client_registration_start(&PASSWORD).expect("rekey start");
+    // Guesses are counted per account and address, so every start comes from the same one.
+    let peer = next_peer();
     let start = || {
-        rig.authed(
-            &client,
-            &session,
+        client.send(
             "POST",
             "/kem/v1/account/opaque-epoch/start",
-            Some(json!({"request": b64(&request)})),
+            Req {
+                access_token: Some(session.access_token.as_str()),
+                body: Some(json!({"request": b64(&request)})),
+                peer: Some(peer),
+                ..Req::default()
+            },
         )
     };
     for n in 1..=2 {
