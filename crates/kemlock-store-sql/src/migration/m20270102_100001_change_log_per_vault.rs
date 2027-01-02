@@ -493,8 +493,42 @@ mod tests {
         assert_eq!(changes.len(), 1);
     }
 
+    /// `url` with its database replaced by `name`, its parameters kept.
+    fn with_database(url: &str, name: &str) -> String {
+        let (base, query) = url
+            .split_once('?')
+            .map_or((url, None), |(b, q)| (b, Some(q)));
+        let host = base.find("://").map_or(0, |i| i + 3);
+        let end = base[host..].find('/').map_or(base.len(), |i| host + i);
+        let mut out = format!("{}/{name}", &base[..end]);
+        if let Some(query) = query {
+            out.push('?');
+            out.push_str(query);
+        }
+        out
+    }
+
+    /// A URL on a new empty database of the server `url` names. SQLite stays as it is.
+    /// Other tests fully migrate the shared CI databases, so this one needs its own.
+    async fn fresh_url(url: &str) -> String {
+        if url.starts_with("sqlite:") {
+            return url.to_owned();
+        }
+        let name = format!("kemlock_mig_{}", Uuid::new_v4().simple());
+        let server = Database::connect(url.to_owned())
+            .await
+            .expect("the external server connects");
+        server
+            .execute_unprepared(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("the user may create a database");
+        server.close().await.expect("closed");
+        with_database(url, &name)
+    }
+
     async fn run_on(url: &str) {
-        let mut options = sea_orm_migration::sea_orm::ConnectOptions::new(url.to_owned());
+        let url = fresh_url(url).await;
+        let mut options = sea_orm_migration::sea_orm::ConnectOptions::new(url);
         options
             .max_connections(1)
             .min_connections(1)
