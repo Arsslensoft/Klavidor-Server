@@ -47,6 +47,14 @@ pub const FIRST_KEY_VERSION: u32 = 1;
 /// The longest display name kept.
 pub const MAX_NAME_LEN: usize = 100;
 
+/// A display name as a new account keeps it: without control characters, trimmed and cut to
+/// [`MAX_NAME_LEN`]. A rename refuses such characters; a sign-up or an identity provider's name
+/// loses them instead, so that neither fails over a stray one.
+pub(crate) fn clean_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    name.trim().chars().take(MAX_NAME_LEN).collect()
+}
+
 #[derive(Debug)]
 pub struct Register<U, P, E> {
     pub users: U,
@@ -277,7 +285,7 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
         let now = self.env.now();
         let name = input
             .name
-            .map(|n| n.trim().chars().take(MAX_NAME_LEN).collect::<String>())
+            .map(|n| clean_name(&n))
             .filter(|n| !n.is_empty());
         let user = User {
             id: input.user,

@@ -71,6 +71,11 @@ pub trait Mailer: Send + Sync + 'static {
     }
 
     fn send(&self, mail: Mail) -> BoxFuture<'_, Result<(), MailError>>;
+
+    /// For a sender that switches between others: the one it hands mail to now.
+    fn pinned(&self) -> Option<std::sync::Arc<dyn Mailer>> {
+        None
+    }
 }
 
 /// A mailer that only logs, for a server with no SMTP settings. It logs the subject, never the

@@ -592,12 +592,13 @@ where
             })
             .into_response());
         }
+        let held = crate::held::account_file(authed.actor.user)?;
         let downloaded = files
             .download()
             .open(&authed.actor, item, file)
             .await
             .map_err(|e| files.problem(e))?;
-        Ok(file_response(downloaded.read))
+        Ok(crate::held::hold(file_response(downloaded.read), held))
     }
 
     /// `GET /kem/v1/spaces/{id}/files`: the space's files with their sizes, for its owner and
@@ -674,13 +675,14 @@ where
                 file,
             )
             .await?;
+        let held = crate::held::account_file(authed.actor.user)?;
         let read = files
             .0
             .blobs
             .open(attachment.blob)
             .await
             .map_err(|e| files.problem(e.into()))?;
-        Ok(file_response(read))
+        Ok(crate::held::hold(file_response(read), held))
     }
 }
 

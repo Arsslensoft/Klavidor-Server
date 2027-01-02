@@ -253,7 +253,7 @@ impl RetentionOverrides {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub signups_allowed: bool,
-    /// "Verify the email of a new account", while the server can send mail: a new account is held
+    /// "Verify the email of a new account", while a mail server is named: a new account is held
     /// until the link mailed to its address is opened.
     pub signups_verify: bool,
     /// The setting is on but no SMTP server is set up, so it does nothing: no link could be sent.
@@ -414,11 +414,16 @@ impl Snapshot {
 
         let (smtp, smtp_error) = smtp_of(settings, &views, process_env).await;
         let verify_wanted = flag(view("signups_verify")?);
+        // Settings that name a mail server and are wrong don't turn the check off: new accounts
+        // stay held until mail works. Only having no mail server at all does.
+        let has_host = !text("smtp_host")?.trim().is_empty();
+        let signups_verify =
+            verify_wanted && (smtp.is_some() || (smtp_error.is_some() && has_host));
 
         Ok(Snapshot {
             signups_allowed: flag(view("signups_allowed")?),
-            signups_verify: verify_wanted && smtp.is_some(),
-            signups_verify_needs_mail: verify_wanted && smtp.is_none(),
+            signups_verify,
+            signups_verify_needs_mail: verify_wanted && !signups_verify,
             signups_domains: domains,
             invitations_allowed: flag(view("invitations_allowed")?),
             max_file_size,
@@ -561,6 +566,12 @@ impl SwitchMailer {
 }
 
 impl Mailer for SwitchMailer {
+    fn pinned(&self) -> Option<Arc<dyn Mailer>> {
+        Some(Arc::clone(
+            &self.current.read().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+
     fn is_set_up(&self) -> bool {
         self.current
             .read()
@@ -582,6 +593,11 @@ impl Mailer for SwitchMailer {
 pub fn apply(snapshot: &Snapshot, live: &Live, limits: &Limits, mailer: &SwitchMailer) {
     live.set_signups_allowed(snapshot.signups_allowed);
     live.set_signups_verify(snapshot.signups_verify);
+    if snapshot.signups_verify && snapshot.smtp_error.is_some() {
+        tracing::warn!(
+            "KEMLOCK_SIGNUPS_VERIFY is on and the SMTP settings are unusable: new accounts are held back, and their links may not go out until the settings are fixed"
+        );
+    }
     if snapshot.signups_verify_needs_mail {
         tracing::warn!(
             "KEMLOCK_SIGNUPS_VERIFY is on but no SMTP server is set up (KEMLOCK_SMTP_HOST), so it does nothing: new accounts are not held back"
@@ -1154,6 +1170,19 @@ mod tests {
         let off = watching(&store, layered(&[], &[])).await.current();
         assert!(!off.signups_verify);
         assert!(!off.signups_verify_needs_mail);
+
+        // A mistake in the mail settings, here a missing sender, doesn't let sign-ups through.
+        let broken = layered(
+            &[
+                ("KEMLOCK_SIGNUPS_VERIFY", "true"),
+                ("KEMLOCK_SMTP_HOST", "mail.example.org"),
+            ],
+            &[],
+        );
+        let broken = watching(&store, broken).await.current();
+        assert!(broken.smtp_error.is_some());
+        assert!(broken.signups_verify);
+        assert!(!broken.signups_verify_needs_mail);
     }
 
     #[tokio::test]

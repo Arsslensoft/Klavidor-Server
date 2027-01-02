@@ -31,9 +31,11 @@ use crate::manifest::{
 };
 use age::x25519::{Identity, Recipient};
 use kemlock_store_sql::Snapshot;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -108,12 +110,17 @@ fn age_error(e: impl std::fmt::Display) -> BackupError {
     BackupError::Age(e.to_string())
 }
 
-/// Creates `path` (or empties it) for private data: on Unix only its owner can read or write it,
-/// whatever the umask and whatever mode the file had before. A restore unpacks and copies
-/// the sealed secrets this way, so they never sit readable by other users.
+/// Makes a new file at `path` for private data, in place of whatever has that name: on Unix only
+/// its owner can read or write it, whatever the umask. A restore unpacks and copies the sealed
+/// secrets this way, so they never sit readable by other users. A link at the name is replaced,
+/// never followed: a restore may run as root in a folder another user owns.
 pub fn create_private_file(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -441,15 +448,33 @@ pub fn write_archive(spec: &ArchiveSpec<'_>, out: &Path) -> Result<Manifest, Bac
 }
 
 /// A path from an archive that stays inside the folder it is unpacked into, or `None`.
-fn safe_relative(path: &Path) -> Option<PathBuf> {
+pub fn safe_relative(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
+            // On Windows a name such as `C:` is a drive wherever it stands, and pushing it
+            // leaves the folder behind.
+            Component::Normal(p) if cfg!(windows) && p.to_string_lossy().contains(':') => {
+                return None;
+            }
             Component::Normal(p) => out.push(p),
             _ => return None,
         }
     }
     (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// A manifest's path for a file, when it is written the one way this server writes it: names with
+/// a single `/` between them. `Path` reads `attachments//etc/x` as if the empty name were not
+/// there, but what is left of the text after `attachments/` starts at the root. No stored file's
+/// name holds a drive's colon or Windows' separator, and on Windows no name may; an archive made
+/// on Unix can have them elsewhere.
+fn manifest_file_path(path: &str) -> Option<PathBuf> {
+    let windows_only = (cfg!(windows) || path.starts_with("attachments/"))
+        && path.contains([':', '\\']);
+    (!windows_only && path.split('/').all(|name| !matches!(name, "" | "." | "..")))
+        .then(|| safe_relative(Path::new(path)))
+        .flatten()
 }
 
 /// How much an archive may unpack to. Backups are age-encrypted to a public key, so anyone who can
@@ -490,6 +515,34 @@ impl UnpackLimits {
     }
 }
 
+/// What may be read between two files of an archive: the end of one, the next one's header and
+/// the long name a header may bring with it.
+const BETWEEN_ENTRIES: u64 = 1 << 20;
+
+/// A reader that gives no more than `left` allows. `tar` reads a long-name or PAX record whole
+/// into memory before it hands out the entry it names, so the limits on what is unpacked never
+/// see it: a few compressed kilobytes could claim gigabytes.
+struct Metered<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 && !buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a header of the archive is larger than any this server writes",
+            ));
+        }
+        let room = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buf[..room])?;
+        self.left.set(left.saturating_sub(read as u64));
+        Ok(read)
+    }
+}
+
 /// Decrypts, decompresses and unpacks `archive` into `dest`, within [`UnpackLimits::for_archive`].
 /// Only plain files go out, and only to paths inside `dest`; anything else in the archive stops
 /// the restore.
@@ -521,13 +574,23 @@ pub fn read_archive_within(
         .map_err(age_error)?;
     let decompressed = zstd::stream::read::Decoder::new(decrypted)
         .map_err(|e| BackupError::io("can't start decompressing", e))?;
-    let mut tar = tar::Archive::new(decompressed);
-    let entries = tar
+    let left = Rc::new(Cell::new(0));
+    let mut tar = tar::Archive::new(Metered {
+        inner: decompressed,
+        left: Rc::clone(&left),
+    });
+    let mut entries = tar
         .entries()
         .map_err(|e| BackupError::io("can't read the archive", e))?;
     let mut count = 0u64;
     let mut total = 0u64;
-    for entry in entries {
+    loop {
+        left.set(BETWEEN_ENTRIES);
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        // A file's own bytes are counted where they are copied, below.
+        left.set(u64::MAX);
         let mut entry = entry.map_err(|e| BackupError::io("can't read the archive", e))?;
         count += 1;
         if count > limits.max_entries {
@@ -596,7 +659,7 @@ pub fn verify_unpacked(dir: &Path) -> Result<Manifest, BackupError> {
     manifest.check_names()?;
 
     for entry in &manifest.files {
-        let relative = safe_relative(Path::new(&entry.path)).ok_or_else(|| {
+        let relative = manifest_file_path(&entry.path).ok_or_else(|| {
             BackupError::Verify(format!("{} isn't a path inside the archive", entry.path))
         })?;
         let path = dir.join(relative);
@@ -938,6 +1001,49 @@ mod tests {
         );
     }
 
+    /// A long-name or PAX record is read into memory before the entry it belongs to is handed
+    /// out, so no limit on what is unpacked would see it.
+    #[test]
+    fn a_header_record_that_claims_too_much_is_refused() {
+        let f = fixture();
+        let identity = Identity::generate();
+        let recipient = identity.to_public();
+        let out = f._root.path().join("out.age");
+        let file = File::create(&out).expect("a file");
+        let encrypted = age::Encryptor::with_recipients(std::iter::once(
+            &recipient as &dyn age::Recipient,
+        ))
+        .expect("an encryptor")
+        .wrap_output(file)
+        .expect("encrypting");
+        let compressed = zstd::stream::write::Encoder::new(encrypted, 1).expect("compressing");
+        let mut tar = tar::Builder::new(compressed);
+        let mut append = |kind: tar::EntryType, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_path("data/x").expect("a path");
+            header.set_entry_type(kind);
+            header.set_mode(0o600);
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            tar.append(&header, bytes).expect("appended");
+        };
+        // A PAX record of 4 MiB, its own length included, ahead of a small file.
+        let record = format!("4194321 comment={}\n", "a".repeat(4 << 20));
+        append(tar::EntryType::XHeader, record.as_bytes());
+        append(tar::EntryType::Regular, b"x");
+        tar.into_inner()
+            .expect("finished")
+            .finish()
+            .expect("compressed")
+            .finish()
+            .expect("encrypted");
+
+        let err = read_archive(&out, &identity, &f._root.path().join("unpacked"))
+            .expect_err("refused");
+
+        assert!(matches!(err, BackupError::Io { .. }), "{err}");
+    }
+
     #[test]
     fn the_unpack_limit_follows_the_archive_but_stays_between_its_bounds() {
         let small = UnpackLimits::for_archive(10);
@@ -1231,6 +1337,46 @@ mod tests {
         assert_eq!(safe_relative(Path::new("/etc/passwd")), None);
         assert_eq!(safe_relative(Path::new("a/../../x")), None);
         assert_eq!(safe_relative(Path::new("")), None);
+        assert_eq!(
+            manifest_file_path("attachments/ab/abcdef"),
+            Some(PathBuf::from("attachments/ab/abcdef"))
+        );
+        for bad in [
+            "attachments//etc/cron.d/job",
+            "attachments/./x",
+            "attachments/../x",
+            "/attachments/x",
+            "attachments/x/",
+            "",
+            "attachments/C:/x",
+            "attachments/C:x",
+            "attachments/a\\b",
+        ] {
+            assert_eq!(manifest_file_path(bad), None, "{bad}");
+        }
+        // A stray file of the data folder keeps the name Unix allowed it.
+        assert!(manifest_file_path("data/notes-12:00").is_some() || cfg!(windows));
+        // On Windows a drive must not take the path out of the folder, unpacking either.
+        #[cfg(windows)]
+        assert_eq!(safe_relative(Path::new("attachments/C:/x")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_a_link_instead_of_writing_through_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"someone else's").expect("written");
+        let name = dir.path().join("name");
+        std::os::unix::fs::symlink(&target, &name).expect("linked");
+        let mut file = create_private_file(&name).expect("made");
+        std::io::Write::write_all(&mut file, b"new").expect("written");
+        assert_eq!(std::fs::read(&target).expect("there"), b"someone else's");
+        assert!(
+            std::fs::symlink_metadata(&name)
+                .expect("there")
+                .is_file()
+        );
     }
 
     #[cfg(unix)]

@@ -300,7 +300,7 @@ the Klavidor API answers `email-not-confirmed` (403), and single sign-on does no
 email. The link opens a page with a Confirm button (a mail scanner that fetches the link spends nothing; the button posts the token); it works once and runs out in 24 hours; `POST /kem/v1/accounts/confirm-email/resend`
 (the sign-in screen's "send it again") mails a new one, at most one in five minutes. An account made
 from an invitation (its token was mailed to the address) or as the first admin is not held, and
-accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and mail works: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. The Klavidor API's
+accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and a mail server is named: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. Other mistakes in the mail settings, such as a missing sender or a password that no longer opens, release nobody: new accounts are held, and the log says so, until mail works. The console refuses a save that would leave the mail settings unable to send while the setting is on. The Klavidor API's
 `register/finish` answer then carries `"emailConfirmationRequired": true`; with the setting off it
 is the answer it always was.
 
@@ -510,12 +510,12 @@ That is acceptable because none of them is the only thing standing in the way: a
 second-step challenge are sealed with the shared server key and bound to the DPoP key of the device
 that asked for them, an access token is bound to its device's key too, so a captured proof or state
 is no use without that key, and the part that decides whether a guess may be made is shared. The
-count of second-step attempts (authenticator codes, security keys, recovery codes, and the proofs
-for changing a method) is kept in the database, per account: an attempt is reserved there before
-the code is checked, so the limit (5 in 15 minutes by default, then doubling waits) holds across
-replicas and restarts and parallel guesses can't all pass it. Open second-step challenges per
-account, the admin console's step-up, mailed setup codes, and the slowdown after many wrong
-passwords for one account are per replica. To keep a per-address limit as set, send each client
+count of second-step attempts (authenticator codes, security keys, recovery codes, the proofs for
+changing a method, and the admin console's step-ups, by password too) is kept in the database, per
+account: an attempt is reserved there before the code is checked, so the limit (5 in 15 minutes by
+default, then doubling waits) holds across replicas and restarts and parallel guesses can't all
+pass it. Open second-step challenges per account, mailed setup codes, and the slowdown after many
+wrong passwords for one account are per replica. To keep a per-address limit as set, send each client
 address to one replica (a load balancer's source-address affinity) or divide the limit by the
 number of replicas in the console. Prefer the affinity: a sign-in is counted by the replica that
 takes its first message, and given back by the one that takes the second, so without it a person
@@ -816,7 +816,13 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   `KEMLOCK_MAX_CONNECTIONS_PER_IP` connections at once (default 64, `max_connections_per_ip` in
   `kemlock.toml`, 0 for no limit; an IPv6 address counts by its /48), and further connections from
   it are closed. The addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt, because behind a proxy
-  every connection comes from the proxy. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
+  every connection comes from the proxy. For the clients such a proxy names in the
+  `KEMLOCK_IP_HEADER` header, the same number caps the requests with a body that one of them has
+  waiting for an answer; further ones are answered 429. Every request of such a client is also
+  counted until its answer has been sent, up to a quarter of the connection pool the server
+  actually runs (`KEMLOCK_MAX_CONNECTIONS`, cut to three quarters of the open-file limit), so one
+  client cannot take the pool by asking for large files and reading nothing; upgraded sockets are
+  left out of that count. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
   (default 4096, and never more than three quarters of the open-file limit the server runs under,
   read at start from `/proc/self/limits`; 0 for no limit): further clients wait in the operating
   system's queue until one ends, so a client that holds many connections can fill it, which is why
@@ -824,7 +830,12 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   Raise the open-file limit if you raise them (`LimitNOFILE` in systemd, `--ulimit nofile` in
   Docker). An HTTP/2 connection is pinged every 30 seconds and dropped when the peer doesn't
   answer within 20, is held to 100 streams and 32 KiB of request headers, and is ended gracefully
-  once it has had no request in flight for 125 seconds.
+  once it has had no request in flight for 125 seconds. An answer that has had nothing taken from
+  it for 5 minutes is let go of; the connection is dropped only when no other request on it is
+  making progress. One client address may have only so many answers unread at once (at least 100,
+  or `KEMLOCK_MAX_CONNECTIONS_PER_IP` if that is higher); further ones are answered 429. A
+  signed-in account may have 16 file, Send-list or chain answers unread, and downloads hold at
+  most an eighth of the open-file limit in local files; past that the server answers 429 or 503.
 - IPv6. Klavidor listens dual-stack on `[::]` by default. Rate limits count an IPv6 client by its
   /56 (the failed-password limit per account counts by /64), so a host that rotates through the
   /64s of its site shares one count.
@@ -1011,6 +1022,9 @@ Erasing an account deletes everything of it at once: its items and the tombstone
 items (they are not left for the 180-day tombstone purge), files, Sends, devices, tokens and
 sign-in log. The stored files of a large vault, and any the storage refused to delete, go with the
 hourly file job. Backups age out under the backup setting.
+
+An emergency-access invitation that someone wrote to the address before the account was made
+stays, with the erased person's email in it. Its writer can remove it.
 
 A person who deletes their own account may be given a grace period (the retention setting
 "Deleted accounts", 0 to 30 days; 0 erases at once). While it runs the account is refused at

@@ -3,10 +3,11 @@
 //! ([`Reauthenticate`]); the admin console's "Erase user" calls it for a request.
 //!
 //! `erase_account` removes the items, files, Sends, devices, refresh tokens and sign-in log of the
-//! account and strips its name and email from the event log. Backups are not touched: they age out
-//! under the backup retention. With a grace period set (up to 30 days) a person's own request only
-//! schedules the erasure and ends their sessions; the retention job erases the account when it is
-//! due. An admin's erasure is always at once.
+//! account and strips its name and email from the event log. An emergency-access invitation written
+//! to the address before the account was made stays with its writer. Backups are not touched: they
+//! age out under the backup retention. With a grace period set (up to 30 days) a person's own
+//! request only schedules the erasure and ends their sessions; the retention job erases the account
+//! when it is due. An admin's erasure is always at once.
 
 use super::Requester;
 use super::ports::{AccountEraser, ErasedRows, ErasureFiles, PrivacyLog, PrivacySettings};

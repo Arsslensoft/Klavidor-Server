@@ -26,15 +26,15 @@ pub use age::x25519::Identity as AgeIdentity;
 pub use archive::{
     ArchiveSpec, SERVER_KEY_FILE, UNFINISHED_RESTORE_FILE, UnpackLimits, create_private_dir,
     create_private_file, is_never_restored, is_restorable_config_name, is_restorable_data_file,
-    parse_identity, parse_recipient, read_archive, read_archive_within, verify_unpacked,
-    write_archive,
+    parse_identity, parse_recipient, read_archive, read_archive_within, safe_relative,
+    verify_unpacked, write_archive,
 };
 pub use destination::{ArchiveInfo, Destination, DestinationConfig, S3Destination};
 pub use error::BackupError;
 pub use job::{
     ARCHIVE_SUFFIX, BACKUP_PREFIX, BackupReport, BackupSettings, DataLayout, Kind,
-    PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, archive_name, archive_time, create_backup,
-    plan_prune, prune, status_json,
+    PRE_MIGRATION_PREFIX, STATUS_KEY, Schedule, Source, WRITTEN_KEY, archive_name, archive_time,
+    create_backup, dated_ahead, plan_prune, prune, status_json,
 };
 pub use keys::{
     ArchiveIdentity, ArchiveRecipient, BackupIdentity, BackupRecipient, new_backup_key,
