@@ -1226,7 +1226,9 @@ mod tests {
         // One is never read as the other.
         assert_eq!(MoveKeyed::decode(&grant.encode(), true), None);
         assert_eq!(MoveKeyed::decode(&ticket.encode(), false), None);
-        assert!(!format!("{grant:?}").contains("201"));
+        // The key is `[201; 64]`, so a leak would print `201, 201`. A random user id
+        // can still contain the digits `201` on their own.
+        assert!(!format!("{grant:?}").contains("201, 201"));
         let pending = MovePending {
             bound,
             epoch: 4,

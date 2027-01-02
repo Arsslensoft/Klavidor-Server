@@ -925,6 +925,9 @@ pub trait TokenRepo: Send + Sync {
     /// tokens that reach the store later (`insert`) or that survive some other way (`take`) are
     /// dead too.
     fn revoke_family(&self, family: Uuid) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Whether `family` was revoked. An access token that names it is refused at once.
+    fn family_revoked(&self, family: Uuid)
+    -> impl Future<Output = Result<bool, StoreError>> + Send;
     fn revoke_device(
         &self,
         device: DeviceId,

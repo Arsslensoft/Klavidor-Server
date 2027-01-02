@@ -877,6 +877,11 @@ async fn ending_the_other_sessions_of_a_device_keeps_this_one_and_the_key_copy()
         )
         .await;
     assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    // The earlier session's access token goes with it, not at the end of its ten minutes.
+    let leftover = browser
+        .get_authed("/kem/v1/devices/key-copy", &first.access_token)
+        .await;
+    assert_eq!(leftover.status, StatusCode::UNAUTHORIZED);
     // This session, its device and its key copy are not.
     let mine = browser
         .get_authed("/kem/v1/devices/key-copy", &second.access_token)

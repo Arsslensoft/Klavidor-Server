@@ -481,6 +481,16 @@ async fn tokens(store: &SqlStore) {
     TokenRepo::revoke_family(store, family)
         .await
         .expect("revoke_family");
+    assert!(
+        TokenRepo::family_revoked(store, family)
+            .await
+            .expect("family_revoked")
+    );
+    assert!(
+        !TokenRepo::family_revoked(store, other.family)
+            .await
+            .expect("family_revoked")
+    );
     for gone in [&a, &b] {
         assert_eq!(
             TokenRepo::take(store, gone.hash, used_at, [1; 32])

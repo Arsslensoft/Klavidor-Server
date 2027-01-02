@@ -1113,6 +1113,10 @@ impl TokenRepo for FakeStore {
         Ok(())
     }
 
+    async fn family_revoked(&self, family: Uuid) -> Result<bool, StoreError> {
+        Ok(self.lock().revoked.contains(&family))
+    }
+
     async fn revoke_device(&self, device: DeviceId) -> Result<(), StoreError> {
         self.lock().tokens.retain(|_, t| t.device != device);
         Ok(())
@@ -2138,10 +2142,11 @@ impl World {
 
     pub(crate) fn authenticate(
         &self,
-    ) -> Authenticate<FakeStore, FakeStore, FakeStore, FakeTokenSigner, FakeEnv> {
+    ) -> Authenticate<FakeStore, FakeStore, FakeStore, FakeStore, FakeTokenSigner, FakeEnv> {
         Authenticate {
             users: self.store.clone(),
             devices: self.store.clone(),
+            tokens: self.store.clone(),
             two_factor: self.store.clone(),
             signer: self.signer.clone(),
             clock: self.env.clone(),

@@ -2,12 +2,13 @@
 //!
 //! The token's signature and expiry are checked by the `TokenSigner`; here its `cnf.jkt` must be
 //! the proof's key (a token copied off a phone is useless elsewhere), its security stamp must
-//! still be the account's (a password change ends every session), and its device must still be one
-//! of the account's, registered with that same key (signing a device out, or a refresh token used
-//! twice, ends its session at once, not when the token runs out).
+//! still be the account's (a password change ends every session), its family must not have been
+//! revoked (ending a device's other sessions leaves the device key in place), and its device must
+//! still be one of the account's, registered with that same key (signing a device out, or a
+//! refresh token used twice, ends its session at once, not when the token runs out).
 
 use crate::error::AppError;
-use crate::ports::{Clock, DeviceRepo, TokenSigner, TwoFactorRepo, UserRepo};
+use crate::ports::{Clock, DeviceRepo, TokenRepo, TokenSigner, TwoFactorRepo, UserRepo};
 use kemlock_domain::{DeviceId, User, UserId};
 use subtle::ConstantTimeEq;
 
@@ -33,9 +34,10 @@ pub async fn is_effective_admin<F: TwoFactorRepo>(
 }
 
 #[derive(Debug)]
-pub struct Authenticate<U, D, F, K, C> {
+pub struct Authenticate<U, D, T, F, K, C> {
     pub users: U,
     pub devices: D,
+    pub tokens: T,
     pub two_factor: F,
     pub signer: K,
     pub clock: C,
@@ -43,8 +45,8 @@ pub struct Authenticate<U, D, F, K, C> {
     pub verify_email: bool,
 }
 
-impl<U: UserRepo, D: DeviceRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
-    Authenticate<U, D, F, K, C>
+impl<U: UserRepo, D: DeviceRepo, T: TokenRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
+    Authenticate<U, D, T, F, K, C>
 {
     pub async fn execute(&self, token: &str, jkt: &str) -> Result<Actor, AppError> {
         Ok(self.execute_with_key_version(token, jkt).await?.0)
@@ -80,6 +82,13 @@ impl<U: UserRepo, D: DeviceRepo, F: TwoFactorRepo, K: TokenSigner, C: Clock>
         // mailed to it is opened, whatever tokens it holds.
         if self.verify_email && self.users.email_unconfirmed(user.id).await? {
             return Err(AppError::EmailNotConfirmed);
+        }
+        // A family ended on its own (the device's other sessions) keeps the device key, so the
+        // access token of that family is refused here rather than left to run out.
+        if let Some(family) = claims.family
+            && self.tokens.family_revoked(family).await?
+        {
+            return Err(AppError::SessionEnded("signed-out"));
         }
         // A device that was signed out is gone from the account: its access token, which would
         // otherwise live out its ten minutes, goes with it. So does one whose key no longer

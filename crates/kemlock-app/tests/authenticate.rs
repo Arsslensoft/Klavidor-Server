@@ -1,7 +1,8 @@
 mod fakes;
 
-use fakes::unlock::sign_out_device;
+use fakes::unlock::{end_session, sign_out_device};
 use fakes::*;
+use kemlock_app::ports::{Clock, TokenSigner};
 use kemlock_app::{AppError, SignedIn, TokenPair};
 use kemlock_domain::{Role, UserId};
 use time::Duration;
@@ -128,6 +129,47 @@ async fn a_token_of_a_device_that_was_signed_out_is_refused_at_once() {
         Ok(me)
     );
     assert_eq!(user, me.user);
+}
+
+#[tokio::test]
+async fn an_access_token_of_a_session_ended_as_another_is_refused() {
+    let (world, _user, first) = signed_in().await;
+    let mut same_device = device("Pixel");
+    same_device.id = Some(first.device);
+    let SignedIn::Tokens(second) = sign_in_with(&world, EMAIL, &PASSWORD, same_device, JKT)
+        .await
+        .expect("signs in again on the same device")
+    else {
+        panic!("tokens expected");
+    };
+    assert_eq!(second.device, first.device);
+
+    let actor = world
+        .authenticate()
+        .execute(&second.access_token, JKT)
+        .await
+        .expect("the later session authenticates");
+    let family = world
+        .signer
+        .verify(&second.access_token, world.env.now())
+        .expect("verifies")
+        .family;
+    end_session(&world)
+        .execute_others(&actor, family, 0)
+        .await
+        .expect("ends the earlier session");
+
+    // The earlier access token is still unexpired, still bound to this device's key, and no
+    // longer opens anything; the session that asked for the others to end is untouched.
+    assert_eq!(
+        world.authenticate().execute(&first.access_token, JKT).await,
+        Err(AppError::SessionEnded("signed-out"))
+    );
+    world
+        .authenticate()
+        .execute(&second.access_token, JKT)
+        .await
+        .expect("the calling session stays");
 }
 
 #[tokio::test]

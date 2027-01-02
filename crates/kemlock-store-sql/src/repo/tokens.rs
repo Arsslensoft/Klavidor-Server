@@ -163,6 +163,10 @@ impl TokenRepo for SqlStore {
         Ok(true)
     }
 
+    async fn family_revoked(&self, family: Uuid) -> Result<bool, StoreError> {
+        is_revoked(self.writer(), family).await
+    }
+
     async fn revoke_family(&self, family: Uuid) -> Result<(), StoreError> {
         // The tombstone first: from here on no token of the family can be taken or inserted,
         // whatever happens to the rows below.
