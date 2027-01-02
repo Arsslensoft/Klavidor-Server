@@ -744,6 +744,50 @@ fn settings_item_id(user: Uuid) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+impl SqlStore {
+    /// Removes an item stored at another account's settings id: a tombstone takes its place, so
+    /// the account can save its settings and the servers that hold the item take the deletion.
+    pub async fn clear_taken_settings_ids(&self) -> Result<u64, StoreError> {
+        let accounts: Vec<Uuid> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        let mut cleared = 0u64;
+        for account in accounts {
+            let id = ItemId(settings_item_id(account));
+            let Some(item) = ItemStore::get(self, id).await? else {
+                continue;
+            };
+            if item.owner == Owner::User(UserId(account)) {
+                continue;
+            }
+            // The row goes, so the account can store its settings at that id. Each server that
+            // holds the item does the same, and a record that arrives later is left out.
+            let txn = self.writer().begin().await.store()?;
+            items::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            changes::Entity::delete_many()
+                .filter(changes::Column::ItemId.eq(id.0))
+                .exec(&txn)
+                .await
+                .store()?;
+            item_siblings::Entity::delete_many()
+                .filter(item_siblings::Column::ItemId.eq(id.0))
+                .exec(&txn)
+                .await
+                .store()?;
+            txn.commit().await.store()?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+}
+
 /// Refuses a new item at the id another account's report settings take. Anyone who knows an
 /// account's id can work that one out, and ids are unique across owners, so whoever stored an item
 /// there first would keep the account from ever saving its settings. It is taken, like any id that

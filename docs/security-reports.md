@@ -256,10 +256,10 @@ kemlock-core's contract). Others can compute it too, and item ids are unique acr
 server keeps that id for its account: a new item there from anyone else is refused as taken, and one
 that arrives from another server is left out.
 
-An item stored there before the server did this is not removed: a space's signed list may name it, and
-other servers hold it. For such an account the settings can't be saved (the page says so), and the
-record of its chained spaces stays in each browser. Clients read an item of another owner at that id as
-no settings item.
+An item stored there before the server did this is removed when the server starts, on this
+server and on each peer that holds it, and a record of it that arrives later is left out. The
+account can then save its settings. Clients read an item of another owner at that id as no
+settings item.
 
 ## The bundled lists
 

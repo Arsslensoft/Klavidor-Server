@@ -838,6 +838,22 @@ async fn the_settings_id_of_an_account_is_kept_for_it(store: &SqlStore) {
     assert_eq!(get(store, id).await, Some(stored));
 }
 
+/// An item stored at an account's settings id before the account existed is removed, and the
+/// account can then save its settings.
+async fn a_taken_settings_id_is_cleared_for_its_account(store: &SqlStore) {
+    let victim = user(&unique_email("settings-victim"));
+    let squatter = user(&unique_email("settings-squatter"));
+    UserRepo::insert(store, &squatter).await.expect("squatter");
+    let id = settings_id(victim.id);
+    let planted = put(store, draft(id, Owner::User(squatter.id), None, 1)).await;
+    assert_eq!(planted.owner, Owner::User(squatter.id));
+    UserRepo::insert(store, &victim).await.expect("victim");
+    assert_eq!(store.clear_taken_settings_ids().await, Ok(1));
+    assert_eq!(get(store, id).await, None);
+    let saved = put(store, draft(id, Owner::User(victim.id), None, 1)).await;
+    assert_eq!(saved.owner, Owner::User(victim.id));
+}
+
 /// A page still holds only the rows its lengths named, after those rows have been written again.
 async fn a_page_loads_only_the_rows_it_measured(store: &SqlStore) {
     let owner = user_owner();
@@ -878,6 +894,7 @@ async fn a_page_loads_only_the_rows_it_measured(store: &SqlStore) {
 
 async fn run_all(store: &SqlStore) {
     the_settings_id_of_an_account_is_kept_for_it(store).await;
+    a_taken_settings_id_is_cleared_for_its_account(store).await;
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
     headers_and_sizes_leave_the_sealed_values(store).await;
