@@ -80,16 +80,25 @@ impl SpaceRepo for SqlStore {
     }
 
     async fn memberships(&self, user: UserId) -> Result<Vec<Member>, StoreError> {
-        members::Entity::find()
+        let rows = members::Entity::find()
             .filter(members::Column::UserId.eq(user.0))
             .order_by_asc(members::Column::InvitedAt)
             .order_by_asc(members::Column::SpaceId)
             .all(self.reader())
             .await
-            .store()?
-            .into_iter()
-            .map(members::Model::into_domain)
-            .collect()
+            .store()?;
+        let mut held = Vec::new();
+        for row in rows {
+            let member = row.into_domain()?;
+            if self.copy_acts_in_space(user, member.space).await? {
+                held.push(member);
+            }
+        }
+        Ok(held)
+    }
+
+    async fn copy_acts_in(&self, space: SpaceId, user: UserId) -> Result<bool, StoreError> {
+        self.copy_acts_in_space(user, space).await
     }
 
     async fn spaces(&self, ids: &[SpaceId]) -> Result<Vec<Space>, StoreError> {
@@ -340,7 +349,16 @@ impl SpaceRepo for SqlStore {
         &self,
         space: SpaceId,
     ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
-        kemlock_app::spaces::chain_confirmed(self, space).await
+        let Some(confirmed) = kemlock_app::spaces::chain_confirmed(self, space).await? else {
+            return Ok(None);
+        };
+        let mut acting = BTreeSet::new();
+        for user in confirmed {
+            if self.copy_acts_in_space(user, space).await? {
+                acting.insert(user);
+            }
+        }
+        Ok(Some(acting))
     }
 
     async fn chain_confirmed_managers(

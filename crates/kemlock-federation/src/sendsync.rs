@@ -19,7 +19,6 @@ use crate::cbor::{Fields, Value};
 use crate::error::{FedError, Result};
 use crate::home::former_home_still_counts;
 use crate::message::{MAX_PAGES_PER_VISIT, Request, Response};
-use crate::ports::VaultRepo;
 use crate::replicate::{Channel, FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::sends::{
@@ -574,13 +573,15 @@ impl<S: FedStore> Replica<S> {
         let peers = self.store.list_peers().await?;
         let asker = peers.iter().find(|p| p.id == peer);
         let reads_format = asker.is_some_and(|p| p.advertises(SEND_FORMAT_CAPABILITY));
+        let tells_removals = asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
         let former = self
             .store
             .get_vault(vault)
             .await?
             .is_some_and(|v| former_home_still_counts(&v, self.server_id(), now));
-        let tell_all =
-            (as_home || former) && asker.is_some_and(|p| p.advertises(SEND_REMOVALS_CAPABILITY));
+        // The home lists every Send it holds, copies from the asker included, so a former
+        // home still hears a later switch. Removals stay for a peer that says it reads them.
+        let tell_all = as_home || (former && tells_removals);
         let mut from = SendId(uuid::Uuid::from_bytes(after));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
@@ -590,13 +591,16 @@ impl<S: FedStore> Replica<S> {
         // A few rows at a time: a whole page of long Sends is far more than one answer carries.
         let more = loop {
             let ask = SEND_READ_STEP + 1;
-            let rows = if tell_all {
+            let mut rows = if tell_all {
                 self.store
                     .sends_after_as_home(vault, from, ask, !as_home)
                     .await?
             } else {
                 self.store.sends_after(vault, from, ask, peer).await?
             };
+            if !tells_removals {
+                rows.retain(|row| !is_removal(row));
+            }
             read = rows
                 .iter()
                 .fold(read, |total, row| total.saturating_add(sealed(row) as u64));
@@ -891,8 +895,8 @@ impl<S: FedStore> Replica<S> {
                     )
                     .await;
                 match fetched {
-                    Ok(true) => report.fetched += 1,
-                    Ok(false) => {
+                    Ok((true, _)) => report.fetched += 1,
+                    Ok((false, _)) => {
                         report.deferred += 1;
                         return Ok(false);
                     }
@@ -1034,7 +1038,13 @@ mod tests {
             value
         };
         assert!(send_from_value(&with(2, Value::Bytes(vec![0; MAX_SEALED + 1])), owner).is_err());
-        assert!(send_from_value(&with(3, Value::Bytes(vec![0; 1000])), owner).is_err());
+        assert!(
+            send_from_value(
+                &with(3, Value::Bytes(vec![0; MAX_SEALED_KEY_LEN + 1])),
+                owner
+            )
+            .is_err()
+        );
         assert!(
             send_from_value(
                 &with(

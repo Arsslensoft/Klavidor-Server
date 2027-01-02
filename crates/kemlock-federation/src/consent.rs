@@ -22,6 +22,7 @@ use kemlock_domain::{Owner, ServerId, UserId};
 use std::collections::HashMap;
 
 const OFFER_CHANGED: &str = "the offer changed since it was read: look again";
+const SPACE_HELD_HERE: &str = "a space made on this server already has that id";
 /// A peer offered the personal vault of an account this server kept when that peer stopped
 /// sharing it.
 pub const ACCOUNT_KEPT_HERE: &str = "this server keeps that account as its own since it was last shared, so it doesn't take its personal vault";
@@ -469,6 +470,7 @@ impl<S: FedStore> Replica<S> {
             OfferWrite::Written => Ok(federation),
             OfferWrite::Changed => Err(FedError::Refused(OFFER_CHANGED)),
             OfferWrite::SpokenForHere => Err(FedError::AccountKeptHere),
+            OfferWrite::HeldHere => Err(FedError::Refused(SPACE_HELD_HERE)),
         }
     }
 
@@ -880,7 +882,22 @@ impl<S: FedStore> Replica<S> {
                 user = %account.id,
                 "a member's account was not copied: this server has an account with that id or email"
             ),
-            Ok(MemberApply::Applied | MemberApply::Unchanged) => {}
+            Ok(MemberApply::Applied | MemberApply::Unchanged) => {
+                for device in &account.devices {
+                    if let Some(jkt) = &device.dpop_jkt
+                        && !self
+                            .store
+                            .device_listed_by_every_home(account.id, device.id, jkt)
+                            .await
+                            .unwrap_or(true)
+                    {
+                        tracing::warn!(
+                            user = %account.id,
+                            "two servers that publish this account do not list the same devices"
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "a member account could not be stored");
                 return false;

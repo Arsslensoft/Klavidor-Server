@@ -31,8 +31,8 @@ use crate::config::AuthConfig;
 use crate::dedup::TagStore;
 use crate::ports::{Clock, EventLog, ItemStore, Notifier};
 use kemlock_domain::spaces::{
-    Collection, CollectionId, Group, GroupId, KeyCopy, SpaceError, SpaceRole, SpaceState,
-    apply_space_write, check_sealed_key, check_sealed_name,
+    Collection, CollectionId, Group, GroupId, KeyCopy, SpaceError, SpaceRole, apply_space_write,
+    check_sealed_key, check_sealed_name,
 };
 use kemlock_domain::{Item, ItemError, ItemFormat, ItemId, ItemWrite, Owner, SpaceId, UserId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,10 +87,10 @@ pub async fn check_may_replace<R: SpaceRepo>(
     actor: UserId,
     space: SpaceId,
 ) -> Result<(), SpacesError> {
-    load_open(spaces, space)
+    load_open(spaces, space, actor)
         .await?
-        .confirmed_actor(actor)
-        .map(|_| ())
+        .confirmed_actor(actor)?;
+    Ok(())
 }
 
 fn invalid(why: &'static str) -> SpacesError {
@@ -124,7 +124,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         input: ReplacementInput,
         held: Vec<ItemId>,
     ) -> Result<Vec<Item>, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         let admin = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
         let plan = state

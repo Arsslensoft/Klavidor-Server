@@ -172,6 +172,9 @@ impl<R: SpaceRepo> SpaceMembers<R> {
         if by_chain.is_some_and(|confirmed| !confirmed.contains(&user)) {
             return Err(SpaceError::NotAMember.into());
         }
+        if !self.spaces.copy_acts_in(state.space.id, user).await? {
+            return Err(SpaceError::NotAMember.into());
+        }
         Ok(())
     }
 }
@@ -188,6 +191,9 @@ impl<R: SpaceRepo> ManifestAccess for SpaceMembers<R> {
             .await?
             .ok_or(ManifestError::Space(SpacesError::NotFound))?;
         let by_chain = self.spaces.chain_confirmed_members(state.space.id).await?;
+        if !self.spaces.copy_acts_in(space, actor.user).await? {
+            return Err(ManifestError::Space(SpaceError::NotAMember.into()));
+        }
         space_manifest_writer(&state, by_chain.as_ref(), actor.user)
             .map_err(|e| ManifestError::Space(e.into()))
     }

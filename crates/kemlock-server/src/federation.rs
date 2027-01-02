@@ -742,6 +742,23 @@ impl FederationView for View {
         })
     }
 
+    fn siblings_of_except<'a>(
+        &'a self,
+        owners: &'a [Owner],
+        exclude_kinds: &'a std::collections::BTreeSet<String>,
+    ) -> BoxFut<'a, Result<Vec<SiblingSet>, StoreError>> {
+        Box::pin(async move {
+            let kinds: Vec<String> = exclude_kinds.iter().cloned().collect();
+            let versions = FedAdminRepo::siblings_of_owners_except(
+                self.replica.store(),
+                owners,
+                &kinds,
+            )
+            .await?;
+            Ok(SiblingSet::group(self.openable(versions).await?))
+        })
+    }
+
     fn siblings(&self, owner: Owner) -> BoxFut<'_, Result<Vec<SiblingSet>, StoreError>> {
         Box::pin(async move {
             let store = self.replica.store();
@@ -838,6 +855,18 @@ impl FederationView for View {
 
     fn is_replica_account(&self, user: UserId) -> BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async move { MemberStore::is_replica_account(self.replica.store(), user).await })
+    }
+
+    fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> BoxFut<'_, Result<bool, StoreError>> {
+        let jkt = jkt.to_owned();
+        Box::pin(async move {
+            MemberStore::device_listed_by_every_home(self.replica.store(), user, device, &jkt).await
+        })
     }
 
     fn became_home(&self, user: UserId) -> BoxFut<'_, Result<bool, StoreError>> {

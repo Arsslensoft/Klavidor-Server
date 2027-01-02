@@ -43,7 +43,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> CreateGroup<R, V, C> {
         input: CreateGroupInput,
     ) -> Result<Group, SpacesError> {
         check_sealed_name(&input.name)?;
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_groups(actor.user)?;
         state.ensure_keys_open()?;
         if state.groups.len() >= MAX_GROUPS {
@@ -124,7 +124,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> EditGroup<R, V, C, 
         group: GroupId,
         input: EditGroupInput,
     ) -> Result<Group, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_groups(actor.user)?;
         let mut edited = state.group(group).cloned().ok_or(SpacesError::NotFound)?;
         if let Some(name) = input.name {
@@ -187,7 +187,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> DeleteGroup<R, V, C> {
         space: SpaceId,
         group: GroupId,
     ) -> Result<(), SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_groups(actor.user)?;
         if state.group(group).is_none() {
             return Err(SpacesError::NotFound);

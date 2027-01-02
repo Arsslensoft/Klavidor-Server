@@ -57,6 +57,9 @@ impl<R: SpaceRepo, P: PolicyRepo> GetPolicies<R, P> {
             .load(space)
             .await?
             .ok_or(PoliciesError::NotFound)?;
+        if !self.spaces.copy_acts_in(space, actor.user).await? {
+            return Err(PoliciesError::NotFound);
+        }
         state.confirmed_actor(actor.user)?;
         Ok(self.policies.space_policies(space).await?)
     }
@@ -85,6 +88,9 @@ impl<R: SpaceRepo, P: PolicyRepo, V: EventLog, C: Clock> SetPolicies<R, P, V, C>
             .load(space)
             .await?
             .ok_or(PoliciesError::NotFound)?;
+        if !self.spaces.copy_acts_in(space, actor.user).await? {
+            return Err(PoliciesError::NotFound);
+        }
         let me = state.confirmed_actor(actor.user)?;
         if !is_exempt(me.role) {
             return Err(PoliciesError::Forbidden(

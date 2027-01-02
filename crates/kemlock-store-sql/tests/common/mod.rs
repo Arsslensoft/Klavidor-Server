@@ -149,8 +149,7 @@ pub(crate) async fn put_err(store: &SqlStore, draft: ItemDraft) -> StoreError {
 
 /// The id of `user`'s report settings item, as clients compute it.
 pub(crate) fn settings_id(user: UserId) -> ItemId {
-    let digest =
-        kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{}", user.0).as_bytes());
+    let digest = kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{}", user.0).as_bytes());
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;

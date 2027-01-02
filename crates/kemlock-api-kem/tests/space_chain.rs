@@ -2469,13 +2469,14 @@ async fn a_dropped_append_runs_to_its_end_and_keeps_its_turn() {
     let second = chain.invite(&sam.person, zoe.person.id, Role::Member);
 
     let (arrived, release) = rig.spaces.pause_next_append();
+    let path = uri(space);
     tokio::select! {
-        _ = sam.post(&uri(space), request(&[&first])) => panic!("the append isn't done yet"),
+        _ = sam.post(&path, request(&[&first])) => panic!("the append isn't done yet"),
         arrived = arrived => arrived.expect("the append is under way"),
     }
     let waited = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        sam.post(&uri(space), request(&[&second])),
+        sam.post(&path, request(&[&second])),
     )
     .await;
     assert!(waited.is_err(), "the turn was given up");

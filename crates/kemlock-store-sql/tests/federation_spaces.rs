@@ -4,15 +4,22 @@
 mod common;
 
 use common::{draft, memory, put};
+use kemlock_app::admin::{AdminEventRepo, EventFilter};
 use kemlock_app::policies::PolicyRepo;
+use kemlock_app::ports::{ServerInfo, StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChanges, SpaceRepo};
 use kemlock_domain::policies::SpacePolicies;
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee,
     Group, GroupId, KeyCopy, Member, MemberState, Space, SpaceRole,
 };
-use kemlock_domain::{ItemId, SpaceId, UserId};
+use kemlock_domain::{ItemId, ServerId, SpaceId, UserId};
+use kemlock_federation::extra::{FedAdminRepo, OfferWrite, StoredOffer};
+use kemlock_federation::home::VaultFederation;
+use kemlock_federation::message::OfferState;
+use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
+use kemlock_store_sql::SqlStore;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
@@ -421,6 +428,116 @@ async fn a_collection_or_group_of_another_space_is_reported_before_a_record_name
             .await,
         Ok(false)
     );
+    // The admin is told of the clash once for the space whose record is left out.
+    let filter = EventFilter {
+        action: Some("federation.collection_id_taken".to_owned()),
+        target: Some(mine.0.to_string()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+}
+
+/// A collection record left out because another space held its id is applied again once that
+/// space is gone.
+#[tokio::test]
+async fn a_collection_left_out_for_a_taken_id_appears_when_the_other_space_goes() {
+    use kemlock_app::spaces::SpaceRemoval;
+    use kemlock_federation::home::HomeRecord;
+    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::spaces::encode_collection;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (mine, theirs) = (SpaceId::random(), SpaceId::random());
+    let owner = UserId::random();
+    let home = ServerId::random();
+    let space = |id: SpaceId| Space {
+        id,
+        name: vec![1; 40],
+        key_version: 1,
+        keys_pending_since: None,
+        created_at: AT,
+        updated_at: AT,
+    };
+    let collection = Collection {
+        id: CollectionId::random(),
+        space: theirs,
+        parent: None,
+        name: vec![2; 40],
+        key_version: 1,
+        stale_since: None,
+        created_at: AT,
+    };
+    for id in [mine, theirs] {
+        SpaceRepo::create(
+            &store,
+            SpaceChanges {
+                space: Some(space(id)),
+                members: vec![member(id, owner, SpaceRole::Owner, MemberState::Confirmed)],
+                collections: if id == theirs {
+                    vec![collection.clone()]
+                } else {
+                    Vec::new()
+                },
+                ..SpaceChanges::new(id)
+            },
+        )
+        .await
+        .expect("a space");
+    }
+    store
+        .put_vault(&VaultFederation::federated(
+            kemlock_domain::Owner::Space(mine),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+    store
+        .put_vault(&VaultFederation::federated(
+            kemlock_domain::Owner::Space(theirs),
+            me,
+            vec![home],
+        ))
+        .await
+        .expect("federated");
+    let mut wanted = collection.clone();
+    wanted.space = mine;
+    store
+        .put_home_record(&StoredHomeRecord {
+            signed: vec![1; 8],
+            record: HomeRecord {
+                vault: kemlock_domain::Owner::Space(mine),
+                index: 1,
+                epoch: 1,
+                kind: "space-collection".to_owned(),
+                payload: encode_collection(&wanted, &[]),
+                signer: home,
+            },
+            status: HomeStatus::Applied,
+        })
+        .await
+        .expect("record");
+    assert_eq!(
+        store.ids_held_elsewhere(mine, &[collection.id], &[]).await,
+        Ok(true)
+    );
+    store
+        .remove_space(theirs, Some(owner))
+        .await
+        .expect("removed");
+    store
+        .reapply_taken_space_records()
+        .await
+        .expect("reapplied");
+    let held = SpaceRepo::load(&store, mine)
+        .await
+        .expect("load")
+        .expect("the space");
+    assert!(held.collections.iter().any(|c| c.id == collection.id));
 }
 
 #[tokio::test]
@@ -620,5 +737,733 @@ async fn a_collection_is_this_spaces_another_spaces_or_not_known_yet() {
             .space_has_collection(Owner::User(owner), my_collection)
             .await,
         Ok(Some(false))
+    );
+}
+
+/// An offer waits for the admin. A space made here under its id in the meantime keeps the id to
+/// itself: accepting the offer would pour the other server's space into that one.
+#[tokio::test]
+async fn an_offered_space_is_not_accepted_over_one_made_here_since() {
+    use kemlock_domain::Owner;
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let home = ServerId::random();
+    let space = SpaceId::random();
+    let vault = Owner::Space(space);
+    let offer = StoredOffer {
+        vault,
+        home,
+        epoch: 1,
+        replicas: vec![me],
+        state: OfferState::Pending,
+        received_at: 1,
+    };
+    store.put_offer(&offer).await.expect("an offer");
+    let owner = UserId::random();
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let accepted = StoredOffer {
+        state: OfferState::Accepted,
+        ..offer.clone()
+    };
+    let settings = VaultFederation::federated(vault, home, vec![me]);
+    assert_eq!(
+        store
+            .accept_stored_offer(&offer, &accepted, &settings)
+            .await,
+        Ok(OfferWrite::HeldHere)
+    );
+    assert_eq!(store.get_vault(vault).await, Ok(None));
+}
+
+/// A replica holds a member's rows before, or without, the account they name. Registration lets
+/// the client choose the id, and no account made here takes one that is already named.
+#[tokio::test]
+async fn no_new_account_takes_the_id_of_a_member_without_one() {
+    let store = memory().await;
+    let (space, user) = (SpaceId::random(), UserId::random());
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                user,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let mut taken = common::user(&common::unique_email("named"));
+    taken.id = user;
+    assert_eq!(
+        UserRepo::insert(&store, &taken).await,
+        Err(StoreError::Duplicate)
+    );
+    taken.id = UserId::random();
+    UserRepo::insert(&store, &taken).await.expect("account");
+}
+
+/// A change is signed for the collection it names. One from a server that isn't the space's home
+/// moves no item out of a collection its writer may only view: the home asked that of its own.
+#[tokio::test]
+async fn a_replicated_change_moves_no_item_out_of_a_collection_its_writer_may_not_edit() {
+    use kemlock_domain::{Owner, Revision, VersionVector, WriteSignature};
+    use kemlock_federation::change::ChangeRecord;
+    use kemlock_federation::ports::{ApplyOutcome, ReplicaStore};
+
+    let other = memory().await;
+    let store = memory().await;
+    let (space, writer, item) = (SpaceId::random(), UserId::random(), ItemId::random());
+    let vault = Owner::Space(space);
+    let (viewed, edited) = (CollectionId::random(), CollectionId::random());
+    let collection = |id| Collection {
+        id,
+        space,
+        parent: None,
+        name: vec![2; 40],
+        key_version: 1,
+        stale_since: None,
+        created_at: AT,
+    };
+    let grant = |id, permission| CollectionGrant {
+        collection: id,
+        grantee: Grantee::Member(writer),
+        permission,
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![
+                member(space, UserId::random(), SpaceRole::Owner, MemberState::Confirmed),
+                member(space, writer, SpaceRole::Member, MemberState::Confirmed),
+            ],
+            collections: vec![collection(viewed), collection(edited)],
+            grants: vec![
+                grant(viewed, CollectionPermission::View),
+                grant(edited, CollectionPermission::Edit),
+            ],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+
+    let newest = async || {
+        let mut page = ReplicaStore::export_since(&other, vault, &VersionVector::new(), 10)
+            .await
+            .expect("export");
+        let entry = page.entries.remove(0);
+        ChangeRecord::from_item(&entry.item, entry.lineage)
+    };
+    put(&other, draft(item, vault, None, 1)).await;
+    let first = newest().await.in_collection(Some(viewed));
+    assert_eq!(
+        ReplicaStore::apply(&store, &first, b"signature").await,
+        Ok(ApplyOutcome::Applied)
+    );
+    put(&other, draft(item, vault, Some(1), 2)).await;
+    let mut moved = newest().await.in_collection(Some(edited));
+    assert_eq!(moved.revision, Revision(2));
+    moved.write = Some(WriteSignature {
+        writer,
+        key_version: 1,
+        signature: vec![7; 3373],
+    });
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Refused)
+    );
+    let filter = EventFilter {
+        action: Some("federation.servers_left_apart".to_owned()),
+        target: Some(space.0.to_string()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Refused)
+    );
+    let notes = AdminEventRepo::query_events(&store, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+
+    // The same change, accepted by the vault's home, has been asked there.
+    let home = ServerInfo::server_id(&other);
+    let settings = VaultFederation::federated(vault, home, vec![ServerInfo::server_id(&store)]);
+    store.put_vault(&settings).await.expect("federated");
+    assert_eq!(
+        ReplicaStore::apply(&store, &moved, b"signature").await,
+        Ok(ApplyOutcome::Applied)
+    );
+}
+
+/// Any server whose space this one accepted can be first to make the copy of an account, under
+/// keys of its own. The row is stored, and the copy acts only under the keys the space has on
+/// record, whichever of the two arrives first.
+#[tokio::test]
+async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_not_confirm() {
+    use kemlock_crypto::{bundle::Bundle, kx1, sig1};
+    use kemlock_domain::Owner;
+    use kemlock_domain::spaces::Confirmation;
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::members::MemberAccount;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (home, other) = (ServerId::random(), ServerId::random());
+    let (space, owner, user) = (SpaceId::random(), UserId::random(), UserId::random());
+    let bundle = |n: u8, version: u32| Bundle {
+        account_id: *user.as_bytes(),
+        key_version: version,
+        kx1_public: kx1::PublicKey::from_bytes(&[n; 1600]).expect("length"),
+        sig_public: sig1::PublicKey::from_bytes(&[n; 1984])
+            .expect("length")
+            .into(),
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    let settings = VaultFederation::federated(Owner::Space(space), home, vec![me]);
+    store.put_vault(&settings).await.expect("federated");
+
+    let template = common::user(&common::unique_email("planted"));
+    let account = |n: u8, version: u32| MemberAccount {
+        id: user,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: bundle(n, version).to_bytes(),
+        bundle_signature: template.bundle_signature.clone(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: version,
+        created_at: AT.unix_timestamp(),
+        updated_at: AT.unix_timestamp(),
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    let confirmed = |keys: u8| {
+        let mut row = member(space, user, SpaceRole::Member, MemberState::Confirmed);
+        row.confirmation = Some(Confirmation {
+            by: owner,
+            at: AT,
+            fingerprint: bundle(keys, 1).fingerprint().to_vec(),
+            member_key_version: 1,
+            statement: vec![3; 16],
+            signature: vec![4; 16],
+        });
+        SpaceRecord::Member(row)
+    };
+    async fn acts(store: &SqlStore, space: SpaceId, user: UserId) -> Result<bool, StoreError> {
+        SpaceRepo::copy_acts_in(store, space, user).await
+    }
+    async fn stored(store: &SqlStore, space: SpaceId, user: UserId) -> bool {
+        SpaceRepo::load(store, space)
+            .await
+            .expect("load")
+            .expect("the space")
+            .members
+            .iter()
+            .any(|m| m.user == user && m.state == MemberState::Confirmed)
+    }
+
+    // The copy first, then the member: other keys, no place.
+    store
+        .apply_member_account(Owner::Space(space), other, &account(2, 1))
+        .await
+        .expect("the copy");
+    store
+        .apply_space_record(space, &confirmed(1))
+        .await
+        .expect("applied");
+    assert!(stored(&store, space, user).await, "the member row is stored");
+    assert_eq!(acts(&store, space, user).await, Ok(false));
+
+    // The member first, then the copy: the same.
+    let store = memory().await;
+    store.put_vault(&settings).await.expect("federated");
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    store
+        .apply_space_record(space, &confirmed(1))
+        .await
+        .expect("applied");
+    store
+        .apply_member_account(Owner::Space(space), other, &account(2, 1))
+        .await
+        .expect("the copy");
+    assert!(stored(&store, space, user).await);
+    assert_eq!(acts(&store, space, user).await, Ok(false));
+
+    // Matching keys: the copy acts. A later version with other keys does not.
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("caught up");
+    assert_eq!(acts(&store, space, user).await, Ok(true));
+    store
+        .apply_member_account(Owner::Space(space), other, &account(3, 2))
+        .await
+        .expect("replaced");
+    assert_eq!(acts(&store, space, user).await, Ok(false));
+    // An older bundle that still matches the confirmation does not roll the held keys back.
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("older");
+    let held = UserRepo::by_id(&store, user)
+        .await
+        .expect("read")
+        .expect("the copy");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(acts(&store, space, user).await, Ok(false));
+
+    // A member without a confirmation: no place.
+    let bare = member(space, user, SpaceRole::Member, MemberState::Confirmed);
+    store
+        .apply_space_record(space, &SpaceRecord::Member(bare))
+        .await
+        .expect("applied");
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("keys");
+    assert_eq!(acts(&store, space, user).await, Ok(false));
+
+    // A copy published in the space home's place still follows the server that made it:
+    // naming that home as origin does not give it a place under other keys.
+    let store = memory().await;
+    store.put_vault(&settings).await.expect("federated");
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![member(
+                space,
+                owner,
+                SpaceRole::Owner,
+                MemberState::Confirmed,
+            )],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    store
+        .apply_inherited_account(Owner::Space(space), other, home, &account(2, 1))
+        .await
+        .expect("heir");
+    store
+        .apply_space_record(space, &confirmed(1))
+        .await
+        .expect("applied");
+    assert_eq!(SpaceRepo::copy_acts_in(&store, space, user).await, Ok(false));
+}
+
+/// A copy whose keys the space did not confirm is refused the space and a batch write. Matching
+/// keys are served.
+#[tokio::test]
+async fn a_withheld_copy_neither_reads_nor_writes_the_space() {
+    use kemlock_app::ports::{Clock, Notifier};
+    use kemlock_app::spaces::{GetSpace, PutSpaceBatch, SpacesError};
+    use kemlock_app::{Actor, AuthConfig};
+    use kemlock_crypto::{bundle::Bundle, kx1, sig1};
+    use kemlock_domain::spaces::Confirmation;
+    use kemlock_domain::{
+        ChangeId, DeviceId, ItemFormat, ItemKind, ItemWrite, Owner, Revision, Sealed,
+    };
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::members::MemberAccount;
+
+    #[derive(Clone, Copy)]
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now(&self) -> OffsetDateTime {
+            AT
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct Silent;
+    impl Notifier for Silent {
+        async fn sync_now(&self, _owner: Owner, _change: ChangeId) {}
+    }
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let home = ServerId::random();
+    let other = ServerId::random();
+    let (space, owner, user) = (SpaceId::random(), UserId::random(), UserId::random());
+    let collection = CollectionId::random();
+    let bundle = |n: u8, version: u32| Bundle {
+        account_id: *user.as_bytes(),
+        key_version: version,
+        kx1_public: kx1::PublicKey::from_bytes(&[n; 1600]).expect("length"),
+        sig_public: sig1::PublicKey::from_bytes(&[n; 1984])
+            .expect("length")
+            .into(),
+    };
+    SpaceRepo::create(
+        &store,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: vec![1; 40],
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: AT,
+                updated_at: AT,
+            }),
+            members: vec![
+                member(space, owner, SpaceRole::Owner, MemberState::Confirmed),
+                {
+                    let mut row = member(space, user, SpaceRole::Member, MemberState::Confirmed);
+                    row.confirmation = Some(Confirmation {
+                        by: owner,
+                        at: AT,
+                        fingerprint: bundle(1, 1).fingerprint().to_vec(),
+                        member_key_version: 1,
+                        statement: vec![3; 16],
+                        signature: vec![4; 16],
+                    });
+                    row
+                },
+            ],
+            collections: vec![Collection {
+                id: collection,
+                space,
+                parent: None,
+                name: vec![2; 40],
+                key_version: 1,
+                stale_since: None,
+                created_at: AT,
+            }],
+            grants: vec![CollectionGrant {
+                collection,
+                grantee: Grantee::Member(user),
+                permission: CollectionPermission::Edit,
+            }],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a space");
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+
+    let template = common::user(&common::unique_email("withheld"));
+    let account = |n: u8, version: u32| MemberAccount {
+        id: user,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: bundle(n, version).to_bytes(),
+        bundle_signature: template.bundle_signature.clone(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: version,
+        created_at: AT.unix_timestamp(),
+        updated_at: AT.unix_timestamp(),
+        past_bundles: Vec::new(),
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(space), other, &account(2, 1))
+        .await
+        .expect("the copy");
+
+    let actor = Actor {
+        user,
+        device: DeviceId::random(),
+        admin: false,
+    };
+    let get = GetSpace {
+        spaces: store.clone(),
+        users: store.clone(),
+    };
+    let batch = PutSpaceBatch {
+        spaces: store.clone(),
+        items: store.clone(),
+        events: store.clone(),
+        push: Silent,
+        clock: FixedClock,
+        config: AuthConfig::default(),
+    };
+    let write = ItemWrite {
+        id: ItemId::random(),
+        owner: Owner::Space(space),
+        kind: ItemKind::try_from("login".to_owned()).expect("kind"),
+        format: ItemFormat::Kem1,
+        expected: None,
+        revision: Revision(1),
+        key_version: 1,
+        sealed: Some(Sealed {
+            ciphertext: vec![0xaa; 64],
+            item_key: vec![0xbb; kemlock_domain::item::ITEM_KEY_LEN],
+        }),
+        signature: None,
+    };
+    assert_eq!(get.execute(&actor, space).await, Err(SpacesError::NotFound));
+    assert!(matches!(
+        batch
+            .execute(&actor, vec![(write.clone(), Some(collection))])
+            .await,
+        Err(SpacesError::NotFound)
+    ));
+
+    store
+        .apply_member_account(Owner::Space(space), other, &account(1, 1))
+        .await
+        .expect("matching keys");
+    get.execute(&actor, space).await.expect("the space");
+    batch
+        .execute(&actor, vec![(write, Some(collection))])
+        .await
+        .expect("the write");
+}
+
+/// Two servers that both publish the same account must list a device with the same thumbprint
+/// before that device signs in here.
+#[tokio::test]
+async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
+    use kemlock_domain::{DeviceId, DeviceKind};
+    use kemlock_federation::home::HomeRecord;
+    use kemlock_federation::members::{MemberAccount, MemberDevice};
+    use kemlock_federation::ports::{HomeStatus, ReplicaStore, StoredHomeRecord};
+    use kemlock_federation::spaces::encode_member;
+
+    let store = memory().await;
+    let me = ServerInfo::server_id(&store);
+    let (home_a, home_c) = (ServerId::random(), ServerId::random());
+    let (space_a, space_c, user) = (SpaceId::random(), SpaceId::random(), UserId::random());
+    let phone = DeviceId::random();
+    let jkt = format!("jkt-{}", phone.0);
+    for (space, home) in [(space_a, home_a), (space_c, home_c)] {
+        store
+            .put_vault(&VaultFederation::federated(
+                kemlock_domain::Owner::Space(space),
+                home,
+                vec![me],
+            ))
+            .await
+            .expect("federated");
+    }
+    let listed = |id, thumb: &str| MemberDevice {
+        id,
+        name: "Phone".to_owned(),
+        kind: DeviceKind::KemlockAndroid,
+        dpop_jkt: Some(thumb.to_owned()),
+        second_key: None,
+        created_at: AT.unix_timestamp(),
+    };
+    let account = |devices: Vec<MemberDevice>| {
+        let template = common::user(&common::unique_email("homes"));
+        MemberAccount {
+            id: user,
+            email: template.email.as_str().to_owned(),
+            name: None,
+            kdf: template.kdf.clone(),
+            wrapped_root_key: template.wrapped_root_key.clone(),
+            public_bundle: template.public_bundle.clone(),
+            bundle_signature: template.bundle_signature.clone(),
+            sealed_private_keys: template.sealed_private_keys.clone(),
+            key_version: template.key_version,
+            created_at: AT.unix_timestamp(),
+            updated_at: AT.unix_timestamp(),
+            past_bundles: Vec::new(),
+            devices,
+        }
+    };
+    let put = |space, home, index, kind: &str, payload: Vec<u8>| StoredHomeRecord {
+        signed: vec![index as u8; 8],
+        record: HomeRecord {
+            vault: kemlock_domain::Owner::Space(space),
+            index,
+            epoch: 1,
+            kind: kind.to_owned(),
+            payload,
+            signer: home,
+        },
+        status: HomeStatus::Applied,
+    };
+    let row = |space| member(space, user, SpaceRole::Member, MemberState::Confirmed);
+    store
+        .put_home_record(&put(
+            space_a,
+            home_a,
+            1,
+            "space-member",
+            encode_member(&row(space_a)),
+        ))
+        .await
+        .expect("member a");
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            1,
+            "space-member",
+            encode_member(&row(space_c)),
+        ))
+        .await
+        .expect("member c");
+    store
+        .put_home_record(&put(
+            space_a,
+            home_a,
+            2,
+            "member-account",
+            account(vec![listed(phone, &jkt)]).to_payload(),
+        ))
+        .await
+        .expect("account a");
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            2,
+            "member-account",
+            account(vec![listed(DeviceId::random(), "other")]).to_payload(),
+        ))
+        .await
+        .expect("account c");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(false)
+    );
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            3,
+            "member-account",
+            account(vec![listed(phone, &jkt)]).to_payload(),
+        ))
+        .await
+        .expect("account c again");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(true)
+    );
+
+    // The person left C's space: an older confirmed record is not the current one.
+    let mut gone = row(space_c);
+    gone.state = MemberState::Revoked;
+    gone.revoked_at = Some(AT);
+    store
+        .put_home_record(&put(
+            space_c,
+            home_c,
+            4,
+            "space-member",
+            encode_member(&gone),
+        ))
+        .await
+        .expect("removed");
+    assert_eq!(
+        store
+            .device_listed_by_every_home(user, phone, &jkt)
+            .await,
+        Ok(true)
     );
 }

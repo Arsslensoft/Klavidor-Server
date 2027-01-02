@@ -304,6 +304,89 @@ async fn learned_keys_are_restored_and_an_old_shape_of_them_is_passed_over() {
     assert!(target.learned_keys().await.expect("keys").is_empty());
 }
 
+/// A snapshot made before the log was kept for each vault lists `change_meta` without a vault.
+/// A restore gives each row the vault its change is logged under.
+#[tokio::test]
+async fn change_meta_is_restored_and_an_old_shape_of_it_is_given_its_vault() {
+    use kemlock_federation::ports::ReplicaStore;
+    use kemlock_federation::wire::ChangeKey;
+
+    let source = memory().await;
+    let (account, item) = populate(&source).await;
+    let owner = Owner::User(account.id);
+    let held = ItemStore::get(&source, item)
+        .await
+        .expect("read")
+        .expect("the item");
+    let key = ChangeKey::of(&held.change);
+    ReplicaStore::store_signature(&source, owner, key, &[], b"sig")
+        .await
+        .expect("signature");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut snapshot = source.snapshot_to(dir.path()).await.expect("the snapshot");
+    let target = memory().await;
+    target
+        .restore_and_mark(dir.path(), &snapshot.tables)
+        .await
+        .expect("restored");
+    target.finish_restore().await.expect("finished");
+
+    let text = std::fs::read_to_string(dir.path().join("change_meta.jsonl")).expect("the file");
+    let mut lines = text.lines();
+    let header: serde_json::Value = serde_json::from_str(lines.next().expect("header")).expect("json");
+    let columns: Vec<&str> = header["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .filter_map(|c| c.as_str())
+        .collect();
+    let keep: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| **name != "owner_type" && **name != "owner_id")
+        .map(|(i, _)| i)
+        .collect();
+    let old_columns: Vec<&str> = keep.iter().map(|i| columns[*i]).collect();
+    let mut old = format!(
+        "{{\"table\":\"change_meta\",\"columns\":{}}}\n",
+        serde_json::to_string(&old_columns).expect("columns")
+    );
+    let mut rows = 0u64;
+    for line in lines {
+        let row: Vec<serde_json::Value> = serde_json::from_str(line).expect("row");
+        let kept: Vec<&serde_json::Value> = keep.iter().map(|i| &row[*i]).collect();
+        old.push_str(&serde_json::to_string(&kept).expect("row"));
+        old.push('\n');
+        rows += 1;
+    }
+    std::fs::write(dir.path().join("change_meta.jsonl"), old).expect("an old file");
+    snapshot.tables.retain(|t| t.name != "change_meta");
+    snapshot.tables.push(SnapshotTable {
+        name: "change_meta".to_owned(),
+        columns: old_columns.iter().map(|c| (*c).to_owned()).collect(),
+        rows,
+    });
+
+    let target = memory().await;
+    target
+        .restore_from(dir.path(), &snapshot.tables)
+        .await
+        .expect("the restore gives each lineage its vault");
+    let page = ReplicaStore::export_since(
+        &target,
+        owner,
+        &kemlock_domain::VersionVector::new(),
+        10,
+    )
+    .await
+    .expect("export");
+    assert!(
+        page.entries
+            .iter()
+            .any(|entry| entry.signature.as_deref() == Some(&b"sig"[..]))
+    );
+}
+
 #[tokio::test]
 async fn a_restored_database_is_marked_and_gives_no_sequence_number_twice() {
     let store = memory().await;

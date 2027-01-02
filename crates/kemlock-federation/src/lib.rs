@@ -68,6 +68,7 @@ pub mod relay;
 pub mod replicate;
 pub mod sendsync;
 pub mod session;
+pub mod siblings;
 pub mod signed;
 pub mod signedflag;
 pub mod spaces;

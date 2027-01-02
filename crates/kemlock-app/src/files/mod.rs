@@ -180,6 +180,13 @@ async fn check_space<R: SpaceRepo>(
     {
         return Err(FileError::NotFound);
     }
+    if !spaces
+        .copy_acts_in(space, actor.user)
+        .await
+        .map_err(|_| FileError::NotFound)?
+    {
+        return Err(FileError::NotFound);
+    }
     let (_, collection) = spaces
         .item_collections(&[item])
         .await?

@@ -382,14 +382,29 @@ record checks, before it applies it:
 1. **With a signature.** The writer is allowed for the owner: the vault's own account for a
    `user:` owner, a member of the space or one who was taken out of it (from the receiver's
    replicated member list, which keeps the row of a revoked member) for a `space:` owner: a write
-   is checked by who signed it, so one made before the account left is still good. The receiver holds the writer's bundle at the signature's key version (the
-   replicated member account), and the signature verifies over the statement rebuilt from the
+   is checked by who signed it, so one made before the account left is still good. The
+   receiver holds the writer's bundle at the signature's key version (the replicated member
+   account, or, where the space has a chain and the member has a bundle there, that chain's
+   bundle and its past bundles, never the copy), and the signature verifies over the
+   statement rebuilt from the
    record's owner, item id, kind, revision, deleted flag, key version, ciphertext and item key, and
    for a `space:` owner the collection (field 16), which the writer must be allowed to edit: a
    confirmed member with edit on it, or one taken out since who held edit on it through the grants that
    stay with their row and whose record is dated (by its origin's HLC) no later than when they were
-   taken out plus 300 seconds, as the receiver's copy of the space says; a collection it doesn't
-   know yet is left out for now. Any record of a space that names a collection (signed or not)
+   taken out plus 300 seconds, as the receiver's copy of the space says (that date is the origin's own
+   word, so such a change is also refused when its number is higher than the newest change held from
+   the origin and it is dated more than 300 seconds before that one). A change of a member who
+   has left is taken at a replica only from the space's home, or when the home is its origin;
+   the home refuses one whose number is not above both what it has already pulled from that
+   origin and the newest number it holds from that origin in this vault.
+   A collection it doesn't know yet is left out for now. A signed record that would become the newest version of an item and
+   name another collection than the one the receiver has it in also needs its writer to be able to
+   edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So
+   a move and a later edit made on one replica before it syncs, by two people of whom the second
+   can't edit the first collection, are refused. Nothing a replica sends tells that from a write
+   that takes an item out of reach, so the refusal stands: the two servers then keep different
+   copies of the item until someone who may edit both collections changes it. The admin is told
+   once for the space (`federation.servers_left_apart`).) Any record of a space that names a collection (signed or not)
    must name one of that space: another space's is refused, one not known yet waits.
    A record's revision is refused above 4,294,967,295 or more than 10,000 above the highest the
    receiver holds of the item, so no record can take the head of an item for good. A signed record of a space without
@@ -487,8 +502,17 @@ siblings, and a client accepts a head beside them only as `docs/crypto.md` says 
 space"). The rule depends only on the set of versions, so servers
 that hold the same set choose the same head whatever order the versions arrived in.
 
+Nothing replaces a version a server signs again and again as new changes of its own, so what is
+held beside a head is bounded: for each item 64 versions, 16 of them accepted by one server, and
+8 MiB of ciphertext from one server (its first is held whatever its size). Past a bound the versions
+that rank highest stay and the others are in the log as applied. A server that holds more already is
+cut down when the item next changes. An answer to a sync reads at most 16 MiB and 4096 such
+versions, and an item left out comes round once those before it are resolved.
+
 Every change is applied once: a change already in the log, held or replaced, is a duplicate, so a
-resolved sibling can't come back from a server that still sends it. A server keeps the last 128
+resolved sibling can't come back from a server that still sends it. The log, and with it what an
+(origin, sequence number) names, is kept for each vault: a record of one vault that takes the number
+an origin gives a change in another does not stop that change from being applied. A server keeps the last 128
 entries of each item's log: a version older than that, sent again, is taken as a change of its own,
 which can stay beside the head and never replaces it (its revision is lower). A lineage is cut at 64
 ancestors, which can only keep a sibling that could have been dropped, never lose a version. A
@@ -779,6 +803,9 @@ offer of the same vault is not kept in its place (declining the first makes way)
 what the admin read, `{home, epoch, replicas}` as `GET .../offers` gave them: the answer is 409 when
 the stored offer says something else by then. A promotion settles the vault's offer, and an offer from an
 earlier epoch, or from another home of the same one, is never accepted over the vault as it is now.
+A space's id is not free for a new space while another server's offer of it waits or while that
+server is its home, and an offer is not accepted when a space with that id was made here after it
+arrived.
 
 **Files.** `Blobs` pages through the ready attachments of a vault in attachment id order; a replica
 adds a row for each it lacks and, for a file of at most 50 MiB, fetches it with `Blob` requests of
@@ -1078,6 +1105,34 @@ thief's key; a person with one device has no way in at that server. The alternat
 device whose hash is not known, would lock out all the devices that weren't copied before the home
 died.
 
+**A copy's address is its server's word.** The address in a member account record is proved to
+nobody here: the server that speaks for the account may give it any address no other account here
+holds. A server therefore takes no address alone as a claim: another server's account, and one
+this server kept after that server was unpaired until an admin allows it, neither sees nor
+accepts an emergency access invitation sent to its address.
+
+**A copy made on one server's word.** Any server whose space a server accepted can be first to make
+the copy of an account there, with keys and devices of its choosing. The member row and the copy
+are always stored. The copy acts in a space only if it follows that space's home, or the home of
+the person's own vault federated here, or its current bundle is the one the space has on record:
+with a chain, the member's bundle in the chain; without one, the row's confirmation. No
+confirmation means no. The copy's origin does not count. The admin is told by an event
+(`federation.member_keys_differ`) when a place is withheld. A copy that later holds the keys the
+space has on record gets its place without a new member record. While the place is withheld, the
+copy neither reads the space nor writes in it: every route that asks for the signed-in person's
+place asks this too. A server that makes the copy with the member's real, public bundle and
+devices of its own still passes this where the keys match:
+ruling that out needs the account's own server to vouch for what a space's home says, which the
+records do not carry. When two servers both publish a `member-account` of the same person, a
+device-key sign-in and a token refresh ask that each of those servers lists the device with the
+same thumbprint. A server counts as publishing the account only while its latest member record
+for that person is confirmed. The admin is told once (`federation.account_homes_differ`).
+
+**A named id is not free.** A replica can hold a member's place in a space before, or without, the
+account it names. Registration lets the client choose the id, so no account made on a server takes
+one that the server already names: in a space's member, group, grant or key rows, as a federated
+personal vault, or as an erased account.
+
 **Members of a space that changed homes.** A space's new home holds the members of a former home as
 copies that it does not speak for. It publishes such a copy as a `member-heir` record, `{0: 1, 1:
 user id, 2: the server the copy follows, 3: the account as a member-account payload}`, only when it
@@ -1088,7 +1143,9 @@ the next home publish an account it was never told. A replica applies a `member-
 applies a member's account, except that it only makes a copy where there is none or updates one that
 follows the signing home: never an account that began there, a copy that follows another server, or
 one whose personal vault it federates. A copy made this way remembers the server it came from, takes
-that server's own record when one arrives, and follows it from then on. This carries a member on to a
+that server's own record when one arrives, and follows it from then on. That record replaces all
+the copy held, its keys and the history of its bundles too, whatever key version the other server
+gave them. This carries a member on to a
 replica added after a promotion. A home that only has the member from such a record itself, after a
 second promotion, serves them but does not publish them to further replicas.
 
@@ -1226,7 +1283,7 @@ master password rules and the rest), and does not count toward what the spaces o
 Require SSO means this server's identity provider only. The residual: a foreign home can list a
 local account as a member of its own space. It has no effect on the account's sign-in or on its
 policies here, and a key copy sealed to the account's real public bundle opens only for the account.
-A `space-policies` record carries `noPasskeyUse` ("Members can use shared passkeys" turned off) as field 17, written only while it is on; a record without it has it off. A peer that predates the field refuses a record that holds it as malformed, so a space whose Owners close its passkeys needs every replica upgraded first, as for the signed key boxes. A space's home may only change that space's own entities: a record that names a collection or group (as its own id, a parent, the group of a grant, the collection of a key copy, or one that is gone) that already exists in another space at the replica is refused and logged, and the records after it still apply. Writes to the home-only parts of a federated space
+A `space-policies` record carries `noPasskeyUse` ("Members can use shared passkeys" turned off) as field 17, written only while it is on; a record without it has it off. A peer that predates the field refuses a record that holds it as malformed, so a space whose Owners close its passkeys needs every replica upgraded first, as for the signed key boxes. A space's home may only change that space's own entities: a record that names a collection or group (as its own id, a parent, the group of a grant, the collection of a key copy, or one that is gone) that already exists in another space at the replica is refused and logged, and the records after it still apply. Ids are one namespace on a server for items too, and whichever vault or space used one first keeps it: a change naming an item id another vault holds is left out. The admin is told of either once, by an event naming the vault whose record was left out (`federation.item_id_taken`, `federation.collection_id_taken`), and of the server that homes the space holding a taken collection or group id (`federation.collection_id_held_by`). The refused space records stay stored and are applied again when a space or vault is deleted here, and at start. Writes to the home-only parts of a federated space
 (`/kem/v1/spaces/{id}/` `members`, `collections`, `groups`, `grants`, `key-replacement`, `reseal` and
 `policies`) are refused at a server that is not the home with `409`, a
 `urn:kemlock:problem:home-only` problem that names the home (`home.server`, `home.address`) and the

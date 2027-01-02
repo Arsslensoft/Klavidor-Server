@@ -36,6 +36,7 @@ use time::OffsetDateTime;
 
 #[derive(Clone, Debug)]
 struct LogRow {
+    owner: Owner,
     key: ChangeKey,
     item: ItemId,
     hlc: Hlc,
@@ -56,7 +57,8 @@ struct State {
     heads: HashMap<ItemId, Item>,
     siblings: HashMap<ItemId, Vec<Item>>,
     log: Vec<LogRow>,
-    meta: HashMap<ChangeKey, Meta>,
+    /// By vault, as the log is: each has its own (origin, seq) numbers.
+    meta: HashMap<(Owner, ChangeKey), Meta>,
     peers: BTreeMap<ServerId, Peer>,
     switches: HashMap<ServerId, LogSwitches>,
     cursors: HashMap<(ServerId, Owner), VersionVector>,
@@ -112,7 +114,7 @@ impl State {
     /// Fixes the lineage of a change this server accepted, once, before anything that could
     /// change the answer joins the log.
     fn ensure_meta(&mut self, item: &Item) {
-        let key = ChangeKey::of(&item.change);
+        let key = (item.owner, ChangeKey::of(&item.change));
         if item.change.origin == self.server && !self.meta.contains_key(&key) {
             let lineage = self.derive_lineage(item.id, &item.change);
             self.meta.insert(
@@ -131,14 +133,14 @@ impl State {
 
     fn lineage_of(&self, item: &Item) -> Vec<ChangeKey> {
         self.meta
-            .get(&ChangeKey::of(&item.change))
+            .get(&(item.owner, ChangeKey::of(&item.change)))
             .map(|m| m.lineage.clone())
             .unwrap_or_default()
     }
 
     fn exported(&mut self, item: Item) -> Exported {
         self.ensure_meta(&item);
-        let meta = self.meta.get(&ChangeKey::of(&item.change));
+        let meta = self.meta.get(&(item.owner, ChangeKey::of(&item.change)));
         Exported {
             collection: self.collections.get(&item.id).copied(),
             lineage: meta.map(|m| m.lineage.clone()).unwrap_or_default(),
@@ -329,6 +331,7 @@ impl MemoryStore {
         let item = draft.into_item(change);
         st.heads.insert(item.id, item.clone());
         st.log.push(LogRow {
+            owner: item.owner,
             key: ChangeKey::of(&change),
             item: item.id,
             hlc,
@@ -879,12 +882,13 @@ impl ReplicaStore for MemoryStore {
 
     async fn store_signature(
         &self,
+        owner: Owner,
         key: ChangeKey,
         lineage: &[ChangeKey],
         signature: &[u8],
     ) -> Result<(), StoreError> {
         let mut st = self.lock();
-        let meta = st.meta.entry(key).or_insert_with(|| Meta {
+        let meta = st.meta.entry((owner, key)).or_insert_with(|| Meta {
             lineage: lineage.to_vec(),
             signature: None,
             content: None,
@@ -913,10 +917,27 @@ impl ReplicaStore for MemoryStore {
                 .map_or(0, |account| account.key_version),
             Owner::Space(_) => 0,
         };
+        // The collections of the space the writer may not edit, as `writer_may_edit` says.
+        let barred: Vec<kemlock_domain::spaces::CollectionId> = match &record.write {
+            Some(write) => self
+                .extras()
+                .edits
+                .iter()
+                .filter(|((vault, user, _), may)| {
+                    *vault == record.owner && *user == write.writer && **may == Some(false)
+                })
+                .map(|((_, _, collection), _)| *collection)
+                .collect(),
+            None => Vec::new(),
+        };
         let mut st = self.lock();
         let key = record.key();
         // Every change is applied once: one that is in the log, held or since replaced, is done.
-        if st.log.iter().any(|e| e.key == key) {
+        if st
+            .log
+            .iter()
+            .any(|e| e.owner == record.owner && e.key == key)
+        {
             return Ok(ApplyOutcome::Duplicate);
         }
         if st
@@ -969,6 +990,19 @@ impl ReplicaStore for MemoryStore {
         if m.regressed {
             return Ok(ApplyOutcome::Refused);
         }
+        // As the SQL store: a change from a server that isn't the vault's home moves no item out of
+        // a collection its writer may not edit.
+        if m.head == key
+            && st.collections.get(&record.item).is_some_and(|held| {
+                record.collection != Some(*held) && barred.contains(held)
+            })
+            && st
+                .vaults
+                .get(&record.owner)
+                .is_none_or(|vault| vault.home != record.change.origin)
+        {
+            return Ok(ApplyOutcome::Refused);
+        }
         let unkept = m.unkept.contains(&key);
         if !m.kept && !unkept {
             return Ok(ApplyOutcome::Duplicate);
@@ -982,7 +1016,11 @@ impl ReplicaStore for MemoryStore {
         let head = by_key.remove(&m.head).ok_or_else(|| {
             StoreError::Backend("a merge named a version it was not given".to_owned())
         })?;
-        let siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        let mut siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        crate::siblings::bound(&mut siblings);
+        let beside = siblings
+            .iter()
+            .any(|sibling| ChangeKey::of(&sibling.change) == key);
         st.heads.insert(record.item, head);
         if siblings.is_empty() {
             st.siblings.remove(&record.item);
@@ -990,12 +1028,13 @@ impl ReplicaStore for MemoryStore {
             st.siblings.insert(record.item, siblings);
         }
         st.log.push(LogRow {
+            owner: record.owner,
             key,
             item: record.item,
             hlc: record.change.hlc,
         });
         st.meta.insert(
-            key,
+            (record.owner, key),
             Meta {
                 lineage: record.lineage.clone(),
                 signature: Some(signature.to_vec()),
@@ -1010,7 +1049,7 @@ impl ReplicaStore for MemoryStore {
         }
         let outcome = if m.head == key {
             ApplyOutcome::Applied
-        } else if unkept {
+        } else if unkept || !beside {
             // In the log, so it is not taken again, and not held.
             ApplyOutcome::Duplicate
         } else {
@@ -1020,16 +1059,24 @@ impl ReplicaStore for MemoryStore {
         Ok(outcome)
     }
 
-    async fn holds_change(&self, key: ChangeKey) -> Result<bool, StoreError> {
-        Ok(self.lock().log.iter().any(|e| e.key == key))
-    }
-
-    async fn newest_change_of(&self, origin: ServerId) -> Result<Option<(u64, Hlc)>, StoreError> {
+    async fn holds_change(&self, owner: Owner, key: ChangeKey) -> Result<bool, StoreError> {
         Ok(self
             .lock()
             .log
             .iter()
-            .filter(|e| e.key.origin == origin)
+            .any(|e| e.owner == owner && e.key == key))
+    }
+
+    async fn newest_change_of(
+        &self,
+        owner: Owner,
+        origin: ServerId,
+    ) -> Result<Option<(u64, Hlc)>, StoreError> {
+        Ok(self
+            .lock()
+            .log
+            .iter()
+            .filter(|e| e.owner == owner && e.key.origin == origin)
             .max_by_key(|e| e.key.seq)
             .map(|e| (e.key.seq, e.hlc)))
     }
@@ -1135,7 +1182,7 @@ impl ReplicaStore for MemoryStore {
         let head_key = ChangeKey::of(&head.change);
         let signed = st
             .meta
-            .get(&head_key)
+            .get(&(owner, head_key))
             .is_some_and(|m| m.signature.is_some());
         if signed {
             return Err(StoreError::Backend(
@@ -1143,7 +1190,7 @@ impl ReplicaStore for MemoryStore {
                     .to_owned(),
             ));
         }
-        if let Some(meta) = st.meta.get_mut(&head_key) {
+        if let Some(meta) = st.meta.get_mut(&(owner, head_key)) {
             for sibling in &siblings {
                 let key = ChangeKey::of(&sibling.change);
                 if !meta.lineage.contains(&key) {
@@ -1186,12 +1233,22 @@ impl MemoryStore {
 
 impl crate::extra::FedAdminRepo for MemoryStore {
     async fn siblings_of_owners(&self, owners: &[Owner]) -> Result<Vec<Item>, StoreError> {
+        self.siblings_of_owners_except(owners, &[]).await
+    }
+
+    async fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Item>, StoreError> {
         let mut found: Vec<Item> = self
             .lock()
             .siblings
             .values()
             .flatten()
-            .filter(|i| owners.contains(&i.owner))
+            .filter(|i| {
+                owners.contains(&i.owner) && !exclude_kinds.iter().any(|k| k == i.kind.as_str())
+            })
             .cloned()
             .collect();
         found.sort_by_key(|i| (i.id, i.change.origin, i.change.seq));
@@ -1760,7 +1817,7 @@ impl VaultErasure for MemoryStore {
             .collect();
         st.log.retain(|e| !ids.contains(&e.item));
         for key in &gone {
-            st.meta.remove(key);
+            st.meta.remove(&(vault, *key));
         }
         st.cursors.retain(|(_, owner), _| *owner != vault);
         st.vaults.remove(&vault);
@@ -2634,8 +2691,12 @@ mod tests {
             .put(draft(ItemId::random(), owner, None, 1, 1_000))
             .expect("put");
         let key = ChangeKey::of(&item.change);
-        s.store_signature(key, &[], b"first").await.expect("store");
-        s.store_signature(key, &[], b"second").await.expect("store");
+        s.store_signature(owner, key, &[], b"first")
+            .await
+            .expect("store");
+        s.store_signature(owner, key, &[], b"second")
+            .await
+            .expect("store");
         let page = s
             .export_since(owner, &VersionVector::new(), 10)
             .await

@@ -41,7 +41,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> GrantAccess<R, V, C
         permission: CollectionPermission,
         keys: Vec<SealedCollectionKey>,
     ) -> Result<CollectionGrant, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let target = state.authorize_manage_collection(actor.user, collection)?;
         // A grant that hands out no key copy is taken while a key waits to be replaced: without
         // it a collection whose manager has left could be given no other, and would stay paused.
@@ -113,7 +113,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> RevokeGrant<R, V, C> {
         collection: CollectionId,
         grantee: Grantee,
     ) -> Result<(), SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_collection(actor.user, collection)?;
         if !state
             .grants

@@ -8,9 +8,9 @@
 use crate::change::ChangeRecord;
 use crate::error::Result;
 use crate::extra::MemberStore;
-use crate::ports::ReplicaStore;
+use crate::ports::{ReplicaStore, VaultRepo};
 use kemlock_crypto::{item_write, owner::Owner as CryptoOwner};
-use kemlock_domain::Owner;
+use kemlock_domain::{Owner, ServerId};
 
 /// What a server says in its descriptor when it understands a record with a writer signature
 /// (field 15 of a change record, `docs/federation.md`, "Writer signatures") and ranks the head of an
@@ -167,7 +167,19 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
             .writer_may_edit(record.owner, write.writer, collection, made_secs)
             .await?
         {
-            Some(true) => {}
+            // The date that lets a member who has left write is the origin's own word.
+            Some(true) => {
+                if !store
+                    .member_ids(record.owner)
+                    .await?
+                    .contains(&write.writer)
+                    && backdated(store, record).await?
+                {
+                    return Ok(Verdict::Refuse(
+                        "a change of a removed member that its origin dated before its own earlier change",
+                    ));
+                }
+            }
             Some(false) => {
                 return Ok(Verdict::Refuse(
                     "a change into a collection its writer may not edit",
@@ -182,7 +194,10 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     }
     // The bundle of the key version the signature names, which may be one the account has
     // replaced since (docs/crypto.md, "Signed item writes", "Key versions").
-    let Some(bundle) = store.writer_bundle(write.writer, write.key_version).await? else {
+    let Some(bundle) = store
+        .writer_bundle_in(record.owner, write.writer, write.key_version)
+        .await?
+    else {
         return Ok(Verdict::Defer(
             "a change by a writer whose keys at that version we do not hold",
         ));
@@ -192,7 +207,7 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     // That clock is the origin's own word, so it is also held against the origin's other changes:
     // a change with a later sequence number than one this server holds can't be dated before it.
     if let Some(retired) = store
-        .writer_bundle_retired_at(write.writer, write.key_version)
+        .writer_bundle_retired_at_in(record.owner, write.writer, write.key_version)
         .await?
     {
         let made = record.change.hlc.millis() / 1000;
@@ -205,15 +220,7 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
                 "a change signed with keys the account had replaced by then",
             ));
         }
-        if let Some((seq, hlc)) = store.newest_change_of(record.change.origin).await?
-            && record.change.seq > seq
-            && record
-                .change
-                .hlc
-                .millis()
-                .saturating_add(RETIRED_KEY_SLACK_SECS * 1000)
-                < hlc.millis()
-        {
+        if backdated(store, record).await? {
             return Ok(Verdict::Refuse(
                 "a change signed with replaced keys that its origin dated before its own earlier change",
             ));
@@ -232,11 +239,81 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
     )
 }
 
+/// What a server does with a change of a member who is no longer in the space.
+///
+/// A replica takes such a change only from the space's home, or when the home is its origin:
+/// the home relays all it holds, so a new replica still gets a former member's old entries.
+/// The home refuses one whose number is not above both what it has already pulled from that
+/// origin and the newest number it holds from that origin in this vault: an honest origin
+/// sends its numbers in order, including those a replica relayed.
+pub async fn after_removal<S: ReplicaStore + MemberStore + VaultRepo>(
+    store: &S,
+    record: &ChangeRecord,
+    from: ServerId,
+    home: ServerId,
+    me: ServerId,
+) -> Result<Verdict> {
+    let (Owner::Space(_), Some(write)) = (record.owner, &record.write) else {
+        return Ok(Verdict::Accept);
+    };
+    if store
+        .member_ids(record.owner)
+        .await?
+        .contains(&write.writer)
+    {
+        return Ok(Verdict::Accept);
+    }
+    if me != home {
+        if from == home || record.change.origin == home {
+            return Ok(Verdict::Accept);
+        }
+        return Ok(Verdict::Defer(
+            "a change of a removed member that the space's home has not sent",
+        ));
+    }
+    let cursor = store.peer_cursor(record.change.origin, record.owner).await?;
+    let held = store
+        .newest_change_of(record.owner, record.change.origin)
+        .await?
+        .map(|(seq, _)| seq)
+        .unwrap_or(0);
+    let covered = cursor.get(record.change.origin).max(held);
+    if record.change.seq <= covered {
+        tracing::warn!(
+            origin = %record.change.origin,
+            seq = record.change.seq,
+            "a change of a removed member whose number the origin's cursor already covers was left out"
+        );
+        return Ok(Verdict::Refuse(
+            "a change of a removed member whose number its origin already sent",
+        ));
+    }
+    Ok(Verdict::Accept)
+}
+
+/// Whether `record`'s date contradicts its origin: a later sequence number than a change this
+/// server holds from it, and an earlier time. An origin's own changes are never so.
+async fn backdated<S: ReplicaStore>(store: &S, record: &ChangeRecord) -> Result<bool> {
+    let newest = store
+        .newest_change_of(record.owner, record.change.origin)
+        .await?;
+    Ok(newest.is_some_and(|(seq, hlc)| {
+        record.change.seq > seq
+            && record
+                .change
+                .hlc
+                .millis()
+                .saturating_add(RETIRED_KEY_SLACK_SECS * 1000)
+                < hlc.millis()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::members::MemberAccount;
     use crate::memory::MemoryStore;
+    use crate::ports::ReplicaStore;
     use kemlock_crypto::{bundle::Bundle, kx1, sig1};
     use kemlock_domain::spaces::CollectionId;
     use kemlock_domain::{
@@ -649,6 +726,164 @@ mod tests {
         assert!(verdict_is_refusal(
             judge(&held(1_699_000_000), &record).await
         ));
+    }
+
+    #[tokio::test]
+    async fn a_removed_member_writes_nothing_their_origin_dated_before_its_own_earlier_change() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        store
+            .put(crate::testing::draft(
+                ItemId::random(),
+                space,
+                None,
+                1,
+                1_800_000_000_000,
+            ))
+            .expect("an earlier change");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = store.server_id();
+        // A change numbered before the one held can be older than it.
+        record.change.seq = 1;
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
+        // One numbered after it can't.
+        record.change.seq = 2;
+        assert!(matches!(
+            judge(&store, &record).await,
+            Ok(Verdict::Refuse(_))
+        ));
+        // A member who is still in the space is not held to it.
+        store.set_members(space, vec![writer]);
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
+    }
+
+    #[tokio::test]
+    async fn a_reserved_number_of_a_removed_member_is_refused_at_the_home() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let origin = ServerId::random();
+        let mut cursor = kemlock_domain::VersionVector::new();
+        cursor.observe(&kemlock_domain::ChangeId {
+            origin,
+            seq: 4,
+            hlc: Hlc::from_parts(1_800_000_000_000, 0),
+        });
+        store
+            .set_peer_cursor(origin, space, &cursor)
+            .await
+            .expect("cursor");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 3;
+        let home = store.server_id();
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Refuse(_))
+        ));
+        record.change.seq = 5;
+        assert_eq!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Accept)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_number_is_refused_when_the_home_holds_a_higher_one_from_a_relay() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let origin = ServerId::random();
+        let mut held = signed_record(space, writer, &key);
+        held.change.origin = origin;
+        held.change.seq = 4;
+        store
+            .apply(&held, b"signature")
+            .await
+            .expect("the relayed change");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 3;
+        let home = store.server_id();
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, home).await,
+            Ok(Verdict::Refuse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_replica_takes_a_removed_members_change_from_the_home_and_not_from_the_origin() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let home = ServerId::random();
+        let origin = ServerId::random();
+        let me = store.server_id();
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        assert!(matches!(
+            after_removal(&store, &record, origin, home, me).await,
+            Ok(Verdict::Defer(_))
+        ));
+        assert_eq!(
+            after_removal(&store, &record, home, home, me).await,
+            Ok(Verdict::Accept)
+        );
+        record.change.origin = home;
+        assert_eq!(
+            after_removal(&store, &record, origin, home, me).await,
+            Ok(Verdict::Accept)
+        );
+    }
+
+    #[tokio::test]
+    async fn old_entries_of_a_former_member_reach_a_new_replica_from_the_home() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        let home = ServerId::random();
+        let origin = ServerId::random();
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = origin;
+        record.change.seq = 1;
+        assert_eq!(
+            after_removal(&store, &record, home, home, store.server_id()).await,
+            Ok(Verdict::Accept)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_in_another_vault_is_not_the_newest_of_this_one() {
+        let writer = UserId::random();
+        let key = sig1::SigningKey::from_bytes(&[5; 64]);
+        let store = store_for(writer, &key);
+        let space = Owner::Space(SpaceId::random());
+        store.set_former_members(space, vec![writer]);
+        // A later number in another vault of the same origin is not this vault's newest.
+        store
+            .put(crate::testing::draft(
+                ItemId::random(),
+                Owner::User(writer),
+                None,
+                1,
+                1_800_000_000_000,
+            ))
+            .expect("a change of another vault");
+        let mut record = signed_record(space, writer, &key);
+        record.change.origin = store.server_id();
+        record.change.seq = 2;
+        assert_eq!(judge(&store, &record).await, Ok(Verdict::Accept));
     }
 
     #[tokio::test]

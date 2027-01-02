@@ -381,7 +381,12 @@ impl Forgetting for SqlStore {
                     let (owner_type, owner_id) = owner_parts(vault.owner);
                     drop_withdrawals(&txn, owner_type, owner_id).await?;
                     match delete_space(&txn, space.0, me, &mut rows).await {
-                        Ok(()) => txn.commit().await.store()?,
+                        Ok(()) => {
+                            txn.commit().await.store()?;
+                            if let Err(error) = self.reapply_taken_space_records().await {
+                                tracing::warn!(%error, "space records left out for a taken id could not be applied again");
+                            }
+                        }
                         Err(err) => {
                             if let Err(rollback) = txn.rollback().await {
                                 tracing::warn!(%rollback, "rollback after a failed forgetting failed");

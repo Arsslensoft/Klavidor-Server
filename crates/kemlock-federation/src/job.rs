@@ -756,6 +756,9 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         if let Err(e) = self.replica.restore_signed_writes_flags().await {
             tracing::warn!(error = %e, "the signed-only flags couldn't be checked: tried again at the next start");
         }
+        if let Err(e) = self.replica.store().reapply_taken_space_records().await {
+            tracing::warn!(error = %e, "space records left out for a taken id could not be applied again");
+        }
         let mut every = tokio::time::interval(TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1858,8 +1861,8 @@ mod tests {
     async fn a_slow_peer_gives_way_to_an_honest_one_for_a_first_use_file() {
         use crate::blobs::{BlobFetcher, BlobFiles};
         use crate::extra::BlobSync as _;
-        use kemlock_app::files::BlobError;
         use kemlock_app::federation_view::BoxFut;
+        use kemlock_app::files::BlobError;
         use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, UserId};
         use std::collections::HashMap;
         use time::OffsetDateTime;
@@ -1879,7 +1882,10 @@ mod tests {
                     let data = held.get(&blob).ok_or(BlobError::NotFound)?;
                     let start = usize::try_from(offset).unwrap_or(usize::MAX);
                     let end = start.saturating_add(len as usize).min(data.len());
-                    Ok((data.len() as u64, data.get(start..end).unwrap_or(&[]).to_vec()))
+                    Ok((
+                        data.len() as u64,
+                        data.get(start..end).unwrap_or(&[]).to_vec(),
+                    ))
                 })
             }
             fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
@@ -2015,7 +2021,12 @@ mod tests {
         ));
         let fetcher = PeerBlobFetcher::new(runner);
         fetcher.fetch(blob).await.expect("brought");
-        assert!(disk.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&blob));
+        assert!(
+            disk.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&blob)
+        );
     }
 
     #[tokio::test]
@@ -2076,9 +2087,12 @@ mod tests {
         impl Channel for Serve {
             async fn call(&mut self, request: &Request) -> Result<Response> {
                 match request {
-                    Request::Blob { vault, blob, offset, .. }
-                        if *vault == self.vault && *blob == self.blob && *offset == 0 =>
-                    {
+                    Request::Blob {
+                        vault,
+                        blob,
+                        offset,
+                        ..
+                    } if *vault == self.vault && *blob == self.blob && *offset == 0 => {
                         Ok(Response::BlobChunk {
                             vault: self.vault,
                             blob: self.blob,
@@ -2155,7 +2169,15 @@ mod tests {
         let fetcher = PeerBlobFetcher::new(runner);
         assert!(fetcher.fetch(blob).await.is_err());
         up.store(true, Ordering::SeqCst);
-        fetcher.fetch(blob).await.expect("brought once the peer answers");
-        assert!(disk.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&blob));
+        fetcher
+            .fetch(blob)
+            .await
+            .expect("brought once the peer answers");
+        assert!(
+            disk.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&blob)
+        );
     }
 }

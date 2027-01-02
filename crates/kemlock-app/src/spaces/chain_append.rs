@@ -281,7 +281,7 @@ where
                 .as_ref()
                 .and_then(|s| s.member(actor.user))
                 .is_some_and(|m| m.state != MemberState::Revoked);
-            if !is_member {
+            if !is_member || !self.spaces.copy_acts_in(space, actor.user).await? {
                 return Err(AppendError::NotFound);
             }
         }

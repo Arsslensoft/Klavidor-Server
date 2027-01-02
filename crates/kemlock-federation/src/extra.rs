@@ -208,6 +208,15 @@ pub trait FedAdminRepo: Send + Sync {
         ready(Ok(Vec::new()))
     }
 
+    /// As [`siblings_of_owners`](Self::siblings_of_owners), leaving out versions of these kinds.
+    fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        _exclude_kinds: &[String],
+    ) -> impl Future<Output = R<Vec<Item>>> + Send {
+        self.siblings_of_owners(owners)
+    }
+
     /// The items of `owner` that have versions held beside their head.
     fn items_with_siblings(&self, _owner: Owner) -> impl Future<Output = R<Vec<ItemId>>> + Send {
         ready(Ok(Vec::new()))
@@ -277,6 +286,8 @@ pub enum OfferWrite {
     Changed,
     /// This server speaks for the account, which it kept: no offer may take it.
     SpokenForHere,
+    /// A space with that id was made here since the offer arrived.
+    HeldHere,
 }
 
 /// What this server knows of an account id: whether it is its own, a copy, or not here at all.
@@ -511,6 +522,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// Whether every server that publishes this account lists `device` with thumbprint `jkt`.
+    /// The default says yes, for a store that keeps no home records.
+    fn device_listed_by_every_home(
+        &self,
+        _user: UserId,
+        _device: DeviceId,
+        _jkt: &str,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(true))
+    }
+
     /// Whether `user` came here as a copy from another server, whoever speaks for it now: it
     /// signs in with its device keys.
     fn is_replica_account(&self, _user: UserId) -> impl Future<Output = R<bool>> + Send {
@@ -561,6 +583,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// The bundle a writer's signature is checked against in `owner`. Where the space has a
+    /// chain, that is the member's bundle in the chain, not a copy another server made.
+    fn writer_bundle_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<Vec<u8>>>> + Send {
+        self.writer_bundle(user, key_version)
+    }
+
     /// When `user` replaced its bundle at `key_version`, Unix seconds, as this server knows it:
     /// `None` for the current version and for one whose end it doesn't know. What an account's
     /// replaced keys sign after that is not the account's.
@@ -570,6 +603,17 @@ pub trait MemberStore: Send + Sync {
         _key_version: u32,
     ) -> impl Future<Output = R<Option<i64>>> + Send {
         ready(Ok(None))
+    }
+
+    /// [`writer_bundle_retired_at`](Self::writer_bundle_retired_at) in `owner`. Where the space
+    /// has a chain, the chain's current bundle is not retired, whatever a copy says.
+    fn writer_bundle_retired_at_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<i64>>> + Send {
+        self.writer_bundle_retired_at(user, key_version)
     }
 }
 

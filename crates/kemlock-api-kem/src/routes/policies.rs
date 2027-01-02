@@ -556,6 +556,17 @@ where
                 let Ok(actor) = state.confirmed_actor(caller) else {
                     return Ok(());
                 };
+                if !self
+                    .spaces
+                    .copy_acts_in(space, caller)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "the join check could not read a copied account");
+                        Problem::overloaded()
+                    })?
+                {
+                    return Ok(());
+                }
                 let Some(target) = state.member(user) else {
                     return Ok(());
                 };

@@ -12,12 +12,12 @@ use crate::convert::{from_i64, to_i64, unix_millis, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{check_key_version, lock_account};
 use crate::store::SqlStore;
-use crate::tables::federation::{change_meta, item_siblings};
+use crate::tables::federation::{change_contents, change_meta, item_siblings};
 use crate::tables::space_chain::held;
 use crate::tables::space_tables::{collections, item_collections, spaces};
 use crate::tables::{
-    changes, erased_owners, items, rotation_staged_items, server_meta, signed_writes,
-    sync_horizon, users,
+    changes, erased_owners, items, rotation_staged_items, server_meta, signed_writes, sync_horizon,
+    users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
 use kemlock_app::quota::{ItemSize, LOG_KEPT, StorageUse};
@@ -31,7 +31,8 @@ use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
@@ -156,9 +157,7 @@ impl ItemStore for SqlStore {
                     .column(items::Column::OwnerType)
                     .column(items::Column::OwnerId)
                     .column_as(
-                        length(
-                            "COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)",
-                        ),
+                        length("COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)"),
                         "sealed",
                     )
                     .column_as(length("COALESCE(LENGTH(write_sig), 0)"), "signature")
@@ -1137,7 +1136,7 @@ async fn write_over(
         .store()?;
     if item.revision.0 > LOG_KEPT {
         let written = (item.change.origin.0, seq);
-        prune_log(txn, item.id.0, written).await?;
+        prune_log(txn, item.owner, item.id.0, written).await?;
     }
     let collection = item_collections::Entity::find()
         .filter(item_collections::Column::ItemId.eq(item.id.0))
@@ -1154,13 +1153,17 @@ async fn write_over(
 /// versions the item holds stay whatever their age: their lineage and signature are still served.
 pub(super) async fn prune_log(
     txn: &DatabaseTransaction,
+    owner: Owner,
     item: Uuid,
     written: (Uuid, i64),
 ) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = items::owner_parts(owner);
     let old: Vec<(Uuid, i64)> = changes::Entity::find()
         .select_only()
         .column(changes::Column::Origin)
         .column(changes::Column::Seq)
+        .filter(changes::Column::OwnerType.eq(owner_type))
+        .filter(changes::Column::OwnerId.eq(owner_id))
         .filter(changes::Column::ItemId.eq(item))
         .order_by_desc(changes::Column::Hlc)
         .order_by_desc(changes::Column::Origin)
@@ -1197,11 +1200,27 @@ pub(super) async fn prune_log(
     held.extend(head);
     held.insert(written);
     for (origin, seq) in old.into_iter().filter(|key| !held.contains(key)) {
-        change_meta::Entity::delete_by_id((origin, seq))
+        change_meta::Entity::delete_many()
+            .filter(change_meta::Column::OwnerType.eq(owner_type))
+            .filter(change_meta::Column::OwnerId.eq(owner_id))
+            .filter(change_meta::Column::Origin.eq(origin))
+            .filter(change_meta::Column::Seq.eq(seq))
             .exec(txn)
             .await
             .store()?;
-        changes::Entity::delete_by_id((origin, seq))
+        change_contents::Entity::delete_many()
+            .filter(change_contents::Column::OwnerType.eq(owner_type))
+            .filter(change_contents::Column::OwnerId.eq(owner_id))
+            .filter(change_contents::Column::Origin.eq(origin))
+            .filter(change_contents::Column::Seq.eq(seq))
+            .exec(txn)
+            .await
+            .store()?;
+        changes::Entity::delete_many()
+            .filter(changes::Column::OwnerType.eq(owner_type))
+            .filter(changes::Column::OwnerId.eq(owner_id))
+            .filter(changes::Column::Origin.eq(origin))
+            .filter(changes::Column::Seq.eq(seq))
             .exec(txn)
             .await
             .store()?;
@@ -1253,9 +1272,11 @@ pub(super) async fn raise_horizon(
 /// of items a run. Logs from before the log was pruned are cut here, so an account is not locked
 /// out of editing until it writes each item again.
 async fn prune_backlogs(txn: &DatabaseTransaction) -> Result<(), StoreError> {
-    let crowded: Vec<(Uuid, Uuid, i64)> = items::Entity::find()
+    let crowded: Vec<(Uuid, i16, Uuid, Uuid, i64)> = items::Entity::find()
         .select_only()
         .column(items::Column::Id)
+        .column(items::Column::OwnerType)
+        .column(items::Column::OwnerId)
         .column(items::Column::Origin)
         .column(items::Column::Seq)
         .filter(items::Column::Revision.gt(i64::try_from(LOG_KEPT).unwrap_or(i64::MAX)))
@@ -1264,9 +1285,10 @@ async fn prune_backlogs(txn: &DatabaseTransaction) -> Result<(), StoreError> {
         .all(txn)
         .await
         .store()?;
-    for (id, origin, seq) in crowded {
+    for (id, owner_type, owner_id, origin, seq) in crowded {
+        let owner = items::owner_from(owner_type, owner_id)?;
         for _ in 0..10 {
-            prune_log(txn, id, (origin, seq)).await?;
+            prune_log(txn, owner, id, (origin, seq)).await?;
         }
     }
     Ok(())
@@ -1410,13 +1432,11 @@ fn owner_condition_on<T: ColumnTrait, I: ColumnTrait>(
 
 /// Rows at or before `(origin, seq)` in the page order.
 fn through(origin: Uuid, seq: i64) -> Condition {
-    Condition::any()
-        .add(items::Column::Origin.lt(origin))
-        .add(
-            Condition::all()
-                .add(items::Column::Origin.eq(origin))
-                .add(items::Column::Seq.lte(seq)),
-        )
+    Condition::any().add(items::Column::Origin.lt(origin)).add(
+        Condition::all()
+            .add(items::Column::Origin.eq(origin))
+            .add(items::Column::Seq.lte(seq)),
+    )
 }
 
 /// Rows whose change `since` does not cover: for an origin the vector knows, a higher sequence

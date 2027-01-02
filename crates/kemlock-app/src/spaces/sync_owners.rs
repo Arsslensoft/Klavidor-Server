@@ -59,6 +59,9 @@ pub async fn owners_of<R: SpaceRepo>(spaces: &R, user: UserId) -> Result<Vec<Own
             }
             Err(e) => return Err(e.into()),
         }
+        if !spaces.copy_acts_in(membership.space, user).await? {
+            continue;
+        }
         confirmed.insert(membership.space);
     }
     let mut owners = Vec::with_capacity(confirmed.len() + 1);

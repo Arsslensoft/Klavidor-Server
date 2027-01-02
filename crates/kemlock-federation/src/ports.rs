@@ -368,10 +368,11 @@ pub trait ReplicaStore: Send + Sync {
         items: &[ItemId],
     ) -> impl Future<Output = std::result::Result<Vec<Exported>, StoreError>> + Send;
 
-    /// Records the lineage and signature of a change this server accepted, once. A signature
-    /// already stored is kept.
+    /// Records the lineage and signature of a change of `owner` that this server accepted, once.
+    /// A signature already stored is kept.
     fn store_signature(
         &self,
+        owner: Owner,
         key: ChangeKey,
         lineage: &[ChangeKey],
         signature: &[u8],
@@ -409,24 +410,29 @@ pub trait ReplicaStore: Send + Sync {
         owner: Owner,
     ) -> impl Future<Output = std::result::Result<VersionVector, StoreError>> + Send;
 
-    /// Whether the change `key` is already held here, applied or since replaced: what a record is
-    /// asked before anything is spent on it, since a change is applied once.
+    /// Whether the change `key` of `owner` is already held here, applied or since replaced: what a
+    /// record is asked before anything is spent on it, since a change is applied once. Each vault's
+    /// log has its own (origin, seq) numbers: a change one vault's records claim says nothing of
+    /// another's.
     ///
     /// The default holds none, for a store that can't say.
     fn holds_change(
         &self,
+        _owner: Owner,
         _key: ChangeKey,
     ) -> impl Future<Output = std::result::Result<bool, StoreError>> + Send {
         async { Ok(false) }
     }
 
-    /// The newest change of `origin` this server holds, by sequence number: that number and the HLC
-    /// time the change carries. An origin's later changes are never older than its earlier ones, so
-    /// this is what a change that claims to be a past one is held against.
+    /// The newest change of `origin` this server holds in `owner`, by sequence number: that
+    /// number and the HLC time the change carries. An origin's later changes in one vault are
+    /// never older than its earlier ones there, so this is what a change that claims to be a
+    /// past one is held against. Each vault's log has its own numbers.
     ///
     /// The default holds none, for a store that can't say.
     fn newest_change_of(
         &self,
+        _owner: Owner,
         _origin: ServerId,
     ) -> impl Future<Output = std::result::Result<Option<(u64, Hlc)>, StoreError>> + Send {
         async { Ok(None) }

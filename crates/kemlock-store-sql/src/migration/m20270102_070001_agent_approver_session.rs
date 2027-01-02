@@ -51,8 +51,9 @@ impl MigrationTrait for Migration {
 mod tests {
     use super::*;
     use crate::migration::Migrator;
-    use sea_orm_migration::sea_orm::{ConnectionTrait, Database, Statement};
+    use sea_orm_migration::sea_orm::{ConnectionTrait, Database};
     use time::macros::datetime;
+    use uuid::Uuid;
 
     fn id(n: u8) -> Uuid {
         Uuid::from_bytes([n; 16])
@@ -187,11 +188,13 @@ mod tests {
         let key = |approver: u8| {
             let db = db.clone();
             async move {
-                db.query_one(Statement::from_sql_and_values(
-                    db.get_database_backend(),
-                    "SELECT dpop_jkt FROM agent_approvers WHERE approver_id = ?",
-                    [id(approver).into()],
-                ))
+                db.query_one(
+                    &Query::select()
+                        .column(Alias::new("dpop_jkt"))
+                        .from(Alias::new("agent_approvers"))
+                        .and_where(Expr::col(Alias::new("approver_id")).eq(id(approver)))
+                        .to_owned(),
+                )
                 .await
                 .expect("the row")
                 .expect("an approver")

@@ -27,6 +27,13 @@ pub async fn space_files<R: SpaceRepo, A: AttachmentRepo>(
     {
         return Err(FileError::NotFound);
     }
+    if !spaces
+        .copy_acts_in(space, actor.user)
+        .await
+        .map_err(|_| FileError::NotFound)?
+    {
+        return Err(FileError::NotFound);
+    }
     if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
         return Err(FileError::Forbidden);
     }

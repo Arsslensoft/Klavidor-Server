@@ -26,6 +26,16 @@ pub enum SpaceRole {
     Owner,
 }
 
+impl SpaceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpaceRole::Member => "member",
+            SpaceRole::Admin => "admin",
+            SpaceRole::Owner => "owner",
+        }
+    }
+}
+
 /// One rule of the admin's mapping: members of `group` get `role` in `space`, with access to
 /// `collections`. Stored as data in `sso_settings`, applied at each sign-in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,22 +7,150 @@
 //! of a member replaced as a set, or the removal of an entity that is gone.
 
 use crate::error::StoreResult;
+use crate::repo::federation_wiring::note_once;
 use crate::store::SqlStore;
-use crate::tables::space_tables::{collections, groups};
+use crate::tables::federation::vault_federation;
+use crate::tables::federation_wiring::{erased_accounts, replicated_accounts};
+use crate::tables::items::owner_parts;
+use crate::tables::space_tables::{
+    collection_grants, collection_keys, collections, group_members, groups, members,
+};
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{StoreError, UserRepo};
 use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRepo};
+use kemlock_crypto::bundle::Bundle;
 use kemlock_domain::spaces::{CollectionId, Grantee, GroupId, MemberState, SpaceState};
 use kemlock_domain::{Owner, SpaceId, UserId};
 use kemlock_federation::home::Policy;
 use kemlock_federation::ports::VaultRepo;
 use kemlock_federation::spaces::{PolicyState, SpaceMirror, SpaceRecord, SpaceSnapshot};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// Refuses (`Duplicate`) a new account under an id this server already names with no account to it:
+/// a space's member, group, grant or key row, a federated personal vault, or the mark of an erased
+/// account. Whoever registers chooses the id, and would take what goes with it.
+pub(super) async fn refuse_named_id<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = owner_parts(Owner::User(user));
+    let named = members::Entity::find()
+        .filter(members::Column::UserId.eq(user.0))
+        .one(db)
+        .await
+        .store()?
+        .is_some()
+        || group_members::Entity::find()
+            .filter(group_members::Column::UserId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || collection_grants::Entity::find()
+            .filter(collection_grants::Column::GranteeType.eq(collection_grants::GRANTEE_MEMBER))
+            .filter(collection_grants::Column::GranteeId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || collection_keys::Entity::find()
+            .filter(collection_keys::Column::UserId.eq(user.0))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || vault_federation::Entity::find_by_id((owner_type, owner_id))
+            .one(db)
+            .await
+            .store()?
+            .is_some()
+        || erased_accounts::Entity::find_by_id(user.0)
+            .one(db)
+            .await
+            .store()?
+            .is_some();
+    if named {
+        return Err(StoreError::Duplicate);
+    }
+    Ok(())
+}
+
+/// The fingerprint of an account's bundle, when it is one.
+fn fingerprint_of(public_bundle: &[u8]) -> Option<Vec<u8>> {
+    Bundle::from_bytes(public_bundle)
+        .ok()
+        .map(|bundle| bundle.fingerprint().to_vec())
+}
+
 impl SqlStore {
+    /// Whether `user` may act in `space` when the account held here is another server's copy.
+    ///
+    /// The member row and the copy are always stored: the chain arrives after the member
+    /// records, and a copy that is only behind catches up without a new member record. The
+    /// copy acts only if it follows that space's home, or the home of the person's own vault
+    /// federated here, or its current bundle is the one the space has on record. The copy's
+    /// `origin` is another server's word and does not count. No confirmation and no chain
+    /// bundle means no.
+    pub(crate) async fn copy_acts_in_space(
+        &self,
+        user: UserId,
+        space: SpaceId,
+    ) -> Result<bool, StoreError> {
+        let Some(copy) = replicated_accounts::Entity::find_by_id(user.0)
+            .one(self.writer())
+            .await
+            .store()?
+        else {
+            return Ok(true);
+        };
+        let me = self.origin();
+        if copy.home == me.0 {
+            return Ok(true);
+        }
+        if let Some(homed) = VaultRepo::get_vault(self, Owner::Space(space)).await?
+            && copy.home == homed.home.0
+        {
+            return Ok(true);
+        }
+        let personal = VaultRepo::get_vault(self, Owner::User(user)).await?;
+        if personal.is_some_and(|v| v.policy == Policy::Federated && v.home.0 == copy.home) {
+            return Ok(true);
+        }
+        let Some(account) = UserRepo::by_id(self, user).await? else {
+            return Ok(false);
+        };
+        let held = fingerprint_of(&account.public_bundle);
+        if let Some((_, state)) = SpaceChainRepo::chain_state(self, space).await? {
+            let on_record = state
+                .members
+                .get(user.0.as_bytes())
+                .and_then(|m| m.bundle.as_ref())
+                .map(|b| b.fingerprint().to_vec());
+            return Ok(held.is_some() && held == on_record);
+        }
+        let Some(place) = members::Entity::find_by_id((space.0, user.0))
+            .one(self.writer())
+            .await
+            .store()?
+        else {
+            return Ok(false);
+        };
+        Ok(held.is_some() && place.confirmed_fingerprint == held)
+    }
+
+    /// Notes for the admin, once, that a copy's place in a space is withheld.
+    pub(crate) async fn note_place_withheld(&self, user: UserId) -> Result<(), StoreError> {
+        note_once(
+            self.writer(),
+            "federation.member_keys_differ",
+            user.0.to_string(),
+        )
+        .await
+    }
+
     /// Whether `user` is an un-federated local account that a foreign home of `space` has no
     /// authority to enroll or grant access to.
     ///
@@ -125,31 +253,51 @@ impl SpaceMirror for SqlStore {
         collections: &[CollectionId],
         groups: &[GroupId],
     ) -> Result<bool, StoreError> {
+        let mut holder = None;
         if !collections.is_empty() {
             let ids: Vec<Uuid> = collections.iter().map(|c| c.0).collect();
-            let taken = collections::Entity::find()
+            holder = collections::Entity::find()
                 .filter(collections::Column::Id.is_in(ids))
                 .filter(collections::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
-                .store()?;
-            if taken.is_some() {
-                return Ok(true);
-            }
+                .store()?
+                .map(|row| SpaceId(row.space_id));
         }
-        if !groups.is_empty() {
+        if holder.is_none() && !groups.is_empty() {
             let ids: Vec<Uuid> = groups.iter().map(|g| g.0).collect();
-            let taken = groups::Entity::find()
+            holder = groups::Entity::find()
                 .filter(groups::Column::Id.is_in(ids))
                 .filter(groups::Column::SpaceId.ne(space.0))
                 .one(self.writer())
                 .await
-                .store()?;
-            if taken.is_some() {
-                return Ok(true);
+                .store()?
+                .map(|row| SpaceId(row.space_id));
+        }
+        if let Some(held_by) = holder {
+            // The record is dropped for good, and items of that collection with it: tell the admin.
+            let noted = note_once(
+                self.writer(),
+                "federation.collection_id_taken",
+                space.0.to_string(),
+            )
+            .await;
+            if let Err(error) = noted {
+                tracing::warn!(%error, "a taken collection id was not noted");
+            }
+            if let Some(homed) = VaultRepo::get_vault(self, Owner::Space(held_by)).await? {
+                let noted = note_once(
+                    self.writer(),
+                    "federation.collection_id_held_by",
+                    homed.home.0.to_string(),
+                )
+                .await;
+                if let Err(error) = noted {
+                    tracing::warn!(%error, "the server holding a taken collection id was not noted");
+                }
             }
         }
-        Ok(false)
+        Ok(holder.is_some())
     }
 
     async fn apply_space_record(
@@ -256,6 +404,83 @@ impl SpaceMirror for SqlStore {
             }
             SpaceRecord::Space(_) | SpaceRecord::Policies(_) | SpaceRecord::Held(_) => {}
         }
-        self.write_changes(changes, false).await
+        let member = match record {
+            SpaceRecord::Member(m) => Some(m.user),
+            _ => None,
+        };
+        self.write_changes(changes, false).await?;
+        if let Some(user) = member
+            && !self.copy_acts_in_space(user, space).await?
+        {
+            tracing::warn!(%space, %user, "a copied account's place in the space is withheld");
+            self.note_place_withheld(user).await?;
+        }
+        Ok(())
+    }
+
+    async fn reapply_taken_space_records(&self) -> Result<(), StoreError> {
+        SqlStore::reapply_taken_space_records(self).await
+    }
+}
+
+impl SqlStore {
+    /// Applies again the latest collection, group and key records of spaces whose records were
+    /// left out because an id was taken. The refused records are still in `home_records`.
+    pub async fn reapply_taken_space_records(&self) -> Result<(), StoreError> {
+        use crate::tables::events;
+        use kemlock_federation::ports::{HomeStatus, VaultRepo};
+        use kemlock_federation::spaces::{KIND_COLLECTION, KIND_GROUP, KIND_KEYS};
+
+        let noted = events::Entity::find()
+            .filter(events::Column::Action.eq("federation.collection_id_taken"))
+            .all(self.reader())
+            .await
+            .store()?;
+        for event in noted {
+            let Some(target) = event.target else {
+                continue;
+            };
+            let Ok(id) = Uuid::parse_str(&target) else {
+                continue;
+            };
+            let space = SpaceId(id);
+            if SpaceRepo::load(self, space).await?.is_none() {
+                continue;
+            }
+            let records = VaultRepo::home_records(self, Owner::Space(space), 0, u32::MAX).await?;
+            for stored in records {
+                if stored.status != HomeStatus::Applied {
+                    continue;
+                }
+                if !matches!(
+                    stored.record.kind.as_str(),
+                    KIND_COLLECTION | KIND_GROUP | KIND_KEYS
+                ) {
+                    continue;
+                }
+                let Ok(Some(record)) =
+                    SpaceRecord::from_record(space, &stored.record.kind, &stored.record.payload)
+                else {
+                    continue;
+                };
+                let (collections, groups) = match &record {
+                    SpaceRecord::Collection { collection, .. } => (vec![collection.id], Vec::new()),
+                    SpaceRecord::CollectionGone(id) => (vec![*id], Vec::new()),
+                    SpaceRecord::Group(group) => (Vec::new(), vec![group.id]),
+                    SpaceRecord::GroupGone(id) => (Vec::new(), vec![*id]),
+                    SpaceRecord::Keys { copies, .. } => {
+                        (copies.iter().map(|c| c.collection).collect(), Vec::new())
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                if SpaceMirror::ids_held_elsewhere(self, space, &collections, &groups).await? {
+                    continue;
+                }
+                if let Err(error) = SpaceMirror::apply_space_record(self, space, &record).await {
+                    tracing::warn!(%error, %space, "a space record left out for a taken id could not be applied again");
+                }
+            }
+        }
+        Ok(())
     }
 }

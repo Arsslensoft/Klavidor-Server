@@ -324,6 +324,15 @@ pub trait SpaceRepo: Send + Sync {
         async { Ok(None) }
     }
 
+    /// Whether a signed-in account may act in `space`. A store that keeps no copies says yes.
+    fn copy_acts_in(
+        &self,
+        _space: SpaceId,
+        _user: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(true) }
+    }
+
     /// What happens to a change from outside Klavidor clients on a chained space: the setting
     /// `space_chain_external_changes`, `refuse` unless it says otherwise.
     fn external_change_mode(

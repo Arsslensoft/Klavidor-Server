@@ -12,6 +12,7 @@ use super::federation_forget::{
     drop_pending_offers, former_peer_key, release_copies_of, release_members_of_the_gone,
     speak_here,
 };
+use super::federation_wiring::{may_edit, note_once};
 use crate::convert::{corrupt, from_i64, to_i64};
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
@@ -35,6 +36,7 @@ use crate::tables::{
 };
 use kemlock_app::federation_view::Resolution;
 use kemlock_app::ports::StoreError;
+use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{Item, ItemId, Owner, Revision, ServerId, UserId, VersionVector};
 use kemlock_federation::FedError;
 use kemlock_federation::change::{ChangeRecord, MAX_LINEAGE};
@@ -47,6 +49,7 @@ use kemlock_federation::ports::{
     ApplyOutcome, ExportPage, Exported, LogSwitches, Peer, PeerRepo, PeerState, ReplicaStore,
     StoredHomeRecord, VaultRepo,
 };
+use kemlock_federation::siblings;
 use kemlock_federation::wire::{ChangeKey, pack_keys, unpack_keys};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -507,13 +510,21 @@ pub(super) async fn remember_content(
 ) -> Result<(), StoreError> {
     let key = kemlock_federation::wire::ChangeKey::of(&item.change);
     let digest = kemlock_federation::conflict::content_of(item, collection);
-    change_contents::Entity::delete_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
+    let (owner_type, owner_id) = owner_parts(item.owner);
+    let seq = to_i64(key.seq, "sequence number")?;
+    change_contents::Entity::delete_many()
+        .filter(change_contents::Column::OwnerType.eq(owner_type))
+        .filter(change_contents::Column::OwnerId.eq(owner_id))
+        .filter(change_contents::Column::Origin.eq(key.origin.0))
+        .filter(change_contents::Column::Seq.eq(seq))
         .exec(txn)
         .await
         .store()?;
     change_contents::Entity::insert(change_contents::ActiveModel {
+        owner_type: Set(owner_type),
+        owner_id: Set(owner_id),
         origin: Set(key.origin.0),
-        seq: Set(to_i64(key.seq, "sequence number")?),
+        seq: Set(seq),
         item_id: Set(item.id.0),
         digest: Set(digest.to_vec()),
     })
@@ -524,10 +535,7 @@ pub(super) async fn remember_content(
 }
 
 /// The content digests kept for `item`.
-async fn contents_of(
-    txn: &DatabaseTransaction,
-    item: ItemId,
-) -> Result<Vec<[u8; 32]>, StoreError> {
+async fn contents_of(txn: &DatabaseTransaction, item: ItemId) -> Result<Vec<[u8; 32]>, StoreError> {
     let rows = change_contents::Entity::find()
         .filter(change_contents::Column::ItemId.eq(item.0))
         .all(txn)
@@ -535,20 +543,61 @@ async fn contents_of(
         .store()?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let digest: [u8; 32] = row.digest.try_into().map_err(|_| {
-            StoreError::Backend("a content digest is not 32 bytes".to_owned())
-        })?;
+        let digest: [u8; 32] = row
+            .digest
+            .try_into()
+            .map_err(|_| StoreError::Backend("a content digest is not 32 bytes".to_owned()))?;
         out.push(digest);
     }
     Ok(out)
 }
 
+/// The row of `key` in `owner`'s log. Each vault's log has its own (origin, seq) numbers: what
+/// one vault's records claim says nothing of another's.
+fn change_in(owner: Owner, key: ChangeKey) -> Result<Condition, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(Condition::all()
+        .add(changes::Column::OwnerType.eq(owner_type))
+        .add(changes::Column::OwnerId.eq(owner_id))
+        .add(changes::Column::Origin.eq(key.origin.0))
+        .add(changes::Column::Seq.eq(to_i64(key.seq, "sequence number")?)))
+}
+
+/// The lineage and signature of `key` in `owner`'s log.
+fn meta_in(owner: Owner, key: ChangeKey) -> Result<Condition, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(Condition::all()
+        .add(change_meta::Column::OwnerType.eq(owner_type))
+        .add(change_meta::Column::OwnerId.eq(owner_id))
+        .add(change_meta::Column::Origin.eq(key.origin.0))
+        .add(change_meta::Column::Seq.eq(to_i64(key.seq, "sequence number")?)))
+}
+
+fn new_meta(
+    owner: Owner,
+    key: ChangeKey,
+    lineage: &[ChangeKey],
+    signature: Option<Vec<u8>>,
+) -> Result<change_meta::ActiveModel, StoreError> {
+    let (owner_type, owner_id) = owner_parts(owner);
+    Ok(change_meta::ActiveModel {
+        owner_type: Set(owner_type),
+        owner_id: Set(owner_id),
+        origin: Set(key.origin.0),
+        seq: Set(to_i64(key.seq, "sequence number")?),
+        lineage: Set(pack_keys(lineage)),
+        signature: Set(signature),
+    })
+}
+
 /// A change's stored lineage and signature.
 async fn meta_of(
     txn: &DatabaseTransaction,
+    owner: Owner,
     key: ChangeKey,
 ) -> Result<Option<(Vec<ChangeKey>, Option<Vec<u8>>)>, StoreError> {
-    let row = change_meta::Entity::find_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
+    let row = change_meta::Entity::find()
+        .filter(meta_in(owner, key)?)
         .one(txn)
         .await
         .store()?;
@@ -601,22 +650,17 @@ async fn ensure_meta(
     siblings: &HashSet<ChangeKey>,
 ) -> Result<(Vec<ChangeKey>, Option<Vec<u8>>), StoreError> {
     let key = ChangeKey::of(&item.change);
-    if let Some(meta) = meta_of(txn, key).await? {
+    if let Some(meta) = meta_of(txn, item.owner, key).await? {
         return Ok(meta);
     }
     if item.change.origin != server {
         return Ok((Vec::new(), None));
     }
     let lineage = derive_lineage(txn, item, siblings).await?;
-    change_meta::Entity::insert(change_meta::ActiveModel {
-        origin: Set(key.origin.0),
-        seq: Set(to_i64(key.seq, "sequence number")?),
-        lineage: Set(pack_keys(&lineage)),
-        signature: Set(None),
-    })
-    .exec(txn)
-    .await
-    .store()?;
+    change_meta::Entity::insert(new_meta(item.owner, key, &lineage, None)?)
+        .exec(txn)
+        .await
+        .store()?;
     let collection = collections_of(txn, &[item.id])
         .await?
         .get(&item.id.0)
@@ -636,7 +680,7 @@ async fn export_meta(
     if write {
         return ensure_meta(txn, server, item, siblings).await.map(Some);
     }
-    if let Some(meta) = meta_of(txn, ChangeKey::of(&item.change)).await? {
+    if let Some(meta) = meta_of(txn, item.owner, ChangeKey::of(&item.change)).await? {
         return Ok(Some(meta));
     }
     Ok((item.change.origin != server).then(|| (Vec::new(), None)))
@@ -787,13 +831,14 @@ async fn export_items_in(
 
 async fn store_signature_in(
     txn: &DatabaseTransaction,
+    owner: Owner,
     key: ChangeKey,
     lineage: &[ChangeKey],
     signature: &[u8],
 ) -> Result<(), StoreError> {
     lock_meta(txn).await?;
-    let seq = to_i64(key.seq, "sequence number")?;
-    let row = change_meta::Entity::find_by_id((key.origin.0, seq))
+    let row = change_meta::Entity::find()
+        .filter(meta_in(owner, key)?)
         .one(txn)
         .await
         .store()?;
@@ -804,23 +849,15 @@ async fn store_signature_in(
                     change_meta::Column::Signature,
                     Expr::value(signature.to_vec()),
                 )
-                .filter(change_meta::Column::Origin.eq(key.origin.0))
-                .filter(change_meta::Column::Seq.eq(seq))
+                .filter(meta_in(owner, key)?)
                 .exec(txn)
                 .await
                 .store()?;
         }
         Some(_) => {}
         None => {
-            change_meta::Entity::insert(change_meta::ActiveModel {
-                origin: Set(key.origin.0),
-                seq: Set(seq),
-                lineage: Set(pack_keys(lineage)),
-                signature: Set(Some(signature.to_vec())),
-            })
-            .exec(txn)
-            .await
-            .store()?;
+            let row = new_meta(owner, key, lineage, Some(signature.to_vec()))?;
+            change_meta::Entity::insert(row).exec(txn).await.store()?;
         }
     }
     Ok(())
@@ -835,9 +872,9 @@ async fn apply_in(
 ) -> Result<ApplyOutcome, StoreError> {
     lock_meta(txn).await?;
     let key = record.key();
-    let seq = to_i64(key.seq, "sequence number")?;
-    // Every change is applied once: one that is in the log, held or since replaced, is done.
-    if changes::Entity::find_by_id((key.origin.0, seq))
+    // Every change is applied once: one that is in the vault's log, held or since replaced, is done.
+    if changes::Entity::find()
+        .filter(change_in(record.owner, key)?)
         .one(txn)
         .await
         .store()?
@@ -864,12 +901,9 @@ async fn apply_in(
     // A new item at another account's settings id is left out, as a client's write of it is refused.
     // The outcome moves the peer's cursor on, so what comes after it still arrives.
     if head.is_none()
-        && super::items::reserved_for_another(
-            txn,
-            BTreeMap::from([(record.item.0, record.owner)]),
-        )
-        .await?
-        .is_some()
+        && super::items::reserved_for_another(txn, BTreeMap::from([(record.item.0, record.owner)]))
+            .await?
+            .is_some()
     {
         tracing::warn!(item = %record.item.0, "a federated record names another account's settings id; left out");
         return Ok(ApplyOutcome::Refused);
@@ -914,6 +948,12 @@ async fn apply_in(
         // A version replaces the head only at a higher revision (docs/federation.md, "Rollback").
         return Ok(ApplyOutcome::Refused);
     }
+    if merge.head == key && moves_out_of_reach(txn, record).await? {
+        if let Owner::Space(space) = record.owner {
+            note_once(txn, "federation.servers_left_apart", space.0.to_string()).await?;
+        }
+        return Ok(ApplyOutcome::Refused);
+    }
     // One under replaced keys that is not kept still joins the log, so it is not taken again.
     let unkept = merge.unkept.contains(&key);
     if !merge.kept && !unkept {
@@ -943,6 +983,8 @@ async fn apply_in(
     if matches!(record.owner, Owner::User(_)) && !is_home(txn, server, record.owner).await? {
         new_siblings.extend(lost.iter().cloned());
     }
+    siblings::bound(&mut new_siblings);
+    let kept_keys = keys_of(&new_siblings);
 
     let head_row = items::active(&new_head)?;
     if head.is_some() {
@@ -958,12 +1000,20 @@ async fn apply_in(
     } else {
         items::Entity::insert(head_row).exec(txn).await.store()?;
     }
-    item_siblings::Entity::delete_many()
-        .filter(item_siblings::Column::ItemId.eq(record.item.0))
-        .exec(txn)
-        .await
-        .store()?;
+    // A version is never rewritten: only the rows that go and those that are new are touched.
+    for gone in sibling_keys.difference(&kept_keys) {
+        item_siblings::Entity::delete_many()
+            .filter(item_siblings::Column::ItemId.eq(record.item.0))
+            .filter(item_siblings::Column::Origin.eq(gone.origin.0))
+            .filter(item_siblings::Column::Seq.eq(to_i64(gone.seq, "sequence number")?))
+            .exec(txn)
+            .await
+            .store()?;
+    }
     for sibling in &new_siblings {
+        if sibling_keys.contains(&ChangeKey::of(&sibling.change)) {
+            continue;
+        }
         item_siblings::Entity::insert(item_siblings::active(sibling)?)
             .exec(txn)
             .await
@@ -973,18 +1023,13 @@ async fn apply_in(
         .exec(txn)
         .await
         .store()?;
+    let seq = to_i64(key.seq, "sequence number")?;
     // A peer's writes are logged like this server's own, and pruned like them.
-    super::items::prune_log(txn, record.item.0, (key.origin.0, seq)).await?;
-    change_meta::Entity::insert(change_meta::ActiveModel {
-        origin: Set(key.origin.0),
-        seq: Set(seq),
-        lineage: Set(pack_keys(&record.lineage)),
-        signature: Set(Some(signature.to_vec())),
-    })
-    .exec(txn)
-    .await
-    .store()?;
+    super::items::prune_log(txn, record.owner, record.item.0, (key.origin.0, seq)).await?;
     remember_content(txn, &incoming, record.collection).await?;
+
+    let meta = new_meta(record.owner, key, &record.lineage, Some(signature.to_vec()))?;
+    change_meta::Entity::insert(meta).exec(txn).await.store()?;
 
     // A later write here must carry an HLC time after the one just received.
     let meta = server_meta::Entity::find_by_id(server_meta::ROW_ID)
@@ -1037,11 +1082,74 @@ async fn apply_in(
     }
     Ok(if merge.head == key {
         ApplyOutcome::Applied
-    } else if unkept {
+    } else if unkept || !kept_keys.contains(&key) {
         ApplyOutcome::Duplicate
     } else {
         ApplyOutcome::Sibling
     })
+}
+
+/// Whether `record`, as the item's newest version, would take an item of a space out of a
+/// collection its writer may not edit. A write made on a server asks that (`authorize_space_write`).
+/// A change the vault's home accepted has been asked there. One from any other server is asked
+/// here: its server may not have asked.
+async fn moves_out_of_reach(
+    txn: &DatabaseTransaction,
+    record: &ChangeRecord,
+) -> Result<bool, StoreError> {
+    let (Owner::Space(space), Some(write)) = (record.owner, &record.write) else {
+        return Ok(false);
+    };
+    let Some(link) = item_collections::Entity::find_by_id(record.item.0)
+        .one(txn)
+        .await
+        .store()?
+    else {
+        return Ok(false);
+    };
+    let held = CollectionId(link.collection_id);
+    if link.space_id != space.0 || record.collection == Some(held) {
+        return Ok(false);
+    }
+    let from_home = vault_federation::Entity::find_by_id(owner_parts(record.owner))
+        .one(txn)
+        .await
+        .store()?
+        .is_some_and(|row| row.home == record.change.origin.0);
+    if from_home {
+        return Ok(false);
+    }
+    let Some(state) = super::spaces::load_in(txn, space).await? else {
+        return Ok(false);
+    };
+    // A collection that is gone holds nothing back.
+    if state.collection(held).is_none() {
+        return Ok(false);
+    }
+    let made_secs = record.change.hlc.millis() / 1000;
+    Ok(!state
+        .members
+        .iter()
+        .find(|m| m.user == write.writer)
+        .is_some_and(|member| may_edit(&state, member, held, made_secs)))
+}
+
+/// Tells the admin, once for a vault, that a record of it names an item id that another vault here
+/// holds: ids are one namespace, and whichever arrived first keeps it.
+async fn note_item_id_taken<C: ConnectionTrait>(
+    db: &C,
+    record: &ChangeRecord,
+) -> Result<(), StoreError> {
+    let elsewhere = items::Entity::find_by_id(record.item.0)
+        .one(db)
+        .await
+        .store()?
+        .is_some_and(|row| (row.owner_type, row.owner_id) != owner_parts(record.owner));
+    if !elsewhere {
+        return Ok(());
+    }
+    let (_, vault) = owner_parts(record.owner);
+    note_once(db, "federation.item_id_taken", vault.to_string()).await
 }
 
 /// Whether this server is the home of the vault of `owner`.
@@ -1107,8 +1215,7 @@ async fn resolve_in(
             change_meta::Column::Lineage,
             Expr::value(pack_keys(&combined)),
         )
-        .filter(change_meta::Column::Origin.eq(head_key.origin.0))
-        .filter(change_meta::Column::Seq.eq(to_i64(head_key.seq, "sequence number")?))
+        .filter(meta_in(owner, head_key)?)
         .exec(txn)
         .await
         .store()?;
@@ -1274,12 +1381,13 @@ impl ReplicaStore for SqlStore {
 
     async fn store_signature(
         &self,
+        owner: Owner,
         key: ChangeKey,
         lineage: &[ChangeKey],
         signature: &[u8],
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
-        let result = store_signature_in(&txn, key, lineage, signature).await;
+        let result = store_signature_in(&txn, owner, key, lineage, signature).await;
         finish(txn, result).await
     }
 
@@ -1291,26 +1399,37 @@ impl ReplicaStore for SqlStore {
     ) -> Result<ApplyOutcome, StoreError> {
         let txn = self.writer().begin().await.store()?;
         let result = apply_in(&txn, self.origin(), record, signature, rank).await;
-        finish(txn, result).await
+        let result = finish(txn, result).await;
+        if matches!(result, Err(StoreError::Duplicate)) {
+            // The item is left out for good while its id is taken: the admin is told.
+            if let Err(error) = note_item_id_taken(self.writer(), record).await {
+                tracing::warn!(%error, "a taken item id was not noted");
+            }
+        }
+        result
     }
 
-    async fn holds_change(&self, key: ChangeKey) -> Result<bool, StoreError> {
-        Ok(
-            changes::Entity::find_by_id((key.origin.0, to_i64(key.seq, "sequence number")?))
-                .one(self.reader())
-                .await
-                .store()?
-                .is_some(),
-        )
+    async fn holds_change(&self, owner: Owner, key: ChangeKey) -> Result<bool, StoreError> {
+        Ok(changes::Entity::find()
+            .filter(change_in(owner, key)?)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some())
     }
 
     async fn newest_change_of(
         &self,
+        owner: Owner,
         origin: ServerId,
     ) -> Result<Option<(u64, kemlock_domain::Hlc)>, StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
         changes::Entity::find()
+            .filter(changes::Column::OwnerType.eq(owner_type))
+            .filter(changes::Column::OwnerId.eq(owner_id))
             .filter(changes::Column::Origin.eq(origin.0))
             .order_by_desc(changes::Column::Seq)
+            .order_by_desc(changes::Column::Hlc)
             .one(self.reader())
             .await
             .store()?

@@ -1335,7 +1335,7 @@ impl<S: FedStore> Replica<S> {
                 }
                 let signed = record.sign(&self.identity().signing)?;
                 self.store
-                    .store_signature(record.key(), &record.lineage, &signed.signature)
+                    .store_signature(record.owner, record.key(), &record.lineage, &signed.signature)
                     .await?;
                 signed.signature
             }
@@ -1392,7 +1392,10 @@ impl<S: FedStore> Replica<S> {
             // The record's date is its signer's word, so, as for an account's replaced keys, it
             // is also held against the origin's other changes: a later number can't be dated
             // before an earlier one.
-            if let Some((seq, hlc)) = self.store.newest_change_of(record.change.origin).await?
+            if let Some((seq, hlc)) = self
+                .store
+                .newest_change_of(record.owner, record.change.origin)
+                .await?
                 && record.change.seq > seq
                 && record
                     .change
@@ -1514,7 +1517,7 @@ impl<S: FedStore> Replica<S> {
             // A change is applied once: one already held costs nothing, so a peer that sends the
             // same records again (a comparison fetches whatever differs) can't use up the quota of
             // the origin it relays, which would keep that origin's new changes out.
-            if self.store.holds_change(record.key()).await? {
+            if self.store.holds_change(record.owner, record.key()).await? {
                 counts.duplicates += 1;
                 continue;
             }
@@ -1536,6 +1539,20 @@ impl<S: FedStore> Replica<S> {
             // The writing account's signature: the origin's signature says which server accepted
             // the write, this says who made it.
             match writes::judge(&self.store, &record).await? {
+                writes::Verdict::Accept => {}
+                writes::Verdict::Refuse(why) => {
+                    tracing::warn!(%origin, why, "a change was refused");
+                    counts.refused += 1;
+                    continue;
+                }
+                writes::Verdict::Defer(why) => {
+                    tracing::warn!(%origin, why, "a change was left out for now");
+                    counts.refused += 1;
+                    counts.retry += 1;
+                    continue;
+                }
+            }
+            match writes::after_removal(&self.store, &record, from, settings.home, me).await? {
                 writes::Verdict::Accept => {}
                 writes::Verdict::Refuse(why) => {
                     tracing::warn!(%origin, why, "a change was refused");

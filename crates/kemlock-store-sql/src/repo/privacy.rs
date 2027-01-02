@@ -8,8 +8,8 @@
 use super::federation::holds_uncovered;
 use super::federation_forget::{keep_copy, own_home, rehome_copy, shared_elsewhere};
 use super::items::lock_meta;
-use super::spaces::finish;
 use super::space_chain::CHAIN_MOVED;
+use super::spaces::finish;
 use crate::column_seal::Columns;
 use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
@@ -79,7 +79,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -489,33 +489,18 @@ pub(super) async fn delete_owner_data(
         .await
         .store()?;
 
-    // The lineage rows of the owner's changes are keyed by (origin, seq).
-    let log = changes::Entity::find()
-        .filter(changes::Column::OwnerType.eq(owner_type))
-        .filter(changes::Column::OwnerId.eq(owner_id))
-        .all(txn)
+    change_meta::Entity::delete_many()
+        .filter(change_meta::Column::OwnerType.eq(owner_type))
+        .filter(change_meta::Column::OwnerId.eq(owner_id))
+        .exec(txn)
         .await
         .store()?;
-    let mut by_origin: HashMap<Uuid, Vec<i64>> = HashMap::new();
-    for change in &log {
-        by_origin.entry(change.origin).or_default().push(change.seq);
-    }
-    for (origin, seqs) in by_origin {
-        for chunk in seqs.chunks(CHUNK) {
-            change_meta::Entity::delete_many()
-                .filter(change_meta::Column::Origin.eq(origin))
-                .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
-                .exec(txn)
-                .await
-                .store()?;
-            change_contents::Entity::delete_many()
-                .filter(change_contents::Column::Origin.eq(origin))
-                .filter(change_contents::Column::Seq.is_in(chunk.to_vec()))
-                .exec(txn)
-                .await
-                .store()?;
-        }
-    }
+    change_contents::Entity::delete_many()
+        .filter(change_contents::Column::OwnerType.eq(owner_type))
+        .filter(change_contents::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
 
     let removed = items::Entity::delete_many()
         .filter(items::Column::OwnerType.eq(owner_type))
@@ -1775,7 +1760,7 @@ impl SpaceRemoval for SqlStore {
         as_owner: Option<UserId>,
     ) -> Result<DeletedSpace, StoreError> {
         let mut again = 0;
-        loop {
+        let deleted = loop {
             // The chain is read before the transaction: replaying it inside one would hold every
             // other write for as long.
             let chain = match as_owner {
@@ -1788,9 +1773,13 @@ impl SpaceRemoval for SqlStore {
                 .await;
             match finish(txn, outcome, "a failed space deletion").await {
                 Err(StoreError::Backend(why)) if why == CHAIN_MOVED && again < 3 => again += 1,
-                done => return done,
+                done => break done?,
             }
+        };
+        if let Err(error) = self.reapply_taken_space_records().await {
+            tracing::warn!(%error, "space records left out for a taken id could not be applied again");
         }
+        Ok(deleted)
     }
 }
 

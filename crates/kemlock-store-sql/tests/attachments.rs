@@ -14,9 +14,7 @@ use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::{ItemStore, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
 use kemlock_app::quota::{MAX_PENDING_UPLOADS, QuotaRefusal};
-use kemlock_domain::{
-    Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, Owner, ServerId,
-};
+use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, Owner, ServerId};
 use kemlock_federation::extra::BlobSync;
 use kemlock_store_sql::SqlStore;
 use time::Duration;
@@ -139,9 +137,10 @@ async fn a_listed_row_keeps_its_source_and_a_deleted_one_stays_deleted(store: &S
     let b = attachment(ItemId::random(), owner, AttachmentStatus::Ready);
     add(store, &b).await;
     store.drop_listed_attachment(b.id).await.expect("left");
-    assert_eq!(by_id(store, b.id).await, Some(b));
-    assert_eq!(store.attachment_source(b.id).await, Ok(None));
-    assert_eq!(store.attachment_origin_known(b.id).await, Ok(true));
+    let b_id = b.id;
+    assert_eq!(by_id(store, b_id).await, Some(b));
+    assert_eq!(store.attachment_source(b_id).await, Ok(None));
+    assert_eq!(store.attachment_origin_known(b_id).await, Ok(true));
 
     // A row copied before origins were kept may be dropped for a better listing.
     let c = attachment(ItemId::random(), owner, AttachmentStatus::Ready);

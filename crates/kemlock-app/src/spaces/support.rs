@@ -44,13 +44,15 @@ pub(crate) struct KeyChanges {
 }
 
 /// Loads a space a use case is about to change. A space with a chain changes only by records of
-/// its chain, so this refuses it (`409`, with the route to use).
+/// its chain, so this refuses it (`409`, with the route to use). A copied account that may not
+/// act in the space is told the space is not there.
 pub(crate) async fn load_open<R: SpaceRepo>(
     spaces: &R,
     id: SpaceId,
+    actor: UserId,
 ) -> Result<SpaceState, SpacesError> {
     super::chain::ensure_unchained(spaces, id).await?;
-    load_state(spaces, id).await
+    load_state_for(spaces, id, actor).await
 }
 
 pub(crate) async fn load_state<R: SpaceRepo>(
@@ -60,25 +62,37 @@ pub(crate) async fn load_state<R: SpaceRepo>(
     spaces.load(id).await?.ok_or(SpacesError::NotFound)
 }
 
-/// [`load_state`] for what `user` reads or writes as a member. A row that says confirmed on a
-/// chained space whose chain doesn't hold them so is `NotFound`: with no record behind it, it
-/// opens nothing. Invited and accepted rows are left to the caller, and the state is whole, so it
-/// can be a change's base.
+/// Loads a space for a signed-in person. A copy that may not act there reads as absent. A row
+/// that says confirmed on a chained space whose chain does not hold them so is `NotFound`.
+/// Invited and accepted rows are left to the caller, and the state is whole, so it can be a
+/// change's base.
+pub(crate) async fn load_state_for<R: SpaceRepo>(
+    spaces: &R,
+    id: SpaceId,
+    actor: UserId,
+) -> Result<SpaceState, SpacesError> {
+    let state = load_state(spaces, id).await?;
+    if !spaces.copy_acts_in(id, actor).await? {
+        return Err(SpacesError::NotFound);
+    }
+    if state.member(actor).is_some_and(|m| m.is_confirmed())
+        && spaces
+            .chain_confirmed_members(id)
+            .await?
+            .is_some_and(|by_chain| !by_chain.contains(&actor))
+    {
+        return Err(SpacesError::NotFound);
+    }
+    Ok(state)
+}
+
+/// [`load_state_for`] under the name the earlier member reads used.
 pub(crate) async fn load_as<R: SpaceRepo>(
     spaces: &R,
     id: SpaceId,
     user: UserId,
 ) -> Result<SpaceState, SpacesError> {
-    let state = load_state(spaces, id).await?;
-    if state.member(user).is_some_and(|m| m.is_confirmed())
-        && spaces
-            .chain_confirmed_members(id)
-            .await?
-            .is_some_and(|by_chain| !by_chain.contains(&user))
-    {
-        return Err(SpacesError::NotFound);
-    }
-    Ok(state)
+    load_state_for(spaces, id, user).await
 }
 
 /// Records an event; a failure to record is logged, never returned, as in the item use cases.
