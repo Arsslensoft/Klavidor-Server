@@ -10,6 +10,8 @@ merged changes by their commit titles. This file keeps the summary that people r
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
 ### Upgrading
 
 **Single sign-on now asks the person to sign in at the provider.** A locked web vault opens with it
@@ -19,7 +21,11 @@ provider that never says when the person signed in leaves a locked vault to a pa
 device or the Recovery Kit, unless `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true`. See "Single sign-on"
 in [the self-hosting guide](docs/self-hosting.md#single-sign-on-and-linking-by-email-kemlock_sso_).
 
-## [0.8.0] - 2026-12-31
+**The single sign-on callback names the device and waits until the person continues** before it
+releases the one-time code.
+
+**An emergency contact is given a root-key box the grantor signed.** A box without that signature
+is refused. Confirming a contact in the web vault asks for a fresh proof.
 
 ### Added
 
@@ -45,6 +51,16 @@ in [the self-hosting guide](docs/self-hosting.md#single-sign-on-and-linking-by-e
 - `NOTICE` names zxcvbn, the 2FA Directory and Have I Been Pwned, with their licences.
 - The Proxmox script shows the name Klavidor Server, and a new container is called `klavidor-server`.
   Containers already installed keep their name and update as before.
+
+### Security
+
+- The server that accepts an upload signs the attachment and signs deletions. A peer that lists
+  that capability takes a file only with that signature.
+- A writer's statement can also name the versions it replaces. The first statement stays valid.
+- A member record names the server the account is on, once every server of the space can read it.
+- Writes, uploads, pairing, federation pulls and admin step-up are held to limits, so one account
+  or one peer cannot fill the server or lock everyone else out.
+- A new account is refused an id that a space, a federated vault or an erasure already names.
 
 ### Fixed
 
