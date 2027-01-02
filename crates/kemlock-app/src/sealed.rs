@@ -637,14 +637,15 @@ impl Challenge {
         // that ends after the flag (sealed before the origin was kept) has no origin.
         // Version 4 is version 3 with the approving session at the end.
         // Version 5 carries deferred post-2FA SSO email and group assignments inside `SsoOrigin`.
-        // Version 6 is version 5 with the provider's `auth_time` after them.
+        // Version 8 is version 5 with the provider's `auth_time` after them. Version 6 is the
+        // features wrapper and version 7 the move wrapper, so the bare challenge does not use them.
         let has_deferred_sso = self
             .sso
             .as_ref()
             .is_some_and(|s| s.email.is_some() || s.groups.is_some());
         let auth_time = self.sso.as_ref().and_then(|s| s.auth_time);
         let version = if auth_time.is_some() {
-            6
+            8
         } else if has_deferred_sso {
             5
         } else if self.approval.is_some() {
@@ -709,7 +710,7 @@ impl Challenge {
     fn decode_bare(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1..=6) {
+        if !matches!(version, 1..=5 | 8) {
             return None;
         }
         let expires_at = i64::try_from(r.u64()?).ok()?;
@@ -776,7 +777,7 @@ impl Challenge {
             } else {
                 (None, None)
             };
-            let auth_time = if version >= 6 {
+            let auth_time = if version >= 8 {
                 Some(i64::try_from(r.u64()?).ok()?)
             } else {
                 None
@@ -1114,13 +1115,14 @@ mod tests {
         assert_eq!(encoded[0], 5);
         assert_eq!(Challenge::decode(&encoded), Some(deferred));
 
-        // Version 6 keeps when the person signed in at the provider.
+        // Version 8 keeps when the person signed in at the provider. Version 6 is the features
+        // wrapper, so the bare challenge does not use it.
         let mut timed = Challenge::decode(&encoded).expect("reads");
         if let Some(sso) = &mut timed.sso {
             sso.auth_time = Some(1_800_000_000);
         }
         let bytes = timed.encode();
-        assert_eq!(bytes[0], 6);
+        assert_eq!(bytes[0], 8);
         assert_eq!(Challenge::decode(&bytes), Some(timed));
         assert_eq!(Challenge::decode(&bytes[..bytes.len() - 1]), None);
     }
