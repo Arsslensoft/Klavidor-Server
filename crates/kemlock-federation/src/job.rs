@@ -1608,7 +1608,27 @@ where
                 tracing::debug!(error = %e, "a peer session did not close cleanly");
             }
             match fetched {
-                Ok((true, _)) => return Ok(()),
+                Ok((true, _)) => {
+                    let attachment = replica
+                        .store()
+                        .attachment_of_blob(blob)
+                        .await
+                        .map_err(|e| backend(&e))?;
+                    if let Some(row) = attachment
+                        && !replica
+                            .fetched_file_matches(row.id, blob, file_size)
+                            .await
+                            .map_err(|e| backend(&e))?
+                    {
+                        if let Some(files) = &replica.files {
+                            let _ = files.delete(blob).await;
+                        }
+                        replica.refund_opened(server, file_owner, file_size);
+                        tracing::info!(peer = %server, "a peer's file did not match its signed digest");
+                        continue;
+                    }
+                    return Ok(());
+                }
                 Ok((false, got)) => {
                     replica.refund_opened(server, file_owner, file_size.saturating_sub(got));
                     tracing::info!(peer = %server, "a peer's file did not arrive in time");

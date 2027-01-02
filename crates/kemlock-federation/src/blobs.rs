@@ -351,6 +351,327 @@ impl<S: FedStore> Replica<S> {
         })
     }
 
+    /// Serves signed file records of `vault`: uploads this server accepted or copied with a
+    /// signature, and deletions it signed.
+    pub(crate) async fn serve_signed_blobs(
+        &self,
+        vault: Owner,
+        after: [u8; 16],
+        limit: u32,
+    ) -> Result<Response> {
+        let page = limit.min(MAX_BLOB_ENTRIES as u32);
+        let from = AttachmentId(uuid::Uuid::from_bytes(after));
+        let mut stored = self
+            .store
+            .signed_files_after(vault, from, page.saturating_add(1))
+            .await?;
+        let more = stored.len() > page as usize;
+        stored.truncate(page as usize);
+        // A file this server accepted and has not signed yet is signed now, from its bytes.
+        let rows = self.store.attachments_after(vault, from, page).await?;
+        for row in rows {
+            if stored.iter().any(|s| s.attachment == row.id) {
+                continue;
+            }
+            let local = self.store.attachment_origin_known(row.id).await?
+                && self.store.attachment_source(row.id).await?.is_none();
+            if !local {
+                continue;
+            }
+            if let Some(signed) = self.sign_local_file(vault, &row).await? {
+                self.store.put_signed_file(vault, &signed).await?;
+                stored.push(signed);
+            }
+        }
+        // A deletion of a file this server signed is signed now, from the upload record.
+        let pending: Vec<_> = stored.iter().filter(|s| !s.deleted).cloned().collect();
+        for held in pending {
+            if !self.store.attachment_deleted(held.attachment).await? {
+                continue;
+            }
+            if let Some(signed) = self.sign_local_deletion(vault, &held).await? {
+                self.store.put_signed_file(vault, &signed).await?;
+                if let Some(slot) = stored.iter_mut().find(|s| s.attachment == held.attachment) {
+                    *slot = signed;
+                }
+            }
+        }
+        stored.sort_by_key(|s| s.attachment);
+        let more = more || stored.len() > page as usize;
+        stored.truncate(page as usize);
+        Ok(Response::SignedBlobs {
+            vault,
+            records: stored.into_iter().map(|s| s.envelope).collect(),
+            more,
+        })
+    }
+
+    /// Hashes a ready file this server holds and signs it with this server's identity key.
+    async fn sign_local_file(
+        &self,
+        vault: Owner,
+        row: &Attachment,
+    ) -> Result<Option<crate::filesign::StoredFileSign>> {
+        let Some(files) = self.files.as_ref() else {
+            return Ok(None);
+        };
+        if !row.is_ready() || !files.has(row.blob).await.map_err(|e| blob_error(&e))? {
+            return Ok(None);
+        }
+        let digest = self.digest_of(row.blob, row.size).await?;
+        let record = crate::filesign::FileRecord {
+            vault,
+            attachment: row.id,
+            item: row.item,
+            blob: row.blob,
+            size: row.size,
+            digest,
+            signer: self.server_id(),
+            issued_at: crate::session::unix_now(),
+            kind: crate::filesign::KIND_UPLOAD,
+        };
+        let envelope = record.sign(&self.identity().signing)?.encode();
+        Ok(Some(crate::filesign::StoredFileSign {
+            attachment: row.id,
+            digest,
+            signer: self.server_id(),
+            envelope,
+            deleted: false,
+        }))
+    }
+
+    /// Signs a deletion of a file this server already signed as an upload.
+    async fn sign_local_deletion(
+        &self,
+        vault: Owner,
+        held: &crate::filesign::StoredFileSign,
+    ) -> Result<Option<crate::filesign::StoredFileSign>> {
+        let signed = crate::signed::Signed::decode(&held.envelope)?;
+        let upload = crate::filesign::FileRecord::from_body(&signed.body)?;
+        if upload.kind != crate::filesign::KIND_UPLOAD || upload.vault != vault {
+            return Ok(None);
+        }
+        let record = crate::filesign::FileRecord {
+            kind: crate::filesign::KIND_DELETION,
+            signer: self.server_id(),
+            issued_at: crate::session::unix_now(),
+            ..upload
+        };
+        let envelope = record.sign(&self.identity().signing)?.encode();
+        Ok(Some(crate::filesign::StoredFileSign {
+            attachment: held.attachment,
+            digest: held.digest,
+            signer: self.server_id(),
+            envelope,
+            deleted: true,
+        }))
+    }
+
+    async fn digest_of(&self, blob: BlobId, size: u64) -> Result<[u8; 32]> {
+        let files = self
+            .files
+            .as_ref()
+            .ok_or(FedError::Refused("this server doesn't serve files"))?;
+        let mut data = Vec::new();
+        let mut offset = 0u64;
+        while offset < size {
+            let (_, chunk) = files
+                .read_chunk(blob, offset, MAX_CHUNK)
+                .await
+                .map_err(|e| blob_error(&e))?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
+            data.extend_from_slice(&chunk);
+        }
+        if data.len() as u64 != size {
+            return Err(FedError::Invalid(
+                "a stored file is not the size of its row",
+            ));
+        }
+        Ok(kemlock_crypto::hash::sha256(&data))
+    }
+
+    /// Checks a signed file record from `peer` for `entry`. `None` when the peer does not
+    /// advertise signed files, so an older listing is still taken.
+    async fn signed_listing(
+        &self,
+        peer: ServerId,
+        vault: Owner,
+        entry: &crate::message::BlobEntry,
+        records: &[(crate::filesign::FileRecord, Vec<u8>)],
+    ) -> Result<Option<crate::filesign::StoredFileSign>> {
+        let Some(held) = self.store.get_peer(peer).await? else {
+            return Ok(None);
+        };
+        if !held.advertises(crate::filesign::SIGNED_FILES_CAPABILITY) {
+            return Ok(None);
+        }
+        let Some((record, envelope)) = records
+            .iter()
+            .find(|(record, _)| record.attachment == entry.attachment)
+        else {
+            return Err(FedError::Invalid("a listed file has no signed record"));
+        };
+        if record.vault != vault
+            || record.item != entry.item
+            || record.blob != entry.blob
+            || record.size != entry.size
+            || record.kind != crate::filesign::KIND_UPLOAD
+        {
+            return Err(FedError::Invalid(
+                "a signed file record does not match the listing",
+            ));
+        }
+        let key_bytes = self
+            .known_key(vault, record.signer)
+            .await?
+            .ok_or(FedError::Invalid(
+                "a signed file record names a server whose key is not held",
+            ))?;
+        let key = kemlock_crypto::sig::SigPublicKey::from_any_bytes(&key_bytes)
+            .map_err(|_| FedError::Invalid("a stored identity key is not valid"))?;
+        let signed = crate::signed::Signed::decode(envelope)?;
+        record.verify(&signed, &key)?;
+        Ok(Some(crate::filesign::StoredFileSign {
+            attachment: record.attachment,
+            digest: record.digest,
+            signer: record.signer,
+            envelope: envelope.clone(),
+            deleted: false,
+        }))
+    }
+
+    /// Signed file records of `vault` from `peer` after `after`. Empty when the peer does not
+    /// advertise signed files, so an older listing is still taken.
+    async fn signed_page<C: Channel>(
+        &self,
+        channel: &mut C,
+        peer: ServerId,
+        vault: Owner,
+        after: [u8; 16],
+    ) -> Result<Vec<(crate::filesign::FileRecord, Vec<u8>)>> {
+        let Some(held) = self.store.get_peer(peer).await? else {
+            return Ok(Vec::new());
+        };
+        if !held.advertises(crate::filesign::SIGNED_FILES_CAPABILITY) {
+            return Ok(Vec::new());
+        }
+        let response = channel
+            .call(&Request::SignedBlobs {
+                vault,
+                after,
+                limit: MAX_BLOB_ENTRIES as u32,
+            })
+            .await?;
+        let records = match response {
+            Response::SignedBlobs {
+                vault: v, records, ..
+            } if v == vault => records,
+            Response::Error { detail, .. } => return Err(FedError::Remote(detail)),
+            _ => {
+                return Err(FedError::Malformed(
+                    "an unexpected response to a signed file list",
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(records.len());
+        for envelope in records {
+            let signed = crate::signed::Signed::decode(&envelope)?;
+            let record = crate::filesign::FileRecord::from_body(&signed.body)?;
+            out.push((record, envelope));
+        }
+        Ok(out)
+    }
+
+    /// Takes a signed deletion from `peer`: the row goes, the bytes go when no other row holds
+    /// them, and the id is kept as deleted so a later listing does not bring it back.
+    async fn take_signed_deletion(
+        &self,
+        peer: ServerId,
+        vault: Owner,
+        record: &crate::filesign::FileRecord,
+        envelope: &[u8],
+    ) -> Result<bool> {
+        if record.vault != vault || record.kind != crate::filesign::KIND_DELETION {
+            return Ok(false);
+        }
+        let key_bytes = self
+            .known_key(vault, record.signer)
+            .await?
+            .ok_or(FedError::Invalid(
+                "a signed file record names a server whose key is not held",
+            ))?;
+        let key = kemlock_crypto::sig::SigPublicKey::from_any_bytes(&key_bytes)
+            .map_err(|_| FedError::Invalid("a stored identity key is not valid"))?;
+        let signed = crate::signed::Signed::decode(envelope)?;
+        record.verify(&signed, &key)?;
+        let home = self.vault_home(vault).await?;
+        let held_sign = self.store.signed_file(record.attachment).await?;
+        let origin = held_sign.as_ref().map(|s| s.signer);
+        let allowed =
+            record.signer == peer && (home == Some(record.signer) || origin == Some(record.signer));
+        if !allowed {
+            return Ok(false);
+        }
+        if let Some(row) = self.store.attachment(record.attachment).await?
+            && row.owner == vault
+        {
+            self.store.take_deleted_attachment(row.id).await?;
+            if !self.blob_in_use(row.blob).await?
+                && let Some(files) = &self.files
+            {
+                files.delete(row.blob).await.map_err(|e| blob_error(&e))?;
+            }
+        } else {
+            self.store
+                .take_deleted_attachment(record.attachment)
+                .await?;
+        }
+        self.store
+            .put_signed_file(
+                vault,
+                &crate::filesign::StoredFileSign {
+                    attachment: record.attachment,
+                    digest: record.digest,
+                    signer: record.signer,
+                    envelope: envelope.to_vec(),
+                    deleted: true,
+                },
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Whether the file just stored as `blob` matches the digest kept for `attachment`. True when
+    /// no digest is held, so an older file is still served.
+    pub(crate) async fn fetched_file_matches(
+        &self,
+        attachment: AttachmentId,
+        blob: BlobId,
+        size: u64,
+    ) -> Result<bool> {
+        let Some(held) = self.store.signed_file(attachment).await? else {
+            return Ok(true);
+        };
+        if held.deleted {
+            return Ok(false);
+        }
+        Ok(self.digest_of(blob, size).await? == held.digest)
+    }
+
+    async fn digest_matches_listing(
+        &self,
+        entry: &crate::message::BlobEntry,
+        sign: Option<&crate::filesign::StoredFileSign>,
+    ) -> Result<bool> {
+        let Some(sign) = sign else {
+            return Ok(true);
+        };
+        Ok(self.digest_of(entry.blob, entry.size).await? == sign.digest)
+    }
+
     /// Serves a chunk of one file of `vault`.
     ///
     /// The store has no ranged read, so a chunk at `offset` makes it read `offset` plus the chunk
@@ -942,6 +1263,16 @@ impl<S: FedStore> Replica<S> {
                 Response::Error { detail, .. } => return Err(FedError::Remote(detail)),
                 _ => return Err(FedError::Malformed("an unexpected response to a file list")),
             };
+            let signed = self.signed_page(channel, peer, vault, after).await?;
+            for (record, envelope) in &signed {
+                if record.kind == crate::filesign::KIND_DELETION
+                    && let Err(error) = self
+                        .take_signed_deletion(peer, vault, record, envelope)
+                        .await
+                {
+                    tracing::info!(%peer, attachment = ?record.attachment, error = %error, "a signed file deletion was left out");
+                }
+            }
             let Some(last) = entries.last() else {
                 // The end: the next visit lists from the beginning again.
                 self.store.set_blob_cursor(peer, vault, [0; 16]).await?;
@@ -959,6 +1290,14 @@ impl<S: FedStore> Replica<S> {
                     tracing::info!(%peer, attachment = ?entry.attachment, "an empty attachment of a peer was left out");
                     continue;
                 }
+                let kept_sign = match self.signed_listing(peer, vault, entry, &signed).await {
+                    Ok(sign) => sign,
+                    Err(error) => {
+                        tracing::info!(%peer, attachment = ?entry.attachment, error = %error, "an unsigned or mismatched file listing was left out");
+                        report.skipped += 1;
+                        continue;
+                    }
+                };
                 let home = self.vault_home(vault).await?;
                 let peer_is_home = home == Some(peer);
                 let mut held = self.store.attachment(entry.attachment).await?;
@@ -994,13 +1333,7 @@ impl<S: FedStore> Replica<S> {
                     {
                         match self
                             .held_matches_listing(
-                                channel,
-                                peer,
-                                vault,
-                                row,
-                                entry.blob,
-                                entry.size,
-                                until,
+                                channel, peer, vault, row, entry.blob, entry.size, until,
                             )
                             .await?
                         {
@@ -1150,12 +1483,25 @@ impl<S: FedStore> Replica<S> {
                     None => true,
                 };
                 if present {
+                    if kept_sign.is_some()
+                        && self.files.is_some()
+                        && !self
+                            .digest_matches_listing(entry, kept_sign.as_ref())
+                            .await?
+                    {
+                        tracing::info!(%peer, attachment = ?entry.attachment, "a stored file did not match its signed digest: left out");
+                        report.skipped += 1;
+                        continue;
+                    }
                     if let Some(row) = &new_row {
                         if self
                             .replace_listed(row, peer, &give_way, &mut report, &mut usage)
                             .await?
                         {
                             usage = None;
+                            if let Some(sign) = &kept_sign {
+                                self.store.put_signed_file(vault, sign).await?;
+                            }
                         }
                     } else if resume
                         && (self
@@ -1163,10 +1509,7 @@ impl<S: FedStore> Replica<S> {
                             .attachment_source(entry.attachment)
                             .await?
                             .is_some()
-                            || !self
-                                .store
-                                .attachment_origin_known(entry.attachment)
-                                .await?)
+                            || !self.store.attachment_origin_known(entry.attachment).await?)
                     {
                         // The bytes here came from a peer, or their source is unknown, and this
                         // one is about to be asked to delete its own: having a file is not
@@ -1186,6 +1529,9 @@ impl<S: FedStore> Replica<S> {
                             }
                         }
                     }
+                    if let Some(sign) = &kept_sign {
+                        self.store.put_signed_file(vault, sign).await?;
+                    }
                     continue;
                 }
                 // The file is taken because a peer lists it: held to this server's own limit on
@@ -1197,6 +1543,9 @@ impl<S: FedStore> Replica<S> {
                             .await?
                     {
                         usage = None;
+                        if let Some(sign) = &kept_sign {
+                            self.store.put_signed_file(vault, sign).await?;
+                        }
                     }
                     if resume {
                         report.too_large += 1;
@@ -1251,17 +1600,34 @@ impl<S: FedStore> Replica<S> {
                 match fetched {
                     Ok((true, _)) => {
                         report.fetched += 1;
+                        if kept_sign.is_some()
+                            && !self
+                                .digest_matches_listing(entry, kept_sign.as_ref())
+                                .await?
+                        {
+                            tracing::info!(%peer, attachment = ?entry.attachment, "a fetched file did not match its signed digest: left out");
+                            if let Some(files) = &self.files {
+                                files.delete(entry.blob).await.map_err(|e| blob_error(&e))?;
+                            }
+                            report.skipped += 1;
+                            continue;
+                        }
                         if let Some(row) = &new_row {
                             if self
                                 .replace_listed(row, peer, &give_way, &mut report, &mut usage)
                                 .await?
                             {
                                 usage = None;
+                                if let Some(sign) = &kept_sign {
+                                    self.store.put_signed_file(vault, sign).await?;
+                                }
                             } else if !self.blob_in_use(row.blob).await?
                                 && let Some(files) = &self.files
                             {
                                 files.delete(row.blob).await.map_err(|e| blob_error(&e))?;
                             }
+                        } else if let Some(sign) = &kept_sign {
+                            self.store.put_signed_file(vault, sign).await?;
                         }
                     }
                     Ok((false, _)) => {
@@ -2406,5 +2772,215 @@ mod tests {
         ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// A channel that answers a file list, its signed records, and then chunks.
+    struct SignedChannel {
+        blobs: Response,
+        signed: Response,
+        chunks: Vec<Response>,
+    }
+
+    impl Channel for SignedChannel {
+        async fn call(&mut self, request: &Request) -> Result<Response> {
+            match request {
+                Request::Blobs { .. } => Ok(self.blobs.clone()),
+                Request::SignedBlobs { .. } => Ok(self.signed.clone()),
+                Request::Blob { .. } => Ok(self.chunks.remove(0)),
+                _ => Err(FedError::Malformed("an unexpected request")),
+            }
+        }
+    }
+
+    fn signed_upload(
+        home: &crate::identity::LocalIdentity,
+        vault: Owner,
+        entry: &crate::message::BlobEntry,
+        digest: [u8; 32],
+    ) -> Vec<u8> {
+        let record = crate::filesign::FileRecord {
+            vault,
+            attachment: entry.attachment,
+            item: entry.item,
+            blob: entry.blob,
+            size: entry.size,
+            digest,
+            signer: home.server,
+            issued_at: 1_800_000_000,
+            kind: crate::filesign::KIND_UPLOAD,
+        };
+        record.sign(&home.signing).expect("sign").encode()
+    }
+
+    #[tokio::test]
+    async fn a_signed_listing_is_taken_only_when_the_signature_and_the_digest_match() {
+        use crate::extra::BlobSync as _;
+        use crate::filesign::SIGNED_FILES_CAPABILITY;
+        use crate::memory::MemoryStore;
+        use crate::suite::Suite;
+        use crate::testing::{draft, identity_advertising};
+        use kemlock_domain::{ItemId, UserId};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct Held(Mutex<HashMap<BlobId, Vec<u8>>>);
+        impl BlobFiles for Held {
+            fn read_chunk(
+                &self,
+                blob: BlobId,
+                offset: u64,
+                len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async move {
+                    let files = self.0.lock().expect("files");
+                    let data = files.get(&blob).ok_or(BlobError::NotFound)?;
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    let chunk = data.get(start..).unwrap_or(&[]);
+                    let take = chunk.len().min(len as usize);
+                    Ok((data.len() as u64, chunk[..take].to_vec()))
+                })
+            }
+            fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async move { Ok(self.0.lock().expect("files").contains_key(&blob)) })
+            }
+            fn store(
+                &self,
+                blob: BlobId,
+                data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0.lock().expect("files").insert(blob, data);
+                    Ok(())
+                })
+            }
+            fn delete(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0.lock().expect("files").remove(&blob);
+                    Ok(())
+                })
+            }
+        }
+
+        const NOW: u64 = 1_800_000_000;
+        let extras = [SIGNED_FILES_CAPABILITY];
+        let home = identity_advertising(1, NOW, &Suite::IMPLEMENTED, &extras);
+        let mine = identity_advertising(2, NOW, &Suite::IMPLEMENTED, &extras);
+        let files = Arc::new(Held(Mutex::new(HashMap::new())));
+        let me = Replica::new(MemoryStore::new(mine.server), Arc::new(mine.clone()))
+            .with_blob_files(files.clone());
+        me.pin_peer(&home.descriptor, NOW).await.expect("pin");
+        let vault = Owner::User(UserId::random());
+        me.accept_vault(vault, home.server, vec![mine.server])
+            .await
+            .expect("accept");
+        let item = ItemId::random();
+        me.store
+            .put(draft(item, vault, None, 1, 1_000))
+            .expect("an item");
+        let listed = entry(item, 1, 5);
+        let bytes = vec![1, 2, 3, 4, 5];
+        let digest = kemlock_crypto::hash::sha256(&bytes);
+
+        // A listing with no signed record is left out.
+        let mut channel = SignedChannel {
+            blobs: listing(vault, vec![listed.clone()]),
+            signed: Response::SignedBlobs {
+                vault,
+                records: vec![],
+                more: false,
+            },
+            chunks: vec![],
+        };
+        let report = me
+            .sync_blobs(&mut channel, home.server, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (0, 1));
+        assert!(me.store.attachments().is_empty());
+
+        // The right signature and the wrong bytes are left out.
+        let mut channel = SignedChannel {
+            blobs: listing(vault, vec![listed.clone()]),
+            signed: Response::SignedBlobs {
+                vault,
+                records: vec![signed_upload(&home, vault, &listed, digest)],
+                more: false,
+            },
+            chunks: vec![Response::BlobChunk {
+                vault,
+                blob: listed.blob,
+                size: 5,
+                offset: 0,
+                data: vec![9, 9, 9, 9, 9],
+            }],
+        };
+        let report = me
+            .sync_blobs(&mut channel, home.server, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (0, 1));
+        assert!(me.store.attachments().is_empty());
+
+        // The signature and the digest match: the row and the record are kept.
+        let mut channel = SignedChannel {
+            blobs: listing(vault, vec![listed.clone()]),
+            signed: Response::SignedBlobs {
+                vault,
+                records: vec![signed_upload(&home, vault, &listed, digest)],
+                more: false,
+            },
+            chunks: vec![Response::BlobChunk {
+                vault,
+                blob: listed.blob,
+                size: 5,
+                offset: 0,
+                data: bytes,
+            }],
+        };
+        let report = me
+            .sync_blobs(&mut channel, home.server, vault)
+            .await
+            .expect("synced");
+        assert_eq!((report.rows, report.skipped), (1, 0));
+        assert_eq!(me.store.attachments()[0].id, listed.attachment);
+        assert!(
+            me.store
+                .signed_file(listed.attachment)
+                .await
+                .expect("record")
+                .is_some()
+        );
+
+        // A signed deletion from the home removes the file.
+        let deletion = crate::filesign::FileRecord {
+            vault,
+            attachment: listed.attachment,
+            item: listed.item,
+            blob: listed.blob,
+            size: listed.size,
+            digest,
+            signer: home.server,
+            issued_at: NOW,
+            kind: crate::filesign::KIND_DELETION,
+        };
+        let mut channel = SignedChannel {
+            blobs: listing(vault, vec![]),
+            signed: Response::SignedBlobs {
+                vault,
+                records: vec![deletion.sign(&home.signing).expect("sign").encode()],
+                more: false,
+            },
+            chunks: vec![],
+        };
+        me.sync_blobs(&mut channel, home.server, vault)
+            .await
+            .expect("synced");
+        assert!(me.store.attachments().is_empty());
+        assert!(
+            me.store
+                .attachment_deleted(listed.attachment)
+                .await
+                .expect("deleted")
+        );
     }
 }

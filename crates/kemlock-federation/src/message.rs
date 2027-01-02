@@ -121,6 +121,13 @@ pub enum Request {
     /// The responder's signed manifest of the vault, when it counts more than `have`, the
     /// requester's. Sent only to a peer that advertises it. See `manifests`.
     Manifest { vault: Owner, have: u64 },
+    /// Signed file records of `vault` after the attachment id `after`, for a peer that advertises
+    /// [`crate::filesign::SIGNED_FILES_CAPABILITY`].
+    SignedBlobs {
+        vault: Owner,
+        after: [u8; 16],
+        limit: u32,
+    },
 }
 
 /// Where an offer of a vault stands at the peer.
@@ -268,6 +275,12 @@ pub enum Response {
         latest: VersionVector,
         manifest: Option<ManifestRecord>,
     },
+    /// Signed file records, each a [`crate::signed::Signed`] envelope.
+    SignedBlobs {
+        vault: Owner,
+        records: Vec<Vec<u8>>,
+        more: bool,
+    },
 }
 
 fn vault(f: &Fields<'_>) -> Result<Owner> {
@@ -320,7 +333,8 @@ impl Request {
             | Request::OriginKeys { vault }
             | Request::Tags { vault, .. }
             | Request::Sends { vault, .. }
-            | Request::Manifest { vault, .. } => Some(*vault),
+            | Request::Manifest { vault, .. }
+            | Request::SignedBlobs { vault, .. } => Some(*vault),
             Request::Promote { .. } | Request::Forget { .. } | Request::Bye => None,
         }
     }
@@ -451,6 +465,16 @@ impl Request {
                 (0, Value::Uint(18)),
                 (1, Value::bytes(&vault.to_bytes())),
                 (2, Value::Uint(*have)),
+            ],
+            Request::SignedBlobs {
+                vault,
+                after,
+                limit,
+            } => vec![
+                (0, Value::Uint(19)),
+                (1, Value::bytes(&vault.to_bytes())),
+                (2, Value::bytes(after)),
+                (3, Value::Uint(u64::from(*limit))),
             ],
         };
         Value::map(entries).encode()
@@ -635,6 +659,19 @@ impl Request {
                     have: f.uint(2)?,
                 })
             }
+            19 => {
+                f.only(&[0, 1, 2, 3])?;
+                let limit = u32::try_from(f.uint(3)?)
+                    .map_err(|_| FedError::Malformed("a limit is too large"))?;
+                if limit == 0 || limit as usize > MAX_BLOB_ENTRIES {
+                    return Err(FedError::Malformed("a limit is out of range"));
+                }
+                Ok(Request::SignedBlobs {
+                    vault: vault(&f)?,
+                    after: f.fixed::<16>(2)?,
+                    limit,
+                })
+            }
             _ => Err(FedError::Malformed("unknown request type")),
         }
     }
@@ -799,6 +836,16 @@ impl Response {
                     (5, Value::bytes(signature)),
                 ]
             }
+            Response::SignedBlobs {
+                vault,
+                records,
+                more,
+            } => vec![
+                (0, Value::Uint(115)),
+                (1, Value::bytes(&vault.to_bytes())),
+                (2, blob_array(records)),
+                (3, Value::flag(*more)),
+            ],
         };
         Value::map(entries).encode()
     }
@@ -1012,6 +1059,22 @@ impl Response {
                     manifest,
                 })
             }
+            115 => {
+                f.only(&[0, 1, 2, 3])?;
+                let items = f.array(2)?;
+                if items.len() > MAX_BLOB_ENTRIES {
+                    return Err(FedError::Malformed("too many signed file records"));
+                }
+                let records = items
+                    .iter()
+                    .map(|v| v.as_bytes().map(|b| b.to_vec()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Response::SignedBlobs {
+                    vault: vault(&f)?,
+                    records,
+                    more: f.flag(3)?,
+                })
+            }
             113 => {
                 f.only(&[0, 1, 2, 3])?;
                 let Owner::User(owner) = vault(&f)? else {
@@ -1137,6 +1200,11 @@ mod tests {
                 vault: vault(),
                 after: [7; 16],
                 limit: 50,
+            },
+            Request::SignedBlobs {
+                vault: vault(),
+                after: [8; 16],
+                limit: 20,
             },
         ];
         for r in requests {
@@ -1273,6 +1341,11 @@ mod tests {
                     }],
                     more: true,
                 }
+            },
+            Response::SignedBlobs {
+                vault: vault(),
+                records: vec![vec![4; 20]],
+                more: false,
             },
         ];
         for r in responses {

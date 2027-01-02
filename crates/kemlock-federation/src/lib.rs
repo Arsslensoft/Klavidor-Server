@@ -41,6 +41,7 @@ pub mod erasure;
 pub mod error;
 pub mod eventsync;
 pub mod extra;
+pub mod filesign;
 pub mod forget;
 pub mod frame;
 pub mod handshake;

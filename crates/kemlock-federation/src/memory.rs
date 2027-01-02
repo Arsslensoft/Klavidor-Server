@@ -256,6 +256,8 @@ struct Extras {
     local_attachments: HashSet<kemlock_domain::AttachmentId>,
     /// The attachments deleted here.
     deleted_attachments: HashSet<kemlock_domain::AttachmentId>,
+    /// Signed file records, by attachment, with the vault they belong to.
+    signed_files: HashMap<kemlock_domain::AttachmentId, (Owner, crate::filesign::StoredFileSign)>,
     /// Where each peer's list of a vault's attachments stopped.
     blob_cursors: HashMap<(ServerId, Owner), [u8; 16]>,
     /// The offers received from homes, by vault.
@@ -1737,6 +1739,7 @@ impl crate::extra::BlobSync for MemoryStore {
         if listed || unknown {
             extras.local_attachments.remove(&id);
             extras.attachments.retain(|a| a.id != id);
+            extras.signed_files.remove(&id);
         }
         Ok(())
     }
@@ -1746,6 +1749,54 @@ impl crate::extra::BlobSync for MemoryStore {
         id: kemlock_domain::AttachmentId,
     ) -> Result<bool, StoreError> {
         Ok(self.extras().deleted_attachments.contains(&id))
+    }
+
+    async fn signed_files_after(
+        &self,
+        owner: Owner,
+        after: kemlock_domain::AttachmentId,
+        limit: u32,
+    ) -> Result<Vec<crate::filesign::StoredFileSign>, StoreError> {
+        let mut found: Vec<_> = self
+            .extras()
+            .signed_files
+            .values()
+            .filter(|(vault, record)| *vault == owner && record.attachment > after)
+            .map(|(_, record)| record.clone())
+            .collect();
+        found.sort_by_key(|record| record.attachment);
+        found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(found)
+    }
+
+    async fn put_signed_file(
+        &self,
+        owner: Owner,
+        record: &crate::filesign::StoredFileSign,
+    ) -> Result<(), StoreError> {
+        self.extras()
+            .signed_files
+            .insert(record.attachment, (owner, record.clone()));
+        Ok(())
+    }
+
+    async fn signed_file(
+        &self,
+        attachment: kemlock_domain::AttachmentId,
+    ) -> Result<Option<crate::filesign::StoredFileSign>, StoreError> {
+        Ok(self
+            .extras()
+            .signed_files
+            .get(&attachment)
+            .map(|(_, record)| record.clone()))
+    }
+
+    async fn take_deleted_attachment(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<(), StoreError> {
+        self.delete_attachment(id);
+        Ok(())
     }
 }
 

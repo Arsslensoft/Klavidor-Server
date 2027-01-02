@@ -25,6 +25,7 @@ use crate::tables::federation_wiring::{
 use crate::tables::items::{self, owner_from, owner_parts};
 use crate::tables::passkeys;
 use crate::tables::settings;
+use crate::tables::signed_files;
 use crate::tables::space_chain::records as chain_records;
 use crate::tables::space_tables::spaces as space_row;
 use crate::tables::sso::identities;
@@ -1038,7 +1039,9 @@ impl FedAdminRepo for SqlStore {
                     .add(item_siblings::Column::OwnerId.eq(owner_id)),
             );
         }
-        let items = self.sibling_sets_to_read(any.clone(), exclude_kinds).await?;
+        let items = self
+            .sibling_sets_to_read(any.clone(), exclude_kinds)
+            .await?;
         let mut versions = Vec::new();
         for chunk in items.chunks(SIBLING_ITEMS_AT_ONCE) {
             let mut query = item_siblings::Entity::find()
@@ -1245,25 +1248,27 @@ impl SqlStore {
             let records = VaultRepo::home_records(self, settings.owner, 0, u32::MAX).await?;
             let belongs = match settings.owner {
                 Owner::User(owner) => owner == user,
-                Owner::Space(space) => records.iter().rev().find_map(|stored| {
-                    if stored.status != HomeStatus::Applied
-                        || stored.record.signer != settings.home
-                        || stored.record.kind != KIND_MEMBER
-                    {
-                        return None;
-                    }
-                    match SpaceRecord::from_record(
-                        space,
-                        &stored.record.kind,
-                        &stored.record.payload,
-                    ) {
-                        Ok(Some(SpaceRecord::Member(m))) if m.user == user => {
-                            Some(m.state == MemberState::Confirmed)
+                Owner::Space(space) => {
+                    records.iter().rev().find_map(|stored| {
+                        if stored.status != HomeStatus::Applied
+                            || stored.record.signer != settings.home
+                            || stored.record.kind != KIND_MEMBER
+                        {
+                            return None;
                         }
-                        Ok(Some(SpaceRecord::MemberGone(id))) if id == user => Some(false),
-                        _ => None,
-                    }
-                }) == Some(true),
+                        match SpaceRecord::from_record(
+                            space,
+                            &stored.record.kind,
+                            &stored.record.payload,
+                        ) {
+                            Ok(Some(SpaceRecord::Member(m))) if m.user == user => {
+                                Some(m.state == MemberState::Confirmed)
+                            }
+                            Ok(Some(SpaceRecord::MemberGone(id))) if id == user => Some(false),
+                            _ => None,
+                        }
+                    }) == Some(true)
+                }
             };
             if !belongs {
                 continue;
@@ -1475,11 +1480,7 @@ impl MemberStore for SqlStore {
         }
     }
 
-    async fn item_held_elsewhere(
-        &self,
-        vault: Owner,
-        item: ItemId,
-    ) -> Result<bool, StoreError> {
+    async fn item_held_elsewhere(&self, vault: Owner, item: ItemId) -> Result<bool, StoreError> {
         let Some(row) = items::Entity::find_by_id(item.0)
             .one(self.reader())
             .await
@@ -2007,9 +2008,7 @@ impl SqlStore {
         let overrules = match (vault, &copy) {
             // A copy another server made in a server's name, now that the named server speaks for
             // the account itself: what the other one said it held goes, keys and all.
-            (_, Some(c))
-                if origin.is_none() && c.home != home.0 && c.origin == Some(home.0) =>
-            {
+            (_, Some(c)) if origin.is_none() && c.home != home.0 && c.origin == Some(home.0) => {
                 true
             }
             (Owner::User(owner), Some(c)) if owner == account.id => {
@@ -2535,6 +2534,10 @@ impl BlobSync for SqlStore {
                 .exec(&txn)
                 .await
                 .store()?;
+            signed_files::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
             Ok::<(), StoreError>(())
         }
         .await;
@@ -2554,6 +2557,152 @@ impl BlobSync for SqlStore {
             .store()?
             .is_some_and(|origin| origin.removed_at.is_some()))
     }
+
+    async fn signed_files_after(
+        &self,
+        owner: Owner,
+        after: AttachmentId,
+        limit: u32,
+    ) -> Result<Vec<kemlock_federation::filesign::StoredFileSign>, StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
+        signed_files::Entity::find()
+            .filter(signed_files::Column::OwnerType.eq(owner_type))
+            .filter(signed_files::Column::OwnerId.eq(owner_id))
+            .filter(signed_files::Column::AttachmentId.gt(after.0))
+            .order_by_asc(signed_files::Column::AttachmentId)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(signed_file_from)
+            .collect()
+    }
+
+    async fn put_signed_file(
+        &self,
+        owner: Owner,
+        record: &kemlock_federation::filesign::StoredFileSign,
+    ) -> Result<(), StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
+        let conflict = OnConflict::column(signed_files::Column::AttachmentId)
+            .update_columns([
+                signed_files::Column::OwnerType,
+                signed_files::Column::OwnerId,
+                signed_files::Column::Digest,
+                signed_files::Column::Signer,
+                signed_files::Column::Envelope,
+                signed_files::Column::Deleted,
+            ])
+            .to_owned();
+        let inserted = signed_files::Entity::insert(signed_files::ActiveModel {
+            attachment_id: Set(record.attachment.0),
+            owner_type: Set(owner_type),
+            owner_id: Set(owner_id),
+            digest: Set(record.digest.to_vec()),
+            signer: Set(record.signer.0),
+            envelope: Set(record.envelope.clone()),
+            deleted: Set(record.deleted),
+        })
+        .on_conflict(conflict)
+        .exec(self.writer())
+        .await;
+        match inserted {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
+            Err(err) => Err(map_db(err)),
+        }
+    }
+
+    async fn signed_file(
+        &self,
+        attachment: AttachmentId,
+    ) -> Result<Option<kemlock_federation::filesign::StoredFileSign>, StoreError> {
+        signed_files::Entity::find_by_id(attachment.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .map(signed_file_from)
+            .transpose()
+    }
+
+    async fn take_deleted_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            if let Some(row) = attachments::Entity::find_by_id(id.0)
+                .one(&txn)
+                .await
+                .store()?
+            {
+                attachment_origins::Entity::delete_by_id(row.id)
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                    attachment_id: Set(row.id),
+                    owner_type: Set(row.owner_type),
+                    owner_id: Set(row.owner_id),
+                    peer: Set(None),
+                    removed_at: Set(Some(OffsetDateTime::now_utc().unix_timestamp())),
+                })
+                .exec(&txn)
+                .await
+                .store()?;
+                attachments::Entity::delete_by_id(id.0)
+                    .exec(&txn)
+                    .await
+                    .store()?;
+            } else if attachment_origins::Entity::find_by_id(id.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_none()
+            {
+                // The row is already gone: keep the id as deleted when we know the vault from
+                // a signed record.
+                if let Some(signed) = signed_files::Entity::find_by_id(id.0)
+                    .one(&txn)
+                    .await
+                    .store()?
+                {
+                    attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                        attachment_id: Set(id.0),
+                        owner_type: Set(signed.owner_type),
+                        owner_id: Set(signed.owner_id),
+                        peer: Set(None),
+                        removed_at: Set(Some(OffsetDateTime::now_utc().unix_timestamp())),
+                    })
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                }
+            }
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => txn.commit().await.store(),
+            Err(err) => {
+                txn.rollback().await.store()?;
+                Err(err)
+            }
+        }
+    }
+}
+
+fn signed_file_from(
+    row: signed_files::Model,
+) -> Result<kemlock_federation::filesign::StoredFileSign, StoreError> {
+    let digest: [u8; 32] = row
+        .digest
+        .try_into()
+        .map_err(|_| corrupt("signed file digest"))?;
+    Ok(kemlock_federation::filesign::StoredFileSign {
+        attachment: AttachmentId(row.attachment_id),
+        digest,
+        signer: ServerId(row.signer),
+        envelope: row.envelope,
+        deleted: row.deleted,
+    })
 }
 
 impl Leases for SqlStore {

@@ -483,6 +483,12 @@ pub(super) async fn delete_owner_data(
         .exec(txn)
         .await
         .store()?;
+    crate::tables::signed_files::Entity::delete_many()
+        .filter(crate::tables::signed_files::Column::OwnerType.eq(owner_type))
+        .filter(crate::tables::signed_files::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
 
     signed_manifests::Entity::delete_by_id(owner_from(owner_type, owner_id)?.to_string())
         .exec(txn)

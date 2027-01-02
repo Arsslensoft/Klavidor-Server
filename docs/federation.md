@@ -267,6 +267,8 @@ error response that does not say whether the vault exists.
 | 15 | Tags | 1 vault, 2 item ids (array of at most 256 16-byte ids) |
 | 16 | Erase | 1 vault: the home tells a replica its vault was erased, so the replica deletes its copy (answered with an Ack) |
 | 17 | Sends | 1 vault (a personal vault), 2 after (a Send id, 16 bytes, all zeros for the first page), 3 limit (1 to 500; the responder serves at most 50) |
+| 18 | Manifest | 1 vault, 2 the counter held here |
+| 19 | Signed files | 1 vault, 2 after (an attachment id, all zeros for the first page), 3 limit (1 to 500) |
 
 | Type | Response | Fields |
 | --- | --- | --- |
@@ -283,6 +285,8 @@ error response that does not say whether the vault exists.
 | 111 | Origin keys | 1 vault, 2 attestations (array of at most 32 signed envelopes) |
 | 112 | Tags | 1 vault, 2 entries (array of at most 256 maps `{0: item id, 1: revision, 2: dedup key version, 3: the tags, 32 bytes each, packed, sorted, at most 64}`) |
 | 113 | Sends | 1 vault, 2 entries (array of at most 50 maps, see "Sends" below), 3 more |
+| 114 | Manifest | 1 vault, 2 the version vector the peer held, 3 signer, 4 manifest bytes, 5 signature |
+| 115 | Signed files | 1 vault, 2 records (array of at most 500 signed envelopes), 3 more |
 | 199 | Error | 1 code (1 refused, 2 bad request, 3 internal, 4 unknown vault), 2 detail (at most 256 bytes) |
 
 A peer's cursor is the opaque version-vector form of `kemlock-domain`, one per vault (a device's
@@ -842,22 +846,26 @@ at most 512 MiB of records an hour are taken from one peer; the rest waits for t
 the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
 removals and sign-outs still arrive: a larger record waits, and what stands behind it with it.
 
-Nothing signs a listing: an entry's id, size and file are the word of the server that lists it. So
-an entry of size 0 is no file and is left out; where this server fetches the file at once, the row
-is added only when the file has arrived, and one file that doesn't arrive (the peer doesn't hold
-it, or what it sends can't be stored) is left for the next listing without holding back the ones
-after it; a row made from a replica's listing is replaced by the home's when the two differ, and
-only after the home's file is here; a file a replica hung on another id gives way to the home's
-true id the same way, including a row copied before origins were kept; when the home's listing
-differs on the same id and the source is unknown, the row stays if the file here matches the
-home's bytes, and gives way only when it does not and the row was not a local upload; on a
-server that is not the home, rows a replica listed give way when the home's entry needs the
-room; and a file deleted here is not taken up again when a peer still lists it. An upload here
-is recorded as local. The deletion itself is not sent
-to the other servers, and no digest of a file travels with it, so a server keeps whatever file of
-the right size reached it first. Before a server is asked to delete its copy ("Unpairing"), a file
-that came from a peer, or whose source is unknown, is compared with that server's byte for byte,
-and a difference keeps both.
+A server whose descriptor lists `x-kemlock-signed-files1` signs each file it accepted: the
+attachment id, the item, the file id, the size and the SHA-256 of the stored bytes, under the
+context `federation-signed-file`. It signs a deletion the same way. A peer that lists that name
+asks for those records (`Signed files`, request 19, answer 115) with each file list, stores a
+listing only when the signature checks and the fields match, and keeps a fetched file only when
+its digest matches. A signed deletion from the vault's home, or from the server that signed the
+upload, removes the row and the bytes and keeps the id as deleted. An older server that does not
+list the name still lists files unsigned. An entry of size 0 is no file and is left out; where
+this server fetches the file at once, the row is added only when the file has arrived, and one
+file that doesn't arrive (the peer doesn't hold it, or what it sends can't be stored) is left for
+the next listing without holding back the ones after it; a row made from a replica's listing is
+replaced by the home's when the two differ, and only after the home's file is here; a file a
+replica hung on another id gives way to the home's true id the same way, including a row copied
+before origins were kept; when the home's listing differs on the same id and the source is
+unknown, the row stays if the file here matches the home's bytes, and gives way only when it does
+not and the row was not a local upload; on a server that is not the home, rows a replica listed
+give way when the home's entry needs the room; and a file deleted here is not taken up again when
+a peer still lists it. An upload here is recorded as local. Before a server is asked to delete
+its copy ("Unpairing"), a file that came from a peer, or whose source is unknown, is compared
+with that server's byte for byte, and a difference keeps both.
 
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the

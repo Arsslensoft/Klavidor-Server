@@ -1292,6 +1292,16 @@ impl<S: FedStore> Replica<S> {
                 self.admit_poll(peer, *vault, now)?;
                 Ok(answer(self.serve_manifest(*vault, *have).await?))
             }
+            Request::SignedBlobs {
+                vault,
+                after,
+                limit,
+            } => {
+                self.authorize(peer, *vault).await?;
+                Ok(answer(
+                    self.serve_signed_blobs(*vault, *after, *limit).await?,
+                ))
+            }
         }
     }
 

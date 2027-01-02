@@ -123,6 +123,7 @@ mod m20270102_070001_agent_approver_session;
 mod m20270102_080001_held_rotations_by_old_key;
 mod m20270102_090001_attachment_origins;
 mod m20270102_090002_change_contents;
+mod m20270102_090003_signed_files;
 mod m20270102_100001_change_log_per_vault;
 
 use sea_orm_migration::prelude::*;
@@ -252,6 +253,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270102_080001_held_rotations_by_old_key::Migration),
             Box::new(m20270102_090001_attachment_origins::Migration),
             Box::new(m20270102_090002_change_contents::Migration),
+            Box::new(m20270102_090003_signed_files::Migration),
             Box::new(m20270102_100001_change_log_per_vault::Migration),
         ]
     }

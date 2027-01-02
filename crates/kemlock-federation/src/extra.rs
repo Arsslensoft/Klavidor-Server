@@ -663,6 +663,38 @@ pub trait BlobSync: Send + Sync {
         ready(Ok(None))
     }
 
+    /// The signed file records of `owner` after `after`, uploads and deletions, at most `limit`.
+    fn signed_files_after(
+        &self,
+        _owner: Owner,
+        _after: AttachmentId,
+        _limit: u32,
+    ) -> impl Future<Output = R<Vec<crate::filesign::StoredFileSign>>> + Send {
+        ready(Ok(Vec::new()))
+    }
+
+    /// Keeps the digest and signature of a file. Replaces one already held for the same attachment.
+    fn put_signed_file(
+        &self,
+        _owner: Owner,
+        _record: &crate::filesign::StoredFileSign,
+    ) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// The signed record of one attachment, if any.
+    fn signed_file(
+        &self,
+        _attachment: AttachmentId,
+    ) -> impl Future<Output = R<Option<crate::filesign::StoredFileSign>>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Removes the row of `id` and keeps that it was deleted here, as a person's delete does.
+    fn take_deleted_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
     /// How many attachment rows `owner` has, pending ones included, and what their sizes add up
     /// to.
     fn attachment_usage(&self, _owner: Owner) -> impl Future<Output = R<(u64, u64)>> + Send {
