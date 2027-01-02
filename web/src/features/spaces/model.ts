@@ -53,7 +53,6 @@ import {
   checkSpaceChain,
   nameVersionOf,
   openChainedKey,
-  openChainedKeys,
   openChainedKeysOrFailed,
   overlayChain,
   type UnopenedKey,
