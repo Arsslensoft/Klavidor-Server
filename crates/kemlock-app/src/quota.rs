@@ -225,9 +225,9 @@ impl StorageLimits {
         let total = vault.saturating_add(used.file_bytes);
         self.vault
             .is_none_or(|limit| vault <= limit.saturating_mul(2))
-            && self.total.is_none_or(|limit| {
-                total <= limit.saturating_add(self.vault.unwrap_or(limit / 10))
-            })
+            && self
+                .total
+                .is_none_or(|limit| total <= limit.saturating_add(self.vault.unwrap_or(limit / 10)))
     }
 
     /// Whether the account's own stored items may grow by `grown` bytes. Combined usage may
@@ -361,7 +361,7 @@ mod tests {
             vault: Some(1_000),
         };
         let used = StorageUse {
-            vault_bytes: 1_800,
+            vault_bytes: 2_000,
             own_vault_bytes: 50,
             ..StorageUse::default()
         };
