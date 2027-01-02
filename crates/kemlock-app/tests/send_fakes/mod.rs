@@ -15,7 +15,7 @@ use kemlock_app::sends::{SendPolicies, SendRepo, SendRules};
 use kemlock_domain::policies::{PoliciesBySpace, SpacePolicies};
 use kemlock_domain::sends::{SendId, SendRecord};
 use kemlock_domain::{BlobId, SpaceId, UserId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use time::OffsetDateTime;
 
@@ -25,6 +25,8 @@ use time::OffsetDateTime;
 #[derive(Clone, Default)]
 pub(crate) struct FakeSends {
     rows: Arc<Mutex<HashMap<SendId, SendRecord>>>,
+    /// Every id this fake has stored. A gone Send's id stays, so a link never opens another Send.
+    used: Arc<Mutex<HashSet<SendId>>>,
     /// The key version of the owners' accounts, which a wrap made for another is refused under;
     /// `None` checks nothing.
     key_version: Arc<Mutex<Option<u32>>>,
@@ -80,16 +82,22 @@ impl FakeSends {
 
     /// Puts a row in as it is, for tests that need one in a given state.
     pub(crate) fn insert(&self, send: SendRecord) {
+        self.used
+            .lock()
+            .expect("the used-id lock isn't poisoned")
+            .insert(send.id);
         self.lock().insert(send.id, send);
     }
 }
 
 impl SendRepo for FakeSends {
     async fn add_send(&self, send: &SendRecord) -> Result<(), StoreError> {
+        let mut used = self.used.lock().expect("the used-id lock isn't poisoned");
         let mut rows = self.lock();
-        if rows.contains_key(&send.id) {
+        if used.contains(&send.id) || rows.contains_key(&send.id) {
             return Err(StoreError::Duplicate);
         }
+        used.insert(send.id);
         rows.insert(send.id, send.clone());
         Ok(())
     }
