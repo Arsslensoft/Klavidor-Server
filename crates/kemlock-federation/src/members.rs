@@ -485,7 +485,12 @@ mod tests {
         let mut account = account();
         account.home = Some(ServerId::random());
         let payload = account.to_payload();
-        assert_eq!(MemberAccount::from_payload(&payload).expect("read"), account);
+        let mut expected = account.clone();
+        expected.devices.sort_by_key(|d| d.id);
+        assert_eq!(
+            MemberAccount::from_payload(&payload).expect("read"),
+            expected
+        );
         account.home = None;
         assert!(MemberAccount::from_payload(&account.to_payload()).is_ok());
     }

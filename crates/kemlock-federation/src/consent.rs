@@ -761,8 +761,7 @@ impl<S: FedStore> Replica<S> {
                 continue;
             }
             // Not read is not "lists nothing": nothing goes until every vault can be read.
-            let listing =
-                |kind: &str| kind == members::KIND || kind == crate::spaces::KIND_MEMBER;
+            let listing = |kind: &str| kind == members::KIND || kind == crate::spaces::KIND_MEMBER;
             let records = match self.whole_records_of(settings.owner, listing).await {
                 Ok(records) => records,
                 Err(e) => {
@@ -865,16 +864,27 @@ impl<S: FedStore> Replica<S> {
             );
             return true;
         }
-        // The space home names the server the account is on. A record from any other server
-        // does not make or change the copy.
+        // The record names the server the account is on. That server may speak for the account,
+        // and so may the vault's home, which carries a member whose account lives elsewhere.
+        // Any other server does not make or change the copy.
         if let Some(named) = account.home
             && named != record.signer
         {
-            tracing::warn!(
-                user = %account.id,
-                "a member account record from a server that is not the one the account is on was refused"
-            );
-            return true;
+            let vault_home = match self.store.get_vault(record.vault).await {
+                Ok(Some(vault)) => Some(vault.home),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "a vault's home could not be read");
+                    return false;
+                }
+            };
+            if vault_home != Some(record.signer) {
+                tracing::warn!(
+                    user = %account.id,
+                    "a member account record from a server that is not the one the account is on was refused"
+                );
+                return true;
+            }
         }
         let applied = match origin {
             Some(origin) => {
