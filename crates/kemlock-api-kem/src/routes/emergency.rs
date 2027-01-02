@@ -95,6 +95,9 @@ pub(crate) struct EmergencyGrantDto {
     pub(crate) owner_told: Option<bool>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
+    /// The address belongs to an account whose home is another server. That account cannot
+    /// accept the invitation here.
+    pub(crate) contact_on_another_server: bool,
 }
 
 impl EmergencyGrantDto {
@@ -113,6 +116,7 @@ impl EmergencyGrantDto {
                 .then_some(warned_at.is_some()),
             created_at: iso(g.created_at),
             updated_at: iso(g.updated_at),
+            contact_on_another_server: false,
         }
     }
 }
@@ -148,15 +152,20 @@ pub(crate) struct GrantViewDto {
     /// On the contact's side once accepted: the grantor's signed bundle, which checks the write
     /// signatures of the items handed over. Compare its fingerprint with the grantor.
     pub(crate) grantor_keys: Option<ContactKeysDto>,
+    /// On the grantor's side: the contact's address belongs to an account on another server.
+    pub(crate) contact_on_another_server: bool,
 }
 
 impl GrantViewDto {
     fn from_view(v: &GrantView) -> Self {
+        let mut grant = EmergencyGrantDto::from_grant(&v.grant, v.warned_at);
+        grant.contact_on_another_server = v.contact_on_another_server;
         GrantViewDto {
-            grant: EmergencyGrantDto::from_grant(&v.grant, v.warned_at),
+            grant,
             grantor_email: v.grantor_email.as_ref().map(|e| e.as_str().to_owned()),
             contact_keys: v.contact_keys.as_ref().map(ContactKeysDto::from_keys),
             grantor_keys: v.grantor_keys.as_ref().map(ContactKeysDto::from_keys),
+            contact_on_another_server: v.contact_on_another_server,
         }
     }
 }
@@ -351,10 +360,12 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
                 return Err(error.into());
             }
         };
-        Ok((
-            StatusCode::CREATED,
-            Json(EmergencyGrantDto::from_grant(&grant, None)),
-        ))
+        let mut dto = EmergencyGrantDto::from_grant(&grant, None);
+        dto.contact_on_another_server = api
+            .emergency_access()
+            .address_on_another_server(&grant.grantee_email)
+            .await?;
+        Ok((StatusCode::CREATED, Json(dto)))
     }
 
     /// `POST /kem/v1/emergency/grants/{id}/accept`: the contact accepts.

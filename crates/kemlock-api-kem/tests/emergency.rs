@@ -1216,3 +1216,25 @@ async fn every_client_needs_a_proof_to_confirm_a_contact() {
         "{config}"
     );
 }
+
+#[tokio::test]
+async fn naming_a_contact_says_when_the_address_is_an_account_on_another_server() {
+    let s = scene().await;
+    let kim = s.app.store.user_by_email(CONTACT).expect("the contact").id;
+    s.app.store.home_elsewhere(kim);
+    let invited = s
+        .sam(
+            "POST",
+            "/kem/v1/emergency/grants",
+            Some(json!({"email": CONTACT, "kind": "view", "waitDays": 7})),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{:?}", invited.json());
+    assert_eq!(invited.json()["contactOnAnotherServer"], true);
+    let list = s.sam("GET", "/kem/v1/emergency", None).await.json();
+    assert_eq!(list["trustedContacts"][0]["contactOnAnotherServer"], true);
+    assert_eq!(
+        list["trustedContacts"][0]["grant"]["contactOnAnotherServer"],
+        true
+    );
+}

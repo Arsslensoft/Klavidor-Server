@@ -75,6 +75,8 @@ pub struct GrantView {
     /// When the owner was first warned of the running request; `None` when they weren't, or when
     /// no request runs.
     pub warned_at: Option<OffsetDateTime>,
+    /// On the grantor's side: the address belongs to an account whose home is another server.
+    pub contact_on_another_server: bool,
 }
 
 /// Both lists of an account.
@@ -154,6 +156,15 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         self.notify(grant.grantee_email.clone(), &grant, EmergencyEvent::Invited)
             .await;
         Ok(grant)
+    }
+
+    /// Whether `email` is an account whose home is another server. Naming such a contact is
+    /// allowed; the grantor is told, because that account cannot accept the invitation here.
+    pub async fn address_on_another_server(&self, email: &Email) -> Result<bool, AppError> {
+        let Some(user) = self.users.by_email(email).await? else {
+            return Ok(false);
+        };
+        Ok(self.users.copy_of_another_server(user.id).await?)
     }
 
     /// The contact accepts. The signed-in account's email must be the one the grantor named.
@@ -487,12 +498,16 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 _ => None,
             };
             let warned_at = self.shown_to_owner(&grant).await?;
+            let contact_on_another_server = self
+                .address_on_another_server(&grant.grantee_email)
+                .await?;
             trusted_contacts.push(GrantView {
                 grant,
                 grantor_email: None,
                 contact_keys,
                 grantor_keys: None,
                 warned_at,
+                contact_on_another_server,
             });
         }
         let mut grantors = Vec::new();
@@ -523,6 +538,7 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 contact_keys: None,
                 grantor_keys,
                 warned_at,
+                contact_on_another_server: false,
             });
         }
         Ok(EmergencyOverview {

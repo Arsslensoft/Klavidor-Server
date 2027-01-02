@@ -27,6 +27,8 @@ export interface EmergencyGrantDto {
   ownerTold?: boolean | null;
   createdAt: string;
   updatedAt: string;
+  /** The address belongs to an account whose home is another server. Absent on a server that doesn't say. */
+  contactOnAnotherServer?: boolean;
 }
 
 export interface ContactKeysDto {
@@ -43,6 +45,8 @@ export interface GrantViewDto {
   contactKeys: ContactKeysDto | null;
   /** On the contact's side once accepted. Absent on a server that doesn't send it. */
   grantorKeys?: ContactKeysDto | null;
+  /** On the grantor's side: the contact's address belongs to an account on another server. */
+  contactOnAnotherServer?: boolean;
 }
 
 export interface EmergencyOverviewDto {

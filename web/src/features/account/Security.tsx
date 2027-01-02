@@ -384,7 +384,10 @@ export default function Security() {
           cryptoAvailable: sharingCrypto.available,
           busy: pending || !stepsKnown,
           actions: {
-            invite: (input) => change(() => emergencyApi.invite(input)).then((made) => made !== undefined),
+            invite: (input) =>
+              change(() => emergencyApi.invite(input)).then((made) =>
+                made === undefined ? false : { contactOnAnotherServer: made.contactOnAnotherServer },
+              ),
             revoke: (id) => void change(() => emergencyApi.revoke(id).then(() => true)),
             startConfirm: (view) => void startConfirm(view),
             cancelConfirm: () => setConfirming(null),

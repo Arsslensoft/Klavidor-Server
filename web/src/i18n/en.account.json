@@ -623,6 +623,7 @@
   "emergency.kind.takeover": "Can view (taking over is no longer offered)",
   "emergency.wait": "Days to wait, 1 to 90",
   "emergency.invite": "Send the invitation",
+  "emergency.elsewhere": "That address belongs to an account on another server. They cannot accept this invitation here.",
   "emergency.line": "{kind} · waits {days, plural, one {# day} other {# days}}",
   "emergency.due": "{days, plural, one {# day} other {# days}} left",
   "emergency.needsWarning": "Access opens a day after a warning has reached the owner.",

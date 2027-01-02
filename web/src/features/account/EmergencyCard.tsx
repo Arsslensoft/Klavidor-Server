@@ -22,7 +22,9 @@ export interface EmergencyConfirmState {
 
 export interface EmergencyActions {
   /** Resolves false when the invitation failed, so the form keeps what was typed. */
-  invite: (input: { email: string; kind: EmergencyKind; waitDays: number }) => Promise<boolean> | void;
+  invite: (
+    input: { email: string; kind: EmergencyKind; waitDays: number },
+  ) => Promise<boolean | { contactOnAnotherServer?: boolean }> | void;
   revoke: (id: string) => void;
   startConfirm: (view: GrantViewDto) => void;
   cancelConfirm: () => void;
@@ -102,6 +104,7 @@ export function EmergencyCard({
     // A contact reads the vault and nothing else: taking an account over is not offered.
     const done = await actions.invite({ email: email.trim(), kind: 'view', waitDays });
     if (done === false) return;
+    setElsewhere(typeof done === 'object' && done.contactOnAnotherServer === true);
     setEmail('');
     setAdding(false);
   }
@@ -109,6 +112,7 @@ export function EmergencyCard({
   const fp = confirming?.fingerprint;
   // "Matches" opens once the hidden groups have been typed as the contact's own app shows them.
   const [matched, setMatched] = useState('');
+  const [elsewhere, setElsewhere] = useState(false);
   const contactName = confirming?.view.grant.granteeEmail ?? '';
 
   return (
@@ -214,6 +218,7 @@ export function EmergencyCard({
             <div className="row" key={grant.id}>
               <div className="grow">
                 <div>{grant.granteeEmail}</div>
+                {view.contactOnAnotherServer ? <p className="hint">{t('emergency.elsewhere')}</p> : null}
                 <div className="hint">
                   {t('emergency.line', {
                     kind: t(`emergency.kind.${grant.kind}`),
@@ -320,6 +325,8 @@ export function EmergencyCard({
           </div>
         </form>
       ) : null}
+
+      {elsewhere ? <Notice>{t('emergency.elsewhere')}</Notice> : null}
 
       {adding ? (
         <form className="inline-form" noValidate onSubmit={submit} aria-label={t('emergency.add')}>
