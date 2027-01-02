@@ -1,5 +1,5 @@
-// The address of a list page: `/vault?kind=<kind id>`, with the search, the page and the favourites
-// filter beside it. The sidebar links to these, and so do the type chips of All items.
+// The address of a list page: `/vault?kind=<kind id>`, with the page and the favourites filter
+// beside it. The sidebar links to these, and so do the type chips of All items.
 import { QueryClient } from '@tanstack/react-query';
 import { createMemoryHistory } from '@tanstack/react-router';
 import { describe, expect, it } from 'vitest';
@@ -36,9 +36,11 @@ describe('the list pages\' address', () => {
     expect(at.search['kind']).toBe(kind);
   });
 
-  it('keeps the search, the page and the favourites filter beside the type', async () => {
+  it('keeps the page and the favourites filter beside the type, and takes a search out', async () => {
     const at = await visit('/vault?kind=backup-codes&q=github&page=2&fav=true');
-    expect(at.search).toMatchObject({ kind: 'backup-codes', q: 'github', page: 2, fav: true });
+    expect(at.search).toMatchObject({ kind: 'backup-codes', page: 2, fav: true });
+    expect(at.search['q']).toBeUndefined();
+    expect(at.router.state.location.href).not.toContain('github');
   });
 
   it('drops a page that is not a whole number from one, and a favourites flag that is not one', async () => {

@@ -154,6 +154,7 @@ impl Sso {
             redirect: "kemlock://sso".to_owned(),
             jkt: JKT.to_owned(),
             device_kind: DeviceKind::Other,
+            fresh_login: false,
         }
     }
 
@@ -333,6 +334,125 @@ async fn start_refuses_a_bad_challenge_state_or_redirect() {
         sso.provider.last_request().is_none(),
         "the provider wasn't asked"
     );
+}
+
+/// A sign-in that asks for a new login, where the provider says the person signed in at
+/// `auth_time`.
+async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn, SsoError> {
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = auth_time;
+    sso.provider.say(said);
+    sso.start()
+        .execute(StartInput {
+            fresh_login: true,
+            ..sso.start_input()
+        })
+        .await
+        .expect("start works");
+    let asked = sso.provider.last_request().expect("the provider was asked");
+    let redirect = sso
+        .callback()
+        .execute(CallbackInput {
+            state: asked.state,
+            code: Some("provider-code-fresh".to_owned()),
+            error: None,
+        })
+        .expect("the callback works");
+    sso.finish()
+        .execute(sso.finish_input(code_of(&redirect)))
+        .await
+}
+
+#[tokio::test]
+async fn a_sign_in_to_be_made_anew_needs_a_login_of_now() {
+    let sso = Sso::new();
+    let now = sso.world.env.now().unix_timestamp();
+    // A session the provider kept from an hour ago, and a provider that says nothing: each is
+    // told apart, as the second is for the admin to set right.
+    for (said, refusal) in [
+        (Some(now - 3600), SsoError::NotFresh),
+        (None, SsoError::NoSignInTime),
+    ] {
+        let refused = fresh_sign_in(&Sso::new(), said).await;
+        assert_eq!(refused.map(|_| ()), Err(refusal), "{said:?}");
+    }
+    assert!(
+        fresh_sign_in(&sso, Some(now))
+            .await
+            .expect("it is of now")
+            .proven_fresh
+    );
+
+    // The admin may take a provider that says nothing, never one that was asked for a new login
+    // and says an old one.
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert!(
+        fresh_sign_in(&allowing, None)
+            .await
+            .expect("the setting takes it")
+            .proven_fresh
+    );
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert_eq!(
+        fresh_sign_in(&allowing, Some(now - 3600)).await.map(|_| ()),
+        Err(SsoError::NotFresh)
+    );
+}
+
+/// Google is asked with the account chooser, not a new login. An old time is still no proof of
+/// this request; a missing one is taken only when the admin allows it.
+#[tokio::test]
+async fn google_is_held_to_the_same_proof_as_any_other_provider() {
+    const GOOGLE: &str = "https://accounts.google.com";
+
+    let sso = Sso::new();
+    sso.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(allowing.world.env.now().unix_timestamp() - 3600);
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(
+        !signed_in.proven_fresh,
+        "an old time is refused even with the setting"
+    );
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = None;
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(signed_in.proven_fresh);
+}
+
+#[tokio::test]
+async fn an_ordinary_sign_in_takes_a_session_the_provider_kept() {
+    let sso = Sso::new();
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    // It signs in, and says it is no proof for opening a locked vault.
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let sso = Sso::new();
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(signed_in.proven_fresh, "a login of now needs no second trip");
 }
 
 #[tokio::test]

@@ -312,12 +312,21 @@ are open to people you don't know, or limited to a domain.
 
 ### Single sign-on and linking by email (`KEMLOCK_SSO_*`)
 
-**Every sign-in asks the person to sign in at the provider** (`prompt=login`, `max_age=0`), so a
-browser left signed in there gets nobody into Klavidor by itself. The ID token's `auth_time` says
-when they did. An account with no master password and no passkey proves who is asking (to delete
-the account, or to add its first passkey) with a sign-in of the last few minutes, counted from that
-time. A provider that sends no `auth_time` still signs people in, but those requests are refused for
-such an account until it has a master password.
+**Every sign-in asks the person to sign in at the provider**, so a browser left signed in there
+gets nobody into Klavidor by itself. Most providers are asked with `prompt=login` and `max_age=0`.
+Google documents neither of those: it is asked to show the account chooser (`prompt=select_account`)
+and to put `auth_time` in the ID token. The ID token's `auth_time` says when they signed in. An
+account with no master password and no passkey proves who is asking (to delete the account, or to
+add its first passkey) with a sign-in of the last few minutes, counted from that time. A provider
+that sends no `auth_time` still signs people in, but those requests are refused for such an account
+until it has a master password.
+
+**Microsoft Entra ID** sends `auth_time` only when it is added as an optional claim on the ID token
+(App registration, Token configuration). Without that, people still sign in, and a locked web vault
+can't open with single sign-on until the claim is there.
+
+**Google** sends `auth_time` only when asked for that claim, which this server does. If Google still
+sends none, the same limits as any other provider that says nothing apply.
 
 `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL` (default `false` for a new install) lets a
 person's first sign-in with the provider link to the account that already has the email the provider
@@ -350,6 +359,17 @@ console (a stored setting is never changed by an update).
 Safer settings: set `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL=false` and let SSO make its own accounts (an existing
 account then stays out of SSO and the sign-in answers `sso-linking-off`); or keep it on, require a
 proven domain (the console's "Only accept people whose email domain is verified here") and turn `KEMLOCK_SIGNUPS_VERIFY` on.
+
+**A locked web vault opens with single sign-on only after a sign-in of now.** Every sign-in already
+asks the provider as above. The server then says whether the ID token's `auth_time` is of this
+request. The web vault opens the copy kept for the browser only then. A missing `auth_time` and an
+old one are told apart: the first asks the person to have the administrator set the provider up to
+say when they signed in; the second asks them to sign in at the provider again. Keycloak, Authentik
+and other providers that follow OpenID Connect send `auth_time`. A provider that never sends it
+leaves those people with their passkey, another device or their Recovery Kit. If your provider
+can't send it, set `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true` (`sso_allow_unproven_unlock = true` in
+`kemlock.toml`): the locked vault then opens after a sign-in whose token says nothing of when, so a
+session left at the provider may open it. An `auth_time` that is too old is refused either way.
 
 **A provider on your own network (`KEMLOCK_SSO_ALLOW_PRIVATE`).** By default the server only talks to
 a provider at a public address. A provider on a private network (`10.0.0.0/8`, `172.16.0.0/12`,
@@ -953,6 +973,11 @@ Check these settings of the server too:
 - **Single sign-on with a provider on a private network or on this machine** needs
   `KEMLOCK_SSO_ALLOW_PRIVATE=true`, and single sign-on no longer goes through `HTTP_PROXY` or
   `HTTPS_PROXY`: see [Single sign-on](#single-sign-on-and-linking-by-email-kemlock_sso_).
+- **Single sign-on now asks the person to sign in at the provider.** A locked web vault opens with
+  it only when the ID token says that sign-in is of now. Microsoft Entra ID needs `auth_time` as an
+  optional claim on the ID token. Google is asked for that claim, and is not sent `prompt=login`.
+  A provider that never says when the person signed in leaves a locked vault to a passkey, another
+  device or the Recovery Kit, unless `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true`.
 - **`KEMLOCK_EMAIL_EXPIRATION_TIME`** has to be between 1 and 86400 seconds, or the server doesn't start.
 - **With several replicas,** stop all of them before you start the new version. An older replica on a
   MySQL database fails to read a newer one's events.

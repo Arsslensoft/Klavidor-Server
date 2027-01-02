@@ -3,7 +3,7 @@
 // out (which leave the page) forgets it.
 import { useCallback, useEffect, useState } from 'react';
 import type { EmergencyApi } from '@/api/emergency';
-import { useT } from '@/i18n';
+import { type MessageId, useT } from '@/i18n';
 import '@/i18n/account';
 import { Button } from '@/ui/Button';
 import { Notice } from '@/ui/Notice';
@@ -18,13 +18,40 @@ import { kindLabel } from '@/features/vault/kinds';
 import { itemNote, tagsOf } from '@/features/vault/members';
 import { type VaultItem, isTrashed, itemName, loginOf, noteOf } from '@/features/vault/vault';
 import { readWebsites } from '@/features/vault/websites';
-import { type EmergencyVaultCrypto, type GrantorVault, type ReleasedGrant, readGrantorVault } from './emergencyVault';
+import {
+  type EmergencyVaultCrypto,
+  type GrantorVault,
+  type ReleasedGrant,
+  type Signature,
+  readGrantorVault,
+} from './emergencyVault';
+import { CompareGrantor } from './GrantorFingerprint';
+import { type GrantorKey, comparedFingerprint, grantorKey, rememberFingerprint } from './grantorKey';
 
 export interface EmergencyVaultProps {
   grant: ReleasedGrant;
   api: Pick<EmergencyApi, 'items' | 'file'>;
   crypto: EmergencyVaultCrypto;
+  /** The signed-in account, under which a compared fingerprint is kept. */
+  accountId?: string | null;
   onClose: () => void;
+}
+
+/** The mark of an item whose signature doesn't vouch for it, and what is said on its page. */
+const MARKS: Record<Exclude<Signature, 'signed'>, { tag: MessageId; body: MessageId }> = {
+  unsigned: { tag: 'emergency.view.notSigned', body: 'emergency.view.notSignedItem' },
+  older: { tag: 'emergency.view.oldSignature', body: 'emergency.view.oldSignatureItem' },
+  invalid: { tag: 'emergency.view.badSignature', body: 'emergency.view.badSignatureItem' },
+};
+
+function markOf(vault: GrantorVault, id: string) {
+  const signature = vault.signatures.get(id);
+  return signature === undefined || signature === 'signed' ? null : MARKS[signature];
+}
+
+function SignatureTag({ mark }: { mark: ReturnType<typeof markOf> }) {
+  const t = useT();
+  return mark ? <span className="tag warn">{t(mark.tag)}</span> : null;
 }
 
 function EmergencyItem({ item, download }: { item: VaultItem; download: (file: AttachedFile) => Promise<void> }) {
@@ -90,27 +117,42 @@ function EmergencyItem({ item, download }: { item: VaultItem; download: (file: A
   );
 }
 
-export function EmergencyVault({ grant, api, crypto, onClose }: EmergencyVaultProps) {
+export function EmergencyVault({ grant, api, crypto, accountId = null, onClose }: EmergencyVaultProps) {
   const t = useT();
-  const { grantId, grantorId, sealedKey } = grant;
+  const { grantId, grantorId, sealedKey, grantorKeys } = grant;
+  const name = grant.grantor ?? grantorId;
   const [vault, setVault] = useState<GrantorVault | 'loading' | 'failed'>('loading');
   const [openId, setOpenId] = useState<string | null>(null);
+  const [signer, setSigner] = useState<GrantorKey | null>(null);
+  const [compared, setCompared] = useState(() => comparedFingerprint(accountId, grantorId));
+  const onMatched = useCallback(
+    (fingerprint: string) => {
+      rememberFingerprint(accountId, grantorId, fingerprint);
+      setCompared(fingerprint);
+    },
+    [accountId, grantorId],
+  );
 
   useEffect(() => {
     let closed = false;
     setVault('loading');
-    readGrantorVault({ api, crypto }, { grantId, grantorId, sealedKey }, () => closed).then(
-      (read) => {
-        if (!closed && read) setVault(read);
-      },
-      () => {
-        if (!closed) setVault('failed');
-      },
-    );
+    grantorKey(grantorKeys, grantorId, crypto)
+      .then((key) => {
+        if (!closed) setSigner(key);
+        return readGrantorVault({ api, crypto }, { grantId, grantorId, sealedKey }, () => closed, key);
+      })
+      .then(
+        (read) => {
+          if (!closed && read) setVault(read);
+        },
+        () => {
+          if (!closed) setVault('failed');
+        },
+      );
     return () => {
       closed = true;
     };
-  }, [api, crypto, grantId, grantorId, sealedKey]);
+  }, [api, crypto, grantId, grantorId, sealedKey, grantorKeys]);
 
   const download = useCallback(
     (file: AttachedFile) => downloadFile({ download: (_item, fileId) => api.file(grantId, fileId) }, '', file),
@@ -119,12 +161,31 @@ export function EmergencyVault({ grant, api, crypto, onClose }: EmergencyVaultPr
 
   const open = typeof vault === 'object' ? vault.items.find((item) => item.id === openId) : undefined;
 
+  const openMark = open && typeof vault === 'object' ? markOf(vault, open.id) : null;
+  // Whether the key the signatures are checked with is the one this account compared.
+  const known = signer !== null && compared === signer.fingerprint;
+  const changed = signer !== null && compared !== null && compared !== signer.fingerprint;
+
   return (
     <div className="em-vault">
       <div className="actions">
         {open ? <Button onPress={() => setOpenId(null)}>{t('emergency.view.back')}</Button> : null}
         <Button onPress={onClose}>{t('emergency.view.close')}</Button>
       </div>
+      {/* What the server hands over is only as good as their signatures and the key that checks
+          them, so that is said on every page of it. */}
+      <Notice tone={changed ? 'error' : 'warn'}>
+        <p>
+          {changed
+            ? t('emergency.view.otherKey', { name })
+            : known
+              ? t('emergency.view.checked', { name })
+              : t('emergency.view.unsigned')}
+        </p>
+      </Notice>
+      {signer && !known && !open ? (
+        <CompareGrantor name={name} fingerprint={signer.fingerprint} onMatched={onMatched} />
+      ) : null}
       {vault === 'loading' ? (
         <p className="empty" role="status">
           {t('emergency.view.loading')}
@@ -136,6 +197,11 @@ export function EmergencyVault({ grant, api, crypto, onClose }: EmergencyVaultPr
       ) : open ? (
         <>
           <h3 className="lbl">{itemName(open)}</h3>
+          {openMark ? (
+            <Notice tone={openMark === MARKS.invalid ? 'error' : 'warn'}>
+              <p>{t(openMark.body)}</p>
+            </Notice>
+          ) : null}
           <EmergencyItem key={open.id} item={open} download={download} />
         </>
       ) : (
@@ -158,6 +224,7 @@ export function EmergencyVault({ grant, api, crypto, onClose }: EmergencyVaultPr
                     <div className="hint">{t(kindLabel(item.kind))}</div>
                   </div>
                   {isTrashed(item) ? <span className="tag warn">{t('emergency.view.inTrash')}</span> : null}
+                  <SignatureTag mark={markOf(vault, item.id)} />
                   <Button
                     size="small"
                     aria-label={t('emergency.view.openNamed', { name: itemName(item) })}

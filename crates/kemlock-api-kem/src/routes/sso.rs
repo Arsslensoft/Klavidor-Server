@@ -94,6 +94,12 @@ pub(crate) struct StartRequest {
     /// device.
     #[schema(value_type = Option<String>)]
     pub kind: Option<DeviceKind>,
+    /// Every sign-in asks the provider to have the person sign in again. With this, `finish`
+    /// also refuses the sign-in unless the provider shows that they did: `sso-sign-in-not-fresh`
+    /// when it names an earlier time, `sso-sign-in-time-missing` when it names none. The web
+    /// vault asks this to open a vault that was locked.
+    #[serde(default)]
+    pub fresh_login: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -134,6 +140,9 @@ pub(crate) struct FinishResponse {
     /// The provider did multi-factor authentication, so Klavidor's own second step was skipped:
     /// show "Via SSO".
     pub mfa_via_sso: bool,
+    /// The provider showed that the person signed in for this request. A client that had locked
+    /// its vault opens it again on this sign-in only when true.
+    pub proven_fresh: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -193,6 +202,14 @@ impl From<SsoError> for Problem {
                 "sso-linking-off",
                 "A sign-in from this provider was removed from the account, which hasn't allowed it again",
             ),
+            SsoError::NotFresh => forbidden(
+                "sso-sign-in-not-fresh",
+                "The identity provider didn't ask you to sign in again",
+            ),
+            SsoError::NoSignInTime => forbidden(
+                "sso-sign-in-time-missing",
+                "The identity provider didn't say when you signed in",
+            ),
             SsoError::NoAccount => forbidden(
                 "sso-no-account",
                 "There is no account for this sign-in, and accounts aren't made automatically",
@@ -239,7 +256,9 @@ fn method_name(method: TwoFactorMethod) -> &'static str {
 // Handlers
 
 fn config<S: Store, P: Crypto, K: TokenSigner + Clone + 'static>(api: &Api<S, P, K>) -> SsoConfig {
-    SsoConfig::new(&api.config.domain).with_browser_extensions(&api.config.browser_extension_ids)
+    SsoConfig::new(&api.config.domain)
+        .with_browser_extensions(&api.config.browser_extension_ids)
+        .with_unproven_unlock(api.config.sso_allow_unproven_unlock)
 }
 
 /// `POST /kem/v1/auth/sso/start`: the provider's address for a device to open in the system
@@ -273,6 +292,7 @@ where
         redirect: request.redirect.unwrap_or_else(|| APP_REDIRECT.to_owned()),
         jkt: proof.jkt,
         device_kind: request.kind.unwrap_or(DeviceKind::Other),
+        fresh_login: request.fresh_login.unwrap_or(false),
     })
     .await?;
     Ok(Json(StartResponse {
@@ -419,6 +439,7 @@ where
     }
     let signed_in = finished?;
     let (new_account, mfa_via_sso) = (signed_in.new_account, signed_in.mfa_via_sso);
+    let proven_fresh = signed_in.proven_fresh;
     if let Some(provider) = signed_in.linked_to.clone() {
         tell_owner(
             &api,
@@ -438,6 +459,7 @@ where
             methods: None,
             new_account,
             mfa_via_sso,
+            proven_fresh,
         },
         SignedIn::SecondStep(step) => FinishResponse {
             status: "two_factor_required".to_owned(),
@@ -451,6 +473,7 @@ where
             ),
             new_account,
             mfa_via_sso,
+            proven_fresh,
         },
     }))
 }

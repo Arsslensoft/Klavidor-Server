@@ -77,6 +77,9 @@ pub struct SsoSignedIn {
     /// The provider's host, when this sign-in linked it to an account that was already there: the
     /// owner is told.
     pub linked_to: Option<String>,
+    /// The provider showed that the person signed in for this request (or the server is set to
+    /// take its word): the web vault opens a locked vault on no other.
+    pub proven_fresh: bool,
 }
 
 /// The link from a provider's subject to `user`, made now.
@@ -163,6 +166,23 @@ where
             return Err(SsoError::Token(
                 "the ID token's issuer isn't the configured one".to_owned(),
             ));
+        }
+        // Whether the token shows a sign-in made for this request. A client that asked for no
+        // other is refused, or a session left at the provider would open what the person locked.
+        let shown = match (claims.auth_time, code.fresh_after) {
+            (Some(at), Some(after)) => at >= after,
+            _ => false,
+        };
+        // The setting stands only for a provider that says nothing of when. An old time is
+        // refused either way.
+        let proven_fresh = shown
+            || (self.config.allow_unproven_unlock && claims.auth_time.is_none());
+        if code.must_be_fresh && !proven_fresh {
+            return Err(if claims.auth_time.is_none() {
+                SsoError::NoSignInTime
+            } else {
+                SsoError::NotFresh
+            });
         }
         let email = self.trusted_email(&settings, &claims).await?;
 
@@ -253,6 +273,7 @@ where
                 new_account,
                 mfa_via_sso: false,
                 linked_to: linked.then(|| provider_of(&claims.issuer)),
+                proven_fresh,
             });
         }
 
@@ -320,6 +341,7 @@ where
             new_account,
             mfa_via_sso: !rows.is_empty() && provider_did_mfa,
             linked_to: linked.then(|| provider_of(&claims.issuer)),
+            proven_fresh,
         })
     }
 

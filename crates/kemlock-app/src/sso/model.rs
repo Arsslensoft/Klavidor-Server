@@ -285,6 +285,12 @@ pub struct LogoutClaims {
     pub session_id: Option<String>,
 }
 
+/// Whether the provider at `issuer` can be asked to have the person sign in again with
+/// `prompt=login`. Google can't: it documents only `none`, `consent` and `select_account`.
+pub fn takes_prompt_login(issuer: &str) -> bool {
+    issuer.trim_end_matches('/') != "https://accounts.google.com"
+}
+
 /// The authorization request the server makes of the provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationRequest {
@@ -393,6 +399,15 @@ mod tests {
     fn roles_order_so_the_higher_one_wins() {
         assert!(SpaceRole::Owner > SpaceRole::Admin);
         assert!(SpaceRole::Admin > SpaceRole::Member);
+    }
+
+    #[test]
+    fn google_is_not_asked_with_prompt_login() {
+        assert!(!takes_prompt_login("https://accounts.google.com"));
+        assert!(!takes_prompt_login("https://accounts.google.com/"));
+        assert!(takes_prompt_login("https://login.microsoftonline.com/tenant/v2.0"));
+        assert!(takes_prompt_login("https://accounts.google.com.example.org"));
+        assert!(takes_prompt_login("https://id.example.co"));
     }
 
     #[test]

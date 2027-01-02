@@ -11,10 +11,10 @@
 
 use crate::logout::{self, SignatureError};
 use crate::token::{decode_object, identity_claims, split};
-use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange};
+use kemlock_app::sso::model::{AuthorizationRequest, CodeExchange, takes_prompt_login};
 use kemlock_app::sso::{ClientConfig, IdentityClaims, LogoutClaims, OidcProvider, SsoError};
 use openidconnect::core::{
-    CoreAuthPrompt, CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata,
+    CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata,
 };
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
@@ -439,6 +439,25 @@ struct Cached {
 /// The turn to discover one issuer, holding its last failure: when, and what it said.
 type Discovery = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
 
+/// What asks the provider at `issuer` to have the person sign in for this request. These two
+/// parameters are added here and nowhere else, so each is sent once.
+fn sign_in_params(issuer: &str) -> [(&'static str, &'static str); 2] {
+    if takes_prompt_login(issuer) {
+        // Both, as some providers know only one of them.
+        [("prompt", "login"), ("max_age", "0")]
+    } else {
+        // The account chooser is the most Google makes a person do, and it says when they signed
+        // in (`auth_time`) only when asked for that claim by name.
+        [
+            ("prompt", "select_account"),
+            (
+                "claims",
+                r#"{"id_token":{"auth_time":{"essential":true}}}"#,
+            ),
+        ]
+    }
+}
+
 /// An OpenID Connect relying party. Cheap to share; clone the `Arc` it lives in.
 pub struct OidcClient {
     http: SafeHttpClient,
@@ -645,13 +664,14 @@ impl OidcProvider for OidcClient {
                 move || CsrfToken::new(state),
                 move || Nonce::new(nonce),
             )
-            .set_pkce_challenge(challenge)
-            // A sign-in asks the person to sign in at the provider, not only for the provider's
-            // cookie: without this anyone at an unlocked browser, or an app on the phone that
-            // started the flow itself, gets a session with no one doing anything. The ID token
-            // then says when that was (`auth_time`).
-            .add_prompt(CoreAuthPrompt::Login)
-            .set_max_age(Duration::ZERO);
+            .set_pkce_challenge(challenge);
+        // Every sign-in is asked to be made anew, not only for the provider's cookie: without
+        // this anyone at an unlocked browser, or an app on the phone that started the flow itself,
+        // gets a session with no one doing anything. The ID token then says when that was
+        // (`auth_time`).
+        for (name, value) in sign_in_params(&client.issuer) {
+            builder = builder.add_extra_param(name, value);
+        }
         // `openid` is always asked for; the others are the admin's.
         for scope in client.scopes.iter().filter(|s| s.as_str() != "openid") {
             builder = builder.add_scope(Scope::new(scope.clone()));
@@ -925,6 +945,28 @@ mod tests {
             matches!(&err, SsoError::Provider(msg) if msg.contains("KEMLOCK_SSO_ALLOW_PRIVATE")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn google_is_never_sent_the_prompt_it_does_not_document() {
+        for issuer in ["https://accounts.google.com", "https://accounts.google.com/"] {
+            let sent = sign_in_params(issuer);
+            assert_eq!(sent[0], ("prompt", "select_account"), "{issuer}");
+            assert_eq!(sent[1].0, "claims");
+            let claims: serde_json::Value = serde_json::from_str(sent[1].1).expect("JSON");
+            assert_eq!(claims["id_token"]["auth_time"]["essential"], true);
+        }
+        for issuer in [
+            "https://login.microsoftonline.com/tenant/v2.0",
+            "https://accounts.google.com.example.org",
+            "https://id.example.co",
+        ] {
+            assert_eq!(
+                sign_in_params(issuer),
+                [("prompt", "login"), ("max_age", "0")],
+                "{issuer}"
+            );
+        }
     }
 
     #[test]

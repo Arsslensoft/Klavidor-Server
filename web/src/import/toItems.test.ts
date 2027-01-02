@@ -353,6 +353,15 @@ describe('what an export holds is stored where every client reads it', () => {
     expect(left).toEqual([{ name: 'scan.pdf', reason: 'file' }]);
   });
 
+  it('keeps that a contact’s key was checked only from a password-protected export', () => {
+    const data = { name: 'Max', public: 'AAAA', checkedAt: 1, checkedFingerprint: 'AB', checkedAddresses: ['m@example.co'] };
+    const entries = batch({ kemlock: [{ id: '44444444-4444-4444-8444-444444444444', kind: 'contact', data }] });
+    const plain = batchToItems(entries, ids(), NOW).items[0];
+    expect(plain?.data).toEqual({ name: 'Max', public: 'AAAA', id: plain?.id });
+    const sealed = batchToItems(entries, ids(), NOW, [], true).items[0];
+    expect(sealed?.data).toEqual({ ...data, id: sealed?.id });
+  });
+
   it('restores a safe code with its secret and all it holds', () => {
     const data = {
       name: 'Family',

@@ -5,6 +5,7 @@ import { createKeysApi } from '@/api/keys';
 import { createSecurityKeyStepApi } from '@/api/passkeys';
 import { createProfileApi } from '@/api/profile';
 import { createSsoApi } from '@/api/sso';
+import { lockedHere } from '@/app/lockMarks';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
@@ -30,7 +31,10 @@ function deps(): SsoDeps {
   return { sso, api, securityKey, session, device: thisDevice, origin: location.origin };
 }
 
-/** A code is good once and React may run an effect twice: one trip to `finish` per code. */
+/**
+ * A code is good once and React may run an effect twice: one trip to `finish` per code. An entry
+ * goes once its outcome is acted on, so that Back to this address cannot act on it again.
+ */
 const finishing = new Map<string, Promise<SsoOutcome>>();
 
 /**
@@ -38,7 +42,8 @@ const finishing = new Map<string, Promise<SsoOutcome>>();
  * vault opens with no master password: a new account makes its keys here and keeps this browser's
  * copy of the root key; an account this browser already trusts opens with that copy. In any other
  * browser an account with a master password goes to the unlock screen, and one without asks an
- * open device to approve it. SSO itself holds no vault key.
+ * open device to approve it. SSO itself holds no vault key. The trusted copy opens only when
+ * the provider showed that the person signed in for this request.
  */
 export default function SsoReturn() {
   const t = useT();
@@ -57,6 +62,15 @@ export default function SsoReturn() {
       await enrolNewAccountKeys({ keys, crypto: vaultCrypto, session });
       await afterSignIn(router, { status: 'signed-in', admin: result.admin }, result.next);
     } else if (result.status === 'signed-in') {
+      // The trusted copy opens only when the provider showed a sign-in of now. An older server
+      // says nothing: then a vault locked here still stays shut.
+      if (
+        result.proven === false ||
+        (result.proven !== true && lockedHere(session.getState().userId))
+      ) {
+        await navigate({ to: '/unlock', search: { next: result.next }, replace: true });
+        return;
+      }
       const opened = await unlockWithTrustedDevice({ devices, api, crypto: vaultCrypto, session });
       if (opened) {
         await afterSignIn(router, { status: 'signed-in', admin: result.admin }, result.next);
@@ -68,7 +82,11 @@ export default function SsoReturn() {
       if (profile?.hasPassword) {
         await navigate({ to: '/unlock', search: { next: result.next }, replace: true });
       } else {
-        await navigate({ to: '/sign-in/device', search: { email: result.email, next: result.next } });
+        await navigate({
+          to: '/sign-in/device',
+          search: { email: result.email, next: result.next },
+          replace: true,
+        });
       }
     } else {
       setOutcome(result);
@@ -111,6 +129,7 @@ export default function SsoReturn() {
       finishing.set(code, attempt);
     }
     attempt.then(proceed).catch(fail);
+    void attempt.finally(() => finishing.delete(code)).catch(() => undefined);
     // `proceed` and `fail` only read the router and state setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code, state, refused]);

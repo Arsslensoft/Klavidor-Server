@@ -235,6 +235,7 @@ impl App {
                 .collect(),
             ip_header: None,
             browser_extension_ids,
+            sso_allow_unproven_unlock: false,
         };
         let secrets = ApiSecrets {
             prelogin: [9u8; 32],

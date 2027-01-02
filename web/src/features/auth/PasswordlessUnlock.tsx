@@ -1,29 +1,27 @@
 // Opening the vault of an account with no master password (single sign-on or passkeys only), from
 // the unlock screen: it signs in again the way the account does. Nothing opens without that fresh
 // sign-in; this browser's trusted copy of the root key is used only after it, as on the sign-in
-// screen.
+// screen. The single sign-on provider is told to ask for that sign-in anew, whatever session it
+// still holds.
 import { useNavigate, useRouter } from '@tanstack/react-router';
 import { useState } from 'react';
 import { createDevicesApi } from '@/api/devices';
-import { createSsoApi } from '@/api/sso';
 import { signOut } from '@/app/actions';
 import { api, session } from '@/app/services';
 import { vaultCrypto } from '@/crypto-port';
 import { useT } from '@/i18n';
 import '@/i18n/account';
 import { passkeysAvailable } from '@/lib/passkey';
-import { webAddress } from '@/lib/web-address';
 import { Button } from '@/ui/Button';
 import { Icon } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
 import { describePasskeySignInError, describeSignInError } from './describeSignIn';
 import { type PasskeyNotOpened, passkeyNotes } from './passkeyNotes';
-import { beginSso } from './ssoFlow';
+import { signInAgainWithSso } from './signInAgain';
 import { unlockWithTrustedDevice } from './trustedDevice';
 import { usePasskeySignIn } from './usePasskeySignIn';
 
-const ssoApi = createSsoApi(api);
 const devicesApi = createDevicesApi(api);
 
 export function PasswordlessUnlock({
@@ -78,11 +76,7 @@ export function PasswordlessUnlock({
     setPending(true);
     setError(undefined);
     try {
-      const address = webAddress(await beginSso({ sso: ssoApi, origin: location.origin }, email, next), {
-        httpsOnly: true,
-      });
-      if (!address) throw new Error('the sign-in provider returned an invalid authorization address');
-      location.assign(address);
+      await signInAgainWithSso(email, next);
     } catch (caught) {
       setError(describeSignInError(caught));
       setPending(false);

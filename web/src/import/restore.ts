@@ -2,11 +2,15 @@
 // items are taken as they are rather than through the Bitwarden part of the file, which has no
 // place for much of what they hold. Each gets a new id, and what names another item of the export
 // is renamed with it. An export holds no file bytes, so attachments and File items' files can't
-// come back; they are named.
+// come back; they are named. That a contact's key was checked is kept only from a password-protected
+// export: anyone can write those marks into a plain file.
 import { isHiddenKind } from '@/features/vault/kinds';
 import type { ItemData } from '@/features/vault/vault';
 import type { KemlockEntry } from './contract';
 import type { LeftOut, NewItem } from './toItems';
+
+/** What says a person compared a contact's key (kemlock-core `VaultContact`). */
+const CHECK_MARKS = ['checkedAt', 'checkedFingerprint', 'checkedAddresses'];
 
 /** Markers the apps keep about spaces: they belong to the account that wrote them. */
 const INTERNAL_KINDS = ['space-anchors', 'space-bridge', 'space-bridge-closed'];
@@ -27,7 +31,12 @@ export function renamed(value: unknown, ids: ReadonlyMap<string, string>): unkno
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, renamed(entry, ids)]));
 }
 
-export function restoreItems(entries: KemlockEntry[], newId: () => string): { items: NewItem[]; left: LeftOut[] } {
+/** `protectedFile` says the export was opened with its password. */
+export function restoreItems(
+  entries: KemlockEntry[],
+  newId: () => string,
+  protectedFile = false,
+): { items: NewItem[]; left: LeftOut[] } {
   const left: LeftOut[] = [];
   const kept: Array<{ id: string; kind: string; data: Record<string, unknown>; origin: string }> = [];
   const ids = new Map<string, string>();
@@ -49,6 +58,7 @@ export function restoreItems(entries: KemlockEntry[], newId: () => string): { it
     data['id'] = id;
     delete data['spaceId'];
     delete data['collectionId'];
+    if (kind === 'contact' && !protectedFile) for (const mark of CHECK_MARKS) delete data[mark];
     const name = text(data['name']) || text(data['title']) || text(data['issuer']) || kind;
     const attachments = data['attachments'];
     if (Array.isArray(attachments)) {

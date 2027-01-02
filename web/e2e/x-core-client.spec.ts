@@ -475,10 +475,11 @@ test('the web vault and kemlock-core read and write the same vault and space', a
       await openSpace(page);
       const grants = page.getByRole('form', { name: 'Grant access' });
       await grants.getByLabel('Collection', { exact: true }).selectOption({ label: 'Team logins' });
-      await grants.getByLabel('Person or group').selectOption({ label: MEMBER.name });
+      const grantee = `${MEMBER.email} (${MEMBER.name})`;
+      await grants.getByLabel('Person or group').selectOption({ label: grantee });
       await grants.getByLabel('Permission', { exact: true }).selectOption({ label: 'Can view' });
       await grants.getByRole('button', { name: 'Grant', exact: true }).click();
-      await expect(page.locator('.row', { hasText: `${MEMBER.name} → Team logins` })).toContainText('Can view', {
+      await expect(page.locator('.row', { hasText: `${grantee} → Team logins` })).toContainText('Can view', {
         timeout: 60_000,
       });
       // The phone never saw the member's login. It holds it until the owner's browser has signed the list again, seconds

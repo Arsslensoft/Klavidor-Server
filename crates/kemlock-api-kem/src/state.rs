@@ -208,6 +208,9 @@ pub struct ApiConfig {
     /// `KEMLOCK_BROWSER_EXTENSION_IDS`: the ids of the Klavidor browser extensions that may take an
     /// SSO code at their own redirect address. Any other extension gets none.
     pub browser_extension_ids: Vec<String>,
+    /// `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK`: a provider that says nothing of when a person signed
+    /// in may still open a locked web vault.
+    pub sso_allow_unproven_unlock: bool,
 }
 
 /// Secrets derived from `server.key` that the API itself needs.

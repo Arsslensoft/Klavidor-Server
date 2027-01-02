@@ -105,6 +105,8 @@ describe('describeSsoError', () => {
     expect(describeSsoError(refused(404, 'sso-not-configured')).id).toBe('sso.notConfigured');
     expect(describeSsoError(refused(502, 'sso-provider-failed')).id).toBe('sso.providerFailed');
     expect(describeSsoError(refused(401, 'sso-token-refused')).id).toBe('sso.tokenRefused');
+    expect(describeSsoError(refused(403, 'sso-sign-in-not-fresh')).id).toBe('sso.notFresh');
+    expect(describeSsoError(refused(403, 'sso-sign-in-time-missing')).id).toBe('sso.noSignInTime');
   });
 
   it('keeps the other words', () => {

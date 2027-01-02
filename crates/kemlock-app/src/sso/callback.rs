@@ -81,6 +81,8 @@ impl<S: SecretSeal, E: Clock> SsoCallback<S, E> {
                 app_challenge: state.app_challenge,
                 jkt: state.jkt,
                 browser: state.browser,
+                fresh_after: state.fresh_after,
+                must_be_fresh: state.must_be_fresh,
             };
             format!(
                 "code={}&state={}",

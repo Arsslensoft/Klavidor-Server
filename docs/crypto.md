@@ -1080,6 +1080,21 @@ nudging the devices. In the grant, `ownerTold` says whether a warning was delive
 when access can really open. The wait is enforced by the server: it is a rule about when the box is
 handed over, not something the box itself holds.
 
+**The box says nothing of who made it.** Anyone who has the contact's public bundle can seal 64
+bytes to it under this context, the server too. So a server can hand a contact a key of its own with
+items made under it: it learns nothing of the real vault that way, but it could show false content,
+such as other payment details.
+
+**The items say who wrote them.** The list a released contact reads carries each item's write
+signature ("Signed item writes"), and the grant view gives the contact the grantor's signed public
+bundle. A client checks each item under that bundle and shows which ones carry no signature or a
+wrong one. The bundle is the server's word too, so a signature vouches for nothing until the contact
+has compared the bundle's fingerprint with the grantor, which the web vault offers from the time the
+invitation is accepted, and keeps in that browser. What the check does not cover: items written
+before writes were signed, items signed under a key version before the grantor's current one (that
+takes the bundle history, which a contact can't read), and items the server leaves out or serves in
+an earlier revision.
+
 ### Device-approval phrase
 
 A new device shows five words, and the person types all five into the device approving it, so a

@@ -1,5 +1,6 @@
 import { Link, getRouteApi, useNavigate, useRouter } from '@tanstack/react-router';
 import { useEffect, useMemo, useState } from 'react';
+import { createDevicesApi } from '@/api/devices';
 import { createSecurityKeyStepApi } from '@/api/passkeys';
 import { createProfileApi } from '@/api/profile';
 import { signOut } from '@/app/actions';
@@ -11,6 +12,7 @@ import '@/i18n/account';
 import { thisDevice } from '@/lib/device';
 import { safeNext } from '@/lib/safe-next';
 import { AuthPage } from '@/ui/AuthPage';
+import { Button } from '@/ui/Button';
 import { Icon, type IconName } from '@/ui/Icon';
 import { Notice } from '@/ui/Notice';
 import { afterSignIn } from './afterSignIn';
@@ -22,10 +24,12 @@ import { kitAccount } from './kitUnlock';
 import { RecoveryKitUnlock } from './RecoveryKitUnlock';
 import { SecondStep } from './SecondStep';
 import { type SignInStatus, createSignIn } from './signIn';
+import { signInAgainWithSso } from './signInAgain';
 
 const route = getRouteApi('/unlock');
 const securityKey = createSecurityKeyStepApi(api);
 const profiles = createProfileApi(api);
+const devices = createDevicesApi(api);
 
 /** Set for an account with no master password: what it signs in with. */
 interface NoPassword {
@@ -100,6 +104,8 @@ export default function Unlock() {
   const [useKit, setUseKit] = useState(kit === true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReturnType<typeof describeSignInError>>();
+  // The provider's name, once a password was refused because a space asks for single sign-on.
+  const [ssoInstead, setSsoInstead] = useState<string>();
   // What the tab already knows, so the form of a password that does not exist is never shown first.
   const [noPassword, setNoPassword] = useState<NoPassword | undefined>(() =>
     session.passwordless.get() ? { email, provider: undefined } : undefined,
@@ -140,10 +146,25 @@ export default function Unlock() {
       // A challenge that has expired or been used can't be retried: start again from the password.
       if (step === 'code' && secondStepIsOver(caught, described)) setStep('password');
       // Only a password was asked here: no address and no code to be wrong about.
-      // This screen has no single sign-on button, and one would only lead back here.
-      if (described.id === 'error.ssoRequired') setError({ id: 'unlock.ssoRequired' });
-      else setError(step === 'password' && described.id === 'error.credentials' ? { id: 'unlock.wrong' } : described);
+      if (described.id === 'error.ssoRequired') {
+        // Single sign-on opens the vault only with the copy kept for this browser: with none, its
+        // button would only lead back here.
+        const copy = await devices.keyCopy().catch(() => null);
+        const info = copy ? await api.methodsInfo(email).catch(() => undefined) : undefined;
+        setError({ id: copy ? 'unlock.ssoRequired' : 'unlock.ssoRequiredNoCopy' });
+        setSsoInstead(info?.sso?.providerName);
+      } else setError(step === 'password' && described.id === 'error.credentials' ? { id: 'unlock.wrong' } : described);
     } finally {
+      setPending(false);
+    }
+  }
+
+  async function withSso() {
+    setPending(true);
+    try {
+      await signInAgainWithSso(email, next);
+    } catch (caught) {
+      setError(describeSignInError(caught));
       setPending(false);
     }
   }
@@ -185,6 +206,12 @@ export default function Unlock() {
               void run(() => signIn.password(email, password, secretKey, options))
             }
           />
+          {ssoInstead !== undefined ? (
+            <Button block isDisabled={pending} onPress={() => void withSso()}>
+              <Icon name="key" />
+              {t('signIn.ssoNamed', { provider: ssoInstead })}
+            </Button>
+          ) : null}
         </section>
       ) : (
         <SecondStep

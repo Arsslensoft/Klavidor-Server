@@ -49,6 +49,10 @@ describe('sign-in screens once the vault is open', () => {
 });
 
 describe('a locked vault', () => {
+  it('sends Back to the single sign-on return to the unlock screen, not through it again', async () => {
+    expect((await visit('/sign-in/sso?code=c&state=s', 'locked')).pathname).toBe('/unlock');
+  });
+
   it('sends the index to the unlock screen, not the sign-in', async () => {
     expect((await visit('/', 'locked')).pathname).toBe('/unlock');
     expect((await visit('/', 'signed-out')).pathname).toBe('/sign-in');

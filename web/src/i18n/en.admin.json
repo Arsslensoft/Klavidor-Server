@@ -416,6 +416,9 @@
   "admin.users.owner.title": "Change owner",
   "admin.users.owner.new": "New owner of {space}",
   "admin.users.owner.confirm": "Make owner",
+  "admin.users.owner.option": "{email} ({name})",
+  "admin.users.owner.askTitle": "Make {email} the owner?",
+  "admin.users.owner.askBody": "This account will be able to open everything in the space {space}, manage its members and delete it. Check the email address: people choose their own names.",
   "admin.users.owner.queued": "The change of owner of {space} is queued: the space's owners must sign it before it takes effect.",
 
   "admin.events.filter.kind": "Kind of event",

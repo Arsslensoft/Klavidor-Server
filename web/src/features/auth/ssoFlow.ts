@@ -60,6 +60,8 @@ export async function beginSso(
   deps: Pick<SsoDeps, 'sso' | 'origin' | 'storage'>,
   email: string,
   next?: string,
+  /** `freshLogin`: refused unless the provider shows that the person signed in for this. */
+  options: { freshLogin?: boolean } = {},
 ): Promise<string> {
   const verifier = randomText(48);
   const challenge = encodeB64(
@@ -70,6 +72,7 @@ export async function beginSso(
     challenge,
     state,
     redirect: `${deps.origin}${SSO_RETURN_PATH}`,
+    ...(options.freshLogin ? { freshLogin: true } : {}),
   });
   const authorizationUrl = webAddress(started.authorizationUrl, { httpsOnly: true });
   if (!authorizationUrl) {
@@ -81,8 +84,15 @@ export async function beginSso(
 }
 
 export type SsoOutcome =
-  /** Tokens are in, the vault is shut: open it with another device's approval. */
-  | { status: 'signed-in'; email: string; admin: boolean; next?: string | undefined }
+  /** Tokens are in, the vault is shut: open it with another device's approval. `proven`: the
+   * provider showed that the person signed in for this one. */
+  | {
+      status: 'signed-in';
+      email: string;
+      admin: boolean;
+      next?: string | undefined;
+      proven?: boolean | undefined;
+    }
   /** Klavidor's own second step is owed (the provider did not do multi-factor authentication). */
   | { status: 'second-step'; email: string; methods: string[] }
   /** The sign-in made the account, which has no keys: tokens are in and this device makes them. */
@@ -90,7 +100,9 @@ export type SsoOutcome =
   /** The page was reached with no sign-in of ours behind it, or with another `state`. */
   | { status: 'lost' };
 
-let waiting: { challenge: string; next?: string | undefined } | undefined;
+let waiting:
+  | { challenge: string; next?: string | undefined; proven?: boolean | undefined }
+  | undefined;
 
 function signedIn(deps: SsoDeps, email: string, tokens: TokenResponse): void {
   const now = deps.now ?? (() => Date.now());
@@ -124,7 +136,7 @@ export async function completeSso(
     device: deps.device({ email: stash.email }),
   });
   if (finished.status === 'two_factor_required' && finished.challenge) {
-    waiting = { challenge: finished.challenge, next: stash.next };
+    waiting = { challenge: finished.challenge, next: stash.next, proven: finished.provenFresh };
     return { status: 'second-step', email: stash.email, methods: finished.methods ?? ['totp'] };
   }
   if (!finished.tokens) throw new Error('the server answered the sign-in with something unexpected');
@@ -132,7 +144,13 @@ export async function completeSso(
   if (finished.newAccount) {
     return { status: 'new-account', email: stash.email, admin: finished.tokens.admin, next: stash.next };
   }
-  return { status: 'signed-in', email: stash.email, admin: finished.tokens.admin, next: stash.next };
+  return {
+    status: 'signed-in',
+    email: stash.email,
+    admin: finished.tokens.admin,
+    next: stash.next,
+    proven: finished.provenFresh,
+  };
 }
 
 /** The second step, with a code from the authenticator app. */
@@ -143,11 +161,11 @@ export async function secondSsoStep(
   kind: StepCode = 'totp',
 ): Promise<SsoOutcome> {
   if (!waiting) throw new Error('there is no sign-in waiting for a code');
-  const { challenge, next } = waiting;
+  const { challenge, next, proven } = waiting;
   const tokens = await answerStep(deps.api, challenge, code, kind);
   waiting = undefined;
   signedIn(deps, email, tokens);
-  return { status: 'signed-in', email, admin: tokens.admin, next };
+  return { status: 'signed-in', email, admin: tokens.admin, next, proven };
 }
 
 /** Mails a code for the second step. */
@@ -162,7 +180,7 @@ export async function sendSsoMailedCode(deps: SsoDeps): Promise<void> {
  */
 export async function secondSsoKeyStep(deps: SsoDeps, email: string): Promise<SsoOutcome> {
   if (!waiting) throw new Error('there is no sign-in waiting for a key');
-  const { challenge, next } = waiting;
+  const { challenge, next, proven } = waiting;
   const options = await deps.securityKey.options(challenge);
   const credential = await (deps.assert ?? assertWithPasskey)(options);
   const tokens = await deps.securityKey.verify({ challenge, credential }).catch((error: unknown) => {
@@ -171,5 +189,5 @@ export async function secondSsoKeyStep(deps: SsoDeps, email: string): Promise<Ss
   });
   waiting = undefined;
   signedIn(deps, email, tokens);
-  return { status: 'signed-in', email, admin: tokens.admin, next };
+  return { status: 'signed-in', email, admin: tokens.admin, next, proven };
 }

@@ -8,7 +8,7 @@ import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
 import { type Manifest, ciphertextHash } from '@/manifest/format';
 import { createWriteChecker, writeVerdicts } from '@/manifest/writes';
 import { checkedFingerprint, fingerprintText, fingerprintBytes, uuidBytes } from '@/sharing/bundle';
-import { memoryAnchorStore, memoryPinStore } from '@/spaces/anchors';
+import { memoryAnchorStore, memoryPinStore, memoryStores } from '@/spaces/anchors';
 import { makeBundleB64 } from '@/test/bundles';
 import { crypto as writeCrypto, fakeBundleOf, resetFakeCrypto, writeSignatureText } from '@/test/fake-crypto';
 import { NO_CHAIN, fakeBoxSignature, fakeSpaceCrypto } from '@/test/fake-space-crypto';
@@ -52,6 +52,7 @@ import {
   inviteMember,
   itemsToReseal,
   keysAwaitReplacement,
+  acceptAddress,
   loadSpaceDetail,
   memberLabel,
   LIST_RECHECK_MS,
@@ -163,6 +164,53 @@ describe('the space list', () => {
     // A server that doesn't say, and one that has nobody to name.
     api.list.mockResolvedValueOnce([{ ...summary, member: invited, inviterEmail: null }]);
     expect((await loadSpaceList(spaceDeps))[0]).not.toHaveProperty('inviter');
+  });
+});
+
+describe('a member who goes by another address than before', () => {
+  it('is said when the server leaves the address out, beside a name that is another account’s', async () => {
+    const { spaceDeps, api } = deps();
+    const addresses = memoryStores().addresses;
+    await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+
+    api.members.mockResolvedValue(
+      members().map((m) => (m.user === LEE || m.user === THEO ? { ...m, email: '', name: 'Lee Wong' } : m)),
+    );
+    const loaded = await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+    expect(loaded.members.find((m) => m.user === THEO)?.addressWas).toBe('theo@example.co');
+    expect(loaded.members.find((m) => m.user === LEE)?.addressWas).toBe('lee@example.co');
+  });
+
+  it('reads what is known once for a space, and keeps what is new in one go', async () => {
+    const { spaceDeps } = deps();
+    const stores = memoryStores();
+    const load = vi.spyOn(stores.addresses, 'load');
+    const save = vi.spyOn(stores.addresses, 'save');
+    await loadSpaceDetail({ ...spaceDeps, addresses: stores.addresses }, SPACE);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledExactlyOnceWith(ME, { [THEO]: 'theo@example.co', [LEE]: 'lee@example.co' });
+  });
+
+  it('is said beside the new one until the person accepts it', async () => {
+    const { spaceDeps, api } = deps();
+    const addresses = memoryStores().addresses;
+    const first = await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+    expect(first.members.every((m) => m.addressWas === undefined)).toBe(true);
+
+    // The server hands Lee's address to another account, and that account's address to Lee.
+    const swapped = members().map((m) => {
+      if (m.user === LEE) return { ...m, email: 'theo@example.co' };
+      return m.user === THEO ? { ...m, email: 'lee@example.co' } : m;
+    });
+    api.members.mockResolvedValue(swapped);
+    const loaded = await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+    const lee = loaded.members.find((m) => m.user === LEE) as MemberViewDto;
+    expect(lee.addressWas).toBe('lee@example.co');
+
+    await acceptAddress({ ...spaceDeps, addresses }, loaded.view.me.user, lee);
+    const after = await loadSpaceDetail({ ...spaceDeps, addresses }, SPACE);
+    expect(after.members.find((m) => m.user === LEE)?.addressWas).toBeUndefined();
+    expect(after.members.find((m) => m.user === THEO)?.addressWas).toBe('theo@example.co');
   });
 });
 
@@ -885,6 +933,16 @@ describe('changing a space that has a chain', () => {
     expect(api.appendChain).toHaveBeenCalledTimes(1);
     // A space with no chain, or one that isn't checked, is left alone.
     expect(await sealPending(spaceDeps, detail())).toBe(false);
+  });
+
+  it('shares no key while a restore’s returned members wait to be removed or kept', async () => {
+    const { spaceDeps, api, crypto, loaded } = chainedDeps();
+    crypto.built = { ok: true, records: [{ entry: 'ZW50cnk', signature: 'c2ln' }], seals: [], names: [] };
+    if (loaded.trust?.kind !== 'verified') throw new Error('fixture');
+    const returned = { ...loaded, trust: { ...loaded.trust, returned: [LEE] } };
+    expect(await sealPending(spaceDeps, returned)).toBe(false);
+    expect(crypto.changes).toEqual([]);
+    expect(api.appendChain).not.toHaveBeenCalled();
   });
 });
 

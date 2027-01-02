@@ -35,6 +35,9 @@ pub struct SsoConfig {
     /// `KEMLOCK_BROWSER_EXTENSION_IDS`: the ids of the Klavidor browser extensions whose redirect
     /// addresses a `KemlockBrowser` device may use, lower case. Empty: none may.
     pub browser_extension_ids: Vec<String>,
+    /// `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK`: take a sign-in as made anew when the provider says
+    /// nothing of when it happened. Off by default. An old time is refused either way.
+    pub allow_unproven_unlock: bool,
 }
 
 impl SsoConfig {
@@ -44,6 +47,7 @@ impl SsoConfig {
             state_ttl: Duration::minutes(10),
             code_ttl: Duration::minutes(2),
             browser_extension_ids: Vec::new(),
+            allow_unproven_unlock: false,
         }
     }
 
@@ -54,6 +58,12 @@ impl SsoConfig {
             .iter()
             .map(|id| id.trim().to_ascii_lowercase())
             .collect();
+        self
+    }
+
+    /// The same, with `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK` as set.
+    pub fn with_unproven_unlock(mut self, allow: bool) -> Self {
+        self.allow_unproven_unlock = allow;
         self
     }
 

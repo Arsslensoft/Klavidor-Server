@@ -121,6 +121,10 @@ pub struct Config {
     /// issuer configuration targeting private (RFC 1918 / ULA) or loopback addresses. Cloud
     /// metadata and link-local addresses stay blocked either way.
     pub sso_allow_private: bool,
+    /// `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK`, default false: opens a locked web vault after single
+    /// sign-on even when the provider doesn't say when the person signed in (no `auth_time`), so
+    /// that a session left at the provider may open it.
+    pub sso_allow_unproven_unlock: bool,
     /// The TOML file that was read, if any.
     pub config_file: Option<PathBuf>,
     /// The `KEMLOCK_` variables the admin console's settings can be set by (`KEMLOCK_SIGNUPS_ALLOWED`,
@@ -150,6 +154,7 @@ pub(crate) const FILE_KEYS: &[&str] = &[
     "max_connections_per_ip",
     "max_devices_per_account",
     "sso_allow_private",
+    "sso_allow_unproven_unlock",
 ];
 
 #[derive(Debug, Default, Deserialize)]
@@ -172,6 +177,7 @@ struct FileConfig {
     max_connections_per_ip: Option<usize>,
     max_devices_per_account: Option<usize>,
     sso_allow_private: Option<bool>,
+    sso_allow_unproven_unlock: Option<bool>,
 }
 
 fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
@@ -542,6 +548,10 @@ impl Config {
             Some(value) => parse_bool("KEMLOCK_SSO_ALLOW_PRIVATE", &value)?,
             None => file.sso_allow_private.unwrap_or(false),
         };
+        let sso_allow_unproven_unlock = match lookup(env, "KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK") {
+            Some(value) => parse_bool("KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK", &value)?,
+            None => file.sso_allow_unproven_unlock.unwrap_or(false),
+        };
         let settings_env = settings_env(env);
 
         Ok(Config {
@@ -567,6 +577,7 @@ impl Config {
             max_connections_per_ip,
             max_devices_per_account,
             sso_allow_private,
+            sso_allow_unproven_unlock,
             config_file: None,
             settings_env,
         })
@@ -1121,6 +1132,21 @@ mod tests {
                 ("KEMLOCK_CONFIG", "/etc/k.toml")
             ]),
             PathBuf::from("/etc/k.toml")
+        );
+    }
+
+    #[test]
+    fn an_unproven_unlock_is_off_unless_asked_for() {
+        assert!(!config(&[], None).expect("default").sso_allow_unproven_unlock);
+        assert!(
+            config(&[("KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK", "true")], None)
+                .expect("env")
+                .sso_allow_unproven_unlock
+        );
+        assert!(
+            config(&[], Some("sso_allow_unproven_unlock = true\n"))
+                .expect("file")
+                .sso_allow_unproven_unlock
         );
     }
 

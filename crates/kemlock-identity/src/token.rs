@@ -164,6 +164,25 @@ mod tests {
         assert!(claims.amr.is_empty());
         assert!(claims.groups.is_empty());
         assert_eq!(claims.session_id, None);
+        assert_eq!(claims.auth_time, None);
+    }
+
+    #[test]
+    fn auth_time_may_be_written_with_a_fraction() {
+        let claims = identity_claims(&json!({
+            "iss": "i",
+            "sub": "s",
+            "auth_time": 1_800_000_000.7,
+        }))
+        .expect("valid");
+        assert_eq!(claims.auth_time, Some(1_800_000_000));
+        let whole = identity_claims(&json!({
+            "iss": "i",
+            "sub": "s",
+            "auth_time": 1_800_000_000,
+        }))
+        .expect("valid");
+        assert_eq!(whole.auth_time, Some(1_800_000_000));
     }
 
     #[test]

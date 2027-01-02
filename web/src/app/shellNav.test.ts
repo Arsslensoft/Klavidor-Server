@@ -1,18 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { initials, isKindActive, withQuery } from './shellNav';
+import { forNewSearch, initials, isKindActive } from './shellNav';
 
 describe('the header search', () => {
   it('keeps the kind and favourites filters and starts the pages over', () => {
-    expect(withQuery({ kind: 'login', fav: true, page: 3, q: 'old' }, 'bank')).toEqual({
-      kind: 'login',
-      fav: true,
-      q: 'bank',
-    });
+    expect(forNewSearch({ kind: 'login', fav: true, page: 3 })).toEqual({ kind: 'login', fav: true });
   });
 
-  it('removes q for an empty box, and keeps the rest', () => {
-    expect(withQuery({ kind: 'note', q: 'old', page: 2 }, '')).toEqual({ kind: 'note' });
-    expect(withQuery({}, '')).toEqual({});
+  it('puts no search words in the address', () => {
+    expect(forNewSearch({ kind: 'note', q: 'old', page: 2 })).toEqual({ kind: 'note' });
+    expect(forNewSearch({})).toEqual({});
   });
 });
 

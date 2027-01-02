@@ -147,6 +147,9 @@ pub(crate) struct GrantViewDto {
     pub(crate) grantor_email: Option<String>,
     /// On the grantor's side, while the contact waits for confirmation.
     pub(crate) contact_keys: Option<ContactKeysDto>,
+    /// On the contact's side once accepted: the grantor's signed bundle, which checks the write
+    /// signatures of the items handed over. Compare its fingerprint with the grantor.
+    pub(crate) grantor_keys: Option<ContactKeysDto>,
 }
 
 impl GrantViewDto {
@@ -155,6 +158,7 @@ impl GrantViewDto {
             grant: EmergencyGrantDto::from_grant(&v.grant, v.warned_at),
             grantor_email: v.grantor_email.as_ref().map(|e| e.as_str().to_owned()),
             contact_keys: v.contact_keys.as_ref().map(ContactKeysDto::from_keys),
+            grantor_keys: v.grantor_keys.as_ref().map(ContactKeysDto::from_keys),
         }
     }
 }
@@ -221,6 +225,15 @@ pub(crate) struct EmergencyItemDto {
     /// The wrapped item key, base64url.
     pub(crate) item_key: String,
     pub(crate) updated_at: String,
+    /// The account that signed this revision (docs/crypto.md, "Signed item writes"), with the two
+    /// members below; all three are absent on an item written without a signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) writer: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_key_version: Option<u32>,
+    /// The writer's signature of the write, base64url.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) write_signature: Option<String>,
 }
 
 impl EmergencyItemDto {
@@ -233,6 +246,12 @@ impl EmergencyItemDto {
             ciphertext: b64url::encode(item.ciphertext.as_deref()?),
             item_key: b64url::encode(item.item_key.as_deref()?),
             updated_at: iso(item.updated_at),
+            writer: item.signature.as_ref().map(|s| s.writer.0),
+            writer_key_version: item.signature.as_ref().map(|s| s.key_version),
+            write_signature: item
+                .signature
+                .as_ref()
+                .map(|s| b64url::encode(&s.signature)),
         })
     }
 }

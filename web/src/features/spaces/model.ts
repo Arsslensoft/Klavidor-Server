@@ -42,7 +42,7 @@ import {
 import type { AcceptedList } from '@/manifest/keeper';
 import type { WriteVerdict } from '@/manifest/writes';
 import { type Fingerprint, fingerprintBytes } from '@/sharing/bundle';
-import type { AnchorStore, PinStore, RestoreStore, SignedFloor } from '@/spaces/anchors';
+import type { AddressStore, AnchorStore, PinStore, RestoreStore, SignedFloor } from '@/spaces/anchors';
 import type { ChainedSpaceStore } from '@/spaces/chainedSync';
 import type { SpaceCrypto } from '@/spaces/crypto';
 import { openSpaceKeys } from './keys';
@@ -77,6 +77,8 @@ export interface SpaceDeps {
   chainedSpaces?: ChainedSpaceStore;
   /** Where it keeps the members whose fingerprint a person compared here. */
   pins?: PinStore;
+  /** Where it keeps the address it knows each account by. */
+  addresses?: AddressStore;
   /** What it keeps for restored servers (`ChainDeps`). */
   restores?: RestoreStore;
   atHome?: (spaceId: string) => Promise<boolean>;
@@ -692,7 +694,7 @@ export async function loadSpaceDetail(deps: SpaceDeps, spaceId: string): Promise
     const members = [ownRow(served.me)];
     return { view: served, members, readable: false, trust, name: null, collections: [], groups: [] };
   }
-  const servedMembers = await membersAsked;
+  const servedMembers = await markChangedAddresses(deps, me, await membersAsked);
   // Unknown when it can't be read: a change then meets the home's own refusal.
   const held =
     trust.kind === 'verified' ? await deps.servers?.(spaceId).catch(() => null) : null;
@@ -1045,6 +1047,39 @@ export async function confirmMember(
   });
 }
 
+/** A member's address; empty for an account that comes with its id or nothing in its place. */
+const addressOf = (member: MemberViewDto) => (member.email === member.user ? '' : (member.email ?? ''));
+
+/**
+ * Names and addresses are the server's word, in a space with a chain too: the chain holds account
+ * ids only. The address this browser knows each account by is kept, and one that differs now is
+ * said beside it until the person accepts it.
+ */
+async function markChangedAddresses(deps: SpaceDeps, me: string, members: MemberViewDto[]): Promise<MemberViewDto[]> {
+  const store = deps.addresses;
+  if (!store) return members;
+  // What can't be read or kept is no reason to hide the space.
+  const known = await store.load(me).catch(() => null);
+  if (!known) return members;
+  const first: Record<string, string> = {};
+  const marked = members.map((member) => {
+    if (member.user === me) return member;
+    const address = addressOf(member);
+    const was = known[member.user];
+    // Leaving an address out is a change too: the name beside it may be another account's.
+    if (was !== undefined && was !== address) return { ...member, addressWas: was };
+    if (was === undefined && address) first[member.user] = address;
+    return member;
+  });
+  if (Object.keys(first).length > 0) await store.save(me, first).catch(() => undefined);
+  return marked;
+}
+
+/** The person accepted the address a member goes by now. */
+export async function acceptAddress(deps: SpaceDeps, me: string, member: MemberViewDto): Promise<void> {
+  await deps.addresses?.save(me, { [member.user]: addressOf(member) });
+}
+
 /**
  * Pins a member: a person compared their fingerprint, here, with what their own app shows, and it
  * matched. Confirmations they made are then trusted in this browser, and so are they as a
@@ -1353,13 +1388,21 @@ export function isOnlyOwner(detail: Pick<SpaceDetail, 'view' | 'members'>): bool
   );
 }
 
+/** Whether a restore brought back members nobody has decided about yet. */
+export function sealingHeld(detail: SpaceDetail): boolean {
+  if (detail.trust?.kind !== 'verified') return false;
+  return (detail.trust.returned?.length ?? 0) > 0 || spaceWritesHeld(detail.view.space.id);
+}
+
 /**
  * Shares the keys this account holds with the members who are awaiting them ("Using the state",
  * "Sealing"): a member confirmed by someone who didn't hold a key waits for the next holder to
  * open the space. Makes no record when no one awaits a key this browser holds. Says whether it did.
+ * Nothing is sealed while a restored server's returned members wait to be removed or kept: they are
+ * among those who would be sealed to.
  */
 export async function sealPending(deps: SpaceDeps, detail: SpaceDetail): Promise<boolean> {
-  if (detail.trust?.kind !== 'verified' || !detail.readable) return false;
+  if (detail.trust?.kind !== 'verified' || !detail.readable || sealingHeld(detail)) return false;
   const { appended } = await appendChange(deps, detail, { action: 'seal' });
   return appended;
 }

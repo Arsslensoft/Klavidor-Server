@@ -38,6 +38,13 @@ pub(crate) struct SsoState {
     /// extension's, and `finish` must see that kind of device.
     #[serde(default)]
     pub(crate) browser: bool,
+    /// An `auth_time` from this time on (Unix seconds) shows that the person signed in at the
+    /// provider for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fresh_after: Option<i64>,
+    /// The client wants the sign-in only if that is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) must_be_fresh: bool,
 }
 
 /// What `finish` needs, from the callback.
@@ -54,6 +61,12 @@ pub(crate) struct SsoCode {
     /// Carried from `SsoState::browser`.
     #[serde(default)]
     pub(crate) browser: bool,
+    /// Carried from `SsoState::fresh_after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fresh_after: Option<i64>,
+    /// Carried from `SsoState::must_be_fresh`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) must_be_fresh: bool,
 }
 
 /// The provider's address, for a browser that is sent to the server's own first.
@@ -128,6 +141,8 @@ mod tests {
             redirect: "kemlock://sso".into(),
             jkt: "j".into(),
             browser: false,
+            fresh_after: None,
+            must_be_fresh: false,
         }
     }
 

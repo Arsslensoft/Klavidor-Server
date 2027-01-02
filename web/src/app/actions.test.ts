@@ -3,13 +3,14 @@ import { vaultCrypto } from '@/crypto-port';
 import { fakeCalls } from '@/test/fake-crypto';
 import { ApiError } from '@/api/errors';
 import { onLeaving } from './forget';
+import { lockedHere } from './lockMarks';
 import { REVOKE_RETRY_MS, SERVER_SIGN_OUT_MS, forgetEndedSession, keepRevoking, lockVault, signOut } from './actions';
 import { queryClient, session } from './services';
 
 beforeEach(() => queryClient.clear());
 
 describe('locking the vault', () => {
-  it('drops the decrypted spaces and Sends too, and keeps the config and placement', async () => {
+  it('drops the decrypted spaces and Sends too, and what the server said of the account, but keeps the config', async () => {
     session.signedIn({ email: 'sam@example.co', userId: 'u', deviceId: 'd', admin: false });
     session.unlocked();
     queryClient.setQueryData(['vault'], []);
@@ -24,7 +25,8 @@ describe('locking the vault', () => {
       expect(queryClient.getQueryData(key), key.join('/')).toBeUndefined();
     }
     expect(queryClient.getQueryData(['config'])).toEqual({ setup: 'complete' });
-    expect(queryClient.getQueryData(['placement'])).toEqual({ ready: true });
+    // It names the account's devices and spaces: the next one to sign in here must not see it.
+    expect(queryClient.getQueryData(['placement'])).toBeUndefined();
     session.end();
   });
 
@@ -55,6 +57,22 @@ describe('locking the vault', () => {
   });
 });
 
+describe('the mark a lock leaves', () => {
+  it('stays until the vault is opened again, signing out included', async () => {
+    session.signedIn({ email: 'sam@example.co', userId: 'marked', deviceId: 'd', admin: false });
+    session.unlocked();
+    expect(lockedHere('marked')).toBe(false);
+    await lockVault();
+    expect(lockedHere('marked')).toBe(true);
+    await signOut({ server: false });
+    expect(lockedHere('marked')).toBe(true);
+    session.signedIn({ email: 'sam@example.co', userId: 'marked', deviceId: 'd', admin: false });
+    session.unlocked();
+    expect(lockedHere('marked')).toBe(false);
+    session.end();
+  });
+});
+
 describe('a lock with a write still to be listed', () => {
   it('takes the vault off the screen at once and keeps only the keys until it is done', async () => {
     let finish: () => void = () => undefined;
@@ -80,8 +98,10 @@ describe('forgetting what a session decrypted', () => {
   it('drops the cached data and keeps the config routing needs', () => {
     queryClient.setQueryData(['vault'], [{ id: 'previous user item' }]);
     queryClient.setQueryData(['devices', 'list'], []);
+    queryClient.setQueryData(['placement'], { devices: ['the previous user’s'] });
     queryClient.setQueryData(['config'], { setup: 'complete' });
     forgetEndedSession();
+    expect(queryClient.getQueryData(['placement'])).toBeUndefined();
     expect(queryClient.getQueryData(['vault'])).toBeUndefined();
     expect(queryClient.getQueryData(['devices', 'list'])).toBeUndefined();
     expect(queryClient.getQueryData(['config'])).toEqual({ setup: 'complete' });

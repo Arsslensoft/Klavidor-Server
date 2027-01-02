@@ -404,6 +404,25 @@ describe('SpaceDetailView', () => {
     });
   });
 
+  it('says whose address stands behind a name wherever something is given or taken', async () => {
+    const base = detail();
+    const twins = {
+      ...base,
+      members: base.members.map((m) => (m.user === THEO ? { ...m, name: 'Lee Wong' } : m)),
+    };
+    view({ detail: twins });
+    const form = screen.getByRole('form', { name: 'Grant access' });
+    const options = within(within(form).getByLabelText('Person or group'))
+      .getAllByRole('option')
+      .map((option) => option.textContent);
+    for (const other of twins.members.filter((m) => m.name === 'Lee Wong' && m.email)) {
+      expect(options).toContain(`${other.email} (Lee Wong)`);
+    }
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole('button', { name: 'Revoke Lee Wong' })[0] as HTMLElement);
+    expect(within(await screen.findByRole('dialog')).getByText(/^Account: .+@.+ \(Lee Wong\)$/)).toBeInTheDocument();
+  });
+
   it('grants a collection to a person', async () => {
     const props = view();
     const user = userEvent.setup();
@@ -619,7 +638,8 @@ describe('SpaceDetailView', () => {
         keysRolledBack: true,
       },
     });
-    expect(screen.getByText(/Removed members who would be back:/)).toBeInTheDocument();
+    // The address goes with the name: a name is whatever its account chose.
+    expect(screen.getByText(/Removed members who would be back: lee@example\.co \(Lee Wong\)\./)).toBeInTheDocument();
     expect(screen.getByText(/there may be more than is listed here/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: "Use the server's copy" }));
     expect(acceptRestore).toHaveBeenCalled();
