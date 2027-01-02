@@ -52,7 +52,7 @@ async fn scene() -> Scene {
     scene_on(App::new(true)).await
 }
 
-/// The grantor's phone: the apps may still confirm a contact without a proof.
+/// The grantor's phone.
 fn phone() -> Value {
     json!({"name": "Phone", "kind": "kemlock-android"})
 }
@@ -167,11 +167,12 @@ impl Scene {
             )
             .await;
         assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+        let proof = password_proof(&self.sam, GRANTOR).await;
         let confirmed = self
             .sam(
                 "POST",
                 &format!("/kem/v1/emergency/grants/{id}/confirm"),
-                Some(json!({"sealedKey": sealed_box()})),
+                Some(json!({"sealedKey": sealed_box(), "proof": proof})),
             )
             .await;
         assert_eq!(confirmed.status, StatusCode::OK, "{:?}", confirmed.json());
@@ -203,11 +204,12 @@ async fn a_box_for_another_key_version_is_a_409_and_stores_nothing() {
     let current = stale.json()["currentKeyVersion"].clone();
     assert!(current.is_number(), "{:?}", stale.json());
     // Still waiting for a confirmation, and the right version is kept.
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let kept = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box(), "keyVersion": current})),
+            Some(json!({"sealedKey": sealed_box(), "keyVersion": current, "proof": proof})),
         )
         .await;
     assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.json());
@@ -234,11 +236,12 @@ async fn a_box_without_a_key_version_is_refused_when_the_keys_are_replaced_insid
         store.put_user(user);
     });
 
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let refused = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box()})),
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
         )
         .await;
 
@@ -299,11 +302,12 @@ async fn the_whole_path_from_invitation_to_the_sealed_key() {
     assert_eq!(view["grantorKeys"], Value::Null);
     assert!(view["contactKeys"]["keyVersion"].is_number());
 
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let confirmed = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box()})),
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
         )
         .await;
     assert_eq!(confirmed.status, StatusCode::OK, "{:?}", confirmed.json());
@@ -404,6 +408,9 @@ async fn the_grantor_can_approve_early() {
 #[tokio::test]
 async fn a_session_alone_cannot_skip_the_wait() {
     let s = scene().await;
+    // Confirming now spends a proof, as approving does, so this test needs more than the
+    // default ten sign-in tries a minute.
+    s.app.api.limits.sign_in.set_limit(30);
     let id = s.confirmed("view", 30).await;
     s.kim(
         "POST",
@@ -772,10 +779,11 @@ async fn a_request_that_is_refused_for_its_state_uses_none_of_the_budget() {
         assert!(early.status.is_client_error());
     }
     s.kim("POST", &path("accept"), None).await;
+    let proof = password_proof(&s.sam, GRANTOR).await;
     s.sam(
         "POST",
         &path("confirm"),
-        Some(json!({"sealedKey": sealed_box()})),
+        Some(json!({"sealedKey": sealed_box(), "proof": proof})),
     )
     .await;
     let asked = s.kim("POST", &path("initiate"), None).await;
@@ -1164,7 +1172,7 @@ async fn a_web_vault_session_alone_cannot_confirm_a_contact() {
 }
 
 #[tokio::test]
-async fn only_the_apps_and_the_extension_may_confirm_a_contact_without_a_proof() {
+async fn every_client_needs_a_proof_to_confirm_a_contact() {
     let s = scene().await;
     let id = s.invite("view", 7).await;
     let accepted = s
@@ -1177,7 +1185,7 @@ async fn only_the_apps_and_the_extension_may_confirm_a_contact_without_a_proof()
     assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
     let confirm = format!("/kem/v1/emergency/grants/{id}/confirm");
 
-    for kind in ["kemlock-cli", "amethystora"] {
+    for kind in ["kemlock-android", "kemlock-cli", "amethystora"] {
         let other = s.app.client();
         let signed = sign_in_reply(&other, GRANTOR, json!({"name": "Other", "kind": kind})).await;
         let session = Session::from_tokens(&signed.json()["tokens"]);
@@ -1190,7 +1198,12 @@ async fn only_the_apps_and_the_extension_may_confirm_a_contact_without_a_proof()
                 Some(json!({"sealedKey": sealed_box()})),
             )
             .await;
-        assert_eq!(bare.status, StatusCode::FORBIDDEN, "{kind}: {:?}", bare.json());
+        assert_eq!(
+            bare.status,
+            StatusCode::FORBIDDEN,
+            "{kind}: {:?}",
+            bare.json()
+        );
         assert_eq!(bare.problem(), "proof-required");
     }
 

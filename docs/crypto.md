@@ -1058,10 +1058,8 @@ the box. A box opened under another context label fails. Contexts in use:
 ### Emergency access: when the box is handed out
 
 Confirming a contact (`POST .../emergency/grants/{id}/confirm`, which stores the box) takes the
-`proof` an early approval takes. A session of the Android or iOS app or of the browser extension that
-sends none is still accepted, until the released ones send it; every other session (the web vault,
-the command line, the desktop) gets `403 proof-required`. A client sends `proof` only to a server
-that lists `emergency-proof`: an older one refuses the field.
+`proof` an early approval takes. A session that sends none gets `403 proof-required`. A client
+sends `proof` only to a server that lists `emergency-proof`: an older one refuses the field.
 
 The server hands the `"emergency-access"` box to the contact only once the grant is approved: by
 the owner, with a fresh proof, or by an hourly timer after the contact asked. The timer approves

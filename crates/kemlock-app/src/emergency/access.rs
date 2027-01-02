@@ -196,11 +196,21 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         actor: &Actor,
         id: GrantId,
         sealed_key: &[u8],
+        key_version: Option<u32>,
     ) -> Result<(), AppError> {
         let mut grant = self.owned(actor, id).await?;
         grant
             .confirm(sealed_key.to_vec(), self.env.now())
-            .map_err(grant_error)
+            .map_err(grant_error)?;
+        if let Some(key_version) = key_version {
+            let account = self.account(actor.user).await?;
+            if account.key_version != 0 && account.key_version != key_version {
+                return Err(AppError::StaleKeyVersion {
+                    current: account.key_version,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// [`confirm`](EmergencyAccess::confirm) with a box of the root key at `key_version`: refused

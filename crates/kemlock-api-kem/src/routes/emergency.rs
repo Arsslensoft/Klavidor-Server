@@ -24,10 +24,10 @@ use kemlock_app::emergency::{
     ContactKeys, EmergencyAccess, EmergencyOverview, EmergencyRepo, GrantView, KeyRelease,
 };
 use kemlock_app::notices::{Notice, Notices, SecurityChange, SecurityChangeNotice};
-use kemlock_app::ports::{DeviceRepo, TokenSigner, UserRepo};
+use kemlock_app::ports::{TokenSigner, UserRepo};
 use kemlock_app::{AppError, b64url};
 use kemlock_domain::unlock::{EmergencyGrant, EmergencyKind, EmergencyState, GrantId};
-use kemlock_domain::{DeviceKind, Email, Item, VersionVector};
+use kemlock_domain::{Email, Item, VersionVector};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -67,9 +67,7 @@ pub(crate) struct EmergencyConfirmRequest {
     /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
     /// version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
-    /// The fresh proof of the grantor, as an early approval takes it. A session of the Android or
-    /// iOS app or of the browser extension that sends none is let through for now; any other must
-    /// send it.
+    /// The fresh proof of the grantor, as an early approval takes it.
     pub(crate) proof: Option<FreshProof>,
 }
 
@@ -373,8 +371,7 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
     }
 
     /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key. The
-    /// contact can come to open the vault from then on, so it takes a fresh proof of the grantor;
-    /// the apps and extension released before the proof send none and are let through.
+    /// contact can come to open the vault from then on, so it takes a fresh proof of the grantor.
     pub(crate) async fn handle_emergency_confirm(
         State(api): State<Self>,
         authed: Authed,
@@ -384,36 +381,17 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
         let id = grant_id(&id)?;
         let request: EmergencyConfirmRequest = body.json()?;
         let sealed_key = decode("sealedKey", &request.sealed_key)?;
-        // The apps and the extension are let through without a proof until the released ones send
-        // it (`emergency-proof` tells them this server takes it). Every other session needs it.
-        let may_send_none = DeviceRepo::get(&api.store, authed.actor.device)
-            .await
-            .map_err(AppError::from)?
-            .is_some_and(|device| {
-                matches!(
-                    device.kind,
-                    DeviceKind::KemlockAndroid
-                        | DeviceKind::KemlockIos
-                        | DeviceKind::KemlockBrowser
-                )
-            });
-        if !may_send_none || request.proof.is_some() {
-            guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
-            // What can be known to be wrong is said before the proof is spent.
-            api.emergency_access()
-                .check_confirm(&authed.actor, id, &sealed_key)
-                .await?;
-            require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
-        }
+        guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
+        // What can be known to be wrong is said before the proof is spent.
+        // A client that doesn't say made the box for the keys its session saw.
+        let key_version = request.key_version.or(Some(authed.key_version));
+        api.emergency_access()
+            .check_confirm(&authed.actor, id, &sealed_key, key_version)
+            .await?;
+        require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
         let grant = api
             .emergency_access()
-            .confirm_at(
-                &authed.actor,
-                id,
-                sealed_key,
-                // A client that doesn't say made the box for the keys its session saw.
-                request.key_version.or(Some(authed.key_version)),
-            )
+            .confirm_at(&authed.actor, id, sealed_key, key_version)
             .await?;
         // A confirmed contact can come to open the vault, so the grantor is told by mail.
         match UserRepo::by_id(&api.store, authed.actor.user).await {
@@ -652,7 +630,7 @@ fn doc_accept() {}
     request_body = EmergencyConfirmRequest,
     responses(
         (status = 200, description = "Confirmed; the sealed key is stored", body = EmergencyGrantDto),
-        (status = 403, description = "`proof-required`: no fresh `proof` from a session that must send one; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "`proof-required`: no fresh `proof`; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
