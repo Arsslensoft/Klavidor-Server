@@ -104,6 +104,37 @@ describe('moving an item to another owner', () => {
     expect(moved.data?.['password']).toBe('pw');
   });
 
+  it('goes into a space without the passwords it replaced, which stay out of the members’ reach', async () => {
+    const { deps, store } = setup();
+    const original = await made(deps, store, '00000000-0000-4000-8000-0000000000a2', {
+      name: 'VPN',
+      password: 'pw',
+      previousPasswords: [{ password: 'before', replacedAt: 1 }],
+      passwordHistory: [{ password: 'older', replacedAt: '2020-01-01T00:00:00Z' }],
+    });
+    const moved = await moveItem({ ...deps, newId: () => NEW_ID }, store, original, {
+      owner: SPACE_OWNER,
+      collectionId: COLLECTION,
+    });
+    expect(moved.data).not.toHaveProperty('previousPasswords');
+    expect(moved.data).not.toHaveProperty('passwordHistory');
+    expect(moved.data?.['password']).toBe('pw');
+  });
+
+  it('warns that a login holding passkeys hands them to the space', () => {
+    const login = {
+      id: 'i1',
+      owner: USER_OWNER,
+      kind: 'login',
+      revision: 1,
+      data: { name: 'Shop', passkeys: [{ rpId: 'shop.example' }] },
+    } as unknown as VaultItem;
+    const target = { owner: SPACE_OWNER, collectionId: COLLECTION };
+    expect(sharesPasskey(login, target)).toBe(true);
+    expect(passkeySite(login)).toBe('shop.example');
+    expect(sharesPasskey({ ...login, data: { name: 'Shop' } }, target)).toBe(false);
+  });
+
   it('makes it again in the collection under a new id and deletes the old one, in one batch', async () => {
     const { batches, store, deps } = setup();
     const original = await made(deps, store, '00000000-0000-4000-8000-0000000000a1', {

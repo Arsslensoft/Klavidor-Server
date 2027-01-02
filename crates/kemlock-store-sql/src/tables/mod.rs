@@ -7,6 +7,7 @@
 pub(crate) mod account_bundles;
 pub(crate) mod admin;
 pub(crate) mod agents;
+pub(crate) mod attachment_origins;
 pub(crate) mod attachments;
 pub(crate) mod auth_requests;
 pub(crate) mod blob_deletions;
@@ -49,6 +50,7 @@ pub(crate) mod server_meta;
 pub(crate) mod settings;
 pub(crate) mod sign_in_log;
 pub(crate) mod sign_in_starts;
+pub(crate) mod signed_files;
 pub(crate) mod signed_manifests;
 pub(crate) mod signed_writes;
 pub(crate) mod space_chain;

@@ -18,6 +18,7 @@ use crate::extract::{Authed, Body, ClientIp, Proof, RefreshProof, SecureConnecti
 use crate::problem::{Problem, rate_limited};
 use crate::ratelimit::ip_key;
 use crate::replay::Full;
+use crate::routes::view::MaybeView;
 use crate::signlog::{signed_in_ids, token_ids};
 use crate::state::{Api, Crypto, Store};
 use axum::Json;
@@ -188,7 +189,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
-        attempts::count_start(&api, &credential, ip).await?;
+        attempts::count_start(&api, &credential, None).await?;
         let response = api
             .register_for(&request.email, invitation.is_some())
             .start(RegisterStartInput {
@@ -306,7 +307,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         // The login state is bound to the DPoP key that asks for it.
         let started = api
             .sign_in()
@@ -364,11 +365,15 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // Wrong passwords count per account and source address, reserved before the password is
         // looked at: the name comes from the request, so a count on the name alone would let
         // anyone lock the owner out.
+        let proven = api
+            .sign_in()
+            .proves_password(&login_state, &proof.jkt, &finalization, None);
         let attempt = attempts::begin_password_attempt(
             &api,
             "acct",
             &credential_id(&request.email),
             proof.ip,
+            proven,
         )
         .await?;
         let mut sign_in = api.sign_in();
@@ -497,7 +502,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         // The answer for an address that has an account tests one password of it.
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, ip)?;
-        attempts::count_start(&api, &credential, ip).await?;
+        attempts::count_start(&api, &credential, None).await?;
         let started = api
             .register_for(&request.email, invitation.is_some())
             .start_v2(RegisterStartInput {
@@ -606,7 +611,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled_email(&request.email).await?;
         let credential = credential_id(&request.email);
         attempts::begin_guess(&api, &credential, proof.ip)?;
-        attempts::count_start(&api, &credential, proof.ip).await?;
+        attempts::count_start(&api, &credential, Some(&proof.jkt)).await?;
         let started = api
             .sign_in()
             .start_v2(OpaqueStartInput {
@@ -663,11 +668,18 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             Ok(false) => return Err(Problem::bad_request("the login state was already used")),
             Err(Full) => return Err(Problem::overloaded()),
         }
+        let proven = api.sign_in().proves_password(
+            &login_state,
+            &proof.jkt,
+            &finalization,
+            Some(&device_mac),
+        );
         let attempt = attempts::begin_password_attempt(
             &api,
             "acct",
             &credential_id(&request.email),
             proof.ip,
+            proven,
         )
         .await?;
         let mut sign_in = api.sign_in();
@@ -732,7 +744,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.settled(user).await?;
         // A refused device proof is no wrong try.
         let second_key = device_proof::at_sign_in(second.as_ref(), &dpop, &challenge)?;
-        attempts::reserve_second_step(&api, user, now).await?;
+        api.take_challenge(user, &challenge, now)?;
+        if let Err(error) = attempts::reserve_second_step(&api, user, now).await {
+            api.release_challenge(&challenge);
+            return Err(error);
+        }
         let mut sign_in = api.sign_in();
         sign_in.sessions.second_key = second_key;
         let finished = sign_in
@@ -746,12 +762,10 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         attempts::settle_second_step(&api, user, &finished).await;
         api.log_attempt(api.attempt("two-factor", Some(user), &finished, proof.ip, token_ids))
             .await;
-        let tokens = finished?;
-        match api.consume_challenge(&challenge, now) {
-            Ok(true) => {}
-            Ok(false) => return Err(AppError::ChallengeExpired.into()),
-            Err(Full) => return Err(Problem::overloaded()),
+        if finished.is_err() {
+            api.release_challenge(&challenge);
         }
+        let tokens = finished?;
         announce(&api, &tokens, proof.ip).await;
         let mut answer = token_response(&tokens, now);
         answer.move_grant = api.move_grant(&challenge, &proof.jkt).await;
@@ -765,6 +779,7 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         State(api): State<Self>,
         proof: RefreshProof,
         dpop: DpopText,
+        MaybeView(view): MaybeView,
         body: Body,
     ) -> Result<Json<TokenResponse>, Problem> {
         let request: RefreshRequest = body.json()?;
@@ -794,9 +809,25 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
                 api.now(),
             );
         }
-        api.log_attempt(api.attempt("refresh", None, &refreshed, proof.ip, token_ids))
-            .await;
+        // A token that names no session says nothing about anyone, and anyone can make one up:
+        // those are not logged.
+        if !matches!(refreshed, Err(AppError::Unauthorized)) {
+            api.log_attempt(api.attempt("refresh", None, &refreshed, proof.ip, token_ids))
+                .await;
+        }
         let tokens = refreshed?;
+        if let Some(view) = view
+            && view
+                .is_replica_account(tokens.user)
+                .await
+                .map_err(|e| Problem::from(AppError::from(e)))?
+            && !view
+                .device_listed_by_every_home(tokens.user, tokens.device, &proof.jkt)
+                .await
+                .map_err(|e| Problem::from(AppError::from(e)))?
+        {
+            return Err(AppError::Unauthorized.into());
+        }
         Ok(Json(token_response(&tokens, api.now())))
     }
 
@@ -868,18 +899,16 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         guard(&api.limits.sign_in, &ip_key(authed.ip), now)?;
         guard(&api.limits.sign_in, &format!("totp:{user}"), now)?;
         // Nothing to turn off is said before the proof is spent.
-        let on = TwoFactorRepo::list(&api.store, user)
-            .await
-            .map_err(AppError::from)?
-            .into_iter()
-            .any(|row| row.method == TwoFactorMethod::Totp && row.enabled);
-        if !on {
+        let enrolled = super::two_step::enrolled_at(&api, user, TwoFactorMethod::Totp).await?;
+        super::two_step::require_proof_via_api(&api, &authed, user, &request.proof, true).await?;
+        // The authenticator the proof was asked for, not one set up while it was checked.
+        let removed =
+            TwoFactorRepo::remove_enrolment(&api.store, user, TwoFactorMethod::Totp, enrolled)
+                .await
+                .map_err(AppError::from)?;
+        if !removed {
             return Err(AppError::NotFound.into());
         }
-        super::two_step::require_proof_via_api(&api, &authed, user, &request.proof, true).await?;
-        TwoFactorRepo::remove(&api.store, user, TwoFactorMethod::Totp)
-            .await
-            .map_err(AppError::from)?;
         super::two_step::announce_change(&api, &authed, "totp", false).await;
         Ok(StatusCode::NO_CONTENT)
     }

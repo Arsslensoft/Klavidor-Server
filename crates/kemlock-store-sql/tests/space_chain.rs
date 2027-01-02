@@ -1308,6 +1308,13 @@ async fn chain_usage_counts_what_one_account_signed_lately(store: &SqlStore) {
         records.push(r);
     }
     let last = head(records.last().expect("records"));
+    // The entry bytes of Lee's three, and of the two of them from 3000 on.
+    let lengths: Vec<u64> = records
+        .iter()
+        .filter(|r| r.by == lee)
+        .map(|r| u64::try_from(r.entry.len()).expect("short"))
+        .collect();
+    assert_eq!(lengths.len(), 3);
     assert_eq!(
         store
             .chain_append(space, append(Some(first), records))
@@ -1322,6 +1329,10 @@ async fn chain_usage_counts_what_one_account_signed_lately(store: &SqlStore) {
         .await
         .expect("usage");
     assert_eq!((usage.by_member_hour, usage.by_member_day), (2, 3));
+    assert_eq!(
+        (usage.by_member_hour_bytes, usage.by_member_day_bytes),
+        (lengths[1] + lengths[2], lengths.iter().sum::<u64>())
+    );
     // Sam signed the first record and the third.
     let usage = store
         .chain_usage(space, sam, 1_780_003_050, 1_779_999_999)
@@ -1505,9 +1516,10 @@ async fn a_row_saying_owner_where_the_chain_does_not_deletes_nothing() {
         device: DeviceId::random(),
         admin: false,
     };
+    // The chain does not hold them confirmed, so the space reads as absent.
     assert_eq!(
         deleting.may_delete(&actor, space).await,
-        Err(SpacesError::Rule(SpaceError::Forbidden(NOT_AN_OWNER)))
+        Err(SpacesError::NotFound)
     );
     assert_eq!(
         SpaceRemoval::remove_space(&store, space, Some(ana)).await,
@@ -1545,4 +1557,164 @@ async fn deleting_a_chained_space_leaves_nothing_of_its_chain() {
     for table in OF_A_CHAIN {
         assert_eq!(count(&url, table).await, 0, "{table} after");
     }
+}
+
+#[tokio::test]
+async fn a_spaces_chain_counts_to_the_storage_of_its_owner() {
+    let store = memory().await;
+    let (space, sam, _) = chained(&store).await;
+    // The record with its signature, the sealed key copy and the sealed name.
+    let kept = 300 + 3373 + 1661 + 40;
+    assert_eq!(store.chain_stored_bytes(space).await, Ok(kept));
+    for owner in [Owner::User(sam), Owner::Space(space)] {
+        let used = ItemStore::storage_of(&store, owner)
+            .await
+            .expect("counted")
+            .expect("an account");
+        assert_eq!(used.vault_bytes, kept);
+        assert_eq!(used.file_bytes, 0);
+    }
+}
+
+/// A chained space checks a writer's signature against the chain's bundle. A copy at a higher
+/// version with other keys does not answer for that member.
+#[tokio::test]
+async fn a_chained_space_checks_a_writer_against_the_chain_not_the_copy() {
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::home::VaultFederation;
+    use kemlock_federation::members::MemberAccount;
+    use kemlock_federation::ports::VaultRepo;
+
+    let store = memory().await;
+    let space = SpaceId(Uuid::new_v4());
+    let (sam, ana) = (UserId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let sam_keys = Person::new(*sam.0.as_bytes(), 1);
+    let ana_keys = Person::new(*ana.0.as_bytes(), 2);
+    let mut real = Real::new(space);
+    let steps = [
+        real.chain.create(&sam_keys, *Uuid::new_v4().as_bytes()),
+        real.chain.invite(&sam_keys, ana_keys.id, sc::Role::Member),
+        real.chain.confirm(&sam_keys, &ana_keys),
+    ];
+    real.store(&store, &steps).await;
+
+    let me = kemlock_app::ports::ServerInfo::server_id(&store);
+    let home = kemlock_domain::ServerId::random();
+    let other = kemlock_domain::ServerId::random();
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+
+    let planted = Person::at_version(*ana.0.as_bytes(), 9, 2);
+    let template = common::user(&common::unique_email("planted-chain"));
+    let account = MemberAccount {
+        id: ana,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: planted.bytes(),
+        bundle_signature: planted.self_signature(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: 2,
+        created_at: NOW.unix_timestamp(),
+        updated_at: NOW.unix_timestamp(),
+        past_bundles: Vec::new(),
+        home: None,
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(space), other, &account)
+        .await
+        .expect("the copy");
+
+    assert_eq!(
+        MemberStore::writer_bundle_in(&store, Owner::Space(space), ana, 2).await,
+        Ok(None)
+    );
+    assert_eq!(
+        MemberStore::writer_bundle_in(&store, Owner::Space(space), ana, 1).await,
+        Ok(Some(ana_keys.bytes()))
+    );
+    assert_eq!(
+        MemberStore::writer_bundle_retired_at_in(&store, Owner::Space(space), ana, 1).await,
+        Ok(None)
+    );
+}
+
+#[tokio::test]
+async fn a_chained_copy_keeps_the_chain_keys_when_an_older_bundle_arrives() {
+    use kemlock_app::ports::UserRepo;
+    use kemlock_app::spaces::SpaceRepo;
+    use kemlock_federation::extra::MemberStore;
+    use kemlock_federation::home::VaultFederation;
+    use kemlock_federation::members::MemberAccount;
+    use kemlock_federation::ports::VaultRepo;
+
+    let store = memory().await;
+    let space = SpaceId(Uuid::new_v4());
+    let (sam, ana) = (UserId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let sam_keys = Person::new(*sam.0.as_bytes(), 1);
+    let ana_keys = Person::new(*ana.0.as_bytes(), 2);
+    let mut real = Real::new(space);
+    let ana_now = ana_keys.rotated(7, 2);
+    let steps = [
+        real.chain.create(&sam_keys, *Uuid::new_v4().as_bytes()),
+        real.chain.invite(&sam_keys, ana_keys.id, sc::Role::Member),
+        real.chain.confirm(&sam_keys, &ana_keys),
+        real.chain.rekey(&ana_keys, &ana_now),
+    ];
+    real.store(&store, &steps).await;
+
+    let me = kemlock_app::ports::ServerInfo::server_id(&store);
+    let home = kemlock_domain::ServerId::random();
+    let other = kemlock_domain::ServerId::random();
+    store
+        .put_vault(&VaultFederation::federated(
+            Owner::Space(space),
+            home,
+            vec![me],
+        ))
+        .await
+        .expect("federated");
+
+    let template = common::user(&common::unique_email("chain-catch-up"));
+    let account = |person: &Person, version: u32| MemberAccount {
+        id: ana,
+        email: template.email.as_str().to_owned(),
+        name: None,
+        kdf: template.kdf.clone(),
+        wrapped_root_key: template.wrapped_root_key.clone(),
+        public_bundle: person.bytes(),
+        bundle_signature: person.self_signature(),
+        sealed_private_keys: template.sealed_private_keys.clone(),
+        key_version: version,
+        created_at: NOW.unix_timestamp(),
+        updated_at: NOW.unix_timestamp(),
+        past_bundles: Vec::new(),
+        home: None,
+        devices: Vec::new(),
+    };
+    store
+        .apply_member_account(Owner::Space(space), other, &account(&ana_now, 2))
+        .await
+        .expect("the chain keys");
+    assert_eq!(SpaceRepo::copy_acts_in(&store, space, ana).await, Ok(true));
+
+    store
+        .apply_member_account(Owner::Space(space), other, &account(&ana_keys, 1))
+        .await
+        .expect("older");
+    let held = UserRepo::by_id(&store, ana)
+        .await
+        .expect("read")
+        .expect("the copy");
+    assert_eq!(held.key_version, 2);
+    assert_eq!(held.public_bundle, ana_now.bytes());
+    assert_eq!(SpaceRepo::copy_acts_in(&store, space, ana).await, Ok(true));
 }

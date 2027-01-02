@@ -8,8 +8,14 @@
 //! item writes into the paused space or collection are refused.
 //!
 //! The server can't open anything it is sent, so it checks completeness instead: exactly the
-//! members who may hold a key got a copy, every name is replaced, and every live `kem1` item of a
-//! replaced collection is written again under the new key version.
+//! members who may hold a key got a copy, every name is replaced with the space key, and every live
+//! `kem1` item of a replaced collection is written again under the new key version.
+//!
+//! One replacement may take some of the waiting keys and leave the rest: nobody is given a key they
+//! may not use, so no one person need be able to replace them all. The space key is an owner's or
+//! admin's to replace. A collection's key takes edit on that collection, held by its manager or by
+//! an owner or admin: they are the ones the apps accept a collection key from, and only someone who
+//! may write the items writes them again.
 //!
 //! The duplicate cleaner's tags are HMACs under a key derived from the space key, so replacing the
 //! space key moves the space's dedup key version and deletes its tags (`TagStore::bump_version`,
@@ -28,7 +34,7 @@ use kemlock_domain::spaces::{
     Collection, CollectionId, Group, GroupId, KeyCopy, SpaceError, SpaceRole, apply_space_write,
     check_sealed_key, check_sealed_name,
 };
-use kemlock_domain::{Item, ItemFormat, ItemId, ItemWrite, Owner, SpaceId, UserId};
+use kemlock_domain::{Item, ItemError, ItemFormat, ItemId, ItemWrite, Owner, SpaceId, UserId};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -56,7 +62,8 @@ pub struct CollectionRekey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplacementInput {
     /// The space key's version after the replacement: the current version plus one when the space
-    /// key is replaced, the current version when only collection keys are.
+    /// key is replaced, the current version when only collection keys are (also while the space key
+    /// still waits).
     pub space_key_version: u32,
     /// The space's name under the new space key. Required when the space key is replaced.
     pub space_name: Option<Vec<u8>>,
@@ -66,10 +73,24 @@ pub struct ReplacementInput {
     pub collection_names: Vec<(CollectionId, Vec<u8>)>,
     /// Every group's name under the new space key (when the space key is replaced).
     pub group_names: Vec<(GroupId, Vec<u8>)>,
-    /// The replaced collection keys: exactly the collections awaiting replacement.
+    /// The replaced collection keys, each of a collection awaiting replacement.
     pub collections: Vec<CollectionRekey>,
     /// The re-wrapped items, each with its collection and written as the next revision.
     pub writes: Vec<(CollectionId, ItemWrite)>,
+}
+
+/// The route asks this before it reads anything of the space's storage. A confirmed member may
+/// go on: a collection's manager replaces that collection's key, and an owner or admin replaces
+/// the rest.
+pub async fn check_may_replace<R: SpaceRepo>(
+    spaces: &R,
+    actor: UserId,
+    space: SpaceId,
+) -> Result<(), SpacesError> {
+    load_open(spaces, space, actor)
+        .await?
+        .confirmed_actor(actor)?;
+    Ok(())
 }
 
 fn invalid(why: &'static str) -> SpacesError {
@@ -79,7 +100,8 @@ fn invalid(why: &'static str) -> SpacesError {
 impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock, K: KeyBoxVerifier>
     ReplaceKeys<R, I, T, V, N, C, K>
 {
-    /// Lands a key replacement. Only an owner or admin may. Returns the re-written items.
+    /// Lands a key replacement. The space key takes an owner or admin, each collection key edit on
+    /// the collection as its manager, an owner or an admin. Returns the re-written items.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -102,11 +124,9 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         input: ReplacementInput,
         held: Vec<ItemId>,
     ) -> Result<Vec<Item>, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
-        if !matches!(me.role, SpaceRole::Owner | SpaceRole::Admin) {
-            return Err(SpaceError::Forbidden("only an owner or admin replaces keys").into());
-        }
+        let admin = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
         let plan = state
             .replacement_plan()
             .ok_or(SpaceError::State("no key is waiting to be replaced"))?;
@@ -122,7 +142,19 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         // The space key, its sealed copies, and every name under it.
         let mut collection_names: BTreeMap<CollectionId, Vec<u8>> = BTreeMap::new();
         let mut group_names: BTreeMap<GroupId, Vec<u8>> = BTreeMap::new();
-        if plan.space_key {
+        // Whether this request replaces the space key: its version says so.
+        let new_space_key = input.space_key_version != state.space.key_version;
+        if new_space_key {
+            if !plan.space_key {
+                return Err(invalid(
+                    "only collection keys await replacement: leave the space key and names alone",
+                ));
+            }
+            if !admin {
+                return Err(
+                    SpaceError::Forbidden("only an owner or admin replaces the space key").into(),
+                );
+            }
             let version = state
                 .space
                 .key_version
@@ -201,14 +233,13 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             space_row.key_version = version;
             space_row.name = name;
             space_row.keys_pending_since = None;
-        } else if input.space_key_version != state.space.key_version
-            || input.space_name.is_some()
+        } else if input.space_name.is_some()
             || !input.sealed_space_keys.is_empty()
             || !input.collection_names.is_empty()
             || !input.group_names.is_empty()
         {
             return Err(invalid(
-                "only collection keys await replacement: leave the space key and names alone",
+                "without a new space key, leave the sealed space keys and names alone",
             ));
         }
 
@@ -217,10 +248,13 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             input.collections.iter().map(|r| (r.collection, r)),
             "a collection key is replaced twice",
         )?;
-        if rekeys.keys().copied().collect::<BTreeSet<_>>() != plan.collections {
+        if !rekeys.keys().all(|id| plan.collections.contains(id)) {
             return Err(invalid(
-                "replace the key of exactly the collections that await it",
+                "replace the keys of collections that await it and of no other",
             ));
+        }
+        if rekeys.is_empty() && !new_space_key {
+            return Err(invalid("replace at least one key that awaits it"));
         }
         let mut new_versions: BTreeMap<CollectionId, u32> = BTreeMap::new();
         for (id, rekey) in &rekeys {
@@ -231,6 +265,20 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
                 .key_version
                 .checked_add(1)
                 .ok_or(invalid("the collection key can't be replaced again"))?;
+            let may = state
+                .access(actor.user, *id)
+                .is_some_and(|a| a.manage || (admin && a.edit));
+            // No grant makes a manager while the key waits unless its holder has the key already.
+            // Where no confirmed member but an owner does, or none at all, it is that owner's to
+            // replace, or the collection would stay paused for good.
+            let last_resort = me.role == SpaceRole::Owner
+                && state.recipients(*id).iter().all(|user| *user == actor.user);
+            if !may && !last_resort {
+                return Err(SpaceError::Forbidden(
+                    "replacing a collection's key takes edit on it, as its manager, an owner or an admin",
+                )
+                .into());
+            }
             if rekey.key_version != version {
                 return Err(invalid("the new collection key must be the next version"));
             }
@@ -318,14 +366,14 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
                     "a replacement rewrites live items, each in the collection it is in",
                 ));
             }
-            if write.format == ItemFormat::Kem1 {
-                match new_versions.get(&collection) {
-                    Some(version) if *version == write.key_version => {}
-                    _ => {
-                        return Err(invalid(
-                            "rewrite kem1 items of the replaced collections under their new key version",
-                        ));
-                    }
+            // Only a replaced collection is written to: the caller's edit on it was checked above.
+            match new_versions.get(&collection) {
+                Some(version)
+                    if write.format != ItemFormat::Kem1 || *version == write.key_version => {}
+                _ => {
+                    return Err(invalid(
+                        "rewrite items of the replaced collections only, kem1 ones under their new key version",
+                    ));
                 }
             }
             let stored = self.items.get(id).await?.ok_or(SpacesError::NotFound)?;
@@ -337,21 +385,20 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
                 now,
             )
             .map_err(|e| SpacesError::from_item(id, e))?;
-            // No `refuses_unsigned` here, on purpose: the caller is an owner or admin of the space, and
-            // the rewrites are a new envelope of other members' items, which no signature of theirs
-            // covers. A signed-only space must not be stuck at 423 for want of a client that signs
-            // its replacement, so an unsigned rewrite from an owner or admin is accepted; a signed
-            // one carries its signature as any write does.
+            // An owner's or admin's unsigned rewrite is accepted, on purpose: the rewrites are a new
+            // envelope of other members' items, which no signature of theirs covers, and a
+            // signed-only space must not be stuck at 423 for want of a client that signs its
+            // replacement. A signed one carries its signature as any write does.
+            if !admin && crate::signed_writes::refuses_unsigned(&self.items, &draft).await? {
+                return Err(SpacesError::from_item(id, ItemError::SignatureRequired));
+            }
             drafts.push((draft, collection));
             *rewritten.entry(collection).or_default() += 1;
         }
         let held: BTreeSet<ItemId> = held.into_iter().collect();
         for id in &held {
             let live_in_replaced = by_id.get(id).is_some_and(|info| {
-                !info.deleted
-                    && info
-                        .collection
-                        .is_some_and(|c| plan.collections.contains(&c))
+                !info.deleted && info.collection.is_some_and(|c| rekeys.contains_key(&c))
             });
             if !live_in_replaced || written.contains(id) {
                 return Err(invalid(
@@ -360,9 +407,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
             }
         }
         for info in &infos {
-            let replaced = info
-                .collection
-                .is_some_and(|c| plan.collections.contains(&c));
+            let replaced = info.collection.is_some_and(|c| rekeys.contains_key(&c));
             if replaced
                 && !info.deleted
                 && info.format == ItemFormat::Kem1
@@ -378,7 +423,7 @@ impl<R: SpaceRepo, I: ItemStore, T: TagStore, V: EventLog, N: Notifier, C: Clock
         // Before the replacement lands: if the transaction then fails, the cost is a needless
         // re-tag, where a bump that failed after it landed would leave tags made under the old
         // key mixed with new ones under one version.
-        if plan.space_key {
+        if new_space_key {
             self.tags.bump_version(Owner::Space(space), now).await?;
         }
         let stored = self

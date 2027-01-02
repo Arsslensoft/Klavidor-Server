@@ -14,9 +14,11 @@ pub const PURPOSE_STATE: &str = "sso-state";
 pub const PURPOSE_CODE: &str = "sso-code";
 /// `SecretSeal` purpose of the provider's address inside the server's own one.
 pub const PURPOSE_OPEN: &str = "sso-open";
+/// `SecretSeal` purpose of the hold the callback page posts to release the one-time code.
+pub const PURPOSE_HOLD: &str = "sso-hold";
 
 /// The longest sealed value read back, so a hostile `state` costs nothing.
-const MAX_SEALED_TEXT: usize = 4096;
+const MAX_SEALED_TEXT: usize = 8192;
 
 /// What the callback needs, from `start`: the provider-side PKCE verifier and nonce, and what
 /// binds the sign-in to the phone that began it.
@@ -38,6 +40,30 @@ pub(crate) struct SsoState {
     /// extension's, and `finish` must see that kind of device.
     #[serde(default)]
     pub(crate) browser: bool,
+    /// An `auth_time` from this time on (Unix seconds) shows that the person signed in at the
+    /// provider for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fresh_after: Option<i64>,
+    /// The client wants the sign-in only if that is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) must_be_fresh: bool,
+    /// What the device called itself at `start`, shown on the callback page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) device_name: Option<String>,
+}
+
+/// What the callback page posts to release the one-time code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SsoHold {
+    pub(crate) expires_at: i64,
+    /// Where the browser trip ends, already checked at `start`.
+    pub(crate) redirect: String,
+    /// The phone's own `state`.
+    pub(crate) app_state: String,
+    /// The one-time code `finish` needs.
+    pub(crate) code: SsoCode,
+    /// The name shown on the page.
+    pub(crate) device: String,
 }
 
 /// What `finish` needs, from the callback.
@@ -54,6 +80,12 @@ pub(crate) struct SsoCode {
     /// Carried from `SsoState::browser`.
     #[serde(default)]
     pub(crate) browser: bool,
+    /// Carried from `SsoState::fresh_after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fresh_after: Option<i64>,
+    /// Carried from `SsoState::must_be_fresh`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) must_be_fresh: bool,
 }
 
 /// The provider's address, for a browser that is sent to the server's own first.
@@ -128,6 +160,9 @@ mod tests {
             redirect: "kemlock://sso".into(),
             jkt: "j".into(),
             browser: false,
+            fresh_after: None,
+            must_be_fresh: false,
+            device_name: None,
         }
     }
 

@@ -120,6 +120,12 @@ impl<S: FedStore> Replica<S> {
             return Ok(());
         };
         if settings.home != peer {
+            // Only a server that has, or had, a part in the vault is told it is held here: any
+            // other is answered as for a vault that isn't, and nothing is deleted.
+            if !settings.holds(peer) && !settings.home_history.iter().any(|(_, s)| *s == peer) {
+                tracing::info!(%peer, ?vault, "an erasure from a server with no part in the vault");
+                return Ok(());
+            }
             return Err(FedError::Refused(NOT_THE_HOME));
         }
 
@@ -314,7 +320,11 @@ impl<S: FedStore> Replica<S> {
             Taken::Later
         } else if files.too_large > 0 {
             Taken::TooLarge
-        } else if files.unfinished || files.deferred > 0 || files.skipped != files.gone {
+        } else if files.unfinished
+            || files.deferred > 0
+            || files.failed > 0
+            || files.skipped != files.gone
+        {
             Taken::Not
         } else {
             Taken::All
@@ -703,7 +713,15 @@ mod tests {
             .expect("accept");
         let other = identity(3, NOW, &Suite::IMPLEMENTED);
         b.pin_peer(&other.descriptor, NOW).await.expect("pin");
-        assert!(b.receive_erasure(other.server, vault).await.is_err());
+        // A server with no part in the vault hears what it would of one not held here, and
+        // nothing is deleted.
+        b.receive_erasure(other.server, vault)
+            .await
+            .expect("answered as not held");
+        assert!(matches!(
+            b.authorize(other.server, vault).await,
+            Err(FedError::UnknownVault)
+        ));
         assert_eq!(b.store.leaves(vault).await.expect("leaves").len(), 1);
         b.receive_erasure(a_id, vault).await.expect("erased");
         assert!(b.store.leaves(vault).await.expect("leaves").is_empty());

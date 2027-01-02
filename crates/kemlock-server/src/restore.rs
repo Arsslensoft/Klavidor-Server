@@ -20,8 +20,8 @@ use axum::response::Response;
 use kemlock_backup::{
     Attachments, BACKUP_PREFIX, BackupIdentity, DRILL_WORK, INSPECT_WORK, MacKey, Manifest,
     RESTORE_WORK, UNFINISHED_RESTORE_FILE, archive_time, check_manifest_mac, create_private_file,
-    is_never_restored, is_restorable_config_name, is_restorable_data_file, parse_backup_identity,
-    read_archive, verify_unpacked, work_folder,
+    dated_ahead, is_never_restored, is_restorable_config_name, is_restorable_data_file,
+    parse_backup_identity, read_archive, safe_relative, verify_unpacked, work_folder,
 };
 use kemlock_store_sql::{SnapshotTable, SqlStore};
 use std::net::SocketAddr;
@@ -221,11 +221,13 @@ fn stage(from: &Path, place: &Path) -> Result<Staged, String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o600))
+            // On the file itself: a link put at the name since the rename is not followed.
+            crate::keys::open_plain(&beside)
+                .and_then(|file| {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    file.sync_all()
+                })
                 .map_err(|e| format!("can't make {} private: {e}", beside.display()))?;
-            std::fs::File::open(&beside)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| format!("can't write {}: {e}", beside.display()))?;
         }
     } else if let Err(e) = copy_file(from, &beside) {
         let _ = std::fs::remove_file(&beside);
@@ -329,6 +331,17 @@ fn put_in_place(staged: &[Staged], data_folder: &Path) -> Result<usize, String> 
     Ok(staged.len())
 }
 
+/// Where a stored file of the archive goes below the attachments folder: looked at again on the
+/// text that is left, since that is what gets joined to the folder.
+fn stored_file(relative: &Path) -> Result<PathBuf, String> {
+    safe_relative(relative).ok_or_else(|| {
+        format!(
+            "{} isn't a path inside the attachments folder",
+            relative.display()
+        )
+    })
+}
+
 fn data_name(path: &str) -> Option<&str> {
     path.strip_prefix("data/").filter(|n| !n.contains('/'))
 }
@@ -379,7 +392,7 @@ pub fn archive_warnings(archive: &Path, created_at: &str) -> Vec<String> {
             .flatten()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(BACKUP_PREFIX))
+            .filter(|n| n.starts_with(BACKUP_PREFIX) && !dated_ahead(n, OffsetDateTime::now_utc()))
             .filter_map(|n| archive_time(&n).map(|at| (at, n)))
             .max();
         if let Some((at, newer)) = newest
@@ -567,6 +580,13 @@ pub async fn restore(config: &Config, options: &RestoreOptions) -> Result<Restor
     if manifest.attachments == Attachments::External {
         notes.push("the archive's attachments were in a bucket and are not part of it".to_owned());
     }
+    notes.push(
+        "every device has to sign in again and every agent has to be paired again. Anything else \
+         changed since the archive was made is undone: check disabled and removed accounts, \
+         removed passkeys, two-step methods and trusted devices, space members and changed \
+         passwords"
+            .to_owned(),
+    );
     Ok(RestoreReport {
         created_at: manifest.created_at.clone(),
         tables: manifest.tables.len(),
@@ -594,7 +614,8 @@ fn stage_files(
             } else {
                 notes.push(skipped_data_file_note(name));
             }
-        } else if let Some(relative) = entry.path.strip_prefix("attachments/") {
+        } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
+            let relative = stored_file(relative)?;
             match attachments_folder {
                 Some(folder) => staged.push(stage(&from, &folder.join(relative))?),
                 None => {
@@ -783,7 +804,8 @@ pub async fn restore_check(
                 copy_file(&from, &data.join(name))?;
                 files += 1;
             }
-        } else if let Some(relative) = entry.path.strip_prefix("attachments/") {
+        } else if let Ok(relative) = Path::new(&entry.path).strip_prefix("attachments") {
+            let relative = stored_file(relative)?;
             copy_file(&from, &data.join("attachments").join(relative))?;
             files += 1;
         }
@@ -830,6 +852,7 @@ pub async fn restore_check(
         max_connections_per_ip: 64,
         max_devices_per_account: kemlock_app::config::DEFAULT_MAX_DEVICES_PER_ACCOUNT,
         sso_allow_private: false,
+        sso_allow_unproven_unlock: false,
         config_file: None,
         settings_env: crate::config::settings_env(&|name| std::env::var(name).ok()),
     };
@@ -1007,21 +1030,25 @@ pub async fn restore_pre_migration(config: &Config, version: &str) -> Result<Pat
             path.to_string_lossy().replace('\\', "/")
         )
     };
-    kemlock_store_sql::check_database(&url_of(&copy))
-        .await
-        .map_err(|e| format!("{} can't be used, nothing was changed: {e}", copy.display()))?;
-
-    // The whole copy is written beside the database first: nothing moves if that fails.
+    // The whole copy is written beside the database first: nothing moves if that fails. It is read
+    // once, as a plain file and never through a link, and what was read is what gets checked: this
+    // may run as root over a folder the server's user owns.
     let partial = with_suffix(&database, ".partial");
     let put_back = |e: std::io::Error| format!("can't put {} back: {e}", copy.display());
-    std::fs::copy(&copy, &partial)
-        .and_then(|_| {
-            std::fs::File::options()
-                .write(true)
-                .open(&partial)?
-                .sync_all()
+    crate::keys::open_plain(&copy)
+        .and_then(|mut source| {
+            let mut target = create_private_file(&partial)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.sync_all()
         })
         .map_err(put_back)?;
+    if let Err(e) = kemlock_store_sql::check_database(&url_of(&partial)).await {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "{} can't be used, nothing was changed: {e}",
+            copy.display()
+        ));
+    }
     // Marked while it is still beside its place: nothing can fail once the database has moved.
     kemlock_store_sql::mark_restored_at(&url_of(&partial))
         .await

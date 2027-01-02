@@ -254,10 +254,11 @@ pub struct StoredKeyRecord {
 /// What federation needs from storage for key records. The defaults answer "nothing", so a store
 /// that keeps none needs only an empty `impl`.
 pub trait KeyStore: Send + Sync {
-    /// Keeps the record unless a record of the same server and kind that is as new or newer is
-    /// held. True when it was kept. The records it follows are kept too, while
-    /// [`still_kept`] and at most [`MAX_KEPT_RECORDS`] of them: a peer that missed one rotation
-    /// needs it before the next.
+    /// Keeps the record unless one of the same server and kind that names the same key (see
+    /// [`record_key`]) and is as new or newer is held. True when it was kept. Records of other
+    /// keys, and those it follows, are kept beside the newest: rotations while [`still_kept`] (a
+    /// peer that missed one needs it before the next), revocations at any age, since a revoked key
+    /// stays revoked, and at most [`MAX_KEPT_RECORDS`] of a kind.
     fn put_key_record(&self, _record: &StoredKeyRecord) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
@@ -344,8 +345,10 @@ pub trait KeyStore: Send + Sync {
         }
     }
 
-    /// Keeps a rotation for the admin. True when it is held (a repeat of one already held is), false
-    /// when [`MAX_HELD_ROTATIONS`] of that server already wait.
+    /// Keeps a rotation for the admin. A rotation is known by its server, the key it replaces (see
+    /// [`rotation_old_key`]) and the new one. True when it is held (a repeat of one already held
+    /// is), false when [`MAX_HELD_ROTATIONS`] of that server that replace the same key already
+    /// wait. What one key signed neither takes room from another's nor stands in for it.
     fn put_held_rotation(&self, _held: &HeldRotation) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
@@ -357,6 +360,16 @@ pub trait KeyStore: Send + Sync {
 
     /// Drops every rotation held for `server`.
     fn drop_held_rotations(&self, _server: ServerId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Drops the rotation held for `server` from `old_key` to the key with `fingerprint`.
+    fn drop_held_rotation(
+        &self,
+        _server: ServerId,
+        _fingerprint: &str,
+        _old_key: &[u8],
+    ) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
 }
@@ -442,6 +455,13 @@ pub enum KeyRecordOutcome {
     Held,
 }
 
+/// A rotation that waits for the admin, as far as its keys go.
+struct WaitingRotation {
+    fingerprint: String,
+    old_key: Vec<u8>,
+    new_key: Vec<u8>,
+}
+
 /// Whether two address lists name the same places: ignoring order, case and a trailing slash.
 fn same_addresses(a: &[String], b: &[String]) -> bool {
     let normal = |list: &[String]| {
@@ -454,6 +474,26 @@ fn same_addresses(a: &[String], b: &[String]) -> bool {
         out
     };
     normal(a) == normal(b)
+}
+
+/// The key the rotation record in `envelope` replaces; `None` when it isn't one.
+pub fn rotation_old_key(envelope: &[u8]) -> Option<Vec<u8>> {
+    let signed = Signed::decode(envelope).ok()?;
+    match KeyRecord::from_body(&signed.body) {
+        Ok(KeyRecord::Rotation { old_key, .. }) => Some(old_key),
+        _ => None,
+    }
+}
+
+/// The key a record is about: the one a rotation replaces, or the one a revocation revokes. `None`
+/// for bytes that are no record.
+pub fn record_key(envelope: &[u8]) -> Option<Vec<u8>> {
+    let signed = Signed::decode(envelope).ok()?;
+    match KeyRecord::from_body(&signed.body) {
+        Ok(KeyRecord::Rotation { old_key, .. }) => Some(old_key),
+        Ok(KeyRecord::Revocation { key, .. }) => Some(key),
+        _ => None,
+    }
 }
 
 /// SHA-256 of an identity key, in lower-case hex.
@@ -522,6 +562,14 @@ impl<S: FedStore> Replica<S> {
         if server == self.server_id() {
             return Err(FedError::Refused("a key record about this server"));
         }
+        // The record is checked under the key it names before anything is answered from what is
+        // held here: this route is open, and a record nobody signed must not say which servers
+        // this one knows.
+        let (named, context) = match &record {
+            KeyRecord::Rotation { old_key, .. } => (old_key, ROTATION_CONTEXT),
+            KeyRecord::Revocation { key, .. } => (key, REVOCATION_CONTEXT),
+        };
+        signed.verify(&public_key(named)?, context)?;
         let peer = self.store.get_peer(server).await?;
         // A server we aren't paired with may be one whose key a peer vouched for (see `relay`).
         // It may be held for several vaults, as each vault's peers vouched for it.
@@ -546,12 +594,8 @@ impl<S: FedStore> Replica<S> {
                 held_keys.push(l.key.clone());
             }
         }
-        // The one the record is about, when we hold it: a record is checked against that key, so
-        // a key another vault was told of can neither block it nor take its effect.
-        let named = match &record {
-            KeyRecord::Rotation { old_key, .. } => old_key,
-            KeyRecord::Revocation { key, .. } => key,
-        };
+        // The one the record is about, when we hold it: its effect is on that key, so a key
+        // another vault was told of can neither block it nor take its effect.
         let Some(held) = held_keys
             .iter()
             .find(|key| *key == named)
@@ -570,16 +614,9 @@ impl<S: FedStore> Replica<S> {
             } => {
                 let new = SignedDescriptor::parse(new_descriptor)?;
                 if *old_key != held {
-                    // Already applied: a held key is the one the record introduces, or that key
-                    // has been replaced since.
-                    let replaced = peer.is_some()
-                        && self.store.past_keys(server).await?.iter().any(|past| {
-                            past.key.as_slice() == new.descriptor.identity_key.as_bytes()
-                        });
-                    return if replaced
-                        || held_keys
-                            .iter()
-                            .any(|key| key.as_slice() == new.descriptor.identity_key.as_bytes())
+                    return if self
+                        .already_rotated(server, old_key, &new, &held_keys, envelope)
+                        .await?
                     {
                         Ok(KeyRecordOutcome::Known)
                     } else {
@@ -588,7 +625,6 @@ impl<S: FedStore> Replica<S> {
                         ))
                     };
                 }
-                signed.verify(&public_key(&held)?, ROTATION_CONTEXT)?;
                 let revoked = self.revoked_keys(server).await?;
                 if revoked.iter().any(|key| {
                     *key == held || key.as_slice() == new.descriptor.identity_key.as_bytes()
@@ -688,52 +724,74 @@ impl<S: FedStore> Replica<S> {
                 } else {
                     None
                 };
-                let paired = peer.as_ref().is_some_and(|p| p.state == PeerState::Paired);
-                let (revoker, waiting) = match revoker {
-                    Some(revoker) => (revoker, false),
-                    None => {
-                        let replaced = peer.is_some()
-                            && self
-                                .store
-                                .past_keys(server)
-                                .await?
-                                .iter()
-                                .any(|past| past.key == *key);
-                        if replaced || self.revoked_keys(server).await?.contains(key) {
-                            return Ok(KeyRecordOutcome::Known);
-                        }
-                        // A key a rotation waiting here would pin: it may be stolen already. Any
-                        // other key is refused rather than taken as known, so the sender offers
-                        // the record again, after the rotation that brings the key.
-                        if !self.held_new_keys(server).await?.contains(key) {
-                            return Err(FedError::Refused(
-                                "a revocation of a key this server does not hold",
-                            ));
-                        }
-                        (key.clone(), true)
+                // A contested peer is still trusted enough to be revoked: its admin may trust it
+                // again, and must not trust a key its owner has since revoked.
+                let live = peer.as_ref().is_some_and(|p| p.state != PeerState::Revoked);
+                // A replaced key's word is taken once. The record goes on being passed around,
+                // and sent again, after the admin settled what it said. Each key has its own:
+                // what was settled for one says nothing of another's, however they are dated.
+                if revoker.as_ref().is_some_and(|revoker| *revoker != held)
+                    && self.revoked_keys(server).await?.contains(key)
+                {
+                    return Ok(KeyRecordOutcome::Known);
+                }
+                // The waiting rotations that would pin the revoked key, when it is no other.
+                let mut pinning: Vec<WaitingRotation> = Vec::new();
+                if revoker.is_none() {
+                    let replaced = peer.is_some()
+                        && self
+                            .store
+                            .past_keys(server)
+                            .await?
+                            .iter()
+                            .any(|past| past.key == *key);
+                    if replaced || self.revoked_keys(server).await?.contains(key) {
+                        return Ok(KeyRecordOutcome::Known);
                     }
-                };
-                signed.verify(&public_key(&revoker)?, REVOCATION_CONTEXT)?;
-                if waiting {
-                    self.store.drop_held_rotations(server).await?;
-                    if paired {
+                    // A key a rotation waiting here would pin: it may be stolen already. Any
+                    // other key is refused rather than taken as known, so the sender offers
+                    // the record again, after the rotation that brings the key.
+                    pinning = self
+                        .waiting_rotations(server)
+                        .await?
+                        .into_iter()
+                        .filter(|waiting| waiting.new_key == *key)
+                        .collect();
+                    if pinning.is_empty() {
+                        return Err(FedError::Refused(
+                            "a revocation of a key this server does not hold",
+                        ));
+                    }
+                }
+                if !pinning.is_empty() {
+                    // Only what leads to the revoked key goes: other rotations, and the keys
+                    // other vaults were told of, are not this record's to remove.
+                    for waiting in &pinning {
+                        self.store
+                            .drop_held_rotation(server, &waiting.fingerprint, &waiting.old_key)
+                            .await?;
+                        if peer.is_none() {
+                            self.store
+                                .remove_learned_key(server, &waiting.old_key)
+                                .await?;
+                        }
+                    }
+                    if live && pinning.iter().any(|waiting| waiting.old_key == held) {
                         self.store
                             .set_peer_state(server, PeerState::Revoked)
                             .await?;
                         self.store.clear_pending_addresses(server).await?;
-                    } else if !learned.is_empty() {
-                        self.store.remove_learned_key(server, &held).await?;
                     }
                     tracing::warn!(%server, "a server revoked the key a waiting rotation would pin");
                     KeyRecordOutcome::Applied
-                } else if paired && *key == held {
+                } else if live && *key == held {
                     self.store
                         .set_peer_state(server, PeerState::Revoked)
                         .await?;
                     self.store.clear_pending_addresses(server).await?;
                     tracing::warn!(%server, "a peer revoked its identity key: it is no longer trusted");
                     KeyRecordOutcome::Applied
-                } else if paired {
+                } else if live {
                     // Signed by a key this server replaced for the peer: the owner of a stolen
                     // key, or someone with a leaked old one. Nothing is deleted and nothing
                     // syncs until the admin decides.
@@ -800,29 +858,70 @@ impl<S: FedStore> Replica<S> {
             .collect())
     }
 
-    /// The new keys of the rotations of `server` that wait for the admin.
-    async fn held_new_keys(&self, server: ServerId) -> Result<Vec<Vec<u8>>> {
+    /// Whether a rotation from `old_key`, a key no longer held, was applied already: it is from a
+    /// key this server replaced and brings one it pinned since, or it is the very record taken
+    /// before. Anything else gets the answer a record for an unknown server gets.
+    async fn already_rotated(
+        &self,
+        server: ServerId,
+        old_key: &[u8],
+        new: &SignedDescriptor,
+        held_keys: &[Vec<u8>],
+        envelope: &[u8],
+    ) -> Result<bool> {
+        let new_key: &[u8] = new.descriptor.identity_key.as_bytes();
+        let past = self.store.past_keys(server).await?;
+        let replaced = past.iter().any(|p| p.key == old_key)
+            && (held_keys.iter().any(|key| key.as_slice() == new_key)
+                || past.iter().any(|p| p.key == new_key));
+        Ok(replaced
+            || self
+                .store
+                .key_records()
+                .await?
+                .iter()
+                .any(|stored| stored.server == server && stored.envelope == envelope))
+    }
+
+    /// The rotations of `server` that wait for the admin.
+    async fn waiting_rotations(&self, server: ServerId) -> Result<Vec<WaitingRotation>> {
         Ok(self
             .store
             .held_rotations()
             .await?
             .into_iter()
             .filter(|held| held.server == server)
-            .filter_map(|held| Signed::decode(&held.envelope).ok())
-            .filter_map(|signed| match KeyRecord::from_body(&signed.body) {
-                Ok(KeyRecord::Rotation { new_descriptor, .. }) => {
-                    SignedDescriptor::parse(&new_descriptor).ok()
-                }
-                _ => None,
+            .filter_map(|held| {
+                let signed = Signed::decode(&held.envelope).ok()?;
+                let Ok(KeyRecord::Rotation {
+                    old_key,
+                    new_descriptor,
+                    ..
+                }) = KeyRecord::from_body(&signed.body)
+                else {
+                    return None;
+                };
+                let new = SignedDescriptor::parse(&new_descriptor).ok()?;
+                Some(WaitingRotation {
+                    fingerprint: held.fingerprint,
+                    old_key,
+                    new_key: new.descriptor.identity_key.as_bytes().to_vec(),
+                })
             })
-            .map(|new| new.descriptor.identity_key.as_bytes().to_vec())
             .collect())
     }
 
     /// The rotations that wait for the admin to confirm.
     pub async fn held_rotations(&self) -> Result<Vec<HeldRotationView>> {
-        let mut out = Vec::new();
+        let mut out: Vec<HeldRotationView> = Vec::new();
         for held in self.store.held_rotations().await? {
+            // The admin confirms a new key: rotations of several keys to it are one entry.
+            if out
+                .iter()
+                .any(|v| v.server == held.server && v.fingerprint == held.fingerprint)
+            {
+                continue;
+            }
             let Ok(signed) = Signed::decode(&held.envelope) else {
                 continue;
             };
@@ -846,15 +945,17 @@ impl<S: FedStore> Replica<S> {
     }
 
     /// The admin confirms the rotation held for `server` (the one whose new key has `fingerprint`,
-    /// or the only one that waits): the new key is pinned now, and the other rotations held for the
-    /// server are dropped. `Refused` when none waits, or several do and none is named.
+    /// or the only new key that waits): the key is pinned now, and the other rotations held for the
+    /// server are dropped (for a server that isn't paired, those that replace the same key: another
+    /// vault's key for it is its own). Rotations of several keys can bring that one new key: each
+    /// is applied. `Refused` when none waits, or several new keys do and none is named.
     pub async fn accept_held_rotation(
         &self,
         server: ServerId,
         fingerprint: Option<&str>,
         now: u64,
     ) -> Result<KeyRecordOutcome> {
-        let mut waiting: Vec<HeldRotation> = self
+        let waiting: Vec<HeldRotation> = self
             .store
             .held_rotations()
             .await?
@@ -862,16 +963,46 @@ impl<S: FedStore> Replica<S> {
             .filter(|h| h.server == server)
             .filter(|h| fingerprint.is_none_or(|f| h.fingerprint.eq_ignore_ascii_case(f)))
             .collect();
-        if waiting.len() > 1 {
+        let Some(first) = waiting.first() else {
+            return Err(FedError::Refused("no rotation waits for this server"));
+        };
+        if waiting.iter().any(|h| h.fingerprint != first.fingerprint) {
             return Err(FedError::Refused(
                 "several rotations wait for this server: name the key",
             ));
         }
-        let held = waiting
-            .pop()
-            .ok_or(FedError::Refused("no rotation waits for this server"))?;
-        let outcome = self.take_key_record(&held.envelope, now, true).await?;
-        self.store.drop_held_rotations(server).await?;
+        // One that no longer fits what is held doesn't stop the others.
+        let mut applied = None;
+        let mut refused = None;
+        for held in &waiting {
+            match self.take_key_record(&held.envelope, now, true).await {
+                Ok(outcome) => {
+                    if applied != Some(KeyRecordOutcome::Applied) {
+                        applied = Some(outcome);
+                    }
+                }
+                Err(error @ FedError::Store(_)) => return Err(error),
+                Err(error) => refused = refused.or(Some(error)),
+            }
+        }
+        let Some(outcome) = applied else {
+            return Err(refused.unwrap_or(FedError::Refused("no rotation waits for this server")));
+        };
+        if self.store.get_peer(server).await?.is_some() {
+            self.store.drop_held_rotations(server).await?;
+        } else {
+            let replaced: Vec<Vec<u8>> = waiting
+                .iter()
+                .filter_map(|h| rotation_old_key(&h.envelope))
+                .collect();
+            for other in self.waiting_rotations(server).await? {
+                if replaced.contains(&other.old_key) {
+                    self.store
+                        .drop_held_rotation(server, &other.fingerprint, &other.old_key)
+                        .await?;
+                }
+            }
+        }
         Ok(outcome)
     }
 
@@ -904,7 +1035,7 @@ impl<S: FedStore> Replica<S> {
     }
 
     /// The admin trusts a contested peer again (see [`PeerState::Contested`]): it syncs from the
-    /// next visit. `Refused` when the peer isn't contested.
+    /// next visit. `Refused` when the peer isn't contested, or the key pinned for it was revoked.
     pub async fn clear_contest(&self, peer: ServerId) -> Result<()> {
         let held = self
             .store
@@ -913,6 +1044,11 @@ impl<S: FedStore> Replica<S> {
             .ok_or(FedError::UnknownPeer)?;
         if held.state != PeerState::Contested {
             return Err(FedError::Refused("this peer is not contested"));
+        }
+        if self.revoked_keys(peer).await?.contains(&held.identity_key) {
+            return Err(FedError::Refused(
+                "the key pinned for this peer was revoked: pair with it again",
+            ));
         }
         self.store.set_peer_state(peer, PeerState::Paired).await?;
         Ok(())
@@ -942,15 +1078,23 @@ impl<S: FedStore> Replica<S> {
         if rotation.identity.server != self.server_id() || record.server() != self.server_id() {
             return Err(FedError::Invalid("a rotation keeps the server id"));
         }
-        let stored = self
-            .store
-            .put_key_record(&StoredKeyRecord {
-                server: record.server(),
-                kind: record.kind().to_owned(),
-                issued_at: record.issued_at(),
-                envelope: signed,
-            })
-            .await?;
+        // Peers take this server's rotations in the order of their times, so a new one must be
+        // newer than every one kept, whatever key each replaced.
+        let as_new = self.store.key_records().await?.iter().any(|stored| {
+            stored.server == record.server()
+                && stored.kind == record.kind()
+                && stored.issued_at >= record.issued_at()
+        });
+        let stored = !as_new
+            && self
+                .store
+                .put_key_record(&StoredKeyRecord {
+                    server: record.server(),
+                    kind: record.kind().to_owned(),
+                    issued_at: record.issued_at(),
+                    envelope: signed,
+                })
+                .await?;
         if !stored {
             return Err(FedError::Refused(
                 "a key record as new is kept already: was the server's clock set back?",
@@ -1797,6 +1941,254 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].vault, v1);
         assert_eq!(held[0].key, bad);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_with_a_made_up_key_learns_nothing_about_what_is_held() {
+        let p = pair().await;
+        // A rotation from a key nobody holds to the key this server pinned, as anyone can make
+        // from the descriptor the server publishes: refused, as for a server nobody knows.
+        let made_up = next(&p.old, 9);
+        let (_, probe) = rotation_record(&made_up, &p.old, NOW).expect("a record");
+        assert!(matches!(
+            p.b.accept_key_record(&probe.encode(), NOW).await,
+            Err(FedError::Refused(_))
+        ));
+
+        // A revocation of a key that was replaced says nothing without that key's signature.
+        let new = next(&p.old, 5);
+        let (_, rotation) = rotation_record(&p.old, &new, NOW).expect("a record");
+        p.b.accept_key_record(&rotation.encode(), NOW)
+            .await
+            .expect("rotated");
+        let unsigned = KeyRecord::Revocation {
+            server: p.old.server,
+            key: p.old.public.as_bytes().to_vec(),
+            issued_at: NOW + 1,
+        }
+        .sign(&made_up.signing)
+        .expect("sign")
+        .encode();
+        assert!(p.b.accept_key_record(&unsigned, NOW + 1).await.is_err());
+        assert!(p.b.accept_key_record(&probe.encode(), NOW).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_revocation_sent_again_does_not_contest_a_trusted_peer_again() {
+        let p = pair().await;
+        let new = next(&p.old, 5);
+        let (_, rotation) = rotation_record(&p.old, &new, NOW).expect("a record");
+        p.b.accept_key_record(&rotation.encode(), NOW)
+            .await
+            .expect("rotated");
+        let (_, revocation) = revocation_record(&p.old, NOW + 1).expect("a record");
+        p.b.accept_key_record(&revocation.encode(), NOW + 1)
+            .await
+            .expect("taken");
+        p.b.clear_contest(p.old.server)
+            .await
+            .expect("trusted again");
+
+        // The same record, and another one the same replaced key signs later.
+        let (_, later) = revocation_record(&p.old, NOW + 2).expect("a record");
+        for record in [revocation, later] {
+            assert_eq!(
+                p.b.accept_key_record(&record.encode(), NOW + 2).await,
+                Ok(KeyRecordOutcome::Known)
+            );
+            assert_eq!(peer_of(&p).await.state, PeerState::Paired);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settled_revocation_of_one_key_does_not_swallow_anothers_dated_before_it() {
+        let p = pair().await;
+        let second = next(&p.old, 5);
+        let third = next(&p.old, 6);
+        for (old, new) in [(&p.old, &second), (&second, &third)] {
+            let (_, rotation) = rotation_record(old, new, NOW).expect("a record");
+            p.b.accept_key_record(&rotation.encode(), NOW)
+                .await
+                .expect("rotated");
+        }
+        let (_, first) = revocation_record(&p.old, NOW + 200).expect("a record");
+        p.b.accept_key_record(&first.encode(), NOW + 200)
+            .await
+            .expect("taken");
+        p.b.clear_contest(p.old.server)
+            .await
+            .expect("trusted again");
+
+        // The other replaced key's, dated earlier and delivered late.
+        let (_, late) = revocation_record(&second, NOW + 100).expect("a record");
+        assert_eq!(
+            p.b.accept_key_record(&late.encode(), NOW + 201).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        assert_eq!(peer_of(&p).await.state, PeerState::Contested);
+        let revoked = p.b.revoked_keys(p.old.server).await.expect("keys");
+        assert_eq!(revoked.len(), 2);
+
+        // Settled too, neither contests again.
+        p.b.clear_contest(p.old.server)
+            .await
+            .expect("trusted again");
+        for record in [first, late] {
+            assert_eq!(
+                p.b.accept_key_record(&record.encode(), NOW + 202).await,
+                Ok(KeyRecordOutcome::Known)
+            );
+        }
+        assert_eq!(peer_of(&p).await.state, PeerState::Paired);
+    }
+
+    #[tokio::test]
+    async fn a_contested_peer_whose_pinned_key_is_revoked_is_not_trusted_again() {
+        let p = pair().await;
+        let new = next(&p.old, 5);
+        let (_, rotation) = rotation_record(&p.old, &new, NOW).expect("a record");
+        p.b.accept_key_record(&rotation.encode(), NOW)
+            .await
+            .expect("rotated");
+        let (_, contest) = revocation_record(&p.old, NOW + 1).expect("a record");
+        p.b.accept_key_record(&contest.encode(), NOW + 1)
+            .await
+            .expect("taken");
+        assert_eq!(peer_of(&p).await.state, PeerState::Contested);
+
+        let (_, revocation) = revocation_record(&new, NOW + 2).expect("a record");
+        assert_eq!(
+            p.b.accept_key_record(&revocation.encode(), NOW + 2).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        assert_eq!(peer_of(&p).await.state, PeerState::Revoked);
+        assert!(p.b.clear_contest(p.old.server).await.is_err());
+
+        // Nor one an earlier version left contested with the revocation already on record.
+        p.b.store
+            .set_peer_state(p.old.server, PeerState::Contested)
+            .await
+            .expect("set");
+        assert!(p.b.clear_contest(p.old.server).await.is_err());
+    }
+
+    /// A server that isn't paired with `p.old`'s and was told of two keys for it, each for a vault
+    /// of its own: the real one and `other`'s. It holds rotations for its admin.
+    async fn told_of_two_keys(p: &Pair, other: &LocalIdentity) -> Replica<MemoryStore> {
+        use crate::relay::OriginKeys;
+        let identity_c = identity(3, NOW, &Suite::IMPLEMENTED);
+        let c = Replica::new(
+            MemoryStore::new(identity_c.server),
+            Arc::new(identity_c.clone()),
+        );
+        for key in [&p.old, other] {
+            c.store
+                .put_learned_key(&LearnedKey {
+                    vault: Owner::User(UserId::random()),
+                    server: p.old.server,
+                    key: key.public.as_bytes().to_vec(),
+                    via: p.b.server_id(),
+                    learned_at: NOW,
+                })
+                .await
+                .expect("kept");
+        }
+        c
+    }
+
+    #[tokio::test]
+    async fn revoking_a_waiting_new_key_leaves_other_keys_and_rotations() {
+        use crate::relay::OriginKeys;
+        let p = pair().await;
+        let other = next(&p.old, 8);
+        let c = told_of_two_keys(&p, &other).await;
+        let theirs = next(&p.old, 9);
+        for (old, new) in [(&p.old, &next(&p.old, 5)), (&other, &theirs)] {
+            let (_, rotation) = rotation_record(old, new, NOW).expect("a record");
+            assert_eq!(
+                c.accept_key_record(&rotation.encode(), NOW).await,
+                Ok(KeyRecordOutcome::Held)
+            );
+        }
+
+        let (_, revocation) = revocation_record(&theirs, NOW).expect("a record");
+        assert_eq!(
+            c.accept_key_record(&revocation.encode(), NOW).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        let keys = c.store.learned_keys().await.expect("keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, p.old.public.as_bytes().to_vec());
+        let waiting = c.held_rotations().await.expect("list");
+        assert_eq!(waiting.len(), 1);
+        assert_ne!(
+            waiting[0].fingerprint,
+            fingerprint_of(theirs.public.as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn what_one_key_signs_leaves_room_for_another_keys_rotation() {
+        let p = pair().await;
+        let other = next(&p.old, 8);
+        let c = told_of_two_keys(&p, &other).await;
+        for seed in 20..20 + MAX_HELD_ROTATIONS as u8 {
+            let (_, rotation) =
+                rotation_record(&other, &next(&p.old, seed), NOW).expect("a record");
+            assert_eq!(
+                c.accept_key_record(&rotation.encode(), NOW).await,
+                Ok(KeyRecordOutcome::Held)
+            );
+        }
+        let (_, over) = rotation_record(&other, &next(&p.old, 40), NOW).expect("a record");
+        assert!(c.accept_key_record(&over.encode(), NOW).await.is_err());
+
+        let new = next(&p.old, 5);
+        let (_, genuine) = rotation_record(&p.old, &new, NOW).expect("a record");
+        assert_eq!(
+            c.accept_key_record(&genuine.encode(), NOW).await,
+            Ok(KeyRecordOutcome::Held)
+        );
+        // Confirming it leaves what the other key signed waiting.
+        c.accept_held_rotation(
+            p.old.server,
+            Some(&fingerprint_of(new.public.as_bytes())),
+            NOW,
+        )
+        .await
+        .expect("confirmed");
+        assert_eq!(
+            c.held_rotations().await.expect("list").len(),
+            MAX_HELD_ROTATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn another_keys_rotation_to_the_same_new_key_does_not_stand_in_for_the_real_one() {
+        use crate::relay::OriginKeys;
+        let p = pair().await;
+        let other = next(&p.old, 8);
+        let c = told_of_two_keys(&p, &other).await;
+        let new = next(&p.old, 5);
+        // The other key's rotation to the real new key arrives first.
+        for old in [&other, &p.old] {
+            let (_, rotation) = rotation_record(old, &new, NOW).expect("a record");
+            assert_eq!(
+                c.accept_key_record(&rotation.encode(), NOW).await,
+                Ok(KeyRecordOutcome::Held)
+            );
+        }
+        assert_eq!(c.store.held_rotations().await.expect("list").len(), 2);
+        assert_eq!(c.held_rotations().await.expect("list").len(), 1);
+
+        assert_eq!(
+            c.accept_held_rotation(p.old.server, None, NOW).await,
+            Ok(KeyRecordOutcome::Applied)
+        );
+        let keys = c.store.learned_keys().await.expect("keys");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| k.key == new.public.as_bytes().to_vec()));
+        assert!(c.held_rotations().await.expect("list").is_empty());
     }
 
     #[tokio::test]

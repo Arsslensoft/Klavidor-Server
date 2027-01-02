@@ -23,6 +23,7 @@ pub mod finish_upload;
 pub mod list;
 pub mod ports;
 pub mod purge;
+pub mod slots;
 pub mod start_upload;
 pub mod upload_bytes;
 
@@ -35,6 +36,7 @@ pub use ports::{
     PresignedUrl, range_of,
 };
 pub use purge::PurgeOrphans;
+pub use slots::{MAX_UPLOADS_AT_ONCE, UploadSlots};
 pub use start_upload::{StartUpload, Started};
 pub use upload_bytes::UploadBytes;
 
@@ -103,6 +105,12 @@ pub enum FileError {
     NotFound,
     #[error("the file was uploaded already")]
     AlreadyUploaded,
+    /// Another upload of this file is running.
+    #[error("the file is being uploaded already")]
+    UploadRunning,
+    /// The account has [`MAX_UPLOADS_AT_ONCE`] uploads running.
+    #[error("too many uploads at once")]
+    TooManyUploads,
     /// The body broke off before its end.
     #[error("the upload was interrupted")]
     Interrupted,
@@ -169,6 +177,13 @@ async fn check_space<R: SpaceRepo>(
     // On a chained space only the chain says who is confirmed: see `SyncOwners`.
     if let Some(by_chain) = spaces.chain_confirmed_members(space).await?
         && !by_chain.contains(&actor.user)
+    {
+        return Err(FileError::NotFound);
+    }
+    if !spaces
+        .copy_acts_in(space, actor.user)
+        .await
+        .map_err(|_| FileError::NotFound)?
     {
         return Err(FileError::NotFound);
     }

@@ -8,7 +8,9 @@ use crate::files::{self, Files};
 use crate::health::{self, HealthState};
 use crate::jobs;
 use crate::keys::{self, KeyError};
-use crate::listener::{ServeLimits, serve};
+use crate::listener::{
+    ProxiedClients, ServeLimits, limit_proxied_client, proxied_answer_cap, serve,
+};
 use crate::live::{self, Layered, SettingsWatch, SwitchMailer};
 use crate::notify;
 use crate::passkeys;
@@ -86,14 +88,18 @@ async fn within_with(
     use axum::response::IntoResponse;
     match tokio::time::timeout(limit, answer).await {
         Ok(response) => response,
-        Err(_) => Problem::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "request-timeout",
-            "The request took too long",
-        )
-        .detail("It may still be carried out: look before asking again")
-        .into_response(),
+        Err(_) => timed_out().into_response(),
     }
+}
+
+/// The answer to a request that took too long.
+fn timed_out() -> Problem {
+    Problem::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "request-timeout",
+        "The request took too long",
+    )
+    .detail("It may still be carried out: look before asking again")
 }
 
 /// Holds a request to its [`time_limit`], and lets a [`small_body`] arrive before it is handled.
@@ -163,12 +169,39 @@ fn with_upload_timeout(router: Router, timeout: Duration) -> Router {
     ))
 }
 
+/// What a request to open a Send or fetch its file may carry: a password proof, and nothing else.
+const SEND_ACCESS_BODY: usize = 16 * 1024;
+
 async fn upload_timeout(
     axum::extract::State(limit): axum::extract::State<Duration>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    within(limit, request, next).await
+    use axum::response::IntoResponse;
+    // Anyone may call these without signing in, so their small body is waited for no longer than
+    // any other request's: only the answer has the long deadline.
+    if !request.uri().path().starts_with("/kem/v1/send-access/") {
+        return within(limit, request, next).await;
+    }
+    let (parts, body) = request.into_parts();
+    match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        axum::body::to_bytes(body, SEND_ACCESS_BODY),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => {
+            let request = axum::extract::Request::from_parts(parts, bytes.into());
+            within(limit, request, next).await
+        }
+        Ok(Err(_)) => Problem::new(
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+            "The request's body broke off or is too large",
+        )
+        .into_response(),
+        Err(_) => timed_out().into_response(),
+    }
 }
 
 /// The timeout of the chain routes: [`CHAIN_TIMEOUT`] for a POST (an append, or the answer to a
@@ -654,6 +687,7 @@ where
         trusted_proxies: config.trusted_proxies.clone(),
         ip_header: config.ip_header.clone(),
         browser_extension_ids: config.browser_extension_ids.clone(),
+        sso_allow_unproven_unlock: config.sso_allow_unproven_unlock,
     };
     let mut secrets = derive_secrets(&server_key);
     // A replaced server.key keeps the salts shown for addresses that have no account: salts that
@@ -900,6 +934,15 @@ where
             crate::set_aside::hide_set_aside_addresses,
         ))
         .layer(TraceLayer::new_for_http().make_span_with(PathOnlySpan))
+        // Behind a trusted proxy the listener's per-address cap can't tell clients apart.
+        .layer(axum::middleware::from_fn_with_state(
+            ProxiedClients::new(
+                config.max_connections_per_ip,
+                proxied_answer_cap(ServeLimits::from_config(config).max_connections),
+                config.trusted_proxies.clone(),
+            ),
+            limit_proxied_client,
+        ))
         // Outermost, so every route (both APIs, the admin console, federation) has its client
         // address settled and every event a request writes carries it.
         .layer(axum::middleware::from_fn_with_state(
@@ -1345,6 +1388,58 @@ mod tests {
         assert_eq!(background_wait(Duration::from_secs(90)), Duration::ZERO);
         // `tests/stop_time.rs` holds every deployment to 70 seconds.
         assert!(STOP_WORK_LIMIT < Duration::from_secs(70));
+    }
+
+    /// A body that never arrives holds an anonymous Send route no longer than any other route.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_access_body_is_not_waited_for_as_long_as_an_upload() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::post;
+        use tower::ServiceExt as _;
+
+        let app = with_upload_timeout(
+            Router::new().route(
+                "/kem/v1/send-access/{id}",
+                post(|| async { StatusCode::OK }),
+            ),
+            UPLOAD_REQUEST_TIMEOUT,
+        );
+        let ask = |body: Body| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/kem/v1/send-access/x")
+                .body(body)
+                .expect("request");
+            app.clone().oneshot(request)
+        };
+        let began = tokio::time::Instant::now();
+        let never = Body::new(NeverBody);
+        let reply = ask(never).await.expect("response");
+        assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(began.elapsed() < REQUEST_TIMEOUT * 2);
+        let long = Body::from(vec![b' '; SEND_ACCESS_BODY + 1]);
+        assert_eq!(
+            ask(long).await.expect("response").status(),
+            StatusCode::BAD_REQUEST
+        );
+        let proof = Body::from(r#"{"password":"cHJvb2Y"}"#);
+        assert_eq!(ask(proof).await.expect("response").status(), StatusCode::OK);
+    }
+
+    /// A request body of which nothing ever arrives.
+    struct NeverBody;
+
+    impl hyper::body::Body for NeverBody {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
     }
 
     #[tokio::test]

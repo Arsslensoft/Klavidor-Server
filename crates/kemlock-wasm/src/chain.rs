@@ -163,6 +163,8 @@ pub(crate) struct HeldChain {
     former: BTreeMap<Id, Former>,
     /// What the chain gave each member along the way (`history`).
     past: BTreeMap<Id, Past>,
+    /// Who signed the record at each `seq`, so a key that does not open can name its sealer.
+    signers: Vec<Id>,
 }
 
 impl HeldChain {
@@ -600,6 +602,9 @@ struct KeyOut {
     /// chain took this account's current keys, so the previous ones could open it
     /// ([`before_own_keys`]).
     before_rekey: bool,
+    /// The account that signed the record which sealed this key to this member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sealed_by: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -722,6 +727,11 @@ pub(crate) fn before_own_keys(state: &State, key: &KeyRef, me: &Id) -> bool {
 /// The view of a verified state for the page, from the point of view of account `me`.
 fn view_of(held: &HeldChain, me: &Id) -> ChainView {
     let state = &held.state;
+    let signer_of = |seq: u64| {
+        held.signers
+            .get(usize::try_from(seq).unwrap_or(usize::MAX))
+            .map(uuid)
+    };
     let members = state
         .members
         .iter()
@@ -786,6 +796,7 @@ fn view_of(held: &HeldChain, me: &Id) -> ChainView {
                 needs_list: seal.is_some() && !alone,
                 sole_holder: only_mine(state, &key, me),
                 before_rekey: before_own_keys(state, &key, me),
+                sealed_by: seal.and_then(|s| signer_of(s.seq)),
             }
         })
         .collect();
@@ -1275,6 +1286,10 @@ impl Session {
         );
         let trusted = given.is_some() || previously_trusted || contact.kind == "self";
         let (former, past) = history(space, &chain);
+        let signers = chain
+            .iter()
+            .filter_map(|signed| Record::parse(&signed.entry).ok().map(|record| record.by))
+            .collect();
         let mut held = HeldChain {
             state: verified.state,
             links: verified.links,
@@ -1284,6 +1299,7 @@ impl Session {
             json: String::new(),
             former,
             past,
+            signers,
         };
         held.refresh(&me)?;
         let view = view_of(&held, &me);

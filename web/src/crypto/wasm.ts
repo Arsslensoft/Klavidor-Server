@@ -168,7 +168,7 @@ export interface WasmVault {
     sealed: string,
     signature: string,
   ): boolean;
-  openEmergencyKey(sealed: string): number;
+  openEmergencyKey(sealed: string, grantorBundle: string): number;
   openEmergencyItem(
     handle: number,
     id: string,

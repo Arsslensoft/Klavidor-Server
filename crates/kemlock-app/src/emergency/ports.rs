@@ -31,8 +31,9 @@ pub trait EmergencyRepo: Send + Sync {
         email: &Email,
     ) -> impl Future<Output = Result<Vec<EmergencyGrant>, StoreError>> + Send;
 
-    /// A compare-and-set: writes the grant's mutable fields (contact, state, sealed key, request
-    /// time, update time) only when the stored state is `from`, and says whether it did. Of a
+    /// A compare-and-set: writes the grant's mutable fields (contact, state, request time, update
+    /// time, and, for a grant becoming `Confirmed`, the sealed key; no other write touches the
+    /// box) only when the stored state is `from`, and says whether it did. Of a
     /// grantor's refusal and the timer's approval racing, one wins.
     fn save_grant(
         &self,

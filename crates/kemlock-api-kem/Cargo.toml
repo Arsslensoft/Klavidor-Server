@@ -25,6 +25,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 bytes = "1.12.2"
+tokio = { workspace = true, features = ["test-util"] }
 kemlock-blob = { path = "../kemlock-blob" }
 # The WebAuthn relying party and the software authenticator the passkey route tests play.
 kemlock-identity = { path = "../kemlock-identity" }

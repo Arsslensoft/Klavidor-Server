@@ -15,7 +15,7 @@ use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog};
 use kemlock_domain::SpaceId;
 use kemlock_domain::spaces::{
-    CollectionGrant, CollectionId, CollectionPermission, Grantee, SpaceError,
+    CollectionGrant, CollectionId, CollectionPermission, Grantee, MAX_GRANTS, SpaceError,
 };
 
 #[derive(Debug)]
@@ -29,7 +29,8 @@ pub struct GrantAccess<R, V, C, K> {
 impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> GrantAccess<R, V, C, K> {
     /// Grants `grantee` a permission on a collection, or changes the one they have. `keys` seals
     /// the collection key to each confirmed member who gains access (the grantee, or the members of
-    /// the group); a change of permission for someone who already holds the key takes none.
+    /// the group); a change of permission for someone who already holds the key takes none, and
+    /// only such a change is taken while the space or the collection waits for a new key.
     /// Owners, admins and holders of Manage on the collection can grant it.
     pub async fn execute(
         &self,
@@ -40,10 +41,15 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> GrantAccess<R, V, C
         permission: CollectionPermission,
         keys: Vec<SealedCollectionKey>,
     ) -> Result<CollectionGrant, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let target = state.authorize_manage_collection(actor.user, collection)?;
-        state.ensure_collection_open(target)?;
-        check_grantee(&state, grantee)?;
+        // A grant that hands out no key copy is taken while a key waits to be replaced: without
+        // it a collection whose manager has left could be given no other, and would stay paused.
+        let open = state.ensure_collection_open(target);
+        if let Err(refused) = check_grantee(&state, grantee) {
+            open?;
+            return Err(refused.into());
+        }
 
         let grant = CollectionGrant {
             collection,
@@ -55,10 +61,16 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> GrantAccess<R, V, C
             .grants
             .retain(|g| !(g.collection == collection && g.grantee == grantee));
         after.grants.push(grant);
+        if after.grants.len() > MAX_GRANTS && after.grants.len() > state.grants.len() {
+            return Err(SpaceError::Invalid("a space holds at most 100,000 grants").into());
+        }
         authority::check(&state, &after, actor.user, None)?;
 
         let holders = self.spaces.holders(space).await?;
         let delta = after.key_delta(&holders);
+        if !delta.needed.is_empty() {
+            open?;
+        }
         let now = self.clock.now();
         let sealed = key_changes(&after, &delta, keys, now, &self.boxes, actor.user).await?;
         self.spaces
@@ -101,7 +113,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> RevokeGrant<R, V, C> {
         collection: CollectionId,
         grantee: Grantee,
     ) -> Result<(), SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_collection(actor.user, collection)?;
         if !state
             .grants

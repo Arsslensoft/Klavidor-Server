@@ -31,13 +31,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use kemlock_app::Actor;
-use kemlock_app::AppError;
 use kemlock_app::policies::{
     GetPolicies, JoinGuard, MyPolicies, PoliciesError, PolicyRepo, SetPolicies, StoredPolicies,
 };
 use kemlock_app::ports::TokenSigner;
 use kemlock_app::spaces::{SpaceChainRepo, SpaceRepo};
-use kemlock_app::sso::SsoSettingsRepo;
+use kemlock_app::sso::ensure_sso_set_up;
 use kemlock_domain::policies::{
     EffectivePolicies, MasterPasswordPolicy, SpacePolicies, TimeoutAction,
 };
@@ -235,6 +234,12 @@ impl From<PoliciesError> for Problem {
                 "policy-other-space-single",
                 "A space the account belongs to allows its members in no other space",
             ),
+            PoliciesError::SsoNotSetUp => Problem::new(
+                StatusCode::CONFLICT,
+                "sso-not-set-up",
+                "Single sign-on isn't set up",
+            )
+            .detail("set up single sign-on on this server before turning on Require SSO"),
             PoliciesError::Store(message) => {
                 tracing::error!(%message, "a policy operation failed");
                 Problem::new(
@@ -349,18 +354,7 @@ where
         .execute(&caller.actor(), space)
         .await?;
         if !current.policies.require_sso {
-            let configured = SsoSettingsRepo::sso_settings(&env.api.store)
-                .await
-                .map_err(|e| Problem::from(AppError::from(e)))?
-                .is_some_and(|settings| settings.enabled);
-            if !configured {
-                return Err(Problem::new(
-                    StatusCode::CONFLICT,
-                    "sso-not-set-up",
-                    "Single sign-on isn't set up",
-                )
-                .detail("set up single sign-on on this server before turning on Require SSO"));
-            }
+            ensure_sso_set_up(&env.api.store).await?;
         }
     }
     let stored = SetPolicies {
@@ -562,12 +556,23 @@ where
                 let Ok(actor) = state.confirmed_actor(caller) else {
                     return Ok(());
                 };
+                if !self
+                    .spaces
+                    .copy_acts_in(space, caller)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "the join check could not read a copied account");
+                        Problem::overloaded()
+                    })?
+                {
+                    return Ok(());
+                }
                 let Some(target) = state.member(user) else {
                     return Ok(());
                 };
-                if !matches!(target.state, MemberState::Accepted | MemberState::Confirmed)
-                    || !can_confirm_member(actor, target)
-                {
+                // Confirming a confirmed member again (their keys changed, say) brings nobody
+                // in, so no rule for joining is asked of it, as for a chained space.
+                if target.state != MemberState::Accepted || !can_confirm_member(actor, target) {
                     return Ok(());
                 }
                 target.role

@@ -4,7 +4,8 @@
 //! and, unless the sender hid it, the sender's email. A Send that is switched off, expired, deleted,
 //! out of views or still waiting for its file is `NotFound`, whatever the password, so a recipient
 //! learns only that it is not there. A wrong password and a missing one are told apart, because a
-//! recipient needs to know to ask for one. The API counts wrong tries (10 a minute per Send).
+//! recipient needs to know to ask for one. The API counts wrong tries (10 a minute per Send and
+//! client address, with a ceiling per Send).
 
 use super::ports::SendRepo;
 use super::{SendsError, parse_access_id, proof_matches};

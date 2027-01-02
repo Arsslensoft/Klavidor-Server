@@ -566,6 +566,14 @@ pub trait Mailer: Send + Sync {
     /// Whether mail can be sent at all.
     fn configured(&self) -> bool;
     fn send(&self, notice: Notice) -> impl Future<Output = Result<(), MailError>> + Send;
+    /// This mailer as it sends now, and goes on sending whatever the settings become: for the
+    /// notice of a change that may change how mail goes out.
+    fn as_now(&self) -> Self
+    where
+        Self: Clone,
+    {
+        self.clone()
+    }
 }
 
 /// The mailer of a server with no SMTP: nothing is sent.

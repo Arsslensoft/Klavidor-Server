@@ -21,10 +21,12 @@
 //! growing delay), or a few minutes passed. Nothing here is needed for correctness: a peer that
 //! is down just misses its turn, and the hash-tree comparison finds anything a missed nudge left.
 
+use crate::blobs::NO_SUCH_FILE;
 use crate::error::{FedError, Result};
 use crate::extra::Leases;
 use crate::health::{HealthConfig, HealthStatus, PeerHealth, random_bits};
 use crate::home::{Policy, VaultFederation};
+use crate::keyrecs::fingerprint_of;
 use crate::message::OfferState;
 use crate::ports::{Peer, PeerState};
 use crate::replicate::{Channel, Counts, FedStore, NOT_IN_SET, Replica};
@@ -265,10 +267,11 @@ struct RunnerState {
     announced: HashSet<(ServerId, Owner, u64)>,
     /// Peers that nudged us since the last run.
     dirty: HashSet<ServerId>,
-    /// Key records already delivered: (peer, the server the record is about, kind, issued at).
-    told_keys: HashSet<(ServerId, ServerId, String, u64)>,
+    /// Key records already delivered: (peer, the server the record is about, kind, the record's
+    /// SHA-256).
+    told_keys: HashSet<(ServerId, ServerId, String, String)>,
     /// Key records a peer turned down, and when each may be offered to it again.
-    refused_keys: HashMap<(ServerId, ServerId, String, u64), u64>,
+    refused_keys: HashMap<(ServerId, ServerId, String, String), u64>,
     /// The peers that answered a key record with neither a yes nor a no, and when to ask again.
     key_waits: HashMap<ServerId, KeyWait>,
     /// What the probes and visits found of each peer.
@@ -750,6 +753,12 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         if let Err(e) = self.replica.replay_member_records().await {
             tracing::warn!(error = %e, "stored member records couldn't be applied: tried again at the next start");
         }
+        if let Err(e) = self.replica.restore_signed_writes_flags().await {
+            tracing::warn!(error = %e, "the signed-only flags couldn't be checked: tried again at the next start");
+        }
+        if let Err(e) = self.replica.store().reapply_taken_space_records().await {
+            tracing::warn!(error = %e, "space records left out for a taken id could not be applied again");
+        }
         let mut every = tokio::time::interval(TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -925,11 +934,12 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
             if record.server == peer.id {
                 continue;
             }
+            // By its bytes: two keys of a server can have signed records of one time.
             let told = (
                 peer.id,
                 record.server,
                 record.kind.clone(),
-                record.issued_at,
+                fingerprint_of(&record.envelope),
             );
             {
                 let state = self.state();
@@ -1192,6 +1202,12 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         replica.notes().unshared.remove(&(peer.id, owner));
         run.status.home_applied = sync.applied;
         run.status.home_quarantined = sync.quarantined;
+        if sync.held_back {
+            run.status.note = Some(
+                "this vault's home records are as large as they may be here: later ones wait"
+                    .to_owned(),
+            );
+        }
         if sync.behind {
             // A promotion was missed: nothing more of this vault until its record arrives (the
             // new home announces it when it visits).
@@ -1361,7 +1377,10 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
         // only of a peer that says it answers: an older one drops the session on a request it
         // doesn't know, and the vaults after this one would not sync.
         if peer.advertises(crate::sendsync::SENDS_CAPABILITY) {
-            match replica.sync_sends(channel, peer.id, owner).await {
+            match replica
+                .sync_sends_until(channel, peer.id, owner, until)
+                .await
+            {
                 Ok(sends) => {
                     run.status.sends_copied = sends.rows + sends.updated;
                     run.status.files_fetched += sends.fetched;
@@ -1401,12 +1420,27 @@ impl<S: FedStore + Leases, C: Connector> PeerRunner<S, C> {
     }
 }
 
+/// How long a file that couldn't be brought is not asked for again.
+const FETCH_FAILED_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How many failed files are remembered before the ones whose wait is over are forgotten.
+const FETCH_FAILED_KEPT: usize = 4096;
+
 /// Brings one file from the first peer that holds it, for [`crate::blobs::OnDemandBlobs`].
 pub struct PeerBlobFetcher<S, C> {
-    runner: Arc<PeerRunner<S, C>>,
-    /// One turn per file being brought, so requests for the same one share a transfer.
-    fetching: Mutex<HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>>,
+    fetches: Arc<Fetches<S, C>>,
 }
+
+/// What the transfers share. Each file has one task; requests wait for its result.
+struct Fetches<S, C> {
+    runner: Arc<PeerRunner<S, C>>,
+    /// The transfer under way for each file, and what it answered.
+    fetching: Mutex<HashMap<BlobId, tokio::sync::watch::Receiver<Option<FetchDone>>>>,
+    /// The files no peer could give, each with when that was.
+    failed: Mutex<HashMap<BlobId, Instant>>,
+}
+
+/// A finished transfer: `Ok` or the error's text, so waiters can share it.
+type FetchDone = std::result::Result<(), BlobError>;
 
 impl<S, C> std::fmt::Debug for PeerBlobFetcher<S, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1417,22 +1451,91 @@ impl<S, C> std::fmt::Debug for PeerBlobFetcher<S, C> {
 impl<S, C> PeerBlobFetcher<S, C> {
     pub fn new(runner: Arc<PeerRunner<S, C>>) -> PeerBlobFetcher<S, C> {
         PeerBlobFetcher {
-            runner,
-            fetching: Mutex::new(HashMap::new()),
+            fetches: Arc::new(Fetches {
+                runner,
+                fetching: Mutex::new(HashMap::new()),
+                failed: Mutex::new(HashMap::new()),
+            }),
         }
-    }
-
-    fn turns(&self) -> MutexGuard<'_, HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>> {
-        self.fetching.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl<S, C> PeerBlobFetcher<S, C>
+impl<S, C> Fetches<S, C> {
+    fn inflight(
+        &self,
+    ) -> MutexGuard<'_, HashMap<BlobId, tokio::sync::watch::Receiver<Option<FetchDone>>>> {
+        self.fetching.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed(&self) -> MutexGuard<'_, HashMap<BlobId, Instant>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed_lately(&self, blob: BlobId) -> bool {
+        self.failed()
+            .get(&blob)
+            .is_some_and(|at| at.elapsed() < FETCH_FAILED_WAIT)
+    }
+
+    fn note_failed(&self, blob: BlobId) {
+        let mut failed = self.failed();
+        if failed.len() >= FETCH_FAILED_KEPT {
+            failed.retain(|_, at| at.elapsed() < FETCH_FAILED_WAIT);
+        }
+        failed.insert(blob, Instant::now());
+    }
+}
+
+impl<S, C> Fetches<S, C>
 where
     S: FedStore + Leases + 'static,
     C: Connector + 'static,
 {
-    /// Brings `blob` from a peer of its vault.
+    /// Brings `blob` unless it is here by now. One task runs the transfer; every request waits
+    /// for that task's result.
+    async fn fetch(self: &Arc<Self>, blob: BlobId) -> std::result::Result<(), BlobError> {
+        let mut rx = {
+            let mut inflight = self.inflight();
+            if let Some(rx) = inflight.get(&blob) {
+                rx.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(blob, rx.clone());
+                let fetches = Arc::clone(self);
+                tokio::spawn(async move {
+                    let done = fetches.fetch_one(blob).await;
+                    let _ = tx.send(Some(done));
+                    fetches.inflight().remove(&blob);
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(done) = rx.borrow().clone() {
+                return done;
+            }
+            if rx.changed().await.is_err() {
+                return Err(BlobError::Backend("the transfer stopped".to_owned()));
+            }
+        }
+    }
+
+    /// The transfer itself: here already, failed lately, or brought from a peer.
+    async fn fetch_one(&self, blob: BlobId) -> std::result::Result<(), BlobError> {
+        let here = match &self.runner.replica.files {
+            Some(files) => files.has(blob).await,
+            None => Ok(false),
+        };
+        match here {
+            Ok(true) => Ok(()),
+            Ok(false) if self.failed_lately(blob) => Err(BlobError::NotFound),
+            Ok(false) => self.bring(blob).await,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Brings `blob` from a peer of its vault, held to the same room and size limits as a file
+    /// copied by the job, and to so many bytes an hour from each peer.
     async fn bring(&self, blob: BlobId) -> std::result::Result<(), BlobError> {
         let replica = &self.runner.replica;
         let backend = |e: &dyn std::fmt::Display| BlobError::Backend(e.to_string());
@@ -1462,7 +1565,16 @@ where
             .map_err(|e| backend(&e))?
             .filter(|v| v.policy == Policy::Federated)
             .ok_or(BlobError::NotFound)?;
+        if file_size > replica.largest_file() {
+            return Err(BlobError::TooLarge);
+        }
+        if !replica.may_store_peer_data() {
+            return Err(BlobError::Backend(
+                "no room to take files from peers".to_owned(),
+            ));
+        }
         // The home first, then the replicas in order.
+        let mut answered = false;
         for server in vault.order() {
             if server == replica.server_id() {
                 continue;
@@ -1476,25 +1588,64 @@ where
             else {
                 continue;
             };
+            if !replica.reserve_opened(server, file_owner, file_size) {
+                tracing::info!(peer = %server, "this hour's files from a peer are used up");
+                continue;
+            }
             let mut channel = match self.runner.connector.connect(&peer).await {
                 Ok(channel) => channel,
                 Err(e) => {
+                    replica.refund_opened(server, file_owner, file_size);
                     tracing::info!(peer = %server, error = %e, "can't reach a peer for a file");
                     continue;
                 }
             };
+            let until = replica.first_use_until(file_size);
             let fetched = replica
-                .fetch_file(&mut channel, file_owner, blob, file_size)
+                .fetch_file_progress(&mut channel, file_owner, blob, file_size, Some(until))
                 .await;
             if let Err(e) = self.runner.connector.close(channel).await {
                 tracing::debug!(error = %e, "a peer session did not close cleanly");
             }
             match fetched {
-                Ok(()) => return Ok(()),
+                Ok((true, _)) => {
+                    let attachment = replica
+                        .store()
+                        .attachment_of_blob(blob)
+                        .await
+                        .map_err(|e| backend(&e))?;
+                    if let Some(row) = attachment
+                        && !replica
+                            .fetched_file_matches(row.id, blob, file_size)
+                            .await
+                            .map_err(|e| backend(&e))?
+                    {
+                        if let Some(files) = &replica.files {
+                            let _ = files.delete(blob).await;
+                        }
+                        replica.refund_opened(server, file_owner, file_size);
+                        tracing::info!(peer = %server, "a peer's file did not match its signed digest");
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Ok((false, got)) => {
+                    replica.refund_opened(server, file_owner, file_size.saturating_sub(got));
+                    tracing::info!(peer = %server, "a peer's file did not arrive in time");
+                }
                 Err(e) => {
+                    replica.refund_opened(server, file_owner, file_size);
+                    if matches!(&e, FedError::Remote(detail) if detail == NO_SUCH_FILE)
+                        || matches!(&e, FedError::Malformed(_) | FedError::Store(_))
+                    {
+                        answered = true;
+                    }
                     tracing::info!(peer = %server, error = %e, "a peer couldn't give a file")
                 }
             }
+        }
+        if answered {
+            self.note_failed(blob);
         }
         Err(BlobError::NotFound)
     }
@@ -1505,28 +1656,14 @@ where
     S: FedStore + Leases + 'static,
     C: Connector + 'static,
 {
+    /// The transfer runs as its own task: a download that is dropped doesn't throw away what
+    /// already came, and the next one finds the file here.
     fn fetch(
         &self,
         blob: BlobId,
     ) -> kemlock_app::federation_view::BoxFut<'_, std::result::Result<(), BlobError>> {
-        Box::pin(async move {
-            let turn = self.turns().entry(blob).or_default().clone();
-            let fetched = {
-                let _held = turn.lock().await;
-                // The request this one waited for may have brought it.
-                let here = match &self.runner.replica.files {
-                    Some(files) => files.has(blob).await?,
-                    None => false,
-                };
-                if here { Ok(()) } else { self.bring(blob).await }
-            };
-            let mut turns = self.turns();
-            // The map and this request: nobody else waits for this file.
-            if Arc::strong_count(&turn) == 2 {
-                turns.remove(&blob);
-            }
-            fetched
-        })
+        let fetches = Arc::clone(&self.fetches);
+        Box::pin(async move { fetches.fetch(blob).await })
     }
 }
 
@@ -1738,5 +1875,328 @@ mod tests {
             .deliver_key_records(&peer, 100 + REFUSED_KEY_WAIT_SECS)
             .await;
         assert_eq!(count(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_slow_peer_gives_way_to_an_honest_one_for_a_first_use_file() {
+        use crate::blobs::{BlobFetcher, BlobFiles};
+        use kemlock_app::federation_view::BoxFut;
+        use kemlock_app::files::BlobError;
+        use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, UserId};
+        use std::collections::HashMap;
+        use time::OffsetDateTime;
+
+        const NOW: u64 = 1_800_000_000;
+
+        struct Disk(Mutex<HashMap<BlobId, Vec<u8>>>);
+        impl BlobFiles for Disk {
+            fn read_chunk(
+                &self,
+                blob: BlobId,
+                offset: u64,
+                len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async move {
+                    let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let data = held.get(&blob).ok_or(BlobError::NotFound)?;
+                    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(len as usize).min(data.len());
+                    Ok((
+                        data.len() as u64,
+                        data.get(start..end).unwrap_or(&[]).to_vec(),
+                    ))
+                })
+            }
+            fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async move {
+                    Ok(self
+                        .0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&blob))
+                })
+            }
+            fn store(
+                &self,
+                blob: BlobId,
+                data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(blob, data);
+                    Ok(())
+                })
+            }
+        }
+
+        struct Serve {
+            vault: Owner,
+            blob: BlobId,
+            data: Vec<u8>,
+            delay: Duration,
+        }
+        impl Channel for Serve {
+            async fn call(&mut self, request: &Request) -> Result<Response> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                match request {
+                    Request::Blob {
+                        vault,
+                        blob,
+                        offset,
+                        len,
+                    } if *vault == self.vault && *blob == self.blob => {
+                        let start = usize::try_from(*offset).unwrap_or(usize::MAX);
+                        let take = if self.delay.is_zero() {
+                            *len as usize
+                        } else {
+                            1
+                        };
+                        let end = start.saturating_add(take).min(self.data.len());
+                        Ok(Response::BlobChunk {
+                            vault: self.vault,
+                            blob: self.blob,
+                            size: self.data.len() as u64,
+                            offset: *offset,
+                            data: self.data.get(start..end).unwrap_or(&[]).to_vec(),
+                        })
+                    }
+                    _ => Err(FedError::Remote(NO_SUCH_FILE.to_owned())),
+                }
+            }
+        }
+
+        struct Peers {
+            home: ServerId,
+            other: ServerId,
+            vault: Owner,
+            blob: BlobId,
+            data: Vec<u8>,
+        }
+        impl Connector for Peers {
+            type Chan = Serve;
+            async fn connect(&self, peer: &Peer) -> Result<Serve> {
+                let delay = if peer.id == self.home {
+                    Duration::from_millis(200)
+                } else if peer.id == self.other {
+                    Duration::ZERO
+                } else {
+                    return Err(FedError::UnknownPeer);
+                };
+                Ok(Serve {
+                    vault: self.vault,
+                    blob: self.blob,
+                    data: self.data.clone(),
+                    delay,
+                })
+            }
+            async fn close(&self, _channel: Serve) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let home = identity(1, NOW, &Suite::IMPLEMENTED);
+        let mine = identity(2, NOW, &Suite::IMPLEMENTED);
+        let other = identity(3, NOW, &Suite::IMPLEMENTED);
+        let vault = Owner::User(UserId::random());
+        let blob = BlobId::random();
+        let item = ItemId::random();
+        let disk = Arc::new(Disk(Mutex::new(HashMap::new())));
+        let replica = Replica::new(MemoryStore::new(mine.server), Arc::new(mine.clone()))
+            .with_blob_files(disk.clone())
+            .with_first_use_limit(Duration::from_millis(50));
+        replica.pin_peer(&home.descriptor, NOW).await.expect("pin");
+        replica.pin_peer(&other.descriptor, NOW).await.expect("pin");
+        replica
+            .accept_vault(vault, home.server, vec![mine.server, other.server])
+            .await
+            .expect("accept");
+        replica
+            .store()
+            .put(crate::testing::draft(item, vault, None, 1, 1_000))
+            .expect("item");
+        replica.store().put_attachment(Attachment {
+            id: AttachmentId::random(),
+            item,
+            owner: vault,
+            blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        let runner = Arc::new(PeerRunner::new(
+            Arc::new(replica),
+            Peers {
+                home: home.server,
+                other: other.server,
+                vault,
+                blob,
+                data: vec![1, 2, 3, 4, 5],
+            },
+            "test".to_owned(),
+        ));
+        let fetcher = PeerBlobFetcher::new(runner);
+        fetcher.fetch(blob).await.expect("brought");
+        assert!(
+            disk.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&blob)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_out_of_reach_does_not_hide_a_file_for_five_minutes() {
+        use crate::blobs::{BlobFetcher, BlobFiles};
+        use kemlock_app::federation_view::BoxFut;
+        use kemlock_app::files::BlobError;
+        use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, UserId};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use time::OffsetDateTime;
+
+        const NOW: u64 = 1_800_000_000;
+
+        struct Disk(Mutex<HashMap<BlobId, Vec<u8>>>);
+        impl BlobFiles for Disk {
+            fn read_chunk(
+                &self,
+                blob: BlobId,
+                _offset: u64,
+                _len: u32,
+            ) -> BoxFut<'_, std::result::Result<(u64, Vec<u8>), BlobError>> {
+                Box::pin(async move {
+                    let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let data = held.get(&blob).ok_or(BlobError::NotFound)?;
+                    Ok((data.len() as u64, data.clone()))
+                })
+            }
+            fn has(&self, blob: BlobId) -> BoxFut<'_, std::result::Result<bool, BlobError>> {
+                Box::pin(async move {
+                    Ok(self
+                        .0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&blob))
+                })
+            }
+            fn store(
+                &self,
+                blob: BlobId,
+                data: Vec<u8>,
+            ) -> BoxFut<'_, std::result::Result<(), BlobError>> {
+                Box::pin(async move {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(blob, data);
+                    Ok(())
+                })
+            }
+        }
+
+        struct Serve {
+            vault: Owner,
+            blob: BlobId,
+            data: Vec<u8>,
+        }
+        impl Channel for Serve {
+            async fn call(&mut self, request: &Request) -> Result<Response> {
+                match request {
+                    Request::Blob {
+                        vault,
+                        blob,
+                        offset,
+                        ..
+                    } if *vault == self.vault && *blob == self.blob && *offset == 0 => {
+                        Ok(Response::BlobChunk {
+                            vault: self.vault,
+                            blob: self.blob,
+                            size: self.data.len() as u64,
+                            offset: 0,
+                            data: self.data.clone(),
+                        })
+                    }
+                    _ => Err(FedError::Remote(NO_SUCH_FILE.to_owned())),
+                }
+            }
+        }
+
+        struct Maybe {
+            up: Arc<AtomicBool>,
+            vault: Owner,
+            blob: BlobId,
+            data: Vec<u8>,
+        }
+        impl Connector for Maybe {
+            type Chan = Serve;
+            async fn connect(&self, _peer: &Peer) -> Result<Serve> {
+                if !self.up.load(Ordering::SeqCst) {
+                    return Err(FedError::UnknownPeer);
+                }
+                Ok(Serve {
+                    vault: self.vault,
+                    blob: self.blob,
+                    data: self.data.clone(),
+                })
+            }
+            async fn close(&self, _channel: Serve) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let home = identity(1, NOW, &Suite::IMPLEMENTED);
+        let mine = identity(2, NOW, &Suite::IMPLEMENTED);
+        let vault = Owner::User(UserId::random());
+        let blob = BlobId::random();
+        let item = ItemId::random();
+        let disk = Arc::new(Disk(Mutex::new(HashMap::new())));
+        let replica = Replica::new(MemoryStore::new(mine.server), Arc::new(mine.clone()))
+            .with_blob_files(disk.clone());
+        replica.pin_peer(&home.descriptor, NOW).await.expect("pin");
+        replica
+            .accept_vault(vault, home.server, vec![mine.server])
+            .await
+            .expect("accept");
+        replica
+            .store()
+            .put(crate::testing::draft(item, vault, None, 1, 1_000))
+            .expect("item");
+        replica.store().put_attachment(Attachment {
+            id: AttachmentId::random(),
+            item,
+            owner: vault,
+            blob,
+            size: 5,
+            status: AttachmentStatus::Ready,
+            created_at: OffsetDateTime::now_utc(),
+        });
+        let up = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(PeerRunner::new(
+            Arc::new(replica),
+            Maybe {
+                up: up.clone(),
+                vault,
+                blob,
+                data: vec![1, 2, 3, 4, 5],
+            },
+            "test".to_owned(),
+        ));
+        let fetcher = PeerBlobFetcher::new(runner);
+        assert!(fetcher.fetch(blob).await.is_err());
+        up.store(true, Ordering::SeqCst);
+        fetcher
+            .fetch(blob)
+            .await
+            .expect("brought once the peer answers");
+        assert!(
+            disk.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&blob)
+        );
     }
 }

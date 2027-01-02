@@ -190,10 +190,14 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
             return Err(Problem::bad_request("the email is too long"));
         }
         if let Ok(email) = Email::parse(&request.email) {
-            // A failure is the server's to log; the answer must not differ.
-            if let Err(error) = api.signup_verify().resend(&email).await {
-                tracing::warn!(%error, "couldn't send a new link to confirm an address");
-            }
+            // Answered first: only a held account is mailed, and the time a mail takes would tell
+            // it from the others. A failure is the server's to log.
+            let work = api.clone();
+            api.background.spawn(async move {
+                if let Err(error) = work.signup_verify().resend(&email).await {
+                    tracing::warn!(%error, "couldn't send a new link to confirm an address");
+                }
+            });
         }
         Ok(StatusCode::ACCEPTED)
     }

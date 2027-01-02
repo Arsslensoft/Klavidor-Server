@@ -14,6 +14,7 @@ pub mod dpop;
 pub mod dto;
 pub mod extract;
 pub mod finish_gate;
+mod held;
 pub mod jws;
 mod key_writes;
 mod limits;

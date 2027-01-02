@@ -339,8 +339,10 @@ pending change of address, which was made from the old password and would put it
 account deletes it. Events carry no address.
 
 **No account enumeration.** Asking for an address another account has looks, to whoever asks, like
-asking for a free one. `credentials/start` evaluates the server's half of OPAQUE for random bytes
-instead of that address and never for another account's identifier, and the ticket has the same size;
+asking for a free one. `credentials/start` evaluates the server's half of OPAQUE for the address
+asked for, whether or not an account has it, as a registration's start does: the same request gets
+the same answer each time. Each such start counts as a password guess at that address, and one
+account may make 10 of them an hour; the ticket has the same size;
 `POST /account/email` answers `202` with the same body, keeps a pending change that shows on the
 profile as any other does, and tells the old address as ever. The address itself is mailed a notice
 that it already has an account, that nothing was changed, and no link; the pending change that
@@ -513,7 +515,8 @@ on it is refused, so a session and a password alone can't take a step off):
 | `PUT /kem/v1/account/recovery-kit` | Regenerates: replaces the kit, with `proof`. |
 | `DELETE /kem/v1/account/recovery-kit` | Removes it, with `proof`. |
 
-Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event.
+Each change writes an `account.recovery_kit_created`, `_regenerated` or `_removed` event, and
+mails the account's owner.
 
 ### The trusted-device copy of the root key
 
@@ -1049,10 +1052,14 @@ the box. A box opened under another context label fails. Contexts in use:
 | `"device-approval"` | The root key to a new device's one-time key pair; `aad` = account id (16) ‖ approval request id (16), 32 bytes, so an answer can't be replayed onto another request, and the account id must be the sealing account's own |
 | `"space-key"` | A space key to a member; `aad` = space id (16) ‖ u32be(space key version) ‖ recipient account id (16), 36 bytes, so a server can't serve one space's or one version's box as another's |
 | `"collection-key"` | A collection key to a member; `aad` = space id (16) ‖ collection id (16) ‖ u32be(collection key version) ‖ recipient account id (16), 52 bytes. A collection's key versions are its own, not its space's |
-| `"emergency-access"` | A root key to an emergency contact; `aad` = the contact's account id (16) |
+| `"emergency-access"` | A root key to an emergency contact; `aad` = the contact's account id (16). The grantor signs the box: `kemlock/v1/emergency-box` ‖ grantor (16) ‖ contact (16) ‖ u32be(key version) ‖ SHA-256(box), context `"emergency-box"`, and the signature follows the box |
 | `"account-recovery"` | A member's root key (64 bytes) to a space's recovery key; `aad` = space id (16) ‖ account id (16) ‖ u64be(`seq` of the chain record that set the recovery key), 40 bytes, so a box can't be served for another space, another member or another recovery key |
 
 ### Emergency access: when the box is handed out
+
+Confirming a contact (`POST .../emergency/grants/{id}/confirm`, which stores the box) takes the
+`proof` an early approval takes. A session that sends none gets `403 proof-required`. A client
+sends `proof` only to a server that lists `emergency-proof`: an older one refuses the field.
 
 The server hands the `"emergency-access"` box to the contact only once the grant is approved: by
 the owner, with a fresh proof, or by an hourly timer after the contact asked. The timer approves
@@ -1070,6 +1077,21 @@ run). With nothing delivered the request stays open and the server keeps trying 
 nudging the devices. In the grant, `ownerTold` says whether a warning was delivered and `dueAt` is
 when access can really open. The wait is enforced by the server: it is a rule about when the box is
 handed over, not something the box itself holds.
+
+**The box says nothing of who made it.** Anyone who has the contact's public bundle can seal 64
+bytes to it under this context, the server too. So a server can hand a contact a key of its own with
+items made under it: it learns nothing of the real vault that way, but it could show false content,
+such as other payment details.
+
+**The items say who wrote them.** The list a released contact reads carries each item's write
+signature ("Signed item writes"), and the grant view gives the contact the grantor's signed public
+bundle. A client checks each item under that bundle and shows which ones carry no signature or a
+wrong one. The bundle is the server's word too, so a signature vouches for nothing until the contact
+has compared the bundle's fingerprint with the grantor, which the web vault offers from the time the
+invitation is accepted, and keeps in that browser. What the check does not cover: items written
+before writes were signed, items signed under a key version before the grantor's current one (that
+takes the bundle history, which a contact can't read), and items the server leaves out or serves in
+an earlier revision.
 
 ### Device-approval phrase
 
@@ -1943,8 +1965,16 @@ an item of a space; the signature
 is 3373 bytes. `kemlock-crypto`'s `item_write` module builds it, and `test-vectors/item-write.json`
 pins the bytes, the envelope hashes, the signatures and the statements a signature must not cover.
 
-What the signature does not cover: the server's change id, HLC time and lineage (the origin server's
-signature covers those).
+What the first signature does not cover: the server's change id, HLC time and lineage (the origin
+server's signature covers those). A second statement, `kemlock/v2/item-write`, is the first followed
+by `u8(count)` and that many 32-byte content hashes, sorted, of the versions the write replaces. A
+signed version drops a sibling only when that second statement names the sibling's content. A first
+statement still replaces the head.
+
+```
+statement v2 = "kemlock/v2/item-write" ‖ the rest of the first statement
+               ‖ u8(count) ‖ count × content hash (32), sorted
+```
 
 ### Who may write
 
@@ -3099,7 +3129,8 @@ Why the less obvious rows:
 - An Admin can't lower, take away or widen an Owner's grant, even through a group (rule 1).
 - Whoever makes a new key version learns the key, so a `keys` record for a collection is signed only
   by a member entitled to it. A plain member entitled to a marked collection may replace its key, so
-  a collection no Owner or Admin can open never stays paused for good.
+  a collection no Owner or Admin can open never stays paused for good. While the collection holds
+  items and someone has edit on it, the server takes it only from a member with edit (A18).
 - A `seal` shares a key only with members the chain already entitles, so a holder can fulfil an
   entitlement but never make one.
 
@@ -3356,7 +3387,9 @@ made as a chain wherever the client can build one.
   included, gets `404`, as for every other space route. This holds for a `POST` too: it answers `404`, not
   a `409` with the head, to anyone but a member of a space that exists or has a chain.
 - G4. The home and the space's replicas may serve the chain; records are signed, so a replica needs
-  no trust. Only the home accepts records.
+  no trust. Only the home accepts records. A replica keeps a record from the home only when it
+  verifies in full on top of the records it holds, as the home checks it, and the record's sequence
+  number, epoch, signer, time and link given beside it are the ones the record says.
 - G5. `GET /kem/v1/spaces/{id}/chain/{seq}/seals` answers the seal hashes record `seq` committed:
   `[{"bundleVersion": int, "key": key ref, "member": uuid, "sealHash": hash, "version": int}]`, sorted
   by `key` then `member`. Each member fetches their own box through the existing key routes.
@@ -3389,6 +3422,15 @@ two key replacement routes, only this one requires it: the route that replaces k
 (`POST /kem/v1/spaces/{id}/key-replacement`) still accepts an unsigned re-write from an owner or
 an admin in a signed-only space, so that no client is left at `423 space-keys-pending` for want of
 one that signs; a re-write there that carries a signature is checked like any other.
+
+**Who replaces keys without a chain.** The space key is an owner's or admin's to replace. A
+collection's key takes edit on the collection, held by its manager or by an owner or admin, which
+are those whose boxes clients accept ("Signed key boxes"); the items re-written are those of the
+collections replaced, and no others. One request may replace some of the waiting keys and leave
+the rest (`spaceKeyVersion` unchanged leaves the space key waiting), so no one person need be able
+to replace them all. Where nobody qualifies, an Owner or Admin gives a member who holds the key
+Manage: a grant that hands out no new key copy is taken while the key waits. A collection that no
+confirmed member but one Owner holds, or none, is that Owner's to replace.
 
 **Who may write items here, and how many.** A request re-writes each item once, at most 6,000 of
 them. Before any signature is checked, the server reads the chain's state: the caller must be a
@@ -3447,7 +3489,10 @@ The server refuses a record unless all of these hold:
   one takes only the `fence` for its own epoch plus one, whose `promotion` is the hash of the
   promotion record of that epoch and whose `home` is that record's new home (for the current epoch,
   the server itself). When the chain reaches the federation epoch, the home takes records of it. A
-  space that moved twice with no `fence` between therefore takes two, in order.
+  space that moved twice with no `fence` between therefore takes two, in order. A `fence` is taken
+  for a promotion only: a space no server was promoted for takes none, and one that stopped being
+  copied after a promotion takes only the `fence`s still due. Where no server was ever promoted and
+  the chain is nevertheless ahead, its records are taken.
 - A5. `by` is the authenticated account, for every record of the request.
 - A6. `at` is within 10 minutes of the server's clock. Clients don't check it.
 - A7. The record passes every rule of its kind, "Removal and replacement", "Limits" and
@@ -3484,6 +3529,28 @@ The server refuses a record unless all of these hold:
   refused whole (`429` `space-chain-quota`). Owners and Admins are not asked for the hour, because
   they do the bulk work (invites, confirms, seals) and are who removes a member who sends too many.
   The day is asked of everyone, so a stolen Owner or Admin key can't fill a chain either.
+  The record bytes are counted the same way: an account that is no Owner or Admin signs at most
+  4 MiB of them in an hour and 8 MiB in a day, and an Owner or an Admin at most 32 MiB in a day.
+- A15. The records don't add grants past what the server takes: at most 100,000 in a space, and at
+  most 10,000,000 members reached, where each grant to a member counts one and each grant to a group
+  counts the group's members (`422`, **invalid**). It is asked only of a record that adds to either,
+  so a space past them can still be changed and cut back. Only the server applies it.
+- A16. The server applies one request of an account at a time, and a few requests at once; the others
+  wait for their turn, and past a few that wait the server refuses (`429` `rate-limited`). A request
+  reads the chain only once it has its turn.
+- A17. A `create` or `policies` record turns `requireSso` on only where single sign-on is set up and
+  enabled on the server (`409` `sso-not-set-up`), as the policies route of a space without a chain
+  does: the policy closes the password to the members.
+- A18. While a confirmed member has edit on a collection that holds a live item, a `keys` record that
+  replaces its key is signed by such a member (`422`, **not allowed**), whether the key is marked or
+  not: what stays under the old version opens no more, and only they can write it again. The chain
+  alone lets any member entitled to a marked key replace it. With no editor left and live items, the
+  server takes that record from an Owner or an Admin, and from another member only when no Owner or
+  Admin is entitled to the key.
+- A19. A bundle a `create`, `confirm` or `rekey` carries has a `kx1` key that can be sealed to: a
+  trial encapsulation refuses an invalid ML-KEM key and a low-order X25519 half (`422`, **bad
+  bundle**). The server asks the same of a bundle when an account registers, enrols or rotates its
+  keys. The chain's own rules don't, so a chain stored before this verifies as before.
 
 **Items**
 
@@ -3765,7 +3832,8 @@ not the server, not a log, not a referrer.
 
 The client picks the id, as it assigns an item's revision, because the seals below bind it and the
 client seals before the server could name one. The server refuses an id that isn't a version 4 UUID
-and answers 409 for one it already holds.
+and answers 409 for one it already holds or ever held: a link names the id and not its owner, so an
+id is never given to another Send, also after its Send is gone.
 
 ### Keys
 
@@ -3886,9 +3954,10 @@ what it is sent:
 The proof is the `password` field, base64url of 32 bytes, when a Send is made or its password
 changed and on every access. The server never sees the password. It keeps a random 32-byte salt and
 `HMAC-SHA-256(salt, "kemlock/v1/send-password" ‖ proof)`, compares in constant time and counts wrong
-tries per Send (10 a minute, then doubling delays). The proof salt comes from `K`, so a copy of the
-database alone can't test guesses: it needs the link as well, and then each guess costs an
-Argon2id. A Send with no password is format 1: whoever has the link can open it.
+tries per Send and client address (10 a minute, then doubling delays), with a ceiling for each Send
+from all addresses together (100 a minute, until the minute ends). The proof salt comes from `K`, so
+a copy of the database alone can't test guesses: it needs the link as well, and then each guess costs
+an Argon2id. A Send with no password is format 1: whoever has the link can open it.
 
 ### Sending an item
 

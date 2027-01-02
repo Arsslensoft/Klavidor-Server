@@ -336,3 +336,11 @@ describe('order', () => {
     expect(result.score).toBeNull();
   });
 });
+
+describe('a run nothing waits for', () => {
+  it('stops before the next login once it is aborted', async () => {
+    const run = new AbortController();
+    run.abort();
+    await expect(report(input([login({ id: 'a', password: 'x' })]), { estimate, signal: run.signal })).rejects.toThrow();
+  });
+});

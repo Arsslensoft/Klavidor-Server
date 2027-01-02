@@ -6,9 +6,10 @@
 //! provider, and so are server admins. Second-step methods (authenticator codes, security keys)
 //! only follow a first step and are not sign-in methods here.
 
+use crate::policies::PoliciesError;
 use crate::sso::error::SsoError;
 use crate::sso::model::SpaceRole;
-use crate::sso::ports::{MembershipFacts, SpaceMembership};
+use crate::sso::ports::{MembershipFacts, SpaceMembership, SsoSettingsRepo};
 use kemlock_domain::{SpaceId, User};
 
 /// How an account is trying to sign in.
@@ -36,6 +37,21 @@ pub fn blocking_space(spaces: &[SpaceMembership], method: SignInMethod) -> Optio
         .iter()
         .find(|m| m.require_sso && m.role < SpaceRole::Admin)
         .map(|m| m.space)
+}
+
+/// Refuses to turn "Require SSO" on where single sign-on isn't set up and enabled: it closes the
+/// password to a space's members, so they could sign in no way at all. Every way of turning the
+/// policy on asks this first.
+pub async fn ensure_sso_set_up<R: SsoSettingsRepo>(sso: &R) -> Result<(), PoliciesError> {
+    let enabled = sso
+        .sso_settings()
+        .await?
+        .is_some_and(|settings| settings.enabled);
+    if enabled {
+        Ok(())
+    } else {
+        Err(PoliciesError::SsoNotSetUp)
+    }
 }
 
 /// The Require SSO check, over the membership facts the spaces area provides.

@@ -109,6 +109,47 @@ pub(crate) fn create_private(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Opens a file of a folder that another user may own, for reading: a plain file, never through a
+/// link, and without waiting on a pipe put in its place. A command run as root reads the data
+/// folder, which the server's user can rearrange while it reads.
+pub(crate) fn open_plain(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match rustix::fs::open(path, flags, Mode::empty()) {
+            Ok(file) => std::fs::File::from(file),
+            Err(e) if e == rustix::io::Errno::LOOP => return Err(not_plain()),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(not_plain());
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_plain());
+    }
+    Ok(file)
+}
+
+fn not_plain() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "it is a link or not a plain file",
+    )
+}
+
+/// All of the file [`open_plain`] opens.
+pub(crate) fn read_plain(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut open_plain(path)?, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// Whether people other than the owner and the owner's group can enter or read `path` (Unix; never
 /// on other systems).
 fn open_to_others(path: &Path) -> bool {

@@ -17,7 +17,9 @@ use kemlock_app::spaces::{
     PutSpaceItem, RecoveryBox, ReplaceKeys, ResealKeys, RevokeGrant, SPACE_CHANGED,
     SealedCollectionKey, SealedSpaceKey, SpaceChainRepo, SpaceChanges, SpaceFacts, SpaceItemInfo,
     SpaceRecoveryRepo, SpaceRemoval, SpaceRepo, SpacesError, StoredRecord, StoredSeal, SyncOwners,
+    replay_state,
 };
+use kemlock_crypto::space_chain::State;
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, CustomPermissions, Grantee,
     Group, GroupId, KeyCopy, Member, MemberState, SEALED_KEY_LEN, Space, SpaceError, SpaceRole,
@@ -29,6 +31,7 @@ use kemlock_domain::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct Inner {
@@ -50,6 +53,10 @@ struct Inner {
     manifest_counters: BTreeMap<SpaceId, u64>,
     /// What `chain_usage` answers, when a test sets it, in place of counting the chain.
     usage: Option<kemlock_app::spaces::ChainUsage>,
+    /// How often the state of a chain was asked for.
+    state_reads: usize,
+    /// The state the last append handed over to be kept.
+    appended: Option<std::sync::Arc<State>>,
     /// The files of a space's items, as a test says: what deleting the space leaves to delete.
     blobs: BTreeMap<SpaceId, Vec<BlobId>>,
 }
@@ -62,7 +69,12 @@ pub(crate) struct FakeSpaces<I> {
     /// The key version of the accounts, which a wrap made for another is refused under; `None`
     /// checks nothing.
     key_version: Arc<Mutex<Option<u32>>>,
+    /// Where the next append stops, when a test asks.
+    pause: Arc<Mutex<Option<Pause>>>,
 }
+
+/// What a stopped append says it is there with, and what it waits on.
+type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 impl<I: Clone> Clone for FakeSpaces<I> {
     fn clone(&self) -> Self {
@@ -70,6 +82,7 @@ impl<I: Clone> Clone for FakeSpaces<I> {
             inner: Arc::clone(&self.inner),
             items: self.items.clone(),
             key_version: Arc::clone(&self.key_version),
+            pause: Arc::clone(&self.pause),
         }
     }
 }
@@ -182,6 +195,7 @@ impl<I> FakeSpaces<I> {
             inner: Arc::new(Mutex::new(Inner::default())),
             items,
             key_version: Arc::new(Mutex::new(None)),
+            pause: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -194,9 +208,28 @@ impl<I> FakeSpaces<I> {
         *self.key_version.lock().expect("the lock isn't poisoned") = Some(version);
     }
 
+    /// Stops the next append before it writes: the receiver hears that it is there, and the
+    /// sender lets it go on.
+    pub(crate) fn pause_next_append(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrived) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self.pause.lock().expect("the lock isn't poisoned") = Some((entered, released));
+        (arrived, release)
+    }
+
     /// Makes `chain_usage` answer `usage`, whoever asks: a chain too long to build in a test.
     pub(crate) fn set_usage(&self, usage: kemlock_app::spaces::ChainUsage) {
         self.lock().usage = Some(usage);
+    }
+
+    /// How often the state of a chain was asked for.
+    pub(crate) fn state_reads(&self) -> usize {
+        self.lock().state_reads
+    }
+
+    /// The state the last append handed over to be kept.
+    pub(crate) fn appended_state(&self) -> Option<std::sync::Arc<State>> {
+        self.lock().appended.clone()
     }
 
     /// Says which files `space`'s items hold.
@@ -536,6 +569,13 @@ impl<I: ItemStore> SpaceRepo for FakeSpaces<I> {
         space: SpaceId,
     ) -> Result<Option<std::collections::BTreeSet<UserId>>, StoreError> {
         kemlock_app::spaces::chain_confirmed(self, space).await
+    }
+
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<std::collections::BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
     }
 
     async fn queue_external(&self, change: PendingExternal) -> Result<(), StoreError> {
@@ -1039,6 +1079,14 @@ impl SpaceWorld {
 }
 
 impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
+    async fn chain_state(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<(ChainHead, std::sync::Arc<State>)>, StoreError> {
+        self.lock().state_reads += 1;
+        replay_state(self, space).await
+    }
+
     async fn chain_usage(
         &self,
         space: SpaceId,
@@ -1058,8 +1106,11 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .flatten()
             .filter(|r| r.by == member)
         {
+            let bytes = u64::try_from(r.entry.len()).expect("a record's length");
             usage.by_member_hour += u64::from(r.at >= since_hour);
             usage.by_member_day += u64::from(r.at >= since_day);
+            usage.by_member_hour_bytes += if r.at >= since_hour { bytes } else { 0 };
+            usage.by_member_day_bytes += if r.at >= since_day { bytes } else { 0 };
         }
         Ok(usage)
     }
@@ -1100,11 +1151,32 @@ impl<I: ItemStore> SpaceChainRepo for FakeSpaces<I> {
             .collect())
     }
 
+    /// The fake keeps no names.
+    async fn chain_stored_bytes(&self, space: SpaceId) -> Result<u64, StoreError> {
+        let g = self.lock();
+        let records = g.chains.get(&space).into_iter().flatten().map(|r| {
+            r.entry.len() + r.signature.len() + r.cosignature.as_ref().map_or(0, Vec::len)
+        });
+        let seals = g
+            .chain_seals
+            .iter()
+            .filter(|(s, _)| *s == space)
+            .map(|(_, seal)| seal.sealed.len());
+        let bytes = records.chain(seals).map(|length| length as u64).sum();
+        Ok(bytes)
+    }
+
     async fn chain_append(
         &self,
         space: SpaceId,
         append: ChainAppend,
     ) -> Result<AppendOutcome, StoreError> {
+        self.lock().appended.clone_from(&append.state);
+        let pause = self.pause.lock().expect("the lock isn't poisoned").take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            let _ = released.await;
+        }
         // The lock is let go before the item store is awaited.
         let (last, drafts, collections) = {
             let mut g = self.lock();

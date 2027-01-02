@@ -1,7 +1,8 @@
 // "N logins appear in a new breach" (plan 17, phase 2): the web has no background process, so on
 // load, once the lists are in, the report's compromisedSite ids are compared with the ones of the
 // last visit. This browser keeps those ids (finding ids only: item ids and breach dates, no names and
-// no secrets), per account, and the first visit stores them and says nothing.
+// no secrets), per account and sealed (reportStorage.ts), and the first visit stores them and says
+// nothing.
 import { newCompromisedSites } from './links';
 import type { Finding, ReportResult } from './types';
 
@@ -9,16 +10,8 @@ const KEY = 'kemlock.reports.hits';
 
 export type HitStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(): HitStorage | undefined {
-  try {
-    return window.localStorage;
-  } catch {
-    return undefined;
-  }
-}
-
 /** The ids stored for the account, or undefined when there are none yet (the first run) or they can't be read. */
-export function readHitIds(account: string, storage: HitStorage | undefined = browserStorage()): string[] | undefined {
+export function readHitIds(account: string, storage: HitStorage | undefined): string[] | undefined {
   try {
     const raw = storage?.getItem(`${KEY}.${account}`);
     if (!raw) return undefined;
@@ -29,7 +22,7 @@ export function readHitIds(account: string, storage: HitStorage | undefined = br
   }
 }
 
-export function writeHitIds(account: string, ids: readonly string[], storage: HitStorage | undefined = browserStorage()): void {
+export function writeHitIds(account: string, ids: readonly string[], storage: HitStorage | undefined): void {
   try {
     storage?.setItem(`${KEY}.${account}`, JSON.stringify([...ids].sort()));
   } catch {

@@ -10,6 +10,7 @@ use kemlock_app::files::AttachmentRepo;
 use kemlock_app::policies::PolicyRepo;
 use kemlock_app::ports::{Clock, ItemStore, Notifier, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
+use kemlock_app::quota::ITEM_ROW_BYTES;
 use kemlock_app::spaces::{
     AcceptInvitation, BundleFingerprints, COLLECTION_HOLDS_ITEMS, ChangePasswordRepo,
     ChangePasswordRequest, CollectionRekey, ConfirmInput, ConfirmMember, ConfirmationFacts,
@@ -642,6 +643,34 @@ async fn removing_a_member_clears_their_grants_keys_and_group_memberships() {
             .is_empty()
     );
 
+    // Renaming the group or changing who is in it leaves what it is granted.
+    let renamed = Group {
+        name: name(31),
+        members: BTreeSet::from([sam.id]),
+        ..loaded.groups[0].clone()
+    };
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            groups: vec![renamed],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("the group is renamed");
+    let loaded = SpaceRepo::load(&store, space)
+        .await
+        .expect("loads")
+        .expect("exists");
+    assert_eq!(loaded.groups[0].name, name(31));
+    assert_eq!(loaded.groups[0].members, BTreeSet::from([sam.id]));
+    assert!(
+        loaded
+            .grants
+            .iter()
+            .any(|g| g.grantee == Grantee::Group(ops))
+    );
+
     // Deleting the group takes its grants with it.
     SpaceRepo::apply(
         &store,
@@ -954,6 +983,58 @@ async fn a_write_authorized_before_a_removal_is_refused_by_the_store() {
         Err(StoreError::Space(SpaceError::KeysPending))
     );
     assert_eq!(ItemStore::get(&store, id).await.expect("read"), None);
+}
+
+#[tokio::test]
+async fn the_store_counts_a_groups_grant_when_it_checks_a_write() {
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let ana = person(&store, 2, "ana@example.org").await;
+    let (space, everyone) = make_space(&store, sam.id).await;
+    join(&store, space, everyone, &sam, &ana).await;
+    let ops = GroupId::random();
+    let through_ops = |permission| CollectionGrant {
+        collection: everyone,
+        grantee: Grantee::Group(ops),
+        permission,
+    };
+    // Ana's only grant on the collection is the group's.
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            groups: vec![Group {
+                id: ops,
+                space,
+                name: name(30),
+                members: BTreeSet::from([ana.id]),
+                created_at: datetime!(2026-06-01 12:00:00 UTC),
+            }],
+            grants: vec![through_ops(CollectionPermission::Edit)],
+            grants_removed: vec![(everyone, Grantee::Member(ana.id))],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("a group and its grant");
+    let first = draft(ItemId::random(), Owner::Space(space), None, 1);
+    SpaceRepo::put_item(&store, ana.id, first, everyone)
+        .await
+        .expect("the group may edit");
+
+    SpaceRepo::apply(
+        &store,
+        SpaceChanges {
+            grants: vec![through_ops(CollectionPermission::View)],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("the grant is narrowed");
+    let second = draft(ItemId::random(), Owner::Space(space), None, 1);
+    assert!(matches!(
+        SpaceRepo::put_item(&store, ana.id, second, everyone).await,
+        Err(StoreError::Space(SpaceError::Forbidden(_)))
+    ));
 }
 
 #[tokio::test]
@@ -1884,13 +1965,21 @@ async fn storage_is_counted_to_the_account_that_answers_for_it() {
         .await
         .expect("counted")
         .expect("this store counts");
-    assert_eq!((counted.vault_bytes, counted.spaces), (200, 1));
+    // Two items of 100 bytes, each charged for its row too.
+    assert_eq!(
+        (counted.vault_bytes, counted.spaces),
+        (200 + 2 * ITEM_ROW_BYTES, 1)
+    );
+    assert_eq!(counted.own_vault_bytes, 100 + ITEM_ROW_BYTES);
     // The space is charged to the same account, and a member is charged nothing for it.
     let of_space = store
         .storage_of(Owner::Space(space))
         .await
         .expect("counted");
     assert_eq!(of_space, Some(counted));
+    for owner in [own, Owner::Space(space)] {
+        assert_eq!(store.charged_account(owner).await, Ok(Some(sam.id)));
+    }
     let member = store
         .storage_of(Owner::User(ana.id))
         .await
@@ -2087,4 +2176,51 @@ async fn a_write_that_lands_after_a_deletion_leaves_nothing() {
     assert_eq!(policies.updated_at, None);
     assert_eq!(store.report_meta(space).await, Ok(None));
     assert_eq!(store.count_requests(space).await, Ok(0));
+}
+
+#[tokio::test]
+async fn a_space_whose_chain_cannot_be_replayed_leaves_the_others_syncing() {
+    use kemlock_app::spaces::sync_owners::owners_of;
+    use kemlock_app::spaces::{ChainAppend, SpaceChainRepo, StoredRecord};
+
+    let store = memory().await;
+    let sam = person(&store, 1, "sam@example.org").await;
+    let (broken, _) = make_space(&store, sam.id).await;
+    let (whole, _) = make_space(&store, sam.id).await;
+    let record = StoredRecord {
+        seq: 0,
+        link: [1; 32],
+        epoch: 1,
+        by: sam.id,
+        at: 0,
+        entry: vec![0],
+        signature: vec![0],
+        cosignature: None,
+    };
+    store
+        .chain_append(
+            broken,
+            ChainAppend {
+                expected: None,
+                records: vec![record],
+                seals: Vec::new(),
+                names: Vec::new(),
+                changes: SpaceChanges::new(broken),
+                creating: false,
+                held: Vec::new(),
+                writes: Vec::new(),
+                answers: None,
+                state: None,
+            },
+        )
+        .await
+        .expect("stored, though it is no record");
+
+    assert!(
+        SpaceRepo::chain_confirmed_members(&store, broken)
+            .await
+            .is_err()
+    );
+    let owners = owners_of(&store, sam.id).await.expect("the rest syncs");
+    assert_eq!(owners, vec![Owner::User(sam.id), Owner::Space(whole)]);
 }

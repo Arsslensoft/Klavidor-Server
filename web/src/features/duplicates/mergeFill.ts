@@ -60,9 +60,28 @@ const SETTLED = new Set([
   'documents',
 ]);
 
+/** What says the person checked a contact's key. It speaks of one key, and of their own check. */
+const CHECK_MARKS = ['checkedAt', 'checkedFingerprint', 'checkedAddresses'] as const;
+
+/** What says where a contact's key was found. */
+const KEY_ORIGIN = ['source', 'sourceEmail'] as const;
+
+/** Whether `donor`'s `member` of the kept item is a check mark that is not the kept item's to take. */
+export function foreignMark(member: string, kept: VaultItem, donor: VaultItem): boolean {
+  return kept.kind === 'contact' && (CHECK_MARKS as readonly string[]).includes(member) && donor.owner !== kept.owner;
+}
+
+/**
+ * Whether `donor`'s value of `key` is taken only when the person picks it: a contact's public key
+ * from somewhere else, which someone else may have chosen.
+ */
+export function asksFirst(key: string, kept: VaultItem, donor: VaultItem): boolean {
+  return kept.kind === 'contact' && key === 'public' && donor.owner !== kept.owner;
+}
+
 /** Members that describe another and go with it: a private key's `protected` flag, a key's source. */
 export const GOES_WITH: Record<string, Record<string, readonly string[]>> = {
-  contact: { public: ['source', 'checkedAt', 'checkedFingerprint', 'checkedAddresses'] },
+  contact: { public: ['source', 'sourceEmail', 'checkedAt', 'checkedFingerprint', 'checkedAddresses'] },
   'pgp-key': { private: ['protected'] },
 };
 
@@ -70,6 +89,8 @@ export const GOES_WITH: Record<string, Record<string, readonly string[]>> = {
  * The members the kept item lacks, each from the newest copy that has it (`others` come newest
  * first), as the fields to write to the kept item. A key's private half brings its `protected` flag,
  * a contact's public key its source and checks, so a value never lands beside another's description.
+ * A contact takes no key from another place unasked, where it was found only with the key, and no
+ * check marks but its own owner's, for the key it ends up with.
  */
 export function fillMissing(kept: VaultItem, others: readonly VaultItem[]): ItemData {
   const own = kept.data ?? {};
@@ -79,14 +100,39 @@ export function fillMissing(kept: VaultItem, others: readonly VaultItem[]): Item
       // A secure note's `title` is its name, which goes with `name`; an identity's is Mr or Dr.
       if (SETTLED.has(key) || (key === 'title' && kept.kind === 'note')) continue;
       if (key in fields || !lacks(own[key]) || lacks(value)) continue;
+      // Check marks are filled below, beside the key they are about.
+      if (kept.kind === 'contact' && (CHECK_MARKS as readonly string[]).includes(key)) continue;
+      if (asksFirst(key, kept, donor)) continue;
+      // It speaks of the donor's key, which is not taken here.
+      if (kept.kind === 'contact' && (KEY_ORIGIN as readonly string[]).includes(key) && donor.owner !== kept.owner) continue;
       fields[key] = value;
       for (const also of GOES_WITH[kept.kind]?.[key] ?? []) {
-        const extra = donor.data?.[also];
+        const extra = foreignMark(also, kept, donor) ? undefined : donor.data?.[also];
         if (extra !== undefined) fields[also] = extra;
+        // A mark the kept item held was about a key it no longer holds.
+        else if ((CHECK_MARKS as readonly string[]).includes(also) && own[also] !== undefined) fields[also] = undefined;
       }
     }
   }
+  if (kept.kind === 'contact') fillCheckMarks(kept, others, fields);
   return fields;
+}
+
+/** The check marks of a copy of the same owner that holds the very key the contact ends up with. */
+function fillCheckMarks(kept: VaultItem, others: readonly VaultItem[], fields: ItemData): void {
+  const own = kept.data ?? {};
+  const key = fields['public'] ?? own['public'];
+  if (lacks(key) || CHECK_MARKS.some((mark) => !lacks(fields[mark] ?? own[mark]))) return;
+  const donor = others.find(
+    (other) =>
+      other.owner === kept.owner &&
+      stable(other.data?.['public']) === stable(key) &&
+      CHECK_MARKS.some((mark) => !lacks(other.data?.[mark])),
+  );
+  for (const mark of CHECK_MARKS) {
+    const value = donor?.data?.[mark];
+    if (!lacks(value)) fields[mark] = value;
+  }
 }
 
 /** The fields the person can tell apart when copies disagree, by kind. */
@@ -153,7 +199,10 @@ export interface FieldConflict {
   options: FieldOption[];
 }
 
-/** The fields of `items` (of one kind) on which two or more of them hold different values. */
+/**
+ * The fields of `items` (of one kind) on which two or more of them hold different values, and a
+ * contact's public key that a copy elsewhere lacks: taking it there is a pick (`asksFirst`).
+ */
 export function fieldConflicts(items: readonly VaultItem[]): FieldConflict[] {
   const kind = items[0]?.kind;
   const out: FieldConflict[] = [];
@@ -167,7 +216,17 @@ export function fieldConflicts(items: readonly VaultItem[]): FieldConflict[] {
       option.from.push(item.id);
       options.set(id, option);
     }
-    if (options.size > 1) out.push({ key, options: [...options.values()] });
+    const offered = [...options.values()];
+    const asks =
+      kind === 'contact' &&
+      key === 'public' &&
+      offered.length === 1 &&
+      items.some(
+        (item) =>
+          lacks(item.data?.[key]) &&
+          items.some((holder) => holder.owner !== item.owner && !lacks(holder.data?.[key])),
+      );
+    if (offered.length > 1 || asks) out.push({ key, options: offered });
   }
   return out;
 }

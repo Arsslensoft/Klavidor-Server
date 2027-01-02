@@ -22,6 +22,7 @@ import type { EmergencyConfirmState } from './EmergencyCard';
 import { bundleIsGranteesOwn, confirmEmergencyContact } from './emergencyModel';
 import { gatedPasskeyDeps } from './keyGate';
 import { EmergencyVault } from './EmergencyVault';
+import { GrantorFingerprint } from './GrantorFingerprint';
 import { passwordlessKind } from './passwordless';
 import type { ReleasedGrant } from './emergencyVault';
 import { useDeleteAccount } from './useDeleteAccount';
@@ -371,25 +372,31 @@ export default function Security() {
               grant={released}
               api={emergencyApi}
               crypto={keyWorker}
+              accountId={state.userId}
               onClose={() => setReleased(null)}
             />
           ) : undefined,
+          grantorCheck: (view) => <GrantorFingerprint view={view} accountId={state.userId} crypto={keyWorker} />,
           keyProof: secondSteps.props.keyProof,
           passwordProof,
+          confirmProof: proofNeeded ? { keyOnly } : undefined,
           askProof: () => void secondSteps.props.actions.askProof(),
           cryptoAvailable: sharingCrypto.available,
           busy: pending || !stepsKnown,
           actions: {
-            invite: (input) => change(() => emergencyApi.invite(input)).then((made) => made !== undefined),
+            invite: (input) =>
+              change(() => emergencyApi.invite(input)).then((made) =>
+                made === undefined ? false : { contactOnAnotherServer: made.contactOnAnotherServer },
+              ),
             revoke: (id) => void change(() => emergencyApi.revoke(id).then(() => true)),
             startConfirm: (view) => void startConfirm(view),
             cancelConfirm: () => setConfirming(null),
-            confirm: () => {
+            confirm: (proof) => {
               const current = confirming;
-              if (!current?.fingerprint) return;
+              if (!current?.fingerprint) return Promise.resolve(false);
               const view = current.view;
               const fingerprint = current.fingerprint;
-              void change(() =>
+              return change(async () =>
                 confirmEmergencyContact(
                   {
                     api: emergencyApi,
@@ -399,9 +406,11 @@ export default function Security() {
                   },
                   view,
                   fingerprint,
+                  proof === undefined ? undefined : await wire(proof),
                 ),
               ).then((done) => {
                 if (done) setConfirming(null);
+                return done !== undefined;
               });
             },
             approve: (id, proof) =>
@@ -418,6 +427,7 @@ export default function Security() {
                   grantorId: release.grantorId,
                   sealedKey: release.sealedKey,
                   grantor: view?.grantorEmail ?? release.grantorId,
+                  grantorKeys: view?.grantorKeys ?? null,
                   kind: release.kind,
                 });
               }),

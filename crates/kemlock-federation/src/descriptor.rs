@@ -152,6 +152,15 @@ impl SignedDescriptor {
         })
     }
 
+    /// Refuses a descriptor that names another server than the peer it was read from. The pinned
+    /// key's signature alone doesn't say whose it is: a session takes its peer from this name.
+    pub fn names(&self, peer: ServerId) -> Result<()> {
+        if self.descriptor.server != peer {
+            return Err(FedError::Invalid("the descriptor names another server"));
+        }
+        Ok(())
+    }
+
     /// The bytes served at `/fed/v1/descriptor`.
     pub fn to_bytes(&self) -> Vec<u8> {
         self.envelope.encode()

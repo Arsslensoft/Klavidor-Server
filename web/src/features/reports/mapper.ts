@@ -6,6 +6,7 @@ import { isFavorite } from '@/features/vault/favorite';
 import { linksOf } from '@/features/vault/links';
 import { type ItemData, type VaultItem, isTrashed, itemName, loginOf } from '@/features/vault/vault';
 import { type WebsiteRule, matchNumber, readWebsites } from '@/features/vault/websites';
+import { MAX_HOST_LENGTH } from '@/lib/psl';
 import { type DatedExpiry, cardExpiresAt, identityExpiry, keyExpiry } from './expiry';
 import { effectiveHealthIgnore, readHealthIgnore } from './healthIgnore';
 import { publicHostname } from './links';
@@ -85,7 +86,8 @@ export function passkeysOf(items: readonly VaultItem[]): ReportPasskey[] {
     if (item.kind !== 'passkey') continue;
     const raw = item.data?.['rpId'];
     const rpId = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-    if (rpId === '') continue;
+    // A relying party id is a host name; anything longer is not one, and matches no login.
+    if (rpId === '' || rpId.length > MAX_HOST_LENGTH) continue;
     out.push({ id: item.id, rpId, domains: [registrable(rpId)] });
   }
   return out;

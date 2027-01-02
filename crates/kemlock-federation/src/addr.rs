@@ -79,7 +79,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
 
 /// Extracts an embedded IPv4 address from IPv6 transition prefixes: IPv4-mapped (`::ffff:0:0/96`),
 /// IPv4-compatible (`::/96`, excluding `::1` loopback), IPv4-translated (`::ffff:0:0:0/96`),
-/// NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), and 6to4 (`2002::/16`).
+/// well-known NAT64 (`64:ff9b::/96`), and 6to4 (`2002::/16`).
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return Some(v4);
@@ -93,7 +93,6 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     );
     if (!ip.is_loopback() && s[..6] == [0; 6])
         || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
-        || s[..3] == [0x64, 0xff9b, 1]
         || s[..6] == [0, 0, 0, 0, 0xffff, 0]
     {
         return Some(tail);
@@ -115,14 +114,16 @@ fn is_aws_imds_v6(ip: Ipv6Addr) -> bool {
     s[0] == 0xfd00 && s[1] == 0x0ec2
 }
 
-/// Whether `ip` is in Teredo (`2001:0000::/32`).
-fn is_teredo(ip: Ipv6Addr) -> bool {
+/// Whether `ip` is in Teredo (`2001:0000::/32`) or local-use NAT64 (`64:ff9b:1::/48`, RFC 8215).
+/// In the latter, where the IPv4 address sits depends on the prefix length the network chose, so
+/// no reading of it can be trusted.
+fn is_unroutable_transition_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
-    s[0] == 0x2001 && s[1] == 0
+    (s[0] == 0x2001 && s[1] == 0) || s[..3] == [0x64, 0xff9b, 1]
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    if is_teredo(ip) || is_aws_imds_v6(ip) {
+    if is_unroutable_transition_v6(ip) || is_aws_imds_v6(ip) {
         return false;
     }
     if let Some(v4) = embedded_v4(ip) {
@@ -149,15 +150,16 @@ fn public_v6(ip: Ipv6Addr) -> bool {
 
 /// Whether `ip` is one no peer is ever at, so a name the admin typed may not resolve to it: the
 /// unspecified address, multicast, broadcast, link-local ranges (169.254.0.0/16 holds the cloud
-/// metadata address), AWS EC2 IPv6 IMDS (`fd00:ec2::/32`), Teredo (`2001:0000::/32`), and any
-/// embedded IPv4 address (mapped, compatible, NAT64, 6to4, translated) that maps to one.
+/// metadata address), AWS EC2 IPv6 IMDS (`fd00:ec2::/32`), Teredo (`2001:0000::/32`), local-use
+/// NAT64 (`64:ff9b:1::/48`), and any embedded IPv4 address (mapped, compatible, NAT64, 6to4,
+/// translated) that maps to one.
 pub fn is_never_dialled(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local()
         }
         IpAddr::V6(v6) => {
-            if is_aws_imds_v6(v6) || is_teredo(v6) {
+            if is_aws_imds_v6(v6) || is_unroutable_transition_v6(v6) {
                 return true;
             }
             if let Some(v4) = embedded_v4(v6) {
@@ -314,8 +316,16 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::808:808",
+            // 169.254.169.254 under a /48 prefix, whose last 32 bits read as 8.8.8.8.
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
             "2002:7f00:1::1",
             "::7f00:1",
+            // Local-use NAT64: the IPv4 address's place depends on the translator's prefix.
+            "64:ff9b:1:a00:0:500:808:808",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1:0:a:0:800:0",
+            "64:ff9b:1::808:808",
         ] {
             assert!(!is_public_ip(ip(text)), "{text}");
         }
@@ -452,6 +462,8 @@ mod tests {
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1::8.8.8.8",
             "2002:a9fe:a9fe::1",
             "::169.254.169.254",
             "::ffff:0:169.254.169.254",

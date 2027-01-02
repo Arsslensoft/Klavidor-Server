@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use kemlock_app::Actor;
 use kemlock_app::files::{
     AttachmentRepo, BodyError, BodySource, DeleteFile, Download, FileError, FilesConfig,
-    FinishUpload, PurgeOrphans, StartUpload, UploadBytes,
+    FinishUpload, PurgeOrphans, StartUpload, UploadBytes, UploadSlots,
 };
 use kemlock_app::ports::Clock;
 use kemlock_app::quota::QuotaRefusal;
@@ -69,6 +69,7 @@ impl Files {
             events: self.world.store.clone(),
             clock: self.world.env.clone(),
             config: self.config,
+            slots: UploadSlots::default(),
         }
     }
 
@@ -926,4 +927,58 @@ async fn a_file_deleted_while_its_bytes_arrive_keeps_none_of_them() {
         .await;
     assert!(matches!(refused, Err(FileError::NotFound)), "{refused:?}");
     assert_eq!(files.blobs.count(), 0);
+}
+
+#[tokio::test]
+async fn one_file_takes_one_upload_at_a_time() {
+    /// A body that never ends.
+    struct Stalled;
+
+    impl BodySource for Stalled {
+        async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+            std::future::pending().await
+        }
+    }
+
+    let files = Files::new();
+    let who = actor(UserId::random());
+    let item = files.item_of(&who).await;
+    let bytes = kma1_bytes(100);
+    let length = bytes.len() as u64;
+    let attachment = files
+        .start()
+        .execute(&who, item, length)
+        .await
+        .expect("the upload starts")
+        .attachment;
+    let upload = files.upload();
+    let mut stalled = Stalled;
+    let mut first = Box::pin(upload.execute(&who, item, attachment.id, length, &mut stalled));
+    let soon = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(soon, &mut first).await.is_err());
+
+    assert_eq!(
+        upload
+            .execute(
+                &who,
+                item,
+                attachment.id,
+                length,
+                &mut VecBody::new(&bytes, 10),
+            )
+            .await,
+        Err(FileError::UploadRunning)
+    );
+    // The first one gone, its place is free again.
+    drop(first);
+    upload
+        .execute(
+            &who,
+            item,
+            attachment.id,
+            length,
+            &mut VecBody::new(&bytes, 10),
+        )
+        .await
+        .expect("the upload completes");
 }

@@ -162,7 +162,10 @@ under that key; the timestamp is within 300 seconds of B's clock; field 7 equals
 field 6 equals A's descriptor's list; and the chosen suite is what the rule above gives for those two
 lists. Then it decapsulates field 5 with the KEM key field 3 names, and only then records the nonce:
 a nonce seen in the last 5 minutes is a replay. One server is answered for 300 hellos a
-minute, so it can't fill the cache of nonces, which every peer shares.
+minute, so it can't fill the cache of nonces, which every peer shares. Hellos that fail these checks
+are counted by the address they came from (an IPv6 one by its `/64`): after 20 in a minute that
+address's hellos are refused unread, and after 600 from all addresses together so are those of every
+address no hello has held from since the server started.
 
 ### Reply (B to A)
 
@@ -264,6 +267,8 @@ error response that does not say whether the vault exists.
 | 15 | Tags | 1 vault, 2 item ids (array of at most 256 16-byte ids) |
 | 16 | Erase | 1 vault: the home tells a replica its vault was erased, so the replica deletes its copy (answered with an Ack) |
 | 17 | Sends | 1 vault (a personal vault), 2 after (a Send id, 16 bytes, all zeros for the first page), 3 limit (1 to 500; the responder serves at most 50) |
+| 18 | Manifest | 1 vault, 2 the counter held here |
+| 19 | Signed files | 1 vault, 2 after (an attachment id, all zeros for the first page), 3 limit (1 to 500) |
 
 | Type | Response | Fields |
 | --- | --- | --- |
@@ -280,6 +285,8 @@ error response that does not say whether the vault exists.
 | 111 | Origin keys | 1 vault, 2 attestations (array of at most 32 signed envelopes) |
 | 112 | Tags | 1 vault, 2 entries (array of at most 256 maps `{0: item id, 1: revision, 2: dedup key version, 3: the tags, 32 bytes each, packed, sorted, at most 64}`) |
 | 113 | Sends | 1 vault, 2 entries (array of at most 50 maps, see "Sends" below), 3 more |
+| 114 | Manifest | 1 vault, 2 the version vector the peer held, 3 signer, 4 manifest bytes, 5 signature |
+| 115 | Signed files | 1 vault, 2 records (array of at most 500 signed envelopes), 3 more |
 | 199 | Error | 1 code (1 refused, 2 bad request, 3 internal, 4 unknown vault), 2 detail (at most 256 bytes) |
 
 A peer's cursor is the opaque version-vector form of `kemlock-domain`, one per vault (a device's
@@ -333,10 +340,14 @@ chain" below): a vault's servers need only form a chain of pairings.
 | 14 | lineage | up to 64 change keys, packed, nearest ancestor first |
 | 15 | writer signature | 3393 bytes; absent on a record written unsigned |
 | 16 | collection | 16 bytes, the collection of an item of a space, which the writer's signature covers; absent for an item of a vault, and on a record of a space written before collections were signed (a signed record of a space must have it) |
+| 17 | replaced | packed 32-byte content hashes of the versions the writer signed as replaced, at most 64; absent when the writer signed the first statement |
 
 A change key is `origin (16) ‖ u64be(seq)` (24 bytes). A record is refused when it has a zero
 sequence or revision, a tombstone with ciphertext, a live item without it, or a lineage that names
 the record itself. The ciphertext and item key are exactly as stored and servers can't read them.
+When field 17 is present, the writer signature is the second statement and a sibling is dropped
+only when its content hash is one of those named. A signed record without field 17 replaces the
+head and leaves siblings.
 
 **HLC times are bounded.** A receiver leaves out a record whose HLC time (the milliseconds in its
 high 48 bits) is more than 300 seconds ahead of its own clock, the skew every check here allows;
@@ -379,14 +390,29 @@ record checks, before it applies it:
 1. **With a signature.** The writer is allowed for the owner: the vault's own account for a
    `user:` owner, a member of the space or one who was taken out of it (from the receiver's
    replicated member list, which keeps the row of a revoked member) for a `space:` owner: a write
-   is checked by who signed it, so one made before the account left is still good. The receiver holds the writer's bundle at the signature's key version (the
-   replicated member account), and the signature verifies over the statement rebuilt from the
+   is checked by who signed it, so one made before the account left is still good. The
+   receiver holds the writer's bundle at the signature's key version (the replicated member
+   account, or, where the space has a chain and the member has a bundle there, that chain's
+   bundle and its past bundles, never the copy), and the signature verifies over the
+   statement rebuilt from the
    record's owner, item id, kind, revision, deleted flag, key version, ciphertext and item key, and
    for a `space:` owner the collection (field 16), which the writer must be allowed to edit: a
    confirmed member with edit on it, or one taken out since who held edit on it through the grants that
    stay with their row and whose record is dated (by its origin's HLC) no later than when they were
-   taken out plus 300 seconds, as the receiver's copy of the space says; a collection it doesn't
-   know yet is left out for now. Any record of a space that names a collection (signed or not)
+   taken out plus 300 seconds, as the receiver's copy of the space says (that date is the origin's own
+   word, so such a change is also refused when its number is higher than the newest change held from
+   the origin and it is dated more than 300 seconds before that one). A change of a member who
+   has left is taken at a replica only from the space's home, or when the home is its origin;
+   the home refuses one whose number is not above both what it has already pulled from that
+   origin and the newest number it holds from that origin in this vault.
+   A collection it doesn't know yet is left out for now. A signed record that would become the newest version of an item and
+   name another collection than the one the receiver has it in also needs its writer to be able to
+   edit the one it leaves, unless the space's home accepted the change and so asked that itself. (So
+   a move and a later edit made on one replica before it syncs, by two people of whom the second
+   can't edit the first collection, are refused. Nothing a replica sends tells that from a write
+   that takes an item out of reach, so the refusal stands: the two servers then keep different
+   copies of the item until someone who may edit both collections changes it. The admin is told
+   once for the space (`federation.servers_left_apart`).) Any record of a space that names a collection (signed or not)
    must name one of that space: another space's is refused, one not known yet waits.
    A record's revision is refused above 4,294,967,295 or more than 10,000 above the highest the
    receiver holds of the item, so no record can take the head of an item for good. A signed record of a space without
@@ -408,7 +434,9 @@ record checks, before it applies it:
 reaches the replicas as a home record of kind `signed-writes`, deterministic CBOR `{0: 1, 1: owner (17
 bytes), 2: 1 or 0}`, made once when the flag is set and again when it is cleared (an owner that never
 asked has none). A replica applies it under the epoch fence like every home record, and only for the
-vault whose home sent it. A server that doesn't know the kind keeps it for relaying and ignores it, so
+vault whose home sent it. It stores the flag before it keeps the record, so a failed store has the
+record fetched again, and at its start, and before it promotes itself, it turns on a flag that the
+newest record of another server asks for and it does not hold. A server that doesn't know the kind keeps it for relaying and ignores it, so
 it is safe to publish before every server is upgraded, and such a server just doesn't hold the flag.
 
 **Mixed versions.** A server that doesn't know field 15 refuses the record and, with it, the batch it came
@@ -430,15 +458,26 @@ A version replaces the **head** only at a **higher revision**. A record whose li
 receiver's head, and whose revision is not above the head's, is refused, not merged: a replica that
 re-signs an old ciphertext as a new change naming the current head in its lineage can't roll the
 item back, with or without a writer signature. A conflict between two servers' concurrent edits is
-unaffected (neither lineage names the other), and so is a device's merge of the head with a sibling
-that is further along: only the head's revision counts, because the server makes the merge the
-head's plus one.
+unaffected (neither lineage names the other).
+
+The same holds for a **sibling**. A writer signs neither a change's id nor its lineage, so naming a
+version is only the sending server's word, and the signed revision has to agree: a version replaces
+one it names only at a higher revision, or, while the vault is still ranked by clock, at no lower a
+one. Otherwise both are kept, so an old version signed again as a new change can't drop an edit
+that is as far along as it. A device's merge is written at the head's revision plus one, above
+every sibling it read where the vault ranks by revision. Across a replacement of the vault key the
+keys decide instead: a version the current keys open replaces the ones they don't, whatever the
+revisions. A record whose signed content is already known here under another change id replaces
+nothing by its lineage, so sending a held version again with a made-up lineage drops no edit.
+What a writer signs still does not cover the versions it replaces, so a later format in which
+the writer signs that lineage would close what remains.
 
 ### Per-origin quotas
 
 A receiver counts, per origin server and per rolling hour, the records and the bytes of records it
-takes, and bounds the size of one. The defaults are 50,000 records and 1 GiB an hour per origin and
-4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
+takes, and bounds the size of one. It also counts them per sending server over all origins, at four
+times those figures, since a vault's home says which former servers exist. The defaults are 50,000
+records and 1 GiB an hour per origin and 4 MiB for one record; they are settings of the engine (`Replica::with_quota`). A record past a
 bound is refused like any other refusal, so it is fetched again, when the hour has passed or the
 admin raised the bound, by the periodic comparison. Honest catch-up of a large vault is the case
 the defaults leave room for; the bound is what keeps one malicious replica from writing without end.
@@ -447,20 +486,17 @@ the defaults leave room for; the bound is what keeps one malicious replica from 
 
 The **lineage** of a version is the versions it replaced. The origin works it out once, for a
 change it accepted, as every earlier change of the item in its change log except the versions it
-holds as siblings at that moment, and signs it with the record. A version that is in another's
-lineage is **replaced**.
+holds as siblings at that moment, and signs it with the record. A version that is in the lineage
+of one far enough ahead of it ("Rollback") is **replaced**.
 
 Servers can't merge items, so they keep every version that nothing replaced. A version of a personal
 vault sealed under a key version older than the account's replaces none that isn't, and is not kept
 beside one ("Replacing the vault key"). Of those kept, the **head** is the one with the highest
 revision, then the latest HLC time, then the higher origin id, then the higher sequence number. (The revision comes first so that a replay of an old revision with a late
 clock that leaves the head out of its lineage stays a sibling and never takes the head; two
-concurrent edits of one revision are still ordered by clock. A server that doesn't say
-`x-kemlock-signed-writes1` ranks by clock alone and may pick another head when revisions differ, so
-the ranking is part of what every server of a set must be upgraded for. A server ranks
-a vault by revision from the first time every server of its set says it does, and keeps doing so:
-a server that later leaves the capability out of its own descriptor does not turn rollback
-protection off for the others.) It
+concurrent edits of one revision are still ordered by clock. Every server ranks by revision, so a
+replay of an old revision with a late clock stays a sibling. The ranking is part of what every
+server of a set must be upgraded for.) It
 is what devices sync. The others are **siblings**, kept until a write
 supersedes them; the next Klavidor app to sync merges them with its field-level merge and writes a
 version whose lineage names every one. A space's item is no different: its members are served the
@@ -468,8 +504,19 @@ siblings, and a client accepts a head beside them only as `docs/crypto.md` says 
 space"). The rule depends only on the set of versions, so servers
 that hold the same set choose the same head whatever order the versions arrived in.
 
+Nothing replaces a version a server signs again and again as new changes of its own, so what is
+held beside a head is bounded: for each item 64 versions, 16 of them accepted by one server, and
+8 MiB of ciphertext from one server (its first is held whatever its size). Past a bound the versions
+that rank highest stay and the others are in the log as applied. A server that holds more already is
+cut down when the item next changes. An answer to a sync reads at most 16 MiB and 4096 such
+versions, and an item left out comes round once those before it are resolved.
+
 Every change is applied once: a change already in the log, held or replaced, is a duplicate, so a
-resolved sibling can't come back from a server that still sends it. A lineage is cut at 64
+resolved sibling can't come back from a server that still sends it. The log, and with it what an
+(origin, sequence number) names, is kept for each vault: a record of one vault that takes the number
+an origin gives a change in another does not stop that change from being applied. A server keeps the last 128
+entries of each item's log: a version older than that, sent again, is taken as a change of its own,
+which can stay beside the head and never replaces it (its revision is lower). A lineage is cut at 64
 ancestors, which can only keep a sibling that could have been dropped, never lose a version. A
 write that merges siblings must name them in its lineage before it is first sent to a peer.
 
@@ -522,7 +569,11 @@ records of kind `part`, each a deterministic CBOR map: `{0: 1, 1: the first 16 b
 SHA-256(lp(kind) ‖ entity) then the part's number (u32, big endian), 2: the whole record's kind,
 3: the part's number from 0, 4: how many parts, 5: SHA-256 of the whole payload, 6: at most 200 KiB
 of it}`. A receiver that applies the last part joins the parts it holds, checks the digest and
-applies the whole as a record of that kind. An older server keeps the parts and ignores them.
+applies the whole as a record of that kind. An older server keeps the parts and ignores them. A
+payload is cut only when it doesn't fit one record, so there are always at least two parts, and a
+lone one is read as none. The receiver looks for the parts among the records just before the last,
+not in everything it holds, and stops joining for a signer whose records ask it to read too much in
+an hour.
 
 **After a change of home** the new home makes a record of everything again under its own epoch,
 "gone" records included: a replica only quarantines what an earlier home signed, so one added after
@@ -532,7 +583,9 @@ still apply. So that the changes a former server made can still be checked, the 
 answers `OriginKeys` with the keys of its former homes and of the origins of the items it holds, the
 receiver takes those only from the home, and a server that unpairs a peer it still trusts keeps that
 peer's key for the vaults it served. A change from an origin that is neither paired, nor in the set,
-nor known to have left it is left out and counted.
+nor known to have left it is left out and counted. A vault remembers at most 256 former homes and
+servers, a former one's key is kept only with such a place, and a vault has at most 288 learned keys
+(its set and those).
 
 **Promotion record**, an envelope signed with `sig1("federation-promotion", body)` by the *new*
 home:
@@ -607,8 +660,11 @@ another server announces is the admin setting `federation_promotion` (environmen
 
 The admin sees the held promotions at `GET /admin/v1/federation/promotions` (and as `heldPromotions`
 beside each vault), accepts one with `POST /admin/v1/federation/vaults/{owner}/demotion` (with a
-step-up token) and refuses it with `DELETE` on the same path (with a step-up
-token), naming the server with `?newHome=<server id>` when more than one waits; the console shows both beside the vault. Accepting checks the record again and applies it
+step-up token) and refuses it with `DELETE` on the same path (with a step-up token); the console
+shows both beside the vault. Accepting names what was read, as `?newHome=<server id>&epoch=<n>&issuedAt=<seconds>`,
+and is refused (409) if what waits is another record: a promotion can be replaced between the
+read and the accept. Refusing names the server with `?newHome=<server id>` when more than one
+waits. Accepting checks the record again and applies it
 as above; refusing drops it, and the other server announces it again at its next visit. A changed
 set of servers drops a held promotion, which no longer fits it.
 
@@ -618,8 +674,8 @@ Two admins pair their servers once. One console shows a one-time code; the other
 
 **The code** is 12 characters of Crockford's base32 (`0-9 A-Z` without `I L O U`; 60 bits),
 shown as `XXXX-XXXX-XXXX`. When typed, dashes and spaces are ignored, case doesn't matter and
-`O`, `I`, `L` read as `0`, `1`, `1`. It is good for one attempt and 10 minutes; the responder takes
-it by value, so one run uses it up.
+`O`, `I`, `L` read as `0`, `1`, `1`. It does one pairing and is good for 10 minutes; each run gives
+its sender one guess at it ("Pairing over HTTP").
 
 **CPace** (draft-irtf-cfrg-cpace) with the ristretto255 + SHA-512 suite (domain separator
 `CPaceRistretto255`), initiator-responder mode, through the `pakery-cpace` 0.6 crate, which is
@@ -671,6 +727,15 @@ words       = the first 12 bytes as six big-endian u16, each as a proquint, join
 
 `id₁` and its identity key are those of the server with the lower id, so both sides get the same
 words. That is 96 bits.
+
+**What a server id says.** Nothing binds an id to a key: a descriptor is signed by the key it
+carries, and anyone can put another server's id in one. So the confirmation names the identity key
+whose words the admin compared, and a waiting pairing that came in over the network never takes the
+place of one under the same id with another key. A key whose revocation is held is not pinned. When
+the id is known here under another key (a peer's, paired or not, or a learned one), or vaults here
+name it (as home, as replica or in their home history) and hold no copy of the offered key for it,
+the console says how many vaults do and the confirmation needs `sameServer: true`: the admin's word
+that it is the same server with a new key.
 
 **Pairing again.** Confirming a pairing with a server this one already holds writes over it in one
 step: the key, the descriptor and the state are the new ones, and the earlier pairing's key history,
@@ -740,31 +805,78 @@ offer of the same vault is not kept in its place (declining the first makes way)
 what the admin read, `{home, epoch, replicas}` as `GET .../offers` gave them: the answer is 409 when
 the stored offer says something else by then. A promotion settles the vault's offer, and an offer from an
 earlier epoch, or from another home of the same one, is never accepted over the vault as it is now.
+A space's id is not free for a new space while another server's offer of it waits or while that
+server is its home, and an offer is not accepted when a space with that id was made here after it
+arrived.
 
 **Files.** `Blobs` pages through the ready attachments of a vault in attachment id order; a replica
 adds a row for each it lacks and, for a file of at most 50 MiB, fetches it with `Blob` requests of
 at most 2 MiB each and stores it (the blob store checks it is a `KMA1` file as it does for an
 upload). A larger file gets its row only, and its bytes are fetched from a peer the first time it
 is downloaded. A peer serves a blob only of a vault it may read, and the file's owner must be that
-vault. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
-another row (an attachment, or a Send's file) already holds, and never deletes a file another row
+vault. A fetch at first use runs to its end even when the download that asked for it is dropped,
+is held to this server's limit on a file and to its free-space floor, takes at most 4 GiB an hour
+from one peer and 1 GiB of that for one vault owner (counted apart from what copying takes), and
+stops when a deadline that grows with the file has passed, so the next peer can be tried. One
+transfer runs for each file; every download of it waits for that transfer. A file is not asked
+for again for five minutes only when a peer answered that it does not have it or sent a bad one.
+Bytes that did not come are given back to the hour's share. A replica leaves out an entry whose item it doesn't hold in that vault, or whose file
+another row (an attachment, or a Send's file) already holds, unless the home lists that file
+under its true id and the row that holds it came from another replica. It never deletes a file another row
 holds when an erasure or an unpairing removes the rows of a vault.
 
 What a peer lists is held to the limits an upload is held to, whichever server is the home. No row is
 added for a file larger than this server takes, for one that would pass the owner's attachment
 limit or storage limit (`KEMLOCK_USER_STORAGE_LIMIT_MIB`) here, or past 1,000 files on an item or
-100,000 in a vault; and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
+100,000 in a vault (a replica's listing takes at most 100 files on an item); and at most 2 GiB of files an hour are taken from one peer (the rest is fetched
 at a later visit, or when it is first opened). While this server's disk is under
 `KEMLOCK_STORAGE_FREE_FLOOR_MIB`, no items or files are copied from its peers; copying goes on from
 where it stopped once there is room. Give the servers of a vault the same file, attachment and
 storage limits: a replica with a smaller one lacks the files above it.
+
+Home records are bounded too. One signer's records of a vault add up to at most what the space
+limits allow: the member, collection and group records a space may hold. Chain records, and the
+parts that carry them, are counted apart, up to what a chain of 64 MiB of signed records can
+carry with its signatures, boxes and sealed names, so a later key change is still taken. Only a
+space payload the chain keeps or is waiting to keep counts there; any other `space-chain`
+payload, and a personal vault's, counts with the other records. Chain records and their
+parts do not count toward the number of home records a signer or a vault may hold. A record
+that replaces an older one of the same subject is counted net of what it replaces. A removal is
+taken even at the bound when it replaces a record already held; a gone payload for a new entity
+counts like any other record. When a new record does not fit, later ones wait, the admin is told,
+and the vault's items and files still sync. Records of
+kinds a server doesn't know to 16 MiB per vault (a later one of those is dropped and counted), and
+at most 512 MiB of records an hour are taken from one peer; the rest waits for the next visit. Under
+the free-space floor only records of at most 64 KiB are taken, 4 MiB of them an hour from a peer, so
+removals and sign-outs still arrive: a larger record waits, and what stands behind it with it.
+
+A server whose descriptor lists `x-kemlock-signed-files1` signs each file it accepted: the
+attachment id, the item, the file id, the size and the SHA-256 of the stored bytes, under the
+context `federation-signed-file`. It signs a deletion the same way. A peer that lists that name
+asks for those records (`Signed files`, request 19, answer 115) with each file list, stores a
+listing only when the signature checks and the fields match, and keeps a fetched file only when
+its digest matches. A signed deletion from the vault's home, or from the server that signed the
+upload, removes the row and the bytes and keeps the id as deleted. An older server that does not
+list the name still lists files unsigned. An entry of size 0 is no file and is left out; where
+this server fetches the file at once, the row is added only when the file has arrived, and one
+file that doesn't arrive (the peer doesn't hold it, or what it sends can't be stored) is left for
+the next listing without holding back the ones after it; a row made from a replica's listing is
+replaced by the home's when the two differ, and only after the home's file is here; a file a
+replica hung on another id gives way to the home's true id the same way, including a row copied
+before origins were kept; when the home's listing differs on the same id and the source is
+unknown, the row stays if the file here matches the home's bytes, and gives way only when it does
+not and the row was not a local upload; on a server that is not the home, rows a replica listed
+give way when the home's entry needs the room; and a file deleted here is not taken up again when
+a peer still lists it. An upload here is recorded as local. Before a server is asked to delete
+its copy ("Unpairing"), a file that came from a peer, or whose source is unknown, is compared
+with that server's byte for byte, and a difference keeps both.
 
 **Sends.** A Send of a personal vault (a space has none) travels with the vault, as ciphertext,
 so a Send link keeps working when the vault fails over to a replica. `Sends` pages through the
 Sends of the vault's owner in Send id order, 50 a page and about 1.5 MB at most; only a note, or a
 file Send whose bytes have arrived, is listed. An entry is a deterministic CBOR map: 0 Send id (16
 bytes, the access id of the link), 1 kind (0 note, 1 file), 2 meta, 3 sealed key, 4 payload (the
-sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 256 bytes for the key), 5 file
+sealed parts of `docs/crypto.md`, opaque here, at most 1 MiB each and 2 KiB for the key), 5 file
 (absent for a note: `{0: blob id, 1: size in bytes, 2: "kma1" or "opaque"}`), 6 password (absent
 when none: `{0: salt, 1: hash}`, 32 bytes each), 7 view limit (absent for none), 8 view count,
 9 hide email, 10 disabled, 11 expires at (absent for none), 12 deletion at, 13 created at, 14
@@ -778,30 +890,61 @@ another server in the set introduces is left out, so that a replica can't make S
 name. A replica answers `POST /kem/v1/sends` with 503 (`send-home-unavailable`, naming the home by
 its address, or by its server id when no address is known) before it stores anything. It answers the
 same to an edit, a deletion or a file upload of a Send it holds as a copy, which would never reach
-the home. A Send made on a server, while it was the home, is still changed there, and the change
-travels with the copies. A promotion moves all this to the new home.
+the home. A promotion moves all this to the new home. A Send made on a server while it was the home
+can still be changed or deleted there. Of a change whose time is not after the promotion, the new
+home takes the full revision; after that time it takes only what closes the Send further
+(switched off, an earlier expiry or deletion date), and it takes the deletion. An edit made at
+the new home is later than the promotion, so a former home cannot undo it.
 
 A replica adds a row for each Send it lacks that the home lists, with the same id and so the same
 link, and copies a file as it copies an attachment: `Blob` requests of at most 2 MiB (the responder
 serves the blob of a Send of the vault's owner whose bytes have arrived), only up to 50 MiB, and a
 larger file gets its row only and is fetched from a peer the first time someone opens the Send. A file of more than 512
-MiB is not taken. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
+MiB is not taken, and no new Send is taken whose file is larger than this server takes. A `kma1` file is stored through the blob store's `KMA1` check, as an upload is; an
 `opaque` file (one whose format the server can't read) is held to the announced
 size alone. A file that can't be fetched or fails its check leaves its Send out until the next
-visit, and the other Sends go on. A row already held takes the larger of the two view counts, so
+visit, and the other Sends go on. A Send a peer lists is held to what a Send made
+here is held to: at most 16 KiB of meta, 256 KiB of payload and a deletion date 30 days away (a
+later one is brought back to that); no row is added while the server's disk is under its free
+floor, for a file larger than this server takes, or when it would pass the owner's limit on the number of Sends, on files in Sends or on
+storage; and a Send that got longer without room for it keeps the content held here, while the
+rest of its revision is taken. Files copied
+with their Sends count to the 2 GiB an hour taken from one peer: what a peer really sent stays
+counted, what didn't arrive is given back, and a file half copied is kept for the next visit. A
+file is left for later, without reserving, once the visit has no time left. A row already held takes the larger of the two view counts, so
 a view limit used up at one server stays used up at the others: from any server in the vault's set for
 a Send with no view limit, and for a limited one only from the vault's home, from the server the copy
 came from, and for 7 days after a promotion from a server that was the home, since no other server
 opens it. It takes a newer revision (the
-options and the password, never the owner, key or file) only from the server the copy came from or
-from the vault's current home, which a promotion moves. Any other server's revision, or any
-revision of a Send made here by a server that isn't its home, changes nothing: a server in the
-vault's set can't clear a password or end a Send it didn't make. At a visit to the Send's home, a replica
+options and the password, never the owner or file) only from the vault's current home, which a
+promotion moves. When the home's revision is not newer but differs, a copy takes it and a Send
+made here keeps its row; in both the Send is never reopened: it stays off if it is off, and the
+earlier expiry and deletion dates stay. A revision time later than now is stored as now. From the
+server a copy came from, once that is no longer the home, it takes a newer revision in full when
+its time is not after the promotion, and after that only a newer revision's switch-off and
+earlier expiry and deletion dates. For 7 days after a promotion, a server that was the home may
+also close a Send further. A view is not a revision: counting one
+leaves the revision time alone. Any other server's revision, or any
+revision of a Send made here by a server that isn't its home and is not such a former home,
+changes nothing: a server in the vault's set can't clear a password or end a Send it didn't make.
+At a visit to the Send's home, a replica
 deletes the copies it made that the home no longer holds (the owner deleted the Send there) and
-their files; a Send made at the replica itself is never deleted this way (table
-`federation_replicated_sends` records which rows are copies).
-A server lists only the Sends made on it, plus the copies it holds of other servers' Sends: never a
-copy to the server it came from, so a Send deleted at its origin can't come back. A copy is deleted
+their files (table `federation_replicated_sends` records which rows are copies). A Send made at the
+replica itself is deleted only when the home, or a former home that still counts, says so by
+name, in a removal entry.
+A server lists the Sends made on it, plus the copies it holds of other servers' Sends: never a
+copy to the server it came from, so a Send deleted at its origin can't come back. The exception is
+the vault's home, or a former home that still counts, asked by a peer that lists
+`x-kemlock-send-removals1`: it lists every Send, copies to their origin too (after a promotion,
+that is how the former home learns what the owner changed), and for 31 days a removal entry for
+each Send it no longer holds, whether it was made there or copied, by the owner's word, by its
+date, or because the server it came from no longer lists it. A
+removal entry is a note that is disabled, with empty meta, sealed key and payload, which no real
+Send is; it is believed from the home, and for 7 days after a promotion from a server that was
+the home. A copy dropped because its source no longer lists it may still come back if the home
+lists it again; one the owner or the home deleted does not. Every server keeps the id of a Send its owner deleted
+(table `used_send_ids`), so that none is handed back to it. A peer without that name in its
+descriptor is sent neither, and after a promotion it keeps serving the Sends made on it. A copy is deleted
 when the server it came from no longer lists it, whether or not another Send's file could be copied.
 A copy never takes a file another Send or an attachment already holds, and deleting one never
 deletes a file another row holds. Notes copy where file storage isn't configured; a file Send is
@@ -815,6 +958,28 @@ the whole limit, so a replica answers 503 (`send-home-unavailable`, with the hom
 "try again when the home server is back") for it, for the note and for the file's download. A Send
 with no limit is opened at any server that holds it. Its deletion and expiry dates apply everywhere.
 
+**What still does not take effect with a released server in the set.** A released server is one
+that does not list `x-kemlock-send-removals1`. Until every server of the vault is upgraded:
+
+- Former home released, new home upgraded: an edit, switch-off or deletion at the new home never
+  reaches the former home; its link stays open until the owner also closes it there, the Send's
+  date comes, or it is upgraded. A released third server takes the switch-off, but keeps a deleted
+  Send while the former home lists it.
+- New home released: nothing reaches the former home, upgraded or not. A deletion is told to
+  nobody, so upgraded third servers keep the copy while the former home lists it. The former home
+  can still replace the new home's revision there.
+- Released replica: a view there still makes the home's later switch-off, password or date look
+  older, so it is dropped until the home's edit is later than the last view. Deleting at the home
+  works.
+- Released replica: one Send with a sealed key over 256 bytes makes it refuse the whole page, so
+  no change on or after that page arrives.
+- Released replica: an extreme view count from a hostile peer still stops its purge.
+- Any version: a former home holds the promotion until its admin accepts it. Until then it
+  believes it is the home and ignores the new one's changes.
+- A Send deleted at the new home before the upgrade left no record; the former home keeps it open.
+
+A released home with an upgraded replica, and no promotion, still carries switch-off, edits and
+deletion.
 
 **Signed manifests.** The latest signed manifest of a vault's items (`docs/crypto.md`, "Signed
 manifest") travels between the servers that hold it, so a device that fails over still finds the one
@@ -823,7 +988,9 @@ it has seen. After a server has pulled a vault's items from a peer it sends `Man
 1: vault, 2: the version vector the peer held when it answered, 3: signer user id, 4: manifest bytes,
 5: signature}`, the last three empty when its counter is not higher. The receiver keeps it only when
 it has pulled everything in that vector, every item the manifest lists is held at that revision or
-later (a pull passes what it refuses), the signer may write it as the write route asks (for a space,
+later (a pull passes what it refuses; an item the receiver can't take at all, because the store
+holds the id for something else, is not waited for, and clients there see that it is not served), the signer may
+write it as the write route asks (for a space,
 a confirmed member with edit on a collection while no key replacement waits), the signature verifies
 under that account's published bundle, the manifest is this vault's, and the counter is above the
 held one by at most 2^32. The highest counter wins, so one stored at a replica
@@ -839,7 +1006,10 @@ times, the device registrations (id, name, kind, the thumbprint of the DPoP key,
 and the bundles the account had before its current key version, each with the time it replaced
 it, so a write it signed under one is checked against it, and refused when it was made after that
 time (`docs/crypto.md`, "Signed item writes", "Key versions"); each is held to what
-the current bundle is held to.
+the current bundle is held to. When every server of the vault lists `x-kemlock-member-home1`,
+the record also names the server the account is on. That server may make or change the copy, and
+so may the vault's home, which carries a member whose account lives elsewhere. A record from any
+other server does not.
 There is no OPAQUE record, security stamp, role, two-step method or token in it, so no password
 secret is shared, and a copy signs in only with a registered device key
 (`POST /kem/v1/auth/device-key/challenge` and `/verify`). A replica applies a record only when it is
@@ -944,6 +1114,34 @@ thief's key; a person with one device has no way in at that server. The alternat
 device whose hash is not known, would lock out all the devices that weren't copied before the home
 died.
 
+**A copy's address is its server's word.** The address in a member account record is proved to
+nobody here: the server that speaks for the account may give it any address no other account here
+holds. A server therefore takes no address alone as a claim: another server's account, and one
+this server kept after that server was unpaired until an admin allows it, neither sees nor
+accepts an emergency access invitation sent to its address.
+
+**A copy made on one server's word.** Any server whose space a server accepted can be first to make
+the copy of an account there, with keys and devices of its choosing. The member row and the copy
+are always stored. The copy acts in a space only if it follows that space's home, or the home of
+the person's own vault federated here, or its current bundle is the one the space has on record:
+with a chain, the member's bundle in the chain; without one, the row's confirmation. No
+confirmation means no. The copy's origin does not count. The admin is told by an event
+(`federation.member_keys_differ`) when a place is withheld. A copy that later holds the keys the
+space has on record gets its place without a new member record. While the place is withheld, the
+copy neither reads the space nor writes in it: every route that asks for the signed-in person's
+place asks this too. A server that makes the copy with the member's real, public bundle and
+devices of its own still passes this where the keys match:
+ruling that out needs the account's own server to vouch for what a space's home says, which the
+records do not carry. When two servers both publish a `member-account` of the same person, a
+device-key sign-in and a token refresh ask that each of those servers lists the device with the
+same thumbprint. A server counts as publishing the account only while its latest member record
+for that person is confirmed. The admin is told once (`federation.account_homes_differ`).
+
+**A named id is not free.** A replica can hold a member's place in a space before, or without, the
+account it names. Registration lets the client choose the id, so no account made on a server takes
+one that the server already names: in a space's member, group, grant or key rows, as a federated
+personal vault, or as an erased account.
+
 **Members of a space that changed homes.** A space's new home holds the members of a former home as
 copies that it does not speak for. It publishes such a copy as a `member-heir` record, `{0: 1, 1:
 user id, 2: the server the copy follows, 3: the account as a member-account payload}`, only when it
@@ -954,7 +1152,9 @@ the next home publish an account it was never told. A replica applies a `member-
 applies a member's account, except that it only makes a copy where there is none or updates one that
 follows the signing home: never an account that began there, a copy that follows another server, or
 one whose personal vault it federates. A copy made this way remembers the server it came from, takes
-that server's own record when one arrives, and follows it from then on. This carries a member on to a
+that server's own record when one arrives, and follows it from then on. That record replaces all
+the copy held, its keys and the history of its bundles too, whatever key version the other server
+gave them. This carries a member on to a
 replica added after a promotion. A home that only has the member from such a record itself, after a
 second promotion, serves them but does not publish them to further replicas.
 
@@ -1092,7 +1292,7 @@ master password rules and the rest), and does not count toward what the spaces o
 Require SSO means this server's identity provider only. The residual: a foreign home can list a
 local account as a member of its own space. It has no effect on the account's sign-in or on its
 policies here, and a key copy sealed to the account's real public bundle opens only for the account.
-A `space-policies` record carries `noPasskeyUse` ("Members can use shared passkeys" turned off) as field 17, written only while it is on; a record without it has it off. A peer that predates the field refuses a record that holds it as malformed, so a space whose Owners close its passkeys needs every replica upgraded first, as for the signed key boxes. A space's home may only change that space's own entities: a record that names a collection or group (as its own id, a parent, the group of a grant, the collection of a key copy, or one that is gone) that already exists in another space at the replica is refused and logged, and the records after it still apply. Writes to the home-only parts of a federated space
+A `space-policies` record carries `noPasskeyUse` ("Members can use shared passkeys" turned off) as field 17, written only while it is on; a record without it has it off. A peer that predates the field refuses a record that holds it as malformed, so a space whose Owners close its passkeys needs every replica upgraded first, as for the signed key boxes. A space's home may only change that space's own entities: a record that names a collection or group (as its own id, a parent, the group of a grant, the collection of a key copy, or one that is gone) that already exists in another space at the replica is refused and logged, and the records after it still apply. Ids are one namespace on a server for items too, and whichever vault or space used one first keeps it: a change naming an item id another vault holds is left out. The admin is told of either once, by an event naming the vault whose record was left out (`federation.item_id_taken`, `federation.collection_id_taken`), and of the server that homes the space holding a taken collection or group id (`federation.collection_id_held_by`). The refused space records stay stored and are applied again when a space or vault is deleted here, and at start. Writes to the home-only parts of a federated space
 (`/kem/v1/spaces/{id}/` `members`, `collections`, `groups`, `grants`, `key-replacement`, `reseal` and
 `policies`) are refused at a server that is not the home with `409`, a
 `urn:kemlock:problem:home-only` problem that names the home (`home.server`, `home.address`) and the
@@ -1186,16 +1386,21 @@ every peer. Both are envelopes whose body is deterministic CBOR:
 | 4 | issued at (Unix seconds) |
 | 5 | rotation only: the new descriptor, its envelope bytes, self-signed by the new key |
 
-A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
+A receiver first checks a record under the key it names (field 3), before it answers anything from
+the keys it holds: a record nobody signed gets the same answer whether or not the server is known
+here. A **rotation** is signed with `sig1("federation-key-rotation", body)` by the *old* key. The receiver
 accepts it only when the old key is the one it holds for that server, `issued at` is not more than
 300 seconds ahead of its clock (nor older than a descriptor lives, 37 days), and the new descriptor
 is for the same server, verifies under its own key and carries another key. The old key may be a
 stolen one, and a thief can make a new key and sign both, so a rotation **pins nothing until this
 server's admin confirms it**, as a promotion does (unless `federation_promotion` is `auto`, which
-applies it at once): it is kept, with the SHA-256 fingerprint of the new key (at most eight for one
-server), and the console lists it (`GET /admin/v1/federation/rotations`). The admin compares the
+applies it at once): it is kept, with the SHA-256 fingerprint of the new key, once for each pair of
+old and new key (at most eight for one server signed by the same key, so what one key signed
+neither takes another's room nor stands in for it), and the console lists it
+(`GET /admin/v1/federation/rotations`), once for each new key. The admin compares the
 fingerprint with the peer's admin and confirms (`POST /admin/v1/federation/peers/{id}/rotation`,
-`?fingerprint=` when several wait) or refuses (`DELETE` on the same path), both with a step-up
+`?fingerprint=` when several new keys wait; every rotation to that key is then applied) or refuses
+(`DELETE` on the same path), both with a step-up
 token. Until then the old key stays pinned and the new key's sessions are refused; a revocation of
 the old key counts as before. On confirmation the receiver pins the new key and remembers the old
 one, with when it replaced it. A rotation that keeps the server's
@@ -1217,10 +1422,13 @@ not revoked but **contested** (peer state `contested`): no session is accepted f
 it, so nothing syncs either way, nothing it sent or holds is deleted, and the console shows it in a
 card of its own. Its admin settles it: unpair it and pair again with a new code, or, knowing the
 rotation was honest, trust it again (`DELETE /admin/v1/federation/peers/{id}/contest`, with a
-step-up token). A revocation signed by the key the receiver holds still revokes outright. So does
-a revocation of the key a waiting rotation would pin: the rotations held for the server are dropped,
-and a rotation from or to a revoked key is refused. A revocation of a key replaced longer ago does
-nothing, and so does the same record twice. One of a key the receiver doesn't know is refused, not
+step-up token). A revocation signed by the key the receiver holds still revokes outright, a
+contested peer too, and a contested peer whose pinned key is revoked can't be trusted again. So does
+a revocation of the key a waiting rotation would pin: the rotations that would pin it are dropped
+(with a learned key's copies, the key they replace), and a rotation from or to a revoked key is
+refused. A revocation of a key replaced longer ago does nothing, and so does the same record twice:
+a replaced key contests a peer once, whatever it signs afterwards, and what was settled for one key
+says nothing of another's. One of a key the receiver doesn't know is refused, not
 taken as known, so the sender offers it again once the rotation that brings the key has arrived;
 a server delivers its rotations before its revocations. The history of a peer's keys goes when the
 peer is unpaired.
@@ -1231,8 +1439,9 @@ its pending records to a peer before it opens a session to it. The route is open
 its own authentication, so it is rate-limited: 20 posts a minute from one source address (an IPv6
 one counted by its `/64`) and 300 from all addresses together, then `429` with `Retry-After`. A
 record that wasn't delivered is sent again at the next visit. Each server keeps the newest record of
-each kind for each server, with those before it for 37 days (at most 32), so a peer that missed one
-rotation gets it before the next, and passes them on to its other peers, so a revocation reaches peers the
+each kind for each server, with the others beside it: rotations for 37 days, so a peer that missed
+one gets it before the next, and revocations at any age (at most 32 of a kind). A record dated
+before the newest is kept too when it names another key. It passes them on to its other peers, so a revocation reaches peers the
 revoked server isn't paired with. The admin console rotates with
 `POST /admin/v1/federation/identity/rotate` and revokes with `.../identity/revoke`, both with a
 step-up token; a revoking server takes a new key and every peer must pair with it again.
@@ -1262,7 +1471,10 @@ learned this way is kept and used only for servers the receiver isn't paired wit
 enough to act as a home: a home record signed with it is quarantined and a promotion to it is held
 ("Home epochs, promotion and the fence"). A key from
 pairing always wins, a different key from another attester than the first is refused, and a
-rotation or revocation of the server's key (above) updates or drops it. A change from an origin
+rotation or revocation of the server's key (above) updates or drops it. When a peer vouches for a
+key other than the one pinned at pairing, the pinned key stays and the admin is told
+(`federation.pinned_key_differs`); an unconfirmed rotation looks the same, so the pairing is not
+refused. A change from an origin
 that is neither paired, nor in the vault's set, nor known to have left it is refused whatever key
 signed it. The replication
 job asks at each visit, before it pulls.
@@ -1312,7 +1524,9 @@ or the vault's owner does that there.
 
 A replica accepts `Erase` only from a paired peer that is the vault's home by the settings it holds,
 that is, for a vault its admin accepted; an offer, accepted or not, is no ground for it (a vault with
-no settings is acknowledged, and a pending offer of that home is closed). It then deletes, in one
+no settings is acknowledged, and a pending offer of that home is closed). A peer that neither holds
+the vault nor was ever its home is acknowledged too, with nothing deleted, and every other request
+it makes about the vault is answered `unknown vault`: it can't ask which vaults are held here. It then deletes, in one
 transaction that reads the home again under the lock (a promotion in between refuses the erasure,
 and nothing goes), the
 vault's items and every version of them, the change log, attachment rows, home records, cursors,
@@ -1353,7 +1567,9 @@ has not taken (by the home's own pulls, which is why the home pulls again before
 a restart), or a Send that was made there. A Send made on a replica is never taken: it goes when its
 owner deletes it there. Both consoles say which of the two holds the copy up. A version whose queue
 was cancelled ("Waiting to be sent") is never sent, so the server keeps the copy while it has one
-the home lacks, until the queue is resumed.
+the home lacks, until the queue is resumed. Taking one vault off one server has no `anyway`
+override: if something only that server holds cannot be brought, the copy stays and the console
+says it is unsynced. Unpairing a whole server can still go ahead with `anyway`.
 
 The server acts only for the vault's home as it holds it, and only for its current epoch or a later
 one. It drops the offer of that peer, so an offer not yet accepted can't be accepted any more, and
@@ -1432,21 +1648,25 @@ too, and logs how many.
 
 The three pairing messages travel between the two servers as plain HTTP bodies, authenticated by
 the code alone: `POST /fed/v1/pair/start` (message 1 in, message 2 out) and
-`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is good for one attempt
-and 10 minutes, kept in memory. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a version
-other than 1, the receiver's own id as the initiator), and one whose key share the receiver can't
-read, is refused without using the code up: nothing about the code can make a message 1 fail, so
-the receiver keeps the code. The code is used up when an answer (message 2) is sent, right code or
-wrong. A message 3 that doesn't open leaves the pairing it names as it was, so junk sent in the
-initiator's name (its server id is no secret) can't cancel the pairing its admin is in the middle
-of; the pairing ends when a message 3 opens or after the 10 minutes. The two routes answer 429 past 20 requests a minute
+`POST /fed/v1/pair/finish?initiator=<server id>` (message 3 in). The code is kept in memory for 10
+minutes. A message 1 that is malformed (not the CBOR map of the table above, a missing field, a
+version other than 1, the receiver's own id as the initiator), and one whose key share the receiver
+can't read, is refused. One that is answered does not use the code up, since nothing shows yet that
+its sender knows it and anyone can send one: the code is used up when a message 3 opens, which only
+the holder of the code can make. Each answered message 1 starts a run that lasts 10 minutes (at most
+512 are kept, the oldest making room) and gives its sender one guess at the 60 bits. A message 3 is
+tried against every run under its initiator id, and one that opens none leaves them as they were, so
+neither junk nor another run in that name (a server id is no secret) cancels the pairing its admin
+is in the middle of. The two routes answer 429 past 20 requests a minute
 from one source address (the address the server's request layer settled, which honours a trusted
 proxy; an IPv6 address counts by its /64) and past 300 a minute from all of them together, so one
 host can't use up the limit of the admin who is pairing. After a successful exchange each side holds the other's verified
 descriptor and the fingerprint but pins nothing: its admin compares the six words and confirms
-(`POST /admin/v1/federation/pairings/{peer}/confirm`), and for a peer whose operator is not this
-server's the admin also acknowledges the three points of "Peers run by other organisations", which
-the server keeps as the record of the data sharing.
+(`POST /admin/v1/federation/pairings/{peer}/confirm` with `fingerprintMatches`, the `identityKey`
+compared, and `sameServer` where it is needed), and the admin acknowledges the three points of "Peers
+run by other organisations", which the server keeps as the record of the data sharing. An operator
+name is the peer's own claim, so the three are asked of every peer, unless the admin says the server
+is their own (`ownServer: true`), which counts only when both carry the same operator name.
 
 ## The replication job
 
@@ -1500,7 +1720,8 @@ needs edit on its collection, checked again as they are dropped.
 `/config` needs no sign-in, so whoever knows the id of an account or a space learns the current
 servers of its vault and, from `earlierPromotions`, its former homes too: their ids, their identity
 keys and when each took over (the time in the signed record). It lists at most 8 earlier records for
-a vault, and one call asks about at most 32 vaults.
+a vault, and one call asks about at most 32 vaults. Each address may read `/config` 120 times a
+minute.
 
 ### What a device does with a changed server list
 
@@ -1717,17 +1938,23 @@ Nothing is open.
 A paired peer can ask for things that cost this server much more than they cost it. Each is bounded:
 
 - **Blob reads.** A chunk is read as a range of the stored file. What a peer's `Blob` requests ask
-  for is counted over an hour (32 GiB by default), an offset of 512 MiB or more is refused, and an
+  for is counted over an hour (32 GiB by default; a request for a file this server doesn't hold
+  costs nothing), an offset of 512 MiB or more is refused, and an
   offset past the end of the file is answered empty without reading it. The receiver writes the
   chunks to storage as they arrive, and requests for one file that isn't there yet share one
   transfer.
 - **Scans.** `Summary` and `Leaves` read every item of a vault: one peer may ask for 30 of either, for
   one vault, in an hour (the hourly comparison needs two).
+- **Polls.** `Nudge`, `Manifest` and `OriginKeys` add up a vault's items too, and are asked at every
+  visit: 7,200 of them, for one vault, in an hour.
 - **Fetches.** An answer to `Fetch` stops at about 1.5 MB, like a pull page, and says `more`; the
   requester then compares again soon.
 - **Item reads.** `Pull` and `Fetch` read from a snapshot, without the write lock (it is taken only
   to fix the lineage of a change at its first export), stop reading once a page is full, and count
-  what they read: 16 GiB of ciphertext an hour for one peer.
+  what they read: 16 GiB of ciphertext an hour for one peer. `HomeRecords` counts what it reads of
+  records against the same figure, and reads few rows at a time while they are large.
+- **Send lists.** `Sends` reads a few rows at a time, stops once its page is full, and counts what
+  it read to the same 16 GiB an hour.
 - **Hash-tree diff.** The two lists of leaves are compared by item id, in time linear in their size.
 - **CBOR.** A message decodes to at most 131,072 values (the existing limits on depth and on a count
   being no larger than the bytes left stay), so a few MiB of one-byte integers can't take hundreds of

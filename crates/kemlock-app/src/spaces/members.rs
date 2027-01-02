@@ -8,7 +8,7 @@
 use super::authority;
 use super::error::SpacesError;
 use super::ports::{SpaceChanges, SpaceRepo};
-use super::support::{load_open, load_state, record};
+use super::support::{load_open, record};
 use crate::authenticate::Actor;
 use crate::policies::{check_join, refusal_in_spaces};
 use crate::ports::{Clock, EventLog, TwoFactorRepo};
@@ -38,7 +38,7 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> ChangeRole<R, V, C> {
         role: SpaceRole,
         custom: CustomPermissions,
     ) -> Result<Member, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let mut member = state
             .authorize_role_change(actor.user, target, role, custom)?
             .clone();
@@ -109,7 +109,7 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         space: SpaceId,
         target: UserId,
     ) -> Result<Offboarded, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let mut revoked = state.authorize_revoke(actor.user, target)?.clone();
         let now = self.clock.now();
         revoked.state = MemberState::Revoked;
@@ -146,7 +146,7 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         space: SpaceId,
         target: UserId,
     ) -> Result<Member, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let mut member = state.authorize_restore(actor.user, target)?.clone();
         member.state = MemberState::Accepted;
         member.revoked_at = None;
@@ -177,8 +177,8 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         Ok(member)
     }
 
-    /// Removes a member, or lets the actor leave when `target` is themselves. Their row, grants,
-    /// group memberships and key copies go. When they were confirmed, the keys they held must be
+    /// Removes a member, or lets the actor leave when `target` is themselves (a revoked member
+    /// can't: that is `NotFound`). Their row, grants, group memberships and key copies go. When they were confirmed, the keys they held must be
     /// replaced.
     pub async fn remove(
         &self,
@@ -189,7 +189,16 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         if actor.user == target && self.declines(actor, space).await? {
             return Ok(Offboarded::default());
         }
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
+        // A revocation stands until someone who manages members lifts it: the row is what keeps a
+        // group rule from asking the account back, so the account can't delete it itself.
+        if actor.user == target
+            && state
+                .member(target)
+                .is_some_and(|m| m.state == MemberState::Revoked)
+        {
+            return Err(SpacesError::NotFound);
+        }
         let was_confirmed = state.authorize_remove(actor.user, target)?.is_confirmed();
         // Leaving, or declining an invitation, is the member's own right in any state, so the
         // authority rules (which ask for a confirmed actor) are for removing someone else.
@@ -257,7 +266,7 @@ impl<R: SpaceRepo, V: EventLog + TwoFactorRepo, C: Clock> Offboard<R, V, C> {
         if !self.spaces.is_chained(space).await? {
             return Ok(false);
         }
-        let state = load_state(&self.spaces, space).await?;
+        let state = super::support::load_state_for(&self.spaces, space, actor.user).await?;
         let mut member = state
             .member(actor.user)
             .filter(|m| m.state != MemberState::Revoked)

@@ -4,7 +4,8 @@
 
 mod common;
 
-use common::{draft, memory, put, user_owner};
+use common::{draft, memory, put, settings_id, unique_email, user, user_owner};
+use kemlock_app::admin::{AdminEventRepo, EventFilter};
 use kemlock_app::federation_view::{Resolution, SiblingSet};
 use kemlock_app::ports::{Event, EventLog, ItemStore, StoreError, UserRepo};
 use kemlock_app::spaces::{EarlierPromotion, SpaceChainRepo};
@@ -527,6 +528,7 @@ async fn a_replica_keeps_the_old_version_aside_until_the_home_has_it() {
         created_at: 0,
         updated_at: 0,
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     replica
@@ -733,10 +735,10 @@ async fn a_signature_is_kept_once_and_an_item_id_of_another_owner_is_refused() {
     let id = ItemId::random();
     let item = put(&a, draft(id, owner, None, 1)).await;
     let key = ChangeKey::of(&item.change);
-    ReplicaStore::store_signature(&a, key, &[], b"first")
+    ReplicaStore::store_signature(&a, owner, key, &[], b"first")
         .await
         .expect("store");
-    ReplicaStore::store_signature(&a, key, &[], b"second")
+    ReplicaStore::store_signature(&a, owner, key, &[], b"second")
         .await
         .expect("store");
     let page = ReplicaStore::export_since(&a, owner, &VersionVector::new(), 10)
@@ -749,6 +751,79 @@ async fn a_signature_is_kept_once_and_an_item_id_of_another_owner_is_refused() {
     let records = records_of(&a, owner).await;
     let outcome = ReplicaStore::apply(&b, &records[0].0, &records[0].1).await;
     assert!(matches!(outcome, Err(StoreError::Duplicate)));
+    // The admin is told once that this vault has an entry left out.
+    let again = ReplicaStore::apply(&b, &records[0].0, &records[0].1).await;
+    assert!(matches!(again, Err(StoreError::Duplicate)));
+    let filter = EventFilter {
+        action: Some("federation.item_id_taken".to_owned()),
+        ..EventFilter::default()
+    };
+    let notes = AdminEventRepo::query_events(&b, &filter, None, 10)
+        .await
+        .expect("events");
+    assert_eq!(notes.events.len(), 1);
+}
+
+/// Each vault's log has its own (origin, sequence) numbers: a record that takes the number a
+/// server gives another vault's change does not stop that change from being applied.
+#[tokio::test]
+async fn the_same_origin_and_sequence_number_names_a_change_in_each_vault() {
+    let a = memory().await;
+    let b = memory().await;
+    let (theirs, ours) = (user_owner(), user_owner());
+    put(&a, draft(ItemId::random(), ours, None, 1)).await;
+    put(&a, draft(ItemId::random(), theirs, None, 1)).await;
+    let honest = records_of(&a, ours).await.remove(0);
+    let mut claiming = records_of(&a, theirs).await.remove(0);
+    claiming.0.change = honest.0.change;
+    let honest = (honest.0, b"ours".to_vec());
+    claiming.1 = b"theirs".to_vec();
+
+    let key = honest.0.key();
+    assert_eq!(
+        ReplicaStore::apply(&b, &claiming.0, &claiming.1).await,
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(ReplicaStore::holds_change(&b, ours, key).await, Ok(false));
+    assert_eq!(
+        ReplicaStore::apply(&b, &honest.0, &honest.1).await,
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(ReplicaStore::holds_change(&b, ours, key).await, Ok(true));
+    // Each vault still gets back its own record with its own signature.
+    for (vault, sent) in [(theirs, &claiming), (ours, &honest)] {
+        let held = records_of(&b, vault).await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0.item, sent.0.item);
+        assert_eq!(held[0].1, sent.1);
+    }
+}
+
+/// The newest change of an origin is looked up in one vault: a later number in another vault
+/// of the same origin is not this vault's newest.
+#[tokio::test]
+async fn the_newest_change_of_an_origin_is_found_in_its_own_vault() {
+    let store = memory().await;
+    let (ours, theirs) = (user_owner(), user_owner());
+    put(&store, draft(ItemId::random(), ours, None, 1)).await;
+    put(&store, draft(ItemId::random(), theirs, None, 1)).await;
+    put(&store, draft(ItemId::random(), theirs, None, 1)).await;
+    let origin = ReplicaStore::server_id(&store);
+    let ours_newest = ReplicaStore::newest_change_of(&store, ours, origin)
+        .await
+        .expect("ours")
+        .expect("a change");
+    let theirs_newest = ReplicaStore::newest_change_of(&store, theirs, origin)
+        .await
+        .expect("theirs")
+        .expect("a change");
+    assert!(theirs_newest.0 > ours_newest.0);
+    assert_eq!(
+        ReplicaStore::newest_change_of(&store, ours, origin)
+            .await
+            .expect("ours again"),
+        Some(ours_newest)
+    );
 }
 
 /// A peer's record with an HLC time at the top of the range used to raise `last_hlc` to it, and
@@ -1116,6 +1191,43 @@ async fn held_rotations_are_kept_once_for_each_key_up_to_a_few_and_go_with_the_p
 }
 
 #[tokio::test]
+async fn held_rotations_of_two_keys_to_the_same_new_one_are_both_kept() {
+    use kemlock_federation::identity::LocalIdentity;
+    use kemlock_federation::keyrecs::{HeldRotation, KeyStore, fingerprint_of, rotation_record};
+    use kemlock_federation::suite::Suite;
+    use kemlock_federation::testing::identity;
+    let store = memory().await;
+    let p = peer(1);
+    store.insert_peer(&p).await.expect("insert");
+    let now = 1_800_000_000;
+    let (first, second) = (
+        identity(1, now, &Suite::IMPLEMENTED),
+        identity(2, now, &Suite::IMPLEMENTED),
+    );
+    let new = identity(3, now, &Suite::IMPLEMENTED);
+    let held = |old: &LocalIdentity| {
+        let (_, rotation) = rotation_record(old, &new, now).expect("a record");
+        HeldRotation {
+            server: p.id,
+            fingerprint: fingerprint_of(new.public.as_bytes()),
+            issued_at: now,
+            received_at: now,
+            envelope: rotation.encode(),
+        }
+    };
+    let (one, other) = (held(&first), held(&second));
+    assert_eq!(store.put_held_rotation(&one).await, Ok(true));
+    assert_eq!(store.put_held_rotation(&other).await, Ok(true));
+    assert_eq!(store.held_rotations().await.expect("list").len(), 2);
+
+    store
+        .drop_held_rotation(p.id, &one.fingerprint, first.public.as_bytes())
+        .await
+        .expect("dropped");
+    assert_eq!(store.held_rotations().await, Ok(vec![other]));
+}
+
+#[tokio::test]
 async fn a_learned_key_is_kept_for_each_vault_and_replaced_only_in_its_own() {
     let store = memory().await;
     let (v1, v2) = (user_owner(), user_owner());
@@ -1287,6 +1399,41 @@ async fn an_approval_is_written_only_while_what_was_read_still_waits() {
 }
 
 #[tokio::test]
+async fn an_offer_is_refused_when_a_local_account_took_the_id_meanwhile() {
+    use kemlock_federation::extra::StoredOffer;
+    use kemlock_federation::message::OfferState;
+    let store = memory().await;
+    let p = peer(1);
+    store.insert_peer(&p).await.expect("insert");
+    let local = user(&unique_email("taken"));
+    let vault = Owner::User(local.id);
+    let offer = StoredOffer {
+        vault,
+        home: p.id,
+        epoch: 1,
+        replicas: vec![ServerId::random()],
+        state: OfferState::Pending,
+        received_at: 5,
+    };
+    store.put_offer(&offer).await.expect("offered");
+    // The offer arrived while the id was free; the account then registered under it.
+    UserRepo::insert(&store, &local).await.expect("account");
+    let accepted = StoredOffer {
+        state: OfferState::Accepted,
+        ..offer.clone()
+    };
+    let settings = VaultFederation::federated(vault, p.id, offer.replicas.clone());
+    assert_eq!(
+        store
+            .accept_stored_offer(&offer, &accepted, &settings)
+            .await,
+        Ok(OfferWrite::SpokenForHere)
+    );
+    assert_eq!(store.get_vault(vault).await.expect("read"), None);
+    assert_eq!(store.offer(vault).await.expect("read"), Some(offer));
+}
+
+#[tokio::test]
 async fn the_promotions_before_the_current_one_are_kept_in_order() {
     let store = memory().await;
     let vault = user_owner();
@@ -1384,6 +1531,39 @@ async fn the_rotations_before_the_newest_are_kept_to_pass_on() {
             record("rotation", late),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_older_record_of_another_key_is_kept_beside_the_newest() {
+    use kemlock_federation::identity::LocalIdentity;
+    use kemlock_federation::keyrecs::{KeyStore, StoredKeyRecord, revocation_record};
+    use kemlock_federation::suite::Suite;
+    use kemlock_federation::testing::identity;
+    let store = memory().await;
+    let server = ServerId::random();
+    let now = 1_800_000_000;
+    let keys = [1, 2, 3].map(|seed| identity(seed, now, &Suite::IMPLEMENTED));
+    let record = |key: &LocalIdentity, issued_at: u64| {
+        let (_, revocation) = revocation_record(key, issued_at).expect("a record");
+        StoredKeyRecord {
+            server,
+            kind: "revocation".to_owned(),
+            issued_at,
+            envelope: revocation.encode(),
+        }
+    };
+    let newest = record(&keys[0], now + 200);
+    // Two more keys, both dated before it and at one time.
+    let others = [record(&keys[1], now + 100), record(&keys[2], now + 100)];
+    for one in [&newest, &others[0], &others[1]] {
+        assert_eq!(store.put_key_record(one).await, Ok(true));
+    }
+    assert_eq!(store.put_key_record(&others[1]).await, Ok(false));
+    let kept = store.key_records().await.expect("records");
+    assert_eq!(kept.len(), 3);
+    for one in [&newest, &others[0], &others[1]] {
+        assert!(kept.contains(one));
+    }
 }
 
 #[tokio::test]
@@ -1550,7 +1730,7 @@ async fn a_moved_spaces_gate_lists_the_promotions_it_kept() {
         .await
         .expect("read")
         .expect("federated");
-    assert!(gate.is_home);
+    assert!(gate.federated && gate.is_home);
     assert_eq!(gate.epoch, 3);
     assert_eq!(gate.promotion, Some(kemlock_crypto::hash::sha256(&back)));
     assert_eq!(
@@ -1561,6 +1741,70 @@ async fn a_moved_spaces_gate_lists_the_promotions_it_kept() {
             promotion: kemlock_crypto::hash::sha256(&there),
         }]
     );
+
+    // Copying stops: the promotions stay, for a chain that hasn't taken its `fence`s.
+    settings.policy = kemlock_federation::home::Policy::Local;
+    settings.replicas = Vec::new();
+    store.put_vault(&settings).await.expect("put");
+    let kept = store
+        .chain_home_gate(space)
+        .await
+        .expect("read")
+        .expect("promoted once");
+    assert!(!kept.federated);
+    assert_eq!((kept.epoch, kept.earlier.len()), (3, 1));
+}
+
+/// A server can sign one version again and again as new changes of its own. Only so many are held
+/// beside the head, each is applied once, and another server's versions still find room.
+#[tokio::test]
+async fn the_versions_one_origin_leaves_beside_a_head_are_bounded() {
+    let a = memory().await;
+    let b = memory().await;
+    let owner = user_owner();
+    let id = ItemId::random();
+    put(&a, draft(id, owner, None, 1)).await;
+    let (first, signature) = records_of(&a, owner).await.remove(0);
+    let again = |seq: u64, millis: u64| {
+        let mut record = first.clone();
+        record.change.seq = seq;
+        record.change.hlc = Hlc::from_parts(millis, 0);
+        record
+    };
+    for seq in 2..40u64 {
+        ReplicaStore::apply(&b, &again(seq, 1_000_000 + seq), &signature)
+            .await
+            .expect("apply");
+    }
+    let held = ReplicaStore::siblings(&b, owner, id)
+        .await
+        .expect("siblings");
+    assert_eq!(held.len(), 16);
+    assert!(
+        held.iter().all(|version| version.change.seq >= 22),
+        "the highest ranked stay"
+    );
+    // One that finds no room is in the log: it is not taken again.
+    let old = again(100, 1);
+    assert_eq!(
+        ReplicaStore::apply(&b, &old, &signature).await,
+        Ok(ApplyOutcome::Duplicate)
+    );
+    assert_eq!(
+        ReplicaStore::holds_change(&b, owner, old.key()).await,
+        Ok(true)
+    );
+    // Another server's version is held beside them.
+    let mut theirs = again(1, 2);
+    theirs.change.origin = ServerId::random();
+    assert_eq!(
+        ReplicaStore::apply(&b, &theirs, &signature).await,
+        Ok(ApplyOutcome::Sibling)
+    );
+    let read = FedAdminRepo::siblings_of_owners(&b, &[owner])
+        .await
+        .expect("read");
+    assert_eq!(read.len(), 17);
 }
 
 #[tokio::test]
@@ -1614,4 +1858,102 @@ async fn the_siblings_of_several_owners_come_as_one_set_for_each_item() {
             .expect("read")
             .is_empty()
     );
+}
+
+/// A record of a new item at another account's settings id, which a server of an earlier version
+/// may send, is left out; what follows it and the account's own item are applied.
+#[tokio::test]
+async fn a_record_at_another_accounts_settings_id_is_left_out() {
+    // `there` does not have the account, as a server with no such rule takes anything.
+    let there = memory().await;
+    let own = memory().await;
+    let here = memory().await;
+    let account = common::user(&common::unique_email("settings"));
+    UserRepo::insert(&here, &account).await.expect("insert");
+    let id = settings_id(account.id);
+    let space = Owner::Space(SpaceId::random());
+    put(&there, draft(id, space, None, 1)).await;
+    let later = ItemId::random();
+    put(&there, draft(later, space, None, 1)).await;
+
+    assert_eq!(
+        apply_all(&here, &records_of(&there, space).await).await,
+        vec![ApplyOutcome::Refused, ApplyOutcome::Applied]
+    );
+    assert_eq!(ItemStore::get(&here, id).await.expect("get"), None);
+    assert!(ItemStore::get(&here, later).await.expect("get").is_some());
+
+    let owner = Owner::User(account.id);
+    put(&own, draft(id, owner, None, 1)).await;
+    assert_eq!(
+        apply_all(&here, &records_of(&own, owner).await).await,
+        vec![ApplyOutcome::Applied]
+    );
+    let held = ItemStore::get(&here, id).await.expect("get").expect("item");
+    assert_eq!(held.owner, owner);
+}
+
+/// Leaves one version of `id` beside the head written here, of `bytes` ciphertext.
+async fn conflict_of(here: &SqlStore, owner: Owner, id: ItemId, bytes: usize) {
+    let mut mine = draft(id, owner, None, 1);
+    mine.ciphertext = Some(vec![1; bytes.max(40)]);
+    ItemStore::put(here, mine).await.expect("written here");
+    let elsewhere = memory().await;
+    let mut theirs = draft(id, owner, None, 1);
+    theirs.ciphertext = Some(vec![2; bytes]);
+    ItemStore::put(&elsewhere, theirs)
+        .await
+        .expect("written there");
+    let page = ReplicaStore::export_since(&elsewhere, owner, &VersionVector::new(), 10)
+        .await
+        .expect("export");
+    let entry = &page.entries[0];
+    let record = ChangeRecord::from_item(&entry.item, entry.lineage.clone());
+    ReplicaStore::apply(here, &record, b"signature")
+        .await
+        .expect("applied");
+}
+
+/// Two sets that no sync answer can hold used to spend the read, and every other conflict of
+/// the account was then left out. They are passed over, and spend none of the budget.
+#[tokio::test]
+async fn two_sets_no_answer_can_hold_do_not_hide_the_other_conflicts() {
+    let here = memory().await;
+    let owner = user_owner();
+    let large = 7 * 1024 * 1024;
+    let (first, second, honest) = (ItemId::random(), ItemId::random(), ItemId::random());
+    conflict_of(&here, owner, first, large).await;
+    conflict_of(&here, owner, second, large).await;
+    conflict_of(&here, owner, honest, 40).await;
+
+    let versions = FedAdminRepo::siblings_of_owners(&here, &[owner])
+        .await
+        .expect("read");
+    let sets = SiblingSet::group(versions);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].item, honest);
+}
+
+/// A flood of large versions beside one item does not keep a later honest conflict from being
+/// read, and a kind the client left out spends none of the budget.
+#[tokio::test]
+async fn a_flood_beside_one_item_leaves_room_for_an_honest_edit() {
+    let here = memory().await;
+    let owner = user_owner();
+    let flooded = ItemId::random();
+    let honest = ItemId::random();
+    conflict_of(&here, owner, flooded, 7 * 1024 * 1024).await;
+    conflict_of(&here, owner, honest, 40).await;
+
+    let versions = FedAdminRepo::siblings_of_owners(&here, &[owner])
+        .await
+        .expect("read");
+    let sets = SiblingSet::group(versions);
+    assert!(sets.iter().any(|set| set.item == honest));
+
+    let without_login =
+        FedAdminRepo::siblings_of_owners_except(&here, &[owner], &["login".to_owned()])
+            .await
+            .expect("read");
+    assert!(without_login.is_empty());
 }

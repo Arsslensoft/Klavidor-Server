@@ -1,6 +1,7 @@
 // Emergency access from the grantor's side: confirming a contact seals the account's root key to
 // their kx1 key, and only after the person has compared the contact's fingerprint.
 import type { EmergencyApi, EmergencyGrantDto, GrantViewDto } from '@/api/emergency';
+import type { Proof } from '@/api/twoStep';
 import { decodeB64, encodeB64 } from '@/lib/b64url';
 import { withKeys } from '@/local/gate';
 import { type Fingerprint, parseBundle, uuidBytes } from '@/sharing/bundle';
@@ -16,6 +17,7 @@ export function confirmEmergencyContact(
   },
   view: GrantViewDto,
   fingerprint: Fingerprint,
+  proof?: Proof,
 ): Promise<EmergencyGrantDto> {
   return withKeys(deps.account, async () => {
     if (!fingerprint.consistent) {
@@ -37,7 +39,7 @@ export function confirmEmergencyContact(
     // Which root key the box holds, so one sealed by a tab left open across a key rotation is refused.
     const keyVersion = await deps.keyVersion();
     const sealed = await deps.crypto.sealEmergencyKey(bundle, decodeB64(view.contactKeys.bundleSignature), granteeId);
-    return deps.api.confirm(view.grant.id, encodeB64(sealed), keyVersion);
+    return deps.api.confirm(view.grant.id, encodeB64(sealed), keyVersion, proof);
   });
 }
 

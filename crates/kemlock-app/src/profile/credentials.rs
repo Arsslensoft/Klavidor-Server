@@ -3,8 +3,7 @@
 
 use super::ticket::Ticket;
 use super::{
-    ProfileError, ProfileRepo, account, changeable_password, is_taken, new_address,
-    takes_first_password,
+    ProfileError, ProfileRepo, account, changeable_password, new_address, takes_first_password,
 };
 use crate::config::AuthConfig;
 use crate::error::AppError;
@@ -199,8 +198,8 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
     /// OPAQUE registration, first message. It is bound to the account's own address, or to `email`
     /// when the registration is for a new address, which may not be an identity provider's
     /// account's. An address another account has is answered as a free one is, so the answer says
-    /// nothing of who has an account: the server's half is evaluated for random bytes instead of
-    /// that address, and never for another account's identifier. The ticket says which it was.
+    /// nothing of who has an account: the address asked for is evaluated either way. The ticket
+    /// says which it was.
     pub async fn start(
         &self,
         user: UserId,
@@ -331,7 +330,6 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
                 AppError::Invalid("cannot downgrade authProtocolVersion from opaque2").into(),
             );
         }
-        let mut decoy: Option<Vec<u8>> = None;
         let (address, credential) = match email {
             None => (None, account.email.as_str().as_bytes().to_vec()),
             Some(raw) => {
@@ -339,34 +337,19 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
                     return Err(ProfileError::SsoManaged);
                 }
                 let email = new_address(&account, raw)?;
-                let taken = is_taken(&self.users, &account, &email).await?;
-                // The address the client asked for is the credential either way (the ticket and,
-                // for `opaque2`, the sealed request and answer are bound to it); only the OPRF
-                // evaluation of a taken address is for random bytes
-                decoy = taken.then(|| self.env.bytes::<32>().to_vec());
                 (Some(email.clone()), email.as_str().as_bytes().to_vec())
             }
         };
+        // Evaluated for the address asked for, whether or not an account has it: anything else,
+        // random bytes included, answers differently from one ask to the next or from what a
+        // sign-in or a registration says of the address, and so tells the two apart.
         let active_epoch = self.auth.active_epoch();
-        let response = match (&decoy, target_proto) {
-            // `opaque2` seals the request and the answer with the identifier, so a taken address has
-            // to be asked for as the free one is, or the client sees a failure only a taken one gives
-            (Some(decoy), 2) => self.auth.opaque2_registration_response_decoy_at(
-                active_epoch,
-                &credential,
-                decoy,
-                request,
-            )?,
-            (Some(decoy), _) => self
-                .auth
-                .registration_response_at(active_epoch, decoy, request)?,
-            (None, 2) => {
-                self.auth
-                    .opaque2_registration_response_at(active_epoch, &credential, request)?
-            }
-            (None, _) => self
-                .auth
-                .registration_response_at(active_epoch, &credential, request)?,
+        let response = if target_proto == 2 {
+            self.auth
+                .opaque2_registration_response_at(active_epoch, &credential, request)?
+        } else {
+            self.auth
+                .registration_response_at(active_epoch, &credential, request)?
         };
         let ticket = Ticket {
             expires_at: (self.env.now() + self.config.challenge_ttl).unix_timestamp(),

@@ -4,6 +4,14 @@
 #![allow(dead_code)]
 
 mod common;
+/// `space_fakes` names the fakes by their path at a test crate's root.
+mod fakes {
+    pub(crate) use super::common::fakes::*;
+}
+#[path = "../../kemlock-app/tests/chain_kit/mod.rs"]
+mod chain_kit;
+#[path = "../../kemlock-app/tests/space_fakes/mod.rs"]
+mod space_fakes;
 
 use axum::http::StatusCode;
 use common::*;
@@ -16,8 +24,11 @@ use kemlock_app::federation_view::{
     WaitingChanges,
 };
 use kemlock_app::ports::StoreError;
+use kemlock_app::spaces::{SpaceChainRepo, SpaceChanges, SpaceRepo};
+use kemlock_domain::spaces::{CustomPermissions, Member, MemberState, Space, SpaceRole};
 use kemlock_domain::{
-    ChangeId, DeviceId, Hlc, Item, ItemFormat, ItemId, ItemKind, Owner, Revision, ServerId, UserId,
+    ChangeId, DeviceId, Hlc, Item, ItemFormat, ItemId, ItemKind, Owner, Revision, ServerId,
+    SpaceId, UserId,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -1097,4 +1108,84 @@ async fn resuming_offers_withheld_changes_again_and_is_allowed_while_the_server_
     );
     let stranger = kemlock_domain::SpaceId::random().to_string();
     assert_eq!(resume(stranger, id).await.status, StatusCode::NOT_FOUND);
+}
+
+/// A row the members table calls a confirmed Owner of a chained space, with an invitation behind
+/// it in the chain and no confirmation, says nothing of where the space is held and changes nothing
+/// there.
+#[tokio::test]
+async fn placement_of_a_chained_space_takes_the_chains_word_for_who_is_confirmed() {
+    let view = Arc::new(FakeView::default());
+    let app = App::new(true);
+    let spaces = space_fakes::FakeSpaces::new(app.store.clone());
+    let shared: SharedView = view.clone();
+    let router = app
+        .router_with(spaces.clone())
+        .layer(axum::Extension(shared));
+    let device = || Client::new(router.clone(), app.clock.clone(), DpopSigner::es256());
+    let (sam_device, eve_device) = (device(), device());
+    let sam = register_and_sign_in(&sam_device, "sam@example.org").await;
+    let eve = register_and_sign_in(&eve_device, "eve@example.org").await;
+
+    let space = SpaceId::random();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let member = |user: UserId| {
+        let mut row = Member::invited(
+            space,
+            user,
+            SpaceRole::Owner,
+            CustomPermissions::NONE,
+            user_of(&sam),
+            now,
+        );
+        row.state = MemberState::Confirmed;
+        row
+    };
+    SpaceRepo::create(
+        &spaces,
+        SpaceChanges {
+            space: Some(Space {
+                id: space,
+                name: space_fakes::name(1),
+                key_version: 1,
+                keys_pending_since: None,
+                created_at: now,
+                updated_at: now,
+            }),
+            members: vec![member(user_of(&sam)), member(user_of(&eve))],
+            ..SpaceChanges::new(space)
+        },
+    )
+    .await
+    .expect("the rows are written");
+    spaces
+        .chain_append(
+            space,
+            chain_kit::invited_chain(space, user_of(&sam), user_of(&eve), false),
+        )
+        .await
+        .expect("the chain is stored");
+    let owner = Owner::Space(space);
+    view.late_vaults
+        .lock()
+        .expect("lock")
+        .insert(owner, servers_of(owner, 1, None));
+    *view.cancel_outcome.lock().expect("lock") = Some(CancelOutcome::Cancelled { dropped: 1 });
+
+    let hidden = eve_device
+        .get_authed("/kem/v1/placement", &eve.access_token)
+        .await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    let peer = ServerId::random().0.to_string();
+    let refused = cancel_request(&eve_device, &eve, &space.to_string(), &peer).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    assert!(view.cancelled.lock().expect("lock").is_empty());
+
+    let seen = sam_device
+        .get_authed("/kem/v1/placement", &sam.access_token)
+        .await;
+    assert_eq!(seen.status, StatusCode::OK, "{:?}", seen.json());
+    assert_eq!(seen.json()["vaults"][0]["id"], space.to_string());
+    let cancelled = cancel_request(&sam_device, &sam, &space.to_string(), &peer).await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{:?}", cancelled.json());
 }

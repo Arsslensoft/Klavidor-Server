@@ -34,18 +34,36 @@ logLevel: info
 logFormat: text
 
 # Real client addresses behind an ingress controller: the header to trust, and the addresses it
-# is trusted from (the controller's pod or node network, as addresses or blocks such as
-# 10.244.0.0/16). Rate limits and connection caps count by this address. With ingress.enabled,
-# trustedProxies is required and X-Forwarded-For is the header read unless ipHeader names another.
-# Setting ipHeader without trustedProxies is refused.
+# is trusted from, as addresses or blocks. Rate limits and connection caps count by this address.
+# With ingress.enabled, trustedProxies is required and X-Forwarded-For is the header read unless
+# ipHeader names another. Setting ipHeader without trustedProxies is refused.
+#
+# List your ingress controller's addresses only. Whatever else is in a listed block can name any
+# address as its client's: to avoid the limits, or to use up someone else's. The whole pod network
+# holds every pod of the cluster, so give it only with networkPolicy (below) enabled.
 ipHeader: ""
 trustedProxies: []
+
+# Lets only the sources listed reach the server's port, so that no other pod can. Needs a network
+# plugin that enforces NetworkPolicy (not every one does).
+networkPolicy:
+  enabled: false
+  # NetworkPolicy "from" entries, such as your ingress controller's namespace and pods.
+  from: []
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: ingress-nginx
+  #   podSelector:
+  #     matchLabels:
+  #       app.kubernetes.io/name: ingress-nginx
 
 database:
   # sqlite: the file is in the PVC. postgres: set url or existingSecret.
   type: sqlite
-  # postgres://user:password@host:5432/kemlock. Stored in a Secret the chart makes; prefer
-  # existingSecret for anything real.
+  # postgres://user:password@host:5432/kemlock. Stored in a Secret the chart makes, and every
+  # `helm upgrade` then replaces the pods, so that a changed one is read; prefer existingSecret for
+  # anything real. A tool that only renders the chart (Argo CD) doesn't move the release's number:
+  # restart the pods yourself after changing it.
   url: ""
   existingSecret: ""
   existingSecretKey: url
@@ -81,6 +99,10 @@ extraEnv: []
 #   value: "true"
 # A single sign-on provider on a private network (an in-cluster one too) is refused without:
 # - name: KEMLOCK_SSO_ALLOW_PRIVATE
+#   value: "true"
+# A locked web vault opens with single sign-on only when the provider says when the person
+# signed in. Set this if the provider never says:
+# - name: KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK
 #   value: "true"
 
 service:

@@ -38,7 +38,9 @@ pub async fn settle(
     last: &mut Option<Vec<u8>>,
 ) -> Result<Settled, String> {
     let path = folder.join(name);
-    let read = || match std::fs::read(&path) {
+    // Never through a link: a rotation run as root would copy into the database, which the
+    // server's user reads, whatever the link names.
+    let read = || match crate::keys::read_plain(&path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("can't read {}: {e}", path.display())),
@@ -46,7 +48,7 @@ pub async fn settle(
     // Named `.tmp`: it is no part of a backup.
     let agreed = folder.join(format!("{name}.agreed.tmp"));
     if last.is_none() {
-        *last = std::fs::read(&agreed)
+        *last = crate::keys::read_plain(&agreed)
             .ok()
             .filter(|bytes| !bytes.is_empty());
     }
@@ -88,7 +90,7 @@ pub async fn settle(
     *last = Some(kept.clone());
     // Written once the file holds it: before that, the file would pass for a change of its own.
     let agree = |bytes: &[u8]| {
-        if std::fs::read(&agreed).is_ok_and(|old| old == bytes) {
+        if crate::keys::read_plain(&agreed).is_ok_and(|old| old == bytes) {
             return;
         }
         if let Err(error) = write_over(&agreed, bytes) {
@@ -223,6 +225,24 @@ mod tests {
             Ok(Settled::Taken)
         );
         assert_eq!(read(folder.path(), name), b"newer");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_never_read_into_the_database() {
+        let store = store().await;
+        let folder = tempfile::tempdir().expect("a folder");
+        let outside = tempfile::tempdir().expect("another");
+        let name = "opaque-setup.sealed";
+        let target = outside.path().join("target");
+        std::fs::write(&target, b"someone else's").expect("written");
+        std::os::unix::fs::symlink(&target, folder.path().join(name)).expect("linked");
+        assert!(
+            settle(&store, folder.path(), name, &mut None)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.shared_file(name).await.expect("read"), None);
     }
 
     #[tokio::test]

@@ -243,6 +243,10 @@ pub enum SecurityChange {
     WebVaultAllowed,
     /// A first Recovery Kit was made.
     RecoveryKitMade,
+    /// A new Recovery Kit took the old one's place.
+    RecoveryKitReplaced,
+    /// The Recovery Kit was removed.
+    RecoveryKitRemoved,
     /// A signed-in device saved a locked copy of the Secret Key where there was none.
     SecretKeyCopied,
     /// The account confirmed this address as an emergency contact.

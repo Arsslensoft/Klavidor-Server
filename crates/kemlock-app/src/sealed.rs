@@ -342,6 +342,8 @@ pub(crate) struct SsoOrigin {
     /// Group-to-space assignments computed at SSO finish, deferred until 2FA completes.
     /// `None` when no group rules were configured; `Some(vec![])` when rules exist and matched none.
     pub(crate) groups: Option<Vec<GroupAssignment>>,
+    /// The ID token's `auth_time`: when the person signed in at the provider.
+    pub(crate) auth_time: Option<i64>,
 }
 
 fn sso_role_code(role: SpaceRole) -> u8 {
@@ -635,11 +637,16 @@ impl Challenge {
         // that ends after the flag (sealed before the origin was kept) has no origin.
         // Version 4 is version 3 with the approving session at the end.
         // Version 5 carries deferred post-2FA SSO email and group assignments inside `SsoOrigin`.
+        // Version 8 is version 5 with the provider's `auth_time` after them. Version 6 is the
+        // features wrapper and version 7 the move wrapper, so the bare challenge does not use them.
         let has_deferred_sso = self
             .sso
             .as_ref()
             .is_some_and(|s| s.email.is_some() || s.groups.is_some());
-        let version = if has_deferred_sso {
+        let auth_time = self.sso.as_ref().and_then(|s| s.auth_time);
+        let version = if auth_time.is_some() {
+            8
+        } else if has_deferred_sso {
             5
         } else if self.approval.is_some() {
             4
@@ -689,6 +696,9 @@ impl Challenge {
                     None => w.u8(0),
                 }
             }
+            if let Some(at) = auth_time {
+                w.u64(at.max(0) as u64);
+            }
         }
         if let Some(approval) = &self.approval {
             w.raw(approval.device.as_bytes());
@@ -700,7 +710,7 @@ impl Challenge {
     fn decode_bare(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if !matches!(version, 1..=5) {
+        if !matches!(version, 1..=5 | 8) {
             return None;
         }
         let expires_at = i64::try_from(r.u64()?).ok()?;
@@ -767,12 +777,18 @@ impl Challenge {
             } else {
                 (None, None)
             };
+            let auth_time = if version >= 8 {
+                Some(i64::try_from(r.u64()?).ok()?)
+            } else {
+                None
+            };
             Some(SsoOrigin {
                 issuer,
                 subject,
                 session_id,
                 email,
                 groups,
+                auth_time,
             })
         } else {
             None
@@ -1019,6 +1035,7 @@ mod tests {
                 session_id: Some("sid-1".into()),
                 email: None,
                 groups: None,
+                auth_time: None,
             }),
             approval: None,
             mover: None,
@@ -1044,6 +1061,7 @@ mod tests {
                 session_id: None,
                 email: None,
                 groups: None,
+                auth_time: None,
             }),
             approval: None,
             mover: None,
@@ -1088,6 +1106,7 @@ mod tests {
                     role: SpaceRole::Admin,
                     collections: vec![Uuid::from_u128(9)],
                 }]),
+                auth_time: None,
             }),
             approval: None,
             mover: None,
@@ -1095,6 +1114,17 @@ mod tests {
         let encoded = deferred.encode();
         assert_eq!(encoded[0], 5);
         assert_eq!(Challenge::decode(&encoded), Some(deferred));
+
+        // Version 8 keeps when the person signed in at the provider. Version 6 is the features
+        // wrapper, so the bare challenge does not use it.
+        let mut timed = Challenge::decode(&encoded).expect("reads");
+        if let Some(sso) = &mut timed.sso {
+            sso.auth_time = Some(1_800_000_000);
+        }
+        let bytes = timed.encode();
+        assert_eq!(bytes[0], 8);
+        assert_eq!(Challenge::decode(&bytes), Some(timed));
+        assert_eq!(Challenge::decode(&bytes[..bytes.len() - 1]), None);
     }
 
     #[test]

@@ -341,12 +341,14 @@ pub fn ip_key_64(ip: IpAddr) -> String {
 /// as HTTP says a repeated header may be. A proxy that appends to a forwarded header (HAProxy's
 /// `option forwardfor`) adds its own line instead of extending the client's, and the proxy's line
 /// is last, so a reader that looks at the first line only reads what the client wrote. `None`
-/// when the header is absent or no line is text.
+/// when the header is absent. A byte that isn't text stays in its place as a replacement
+/// character: a proxy that appends to the client's line writes the real address on that line, and
+/// a client must not be able to have the whole of it left out.
 pub fn joined_header(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
-    let values: Vec<&str> = headers
+    let values: Vec<std::borrow::Cow<'_, str>> = headers
         .get_all(name)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
         .collect();
     (!values.is_empty()).then(|| values.join(","))
 }
@@ -928,6 +930,21 @@ mod tests {
             client_ip(proxy, first_only, &[proxy.into()]),
             "1.2.3.4".parse::<IpAddr>().expect("ip"),
             "the first line alone is only the client's own claim"
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_no_text_do_not_hide_the_address_a_proxy_appended() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff, 198.51.100.4").expect("value"),
+        );
+        let proxy: IpAddr = "10.0.0.1".parse().expect("ip");
+        let joined = joined_header(&headers, "x-forwarded-for");
+        assert_eq!(
+            client_ip(proxy, joined.as_deref(), &[proxy.into()]),
+            "198.51.100.4".parse::<IpAddr>().expect("ip")
         );
     }
 

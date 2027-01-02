@@ -40,7 +40,7 @@ async fn scene() -> Scene {
 }
 
 fn sealed() -> Vec<u8> {
-    vec![0x77; SEALED_BOX_OVERHEAD + 64]
+    vec![0x77; SEALED_BOX_OVERHEAD + 64 + 3373]
 }
 
 impl Scene {
@@ -721,4 +721,20 @@ async fn a_request_made_again_does_not_inherit_the_old_warning() {
     assert_eq!(approve_due(&s.world, &s.notices).execute().await, Ok(0));
     let kim = access.list(&s.kim).await.expect("lists");
     assert_eq!(kim.grantors[0].warned_at, None);
+}
+
+/// A contact is claimed by their address alone, and a copy of another server's account has
+/// whatever address that server gave it: it neither sees the invitation nor accepts it.
+#[tokio::test]
+async fn a_copy_of_another_servers_account_takes_no_invitation_by_its_address() {
+    let s = scene().await;
+    let access = emergency_access(&s.world, &s.notices);
+    let invited = s.invite(EmergencyKind::View, 7).await;
+    s.world.store.set_copy(s.kim_id);
+    assert_eq!(
+        access.accept(&s.kim, invited.id).await.map(|_| ()),
+        Err(AppError::Forbidden)
+    );
+    let overview = access.list(&s.kim).await.expect("the lists");
+    assert!(overview.grantors.is_empty());
 }

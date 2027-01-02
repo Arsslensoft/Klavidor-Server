@@ -8,7 +8,7 @@
 //! Someone outside an owner learns nothing about it: the answer is `NotFound`.
 
 use super::error::DedupError;
-use crate::spaces::support::load_state;
+use crate::spaces::support::load_state_for;
 use crate::spaces::{SpaceAccess, SpaceRepo};
 use kemlock_domain::spaces::{SpaceRole, SpaceState};
 use kemlock_domain::{ItemId, Owner, UserId};
@@ -35,7 +35,7 @@ pub(crate) async fn authorize<R: SpaceRepo>(
         Owner::User(user) if user == actor => Ok(None),
         Owner::User(_) => Err(DedupError::NotFound),
         Owner::Space(space) => {
-            let state = load_state(spaces, space).await?;
+            let state = load_state_for(spaces, space, actor).await?;
             let member = state.confirmed_actor(actor)?;
             if need == Need::Settings && !matches!(member.role, SpaceRole::Owner | SpaceRole::Admin)
             {
@@ -57,9 +57,10 @@ pub(crate) async fn visible<R: SpaceRepo>(
     items: &[ItemId],
 ) -> Result<BTreeSet<ItemId>, DedupError> {
     let placed = spaces.item_collections(items).await?;
+    let rights = state.access_of(actor);
     Ok(placed
         .into_iter()
-        .filter(|(_, collection)| state.access(actor, *collection).is_some())
+        .filter(|(_, collection)| rights.contains_key(collection))
         .map(|(item, _)| item)
         .collect())
 }

@@ -13,8 +13,9 @@ use common::{
 use kemlock_app::files::AttachmentRepo;
 use kemlock_app::ports::{ItemStore, StoreError, UserRepo};
 use kemlock_app::privacy::AccountEraser;
-use kemlock_app::quota::QuotaRefusal;
-use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, Owner};
+use kemlock_app::quota::{MAX_PENDING_UPLOADS, QuotaRefusal};
+use kemlock_domain::{Attachment, AttachmentId, AttachmentStatus, BlobId, ItemId, Owner, ServerId};
+use kemlock_federation::extra::BlobSync;
 use kemlock_store_sql::SqlStore;
 use time::Duration;
 use time::macros::datetime;
@@ -111,6 +112,42 @@ async fn remove_is_idempotent(store: &SqlStore) {
     AttachmentRepo::remove(store, AttachmentId::random())
         .await
         .expect("and so is an unknown id");
+}
+
+/// Who listed a row is kept beside it, and that a file was deleted here stays.
+async fn a_listed_row_keeps_its_source_and_a_deleted_one_stays_deleted(store: &SqlStore) {
+    let owner = user_owner();
+    let from = ServerId(uuid::Uuid::new_v4());
+    let a = attachment(ItemId::random(), owner, AttachmentStatus::Ready);
+    assert_eq!(store.add_listed_attachment(&a, from).await, Ok(true));
+    assert_eq!(store.add_listed_attachment(&a, from).await, Ok(false));
+    assert_eq!(store.attachment_source(a.id).await, Ok(Some(from)));
+
+    // Dropped for a better listing, it isn't noted as deleted.
+    store.drop_listed_attachment(a.id).await.expect("dropped");
+    assert_eq!(by_id(store, a.id).await, None);
+    assert_eq!(store.attachment_deleted(a.id).await, Ok(false));
+
+    assert_eq!(store.add_listed_attachment(&a, from).await, Ok(true));
+    AttachmentRepo::remove(store, a.id).await.expect("removed");
+    assert_eq!(store.attachment_deleted(a.id).await, Ok(true));
+    assert_eq!(store.attachment_source(a.id).await, Ok(None));
+
+    // A row nobody listed is not dropped as one.
+    let b = attachment(ItemId::random(), owner, AttachmentStatus::Ready);
+    add(store, &b).await;
+    store.drop_listed_attachment(b.id).await.expect("left");
+    let b_id = b.id;
+    assert_eq!(by_id(store, b_id).await, Some(b));
+    assert_eq!(store.attachment_source(b_id).await, Ok(None));
+    assert_eq!(store.attachment_origin_known(b_id).await, Ok(true));
+
+    // A row copied before origins were kept may be dropped for a better listing.
+    let c = attachment(ItemId::random(), owner, AttachmentStatus::Ready);
+    assert_eq!(store.add_replicated_attachment(&c).await, Ok(true));
+    assert_eq!(store.attachment_origin_known(c.id).await, Ok(false));
+    store.drop_listed_attachment(c.id).await.expect("dropped");
+    assert_eq!(by_id(store, c.id).await, None);
 }
 
 async fn orphans_are_old_pending_rows_and_rows_without_an_item(store: &SqlStore) {
@@ -251,6 +288,50 @@ async fn racing_announces_cannot_exceed_the_quota(store: &SqlStore) {
     assert_eq!(by_id(store, off.id).await, None);
 }
 
+/// Announcements are bounded in number, whatever the files weigh.
+async fn pending_uploads_are_limited_in_number(store: &SqlStore) {
+    let owner = user_owner();
+    let now = time::OffsetDateTime::now_utc();
+    for _ in 0..MAX_PENDING_UPLOADS {
+        let mut one = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+        one.created_at = now;
+        assert_eq!(
+            AttachmentRepo::add_within_quota(store, &one, None).await,
+            Ok(Ok(()))
+        );
+    }
+    let mut more = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+    more.created_at = now;
+    assert_eq!(
+        AttachmentRepo::add_within_quota(store, &more, None).await,
+        Ok(Err(QuotaRefusal::TooMany))
+    );
+    assert_eq!(by_id(store, more.id).await, None);
+}
+
+/// Pending rows older than an hour are dropped when the cap is reached, so one member cannot
+/// keep a space from attaching files.
+async fn stale_pending_uploads_are_dropped_when_the_cap_is_reached(store: &SqlStore) {
+    let owner = user_owner();
+    let mut stale = Vec::new();
+    for _ in 0..MAX_PENDING_UPLOADS {
+        let mut one = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+        one.created_at = time::OffsetDateTime::now_utc() - Duration::hours(2);
+        add(store, &one).await;
+        stale.push(one.id);
+    }
+    let mut fresh = attachment(ItemId::random(), owner, AttachmentStatus::Pending);
+    fresh.created_at = time::OffsetDateTime::now_utc();
+    assert_eq!(
+        AttachmentRepo::add_within_quota(store, &fresh, None).await,
+        Ok(Ok(()))
+    );
+    for id in stale {
+        assert_eq!(by_id(store, id).await, None);
+    }
+    assert!(by_id(store, fresh.id).await.is_some());
+}
+
 /// A file announced as its owner's account is erased leaves no row behind.
 async fn nothing_is_announced_for_an_erased_account(store: &SqlStore) {
     let account = user(&unique_email("erased"));
@@ -281,9 +362,12 @@ async fn run_all(store: &SqlStore) {
     rows_round_trip(store).await;
     pending_becomes_ready_once(store).await;
     remove_is_idempotent(store).await;
+    a_listed_row_keeps_its_source_and_a_deleted_one_stays_deleted(store).await;
     orphans_are_old_pending_rows_and_rows_without_an_item(store).await;
     an_owners_bytes_add_up_pending_rows_included(store).await;
     racing_announces_cannot_exceed_the_quota(store).await;
+    pending_uploads_are_limited_in_number(store).await;
+    stale_pending_uploads_are_dropped_when_the_cap_is_reached(store).await;
 }
 
 #[tokio::test]

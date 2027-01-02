@@ -208,6 +208,15 @@ pub trait FedAdminRepo: Send + Sync {
         ready(Ok(Vec::new()))
     }
 
+    /// As [`siblings_of_owners`](Self::siblings_of_owners), leaving out versions of these kinds.
+    fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        _exclude_kinds: &[String],
+    ) -> impl Future<Output = R<Vec<Item>>> + Send {
+        self.siblings_of_owners(owners)
+    }
+
     /// The items of `owner` that have versions held beside their head.
     fn items_with_siblings(&self, _owner: Owner) -> impl Future<Output = R<Vec<ItemId>>> + Send {
         ready(Ok(Vec::new()))
@@ -277,6 +286,8 @@ pub enum OfferWrite {
     Changed,
     /// This server speaks for the account, which it kept: no offer may take it.
     SpokenForHere,
+    /// A space with that id was made here since the offer arrived.
+    HeldHere,
 }
 
 /// What this server knows of an account id: whether it is its own, a copy, or not here at all.
@@ -330,6 +341,16 @@ pub trait MemberStore: Send + Sync {
         _vault: Owner,
     ) -> impl Future<Output = R<HashMap<ItemId, u64>>> + Send {
         ready(Ok(HashMap::new()))
+    }
+
+    /// Whether `item` is held here for an owner other than `vault`. Such an id can never be
+    /// taken for `vault`, so a signed list that names it is not waited for.
+    fn item_held_elsewhere(
+        &self,
+        _vault: Owner,
+        _item: ItemId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
     }
 
     /// The published key bundle of the account `user` held here, which a manifest it signed is
@@ -501,6 +522,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// Whether every server that publishes this account lists `device` with thumbprint `jkt`.
+    /// The default says yes, for a store that keeps no home records.
+    fn device_listed_by_every_home(
+        &self,
+        _user: UserId,
+        _device: DeviceId,
+        _jkt: &str,
+    ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(true))
+    }
+
     /// Whether `user` came here as a copy from another server, whoever speaks for it now: it
     /// signs in with its device keys.
     fn is_replica_account(&self, _user: UserId) -> impl Future<Output = R<bool>> + Send {
@@ -551,6 +583,17 @@ pub trait MemberStore: Send + Sync {
         ready(Ok(None))
     }
 
+    /// The bundle a writer's signature is checked against in `owner`. Where the space has a
+    /// chain, that is the member's bundle in the chain, not a copy another server made.
+    fn writer_bundle_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<Vec<u8>>>> + Send {
+        self.writer_bundle(user, key_version)
+    }
+
     /// When `user` replaced its bundle at `key_version`, Unix seconds, as this server knows it:
     /// `None` for the current version and for one whose end it doesn't know. What an account's
     /// replaced keys sign after that is not the account's.
@@ -560,6 +603,17 @@ pub trait MemberStore: Send + Sync {
         _key_version: u32,
     ) -> impl Future<Output = R<Option<i64>>> + Send {
         ready(Ok(None))
+    }
+
+    /// [`writer_bundle_retired_at`](Self::writer_bundle_retired_at) in `owner`. Where the space
+    /// has a chain, the chain's current bundle is not retired, whatever a copy says.
+    fn writer_bundle_retired_at_in(
+        &self,
+        _owner: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> impl Future<Output = R<Option<i64>>> + Send {
+        self.writer_bundle_retired_at(user, key_version)
     }
 }
 
@@ -609,6 +663,38 @@ pub trait BlobSync: Send + Sync {
         ready(Ok(None))
     }
 
+    /// The signed file records of `owner` after `after`, uploads and deletions, at most `limit`.
+    fn signed_files_after(
+        &self,
+        _owner: Owner,
+        _after: AttachmentId,
+        _limit: u32,
+    ) -> impl Future<Output = R<Vec<crate::filesign::StoredFileSign>>> + Send {
+        ready(Ok(Vec::new()))
+    }
+
+    /// Keeps the digest and signature of a file. Replaces one already held for the same attachment.
+    fn put_signed_file(
+        &self,
+        _owner: Owner,
+        _record: &crate::filesign::StoredFileSign,
+    ) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// The signed record of one attachment, if any.
+    fn signed_file(
+        &self,
+        _attachment: AttachmentId,
+    ) -> impl Future<Output = R<Option<crate::filesign::StoredFileSign>>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Removes the row of `id` and keeps that it was deleted here, as a person's delete does.
+    fn take_deleted_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
     /// How many attachment rows `owner` has, pending ones included, and what their sizes add up
     /// to.
     fn attachment_usage(&self, _owner: Owner) -> impl Future<Output = R<(u64, u64)>> + Send {
@@ -625,6 +711,46 @@ pub trait BlobSync: Send + Sync {
         &self,
         _attachment: &Attachment,
     ) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
+    /// [`add_replicated_attachment`](Self::add_replicated_attachment), keeping that `from`
+    /// listed the row: nothing signs what a listing says, so such a row gives way to the home's.
+    ///
+    /// The default keeps no source.
+    fn add_listed_attachment(
+        &self,
+        attachment: &Attachment,
+        _from: ServerId,
+    ) -> impl Future<Output = R<bool>> + Send {
+        self.add_replicated_attachment(attachment)
+    }
+
+    /// The peer whose listing the row of `id` was made from, where it was made from one.
+    fn attachment_source(
+        &self,
+        _id: AttachmentId,
+    ) -> impl Future<Output = R<Option<ServerId>>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Whether this server knows where the row of `id` came from: a local upload, or a peer's
+    /// listing. A row copied before that was kept is unknown, and is compared before a take-back.
+    ///
+    /// The default treats every row as unknown, so a take-back compares it.
+    fn attachment_origin_known(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
+        ready(Ok(false))
+    }
+
+    /// Removes the row of `id`, which was made from a listing or copied before origins were
+    /// kept, without noting it as deleted: a better listing takes its place. A local upload
+    /// stays.
+    fn drop_listed_attachment(&self, _id: AttachmentId) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Whether the attachment `id` was deleted here: a peer that still lists it is not taken up.
+    fn attachment_deleted(&self, _id: AttachmentId) -> impl Future<Output = R<bool>> + Send {
         ready(Ok(false))
     }
 }

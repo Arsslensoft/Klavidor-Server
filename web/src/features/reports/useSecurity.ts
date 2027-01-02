@@ -1,13 +1,14 @@
 // Everything the Security page needs, joined: the opened vault, the synced settings, this device's
 // confirmation, the lists, the Pwned Passwords answers and the engine's result. The page itself
 // (SecurityView.tsx) only draws it.
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { session } from '@/app/services';
 import { useSessionState } from '@/app/session';
 import { browserStorage, createDismissedStore } from '@/features/duplicates/dismissed';
 import { type Issue, analyse as analyseKeys } from '@/features/health/analyse';
 import { pwnedCounts } from '@/features/health/hibp';
+import { spaceDeps } from '@/features/spaces/deps';
 import { useCanWrite, useHidesSecrets, useShownCollections, useVault, useVaultActions, useWritableCollections } from '@/features/vault/hooks';
 import { type SaveInput, type VaultItem, loginOf } from '@/features/vault/vault';
 import { reportsApi } from './client';
@@ -25,6 +26,7 @@ import {
 import { addLocalDismissal, readLocalDismissals, removeLocalDismissal } from './localDismissals';
 import { buildInput } from './mapper';
 import { hitsStorable, planHits, readHitIds, writeHitIds } from './listHits';
+import { openReportStorage } from './reportStorage';
 import { loadEstimator } from './strength';
 import type { Dismissal, Finding, FindingKind, ReportInput, ReportResult } from './types';
 import { useReportSettings } from './useReportSettings';
@@ -191,9 +193,21 @@ export function useSecurity(): Security {
   });
   const { refetch: refetchLookup } = lookup;
 
+  // ---- what this browser keeps, opened (reportStorage.ts) ------------------------------------
+  const client = useQueryClient();
+  const storedKey = useMemo(() => ['reports', 'local', account], [account]);
+  // Dropped with the page, so that each visit reads what is stored now.
+  const stored = useQuery({
+    queryKey: storedKey,
+    enabled: account !== '',
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 0,
+    queryFn: () => openReportStorage(account, spaceDeps.crypto),
+  });
+  const kept = stored.data;
+
   // ---- the engine ----------------------------------------------------------------------------
-  const [dismissalsVersion, setDismissalsVersion] = useState(0);
-  const settingsReady = !isLoading && !settingsLoading && data !== undefined && !hiddenPending;
+  const settingsReady = !isLoading && !settingsLoading && data !== undefined && !hiddenPending && kept !== undefined;
   const input = useMemo(() => {
     if (!settingsReady || !data) return undefined;
     const pwned: Record<string, number> = {};
@@ -210,10 +224,10 @@ export function useSecurity(): Security {
       data: data.data,
       pwned,
       hidesPassword,
-      localDismissals: readLocalDismissals(account),
+      localDismissals: readLocalDismissals(account, kept),
     });
-    // `dismissalsVersion` re-reads the device-local dismissals after one is added or removed.
-  }, [settingsReady, data, active, leakActive, lookup.data, lookupItems, settings.oldPasswordDays.value, hidesPassword, account, dismissalsVersion]);
+    // `kept` is replaced after a device-local dismissal is added or removed.
+  }, [settingsReady, data, active, leakActive, lookup.data, lookupItems, settings.oldPasswordDays.value, hidesPassword, account, kept]);
   const [result, setResult] = useState<ReportResult>();
   // The input the result was worked out from: the notice below waits for the one that has the final lists.
   const [resultFor, setResultFor] = useState<ReportInput>();
@@ -221,10 +235,11 @@ export function useSecurity(): Security {
   useEffect(() => {
     if (!input) return undefined;
     let live = true;
+    const run = new AbortController();
     void (async () => {
       try {
         const estimate = await loadEstimator();
-        const next = await report(input, { estimate });
+        const next = await report(input, { estimate, signal: run.signal });
         if (live) {
           setResult(next);
           setResultFor(input);
@@ -236,6 +251,7 @@ export function useSecurity(): Security {
     })();
     return () => {
       live = false;
+      run.abort();
     };
   }, [input]);
 
@@ -247,11 +263,11 @@ export function useSecurity(): Security {
   const listsSettled = hitsStorable(refreshLists, data?.breaches.from);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    if (!result || resultFor !== input || !listsSettled || account === '') return;
-    const plan = planHits(readHitIds(account), result);
-    writeHitIds(account, plan.store);
+    if (!result || resultFor !== input || !listsSettled || account === '' || !kept) return;
+    const plan = planHits(readHitIds(account, kept), result);
+    writeHitIds(account, plan.store, kept);
     if (plan.fresh.length > 0) setFresh((held) => new Set([...held, ...plan.fresh.map((finding) => finding.id)]));
-  }, [account, input, listsSettled, result, resultFor]);
+  }, [account, input, kept, listsSettled, result, resultFor]);
   const newHits = useMemo(
     () => result?.findings.filter((finding) => finding.kind === 'compromisedSite' && fresh.has(finding.id)).length ?? 0,
     [fresh, result],
@@ -277,13 +293,17 @@ export function useSecurity(): Security {
     // A local entry with a dismissal is kept on this device; one without is removed from it.
     async (plan: { writes: SaveInput[]; local: Array<{ itemId: string; kind: FindingKind; entry?: Dismissal }> }) => {
       if (plan.writes.length > 0) await writeMany(plan.writes);
+      if (plan.local.length === 0) return;
+      // Read again first: another tab may have dismissed something since this one looked.
+      const next = await openReportStorage(account, spaceDeps.crypto);
       for (const local of plan.local) {
-        if (local.entry) addLocalDismissal(account, local.itemId, local.kind, local.entry);
-        else removeLocalDismissal(account, local.itemId, local.kind);
+        if (local.entry) addLocalDismissal(account, local.itemId, local.kind, local.entry, next);
+        else removeLocalDismissal(account, local.itemId, local.kind, next);
       }
-      setDismissalsVersion((n) => n + 1);
+      await next.settled();
+      client.setQueryData(storedKey, next);
     },
-    [account, writeMany],
+    [account, client, storedKey, writeMany],
   );
   const dismiss = useCallback(
     (finding: Finding) => apply(planDismiss(finding, items, canWrite, Date.now())),
@@ -332,7 +352,7 @@ export function useSecurity(): Security {
   const checkNow = useCallback(() => void refetchLookup(), [refetchLookup]);
 
   return {
-    isLoading: isLoading || settingsLoading || bundled.isPending,
+    isLoading: isLoading || settingsLoading || bundled.isPending || stored.isPending,
     result,
     failed,
     items,

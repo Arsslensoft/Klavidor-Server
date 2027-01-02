@@ -30,6 +30,7 @@
 //!   with the space's "Require SSO" policy, which `policies::SetPolicies` sets.
 
 pub mod access;
+pub mod append_gate;
 pub mod authority;
 pub mod chain;
 pub mod chain_append;
@@ -64,8 +65,9 @@ pub use access::SpaceAccess;
 pub use chain::{
     AppendOutcome, CHAIN_REQUIRED, ChainAppend, ChainHead, ChainUsage, EarlierPromotion,
     ExternalChangeMode, ExternalSource, HomeGate, PendingChange, PendingExternal, SpaceChainRepo,
-    StoredName, StoredRecord, StoredSeal, chain_confirmed, chain_required, confirmed_of,
-    ensure_unchained, pending_from_changes, replay_records, replay_state,
+    StoredName, StoredRecord, StoredSeal, chain_confirmed, chain_managers, chain_required,
+    confirmed_of, drop_replaced_keys, ensure_unchained, pending_from_changes, replay_from,
+    replay_records, replay_state,
 };
 pub use chain_append::{AppendChain, AppendError, AppendRequest, NameIn, SealIn, invitees};
 pub use chain_read::{
@@ -95,13 +97,13 @@ pub use ports::{
     KeyReplacement, MEMBER_CHANGED, NOT_AN_OWNER, OWNER_REQUIRED, SPACE_CHANGED, SpaceChanges,
     SpaceItemInfo, SpaceRepo,
 };
-pub use put_batch::PutSpaceBatch;
+pub use put_batch::{PutSpaceBatch, check_write_rights};
 pub use put_item::PutSpaceItem;
 pub use recovery::{
     RECOVERY_BOX_LEN, Recovered, RecoveryBox, RecoveryError, SpaceRecovery, SpaceRecoveryRepo,
     may_recover,
 };
-pub use replace_keys::{CollectionRekey, ReplaceKeys, ReplacementInput};
+pub use replace_keys::{CollectionRekey, ReplaceKeys, ReplacementInput, check_may_replace};
 pub use report_meta::{
     MAX_REPORT_META_BYTES, ReportMeta, ReportMetaError, ReportMetaRepo, SpaceReportMeta,
 };

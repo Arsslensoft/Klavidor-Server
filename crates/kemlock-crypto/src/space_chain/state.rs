@@ -245,9 +245,23 @@ impl State {
         out
     }
 
-    /// One member's access to one collection.
+    /// One member's access to one collection. It reads the collection's grants and asks each group
+    /// named whether it holds the member, rather than expanding every group as
+    /// [`access_map`](Self::access_map) does: this is asked once for each item a request writes.
     pub fn access(&self, member: &Id, collection: &Id) -> Option<Rights> {
-        self.access_map(collection).get(member).copied()
+        let range =
+            (*collection, Grantee::Group([0; 16]))..=(*collection, Grantee::User([0xff; 16]));
+        self.grants
+            .range(range)
+            .filter(|((_, grantee), _)| match grantee {
+                Grantee::User(id) => id == member,
+                Grantee::Group(id) => self
+                    .groups
+                    .get(id)
+                    .is_some_and(|group| group.members.contains(member)),
+            })
+            .map(|(_, perm)| perm.rights())
+            .reduce(Rights::combine)
     }
 
     /// The members entitled to a key: every confirmed member for the space key, and the confirmed
@@ -403,6 +417,9 @@ mod tests {
             .insert((c, Grantee::Group(g)), CollectionPerm::Edit);
         let r = s.access(&u, &c).expect("access");
         assert!(r.edit && !r.hide_passwords && !r.manage);
+        // Asking for one member gives what expanding the whole collection gives.
+        assert_eq!(s.access_map(&c).get(&u).copied(), Some(r));
+        assert_eq!(s.access(&[9u8; 16], &c), None);
         // Another collection's grants don't leak in.
         s.grants
             .insert(([2u8; 16], Grantee::User(u)), CollectionPerm::Manage);

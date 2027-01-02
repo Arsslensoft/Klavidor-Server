@@ -242,7 +242,12 @@ impl Lists {
             }
         }
         // Served in core's processed shape, whichever the source's: made as core's tool makes it.
-        let made = convert::processed(list, &body, &(self.today)());
+        // Off the async workers: reading and converting a large answer is all computation.
+        let day = (self.today)();
+        let made = tokio::task::spawn_blocking(move || convert::processed(list, &body, &day))
+            .await
+            .ok()
+            .flatten();
         let Some((file, _)) = made.filter(|(_, n)| acceptable(*n, bundled::entries(list))) else {
             tracing::warn!(list = list.as_str(), "a fetched report list was refused");
             return None;

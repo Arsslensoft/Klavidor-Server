@@ -637,6 +637,28 @@ async fn wrong_passkey_answers_are_slowed_down_with_the_codes() {
     assert_eq!(waiting.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// The answer to a start already says whether the password was right, so starts alone are counted
+/// against the account.
+#[tokio::test]
+async fn password_step_up_starts_left_unfinished_count_against_the_account() {
+    let rig = Rig::new();
+    let root = rig.password_admin(ADMIN).await;
+    let (_, request) =
+        kemlock_crypto::opaque::client_login_start(&common::PASSWORD).expect("start");
+    let start = || {
+        root.send(
+            "POST",
+            "/admin/v1/step-up/password/start",
+            Some(json!({"request": b64(&request)})),
+            None,
+        )
+    };
+    for _ in 0..5 {
+        assert_eq!(start().await.status, StatusCode::OK);
+    }
+    assert_eq!(start().await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn a_step_up_login_state_finishes_once_and_only_for_its_admin() {
     let rig = Rig::new();
@@ -1983,6 +2005,34 @@ async fn the_server_is_told_when_settings_are_saved_and_only_then() {
     assert_eq!(rig.settings_saves.load(Ordering::SeqCst), 1);
 }
 
+/// The replica takes the save up before it waits on the mail server the other admins are told
+/// through, so a dead server can't hold the new settings back.
+#[tokio::test]
+async fn a_settings_save_takes_effect_before_the_other_admins_are_mailed() {
+    use std::sync::atomic::Ordering;
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let _other = rig.admin("second@kemlock.test").await;
+    let token = root.step_up(&rig).await;
+    let before = rig.mail.sent().len() as u32;
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"backup_days": "45"}})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+    assert_eq!(rig.settings_saves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.mails_when_saved.load(Ordering::SeqCst),
+        before,
+        "the save waited until the other admins had been mailed"
+    );
+    assert!(rig.mail.sent().len() as u32 > before);
+}
+
 #[tokio::test]
 async fn verifying_new_accounts_can_only_be_turned_on_where_mail_can_be_sent() {
     let rig = Rig::new();
@@ -2050,6 +2100,27 @@ async fn verifying_new_accounts_can_only_be_turned_on_where_mail_can_be_sent() {
         rig.admin.saved_setting("setting.signups_verify").as_deref(),
         Some("true")
     );
+    // While it is on, a save can't leave mail that wouldn't send the link.
+    for changes in [
+        json!({"smtp_from": null}),
+        json!({"smtp_host": null}),
+        json!({"smtp_username": "vault"}),
+    ] {
+        let refused = root
+            .write(
+                "PUT",
+                "/admin/v1/settings",
+                Some(json!({"changes": changes})),
+                &token,
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refused.json()
+        );
+    }
     let off = root
         .write(
             "PUT",
@@ -2381,6 +2452,54 @@ async fn the_audit_trail_records_what_a_setting_was_and_became_but_never_a_secre
     assert_eq!(target, "backup_days: 45 -> 30");
 }
 
+/// A long value that stays as it was must not push the other changes out of the record.
+#[tokio::test]
+async fn the_audit_trail_names_every_changed_setting_and_no_unchanged_one() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+    let domains = (0..100)
+        .map(|n| format!("d{n}.example.org"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"signups_domains_whitelist": domains}})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+
+    let saved = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {
+                "backup_days": "30",
+                "signups_domains_whitelist": format!("{domains},attacker.example"),
+                "smtp_host": "mail.example.org",
+            }})),
+            &token,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json());
+    let target = rig
+        .admin
+        .events()
+        .last()
+        .and_then(|e| e.target.clone())
+        .expect("a target");
+    assert!(target.contains("signups_domains_whitelist: "), "{target}");
+    assert!(
+        target.ends_with("smtp_host: (unset) -> mail.example.org"),
+        "{target}"
+    );
+    assert!(!target.contains("backup_days"), "{target}");
+    assert!(target.len() < 600, "{target}");
+}
+
 #[tokio::test]
 async fn a_new_smtp_host_does_not_keep_the_stored_password() {
     let rig = Rig::new();
@@ -2429,6 +2548,63 @@ async fn a_new_smtp_host_does_not_keep_the_stored_password() {
             .status,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn turning_smtp_encryption_off_does_not_keep_the_stored_password() {
+    let rig = Rig::new();
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+    let put = |changes: Value| {
+        let root = &root;
+        let token = &token;
+        async move {
+            root.write(
+                "PUT",
+                "/admin/v1/settings",
+                Some(json!({ "changes": changes })),
+                token,
+            )
+            .await
+        }
+    };
+    let first =
+        put(json!({"smtp_host": "mail.example.org", "smtp_password": "hunter2-hunter2"})).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json());
+
+    let plain = put(json!({"smtp_security": "off"})).await;
+    assert_eq!(plain.status, StatusCode::BAD_REQUEST, "{:?}", plain.json());
+    assert_eq!(rig.admin.saved_setting("setting.smtp_security"), None);
+
+    // A stronger one keeps it, and so does `off` with the password cleared.
+    assert_eq!(
+        put(json!({"smtp_security": "force_tls"})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(json!({"smtp_security": "off", "smtp_password": null}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn turning_smtp_encryption_off_does_not_send_the_environments_password_in_clear() {
+    let rig = Rig::with(true, &[("KEMLOCK_SMTP_PASSWORD", "operators-password")]);
+    let root = rig.admin(ADMIN).await;
+    let token = root.step_up(&rig).await;
+
+    let plain = root
+        .write(
+            "PUT",
+            "/admin/v1/settings",
+            Some(json!({"changes": {"smtp_security": "off"}})),
+            &token,
+        )
+        .await;
+
+    assert_eq!(plain.status, StatusCode::BAD_REQUEST, "{:?}", plain.json());
 }
 
 #[tokio::test]
@@ -2537,6 +2713,16 @@ async fn sso_settings_are_saved_and_the_secret_is_never_returned() {
         .json();
     assert_eq!(cleared["clientSecretSet"], false);
     assert_eq!(rig.admin.actions(), ["admin.sso.update"; 3]);
+    // The event says what was changed, not only that something was.
+    let last = rig.admin.events().pop().expect("the last save");
+    let said = last.target.expect("what changed");
+    for part in [
+        "issuer https://idp.example.org/realms/kemlock",
+        "unverified email accepted",
+        "client secret cleared",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
 }
 
 #[tokio::test]

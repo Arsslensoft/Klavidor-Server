@@ -47,6 +47,14 @@ pub const FIRST_KEY_VERSION: u32 = 1;
 /// The longest display name kept.
 pub const MAX_NAME_LEN: usize = 100;
 
+/// A display name as a new account keeps it: without control characters, trimmed and cut to
+/// [`MAX_NAME_LEN`]. A rename refuses such characters; a sign-up or an identity provider's name
+/// loses them instead, so that neither fails over a stray one.
+pub(crate) fn clean_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    name.trim().chars().take(MAX_NAME_LEN).collect()
+}
+
 #[derive(Debug)]
 pub struct Register<U, P, E> {
     pub users: U,
@@ -275,10 +283,7 @@ impl<U: UserRepo + FirstAdminRepo, P: PasswordAuth, E: Platform> Register<U, P, 
             self.auth.registration_record(&input.upload)?
         };
         let now = self.env.now();
-        let name = input
-            .name
-            .map(|n| n.trim().chars().take(MAX_NAME_LEN).collect::<String>())
-            .filter(|n| !n.is_empty());
+        let name = input.name.map(|n| clean_name(&n)).filter(|n| !n.is_empty());
         let user = User {
             id: input.user,
             email,
@@ -361,6 +366,10 @@ pub(crate) fn check_secret_key_copy(sealed: &[u8]) -> Result<(), AppError> {
 }
 
 pub(crate) fn check_keys(input: &RegisterInput) -> Result<(), AppError> {
+    // The client picks the account's id. The nil one stands for "no account" in places.
+    if input.user.0.is_nil() {
+        return Err(AppError::Invalid("the account id can't be all zeros"));
+    }
     // Exactly the defaults and a 16-byte salt. Prelogin answers an unknown email with these, so a
     // registered account that differed would be told apart from an unknown one by its answer.
     if !input.kdf.is_account_default() {
@@ -409,7 +418,20 @@ pub(crate) fn check_bundle_and_signature(
     parsed
         .verify_self_signature(signature)
         .map_err(|_| AppError::Invalid("the bundle signature doesn't verify"))?;
+    if !can_seal_to(&parsed) {
+        return Err(AppError::Invalid(
+            "the bundle's encryption key can't be used",
+        ));
+    }
     Ok(parsed)
+}
+
+/// Whether a key can be sealed to the bundle's `kx1` key: a trial encapsulation refuses an invalid
+/// ML-KEM key and a low-order X25519 half. A signature over the bundle says nothing of it, and
+/// whoever shares a key with the account seals to it: one that can't be sealed to stops every
+/// change of a space that has to.
+pub(crate) fn can_seal_to(bundle: &kemlock_crypto::bundle::Bundle) -> bool {
+    bundle.kx1_public.encapsulate().is_ok()
 }
 
 #[cfg(test)]
@@ -431,7 +453,10 @@ mod tests {
     }
 
     fn input() -> RegisterInput {
-        let user = UserId::random();
+        input_for(UserId::random())
+    }
+
+    fn input_for(user: UserId) -> RegisterInput {
         let (public_bundle, bundle_signature) =
             signed_bundle(user, &sig1::SigningKey::from_bytes(&[8; 64]));
         RegisterInput {
@@ -454,6 +479,8 @@ mod tests {
     #[test]
     fn a_well_formed_input_passes() {
         assert_eq!(check_keys(&input()), Ok(()));
+        // Well made in every other way, and still not an id an account may have.
+        assert!(check_keys(&input_for(UserId(uuid::Uuid::nil()))).is_err());
 
         let user = UserId::random();
         let signing = kemlock_crypto::sig2::SigningKey::from_bytes(&[7; 64]);
@@ -471,6 +498,30 @@ mod tests {
         assert_eq!(v2.public_bundle.len(), BUNDLE_V2_LEN);
         assert_eq!(v2.bundle_signature.len(), BUNDLE_SIGNATURE_V2_LEN);
         assert_eq!(check_keys(&v2), Ok(()));
+    }
+
+    #[test]
+    fn a_bundle_nothing_can_be_sealed_to_is_refused() {
+        let mut i = input();
+        let signing = sig1::SigningKey::from_bytes(&[8; 64]);
+        // The X25519 half is the point of order 1.
+        let mut kx = [1u8; 1600];
+        kx[1568..].fill(0);
+        let bundle = Bundle {
+            account_id: *i.user.as_bytes(),
+            key_version: FIRST_KEY_VERSION,
+            kx1_public: kx1::PublicKey::from_bytes(&kx).expect("a length"),
+            sig_public: signing.public_key().expect("a public key").into(),
+        };
+        i.bundle_signature = bundle.sign(&signing).expect("signs");
+        i.public_bundle = bundle.to_bytes();
+        assert_eq!(
+            check_keys(&i),
+            Err(AppError::Invalid(
+                "the bundle's encryption key can't be used"
+            ))
+        );
+        assert!(!can_seal_to(&bundle));
     }
 
     #[test]

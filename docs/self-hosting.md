@@ -46,9 +46,10 @@ in any more. Devices sign in again after the move, and keys are added again. The
 the admin console, which all start with `KEMLOCK_`.
 
 `KEMLOCK_OPERATOR_NAME` is who runs this server, at most 128 bytes, read from the environment. It names
-you in the data-processing summary, and a paired server shows it: a server whose name differs from its
-peer's is shown as run by another organization, and its admin acknowledges what that means when pairing.
-Two servers with no name are taken to have the same operator.
+you in the data-processing summary, and a paired server shows it. The name is each server's own word, so
+when pairing, the admin acknowledges what sharing data with another organization means, unless they say
+the other server is their own; that choice is offered only when both carry the same name. Two servers
+with no name are taken to be run by different operators.
 
 `KEMLOCK_MAX_DEVICES_PER_ACCOUNT` (default 64, `max_devices_per_account` in `kemlock.toml`, 0 for no
 limit) is how many devices one account may have. A device never expires, so at the limit a new
@@ -160,11 +161,16 @@ page is left. If the authenticator already holds a credential the options exclud
 
 **Password sign-ins that are never finished.** The server counts, per address asked for and over
 every source, the password sign-ins begun and not finished. Past 30 in a day the account's owner
-gets a mail and the admins an alert, at most once a day, and further starts from addresses that
-never signed in to the account are answered three seconds later. None of them is refused and the
-account is never locked, so nobody can keep an owner out, and the owner's own devices sign in at
-once. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
+gets a mail and the admins an alert, at most once a day, and further starts are answered three
+seconds later, unless the request is signed by the key of a device of that account. None of them
+is refused and the account is never locked, so nobody can keep an owner out, and a device that is
+still signed in signs in again at once. The network a request comes from makes no difference, so
+the wait tells nobody whether the address has an account. Anyone who knows an address can cause that one mail, so it says someone may be guessing, not
 that anyone got in. The mails need `KEMLOCK_SMTP_HOST`.
+
+**What the sign-in log leaves out.** A failed sign-in that names no account is one anyone can
+cause, so past 100 an hour from one address (600 over all of them) such failures are answered as
+ever and not written. A refresh with a token that belongs to no session is never written.
 
 **Approving a new device.** A signed-in device proves who is holding it before it approves a
 request, with the master password, the second step or a passkey. An approved device of an account
@@ -173,7 +179,8 @@ off in their account; a request then looks as it does for an address with no acc
 
 **Changes that ask again.** Turning the web vault back on for an account, making its first Recovery
 Kit and removing a single sign-on link ask for the same fresh proof. Older apps show these as
-refused: update them, or make the change in a current web vault.
+refused: update them, or make the change in a current web vault. Confirming an emergency contact
+asks for it too, except in the phone apps and the browser extension, which don't send it yet.
 
 **Single sign-on links.** Each person sees and removes the provider accounts linked to theirs, and
 is told by mail when one is added. Admins can do the same from a person's page. Removing a link
@@ -265,7 +272,10 @@ verifying the email of a new account (below) does not change this answer. What l
   the real client address (see "Reverse proxies").
 - Asking about a free address makes the account, so it can't be done without leaving a trace.
 
-If who has an account is private, keep sign-ups closed and invite people.
+If who has an account is private, keep sign-ups closed and invite people. That closes it to
+outsiders only: anyone who can sign in can still ask, by making a space and looking up an address to
+invite. Each account gets 100 "no account" answers a day (counted by each replica), and the event
+log has who looked.
 
 ### Turning the web vault off (`KEMLOCK_ALLOW_WEB_VAULT`)
 
@@ -290,7 +300,7 @@ the Klavidor API answers `email-not-confirmed` (403), and single sign-on does no
 email. The link opens a page with a Confirm button (a mail scanner that fetches the link spends nothing; the button posts the token); it works once and runs out in 24 hours; `POST /kem/v1/accounts/confirm-email/resend`
 (the sign-in screen's "send it again") mails a new one, at most one in five minutes. An account made
 from an invitation (its token was mailed to the address) or as the first admin is not held, and
-accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and mail works: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. The Klavidor API's
+accounts that existed before the setting was turned on are confirmed. The hold only counts while the setting is on and a mail server is named: turning it off (or losing `KEMLOCK_SMTP_HOST`) releases every held account. Other mistakes in the mail settings, such as a missing sender or a password that no longer opens, release nobody: new accounts are held, and the log says so, until mail works. The console refuses a save that would leave the mail settings unable to send while the setting is on. The Klavidor API's
 `register/finish` answer then carries `"emailConfirmationRequired": true`; with the setting off it
 is the answer it always was.
 
@@ -301,6 +311,22 @@ holds no one back. Without it anyone can register any address first: with sign-u
 are open to people you don't know, or limited to a domain.
 
 ### Single sign-on and linking by email (`KEMLOCK_SSO_*`)
+
+**Every sign-in asks the person to sign in at the provider**, so a browser left signed in there
+gets nobody into Klavidor by itself. Most providers are asked with `prompt=login` and `max_age=0`.
+Google documents neither of those: it is asked to show the account chooser (`prompt=select_account`)
+and to put `auth_time` in the ID token. The ID token's `auth_time` says when they signed in. An
+account with no master password and no passkey proves who is asking (to delete the account, or to
+add its first passkey) with a sign-in of the last few minutes, counted from that time. A provider
+that sends no `auth_time` still signs people in, but those requests are refused for such an account
+until it has a master password.
+
+**Microsoft Entra ID** sends `auth_time` only when it is added as an optional claim on the ID token
+(App registration, Token configuration). Without that, people still sign in, and a locked web vault
+can't open with single sign-on until the claim is there.
+
+**Google** sends `auth_time` only when asked for that claim, which this server does. If Google still
+sends none, the same limits as any other provider that says nothing apply.
 
 `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL` (default `false` for a new install) lets a
 person's first sign-in with the provider link to the account that already has the email the provider
@@ -334,6 +360,17 @@ Safer settings: set `KEMLOCK_SSO_SIGNUPS_MATCH_EMAIL=false` and let SSO make its
 account then stays out of SSO and the sign-in answers `sso-linking-off`); or keep it on, require a
 proven domain (the console's "Only accept people whose email domain is verified here") and turn `KEMLOCK_SIGNUPS_VERIFY` on.
 
+**A locked web vault opens with single sign-on only after a sign-in of now.** Every sign-in already
+asks the provider as above. The server then says whether the ID token's `auth_time` is of this
+request. The web vault opens the copy kept for the browser only then. A missing `auth_time` and an
+old one are told apart: the first asks the person to have the administrator set the provider up to
+say when they signed in; the second asks them to sign in at the provider again. Keycloak, Authentik
+and other providers that follow OpenID Connect send `auth_time`. A provider that never sends it
+leaves those people with their passkey, another device or their Recovery Kit. If your provider
+can't send it, set `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true` (`sso_allow_unproven_unlock = true` in
+`kemlock.toml`): the locked vault then opens after a sign-in whose token says nothing of when, so a
+session left at the provider may open it. An `auth_time` that is too old is refused either way.
+
 **A provider on your own network (`KEMLOCK_SSO_ALLOW_PRIVATE`).** By default the server only talks to
 a provider at a public address. A provider on a private network (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`, `fc00::/7`), on Tailscale or behind carrier-grade NAT (`100.64.0.0/10`) or on the
@@ -366,8 +403,12 @@ request among the changes of one second gets one `approval` push and no `sync` b
 console's Push card shows where each stands.
 
 Only the first three sign-in requests an account gets in an hour ring a locked phone and send a
-mail, and any from an address the account approved within that hour. Later ones ring nothing, so that
-someone who knows an email can't keep that phone ringing. They show as soon as Klavidor is opened. On
+mail, and a few from an address the account approved within that hour: six mails about new requests
+an hour at most. Later ones ring nothing, so that someone who knows an email can't keep that phone
+ringing. Past thirty an hour (an address counting for three of them at most) the account is mailed,
+once an hour, that requests are being held back. They show as soon as Klavidor is
+opened. An account keeps at most 100 requests an hour: past that the oldest ones, from the address
+that asked most, are removed to make room, so a flood can't keep a new request out. On
 Android a request that comes while the notification of another still stands makes no new sound.
 
 **iPhone (Apple push), `KEMLOCK_APNS_*`.** Make a key for the Apple Push Notification service in
@@ -405,7 +446,8 @@ an empty body for both, so it only syncs. The endpoint must be `https` on port 4
 refuses any address that is not public (loopback, private, link-local and the like), follows no
 redirect, ignores `HTTPS_PROXY` and `ALL_PROXY`, and gives up on a push after a few seconds, so an
 endpoint can't be used to reach your own network. Slow endpoints are pushed to in a task of their
-own and never delay other pushes. Without a distributor, the app keeps its live connection while it
+own, and an account that had a slow one waits apart from the others for five minutes, so it doesn't
+delay their pushes; sign-in requests and agent alerts have room of their own. Without a distributor, the app keeps its live connection while it
 is open and syncs when opened.
 
 | Setting | Default | Meaning |
@@ -414,8 +456,8 @@ is open and syncs when opened.
 
 A name that resolves to an address the server won't reach is not forgotten: the push fails (and is
 logged), and the next one looks the name up again. An endpoint written as an address that is not
-allowed is forgotten. An account may register at most 20 UnifiedPush endpoints; the 21st is refused
-with a 400.
+allowed is forgotten. An account may register at most 20 UnifiedPush endpoints, and at most 20
+iPhone tokens; the 21st is refused with a 400.
 
 **A push relay, optional, `KEMLOCK_PUSH_RELAY*`.** A fallback for iPhones on a server that has no
 Apple key. There is no public relay and no default address: you can run your own by the contract in
@@ -469,15 +511,17 @@ address until a right password follows: 10 in 15 minutes, then waits that double
 and never keep the owner out.
 
 Password checks per account. The second message costs the server a check. However many addresses
-these come from, one account has at most one password check in flight on a replica, and the next
-starts a second after the last ended; the others wait their turn in order (up to 16 waiting, past
-which a request skips the line and is held back 3 seconds). A wrong password that gets this far
+these come from, one account has at most one wrong password being checked on a replica, and the
+next starts a second after the last ended; the others wait their turn in order (up to 16 waiting,
+past which a request is refused with 429 and asked to try again in 3 seconds). Right passwords
+wait in a line of their own, one at a time a second apart, so wrong ones from elsewhere can't
+fill it. A wrong password that gets this far
 slows the account (a few seconds, once 10 wrong in 15 minutes or 100 an hour have come from
 anywhere). The right password is only ever later, and no number of guesses from other addresses
 refuses it.
 
 Rate limits and replay checks. Each replica keeps these in its own memory: the per-address limits
-(sign-in starts, DPoP proofs, registration, device-approval requests), the per-address-and-account
+(sign-in starts, DPoP proofs, registration, device-approval requests, `/config`), the per-address-and-account
 limit on wrong passwords, and the replay sets of DPoP proofs and spent login states. With several
 replicas behind one load balancer every per-address limit therefore multiplies by the number of
 replicas (a client that spreads its tries over all of them gets that many), and a proof or login
@@ -486,12 +530,12 @@ That is acceptable because none of them is the only thing standing in the way: a
 second-step challenge are sealed with the shared server key and bound to the DPoP key of the device
 that asked for them, an access token is bound to its device's key too, so a captured proof or state
 is no use without that key, and the part that decides whether a guess may be made is shared. The
-count of second-step attempts (authenticator codes, security keys, recovery codes, and the proofs
-for changing a method) is kept in the database, per account: an attempt is reserved there before
-the code is checked, so the limit (5 in 15 minutes by default, then doubling waits) holds across
-replicas and restarts and parallel guesses can't all pass it. Open second-step challenges per
-account, the admin console's step-up, mailed setup codes, and the slowdown after many wrong
-passwords for one account are per replica. To keep a per-address limit as set, send each client
+count of second-step attempts (authenticator codes, security keys, recovery codes, the proofs for
+changing a method, and the admin console's step-ups, by password too) is kept in the database, per
+account: an attempt is reserved there before the code is checked, so the limit (5 in 15 minutes by
+default, then doubling waits) holds across replicas and restarts and parallel guesses can't all
+pass it. Open second-step challenges per account, mailed setup codes, and the slowdown after many
+wrong passwords for one account are per replica. To keep a per-address limit as set, send each client
 address to one replica (a load balancer's source-address affinity) or divide the limit by the
 number of replicas in the console. Prefer the affinity: a sign-in is counted by the replica that
 takes its first message, and given back by the one that takes the second, so without it a person
@@ -545,17 +589,27 @@ helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].pathType=Prefix' \
-  --set 'trustedProxies={10.244.0.0/16}'
+  --set 'trustedProxies={10.244.0.0/16}' \
+  --set networkPolicy.enabled=true \
+  --set 'networkPolicy.from[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ingress-nginx'
 kubectl logs deploy/kemlock-kemlock-server | grep -i "setup code"
 ```
 
 The chart is published from 0.6.0 on, signed with cosign as this repository's `chart.yml`. From a
 checkout of the repository, use `deploy/helm/kemlock-server` in place of the address and the version.
 
-With the ingress on, `trustedProxies` is required: the network of your ingress controller's pods
-(`kubectl get pods -A -o wide` shows their addresses). The server believes `X-Forwarded-For` from
-there only, so rate limits and connection caps count each client's own address. An upgrade of a
-release that left it unset stops with that message and changes nothing.
+With the ingress on, `trustedProxies` is required: the addresses of your ingress controller
+(`kubectl get pods -A -o wide` shows them). The server believes `X-Forwarded-For` from there only,
+so rate limits and connection caps count each client's own address. An upgrade of a release that
+left it unset stops with that message and changes nothing.
+
+Every address listed is believed, so any other pod in a listed block can claim any client address.
+A controller's pod addresses change, and a block wide enough to hold them, such as the pod network
+`10.244.0.0/16` above, holds other pods too: give such a block only with `networkPolicy.enabled`,
+which admits the sources in `networkPolicy.from` alone (the command above names the `ingress-nginx`
+namespace). That needs a network plugin that enforces NetworkPolicy; Flannel alone does not. Without
+one, list nothing but the controller's own addresses, or the node addresses of a controller on the
+host network.
 
 Probes: `/alive` for liveness, `/health` for readiness (it also checks the database, migrations and
 file storage and answers 503 naming what failed). The chart refuses `replicaCount > 1` unless the
@@ -569,6 +623,14 @@ agree and survive a pod's replacement. A server that already has the files store
 first starts with this release. A release before this one made new ones in every pod: a phone that
 signed in to such a pod may have pinned an identity key that no longer exists, and refuse the one
 the replicas now share.
+
+### Upgrading a chart up to 0.7.1 with `database.url`
+
+Those charts wrote a hash of the database URL, password included, on the pod template, and
+Kubernetes keeps the ten last ReplicaSets with their templates. Whoever may read them but not
+Secrets (the built-in `view` role) can test password guesses against it. If a release had
+`database.url` set, change the database password after upgrading, or delete the old ReplicaSets
+(`kubectl get rs` lists them; the ones with no pods are old).
 
 ### Kubernetes without a volume
 
@@ -750,7 +812,7 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   them (`10.0.0.1, 10.244.0.0/16, fd00::/8`; `/0` is refused), and when
   `KEMLOCK_IP_HEADER` is set with no trusted proxy, Klavidor still starts but ignores the header and logs a warning at start . `compose.yaml` gives its network a fixed
   subnet and trusts `X-Forwarded-For` from that network's gateway, where the host's proxy arrives
-  from; with the Helm chart's ingress on, `trustedProxies` names your controller's network. A
+  from; with the Helm chart's ingress on, `trustedProxies` names your controller's addresses. A
   compose file of an earlier release that trusts `172.16.0.0/12` believes every container on the
   host: narrow it the same way. Klavidor reads every line of the header and takes
   the right-most address that is not a trusted proxy; have the outermost proxy drop any
@@ -774,7 +836,13 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   `KEMLOCK_MAX_CONNECTIONS_PER_IP` connections at once (default 64, `max_connections_per_ip` in
   `kemlock.toml`, 0 for no limit; an IPv6 address counts by its /48), and further connections from
   it are closed. The addresses in `KEMLOCK_TRUSTED_PROXIES` are exempt, because behind a proxy
-  every connection comes from the proxy. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
+  every connection comes from the proxy. For the clients such a proxy names in the
+  `KEMLOCK_IP_HEADER` header, the same number caps the requests with a body that one of them has
+  waiting for an answer; further ones are answered 429. Every request of such a client is also
+  counted until its answer has been sent, up to a quarter of the connection pool the server
+  actually runs (`KEMLOCK_MAX_CONNECTIONS`, cut to three quarters of the open-file limit), so one
+  client cannot take the pool by asking for large files and reading nothing; upgraded sockets are
+  left out of that count. `KEMLOCK_MAX_CONNECTIONS` caps all connections together
   (default 4096, and never more than three quarters of the open-file limit the server runs under,
   read at start from `/proc/self/limits`; 0 for no limit): further clients wait in the operating
   system's queue until one ends, so a client that holds many connections can fill it, which is why
@@ -782,7 +850,12 @@ WebSocket through it. Klavidor serves the API, the web vault and both WebSocket 
   Raise the open-file limit if you raise them (`LimitNOFILE` in systemd, `--ulimit nofile` in
   Docker). An HTTP/2 connection is pinged every 30 seconds and dropped when the peer doesn't
   answer within 20, is held to 100 streams and 32 KiB of request headers, and is ended gracefully
-  once it has had no request in flight for 125 seconds.
+  once it has had no request in flight for 125 seconds. An answer that has had nothing taken from
+  it for 5 minutes is let go of; the connection is dropped only when no other request on it is
+  making progress. One client address may have only so many answers unread at once (at least 100,
+  or `KEMLOCK_MAX_CONNECTIONS_PER_IP` if that is higher); further ones are answered 429. A
+  signed-in account may have 16 file, Send-list or chain answers unread, and downloads hold at
+  most an eighth of the open-file limit in local files; past that the server answers 429 or 503.
 - IPv6. Klavidor listens dual-stack on `[::]` by default. Rate limits count an IPv6 client by its
   /56 (the failed-password limit per account counts by /64), so a host that rotates through the
   /64s of its site shares one count.
@@ -865,6 +938,9 @@ holds keys only.
   start the previous release. What was written since the upgrade is not in the copy. Do not roll
   an upgrade back one pod at a time: an old pod can't start beside a new one that has migrated.
 - Several replicas need PostgreSQL or MySQL, S3-compatible storage and one shared server key.
+- S3 storage: give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day
+  (`AbortIncompleteMultipartUpload`). The server gives up the parts of an upload that breaks off,
+  but a process that is killed in the middle of one can't, and such parts are in no quota.
 - A stop takes up to 65 seconds: requests in flight get 30, and what still runs after them, such
   as a change of an account's keys or a mail, the rest. The Compose files, the Helm chart, the
   systemd and Podman units and the add-ons here give the server 70; give it as long if you run it
@@ -897,6 +973,11 @@ Check these settings of the server too:
 - **Single sign-on with a provider on a private network or on this machine** needs
   `KEMLOCK_SSO_ALLOW_PRIVATE=true`, and single sign-on no longer goes through `HTTP_PROXY` or
   `HTTPS_PROXY`: see [Single sign-on](#single-sign-on-and-linking-by-email-kemlock_sso_).
+- **Single sign-on now asks the person to sign in at the provider.** A locked web vault opens with
+  it only when the ID token says that sign-in is of now. Microsoft Entra ID needs `auth_time` as an
+  optional claim on the ID token. Google is asked for that claim, and is not sent `prompt=login`.
+  A provider that never says when the person signed in leaves a locked vault to a passkey, another
+  device or the Recovery Kit, unless `KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true`.
 - **`KEMLOCK_EMAIL_EXPIRATION_TIME`** has to be between 1 and 86400 seconds, or the server doesn't start.
 - **With several replicas,** stop all of them before you start the new version. An older replica on a
   MySQL database fails to read a newer one's events.
@@ -908,16 +989,43 @@ setting: the environment variable, or the console (Settings, Files). 0 is no lim
 
 | Variable | Default | What it bounds |
 | --- | --- | --- |
-| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. |
-| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. |
+| `KEMLOCK_USER_STORAGE_LIMIT_MIB` | `10240` | Items, Sends and files together. Duplicate tags, "Not duplicates" answers and what Agent Access stores count as vault storage too. |
+| `KEMLOCK_USER_VAULT_LIMIT_MIB` | `1024` | Items and text Sends. Duplicate tags, "Not duplicates" answers and what Agent Access stores count here too. |
 | `KEMLOCK_USER_SPACE_LIMIT` | `100` | Spaces. |
 | `KEMLOCK_USER_SEND_COUNT_LIMIT` | `1000` | Sends at one time. |
 | `KEMLOCK_STORAGE_FREE_FLOOR_MIB` | `512` | Free space left on the server's disk. |
 
-A space counts towards its longest-standing Owner. The limits only refuse what is new: a new
-item, Send, space or file. Everything already stored can still be read, edited and deleted, and an
-account that is over a limit after an upgrade goes on syncing. So that one item can still be saved
-again after a change, a full vault may grow by editing up to twice `KEMLOCK_USER_VAULT_LIMIT_MIB`.
+An item counts as everything stored for it, its signature too, and 512 bytes for its row; so does
+the mark a deleted item leaves until it is purged. A file counts as its size and 4 KiB. One account
+or space may have 100 files announced and not yet uploaded, and one item holds at most 1000 files.
+When that number is reached, announcements older than an hour that are still waiting are dropped
+first.
+A file takes one upload at a time and an account runs at most 8; an upload that sends nothing for two
+minutes, or meets the free-space floor, is broken off. The server holds at most 8 batch bodies at
+once, and 2 of one account; a further one waits a moment and is then asked to try again.
+
+The server keeps the last 128 entries of each item's change log. The log of one account may take as
+much as its vault limit, at 256 bytes an entry; past that its items can be deleted but not written
+again, except an item whose log is already full, which may still be saved. Entries of a deleted
+item do not count. The daily purge cuts leftover entries of items written more than 128 times.
+
+A space counts towards its longest-standing Owner, its history of members and keys among its
+vault's bytes. That history is freed only with the space, so one space's may take at most half of
+the Owner's limit through changes anyone else makes. The Owner may still add to their own vault,
+Sends and files while those stay within a tenth of each limit, even if the spaces they answer for
+have filled the rest.
+The limits only refuse what is new: a new item, Send, space, file, duplicate tag, "Not duplicates"
+answer, or Agent Access record. Removing someone from a space, taking access away and replacing
+keys after that are never refused. Everything already stored can still be read, edited and deleted,
+and an account that is over a limit after an upgrade goes on syncing. So that one item can still
+be saved again after a change, a full vault may grow by editing up to twice
+`KEMLOCK_USER_VAULT_LIMIT_MIB`, and past `KEMLOCK_USER_STORAGE_LIMIT_MIB` by no more than the vault
+limit (a tenth of the total where there is no vault limit). Everyday changes to a space stay within
+that same growth. Sealing items again may go a little past that, up to three times the vault limit
+and the total plus twice the vault limit; sealing them at the same length always passes. While the
+disk is under its floor, an edit may make an item only a few hundred bytes longer, and one account
+may add at most 1 MiB of such growth, signatures and change-log rows until the disk has room again.
+Deleting still works past that.
 The free space is looked at every 30 seconds, on the data folder, on the folder of the stored
 files and on the folder of the SQLite database. With PostgreSQL or MySQL, watch the database's own disk too: the server can't see it.
 
@@ -939,6 +1047,9 @@ Erasing an account deletes everything of it at once: its items and the tombstone
 items (they are not left for the 180-day tombstone purge), files, Sends, devices, tokens and
 sign-in log. The stored files of a large vault, and any the storage refused to delete, go with the
 hourly file job. Backups age out under the backup setting.
+
+An emergency-access invitation that someone wrote to the address before the account was made
+stays, with the erased person's email in it. Its writer can remove it.
 
 A person who deletes their own account may be given a grace period (the retention setting
 "Deleted accounts", 0 to 30 days; 0 erases at once). While it runs the account is refused at

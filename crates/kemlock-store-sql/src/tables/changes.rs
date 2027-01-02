@@ -17,7 +17,10 @@ pub struct Model {
     pub seq: i64,
     pub hlc: i64,
     pub item_id: Uuid,
+    /// The vault whose log this is: (origin, seq) numbers a change within one vault only.
+    #[sea_orm(primary_key, auto_increment = false)]
     pub owner_type: i16,
+    #[sea_orm(primary_key, auto_increment = false)]
     pub owner_id: Uuid,
     pub revision: i64,
     /// Whether the change deleted the item.

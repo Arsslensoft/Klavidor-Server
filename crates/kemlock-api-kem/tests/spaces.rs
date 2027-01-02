@@ -1989,6 +1989,14 @@ async fn looking_up_an_unknown_email_is_404_no_account() {
     let unknown = sam.get(&lookup_uri(space, "nobody@example.org")).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.problem(), "no-account");
+    // It is in the event log, without the address asked about.
+    let events = rig.app.store.events();
+    let looked = events
+        .iter()
+        .find(|e| e.action == "space.member.lookup")
+        .expect("the lookup is recorded");
+    assert_eq!(looked.actor, Some(sam.id));
+    assert_eq!(looked.target, Some(space.to_string()));
     let not_an_email = sam.get(&lookup_uri(space, "nope")).await;
     assert_eq!(not_an_email.status, StatusCode::BAD_REQUEST);
     let missing = sam.get(&format!("/kem/v1/spaces/{space}/lookup")).await;
@@ -2974,4 +2982,40 @@ async fn an_owner_with_no_password_deletes_a_space_after_a_fresh_single_sign_on(
     .expect("recorded");
     let done = sam.call("DELETE", &uri, Some(json!({}))).await;
     assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+}
+
+#[tokio::test]
+async fn no_account_answers_are_capped_a_day_over_both_routes() {
+    let rig = Rig::new();
+    let sam = rig.person("sam@example.org").await;
+    let ana = rig.person("ana@example.org").await;
+    let (space, _collection) = make_space(&sam).await;
+    let members = format!("/kem/v1/spaces/{space}/members");
+    let invite = |email: &str| sam.post(&members, json!({"email": email, "role": "member"}));
+
+    // All but two of the day's 100 are used up.
+    let key = format!("no-account:{}", sam.id);
+    for _ in 0..98 {
+        let counted = rig.app.api.limits.no_account.flat(&key, rig.app.now());
+        assert_eq!(counted, Ok(()));
+    }
+    let looked = sam.get(&lookup_uri(space, "nobody@example.org")).await;
+    assert_eq!(looked.problem(), "no-account");
+    let invited = invite("nobody@example.org").await;
+    assert_eq!(invited.status, StatusCode::NOT_FOUND);
+
+    // Then neither route looks at an address, one with an account included.
+    for reply in [
+        sam.get(&lookup_uri(space, "ana@example.org")).await,
+        invite(&ana.email).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(reply.problem(), "rate-limited");
+    }
+    // Both misses are in the event log.
+    let events = rig.app.store.events();
+    let misses = events
+        .iter()
+        .filter(|e| e.action == "space.member.lookup" && e.target == Some(space.to_string()));
+    assert_eq!(misses.count(), 2);
 }

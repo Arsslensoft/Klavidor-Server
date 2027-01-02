@@ -8,7 +8,8 @@
 
 use super::auth::method_name;
 use super::guard;
-use super::two_step::require_fresh_proof;
+use super::new_device::announce;
+use super::two_step::{require_fresh_proof, signed_in_at};
 use crate::device_proof::{self, DeviceProofDto, DpopText};
 use crate::dto::{DeviceDto, FreshProof, TokenResponse, decode};
 use crate::extract::{Authed, Body, Proof};
@@ -40,14 +41,13 @@ use time::format_description::well_known::Rfc3339;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-/// Requests per address an hour. The account's own limit (10 an hour) is in the use case; this one
-/// stops one address spraying requests at many accounts.
+/// Requests per address an hour: stops one address spraying requests at many accounts.
 const REQUESTS_PER_IP_PER_HOUR: u32 = 30;
 
-/// Requests per address and email an hour, whether or not the email has an account: so one address
-/// can't use up an account's 10 (and the owner's mailbox) alone, and the 429 it gets past this is
-/// the same for every email.
-const REQUESTS_PER_EMAIL_PER_IP_PER_HOUR: u32 = 3;
+/// Requests per address and email an hour, whether or not the email has an account, so the 429 past
+/// it is the same for every email. An address can be shared (an office, a carrier), so this is
+/// well above what one person asks; what an account is mailed is limited apart, in the use case.
+const REQUESTS_PER_EMAIL_PER_IP_PER_HOUR: u32 = 10;
 
 /// The limiter of this router, held in an extension so the shared `Api` state needn't know it.
 #[derive(Debug)]
@@ -310,9 +310,11 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         }
     }
 
-    fn poll_approval(&self) -> PollApproval<S, P> {
+    fn poll_approval(&self) -> PollApproval<S, S, S, P> {
         PollApproval {
             approvals: self.store.clone(),
+            users: self.store.clone(),
+            devices: self.store.clone(),
             env: self.crypto.clone(),
         }
     }
@@ -492,7 +494,10 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
         api.log_attempt(api.attempt("device-approval", None, &verified, proof.ip, signed_in_ids))
             .await;
         Ok(match verified? {
-            SignedIn::Tokens(tokens) => Json(token_response(&tokens, now)).into_response(),
+            SignedIn::Tokens(tokens) => {
+                announce(&api, &tokens, proof.ip).await;
+                Json(token_response(&tokens, now)).into_response()
+            }
             SignedIn::SecondStep(step) => Json(DeviceSecondStepResponse {
                 status: "two_factor_required".to_owned(),
                 challenge: b64url::encode(&step.challenge),
@@ -568,8 +573,9 @@ impl<S: Store + DevicesStore, P: Crypto, K: TokenSigner + Clone + 'static> Api<S
                 .await?;
             require_fresh_proof(&api, &authed, fresh.as_ref()).await?;
         }
-        let approver_auth_time = OffsetDateTime::from_unix_timestamp(authed.auth_time)
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let approver_auth_time =
+            OffsetDateTime::from_unix_timestamp(signed_in_at(&api, &authed).await?)
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
         api.answer_approval()
             .execute(
                 &authed.actor,
@@ -745,7 +751,7 @@ where
     request_body = ApprovalRequestBody,
     responses(
         (status = 201, description = "The request exists (the same answer for an unknown email). Show `phrase` and poll", body = ApprovalRequestResponse),
-        (status = 429, description = "Ten requests an hour per account", body = ProblemDoc, content_type = "application/problem+json"),
+        (status = 429, description = "Ten requests an hour per address for an email, or thirty per address", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]
 #[allow(dead_code)]

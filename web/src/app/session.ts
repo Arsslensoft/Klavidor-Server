@@ -37,6 +37,7 @@
 // price of the single-use refresh token, and the person signs in again.
 import { useSyncExternalStore } from 'react';
 import type { TokenStore, Tokens } from '@/api/client';
+import { clearLockMark } from './lockMarks';
 
 export type SessionStatus = 'signed-out' | 'locked' | 'unlocked';
 
@@ -384,8 +385,14 @@ export function createSession(options: SessionOptions = {}) {
       });
       set(next);
     },
-    unlocked(): void {
-      if (state.status !== 'signed-out') set({ ...state, status: 'unlocked' });
+    /**
+     * `restored` is a reload taking back the keys the tab held: nobody unlocked anything, so a lock
+     * made in another tab still stands.
+     */
+    unlocked({ restored = false }: { restored?: boolean } = {}): void {
+      if (state.status === 'signed-out') return;
+      if (!restored) clearLockMark(state.userId);
+      set({ ...state, status: 'unlocked' });
     },
     /**
      * Keys forgotten, tokens kept: the master password opens the vault again. The sealed copy goes

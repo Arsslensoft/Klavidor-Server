@@ -43,6 +43,8 @@ async fn server_for(name: &str, provider: &FakeProvider) -> (TempDir, kemlock_se
         &["email", "profile"],
     )
     .await;
+    // Each sign-in is a start, the callback page, Continue and the finish, from one address.
+    built.api.limits.sign_in.set_limit(100);
     (dir, built)
 }
 
@@ -183,13 +185,11 @@ async fn a_second_person_gets_their_own_account_and_a_stolen_code_is_useless() {
         .expect("a URL")
         .to_owned();
     let redirect = provider.login(&url).await;
-    let called = plain(
+    let called = continued(
         &built.router,
-        "GET",
         redirect
             .strip_prefix(DOMAIN)
             .expect("the server's callback"),
-        None,
     )
     .await;
     let code = one_time_code(&called);

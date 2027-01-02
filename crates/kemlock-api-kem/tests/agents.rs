@@ -1290,6 +1290,107 @@ async fn a_spent_runner_refresh_token_after_its_grace_or_with_another_key_revoke
     }
 }
 
+#[tokio::test]
+async fn one_runner_renews_only_so_often() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-often@example.org").await;
+    let runner = h.eddsa_client();
+    let rc = RunnerCrypto::generate(0x23);
+    let (_, _, mut refresh) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x23).await;
+    for _ in 0..60 {
+        let renewed = refresh_runner(&runner, &refresh, None).await;
+        assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.json());
+        refresh = renewed.json()["refreshToken"]
+            .as_str()
+            .expect("refresh")
+            .to_owned();
+    }
+    let over = refresh_runner(&runner, &refresh, None).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn runners_do_not_use_up_their_owners_request_budget() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, pc, _set1, _h1, set1_signed) =
+        enable_phone1(&h, &phone, "runner-budget@example.org").await;
+    let runner = h.eddsa_client();
+    let rc = RunnerCrypto::generate(0x24);
+    let (_, access, _) =
+        pair_runner_qr(&h, &phone, &sess, &pc, &set1_signed, &runner, &rc, 0x24).await;
+    h.app.api.limits.runner_account.set_limit(3);
+    let mut answered = Vec::new();
+    for _ in 0..4 {
+        answered.push(
+            runner
+                .get_authed("/kem/v1/agents/runner/inbox", &access)
+                .await
+                .status,
+        );
+    }
+    assert_eq!(answered[3], StatusCode::TOO_MANY_REQUESTS);
+    // The phone still gets through, and can take the runners' access away.
+    let owner = phone
+        .get_authed("/kem/v1/agents/requests", &sess.access_token)
+        .await;
+    assert_eq!(owner.status, StatusCode::OK, "{:?}", owner.json());
+}
+
+#[tokio::test]
+async fn pairing_and_enrolment_wait_while_the_disk_is_low() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let (sess, _pc, _set1, _h1, _set1_signed) =
+        enable_phone1(&h, &phone, "slots-disk@example.org").await;
+    let phone2 = h.client();
+    let email = "slots-disk@example.org";
+    let p2 = sign_in_reply(
+        &phone2,
+        email,
+        json!({"name": "iPad", "kind": "kemlock-ios"}),
+    )
+    .await;
+    assert_eq!(p2.status, StatusCode::OK);
+    let sess2 = common::Session::from_tokens(&p2.json()["tokens"]);
+    let dev2 = Uuid::parse_str(&sess2.device_id).expect("dev2");
+    let pc2 = PhoneCrypto::generate(2, dev2, "iPad", h.app.now());
+    let enroll_keys = EnrollPhoneKeys::derive(&[0x5B; 32]).expect("enroll keys");
+    let (eb, esig, emac) =
+        sign_enroll_candidate(&pc2.entry, &pc2.approver_sk, &enroll_keys.k_enroll).expect("sign");
+    h.app.api.live.set_storage_low(true);
+    let refused = phone2
+        .post_authed(
+            "/kem/v1/agents/approvers/enroll",
+            &sess2.access_token,
+            json!({
+                "enrollId": b64(&enroll_keys.enroll_id),
+                "entry": b64(&eb),
+                "sig": b64(&esig),
+                "mac": b64(&emac),
+            }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::INSUFFICIENT_STORAGE);
+    let pair = phone
+        .post_authed(
+            "/kem/v1/agents/pair",
+            &sess.access_token,
+            json!({
+                "pairingId": b64(&[0x11; 32]),
+                "pollVerifier": b64(&[0x12; 32]),
+                "phoneInitBody": b64(&[1, 2, 3]),
+                "phoneSig": b64(&[4, 5, 6]),
+                "phoneMac": b64(&[0x13; 32]),
+            }),
+        )
+        .await;
+    assert_eq!(pair.status, StatusCode::INSUFFICIENT_STORAGE);
+}
+
 /// A runner's refresh, with the proof of the key of `seed` over its refresh token, or with none.
 async fn refresh_runner(runner: &Client, refresh_token: &str, seed: Option<u8>) -> common::Reply {
     const PATH: &str = "/kem/v1/agents/runner/token/refresh";
@@ -1402,6 +1503,33 @@ async fn a_runner_with_a_second_key_must_prove_it() {
             "{action}"
         );
     }
+}
+
+#[tokio::test]
+async fn one_source_starts_only_a_few_sas_slots_in_a_slots_lifetime() {
+    let h = AgentHarness::new(true);
+    let runner = h.eddsa_client();
+    let mut answered = Vec::new();
+    for n in 0..11 {
+        // Past the minute's limit of starts, well inside the life of the first slot.
+        if n == 10 {
+            h.app.clock.advance(time::Duration::seconds(61));
+        }
+        let reply = runner
+            .send(
+                "POST",
+                "/kem/v1/agents/pair/sas/start",
+                Req {
+                    no_proof: true,
+                    body: Some(json!({})),
+                    ..Req::default()
+                },
+            )
+            .await;
+        answered.push(reply.status);
+    }
+    assert!(answered[..10].iter().all(|s| *s == StatusCode::CREATED));
+    assert_eq!(answered[10], StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -2975,4 +3103,58 @@ async fn sync_multi_kind_exclude_kinds_with_pagination() {
         }
     }
     assert_eq!(collected, vec![id_login1, id_login2]);
+}
+
+#[tokio::test]
+async fn naming_the_phones_device_id_does_not_give_its_approver_role() {
+    let h = AgentHarness::new(true);
+    let phone = h.client();
+    let email = "rebind@example.org";
+    let (session, pc, _, _, _) = enable_phone1(&h, &phone, email).await;
+    let account = Uuid::parse_str(&session.user_id).expect("uuid");
+
+    // Another sign-in to the account names the phone's device id, with its own key.
+    let other = h.client();
+    let reply = sign_in_reply(
+        &other,
+        email,
+        json!({"id": session.device_id, "name": "Test device", "kind": "kemlock-cli"}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let taken = common::Session::from_tokens(&reply.json()["tokens"]);
+    assert_eq!(taken.device_id, session.device_id);
+    let refused = other
+        .get_authed("/kem/v1/agents/requests", &taken.access_token)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.problem(), "not-enrolled-approver");
+    let disable = other
+        .post_authed("/kem/v1/agents/disable", &taken.access_token, json!({}))
+        .await;
+    assert_eq!(disable.status, StatusCode::FORBIDDEN);
+
+    // Only the approver key gives the role to the new session.
+    let stale = pc.device_pop(account.as_bytes(), &phone.key.thumbprint());
+    let bad = other
+        .post_authed(
+            "/kem/v1/agents/approvers/rebind",
+            &taken.access_token,
+            json!({"approverDevicePop": b64(&stale)}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let pop = pc.device_pop(account.as_bytes(), &other.key.thumbprint());
+    let bound = other
+        .post_authed(
+            "/kem/v1/agents/approvers/rebind",
+            &taken.access_token,
+            json!({"approverDevicePop": b64(&pop)}),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::NO_CONTENT);
+    let listed = other
+        .get_authed("/kem/v1/agents/requests", &taken.access_token)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.json());
 }

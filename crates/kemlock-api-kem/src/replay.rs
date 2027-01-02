@@ -48,6 +48,8 @@ struct State {
     len: usize,
     /// How many remembered values each source put in.
     by_source: HashMap<Key, usize>,
+    /// The source each remembered value came with, so one value can be forgotten.
+    holders: HashMap<Key, Key>,
 }
 
 /// Values seen in the last `ttl_secs`, at most `cap` of them.
@@ -66,6 +68,7 @@ impl TimedSet {
                 buckets: VecDeque::new(),
                 len: 0,
                 by_source: HashMap::new(),
+                holders: HashMap::new(),
             }),
         }
     }
@@ -144,9 +147,37 @@ impl TimedSet {
         }
         if let Some((source, _)) = source {
             *state.by_source.entry(source).or_insert(0) += 1;
+            state.holders.insert(key, source);
         }
         state.len += 1;
         Ok(true)
+    }
+
+    /// Forgets `value` if it is remembered, and gives its source the place back. A check that
+    /// took the place before looking at the answer uses this when the answer is wrong.
+    pub fn forget(&self, value: &[u8]) {
+        let key = digest(value);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = state.buckets.iter().position(|b| b.values.contains(&key)) else {
+            return;
+        };
+        state.buckets[at].values.remove(&key);
+        state.len = state.len.saturating_sub(1);
+        if let Some(source) = state.holders.remove(&key) {
+            if let Some(count) = state.by_source.get_mut(&source) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.by_source.remove(&source);
+                }
+            }
+            if let Some(place) = state.buckets[at]
+                .sources
+                .iter()
+                .position(|held| *held == source)
+            {
+                state.buckets[at].sources.swap_remove(place);
+            }
+        }
     }
 
     /// The most values the set holds at once.
@@ -177,12 +208,19 @@ impl TimedSet {
 
 impl State {
     fn expire(&mut self, now: i64) {
-        while let Some(front) = self.buckets.front() {
-            if front.start + BUCKET_SECS + self.ttl_secs > now {
+        while self
+            .buckets
+            .front()
+            .is_some_and(|front| front.start + BUCKET_SECS + self.ttl_secs <= now)
+        {
+            let Some(gone) = self.buckets.pop_front() else {
                 break;
+            };
+            self.len -= gone.values.len();
+            for key in &gone.values {
+                self.holders.remove(key);
             }
-            self.len -= front.values.len();
-            for source in &front.sources {
+            for source in &gone.sources {
                 if let Some(count) = self.by_source.get_mut(source) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -190,7 +228,6 @@ impl State {
                     }
                 }
             }
-            self.buckets.pop_front();
         }
     }
 }
@@ -240,6 +277,16 @@ mod tests {
         // Time makes room again.
         assert_eq!(set.insert(b"extra", NOW + 400), Ok(true));
         assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn a_forgotten_value_from_a_source_frees_that_source_s_place() {
+        let set = TimedSet::new(300, 10);
+        assert_eq!(set.insert_from(b"one", 1, b"a", NOW), Ok(true));
+        assert_eq!(set.insert_from(b"one", 1, b"b", NOW), Err(Full));
+        set.forget(b"a");
+        assert!(!set.contains(b"a", NOW));
+        assert_eq!(set.insert_from(b"one", 1, b"b", NOW), Ok(true));
     }
 
     #[test]

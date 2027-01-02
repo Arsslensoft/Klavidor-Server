@@ -22,9 +22,11 @@ import { type WebsiteRule, readWebsites, writeWebsites } from '@/features/vault/
 import { type AttachmentCopy, attachmentCopies } from './attachmentCopy';
 import {
   GOES_WITH,
+  asksFirst,
   chosenFrom,
   fieldConflicts,
   fillMissing,
+  foreignMark,
   lacks,
   mergeCodes,
   stable,
@@ -34,6 +36,9 @@ import { type LeftOut, leftOutOf } from './leftOut';
 import { type MergeContext, type Relink, itemsNaming, planRelinks, undoFields } from './relink';
 
 export type { MergeContext, Relink } from './relink';
+
+/** The picks that go back to a default of their own when the kept item changes. */
+export type HandPickField = 'passwordFrom' | 'folderFrom' | 'notesFrom';
 
 export interface MergePicks {
   /** The item that stays; the others go to the Trash. */
@@ -51,6 +56,13 @@ export interface MergePicks {
    * kept item holds. A field not named here keeps the kept item's own value.
    */
   valuesFrom: Record<string, string>;
+  /** The password, folder and note the person picked themselves (`pickFrom`), apart from the defaults. */
+  byHand?: Partial<Record<HandPickField, string>>;
+}
+
+/** `picks` with `id` as the person's own pick of `field`. */
+export function pickFrom(picks: MergePicks, field: HandPickField, id: string): MergePicks {
+  return { ...picks, [field]: id, byHand: { ...picks.byHand, [field]: id } };
 }
 
 /**
@@ -101,52 +113,70 @@ export function hasUnionMembers(items: VaultItem[]): boolean {
   );
 }
 
-/** The vault each item is in, once each, in the order the items come (newest first). */
+/**
+ * Where an item is, as far as who reads it goes: its vault, or one collection of a space. Each
+ * collection has its own key and grants, so two collections of one space are two places.
+ */
+export function placeOf(item: Pick<VaultItem, 'owner' | 'collectionId'>): string {
+  const vault = vaultIdOf(item.owner);
+  return spaceOf(item.owner) !== null && item.collectionId ? `${vault}/${item.collectionId}` : vault;
+}
+
+/** The place each item is in (`placeOf`), once each, in the order the items come (newest first). */
 export function vaultsOf(items: VaultItem[]): string[] {
-  return [...new Set(items.map((item) => vaultIdOf(item.owner)))];
+  return [...new Set(items.map(placeOf))];
 }
 
 /**
- * `picks` with the kept item moved to `vault`: the item of that vault whose name is picked, else
+ * `picks` with the kept item moved to the place `vault` (`placeOf`): the item of that vault whose name is picked, else
  * the newest one there. The name, and every other pick, stay as they are. `picks` come back as they
  * were when no item is in `vault`.
  */
 export function keepInVault(items: VaultItem[], picks: MergePicks, vault: string): MergePicks {
-  const there = items.filter((item) => vaultIdOf(item.owner) === vault);
+  const there = items.filter((item) => placeOf(item) === vault);
   const keep = there.find((item) => item.id === picks.nameFrom) ?? there[0];
   return keep ? keeping(items, picks, keep.id) : picks;
 }
 
 /**
  * Whether the kept item takes what `other` holds without the person picking it: an item of a space
- * takes only from items of its own space, which its members read already.
+ * takes only from items of its own collection, which the same people read already.
  */
 export function joins(kept: VaultItem, other: VaultItem): boolean {
-  return spaceOf(kept.owner) === null || other.owner === kept.owner;
+  return spaceOf(kept.owner) === null || placeOf(other) === placeOf(kept);
 }
 
 const hasFolder = (item: VaultItem): boolean => !lacks(item.data?.['folder']);
 const hasNote = (item: VaultItem): boolean => itemNote(item.kind, item.data) !== '';
+const hasPassword = (item: VaultItem): boolean => str(item.data, 'password') !== '';
 
 /**
- * `picks` with `keepId` as the item that stays. A folder or note pick from an item the new one does
- * not take from goes back to the default.
+ * `picks` with `keepId` as the item that stays. The password, folder and note are the defaults for
+ * that item, except what the person picked by hand from a copy that has it and that the item takes
+ * from. A default is never carried to another kept item: a blank or another's value would replace
+ * what the new one holds.
  */
 export function keeping(items: VaultItem[], picks: MergePicks, keepId: string): MergePicks {
   const kept = items.find((item) => item.id === keepId);
   if (!kept) return picks;
-  const from = (id: string, has: (item: VaultItem) => boolean): string => {
-    const source = items.find((item) => item.id === id);
-    if (source && joins(kept, source)) return id;
+  const from = (field: HandPickField, has: (item: VaultItem) => boolean): string => {
+    const source = items.find((item) => item.id === picks.byHand?.[field]);
+    if (source && joins(kept, source) && has(source)) return source.id;
     return items.find((item) => joins(kept, item) && has(item))?.id ?? keepId;
   };
-  return { ...picks, keepId, folderFrom: from(picks.folderFrom, hasFolder), notesFrom: from(picks.notesFrom, hasNote) };
+  return {
+    ...picks,
+    keepId,
+    passwordFrom: from('passwordFrom', hasPassword),
+    folderFrom: from('folderFrom', hasFolder),
+    notesFrom: from('notesFrom', hasNote),
+  };
 }
 
 /**
  * The first pick of every field: the most recently changed item (the group is sorted that way), or
  * for a password, folder or note the first that has one, so the default never drops what only a
- * later copy held. A folder or note does not default to one the kept item does not take from.
+ * later copy held. None of them defaults to one the kept item does not take from.
  */
 export function defaultPicks(items: VaultItem[]): MergePicks {
   const first = items[0];
@@ -167,6 +197,25 @@ export function defaultPicks(items: VaultItem[]): MergePicks {
   return keeping(items, picks, id);
 }
 
+/**
+ * Whether the picked password is one the kept item does not take unasked: people who can't read it
+ * now will once it is written there, which the preview says beside the pick.
+ */
+export function passwordShared(items: VaultItem[], picks: MergePicks): boolean {
+  const kept = items.find((item) => item.id === picks.keepId);
+  const source = items.find((item) => item.id === picks.passwordFrom);
+  if (!kept || !source || joins(kept, source) || !hasPassword(source)) return false;
+  const password = str(source.data, 'password');
+  return !items.some((item) => joins(kept, item) && str(item.data, 'password') === password);
+}
+
+/**
+ * The items whose value of the conflicting field `key` the kept item takes without a pick, by id.
+ */
+export function giversOf(key: string, kept: VaultItem, items: readonly VaultItem[]): Set<string> {
+  return new Set(items.filter((item) => joins(kept, item) && !asksFirst(key, kept, item)).map((item) => item.id));
+}
+
 export interface MergePlan {
   kept: VaultItem;
   trashed: VaultItem[];
@@ -180,7 +229,7 @@ export interface MergePlan {
   copies: AttachmentCopy[];
   /** The other items the merge rewrites: the ones that pointed at an item that goes. */
   relinks: Relink[];
-  /** What stays only on the copies in the Trash, so a space's members don't come to read it. */
+  /** What stays only on the copies in the Trash, so nobody who sees the kept item comes to read it. */
   leftOut: LeftOut;
 }
 
@@ -253,21 +302,23 @@ export function planMerge(items: VaultItem[], picks: MergePicks, now: Date, ctx?
   if (!kept || items.length < 2) return null;
   const trashed = items.filter((item) => item.id !== kept.id);
   const fields: ItemData = {};
-  // What is taken unasked comes from `from` only: a space's item takes nothing from elsewhere.
+  // What is taken unasked comes from `from` only: a space's item takes nothing from elsewhere,
+  // another of its collections included.
   const from = items.filter((item) => joins(kept, item));
   const joined = from.filter((item) => item.id !== kept.id);
   const elsewhere = trashed.filter((item) => !joins(kept, item));
-  const givers = new Set(from.map((item) => item.id));
 
   // What the kept item lacks, from the newest copy that has it; then what the person picked for the
   // fields the copies disagree on.
   Object.assign(fields, fillMissing(kept, joined));
   for (const conflict of fieldConflicts(items)) {
-    const donor = pick(items, chosenFrom(conflict, picks.valuesFrom, kept.id, givers));
+    const donor = pick(items, chosenFrom(conflict, picks.valuesFrom, kept.id, giversOf(conflict.key, kept, items)));
     const value = donor?.data?.[conflict.key];
     if (!donor || donor.id === kept.id || lacks(value)) continue;
     fields[conflict.key] = value;
-    for (const also of GOES_WITH[kept.kind]?.[conflict.key] ?? []) fields[also] = donor.data?.[also];
+    for (const also of GOES_WITH[kept.kind]?.[conflict.key] ?? []) {
+      fields[also] = foreignMark(also, kept, donor) ? undefined : donor.data?.[also];
+    }
   }
 
   const name = nameOf(pick(items, picks.nameFrom), kept);

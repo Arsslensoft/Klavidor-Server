@@ -490,8 +490,8 @@ export function createDispatcher(deps: DispatcherDeps): Dispatcher {
         check.signature,
       );
     },
-    async openEmergencyKey(sealed) {
-      return (await current()).openEmergencyKey(sealed) as EmergencyKeyHandle;
+    async openEmergencyKey(sealed, grantorBundle) {
+      return (await current()).openEmergencyKey(sealed, grantorBundle) as EmergencyKeyHandle;
     },
     async openEmergencyItem(handle, input) {
       const { id, owner, kind, revision, ciphertext, itemKey, keyVersion } = input;

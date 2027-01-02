@@ -34,6 +34,7 @@ pub use unifiedpush::{UnifiedPushSender, is_public_ip};
 use kemlock_app::ports::{SecretSeal, StoreError, Zeroizing};
 use kemlock_app::push::{PURPOSE_PUSH_INSTALLATION_KEY, PushInstallation, PushKind, PushRepo};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -127,6 +128,29 @@ pub(crate) fn failure_text(error: reqwest::Error) -> String {
 
 /// The most tokens one send carries; more go in further sends.
 pub const MAX_TOKENS_PER_SEND: usize = 500;
+
+/// The most bytes read of an answer from the relay or Apple. A send of [`MAX_TOKENS_PER_SEND`]
+/// tokens of the longest kind, all refused, is about half of it.
+const MAX_ANSWER_BYTES: usize = 512 * 1024;
+
+/// The body of `response`, or `None` when it is longer than [`MAX_ANSWER_BYTES`]. The other side
+/// chooses what it sends, so the body is never taken whole before it is measured.
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let too_long = |length: u64| length > MAX_ANSWER_BYTES as u64;
+    if response.content_length().is_some_and(too_long) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_ANSWER_BYTES {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
@@ -327,6 +351,18 @@ impl RelayClient {
         }
     }
 
+    /// The relay's JSON answer, read no further than [`MAX_ANSWER_BYTES`].
+    async fn answer<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+    ) -> Result<T, RelayError> {
+        let body = read_bounded(response)
+            .await
+            .map_err(Self::transport_error)?
+            .ok_or_else(|| RelayError::Transport("the answer is too long".to_owned()))?;
+        serde_json::from_slice(&body)
+            .map_err(|_| RelayError::Transport("the answer can't be read".to_owned()))
+    }
+
     /// The relay's address now, or none when no relay is set.
     pub fn address(&self) -> Option<String> {
         Some(self.base()).filter(|base| !base.is_empty())
@@ -385,7 +421,7 @@ impl RelayClient {
         if !response.status().is_success() {
             return Err(Self::failure(&response));
         }
-        let registered: Registered = response.json().await.map_err(Self::transport_error)?;
+        let registered: Registered = Self::answer(response).await?;
         Ok(Installation {
             id: registered.installation_id,
             key: Zeroizing::new(registered.installation_key),
@@ -449,7 +485,13 @@ impl RelayClient {
             return Ok(outcome);
         }
         let http = self.client()?;
-        for chunk in targets.chunks(MAX_TOKENS_PER_SEND) {
+        // Each phone once, however many devices registered its token.
+        let mut seen = HashSet::new();
+        let distinct: Vec<&PushTarget> = targets
+            .iter()
+            .filter(|t| seen.insert((t.kind.as_str(), t.token.as_str())))
+            .collect();
+        for chunk in distinct.chunks(MAX_TOKENS_PER_SEND) {
             let body = SendBody {
                 kind,
                 collapse_id,
@@ -473,7 +515,7 @@ impl RelayClient {
                     .await
                     .map_err(Self::transport_error)?;
                 if response.status().is_success() {
-                    break response.json().await.map_err(Self::transport_error)?;
+                    break Self::answer(response).await?;
                 }
                 let err = Self::failure(&response);
                 let transient =

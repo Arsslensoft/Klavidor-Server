@@ -53,6 +53,8 @@ type R<T> = std::result::Result<T, StoreError>;
 pub const VERSION: u64 = 1;
 /// The `sig1` context of an attestation.
 pub const CONTEXT: &str = "federation-key-attestation";
+/// The most keys learned for one vault: its set and its former homes.
+const MAX_LEARNED_PER_VAULT: usize = MAX_REPLICAS + MAX_HOME_HISTORY;
 
 /// The identity key of a server this server isn't paired with, as a peer vouched for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +86,16 @@ pub trait OriginKeys: Send + Sync {
         &self,
         _server: ServerId,
         _key: &[u8],
+    ) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Tells the admin that `via` vouched for a key other than the one pinned for `server`.
+    /// The pinned key stays. A store that keeps no event log keeps this default.
+    fn note_pinned_key_differs(
+        &self,
+        _server: ServerId,
+        _via: ServerId,
     ) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
@@ -254,6 +266,9 @@ impl<S: FedStore> Replica<S> {
         let me = self.server_id();
         let now = unix_now();
         let learned = self.store.learned_keys().await?;
+        // How many keys this vault already has: a vault has at most its set and its former homes
+        // to learn of, however many a peer names.
+        let mut kept = learned.iter().filter(|l| l.vault == vault).count();
         let mut new = 0;
         // Servers the home vouches for that have left the set.
         let mut former = Vec::new();
@@ -277,7 +292,13 @@ impl<S: FedStore> Replica<S> {
                 if peer != settings.home {
                     continue;
                 }
-                if !settings.home_history.iter().any(|(_, s)| *s == a.server) {
+                if !settings.home_history.iter().any(|(_, s)| *s == a.server)
+                    && !former.contains(&a.server)
+                {
+                    // A former server's key is of use only with a place among the former.
+                    if settings.home_history.len() + former.len() >= MAX_HOME_HISTORY {
+                        continue;
+                    }
                     former.push(a.server);
                 }
             }
@@ -289,6 +310,7 @@ impl<S: FedStore> Replica<S> {
                         via = %peer,
                         "a peer vouched for a key other than the one pinned at pairing: ignored"
                     );
+                    self.store.note_pinned_key_differs(a.server, peer).await?;
                 }
                 continue;
             }
@@ -311,6 +333,10 @@ impl<S: FedStore> Replica<S> {
                 }
                 continue;
             }
+            if kept >= MAX_LEARNED_PER_VAULT {
+                tracing::warn!(via = %peer, "a vault has as many learned keys as it may");
+                break;
+            }
             self.store
                 .put_learned_key(&LearnedKey {
                     vault,
@@ -320,6 +346,7 @@ impl<S: FedStore> Replica<S> {
                     learned_at: now,
                 })
                 .await?;
+            kept += 1;
             new += 1;
         }
         // Written over what is there, again when something else wrote between: these former
@@ -633,6 +660,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_home_that_vouches_for_another_key_than_the_pinned_one_is_told_to_the_admin() {
+        let t = chain().await;
+        // C is paired with A as well, so A's key is pinned.
+        t.c.pin_peer(&t.a.identity().descriptor, NOW)
+            .await
+            .expect("pin");
+        let pinned =
+            t.c.store
+                .get_peer(t.a.server_id())
+                .await
+                .expect("peer")
+                .expect("paired");
+        let mut from_b = Direct {
+            remote: &t.b,
+            caller: t.c.server_id(),
+        };
+        t.c.learn_origin_keys(&mut from_b, t.b.server_id(), t.vault)
+            .await
+            .expect("learned");
+        assert!(t.c.store.admin_notes().is_empty());
+
+        // The home later vouches for another key of A. The pinned key stays, and the admin is told.
+        let other_key = identity(9, NOW, &Suite::IMPLEMENTED)
+            .public
+            .as_bytes()
+            .to_vec();
+        let again = Attestation {
+            vault: t.vault,
+            server: t.a.server_id(),
+            key: other_key,
+            attester: t.b.server_id(),
+            issued_at: NOW,
+        };
+        let mut canned = Canned(Some(Response::OriginKeys {
+            vault: t.vault,
+            records: vec![again.sign(&t.b.identity().signing).expect("sign").encode()],
+        }));
+        assert_eq!(
+            t.c.learn_origin_keys(&mut canned, t.b.server_id(), t.vault)
+                .await,
+            Ok(0)
+        );
+        let notes = t.c.store.admin_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|(action, _)| action == "federation.pinned_key_differs"),
+            "{notes:?}"
+        );
+        let held =
+            t.c.store
+                .get_peer(t.a.server_id())
+                .await
+                .expect("peer")
+                .expect("paired");
+        assert_eq!(held.identity_key, pinned.identity_key);
+    }
+
+    #[tokio::test]
     async fn a_forged_change_in_the_name_of_a_learned_origin_is_still_refused() {
         let t = chain().await;
         let mut from_b = Direct {
@@ -810,5 +896,40 @@ mod tests {
             Ok(0)
         );
         assert_eq!(t.c.store.learned_keys().await.expect("keys"), learned);
+    }
+
+    #[tokio::test]
+    async fn a_home_vouches_for_no_more_former_servers_than_a_vault_remembers() {
+        let t = chain().await;
+        let key = identity(9, NOW, &Suite::IMPLEMENTED)
+            .public
+            .as_bytes()
+            .to_vec();
+        for _ in 0..=MAX_HOME_HISTORY / MAX_REPLICAS {
+            let records = (0..MAX_REPLICAS)
+                .map(|_| {
+                    let attestation = Attestation {
+                        vault: t.vault,
+                        server: ServerId::random(),
+                        key: key.clone(),
+                        attester: t.b.server_id(),
+                        issued_at: NOW,
+                    };
+                    attestation
+                        .sign(&t.b.identity().signing)
+                        .expect("sign")
+                        .encode()
+                })
+                .collect();
+            let mut canned = Canned(Some(Response::OriginKeys {
+                vault: t.vault,
+                records,
+            }));
+            t.c.learn_origin_keys(&mut canned, t.b.server_id(), t.vault)
+                .await
+                .expect("learn");
+        }
+        let learned = t.c.store.learned_keys().await.expect("keys");
+        assert_eq!(learned.len(), MAX_HOME_HISTORY);
     }
 }

@@ -238,6 +238,9 @@ async fn two_servers_on_loopback_pair_over_http_and_replicate_an_item_over_a_web
                 other.id,
                 Confirmation {
                     fingerprint_matches: true,
+                    identity_key: other.built.replica.identity().public.as_bytes().to_vec(),
+                    own_server: false,
+                    same_server: false,
                     acknowledgement: Some(ack()),
                 },
                 now,

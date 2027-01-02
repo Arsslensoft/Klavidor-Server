@@ -29,7 +29,7 @@ use crate::net::Http;
 use crate::notes::{Ended, Kept};
 use crate::pairing::Fingerprint;
 use crate::ports::{HomeStatus, LogSwitches, Peer, PeerState, StoredHomeRecord};
-use crate::replicate::{FedStore, Replica};
+use crate::replicate::{FedStore, Replica, SeenPromotion};
 use crate::session::unix_now;
 use crate::suite::Suite;
 use kemlock_app::federation_view::BoxFut;
@@ -1184,12 +1184,28 @@ impl<S: FedStore + Leases, C: Connector> Federation<S, C> {
         new_home: Option<ServerId>,
     ) -> Result<VaultFederation> {
         let next = self.replica.accept_promotion_of(vault, new_home).await?;
-        for server in next.order() {
+        self.mark_replicas_dirty(&next);
+        Ok(next)
+    }
+
+    /// [`accept_promotion_of`](Self::accept_promotion_of) for the record the admin read, and
+    /// refused when what waits is another.
+    pub async fn accept_promotion_as_seen(
+        &self,
+        vault: Owner,
+        seen: Option<SeenPromotion>,
+    ) -> Result<VaultFederation> {
+        let next = self.replica.accept_promotion_as_seen(vault, seen).await?;
+        self.mark_replicas_dirty(&next);
+        Ok(next)
+    }
+
+    fn mark_replicas_dirty(&self, vault: &VaultFederation) {
+        for server in vault.order() {
             if server != self.me() {
                 self.runner.mark_dirty(server);
             }
         }
-        Ok(next)
     }
 
     /// Drops the promotion held for `vault` ([`VaultFederation::held_demotion`]) without applying
@@ -1464,7 +1480,7 @@ impl<S: FedStore + Leases, C: Connector> Federation<S, C> {
                     let offered = signed.descriptor.identity_key.as_bytes().to_vec();
                     self.note_mismatch(&peer, &offered, None, now).await?;
                     kem_first_seen = None;
-                } else if signed.verify(now, Some(&pinned)).is_ok() {
+                } else if signed.verify(now, Some(&pinned)).is_ok() && signed.names(id).is_ok() {
                     let key_id = kem_key_id(&signed.descriptor.kem_key);
                     let first_seen = if kept_key_id.as_deref() == Some(key_id.as_slice()) {
                         kem_first_seen.unwrap_or(now)

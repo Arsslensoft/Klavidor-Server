@@ -13,7 +13,7 @@ use crate::ports::{Clock, EventLog};
 
 use kemlock_domain::spaces::{
     Collection, CollectionGrant, CollectionId, CollectionPermission, FIRST_KEY_VERSION, Grantee,
-    KeyDelta, MemberState, SpaceError, SpaceState, check_sealed_name,
+    KeyDelta, MAX_COLLECTIONS, MAX_GRANTS, MemberState, SpaceError, SpaceState, check_sealed_name,
 };
 use kemlock_domain::{SpaceId, UserId};
 use std::collections::BTreeSet;
@@ -70,9 +70,12 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> CreateCollection<R,
         input: CreateCollectionInput,
     ) -> Result<Collection, SpacesError> {
         check_sealed_name(&input.name)?;
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_create_collection(actor.user)?;
         state.ensure_keys_open()?;
+        if state.collections.len() >= MAX_COLLECTIONS {
+            return Err(SpaceError::Invalid("a space holds at most 1,000 collections").into());
+        }
         // Collection ids are unique across spaces: another space's id is taken too.
         if state.collection(input.id).is_some()
             || self.spaces.collection_space(input.id).await?.is_some()
@@ -117,6 +120,9 @@ impl<R: SpaceRepo, V: EventLog, C: Clock, K: KeyBoxVerifier> CreateCollection<R,
             });
         }
 
+        if state.grants.len() + grants.len() > MAX_GRANTS {
+            return Err(SpaceError::Invalid("a space holds at most 100,000 grants").into());
+        }
         let mut after = state.clone();
         after.collections.push(collection.clone());
         after.grants.extend(grants.iter().copied());
@@ -176,7 +182,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> EditCollection<R, V, C> {
         collection: CollectionId,
         input: EditCollectionInput,
     ) -> Result<Collection, SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         let mut edited = state
             .authorize_manage_collection(actor.user, collection)?
             .clone();
@@ -225,7 +231,7 @@ impl<R: SpaceRepo, V: EventLog, C: Clock> DeleteCollection<R, V, C> {
         space: SpaceId,
         collection: CollectionId,
     ) -> Result<(), SpacesError> {
-        let state = load_open(&self.spaces, space).await?;
+        let state = load_open(&self.spaces, space, actor.user).await?;
         state.authorize_manage_collection(actor.user, collection)?;
         if state
             .collections

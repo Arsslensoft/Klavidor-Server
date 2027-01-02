@@ -238,9 +238,15 @@ export function changeSettings(settings: ReportSettings, change: SettingsChange,
   };
 }
 
-/** The account's own settings item among the items of the kind: the one with its id, not the first of its kind. */
-export function settingsItemOf(items: readonly VaultItem[], id: string | undefined): VaultItem | undefined {
-  return id === undefined ? undefined : items.find((candidate) => candidate.kind === SETTINGS_KIND && candidate.id === id);
+/**
+ * The account's own settings item among the items of the kind: the one with its id, not the first of
+ * its kind, and in the account's own vault. An item of a space is its members' to write, whatever its
+ * id.
+ */
+export function settingsItemOf(items: readonly VaultItem[], id: string | undefined, account: string): VaultItem | undefined {
+  if (id === undefined) return undefined;
+  const owner = `user:${account}`;
+  return items.find((candidate) => candidate.kind === SETTINGS_KIND && candidate.id === id && candidate.owner === owner);
 }
 
 /**

@@ -16,6 +16,15 @@ use kemlock_domain::{Device, DeviceId, DeviceKind, User, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// When the person signed in at the SSO provider, as its `auth_time` says and never later than
+/// `now`. A provider that doesn't say gets the Unix epoch: the sign-in works, and no proof of the
+/// owner takes it as fresh.
+pub(crate) fn provider_sign_in(auth_time: Option<i64>, now: OffsetDateTime) -> OffsetDateTime {
+    auth_time
+        .and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok())
+        .map_or(OffsetDateTime::UNIX_EPOCH, |at| at.min(now))
+}
+
 /// What a client says about the device it signs in from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -117,7 +126,9 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
 
     /// Registers a new device or updates a known one. A device id that belongs to another
     /// account is not used: that row is left alone and this account gets a device with a new id,
-    /// which the tokens name. A changed DPoP key ends the device's old refresh tokens.
+    /// which the tokens name. A changed DPoP key ends the device's old refresh tokens, and the
+    /// device counts as first seen now, as a new one does: an id alone is no proof of the device.
+    /// So does one with no key on record to compare with.
     pub async fn register_device(
         &self,
         user: UserId,
@@ -140,10 +151,18 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
                 if d.dpop_jkt.as_deref().is_some_and(|old| old != jkt) {
                     self.tokens.revoke_device(id).await?;
                 }
+                // A device signed out holds no key, but the one it registered with is known.
+                let last = match &d.dpop_jkt {
+                    Some(held) => Some(held.clone()),
+                    None => self.devices.registered_key(id).await?,
+                };
+                let another_key = last.is_none_or(|old| old != jkt);
+                let created_at = if another_key { now } else { d.created_at };
                 Device {
                     name: Device::clean_name(&info.name),
                     kind: info.kind,
                     dpop_jkt: Some(jkt.to_owned()),
+                    created_at,
                     last_seen_at: now,
                     // This sign-in's alone: an older app on the same device supports less.
                     client_features: info.client_features.clone(),
@@ -215,6 +234,16 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
         Ok(())
     }
 
+    /// Takes back the key a sign-in put on the account just before it was refused: a registered
+    /// key signs in by itself, on this server's replicas too. A failed write is logged.
+    pub(crate) async fn unregister_key(&self, device: &Device) {
+        if let Some(jkt) = device.dpop_jkt.as_deref()
+            && let Err(error) = self.devices.clear_key(device.id, jkt).await
+        {
+            tracing::warn!(device = %device.id, %error, "couldn't clear a refused sign-in's key");
+        }
+    }
+
     /// Records that an SSO sign-in (named by the sealed challenge a second step finishes) started
     /// `device`, so a back-channel logout for that identity or `sid` ends it. Nothing for a sign-in
     /// that did not begin with SSO. A failed write fails the sign-in: a session no logout could end
@@ -229,16 +258,21 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
             return Ok(());
         };
         let now = self.env.now();
-        self.devices
+        if let Err(error) = self
+            .devices
             .record_sso_session(&crate::sso::SsoSession {
                 device: device.id,
                 user,
                 issuer: origin.issuer.clone(),
                 subject: origin.subject.clone(),
                 session_id: origin.session_id.clone(),
-                started_at: now,
+                started_at: provider_sign_in(origin.auth_time, now),
             })
-            .await?;
+            .await
+        {
+            self.unregister_key(device).await;
+            return Err(error.into());
+        }
         if let Some(email) = &origin.email {
             match self
                 .devices
@@ -259,8 +293,8 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
 
     /// Issues an access token and a new refresh token for `device`. `continuing` carries a
     /// rotation on, keeping the time of its sign-in; `None` starts a new family for an interactive
-    /// sign-in (password, passkey, SSO) at `now`. Non-interactive ways in (device approval,
-    /// device-key sign-in) must use [`Sessions::issue_at`] so they never mint a fresh `auth_time`.
+    /// sign-in (password, passkey) at `now`. SSO, device approval and device-key sign-in must use
+    /// [`Sessions::issue_at`] so they never mint a fresher `auth_time` than the sign-in they rest on.
     pub async fn issue(
         &self,
         user: &User,

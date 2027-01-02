@@ -7,6 +7,7 @@ use kemlock_domain::{
     Dismissal, DismissalId, DuplicateGroup, ItemId, MatchingSettings, Owner, Revision, TagSet,
     UserId,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use time::OffsetDateTime;
 
@@ -50,14 +51,31 @@ pub trait TagStore: Send + Sync {
         tags: &TagSet,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
-    /// The other live items of `owner` whose tags at their current revision and `version` share a
-    /// tag with `item`'s, sorted.
+    /// For each of `written`, the other live items of `owner` whose tags at their current revision
+    /// and `version` share a tag with its own, as [`kemlock_domain::dedup::matches_of`] gives them.
+    /// Reads the tags of the written items and the rows sharing one of them, not every tag.
+    fn matches_many(
+        &self,
+        owner: Owner,
+        version: u32,
+        written: &[ItemId],
+    ) -> impl Future<Output = Result<HashMap<ItemId, Vec<ItemId>>, StoreError>> + Send;
+
+    /// [`matches_many`](Self::matches_many) for one item.
     fn matches(
         &self,
         owner: Owner,
         version: u32,
         item: ItemId,
-    ) -> impl Future<Output = Result<Vec<ItemId>, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Vec<ItemId>, StoreError>> + Send {
+        async move {
+            let mut found = self.matches_many(owner, version, &[item]).await?;
+            Ok(found.remove(&item).unwrap_or_default())
+        }
+    }
+
+    /// How many tags the owner has stored.
+    fn tag_count(&self, owner: Owner) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// The owner's groups under `version`: items sharing a tag, each at its current revision,
     /// tombstones skipped (see [`kemlock_domain::dedup::group_pairs`]).

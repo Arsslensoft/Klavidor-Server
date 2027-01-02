@@ -12,26 +12,37 @@ use crate::convert::{from_i64, to_i64, unix_millis, utc};
 use crate::error::StoreResult;
 use crate::owner_lock::{check_key_version, lock_account};
 use crate::store::SqlStore;
+use crate::tables::federation::{change_contents, change_meta, item_siblings};
 use crate::tables::space_chain::held;
 use crate::tables::space_tables::{collections, item_collections, spaces};
 use crate::tables::{
-    changes, erased_owners, items, server_meta, signed_writes, sync_horizon, users,
+    changes, erased_owners, items, rotation_staged_items, server_meta, signed_writes, sync_horizon,
+    users,
 };
 use kemlock_app::ports::{ChangePage, EachPage, HeldPage, ItemStore, MAX_PAGE_BYTES, StoreError};
-use kemlock_app::quota::StorageUse;
+use kemlock_app::quota::{ItemSize, LOG_KEPT, StorageUse};
+use kemlock_app::rotation::STAGING_TTL;
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
-    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, VersionVector,
+    ChangeId, Hlc, Item, ItemDraft, ItemFormat, ItemId, Owner, Revision, ServerId, UserId,
+    VersionVector,
 };
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// The most old entries one write removes; a longer backlog goes over several writes.
+const PRUNE_AT_ONCE: u64 = 100;
+
+/// The most items whose leftover log the daily purge cuts in one run.
+const PRUNE_BACKLOG: u64 = 20;
 
 /// The most drafts one batch may hold.
 const MAX_BATCH: usize = 500;
@@ -40,9 +51,61 @@ const MAX_BATCH: usize = 500;
 /// expression nested more than 1,000 deep and an OR chain nests once per branch.
 const GROUPS_PER_QUERY: usize = 100;
 
+/// `ids` as the database takes them, each once.
+fn distinct(ids: &[ItemId]) -> Vec<Uuid> {
+    ids.iter()
+        .map(|id| id.0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A row of `items` without its sealed columns.
+#[derive(FromQueryResult)]
+struct Header {
+    id: Uuid,
+    owner_type: i16,
+    owner_id: Uuid,
+    kind: String,
+    format: String,
+    revision: i64,
+    key_version: i64,
+    deleted_at: Option<OffsetDateTime>,
+    updated_at: OffsetDateTime,
+    origin: Uuid,
+    seq: i64,
+    hlc: i64,
+}
+
+impl Header {
+    fn into_row(self) -> items::Model {
+        items::Model {
+            id: self.id,
+            owner_type: self.owner_type,
+            owner_id: self.owner_id,
+            kind: self.kind,
+            format: self.format,
+            revision: self.revision,
+            key_version: self.key_version,
+            ciphertext: None,
+            item_key: None,
+            deleted_at: self.deleted_at,
+            updated_at: self.updated_at,
+            origin: self.origin,
+            seq: self.seq,
+            hlc: self.hlc,
+            write_sig: None,
+        }
+    }
+}
+
 impl ItemStore for SqlStore {
     async fn storage_of(&self, owner: Owner) -> Result<Option<StorageUse>, StoreError> {
         self.count_storage(owner).await
+    }
+
+    async fn charged_account(&self, owner: Owner) -> Result<Option<UserId>, StoreError> {
+        Ok(self.account_charged(owner).await?.map(UserId))
     }
 
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {
@@ -69,6 +132,52 @@ impl ItemStore for SqlStore {
                 .store()?;
             for row in rows {
                 found.push(row.into_domain()?);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn headers_of(&self, ids: &[ItemId]) -> Result<Vec<Item>, StoreError> {
+        headers_in(self.reader(), ids).await
+    }
+
+    async fn sizes_of(&self, ids: &[ItemId]) -> Result<Vec<ItemSize>, StoreError> {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        let integer = match self.reader().get_database_backend() {
+            DbBackend::MySql => "SIGNED",
+            _ => "BIGINT",
+        };
+        let length = |expression: &str| Expr::cust(format!("CAST({expression} AS {integer})"));
+        let mut found = Vec::new();
+        for chunk in distinct(ids).chunks(500) {
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(Uuid, i16, Uuid, i64, i64, i64, Option<OffsetDateTime>)> =
+                items::Entity::find()
+                    .select_only()
+                    .column(items::Column::Id)
+                    .column(items::Column::OwnerType)
+                    .column(items::Column::OwnerId)
+                    .column_as(
+                        length("COALESCE(LENGTH(ciphertext), 0) + COALESCE(LENGTH(item_key), 0)"),
+                        "sealed",
+                    )
+                    .column_as(length("COALESCE(LENGTH(write_sig), 0)"), "signature")
+                    .column(items::Column::Revision)
+                    .column(items::Column::DeletedAt)
+                    .filter(items::Column::Id.is_in(chunk.to_vec()))
+                    .into_tuple()
+                    .all(self.reader())
+                    .await
+                    .store()?;
+            for (id, owner_type, owner_id, sealed, signature, revision, deleted_at) in rows {
+                found.push(ItemSize {
+                    id: ItemId(id),
+                    owner: items::owner_from(owner_type, owner_id)?,
+                    sealed: from_i64(sealed, "sealed length")?,
+                    signature: from_i64(signature, "signature length")?,
+                    tombstone: deleted_at.is_some(),
+                    revision: from_i64(revision, "revision")?,
+                });
             }
         }
         Ok(found)
@@ -127,16 +236,19 @@ impl ItemStore for SqlStore {
         let query = query
             .order_by_asc(items::Column::Origin)
             .order_by_asc(items::Column::Seq);
-        let limit = self.rows_within_budget(query.clone(), limit).await?;
+        let (limit, last, mut more) = self.rows_within_budget(query.clone(), limit).await?;
         let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-        // One row more than the page, to know whether another page follows.
-        let mut rows = query
-            .limit(u64::from(limit) + 1)
-            .all(self.reader())
-            .await
-            .store()?;
-        let more = rows.len() > page_len;
-        rows.truncate(page_len);
+        // Only the rows the first query measured: a write in between moves a row to the end.
+        let mut held = query.limit(u64::from(limit));
+        if let Some((origin, seq)) = last {
+            held = held.filter(through(origin, seq));
+        }
+        let rows = if limit == 0 {
+            Vec::new()
+        } else {
+            held.all(self.reader()).await.store()?
+        };
+        more |= rows.len() < page_len;
 
         let mut next = since.clone();
         let mut page = Vec::with_capacity(rows.len());
@@ -191,46 +303,41 @@ impl ItemStore for SqlStore {
     /// Owners that hold the same vector (every owner that is new to the device holds the empty
     /// one) share one branch of the condition, so a first sync is a single branch whatever the
     /// number of spaces. The branches are `OR`ed, in chunks of [`GROUPS_PER_QUERY`] because
-    /// SQLite limits how deep one expression may nest. Ordering, the extra row that says whether
-    /// more follow and the prefix argument are those of `changes_since`; the page is the first
-    /// `limit` of every chunk's rows, see [`EachPage::merge`].
+    /// SQLite limits how deep one expression may nest. Ordering, saying whether more follow and the
+    /// prefix argument are those of `changes_since`; the page is the first of all chunks' rows,
+    /// see `page_of_each`.
     async fn changes_since_each(
         &self,
         owners: &[(Owner, VersionVector)],
         limit: u32,
     ) -> Result<EachPage, StoreError> {
         let limit = limit.max(1);
-        let mut parts = Vec::new();
-        for chunk in group_by_cursor(owners).chunks(GROUPS_PER_QUERY) {
-            let mut any = Condition::any();
-            for (group, since) in chunk {
-                let mut branch = Condition::all().add(owner_condition(group));
-                if !since.is_empty() {
-                    branch = branch.add(uncovered_condition(since));
+        let queries = group_by_cursor(owners)
+            .chunks(GROUPS_PER_QUERY)
+            .map(|chunk| {
+                let mut any = Condition::any();
+                for (group, since) in chunk {
+                    let mut branch = Condition::all().add(owner_condition(group));
+                    if !since.is_empty() {
+                        branch = branch.add(uncovered_condition(since));
+                    }
+                    any = any.add(branch);
                 }
-                any = any.add(branch);
-            }
-            let query = items::Entity::find()
-                .filter(any)
-                .filter(not_held())
-                .order_by_asc(items::Column::Origin)
-                .order_by_asc(items::Column::Seq);
-            let fits = self.rows_within_budget(query.clone(), limit).await?;
-            let page_len = usize::try_from(fits).unwrap_or(usize::MAX);
-            let mut rows = query
-                .limit(u64::from(fits) + 1)
-                .all(self.reader())
-                .await
-                .store()?;
-            let more = rows.len() > page_len;
-            rows.truncate(page_len);
-            let found = rows
-                .into_iter()
-                .map(items::Model::into_domain)
-                .collect::<Result<Vec<_>, _>>()?;
-            parts.push((found, more));
-        }
-        Ok(EachPage::merge(parts, limit))
+                items::Entity::find()
+                    .filter(any)
+                    .filter(not_held())
+                    .order_by_asc(items::Column::Origin)
+                    .order_by_asc(items::Column::Seq)
+            })
+            .collect();
+        let (parts, more) = self.page_of_each(queries, limit).await?;
+        let mut items = parts
+            .into_iter()
+            .flatten()
+            .map(items::Model::into_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        items.sort_by_key(|item| (item.change.origin, item.change.seq));
+        Ok(EachPage { items, more })
     }
 
     async fn latest_each(
@@ -260,44 +367,35 @@ impl ItemStore for SqlStore {
 
     /// The held items of each collection that its vector doesn't cover, in the order and with the
     /// prefix argument of `changes_since`: one query per collection, as few collections have any
-    /// held item, and then the first `limit` of all of them.
+    /// held item, and then the first of all of them, see `page_of_each`.
     async fn held_since_each(
         &self,
         collections: &[(CollectionId, VersionVector)],
         limit: u32,
     ) -> Result<HeldPage, StoreError> {
         let limit = limit.max(1);
-        let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        let queries = collections
+            .iter()
+            .map(|(collection, since)| {
+                let mut query = items::Entity::find()
+                    .filter(Condition::all().add(Expr::exists(held_row())))
+                    .filter(Condition::all().add(Expr::exists(in_collection(*collection))));
+                if !since.is_empty() {
+                    query = query.filter(uncovered_condition(since));
+                }
+                query
+                    .order_by_asc(items::Column::Origin)
+                    .order_by_asc(items::Column::Seq)
+            })
+            .collect();
+        let (parts, more) = self.page_of_each(queries, limit).await?;
         let mut found: Vec<(CollectionId, Item)> = Vec::new();
-        let mut more = false;
-        for (collection, since) in collections {
-            let mut query = items::Entity::find()
-                .filter(Condition::all().add(Expr::exists(held_row())))
-                .filter(Condition::all().add(Expr::exists(in_collection(*collection))));
-            if !since.is_empty() {
-                query = query.filter(uncovered_condition(since));
-            }
-            let query = query
-                .order_by_asc(items::Column::Origin)
-                .order_by_asc(items::Column::Seq);
-            let fits = self.rows_within_budget(query.clone(), limit).await?;
-            let part_len = usize::try_from(fits).unwrap_or(usize::MAX);
-            let mut rows = query
-                .limit(u64::from(fits) + 1)
-                .all(self.reader())
-                .await
-                .store()?;
-            more |= rows.len() > part_len;
-            rows.truncate(part_len);
+        for ((collection, _), rows) in collections.iter().zip(parts) {
             for row in rows {
                 found.push((*collection, row.into_domain()?));
             }
         }
         found.sort_by_key(|(_, item)| (item.change.origin, item.change.seq));
-        if found.len() > page_len {
-            found.truncate(page_len);
-            more = true;
-        }
         Ok(HeldPage { items: found, more })
     }
 
@@ -464,32 +562,118 @@ impl SqlStore {
         &self,
         query: Select<items::Entity>,
         limit: u32,
-    ) -> Result<u32, StoreError> {
-        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
-        let size = match self.reader().get_database_backend() {
-            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
-            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
-        };
-        let sizes: Vec<i64> = query
+    ) -> Result<(u32, Option<(Uuid, i64)>, bool), StoreError> {
+        let rows: Vec<(Uuid, i64, i64)> = query
             .select_only()
-            .column_as(Expr::cust(size), "bytes")
-            .limit(u64::from(limit))
+            .column(items::Column::Origin)
+            .column(items::Column::Seq)
+            .column_as(Expr::cust(self.ciphertext_length()), "bytes")
+            .limit(u64::from(limit) + 1)
             .into_tuple()
             .all(self.reader())
             .await
             .store()?;
+        let page_cap = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut bytes = 0u64;
-        let fitting = sizes
+        let fitting = rows
             .iter()
-            .take_while(|size| {
-                bytes = bytes.saturating_add(u64::try_from(**size).unwrap_or(0));
+            .take(page_cap)
+            .take_while(|(_, _, size)| {
+                bytes = bytes.saturating_add(u64::try_from(*size).unwrap_or(0));
                 bytes <= MAX_PAGE_BYTES
             })
             .count();
-        if fitting == sizes.len() {
-            return Ok(limit);
+        let page = if fitting == rows.len().min(page_cap) {
+            fitting
+        } else {
+            fitting.max(1)
+        };
+        let last = page
+            .checked_sub(1)
+            .and_then(|at| rows.get(at))
+            .map(|(origin, seq, _)| (*origin, *seq));
+        Ok((
+            u32::try_from(page).unwrap_or(limit),
+            last,
+            rows.len() > page,
+        ))
+    }
+
+    /// How long a row's ciphertext is, in SQL.
+    fn ciphertext_length(&self) -> &'static str {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        match self.reader().get_database_backend() {
+            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
+            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
         }
-        Ok(u32::try_from(fitting.max(1)).unwrap_or(limit))
+    }
+
+    /// The first rows of several queries, each in (origin, seq) order: at most `limit` of them
+    /// all, in that order, whose ciphertexts stay within [`MAX_PAGE_BYTES`] together, and at least
+    /// one. Positions and lengths are read first, so no more than the page is ever loaded. Each
+    /// query gives a prefix of its own rows, also when writes land in between. Returns the rows
+    /// of each query, and whether more follow.
+    async fn page_of_each(
+        &self,
+        queries: Vec<Select<items::Entity>>,
+        limit: u32,
+    ) -> Result<(Vec<Vec<items::Model>>, bool), StoreError> {
+        let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        // The first `limit` positions of all read so far, each with its length and its query.
+        let mut first: Vec<(Uuid, i64, i64, usize)> = Vec::new();
+        let mut seen = 0usize;
+        let probes: Vec<_> = queries
+            .iter()
+            .map(|query| {
+                query
+                    .clone()
+                    .select_only()
+                    .column(items::Column::Origin)
+                    .column(items::Column::Seq)
+                    .column_as(Expr::cust(self.ciphertext_length()), "bytes")
+                    .limit(u64::from(limit) + 1)
+                    .into_tuple::<(Uuid, i64, i64)>()
+            })
+            .collect();
+        for (at, probe) in probes.into_iter().enumerate() {
+            let rows = probe.all(self.reader()).await.store()?;
+            seen += rows.len();
+            first.extend(
+                rows.into_iter()
+                    .map(|(origin, seq, bytes)| (origin, seq, bytes, at)),
+            );
+            first.sort_unstable();
+            first.truncate(page_len);
+        }
+        let mut counts = vec![0u64; queries.len()];
+        let mut lasts = vec![None; queries.len()];
+        let mut bytes = 0u64;
+        let mut picked = 0usize;
+        for (origin, seq, length, at) in first {
+            bytes = bytes.saturating_add(u64::try_from(length).unwrap_or(0));
+            if picked > 0 && bytes > MAX_PAGE_BYTES {
+                break;
+            }
+            counts[at] += 1;
+            lasts[at] = Some((origin, seq));
+            picked += 1;
+        }
+        let mut parts = Vec::with_capacity(queries.len());
+        for ((query, count), last) in queries.into_iter().zip(counts).zip(lasts) {
+            let rows = if count == 0 {
+                Vec::new()
+            } else {
+                // Bound by the last position picked, so a write in between cannot put a later,
+                // larger row in a measured one's place.
+                let mut held = query.limit(count);
+                if let Some((origin, seq)) = last {
+                    held = held.filter(through(origin, seq));
+                }
+                held.all(self.reader()).await.store()?
+            };
+            parts.push(rows);
+        }
+        Ok((parts, seen > picked))
     }
 
     /// `put` for one or more drafts in one transaction: all are stored or none is.
@@ -549,6 +733,145 @@ pub(super) async fn refuse_unsigned(
     Ok(())
 }
 
+/// The id of an account's report settings item, as every client computes it from the account's id
+/// (kemlock-core docs/security-reports.md, section 7): the first 16 bytes of
+/// `SHA-256("kemlock-settings-v1|" + userId)` as a version 8 UUID.
+fn settings_item_id(user: Uuid) -> Uuid {
+    let digest = kemlock_crypto::hash::sha256(format!("kemlock-settings-v1|{user}").as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+impl SqlStore {
+    /// Removes an item stored at another account's settings id: a tombstone takes its place, so
+    /// the account can save its settings and the servers that hold the item take the deletion.
+    pub async fn clear_taken_settings_ids(&self) -> Result<u64, StoreError> {
+        let accounts: Vec<Uuid> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        let mut cleared = 0u64;
+        for account in accounts {
+            let id = ItemId(settings_item_id(account));
+            let Some(item) = ItemStore::get(self, id).await? else {
+                continue;
+            };
+            if item.owner == Owner::User(UserId(account)) {
+                continue;
+            }
+            // The row goes, so the account can store its settings at that id. Each server that
+            // holds the item does the same, and a record that arrives later is left out.
+            let txn = self.writer().begin().await.store()?;
+            items::Entity::delete_by_id(id.0).exec(&txn).await.store()?;
+            changes::Entity::delete_many()
+                .filter(changes::Column::ItemId.eq(id.0))
+                .exec(&txn)
+                .await
+                .store()?;
+            item_siblings::Entity::delete_many()
+                .filter(item_siblings::Column::ItemId.eq(id.0))
+                .exec(&txn)
+                .await
+                .store()?;
+            txn.commit().await.store()?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+}
+
+/// Refuses a new item at the id another account's report settings take. Anyone who knows an
+/// account's id can work that one out, and ids are unique across owners, so whoever stored an item
+/// there first would keep the account from ever saving its settings. It is taken, like any id that
+/// is some other owner's.
+///
+/// Only a new item at a version 8 id can be one, and clients seldom make those, so the accounts are
+/// read for a write that holds one and not otherwise.
+async fn refuse_reserved_ids(
+    txn: &DatabaseTransaction,
+    drafts: &[ItemDraft],
+) -> Result<(), StoreError> {
+    let wanted: BTreeMap<Uuid, Owner> = drafts
+        .iter()
+        .filter(|draft| draft.expected.is_none())
+        .map(|draft| (draft.id.0, draft.owner))
+        .collect();
+    match reserved_for_another(txn, wanted).await? {
+        Some(item) => Err(StoreError::ItemTaken { item }),
+        None => Ok(()),
+    }
+}
+
+/// The first of `wanted`, an id and who would hold a new item there, that is the settings item id of
+/// another account of this server.
+pub(super) async fn reserved_for_another(
+    txn: &DatabaseTransaction,
+    mut wanted: BTreeMap<Uuid, Owner>,
+) -> Result<Option<ItemId>, StoreError> {
+    wanted.retain(|id, _| id.get_version_num() == 8);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let accounts: Vec<Uuid> = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    for account in accounts {
+        let id = settings_item_id(account);
+        if let Some(owner) = wanted.get(&id)
+            && *owner != Owner::User(UserId(account))
+        {
+            return Ok(Some(ItemId(id)));
+        }
+    }
+    Ok(None)
+}
+
+/// The items of `ids` that are stored, without their sealed values, read on `db`: the connection,
+/// or a transaction.
+pub(super) async fn headers_in<C: ConnectionTrait>(
+    db: &C,
+    ids: &[ItemId],
+) -> Result<Vec<Item>, StoreError> {
+    let mut found = Vec::new();
+    for chunk in distinct(ids).chunks(500) {
+        let rows = items::Entity::find()
+            .select_only()
+            .columns([
+                items::Column::Id,
+                items::Column::OwnerType,
+                items::Column::OwnerId,
+                items::Column::Kind,
+                items::Column::Format,
+                items::Column::Revision,
+                items::Column::KeyVersion,
+                items::Column::DeletedAt,
+                items::Column::UpdatedAt,
+                items::Column::Origin,
+                items::Column::Seq,
+                items::Column::Hlc,
+            ])
+            .filter(items::Column::Id.is_in(chunk.to_vec()))
+            .into_model::<Header>()
+            .all(db)
+            .await
+            .store()?;
+        for row in rows {
+            found.push(row.into_row().into_domain()?);
+        }
+    }
+    Ok(found)
+}
+
 /// The body of a write transaction.
 pub(super) async fn write_in(
     txn: &DatabaseTransaction,
@@ -557,6 +880,7 @@ pub(super) async fn write_in(
 ) -> Result<Vec<Item>, StoreError> {
     lock_meta(txn).await?;
     refuse_erased_owners(txn, &drafts).await?;
+    refuse_reserved_ids(txn, &drafts).await?;
     check_key_versions(txn, &drafts).await?;
     let meta = server_meta::Entity::find_by_id(server_meta::ROW_ID)
         .one(txn)
@@ -852,7 +1176,98 @@ async fn write_over(
         .exec(txn)
         .await
         .store()?;
+    if item.revision.0 > LOG_KEPT {
+        let written = (item.change.origin.0, seq);
+        prune_log(txn, item.owner, item.id.0, written).await?;
+    }
+    let collection = item_collections::Entity::find()
+        .filter(item_collections::Column::ItemId.eq(item.id.0))
+        .one(txn)
+        .await
+        .store()?
+        .map(|row| kemlock_domain::spaces::CollectionId(row.collection_id));
+    super::federation::remember_content(txn, &item, collection).await?;
     Ok(item)
+}
+
+/// Removes the entries of `item`'s change log beyond the newest [`LOG_KEPT`], with their lineage.
+/// Without this every write would leave a row for good. The entry of `written` and those of the
+/// versions the item holds stay whatever their age: their lineage and signature are still served.
+pub(super) async fn prune_log(
+    txn: &DatabaseTransaction,
+    owner: Owner,
+    item: Uuid,
+    written: (Uuid, i64),
+) -> Result<(), StoreError> {
+    let (owner_type, owner_id) = items::owner_parts(owner);
+    let old: Vec<(Uuid, i64)> = changes::Entity::find()
+        .select_only()
+        .column(changes::Column::Origin)
+        .column(changes::Column::Seq)
+        .filter(changes::Column::OwnerType.eq(owner_type))
+        .filter(changes::Column::OwnerId.eq(owner_id))
+        .filter(changes::Column::ItemId.eq(item))
+        .order_by_desc(changes::Column::Hlc)
+        .order_by_desc(changes::Column::Origin)
+        .order_by_desc(changes::Column::Seq)
+        .offset(LOG_KEPT)
+        .limit(PRUNE_AT_ONCE)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut held: BTreeSet<(Uuid, i64)> = item_siblings::Entity::find()
+        .select_only()
+        .column(item_siblings::Column::Origin)
+        .column(item_siblings::Column::Seq)
+        .filter(item_siblings::Column::ItemId.eq(item))
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?
+        .into_iter()
+        .collect();
+    let head: Option<(Uuid, i64)> = items::Entity::find()
+        .select_only()
+        .column(items::Column::Origin)
+        .column(items::Column::Seq)
+        .filter(items::Column::Id.eq(item))
+        .into_tuple()
+        .one(txn)
+        .await
+        .store()?;
+    held.extend(head);
+    held.insert(written);
+    for (origin, seq) in old.into_iter().filter(|key| !held.contains(key)) {
+        change_meta::Entity::delete_many()
+            .filter(change_meta::Column::OwnerType.eq(owner_type))
+            .filter(change_meta::Column::OwnerId.eq(owner_id))
+            .filter(change_meta::Column::Origin.eq(origin))
+            .filter(change_meta::Column::Seq.eq(seq))
+            .exec(txn)
+            .await
+            .store()?;
+        change_contents::Entity::delete_many()
+            .filter(change_contents::Column::OwnerType.eq(owner_type))
+            .filter(change_contents::Column::OwnerId.eq(owner_id))
+            .filter(change_contents::Column::Origin.eq(origin))
+            .filter(change_contents::Column::Seq.eq(seq))
+            .exec(txn)
+            .await
+            .store()?;
+        changes::Entity::delete_many()
+            .filter(changes::Column::OwnerType.eq(owner_type))
+            .filter(changes::Column::OwnerId.eq(owner_id))
+            .filter(changes::Column::Origin.eq(origin))
+            .filter(changes::Column::Seq.eq(seq))
+            .exec(txn)
+            .await
+            .store()?;
+    }
+    Ok(())
 }
 
 /// Records that changes of `origin` up to `max_seq` have been purged from the vault of an owner.
@@ -895,6 +1310,32 @@ pub(super) async fn raise_horizon(
     Ok(())
 }
 
+/// Cuts leftover change-log rows of items written more than [`LOG_KEPT`] times, a bounded number
+/// of items a run. Logs from before the log was pruned are cut here, so an account is not locked
+/// out of editing until it writes each item again.
+async fn prune_backlogs(txn: &DatabaseTransaction) -> Result<(), StoreError> {
+    let crowded: Vec<(Uuid, i16, Uuid, Uuid, i64)> = items::Entity::find()
+        .select_only()
+        .column(items::Column::Id)
+        .column(items::Column::OwnerType)
+        .column(items::Column::OwnerId)
+        .column(items::Column::Origin)
+        .column(items::Column::Seq)
+        .filter(items::Column::Revision.gt(i64::try_from(LOG_KEPT).unwrap_or(i64::MAX)))
+        .limit(PRUNE_BACKLOG)
+        .into_tuple()
+        .all(txn)
+        .await
+        .store()?;
+    for (id, owner_type, owner_id, origin, seq) in crowded {
+        let owner = items::owner_from(owner_type, owner_id)?;
+        for _ in 0..10 {
+            prune_log(txn, owner, id, (origin, seq)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes tombstones deleted before `before` and records, per owner and origin, the highest
 /// sequence number purged, so a cursor of that owner older than that knows it must start a full
 /// sync.
@@ -902,10 +1343,20 @@ async fn purge_in(txn: &DatabaseTransaction, before: OffsetDateTime) -> Result<u
     // The same lock every write takes first, so on PostgreSQL and MySQL a purge never runs
     // between a writer's read of a row and its update of it (and the other way round).
     lock_meta(txn).await?;
+    prune_backlogs(txn).await?;
     // With them, the versions under replaced keys that have waited their time.
     let unkept =
         super::unkept::purge_unkept(txn, OffsetDateTime::now_utc() - super::unkept::HELD_FOR)
             .await?;
+    // And what was staged for a key rotation that can't be installed any more.
+    rotation_staged_items::Entity::delete_many()
+        .filter(
+            rotation_staged_items::Column::StagedAt
+                .lt(utc(OffsetDateTime::now_utc() - STAGING_TTL)),
+        )
+        .exec(txn)
+        .await
+        .store()?;
     let old = Condition::all()
         .add(items::Column::DeletedAt.is_not_null())
         .add(items::Column::DeletedAt.lt(utc(before)));
@@ -1021,6 +1472,15 @@ fn owner_condition_on<T: ColumnTrait, I: ColumnTrait>(
     any
 }
 
+/// Rows at or before `(origin, seq)` in the page order.
+fn through(origin: Uuid, seq: i64) -> Condition {
+    Condition::any().add(items::Column::Origin.lt(origin)).add(
+        Condition::all()
+            .add(items::Column::Origin.eq(origin))
+            .add(items::Column::Seq.lte(seq)),
+    )
+}
+
 /// Rows whose change `since` does not cover: for an origin the vector knows, a higher sequence
 /// number than its entry; for an origin it has never seen, any.
 fn uncovered_condition(since: &VersionVector) -> Condition {
@@ -1086,7 +1546,16 @@ fn vector_of(rows: Vec<(Uuid, i64)>) -> Result<VersionVector, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kemlock_domain::UserId;
+
+    /// The web vault and the apps compute the same id (web/src/features/reports/settings.ts).
+    #[test]
+    fn the_settings_item_id_is_the_one_clients_compute() {
+        let user = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00aa);
+        assert_eq!(
+            settings_item_id(user).to_string(),
+            "d45fca54-7e95-850d-89c0-0fa95b581bb8"
+        );
+    }
 
     #[test]
     fn a_vector_comes_from_per_origin_maxima() {

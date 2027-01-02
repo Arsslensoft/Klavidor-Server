@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeB64, encodeB64, fromUtf8, utf8 } from '@/lib/b64url';
 import { crypto as fake, fakeCalls, fakeTabKeys, setFakeKeyVersion } from '@/test/fake-crypto';
+import { clearLockMark, lockedHere, markLocked } from './lockMarks';
 import { keepRootSealed, restoreSession } from './persistence';
 import { createReloadShare } from './reloadShare';
 import { type TabStorage, createSession } from './session';
@@ -152,6 +153,16 @@ describe('keeping the vault open across a reload', () => {
     await signInAndUnlock(storage);
     expect((await reload(storage)).session.getState().status).toBe('unlocked');
     expect((await reload(storage)).session.getState().status).toBe('unlocked');
+  });
+
+  it('leaves a lock made in another tab standing when a reload takes the keys back', async () => {
+    const storage = tabStore();
+    await signInAndUnlock(storage);
+    markLocked(USER);
+    const next = await reload(storage);
+    expect(next.session.getState().status).toBe('unlocked');
+    expect(lockedHere(USER)).toBe(true);
+    clearLockMark(USER);
   });
 
   it('takes the share back from the server when the vault is shut', async () => {

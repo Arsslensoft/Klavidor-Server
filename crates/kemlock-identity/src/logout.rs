@@ -115,6 +115,29 @@ pub fn verify_signature(token: &str, jwks: &CoreJsonWebKeySet) -> Result<Value, 
     })
 }
 
+/// Whether the token says it is from `issuer` and for `client_id`, before anything about it is
+/// verified: what to turn away without asking the provider for its keys.
+pub fn check_addressed(token: &str, issuer: &str, client_id: &str) -> Result<(), SsoError> {
+    let refuse = |why: &str| SsoError::Token(format!("logout token: {why}"));
+    let payload = split(token)
+        .and_then(|(_, payload, _)| decode_object(payload))
+        .ok_or_else(|| refuse("not a compact JWT"))?;
+    let iss = payload
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("no iss"))?;
+    if iss.trim_end_matches('/') != issuer.trim_end_matches('/') {
+        return Err(refuse("the issuer isn't the provider's"));
+    }
+    if !string_list(payload.get("aud"))
+        .iter()
+        .any(|a| a == client_id)
+    {
+        return Err(refuse("the audience isn't this client"));
+    }
+    Ok(())
+}
+
 /// Checks the claims of a logout token whose signature has verified: issuer, audience, time,
 /// event, subject or session id, no nonce. `now` is seconds since the Unix epoch.
 pub fn check_claims(

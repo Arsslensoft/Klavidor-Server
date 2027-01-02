@@ -6,9 +6,13 @@
 
 mod common;
 
-use common::{MADE_AT, draft, external, file, memory, put, put_err, tombstone, user_owner};
-use kemlock_app::ports::{ItemStore, ServerInfo, StoreError};
-use kemlock_domain::{Hlc, ItemId, Revision, VersionVector};
+use common::{
+    MADE_AT, draft, external, file, memory, put, put_err, settings_id, tombstone, unique_email,
+    user, user_owner,
+};
+use kemlock_app::ports::{ItemStore, ServerInfo, StoreError, UserRepo};
+use kemlock_app::quota::{CHANGE_ROW_BYTES, ITEM_ROW_BYTES};
+use kemlock_domain::{Hlc, ItemId, Owner, Revision, UserId, VersionVector, WriteSignature};
 use kemlock_store_sql::SqlStore;
 use std::collections::HashMap;
 use time::Duration;
@@ -69,6 +73,93 @@ async fn get_many_reads_the_items_that_exist(store: &SqlStore) {
             .expect("get_many")
             .is_empty()
     );
+}
+
+async fn headers_and_sizes_leave_the_sealed_values(store: &SqlStore) {
+    let owner = user_owner();
+    let (a, b, missing) = (ItemId::random(), ItemId::random(), ItemId::random());
+    let first = put(store, draft(a, owner, None, 1)).await;
+    put(store, draft(b, owner, None, 1)).await;
+    put(store, tombstone(b, owner, Some(1), 2, MADE_AT)).await;
+
+    // Named twice, and in more than one statement's worth of ids: each item comes once.
+    let mut ids = vec![a, missing, b];
+    ids.extend((0..600).map(|_| ItemId::random()));
+    ids.extend([a, b]);
+    let headers = ItemStore::headers_of(store, &ids)
+        .await
+        .expect("headers_of");
+    assert_eq!(headers.len(), 2);
+    let header = headers.iter().find(|i| i.id == a).expect("the live item");
+    let mut expected = first;
+    expected.ciphertext = None;
+    expected.item_key = None;
+    assert_eq!(*header, expected);
+
+    let mut sizes = ItemStore::sizes_of(store, &ids).await.expect("sizes_of");
+    sizes.sort_by_key(|s| s.tombstone);
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(
+        (
+            sizes[0].id,
+            sizes[0].owner,
+            sizes[0].sealed,
+            sizes[0].tombstone
+        ),
+        (a, owner, 100, false)
+    );
+    assert_eq!(
+        (sizes[1].id, sizes[1].sealed, sizes[1].tombstone),
+        (b, 0, true)
+    );
+}
+
+/// A signature is stored and counted like the bytes it signs, and a tombstone is not free.
+async fn signatures_and_tombstones_are_counted(store: &SqlStore) {
+    let account = UserId::random();
+    let owner = Owner::User(account);
+    let signature = WriteSignature {
+        writer: account,
+        key_version: 1,
+        signature: vec![5; WriteSignature::SIGNATURE_LEN],
+    };
+    let mut signed = draft(ItemId::random(), owner, None, 1);
+    signed.signature = Some(signature.clone());
+    put(store, signed).await;
+    let mut gone = tombstone(ItemId::random(), owner, None, 1, MADE_AT);
+    gone.signature = Some(signature);
+    put(store, gone).await;
+
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    let signatures = 2 * WriteSignature::STORED_LEN as u64;
+    assert_eq!(used.vault_bytes, 100 + signatures + 2 * ITEM_ROW_BYTES);
+}
+
+/// The change log of one item does not grow without end.
+async fn the_change_log_of_an_item_is_bounded(store: &SqlStore) {
+    let owner = user_owner();
+    let id = ItemId::random();
+    put(store, draft(id, owner, None, 1)).await;
+    for revision in 2..=140 {
+        put(store, draft(id, owner, Some(revision - 1), revision)).await;
+    }
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    // Twice what a lineage names.
+    assert_eq!(used.history_bytes, 128 * CHANGE_ROW_BYTES);
+
+    // A tombstone's entries do not count: deleting is how an account makes room.
+    put(store, tombstone(id, owner, Some(140), 141, MADE_AT)).await;
+    let used = ItemStore::storage_of(store, owner)
+        .await
+        .expect("storage_of")
+        .expect("this store counts");
+    assert_eq!(used.history_bytes, 0);
 }
 
 async fn conflicts(store: &SqlStore) {
@@ -685,6 +776,20 @@ async fn owner_cursors(store: &SqlStore) {
     assert!(cut.more);
     let ids: Vec<ItemId> = cut.items.iter().map(|i| i.id).collect();
     assert_eq!(ids, want[..105]);
+
+    // The byte budget is the page's, not each chunk's: large items in two chunks share it.
+    for owner in [many[0].0, many[109].0] {
+        for _ in 0..3 {
+            let mut large = draft(ItemId::random(), owner, None, 1);
+            large.ciphertext = Some(vec![7; 1024 * 1024 + 1]);
+            put(store, large).await;
+        }
+    }
+    let shared = ItemStore::changes_since_each(store, &many, 500)
+        .await
+        .expect("changes_since_each");
+    assert_eq!(shared.items.len(), 110 + 3);
+    assert!(shared.more);
 }
 
 /// A page stops at its byte budget, always holds one item, and the next page goes on from there.
@@ -712,14 +817,102 @@ async fn pages_are_cut_by_bytes(store: &SqlStore) {
     assert_eq!((each.items.len(), each.more), (3, true));
 }
 
+/// No one but the account stores the item at the id its report settings take.
+async fn the_settings_id_of_an_account_is_kept_for_it(store: &SqlStore) {
+    let account = user(&unique_email("settings"));
+    UserRepo::insert(store, &account).await.expect("insert");
+    let id = settings_id(account.id);
+
+    assert_eq!(
+        put_err(store, draft(id, user_owner(), None, 1)).await,
+        StoreError::ItemTaken { item: id }
+    );
+    assert_eq!(get(store, id).await, None);
+    // A batch holding it stores nothing.
+    let other = ItemId::random();
+    let owner = user_owner();
+    assert_eq!(
+        ItemStore::put_batch(
+            store,
+            vec![draft(other, owner, None, 1), draft(id, owner, None, 1)]
+        )
+        .await,
+        Err(StoreError::ItemTaken { item: id })
+    );
+    assert_eq!(get(store, other).await, None);
+
+    let stored = put(store, draft(id, Owner::User(account.id), None, 1)).await;
+    assert_eq!(get(store, id).await, Some(stored));
+}
+
+/// An item stored at an account's settings id before the account existed is removed, and the
+/// account can then save its settings.
+async fn a_taken_settings_id_is_cleared_for_its_account(store: &SqlStore) {
+    let victim = user(&unique_email("settings-victim"));
+    let squatter = user(&unique_email("settings-squatter"));
+    UserRepo::insert(store, &squatter).await.expect("squatter");
+    let id = settings_id(victim.id);
+    let planted = put(store, draft(id, Owner::User(squatter.id), None, 1)).await;
+    assert_eq!(planted.owner, Owner::User(squatter.id));
+    UserRepo::insert(store, &victim).await.expect("victim");
+    assert_eq!(store.clear_taken_settings_ids().await, Ok(1));
+    assert_eq!(get(store, id).await, None);
+    let saved = put(store, draft(id, Owner::User(victim.id), None, 1)).await;
+    assert_eq!(saved.owner, Owner::User(victim.id));
+}
+
+/// A page still holds only the rows its lengths named, after those rows have been written again.
+async fn a_page_loads_only_the_rows_it_measured(store: &SqlStore) {
+    let owner = user_owner();
+    let tiny: Vec<ItemId> = (0..4).map(|_| ItemId::random()).collect();
+    for id in &tiny {
+        put(store, draft(*id, owner, None, 1)).await;
+    }
+    let large: Vec<ItemId> = (0..4).map(|_| ItemId::random()).collect();
+    for id in &large {
+        let mut item = draft(*id, owner, None, 1);
+        item.ciphertext = Some(vec![7; 1024 * 1024 + 1]);
+        put(store, item).await;
+    }
+    // Rewrite the tiny ones so they move behind the large ones.
+    for id in &tiny {
+        put(store, draft(*id, owner, Some(1), 2)).await;
+    }
+    let page = ItemStore::changes_since(store, &[owner], &VersionVector::new(), 500)
+        .await
+        .expect("changes_since");
+    let bytes: usize = page
+        .items
+        .iter()
+        .map(|item| item.ciphertext.as_ref().map_or(0, Vec::len))
+        .sum();
+    assert!(bytes <= 4 * 1024 * 1024 || page.items.len() == 1);
+    assert!(page.items.len() <= 4);
+    let each = ItemStore::changes_since_each(store, &[(owner, VersionVector::new())], 500)
+        .await
+        .expect("changes_since_each");
+    let bytes: usize = each
+        .items
+        .iter()
+        .map(|item| item.ciphertext.as_ref().map_or(0, Vec::len))
+        .sum();
+    assert!(bytes <= 4 * 1024 * 1024 || each.items.len() == 1);
+}
+
 async fn run_all(store: &SqlStore) {
+    the_settings_id_of_an_account_is_kept_for_it(store).await;
+    a_taken_settings_id_is_cleared_for_its_account(store).await;
     put_and_get(store).await;
     get_many_reads_the_items_that_exist(store).await;
+    headers_and_sizes_leave_the_sealed_values(store).await;
+    signatures_and_tombstones_are_counted(store).await;
+    the_change_log_of_an_item_is_bounded(store).await;
     conflicts(store).await;
     batches(store).await;
     sequence_has_no_gaps(store).await;
     paging(store).await;
     pages_are_cut_by_bytes(store).await;
+    a_page_loads_only_the_rows_it_measured(store).await;
     latest_per_origin(store).await;
     owner_cursors(store).await;
     tombstones(store).await;

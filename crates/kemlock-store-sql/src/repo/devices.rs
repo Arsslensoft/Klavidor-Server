@@ -389,6 +389,14 @@ impl DeviceRepo for SqlStore {
             .is_some_and(|row| row.dpop_jkt.as_deref() == Some(jkt)))
     }
 
+    async fn registered_key(&self, id: DeviceId) -> Result<Option<String>, StoreError> {
+        Ok(devices::Entity::find_by_id(id.0)
+            .one(self.writer())
+            .await
+            .store()?
+            .and_then(|row| row.registered_jkt))
+    }
+
     async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         match devices::Entity::find_by_id(id.0)
             .one(self.writer())

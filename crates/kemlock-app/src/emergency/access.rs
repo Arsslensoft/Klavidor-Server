@@ -53,7 +53,8 @@ pub(crate) fn grant_error(e: EmergencyError) -> AppError {
     }
 }
 
-/// The contact's public keys, for the grantor's app to check and seal to.
+/// One party's public keys, as the other checks them: the contact's, which the grantor seals to,
+/// and the grantor's, whose signatures the contact checks on what is handed over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContactKeys {
     pub public_bundle: Vec<u8>,
@@ -69,9 +70,13 @@ pub struct GrantView {
     pub grantor_email: Option<Email>,
     /// The contact's keys, on the grantor's side while the grant waits for confirmation.
     pub contact_keys: Option<ContactKeys>,
+    /// The grantor's keys, on the contact's side once the contact has accepted.
+    pub grantor_keys: Option<ContactKeys>,
     /// When the owner was first warned of the running request; `None` when they weren't, or when
     /// no request runs.
     pub warned_at: Option<OffsetDateTime>,
+    /// On the grantor's side: the address belongs to an account whose home is another server.
+    pub contact_on_another_server: bool,
 }
 
 /// Both lists of an account.
@@ -153,6 +158,15 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         Ok(grant)
     }
 
+    /// Whether `email` is an account whose home is another server. Naming such a contact is
+    /// allowed; the grantor is told, because that account cannot accept the invitation here.
+    pub async fn address_on_another_server(&self, email: &Email) -> Result<bool, AppError> {
+        let Some(user) = self.users.by_email(email).await? else {
+            return Ok(false);
+        };
+        Ok(self.users.copy_of_another_server(user.id).await?)
+    }
+
     /// The contact accepts. The signed-in account's email must be the one the grantor named.
     pub async fn accept(&self, actor: &Actor, id: GrantId) -> Result<EmergencyGrant, AppError> {
         let me = self.account(actor.user).await?;
@@ -160,9 +174,14 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         if grant.grantee_email != me.email {
             return Err(AppError::NotFound);
         }
-        let from = grant.state;
+        // Being named by an address is the whole of the claim here, and another server's account
+        // has whatever address that server gave it.
+        if self.users.copy_of_another_server(me.id).await? {
+            return Err(AppError::Forbidden);
+        }
+        let (from, read) = (grant.state, grant.updated_at);
         grant.accept(me.id, self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.accept", actor, id).await;
         if let Some(grantor) = self.users.by_id(grant.grantor).await? {
             self.notify(grantor.email, &grant, EmergencyEvent::Accepted)
@@ -179,6 +198,30 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         sealed_key: Vec<u8>,
     ) -> Result<EmergencyGrant, AppError> {
         self.confirm_at(actor, id, sealed_key, None).await
+    }
+
+    /// What [`confirm_at`](Self::confirm_at) would refuse, said before anything one-time is spent
+    /// on the grantor's fresh proof.
+    pub async fn check_confirm(
+        &self,
+        actor: &Actor,
+        id: GrantId,
+        sealed_key: &[u8],
+        key_version: Option<u32>,
+    ) -> Result<(), AppError> {
+        let mut grant = self.owned(actor, id).await?;
+        grant
+            .confirm(sealed_key.to_vec(), self.env.now())
+            .map_err(grant_error)?;
+        if let Some(key_version) = key_version {
+            let account = self.account(actor.user).await?;
+            if account.key_version != 0 && account.key_version != key_version {
+                return Err(AppError::StaleKeyVersion {
+                    current: account.key_version,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// [`confirm`](EmergencyAccess::confirm) with a box of the root key at `key_version`: refused
@@ -221,9 +264,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         if !self.grantor_is_active(grant.grantor).await? {
             return Err(AppError::Forbidden);
         }
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.initiate(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.initiate", actor, id).await;
         self.notices.nudge(grant.grantor);
         if let Some(grantor) = self.users.by_id(grant.grantor).await? {
@@ -264,9 +307,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
     /// takes a fresh proof of the grantor first: a session alone is not enough.
     pub async fn approve(&self, actor: &Actor, id: GrantId) -> Result<EmergencyGrant, AppError> {
         let mut grant = self.owned(actor, id).await?;
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.approve_early(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.approve", actor, id).await;
         self.notify(
             grant.grantee_email.clone(),
@@ -280,9 +323,9 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
     /// The grantor refuses a running request, or takes back an approval.
     pub async fn reject(&self, actor: &Actor, id: GrantId) -> Result<EmergencyGrant, AppError> {
         let mut grant = self.owned(actor, id).await?;
-        let from = grant.state;
+        let (from, read) = (grant.state, grant.updated_at);
         grant.reject(self.env.now()).map_err(grant_error)?;
-        self.save(&grant, from).await?;
+        self.save(&grant, from, read).await?;
         self.record("emergency.reject", actor, id).await;
         self.notify(
             grant.grantee_email.clone(),
@@ -455,28 +498,46 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
                 _ => None,
             };
             let warned_at = self.shown_to_owner(&grant).await?;
+            let contact_on_another_server =
+                self.address_on_another_server(&grant.grantee_email).await?;
             trusted_contacts.push(GrantView {
                 grant,
                 grantor_email: None,
                 contact_keys,
+                grantor_keys: None,
                 warned_at,
+                contact_on_another_server,
             });
         }
         let mut grantors = Vec::new();
+        let copy = self.users.copy_of_another_server(me.id).await?;
         for mut grant in self.grants.grants_for_email(&me.email).await? {
-            // A grant the account hasn't accepted yet is still shown, so it can be.
-            if grant.grantee.is_some_and(|g| g != me.id) {
+            // A grant the account hasn't accepted yet is still shown, so it can be, but not to
+            // another server's account, which can't accept it.
+            if grant.grantee.is_some_and(|g| g != me.id) || (copy && grant.grantee.is_none()) {
                 continue;
             }
             grant.sealed_key = None;
-            let grantor_email = self.users.by_id(grant.grantor).await?.map(|u| u.email);
+            let grantor = self.users.by_id(grant.grantor).await?;
+            // Only to the account that is the contact, not to whoever holds the invited address.
+            let grantor_keys = grantor
+                .as_ref()
+                .filter(|_| grant.grantee == Some(me.id))
+                .map(|u| ContactKeys {
+                    public_bundle: u.public_bundle.clone(),
+                    bundle_signature: u.bundle_signature.clone(),
+                    key_version: u.key_version,
+                });
+            let grantor_email = grantor.map(|u| u.email);
             // The contact's reading warns nobody.
             let warned_at = self.warned_at(&grant).await?;
             grantors.push(GrantView {
                 grant,
                 grantor_email,
                 contact_keys: None,
+                grantor_keys,
                 warned_at,
+                contact_on_another_server: false,
             });
         }
         Ok(EmergencyOverview {
@@ -511,8 +572,18 @@ impl<U: UserRepo, R: EmergencyRepo, N: EmergencyNotices, E: Platform, V: EventLo
         Ok(grant)
     }
 
-    async fn save(&self, grant: &EmergencyGrant, from: EmergencyState) -> Result<(), AppError> {
-        if self.grants.save_grant(grant, from).await? {
+    /// Writes a step of the grant as it was read at `read`: refused when anything wrote it since.
+    async fn save(
+        &self,
+        grant: &EmergencyGrant,
+        from: EmergencyState,
+        read: OffsetDateTime,
+    ) -> Result<(), AppError> {
+        if self
+            .grants
+            .save_grant_at(grant, from, Some(read), None)
+            .await?
+        {
             Ok(())
         } else {
             Err(AppError::Invalid("the grant changed; look again and retry"))

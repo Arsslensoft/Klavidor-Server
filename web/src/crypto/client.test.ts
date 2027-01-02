@@ -193,7 +193,7 @@ describe('the crypto client', () => {
     expect(
       await client.openName({ spaceId: SPACE, keyVersion: 1, kind: 'space', id: SPACE, ciphertext: 'Y3Q' }),
     ).toBe('Family');
-    expect(await client.openEmergencyKey('c2VhbGVk')).toBe(5);
+    expect(await client.openEmergencyKey('c2VhbGVk', 'YnVu')).toBe(5);
     expect(requests.map((r) => r.op)).toEqual([
       'sealRootKey',
       'sealEmergencyKey',

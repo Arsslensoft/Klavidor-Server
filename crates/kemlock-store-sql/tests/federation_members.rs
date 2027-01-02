@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{MADE_AT, external, memory, unique_email, user};
+use common::{MADE_AT, draft, external, memory, put, unique_email, user};
 use kemlock_app::admin::{AdminEventRepo, AdminUserRepo, EventFilter};
 use kemlock_app::emergency::EmergencyRepo;
 use kemlock_app::ports::{DeviceRepo, FirstCopy, ServerInfo, StoreError, UserRepo};
@@ -17,8 +17,8 @@ use kemlock_domain::unlock::{
     EmergencyGrant, EmergencyKind, EmergencyState, GrantId, SEALED_BOX_OVERHEAD,
 };
 use kemlock_domain::{
-    Device, DeviceId, DeviceKind, Email, Owner, RecoveryKit, SecretKeyCopy, ServerId, SpaceId,
-    User, UserId,
+    Device, DeviceId, DeviceKind, Email, ItemId, Owner, RecoveryKit, SecretKeyCopy, ServerId,
+    SpaceId, User, UserId,
 };
 use kemlock_federation::extra::{
     AccountStanding, FedAdminRepo, MemberApply, MemberStore, OfferWrite, StoredOffer, VaultErasure,
@@ -45,6 +45,7 @@ fn copy_of(id: UserId, email: &str) -> MemberAccount {
         created_at: MADE_AT.unix_timestamp(),
         updated_at: MADE_AT.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     }
 }
@@ -159,6 +160,35 @@ async fn an_inherited_account_makes_a_copy_that_its_own_server_can_take_back(sto
         Ok(MemberApply::Unchanged)
     );
     assert_eq!(store.is_replica_account(local.id).await, Ok(false));
+}
+
+/// A space's home may publish an account in another server's place, with keys of its own choosing.
+/// When that server speaks for the account, its keys stand, whatever version the others claimed.
+async fn a_copy_taken_back_keeps_none_of_the_keys_another_server_said(store: &SqlStore) {
+    let (own, heir) = (ServerId::random(), ServerId::random());
+    let id = UserId::random();
+    let real = copy_of(id, &unique_email("planted"));
+    let mut planted = real.clone();
+    planted.key_version = u32::MAX;
+    planted.public_bundle = vec![9; 5000];
+    planted.wrapped_root_key = vec![9; 100];
+
+    assert_eq!(
+        store
+            .apply_inherited_account(a_space(), heir, own, &planted)
+            .await,
+        Ok(MemberApply::Applied)
+    );
+    assert_eq!(
+        store.apply_member_account(a_space(), own, &real).await,
+        Ok(MemberApply::Applied)
+    );
+    let held = found(store, id).await.expect("the copy");
+    assert_eq!(held.key_version, real.key_version);
+    assert_eq!(held.public_bundle, real.public_bundle);
+    assert_eq!(held.wrapped_root_key, real.wrapped_root_key);
+    let bundles = UserRepo::bundles_of(store, id).await.expect("bundles");
+    assert!(bundles.iter().all(|b| b.key_version == real.key_version));
 }
 
 async fn only_a_real_removal_is_recorded_as_a_sign_out(store: &SqlStore) {
@@ -775,7 +805,7 @@ async fn a_copy_never_goes_back_to_replaced_keys(store: &SqlStore) {
     .expect("a grant");
     grant.accept(id, MADE_AT).expect("accepted");
     grant
-        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64], MADE_AT)
+        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64 + 3373], MADE_AT)
         .expect("confirmed");
     EmergencyRepo::insert_grant(store, &grant)
         .await
@@ -1161,6 +1191,7 @@ async fn run_all(store: &SqlStore) {
     a_space_copy_set_aside_is_still_followed(store).await;
     addresses_an_older_version_stored_are_set_aside_at_start(store).await;
     an_inherited_account_makes_a_copy_that_its_own_server_can_take_back(store).await;
+    a_copy_taken_back_keeps_none_of_the_keys_another_server_said(store).await;
     only_a_real_removal_is_recorded_as_a_sign_out(store).await;
     a_space_home_takes_devices_only_on_the_word_of_the_copys_server(store).await;
     an_account_erased_here_is_never_made_again(store).await;
@@ -1177,6 +1208,29 @@ async fn run_all(store: &SqlStore) {
     a_copy_never_goes_back_to_replaced_keys(store).await;
     the_accounts_own_home_replaces_a_space_copy(store).await;
     a_server_that_was_the_home_keeps_its_keys_from_a_later_one(store).await;
+    a_kept_copy_is_still_another_servers_account(store).await;
+}
+
+/// A copy whose personal vault was the unpaired server's goes with that server. What it held
+/// came from that server, so nothing of it stays for an admin to allow.
+async fn a_kept_copy_is_still_another_servers_account(store: &SqlStore) {
+    let peer = ServerId::random();
+    let me = ServerInfo::server_id(store);
+    let id = UserId::random();
+    let vault = Owner::User(id);
+    store
+        .put_vault(&VaultFederation::federated(vault, peer, vec![me]))
+        .await
+        .expect("settings");
+    store
+        .apply_member_account(vault, peer, &copy_of(id, &unique_email("kept")))
+        .await
+        .expect("the copy");
+    assert_eq!(UserRepo::copy_of_another_server(store, id).await, Ok(true));
+    put(store, draft(ItemId::random(), vault, None, 1)).await;
+    store.forget_peer(peer).await.expect("forgotten");
+    assert_eq!(UserRepo::by_id(store, id).await, Ok(None));
+    assert_eq!(UserRepo::awaits_admin(store, id).await, Ok(false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

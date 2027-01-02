@@ -197,7 +197,8 @@ pub(crate) struct CancelledDto {
     dropped: u64,
 }
 
-/// The vault a path names: `me`, or a space the caller is a confirmed owner or admin of.
+/// The vault a path names: `me`, or a space the caller is a confirmed owner or admin of. On a
+/// chained space the chain says who is, whatever the members table says.
 async fn vault_of<S, P, K, R>(
     env: &Env<S, P, K, R>,
     user: kemlock_domain::UserId,
@@ -223,7 +224,24 @@ where
         .into_iter()
         .find(|m| m.space == space && m.is_confirmed())
         .ok_or_else(Problem::not_found)?;
-    if !matches!(member.role, SpaceRole::Owner | SpaceRole::Admin) {
+    let confirmed = env
+        .spaces
+        .chain_confirmed_members(space)
+        .await
+        .map_err(|e| Problem::from(AppError::from(e)))?;
+    if confirmed.is_some_and(|by_chain| !by_chain.contains(&user)) {
+        return Err(Problem::not_found());
+    }
+    let managers = env
+        .spaces
+        .chain_confirmed_managers(space)
+        .await
+        .map_err(|e| Problem::from(AppError::from(e)))?;
+    let manages = managers.map_or_else(
+        || matches!(member.role, SpaceRole::Owner | SpaceRole::Admin),
+        |by_chain| by_chain.contains(&user),
+    );
+    if !manages {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
             "forbidden",

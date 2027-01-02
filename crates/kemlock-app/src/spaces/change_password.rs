@@ -28,7 +28,7 @@
 
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::{load_state, record};
+use super::support::{load_state_for, record};
 use crate::authenticate::Actor;
 use crate::ports::{Clock, EventLog, ItemStore, StoreError};
 use kemlock_domain::spaces::{CollectionId, SpaceError, SpaceRole, SpaceState};
@@ -189,10 +189,11 @@ fn authorize_clear_gone(
 ) -> Result<(), SpaceError> {
     let me = state.confirmed_actor(user)?;
     let privileged = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
+    let rights = state.access_of(user);
     let edits_somewhere = state
         .collections
         .iter()
-        .any(|c| state.access(user, c.id).is_some_and(|a| a.edit || a.manage));
+        .any(|c| rights.get(&c.id).is_some_and(|a| a.edit || a.manage));
     if privileged || edits_somewhere || requester == Some(user) {
         Ok(())
     } else {
@@ -204,10 +205,11 @@ fn authorize_clear_gone(
 
 /// The confirmed members, except `asker`, who have edit on `collection`.
 fn editors_of(state: &SpaceState, collection: CollectionId, asker: UserId) -> Vec<UserId> {
+    let rights = state.rights_on(collection);
     state
         .confirmed_members()
         .filter(|m| m.user != asker)
-        .filter(|m| state.access(m.user, collection).is_some_and(|a| a.edit))
+        .filter(|m| rights.get(&m.user).is_some_and(|a| a.edit))
         .map(|m| m.user)
         .collect()
 }
@@ -253,7 +255,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         space: SpaceId,
         item: ItemId,
     ) -> Result<Requested, ChangePasswordError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.confirmed_actor(actor.user)?;
         let collection = self.collection_of(&state, space, item).await?;
         authorize_ask(&state, actor.user, collection)?;
@@ -303,7 +305,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         space: SpaceId,
         item: ItemId,
     ) -> Result<bool, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         state.confirmed_actor(actor.user)?;
         match self.collection_of(&state, space, item).await {
             Ok(collection) => authorize_clear(&state, actor.user, collection)?,
@@ -340,7 +342,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
         actor: &Actor,
         space: SpaceId,
     ) -> Result<Vec<ChangePasswordRequest>, SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         let me = state.confirmed_actor(actor.user)?;
         let privileged = matches!(me.role, SpaceRole::Owner | SpaceRole::Admin);
         let all = self.requests.requests_of(space).await?;
@@ -356,12 +358,13 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
             .collect();
         let live: BTreeSet<ItemId> = self
             .items
-            .get_many(&ids)
+            .sizes_of(&ids)
             .await?
             .into_iter()
-            .filter(|i| !i.is_tombstone() && i.owner == Owner::Space(space))
+            .filter(|i| !i.tombstone && i.owner == Owner::Space(space))
             .map(|i| i.id)
             .collect();
+        let rights = state.access_of(actor.user);
         let mut out = Vec::new();
         for request in all {
             let Some(collection) = collections.get(&request.item) else {
@@ -370,7 +373,7 @@ impl<R: SpaceRepo, I: ItemStore, Q: ChangePasswordRepo, V: EventLog, C: Clock>
             if state.collection(*collection).is_none() {
                 continue;
             }
-            if !privileged && state.access(actor.user, *collection).is_none() {
+            if !privileged && !rights.contains_key(collection) {
                 continue;
             }
             if live.contains(&request.item) {

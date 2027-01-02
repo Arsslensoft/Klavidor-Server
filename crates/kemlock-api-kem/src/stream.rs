@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// How large a piece of a streamed list may be. Hyper reads the first piece before it has room
+/// to send, so a whole batch of records would sit in memory for a client that takes nothing.
+const LIST_PIECE: usize = 16 * 1024;
+
 struct Walk<S, N> {
     /// `None` once the closing is written.
     state: Option<S>,
@@ -16,6 +20,8 @@ struct Walk<S, N> {
     opening: Option<String>,
     first: bool,
     closing: &'static str,
+    /// What is left of a piece longer than [`LIST_PIECE`].
+    pending: Bytes,
 }
 
 /// Answers `opening`, the elements `next` gives (each one a JSON value) with commas between them,
@@ -38,8 +44,13 @@ where
         opening: Some(opening),
         first: true,
         closing,
+        pending: Bytes::new(),
     };
     let pieces = futures_util::stream::unfold(start, |mut walk| async move {
+        if !walk.pending.is_empty() {
+            let piece = walk.pending.split_to(walk.pending.len().min(LIST_PIECE));
+            return Some((Ok::<_, std::io::Error>(piece), walk));
+        }
         if let Some(opening) = walk.opening.take() {
             return Some((Ok::<_, std::io::Error>(Bytes::from(opening)), walk));
         }
@@ -58,7 +69,9 @@ where
                     }
                     if !piece.is_empty() {
                         walk.state = Some(state);
-                        return Some((Ok(Bytes::from(piece)), walk));
+                        walk.pending = Bytes::from(piece);
+                        let out = walk.pending.split_to(walk.pending.len().min(LIST_PIECE));
+                        return Some((Ok(out), walk));
                     }
                 }
                 Ok(None) => return Some((Ok(Bytes::from(walk.closing)), walk)),
@@ -112,6 +125,7 @@ pub(crate) fn cut_when_idle(response: Response, idle: Duration) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     fn counted(held: Arc<()>) -> Response {
         json_list("[".to_owned(), "]", (0_u32, held), |(n, held)| async move {
@@ -139,5 +153,30 @@ mod tests {
             .await
             .expect("read");
         assert!(bytes.ends_with(b"99]"));
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_handed_out_in_pieces_of_bytes() {
+        let big = "x".repeat(LIST_PIECE + 50);
+        let response = json_list("[".to_owned(), "]", 0_u32, {
+            let big = big.clone();
+            move |n| {
+                let big = big.clone();
+                async move { Ok::<_, String>((n < 1).then(|| (vec![format!("\"{big}\"")], n + 1))) }
+            }
+        });
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.expect("opening").expect("bytes");
+        assert_eq!(&first[..], b"[");
+        let second = body.next().await.expect("piece").expect("bytes");
+        assert!(second.len() <= LIST_PIECE, "{}", second.len());
+        let mut rest = second.to_vec();
+        while let Some(piece) = body.next().await {
+            let piece = piece.expect("bytes");
+            assert!(piece.len() <= LIST_PIECE, "{}", piece.len());
+            rest.extend_from_slice(&piece);
+        }
+        assert!(rest.starts_with(b"\"xxx"));
+        assert!(rest.ends_with(b"]"));
     }
 }

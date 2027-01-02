@@ -15,6 +15,9 @@ use crate::sso::ports::{OidcProvider, SsoSettingsRepo};
 use crate::sso::state::{PURPOSE_OPEN, PURPOSE_STATE, SsoAddress, SsoState, seal_value};
 use kemlock_domain::DeviceKind;
 
+/// How far behind the server's the provider's clock may be when it says when someone signed in.
+const AUTH_TIME_LEEWAY_SECS: i64 = 60;
+
 #[derive(Debug)]
 pub struct SsoStart<R, O, S, E> {
     pub repos: R,
@@ -38,6 +41,12 @@ pub struct StartInput {
     /// What the device says it is. `KemlockBrowser` may end the trip at an allowlisted
     /// extension's redirect address, and no other kind may.
     pub device_kind: DeviceKind,
+    /// The device takes this sign-in only if the provider shows that the person signed in for
+    /// it, as the web vault does to open a vault that was locked. Every sign-in is asked of the
+    /// provider that way; this one is refused otherwise.
+    pub fresh_login: bool,
+    /// What the device calls itself, shown on the callback page before the code is released.
+    pub device_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +86,7 @@ impl<R: SsoSettingsRepo, O: OidcProvider, S: SecretSeal, E: Platform> SsoStart<R
         let code_verifier = b64url::encode(&self.env.bytes::<32>());
         let through_server = self.config.opens_here_first(&input.redirect);
         let expires_at = (self.env.now() + self.config.state_ttl).unix_timestamp();
+        let fresh_after = Some(self.env.now().unix_timestamp() - AUTH_TIME_LEEWAY_SECS);
         let state = seal_value(
             &self.seal,
             PURPOSE_STATE,
@@ -89,6 +99,13 @@ impl<R: SsoSettingsRepo, O: OidcProvider, S: SecretSeal, E: Platform> SsoStart<R
                 redirect: input.redirect,
                 jkt: input.jkt,
                 browser: input.device_kind == DeviceKind::KemlockBrowser,
+                fresh_after,
+                must_be_fresh: input.fresh_login,
+                device_name: input
+                    .device_name
+                    .as_deref()
+                    .map(kemlock_domain::Device::clean_name)
+                    .filter(|name| name != "Unnamed device"),
             },
         );
         let authorization_url = self

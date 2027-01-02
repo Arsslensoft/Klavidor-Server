@@ -25,6 +25,9 @@ pub const MAX_PUSH_TOKEN_LEN: usize = 512;
 /// The most UnifiedPush endpoints one account may register (one per device).
 pub const MAX_UNIFIEDPUSH_PER_USER: usize = 20;
 
+/// The most iPhone tokens one account may register (one per device).
+pub const MAX_APNS_PER_USER: usize = 20;
+
 /// Which service a push token is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PushKind {
@@ -494,23 +497,24 @@ impl<D: DeviceRepo, R: PushRepo, C: Clock> RegisterPushToken<D, R, C> {
             keys,
             updated_at: self.clock.now(),
         };
-        if kind == PushKind::UnifiedPush {
-            // Each endpoint is a connection the server makes on every nudge, so an account may
-            // hold only so many. A device replacing its own endpoint doesn't count twice. The
-            // store counts and writes in one step, so registrations that arrive together can't
-            // each find room for one more.
-            self.push
-                .put_registration_within_cap(&registration, MAX_UNIFIEDPUSH_PER_USER)
-                .await?
-                .map_err(|PushCapReached| {
-                    AppError::Invalid(
-                        "the account already has 20 UnifiedPush endpoints; sign out of a device \
-                         first",
-                    )
-                })?;
+        // Each token is a push the server sends on every nudge, so an account may hold only so
+        // many. A device replacing its own doesn't count twice. The store counts and writes in one
+        // step, so registrations that arrive together can't each find room for one more.
+        let (cap, full) = if kind == PushKind::UnifiedPush {
+            (
+                MAX_UNIFIEDPUSH_PER_USER,
+                "the account already has 20 UnifiedPush endpoints; sign out of a device first",
+            )
         } else {
-            self.push.put_registration(&registration).await?;
-        }
+            (
+                MAX_APNS_PER_USER,
+                "the account already has 20 iPhones registered; sign out of a device first",
+            )
+        };
+        self.push
+            .put_registration_within_cap(&registration, cap)
+            .await?
+            .map_err(|PushCapReached| AppError::Invalid(full))?;
         Ok(())
     }
 
@@ -827,6 +831,29 @@ mod tests {
         assert_eq!(early.max(Nudge::Sync), early);
         assert_eq!(early.max(late), late);
         assert_eq!((Nudge::Sync.kind(), late.kind()), ("sync", "approval"));
+    }
+
+    #[tokio::test]
+    async fn an_account_holds_at_most_twenty_iphone_tokens() {
+        let (case, actor, push) = setup();
+        for i in 0..MAX_APNS_PER_USER {
+            push.put_registration(&PushRegistration {
+                device: DeviceId::random(),
+                user: actor.user,
+                kind: PushKind::Apns,
+                token: format!("{i:04x}"),
+                keys: None,
+                updated_at: datetime!(2026-11-23 12:00 UTC),
+            })
+            .await
+            .expect("stores");
+        }
+        let refused = case.register(&actor, PushKind::Apns, "aa01").await;
+        assert!(matches!(refused, Err(AppError::Invalid(_))), "{refused:?}");
+        // A UnifiedPush endpoint is counted apart.
+        case.register(&actor, PushKind::UnifiedPush, "https://ntfy.example.org/up")
+            .await
+            .expect("stores");
     }
 
     #[tokio::test]

@@ -22,6 +22,12 @@
 //! a rotation run as root wrote. A new key is readable by that user, or its group where the old
 //! one was, and by nobody else.
 //!
+//! That user owns the folder, so a rotation run as root trusts nothing in it: it reads plain files
+//! only, never through a link, writes every file anew beside its place, and takes no mode bit
+//! beyond the owner's and the group's reading and the owner's writing. A new key's file that the
+//! operator named may be reached through links, as a mounted secret's is, where that user can't
+//! have placed them.
+//!
 //! Access tokens end, since their key is derived from the server key, and clients get new ones
 //! with their refresh tokens. The token signing key of an earlier release, which nothing reads
 //! now, still moves, so that a server rolled back after a rotation starts: it is made anew, since
@@ -120,7 +126,7 @@ pub(crate) fn sealed_files() -> [(&'static str, &'static str); 5] {
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
+    match keys::read_plain(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("can't read {} as this user: {e}", path.display())),
@@ -135,6 +141,62 @@ fn read_key(path: &Path) -> Result<Option<[u8; 32]>, String> {
     keys::server_key_from_file(&bytes)
         .map(Some)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Whether the links in `folder` can only be the operator's: it is outside the data folder, and on
+/// a read-only mount, or root's or that of whoever runs this with nobody else writing in it.
+#[cfg(unix)]
+fn operators_folder(folder: &Path, data: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = std::fs::canonicalize(folder)?;
+    if folder.starts_with(std::fs::canonicalize(data)?) {
+        return Ok(false);
+    }
+    let mounted = rustix::fs::statvfs(&folder)?.f_flag;
+    if mounted.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+        return Ok(true);
+    }
+    let meta = std::fs::metadata(&folder)?;
+    let me = rustix::process::geteuid().as_raw();
+    Ok((meta.uid() == 0 || meta.uid() == me) && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+fn operators_folder(folder: &Path, data: &Path) -> io::Result<bool> {
+    Ok(!std::fs::canonicalize(folder)?.starts_with(std::fs::canonicalize(data)?))
+}
+
+/// The file at the end of the links from `path`, which the operator named: a mounted secret
+/// reaches its file through some. Each one followed is in a folder [`operators_folder`] accepts.
+fn behind_links(path: &Path, data: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_owned();
+    for _ in 0..8 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => {}
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(current),
+        }
+        let folder = folder_of(&current);
+        if !operators_folder(folder, data)? {
+            break;
+        }
+        current = folder.join(std::fs::read_link(&current)?);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "it is a link that the server's user could have placed: name the file itself, or put the \
+         link in a folder outside the data folder that only root or you can write in",
+    ))
+}
+
+/// The new key `path` holds, if the file is there. `named`: the operator gave the path.
+fn read_new_key(path: &Path, data: &Path, named: bool) -> Result<Option<[u8; 32]>, String> {
+    if !named {
+        return read_key(path);
+    }
+    let file = behind_links(path, data)
+        .map_err(|e| format!("can't read {} as this user: {e}", path.display()))?;
+    read_key(&file)
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -158,17 +220,40 @@ struct Access {
 }
 
 #[cfg(unix)]
-fn access_of(path: &Path) -> Option<Access> {
+fn access_from(meta: &std::fs::Metadata) -> Access {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|meta| Access {
+    Access {
         uid: meta.uid(),
         gid: meta.gid(),
-        mode: meta.mode() & 0o7777,
-    })
+        // No setuid, setgid or execute bit, and nothing for others, whatever the file has.
+        mode: meta.mode() & 0o640,
+    }
+}
+
+/// Who a file of the data folder belongs to. A link says nothing: its target's owner and mode are
+/// not the server's.
+#[cfg(unix)]
+fn access_of(path: &Path) -> Option<Access> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| !meta.is_symlink())
+        .map(|meta| access_from(&meta))
+}
+
+/// Like [`access_of`] for a file the operator named in a setting, which a mounted secret often
+/// reaches through a link.
+#[cfg(unix)]
+fn access_of_setting(path: &Path) -> Option<Access> {
+    std::fs::metadata(path).ok().map(|meta| access_from(&meta))
 }
 
 #[cfg(not(unix))]
 fn access_of(_path: &Path) -> Option<Access> {
+    None
+}
+
+#[cfg(not(unix))]
+fn access_of_setting(_path: &Path) -> Option<Access> {
     None
 }
 
@@ -259,18 +344,6 @@ fn create_as(path: &Path, bytes: &[u8], access: Option<Access>, must: bool) -> R
         // A file system without links.
         Err(_) if path.exists() => Err(taken()),
         Err(_) => make_file(path, bytes, access, must),
-    }
-}
-
-/// Gives a file that is there its owner and mode again, after something wrote it anew.
-fn give_back(path: &Path, access: Option<Access>) -> Result<(), String> {
-    let Some(wanted) = access else {
-        return Ok(());
-    };
-    match std::fs::File::open(path) {
-        Ok(file) => give(&file, wanted).map_err(|e| not_given(path, wanted, e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("can't read {}: {e}", path.display())),
     }
 }
 
@@ -444,7 +517,7 @@ pub async fn rotate_server_key(
         }
     };
     // Looked at to know whose claim to take over; read again once the claim is held.
-    let there = read_key(&new_path)?;
+    let there = read_new_key(&new_path, data, external)?;
     if external && there == Some(*old) {
         return Err(
             "the key in --new-key-file is the one the server is set to: set the server back to \
@@ -457,7 +530,10 @@ pub async fn rotate_server_key(
     let server = server_access(config);
     let key_access = if external {
         new_key_access(
-            config.server_key_file.as_deref().and_then(access_of),
+            config
+                .server_key_file
+                .as_deref()
+                .and_then(access_of_setting),
             server,
         )
     } else {
@@ -466,6 +542,20 @@ pub async fn rotate_server_key(
             ..access
         })
     };
+    // Refused before anything changes: such a file is never read or written through.
+    for name in sealed_files()
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([STAGED_IDENTITY, SERVER_KEY_FILE])
+    {
+        let path = data.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            return Err(format!(
+                "{} is a link or not a plain file: put the file itself there. Nothing was changed",
+                path.display()
+            ));
+        }
+    }
     // Read before anything is written, which could change who a file belongs to.
     let files: Vec<_> = sealed_files()
         .into_iter()
@@ -667,7 +757,7 @@ async fn claimed(
     } else {
         read_key(&plan.data.join(SERVER_KEY_FILE)).map_err(unmoved)?
     };
-    let there = read_key(plan.new_path).map_err(unmoved)?;
+    let there = read_new_key(plan.new_path, plan.data, plan.external).map_err(unmoved)?;
     if current.is_some_and(|key| key != *plan.old)
         || there != plan.new_key_there.then_some(*plan.new)
     {
@@ -733,7 +823,8 @@ async fn claimed(
         .await
         .map_err(unmoved)?;
     // A run after a crash goes by the file: it has to hold the key the database moves to.
-    if read_key(plan.new_path).map_err(unmoved)? != Some(*plan.new) {
+    let there = read_new_key(plan.new_path, plan.data, plan.external).map_err(unmoved)?;
+    if there != Some(*plan.new) {
         return Err(unmoved("the new key's file changed while this ran"));
     }
     let report = store
@@ -752,7 +843,7 @@ async fn claimed(
     if plan.external {
         // The file is what the operator gives the server: see that it still holds the key.
         let mut path = plan.new_path.to_owned();
-        match read_key(&path) {
+        match read_new_key(&path, plan.data, true) {
             Ok(Some(key)) if key == *plan.new => {}
             Ok(None) => create_as(&path, bytes, plan.key_access, false).map_err(moved)?,
             // Somebody else's file is left as it is.
@@ -766,7 +857,7 @@ async fn claimed(
                 ));
             }
         }
-        if let Some(Access { uid, gid, mode }) = access_of(&path) {
+        if let Some(Access { uid, gid, mode }) = access_of_setting(&path) {
             warnings.push(format!(
                 "the server must be able to read {}: it is uid {uid}, group {gid}, mode {mode:o}",
                 path.display()
@@ -832,7 +923,11 @@ async fn settle_files(
         };
         if old.open(purpose, &sealed).is_ok() || new.open(purpose, &sealed).is_ok() {
             shared_keys::settle(store, plan.data, name, &mut None).await?;
-            give_back(&path, *access)?;
+            // Written anew with its owner, never changed where it is: a link put there meanwhile
+            // is replaced, not followed.
+            if let (Some(_), Some(bytes)) = (access, read_optional(&path)?) {
+                write_as(&path, &bytes, *access)?;
+            }
         } else if store
             .shared_file(name)
             .await
@@ -873,7 +968,19 @@ async fn write_files(
 ) -> Result<(), String> {
     for (name, purpose, access) in &plan.files {
         let path = plan.data.join(name);
-        if let Some(copy) = store.shared_file(name).await.map_err(|e| e.to_string())? {
+        // The database is the server user's to write, so its copy is written out only when it is
+        // what the rotation sealed. The staged identity has no copy of its own: a row under its
+        // name is not one a server wrote.
+        let copy = if *name == STAGED_IDENTITY {
+            None
+        } else {
+            store
+                .shared_file(name)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|copy| new.open(purpose, copy).is_ok())
+        };
+        if let Some(copy) = copy {
             write_as(&path, &copy, *access)?;
         } else if let Some(sealed) = read_optional(&path)?
             && new.open(purpose, &sealed).is_err()
@@ -1456,6 +1563,102 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// The server's user owns the folder and the database: a row it adds is not written out.
+    #[tokio::test]
+    async fn a_staged_identity_is_never_taken_from_the_database() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let data = dir.path();
+        let config = config_of(data, &[]);
+        started(&config).await;
+        let store = open_store(&config).await.expect("a store");
+        store
+            .put_shared_file(STAGED_IDENTITY, b"planted")
+            .await
+            .expect("stored");
+        store.close().await.expect("closed");
+        rotate_server_key(&config, &RotateOptions::default())
+            .await
+            .expect("rotated");
+        assert!(!data.join(STAGED_IDENTITY).exists());
+    }
+
+    /// A link in the data folder is not followed: nothing of its target is read or changed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_the_data_folder_stops_it_before_anything() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in [STAGED_IDENTITY, keys::OPAQUE_SETUP_FILE] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let outside = tempfile::tempdir().expect("another");
+            let data = dir.path();
+            let config = config_of(data, &[]);
+            started(&config).await;
+            let target = outside.path().join("target");
+            std::fs::write(&target, b"someone else's").expect("written");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4755))
+                .expect("mode");
+            let _ = std::fs::remove_file(data.join(name));
+            std::os::unix::fs::symlink(&target, data.join(name)).expect("linked");
+            let refused = rotate_server_key(&config, &RotateOptions::default())
+                .await
+                .expect_err("refused");
+            assert!(refused.contains("link"), "{refused}");
+            assert!(!data.join(NEW_KEY_FILE).exists());
+            assert_eq!(std::fs::read(&target).expect("there"), b"someone else's");
+            let mode = std::fs::metadata(&target)
+                .expect("there")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o4755, "{name}");
+        }
+    }
+
+    /// A mounted secret reaches its file through links, which a rotation has to follow, and a
+    /// link someone else could have placed must not be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_key_is_read_through_the_operators_links_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mount = tempfile::tempdir().expect("another");
+        let data = dir.path();
+        let secret = data.join("secret");
+        std::fs::write(&secret, "2".repeat(64)).expect("written");
+        let name = secret.to_string_lossy().into_owned();
+        let config = config_of(data, &[("KEMLOCK_SERVER_KEY_FILE", name)]);
+        started(&config).await;
+        // As Kubernetes lays a Secret volume out.
+        let version = mount.path().join("..version");
+        std::fs::create_dir(&version).expect("a folder");
+        std::fs::write(version.join("next.key"), "3".repeat(64)).expect("written");
+        symlink("..version", mount.path().join("..data")).expect("linked");
+        symlink("..data/next.key", mount.path().join("next.key")).expect("linked");
+        symlink(version.join("next.key"), data.join("next.key")).expect("linked");
+        let chmod = |mode| {
+            std::fs::set_permissions(mount.path(), std::fs::Permissions::from_mode(mode))
+                .expect("mode");
+        };
+        let config = &config;
+        let rotate = move |new_key: PathBuf| async move {
+            let options = RotateOptions {
+                new_key_file: Some(new_key),
+                ..RotateOptions::default()
+            };
+            rotate_server_key(config, &options).await
+        };
+
+        chmod(0o777);
+        for link in [mount.path().join("next.key"), data.join("next.key")] {
+            let refused = rotate(link).await.expect_err("refused");
+            assert!(refused.contains("could have placed"), "{refused}");
+        }
+        chmod(0o755);
+        let done = rotate(mount.path().join("next.key"))
+            .await
+            .expect("rotated");
+        assert_eq!(done.new_key_file, Some(mount.path().join("next.key")));
     }
 
     /// Root writes into any folder, so this says nothing as root.

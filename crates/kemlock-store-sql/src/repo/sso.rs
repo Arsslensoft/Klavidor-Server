@@ -3,6 +3,7 @@
 use crate::convert::utc;
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::begin_locked;
+use crate::repo::federation_spaces::refuse_named_id;
 use crate::repo::passkeys::has_password;
 use crate::repo::users::{insert_account, release_address};
 use crate::store::SqlStore;
@@ -115,6 +116,7 @@ impl SsoIdentityRepo for SqlStore {
         identity: &SsoIdentity,
     ) -> Result<(), StoreError> {
         let txn = self.writer().begin().await.store()?;
+        refuse_named_id(&txn, user.id).await?;
         release_address(&txn, self.origin(), &user.email, user.id).await?;
         insert_account(&txn, user, self.columns()).await?;
         identities::Entity::insert(identities::active(identity))
@@ -399,27 +401,29 @@ impl SsoIdentityRepo for SqlStore {
 /// Whether a removal stands against this session: the account removed this identity and hasn't
 /// allowed it again, or holds a removal of its provider and this one is neither linked to it nor
 /// the one allowed again.
-async fn removed_refuses(
+pub(super) async fn removed_refuses(
     txn: &DatabaseTransaction,
-    session: &SsoSession,
+    user: UserId,
+    issuer: &str,
+    subject: &str,
 ) -> Result<bool, StoreError> {
     let removed = removed::Entity::find()
-        .filter(removed::Column::UserId.eq(session.user.0))
-        .filter(removed::Column::Issuer.eq(session.issuer.as_str()))
+        .filter(removed::Column::UserId.eq(user.0))
+        .filter(removed::Column::Issuer.eq(issuer))
         .all(txn)
         .await
         .store()?;
-    if let Some(own) = removed.iter().find(|row| row.subject == session.subject) {
+    if let Some(own) = removed.iter().find(|row| row.subject == subject) {
         return Ok(own.allowed_at.is_none());
     }
     if removed.is_empty() {
         return Ok(false);
     }
-    let linked = identities::Entity::find_by_id((session.issuer.clone(), session.subject.clone()))
+    let linked = identities::Entity::find_by_id((issuer.to_owned(), subject.to_owned()))
         .one(txn)
         .await
         .store()?;
-    Ok(!linked.is_some_and(|link| link.user_id == session.user.0))
+    Ok(!linked.is_some_and(|link| link.user_id == user.0))
 }
 
 impl SqlStore {
@@ -430,7 +434,7 @@ impl SqlStore {
     /// link was removed finds it so and is refused with `SignInRemoved`.
     pub(crate) async fn put_sso_session(&self, session: &SsoSession) -> Result<(), StoreError> {
         let txn = begin_locked(self, session.user).await?;
-        if removed_refuses(&txn, session).await? {
+        if removed_refuses(&txn, session.user, &session.issuer, &session.subject).await? {
             return Err(StoreError::SignInRemoved);
         }
         // The identity the account allowed again has signed in: its removal is settled.

@@ -29,6 +29,9 @@ Environment=KEMLOCK_SIGNUPS_ALLOWED=false
 # Environment=KEMLOCK_TRUSTED_PROXIES=10.0.2.2
 # A single sign-on provider on a private network or on this machine is refused without:
 # Environment=KEMLOCK_SSO_ALLOW_PRIVATE=true
+# A locked web vault opens with single sign-on only when the provider says when the person
+# signed in. Set this if the provider never says:
+# Environment=KEMLOCK_SSO_ALLOW_UNPROVEN_UNLOCK=true
 # The server key, from a Podman secret instead of /data/server.key. A server that has data already
 # must get its own key: `podman secret create kemlock-server-key <its server.key>`, then delete
 # the file from the volume once a start with the secret works.

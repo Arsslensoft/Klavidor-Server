@@ -206,6 +206,7 @@ const REFUSED: Readonly<Record<string, MessageId>> = {
   'stale-manifest': 'error.changedMeanwhile',
   'stale-recovery-key': 'error.changedMeanwhile',
   'too-many-change-password-requests': 'error.tooManyRequests',
+  'upload-in-progress': 'error.uploadRunning',
   'upload-interrupted': 'error.uploadBroke',
 };
 

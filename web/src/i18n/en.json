@@ -122,6 +122,7 @@
   "error.tooLarge": "That is more than can be sent in one step, so nothing was changed. Try with less at a time.",
   "error.tooManyRequests": "This space has too many open requests to change a password. Close some first.",
   "error.uploadBroke": "The upload broke off before the end. Try again.",
+  "error.uploadRunning": "This file is still being uploaded. Wait for it to finish.",
   "error.uploadSlow": "The upload was too slow and the server stopped waiting. Try again on a faster connection.",
 
   "state.loading": "Loading",
@@ -370,6 +371,8 @@
   "sso.notConfigured": "Single sign-on is not set up on this server. Sign in with your master password.",
   "sso.providerFailed": "Your provider could not finish signing you in. Try again in a moment.",
   "sso.tokenRefused": "The server could not accept your provider's answer. Ask your administrator to check the single sign-on settings.",
+  "sso.notFresh": "Your provider did not ask you to sign in again, so your vault stays locked. Sign out of your provider, then try again. If that does not help, ask your administrator, and open your vault another way: with a passkey, from another device, or with your Recovery Kit.",
+  "sso.noSignInTime": "Your provider did not say when you signed in, so single sign-on can't open your vault. Your administrator can set the provider up to say it. Until then, open your vault another way: with a passkey, from another device, or with your Recovery Kit.",
   "sso.emailNotVerified": "Your provider did not say your email address is verified, and this server only accepts verified addresses. Ask your administrator to have the provider mark it verified.",
   "sso.domainNotVerified": "Your email address's domain has not been verified on this server, so single sign-on cannot sign you in. Ask your administrator.",
   "sso.linkingOff": "An account with your email address is already here, and this server does not link single sign-on to it. Sign in with your master password.",
@@ -445,7 +448,8 @@
   "unlock.kit.stale": "This account's kit is for an older key and opens nothing. Use the master password.",
   "unlock.kit.wrong": "These pieces do not open this account's kit. They may be from an older kit that was replaced.",
   "unlock.notYou": "Not you? Sign out",
-  "unlock.ssoRequired": "A shared space you belong to asks for single sign-on, so your master password can't open the vault here. Approve on another device, or use your Recovery Kit.",
+  "unlock.ssoRequired": "A shared space you belong to asks for single sign-on, so your master password can't open the vault here. Sign in with your provider again, approve on another device, or use your Recovery Kit.",
+  "unlock.ssoRequiredNoCopy": "A shared space you belong to asks for single sign-on, so your master password can't open the vault here, and this browser keeps no copy that signing in could open. Approve on another device, or use your Recovery Kit.",
 
   "shell.skip": "Skip to the content",
   "shell.search": "Search the vault",

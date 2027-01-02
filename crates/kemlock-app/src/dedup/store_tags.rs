@@ -10,9 +10,11 @@ use super::ports::TagStore;
 use crate::authenticate::Actor;
 use crate::ports::ItemStore;
 use crate::spaces::SpaceRepo;
+use kemlock_domain::dedup::MAX_TAGS_PER_OWNER;
 use kemlock_domain::spaces::SpaceState;
 use kemlock_domain::{Item, ItemId, MatchingSettings, Owner, Revision, TagSet};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 
 /// What became of the tags that came with a write.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,17 @@ pub struct StoreTags<T, R> {
     pub spaces: R,
 }
 
+/// What a batch has read and stored for one owner.
+struct OwnerTags {
+    settings: MatchingSettings,
+    /// The space's state, for a space with matching on.
+    space: Option<SpaceState>,
+    /// How many tags the owner had, and has been given since.
+    kept: u64,
+    /// The items whose tags were stored, in the order they were.
+    written: Vec<ItemId>,
+}
+
 impl<T: TagStore, R: SpaceRepo> StoreTags<T, R> {
     /// Stores `tags` for `item`, which was just written. Nothing is stored for a deleted item.
     pub async fn after_write(
@@ -50,67 +63,113 @@ impl<T: TagStore, R: SpaceRepo> StoreTags<T, R> {
         item: &Item,
         tags: TagSet,
     ) -> Result<TagOutcome, DedupError> {
-        let settings = self.tags.settings(item.owner).await?;
-        self.store(actor, &settings, item, tags).await
+        let tags = HashMap::from([(item.id, tags)]);
+        let mut out = self
+            .after_batch(actor, std::slice::from_ref(item), tags)
+            .await?;
+        Ok(out
+            .pop()
+            .map_or_else(TagOutcome::ignored, |(_, outcome)| outcome))
     }
 
     /// [`after_write`](Self::after_write) for a batch: the writes that carried tags, by item id.
-    /// Returns an outcome for each of those items, in the order of `items`.
+    /// Returns an outcome for each of those items, in the order of `items`. All the tags are stored
+    /// first, and the matches of each owner's items are then read once.
     pub async fn after_batch(
         &self,
         actor: &Actor,
         items: &[Item],
         mut tags: HashMap<ItemId, TagSet>,
     ) -> Result<Vec<(ItemId, TagOutcome)>, DedupError> {
-        let mut settings: HashMap<Owner, MatchingSettings> = HashMap::new();
+        let mut owners: HashMap<Owner, OwnerTags> = HashMap::new();
         let mut out = Vec::new();
         for item in items {
             let Some(set) = tags.remove(&item.id) else {
                 continue;
             };
-            if let std::collections::hash_map::Entry::Vacant(slot) = settings.entry(item.owner) {
-                slot.insert(self.tags.settings(item.owner).await?);
-            }
-            let Some(current) = settings.get(&item.owner) else {
-                continue;
+            let owner = match owners.entry(item.owner) {
+                Entry::Occupied(found) => found.into_mut(),
+                Entry::Vacant(slot) => slot.insert(self.owner_tags(actor, item.owner).await?),
             };
-            out.push((item.id, self.store(actor, current, item, set).await?));
+            let stored = self.store(owner, item, &set).await?;
+            out.push((
+                item.id,
+                TagOutcome {
+                    stored,
+                    matches: Vec::new(),
+                },
+            ));
+        }
+        for (owner, read) in &owners {
+            if read.written.is_empty() {
+                continue;
+            }
+            let mut matches = self
+                .tags
+                .matches_many(*owner, read.settings.version, &read.written)
+                .await?;
+            if let Some(space) = &read.space {
+                let all: BTreeSet<ItemId> = matches.values().flatten().copied().collect();
+                if !all.is_empty() {
+                    let all: Vec<ItemId> = all.into_iter().collect();
+                    let seen = visible(&self.spaces, space, actor.user, &all).await?;
+                    for found in matches.values_mut() {
+                        found.retain(|item| seen.contains(item));
+                    }
+                }
+            }
+            for (id, outcome) in &mut out {
+                if let Some(found) = matches.remove(&*id) {
+                    outcome.matches = found;
+                }
+            }
         }
         Ok(out)
     }
 
+    /// What storing an owner's tags needs. Who may see the matches is settled here, before anything
+    /// is stored: a failure must not leave stored tags that the answer then calls not stored.
+    async fn owner_tags(&self, actor: &Actor, owner: Owner) -> Result<OwnerTags, DedupError> {
+        let settings = self.tags.settings(owner).await?;
+        let mut read = OwnerTags {
+            settings,
+            space: None,
+            kept: 0,
+            written: Vec::new(),
+        };
+        if read.settings.enabled {
+            if let Owner::Space(_) = owner {
+                read.space = authorize(&self.spaces, actor.user, owner, Need::Read).await?;
+            }
+            read.kept = self.tags.tag_count(owner).await?;
+        }
+        Ok(read)
+    }
+
+    /// Whether `tags` were stored for `item`.
     async fn store(
         &self,
-        actor: &Actor,
-        settings: &MatchingSettings,
+        owner: &mut OwnerTags,
         item: &Item,
-        tags: TagSet,
-    ) -> Result<TagOutcome, DedupError> {
-        if item.is_tombstone() || !settings.enabled || tags.version != settings.version {
-            return Ok(TagOutcome::ignored());
+        tags: &TagSet,
+    ) -> Result<bool, DedupError> {
+        let count = tags.tags.len() as u64;
+        if item.is_tombstone()
+            || !owner.settings.enabled
+            || tags.version != owner.settings.version
+            || (count > 0 && owner.kept.saturating_add(count) > MAX_TAGS_PER_OWNER)
+        {
+            return Ok(false);
         }
-        // Who may see the matches is settled before anything is stored: a failure here must not
-        // leave stored tags that the answer then calls not stored.
-        let state = match item.owner {
-            Owner::Space(_) => authorize(&self.spaces, actor.user, item.owner, Need::Read).await?,
-            Owner::User(_) => None,
-        };
         let stored = self
             .tags
-            .put_tags(item.owner, item.id, item.revision, &tags)
+            .put_tags(item.owner, item.id, item.revision, tags)
             .await?;
-        if !stored {
-            return Ok(TagOutcome::ignored());
+        if stored {
+            owner.kept = owner.kept.saturating_add(count);
+            owner.written.push(item.id);
         }
-        let matches = self
-            .tags
-            .matches(item.owner, settings.version, item.id)
-            .await?;
-        let matches = narrow(&self.spaces, actor, state.as_ref(), matches).await?;
-        Ok(TagOutcome {
-            stored: true,
-            matches,
-        })
+        Ok(stored)
     }
 }
 
@@ -157,6 +216,12 @@ impl<T: TagStore, I: ItemStore, R: SpaceRepo> BackfillTags<T, I, R> {
                 item: id,
                 current: Some(item.revision),
             });
+        }
+        let count = tags.tags.len() as u64;
+        if count > 0
+            && self.tags.tag_count(item.owner).await?.saturating_add(count) > MAX_TAGS_PER_OWNER
+        {
+            return Err(DedupError::TooManyTags);
         }
         let stored = self.tags.put_tags(item.owner, id, expected, &tags).await?;
         if !stored {

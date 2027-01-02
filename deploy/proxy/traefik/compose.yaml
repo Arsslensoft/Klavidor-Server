@@ -15,6 +15,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./letsencrypt:/letsencrypt
+    networks:
+      default:
+        ipv4_address: 10.213.58.2 # KEMLOCK_TRUSTED_PROXIES below
 
   kemlock:
     image: ghcr.io/arsslensoft/klavidor-server:0.8
@@ -26,7 +29,7 @@ services:
     environment:
       KEMLOCK_DOMAIN: https://vault.example.com
       KEMLOCK_IP_HEADER: X-Forwarded-For
-      KEMLOCK_TRUSTED_PROXIES: 172.18.0.2 # Traefik's address on this network
+      KEMLOCK_TRUSTED_PROXIES: 10.213.58.2 # Traefik's address on this network
     volumes: [./kemlock-data:/data]
     labels:
       - traefik.enable=true
@@ -34,3 +37,15 @@ services:
       - traefik.http.routers.kemlock.entrypoints=websecure
       - traefik.http.routers.kemlock.tls.certresolver=le
       - traefik.http.services.kemlock.loadbalancer.server.port=8080
+
+# A fixed subnet, so that Traefik's address is the one Klavidor trusts. Containers with no address
+# of their own get one from ip_range only, so none of them can take Traefik's. If the subnet is in
+# use already, change it and both addresses above. On an existing setup, `docker compose down`
+# first, so that the network is made again.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.213.58.0/24
+          ip_range: 10.213.58.128/25
+          gateway: 10.213.58.1

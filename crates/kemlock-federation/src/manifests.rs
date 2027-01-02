@@ -4,7 +4,8 @@
 //! A server takes its peer's manifest in the same visit, after it has pulled the peer's items:
 //! the answer says what the peer held when it gave the manifest, and it is looked at only once
 //! the pull has passed all of that. A pull passes what it refuses, so the manifest is kept only
-//! when every item it lists is held here at that revision or later. The highest counter wins,
+//! when every item it lists is held here at that revision or later, but for one whose id this
+//! server holds for something else, which it can never take. The highest counter wins,
 //! whichever server it was written at. It is checked as a write of it is before anything is
 //! stored: signed under the signer's published bundle, by someone who may write it. A peer can
 //! pass a manifest on, not make one.
@@ -137,12 +138,23 @@ impl<S: FedStore> Replica<S> {
         }
         let held = self.store().item_revisions(vault).await?;
         // A tombstone this server never had is nothing missing: there is no older item to show.
-        let missing = opened.entries.iter().any(|entry| {
-            match held.get(&ItemId(Uuid::from_bytes(entry.item_id))) {
-                Some(revision) => *revision < entry.revision,
-                None => !entry.deleted,
+        // Nor is one this server can't take: it would hold back every later list of the vault for
+        // good. Clients still see that the item it lists is not served. The store is asked each
+        // time, so a mark can't outlive the other owner's item.
+        let mut missing = false;
+        for entry in &opened.entries {
+            let item = ItemId(Uuid::from_bytes(entry.item_id));
+            match held.get(&item) {
+                Some(revision) if *revision < entry.revision => missing = true,
+                Some(_) => {}
+                None if entry.deleted => {}
+                None if self.store().item_held_elsewhere(vault, item).await? => {}
+                None => missing = true,
             }
-        });
+            if missing {
+                break;
+            }
+        }
         if missing {
             return Ok(None);
         }
@@ -346,5 +358,81 @@ mod tests {
                 .expect("sync")
         );
         assert_eq!(counter(&b).await, Some(6));
+    }
+
+    #[tokio::test]
+    async fn an_item_whose_id_is_taken_here_does_not_hold_back_the_list() {
+        let ia = identity(1, NOW, &Suite::IMPLEMENTED);
+        let ib = identity(2, NOW, &Suite::IMPLEMENTED);
+        let (a_id, b_id) = (ia.server, ib.server);
+        let a = Replica::new(MemoryStore::new(a_id), Arc::new(ia.clone()));
+        let b = Replica::new(MemoryStore::new(b_id), Arc::new(ib.clone()));
+        a.pin_peer(&ib.descriptor, NOW).await.expect("pin");
+        b.pin_peer(&ia.descriptor, NOW).await.expect("pin");
+        let user = UserId::random();
+        let vault = Owner::User(user);
+        a.federate(vault, vec![b_id]).await.expect("federate");
+        b.accept_vault(vault, a_id, vec![b_id])
+            .await
+            .expect("accept");
+        let key = sig1::SigningKey::generate();
+        for server in [&a, &b] {
+            server.store().set_members(vault, vec![user]);
+            server.store().set_signer_bundle(user, bundle_of(&key));
+        }
+        let mut to_a = Direct {
+            remote: &a,
+            caller: b_id,
+        };
+
+        // B holds the id of one of the vault's items for another owner.
+        let item = ItemId::random();
+        a.store()
+            .put(draft(item, vault, None, 1, 1_000))
+            .expect("written");
+        b.store()
+            .put(draft(item, Owner::User(UserId::random()), None, 1, 1_000))
+            .expect("another owner's");
+        let pulled = b.pull(&mut to_a, a_id, vault).await.expect("pull");
+        assert_eq!(pulled.counts.refused, 1);
+
+        let entry = |item: ItemId| Entry::live(*item.0.as_bytes(), 1, b"item");
+        a.store()
+            .keep_manifest(&listing(user, &key, 3, vec![entry(item)]))
+            .await
+            .expect("stored");
+        assert!(
+            b.sync_manifest(&mut to_a, a_id, vault, NOW)
+                .await
+                .expect("sync")
+        );
+
+        // An item that is only missing still holds a list back.
+        a.store()
+            .keep_manifest(&listing(
+                user,
+                &key,
+                4,
+                vec![entry(item), entry(ItemId::random())],
+            ))
+            .await
+            .expect("stored");
+        assert!(
+            !b.sync_manifest(&mut to_a, a_id, vault, NOW)
+                .await
+                .expect("sync")
+        );
+
+        // Once that other owner's item is gone, the listed id is simply missing and the list waits.
+        b.store.drop_item(item);
+        a.store()
+            .keep_manifest(&listing(user, &key, 5, vec![entry(item)]))
+            .await
+            .expect("stored");
+        assert!(
+            !b.sync_manifest(&mut to_a, a_id, vault, NOW)
+                .await
+                .expect("sync")
+        );
     }
 }

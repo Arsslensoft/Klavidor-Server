@@ -27,6 +27,7 @@ import { createRestoreSteps } from './restoreSteps';
 import { RestoreRefused, type RestorePreview, acceptRestoredChain, keepReturned, restorePreview } from './restore';
 import { refreshSpaces } from './refresh';
 import {
+  acceptAddress,
   type SpaceDetail as Detail,
   AlreadyInSpace,
   ChainConflict,
@@ -61,6 +62,7 @@ import {
   resealItems,
   revokeGrant,
   sealPending,
+  sealingHeld,
   setGroupMembers,
   setPolicies,
   memberName,
@@ -221,7 +223,9 @@ export default function SpaceDetail() {
   // who holds keys, so a reader of a space is never asked anything.
   const sealedAt = useRef('');
   useEffect(() => {
-    if (!detail || detail.trust?.kind !== 'verified' || !detail.readable || detail.moved) return;
+    // Not marked as done while a restore holds it: it runs again once the returned members are
+    // removed or kept, which need not move the chain's head.
+    if (!detail || detail.trust?.kind !== 'verified' || !detail.readable || detail.moved || sealingHeld(detail)) return;
     const head = detail.trust.view.head;
     const at = `${spaceId}:${head?.seq ?? ''}:${head?.link ?? ''}`;
     if (sealedAt.current === at) return;
@@ -415,7 +419,9 @@ export default function SpaceDetail() {
           setReplaced(null);
           setReplacing({ phase: 'reading', done: 0, total: 0 });
           void change(() =>
-            replaceKeys(spaceDeps, detail, setReplacing, confirmHeld(false), confirmHeld(true)).catch((caught: unknown) => {
+            replaceKeys(spaceDeps, detail, setReplacing, confirmHeld(false), confirmHeld(true), {
+              ...(detail.unopened?.length ? { also: detail.unopened.map((failed) => failed.key) } : {}),
+            }).catch((caught: unknown) => {
               // The person said no: nothing was sent, and there is nothing to report.
               if (caught instanceof ReplaceCancelled) return undefined;
               throw caught;
@@ -446,6 +452,12 @@ export default function SpaceDetail() {
         accept: () => void change(() => api.accept(spaceId, 'me')),
         startConfirm: (member) => void startConfirm(member),
         startPin: (member) => void startConfirm(member, 'pin'),
+        acceptAddress: (member) => {
+          if (!detail) return;
+          void change(() =>
+            acceptAddress(spaceDeps, signedInAccount(spaceDeps, detail.view.me.user), member).then(() => true),
+          );
+        },
         reseal: async () => !!detail && (await worked(() => resealKeys(spaceDeps, detail))),
         cancelConfirm: () => setConfirming(null),
         confirm: () => {

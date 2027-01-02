@@ -44,3 +44,6 @@ schema:
   database_url: password?
   # Single sign-on with a provider on your own network or on this machine. Off when not set.
   sso_allow_private: bool?
+  # Lets a locked web vault open with single sign-on when the provider never says when the
+  # person signed in. Off when not set. An old sign-in is still refused.
+  sso_allow_unproven_unlock: bool?

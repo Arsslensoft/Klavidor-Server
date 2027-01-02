@@ -244,8 +244,13 @@ describe('UsersView', () => {
     const { onChangeOwner } = view();
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Change owner of s1aaaaaa' }));
+    // Each choice says its address, which nobody can borrow.
+    expect(screen.getByRole('option', { name: 'jordan@example.co (Jordan Lee)' })).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText('New owner of s1aaaaaa'), 'u1');
     await user.click(screen.getByRole('button', { name: 'Make owner' }));
+    expect(onChangeOwner).not.toHaveBeenCalled();
+    const ask = screen.getByRole('dialog', { name: 'Make jordan@example.co the owner?' });
+    await user.click(within(ask).getByRole('button', { name: 'Make owner' }));
     expect(onChangeOwner).toHaveBeenCalledWith(SPACES[0], 'u1');
   });
 
@@ -335,6 +340,10 @@ describe('a request that fails', () => {
 
     await user.click(screen.getByRole('button', { name: 'Change owner of s1aaaaaa' }));
     await user.click(screen.getByRole('button', { name: 'Make owner' }));
+    const ask = screen.getByRole('dialog');
+    await user.click(within(ask).getByRole('button', { name: 'Make owner' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
     expect(screen.getByRole('group', { name: /owner/i })).toBeInTheDocument();
 
     await openMenu('Jordan Lee');

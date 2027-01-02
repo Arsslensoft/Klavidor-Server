@@ -65,14 +65,23 @@ where
             .map(|(_, data)| data.mailbox))
     }
 
-    /// Sends a first code to `address`, to check it is one the person reads. An account that already has the method loses it here: it is on again once the code is
-    /// entered ([`TwoStep::email_confirm`]).
+    /// Sends a first code to `address`, to check it is one the person reads; the method is on once
+    /// the code is entered ([`TwoStep::email_confirm`]). An account that has it on already is
+    /// refused with `Duplicate`: it is taken off with a proof first.
     pub async fn email_begin(&self, user: UserId, address: &str) -> Result<(), AppError> {
         self.email_allowed()?;
         let address = address.trim();
         let to = Email::parse(address)
             .map_err(|_| AppError::Invalid("the email address isn't valid"))?;
-        self.two_factor.remove(user, TwoFactorMethod::Email).await?;
+        // Read under the account's lock: a method confirmed meanwhile stays on.
+        self.two_factor
+            .update_method(user, TwoFactorMethod::Email, |row| {
+                if row.is_some_and(|row| row.enabled) {
+                    return Err(AppError::Duplicate);
+                }
+                Ok((TwoFactorWrite::Keep, ()))
+            })
+            .await?;
         let now = self.env.now();
         // Asking for a new code does not give back the wrong entries the last one used: they carry
         // over while that code is still good, so a code can't be guessed at by asking again.
@@ -168,26 +177,45 @@ where
         Ok(())
     }
 
-    /// Turns the method on with what [`TwoStep::email_check`] accepted.
+    /// Turns the method on with what [`TwoStep::email_check`] accepted. `Duplicate` when it was
+    /// turned on since: that enrolment stays, with its mailbox.
     pub async fn email_store(&self, user: UserId, checked: EmailChecked) -> Result<(), AppError> {
         let EmailChecked { mut data, now } = checked;
         data.use_up();
+        let row = TwoFactor {
+            user,
+            method: TwoFactorMethod::Email,
+            sealed_secret: sealed_row(&self.seal, PURPOSE_EMAIL, user, &data),
+            enabled: true,
+            created_at: now,
+        };
+        // Read and written under the account's lock.
         self.two_factor
-            .put(&TwoFactor {
-                user,
-                method: TwoFactorMethod::Email,
-                sealed_secret: sealed_row(&self.seal, PURPOSE_EMAIL, user, &data),
-                enabled: true,
-                created_at: now,
+            .update_method(user, TwoFactorMethod::Email, move |held| {
+                if held.is_some_and(|held| held.enabled) {
+                    return Err(AppError::Duplicate);
+                }
+                Ok((TwoFactorWrite::Put(row), ()))
             })
-            .await?;
-        Ok(())
+            .await
     }
 
-    /// Takes the method off.
-    pub async fn email_disable(&self, user: UserId) -> Result<(), AppError> {
-        self.two_factor.remove(user, TwoFactorMethod::Email).await?;
-        Ok(())
+    /// Takes the method off: the enrolment made at `enrolled`, the one the owner's proof was
+    /// asked for. `NotFound` when that one is gone.
+    pub async fn email_disable(
+        &self,
+        user: UserId,
+        enrolled: OffsetDateTime,
+    ) -> Result<(), AppError> {
+        let removed = self
+            .two_factor
+            .remove_enrolment(user, TwoFactorMethod::Email, enrolled)
+            .await?;
+        if removed {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 
     /// Sends a new code to the address the account set up, for a sign-in that chose the method.

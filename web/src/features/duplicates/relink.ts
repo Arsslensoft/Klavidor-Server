@@ -18,6 +18,8 @@ export interface MergeContext {
   staysInSpace?: ((item: VaultItem) => boolean) | undefined;
   /** That rule is still being read. */
   checkingSpaces?: boolean | undefined;
+  /** The name of an item's collection, to tell two collections of one space apart. */
+  collectionName?: ((item: VaultItem) => string | undefined) | undefined;
 }
 
 /** One item the merge rewrites besides the merged ones, with what it held and what it holds after. */

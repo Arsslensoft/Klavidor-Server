@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import type {
   CollectionPermission,
   CustomPermission,
@@ -28,11 +28,13 @@ import {
   type SpaceDetail,
   canManageUsers,
   canReplaceKeys,
+  canReplaceUnopened,
   isOnlyOwner,
   keysAwaitReplacement,
   memberLabel,
   memberName,
 } from './model';
+import { memberChoices } from './memberChoice';
 import { type Done, succeeded, useAsk } from './outcome';
 import { SpaceStructure, type StructureActions } from './SpaceStructure';
 
@@ -68,6 +70,8 @@ export interface SpaceActions extends StructureActions {
   startConfirm: (member: MemberViewDto) => void;
   /** Compares a member's fingerprint without confirming them, so their confirmations are trusted here. */
   startPin?: (member: MemberViewDto) => void;
+  /** The person accepts that a member goes by another address than this browser knew. */
+  acceptAddress?: (member: MemberViewDto) => void;
   /** An owner or admin seals the space's keys again, signed, so no box is left that nobody signed. */
   reseal?: () => Done;
   cancelConfirm: () => void;
@@ -188,11 +192,14 @@ function InviteForm({
 
 function RoleEditor({
   member,
+  who,
   busy,
   onSave,
   onCancel,
 }: {
   member: MemberViewDto;
+  /** The account the role is for, with its address. */
+  who: string;
   busy: boolean;
   onSave: (role: SpaceRole, custom: CustomPermission[]) => Promise<boolean>;
   onCancel: () => void;
@@ -203,6 +210,7 @@ function RoleEditor({
   const [custom, setCustom] = useState<string[]>(member.custom);
   return (
     <div className="panel-body" role="group" aria-label={t('space.role.edit', { name })}>
+      <p className="hint">{t('space.members.account', { who })}</p>
       <SelectInput
         label={t('space.role.for', { name })}
         value={role}
@@ -470,26 +478,28 @@ function ChainNotice({
 }
 
 /** What a member is called in a list: the reader is "You" where their row has no name. */
-function called(t: ReturnType<typeof useT>, detail: SpaceDetail, id: string): string {
+function called(t: ReturnType<typeof useT>, detail: SpaceDetail, choose: (user: string) => string, id: string): string {
   const member = detail.members.find((m) => m.user === id);
   const unnamed = id === detail.view.me.user && !member?.name && !member?.email;
-  return unnamed ? t('space.members.you') : memberLabel(detail.members, id, t('space.members.unknownAddress'));
+  return unnamed ? t('space.members.you') : choose(id);
 }
 
 /** A space whose server's history ends before the one accepted here: review, then accept or not. */
 function RestoreNotice({
   detail,
+  choose,
   review,
   busy,
   actions,
 }: {
   detail: SpaceDetail;
+  choose: (user: string) => string;
   review: RestorePreview | null;
   busy: boolean;
   actions: SpaceActions;
 }) {
   const t = useT();
-  const names = (ids: string[]) => ids.map((id) => called(t, detail, id)).join(', ');
+  const names = (ids: string[]) => ids.map((id) => called(t, detail, choose, id)).join(', ');
   if (!review) {
     return (
       <Notice tone="error" live>
@@ -536,11 +546,13 @@ function RestoreNotice({
 /** The members a restored server brought back, or may have, while nothing is written for them. */
 function ReturnedNotice({
   detail,
+  choose,
   trust,
   busy,
   actions,
 }: {
   detail: SpaceDetail;
+  choose: (user: string) => string;
   trust: Extract<SpaceTrust, { kind: 'verified' }>;
   busy: boolean;
   actions: SpaceActions;
@@ -548,7 +560,7 @@ function ReturnedNotice({
   const t = useT();
   const unchecked = trust.unchecked ?? [];
   const removed = (trust.returned ?? []).filter((id) => !unchecked.includes(id));
-  const names = (ids: string[]) => ids.map((id) => called(t, detail, id)).join(', ');
+  const names = (ids: string[]) => ids.map((id) => called(t, detail, choose, id)).join(', ');
   return (
     <Notice tone="warn">
       {removed.length > 0 ? <p>{t('space.restore.returned.body', { names: names(removed) })}</p> : null}
@@ -663,13 +675,19 @@ export function SpaceDetailView({
   onReport,
 }: SpaceDetailViewProps) {
   const t = useT();
-  // An erased account leaves no name or address: the chain keeps its id alone.
-  const detail = loaded && {
-    ...loaded,
-    members: loaded.members.map((m) =>
-      m.erased ? { ...m, name: t('space.members.erased', { id: m.user.slice(0, 8) }) } : m,
-    ),
-  };
+  // An erased account leaves no name or address: the chain keeps its id alone. Made once for what
+  // was loaded: what is worked out from the list is kept as long as it is.
+  const detail = useMemo(
+    () =>
+      loaded && {
+        ...loaded,
+        members: loaded.members.map((m) =>
+          m.erased ? { ...m, name: t('space.members.erased', { id: m.user.slice(0, 8) }) } : m,
+        ),
+      },
+    [loaded, t],
+  );
+  const choose = useMemo(() => memberChoices(t, detail?.members ?? []), [t, detail]);
   const [inviting, setInviting] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const offboarding = useAsk<NonNullable<Offboard>>((target) =>
@@ -770,6 +788,7 @@ export function SpaceDetailView({
       {detail.trust?.kind === 'unverified' && detail.trust.restorable ? (
         <RestoreNotice
           detail={detail}
+          choose={choose}
           review={review ?? null}
           busy={busy}
           actions={actions}
@@ -778,7 +797,7 @@ export function SpaceDetailView({
         <ChainNotice detail={detail} busy={busy} onAccept={actions.acceptFirstContact} />
       )}
       {detail.trust?.kind === 'verified' && detail.trust.returned ? (
-        <ReturnedNotice detail={detail} trust={detail.trust} busy={busy} actions={actions} />
+        <ReturnedNotice detail={detail} choose={choose} trust={detail.trust} busy={busy} actions={actions} />
       ) : null}
       {detail.compare ? (
         <CompareNotice detail={detail} busy={busy} onCompare={actions.startPin} />
@@ -815,7 +834,35 @@ export function SpaceDetailView({
           ) : null}
         </Notice>
       ) : null}
+      {detail.unopened && detail.unopened.length > 0 ? (
+        <Notice tone="warn" live>
+          <b>{t('space.keys.unopened.title')}</b>
+          {detail.unopened.map((failed) => {
+            const sealer = failed.sealedBy
+              ? detail.members.find((member) => member.user === failed.sealedBy)
+              : undefined;
+            const who = sealer ? memberName(sealer, failed.sealedBy ?? '') : failed.sealedBy;
+            return (
+              <p key={failed.key}>
+                {who
+                  ? t('space.keys.unopened.body', { name: who })
+                  : t('space.keys.unopened.unknown')}
+              </p>
+            );
+          })}
+          {actions.replaceKeys && canReplaceUnopened(detail) ? (
+            <div className="actions">
+              <Button variant="primary" isDisabled={busy || replacing !== null} onPress={actions.replaceKeys}>
+                {t('space.keys.replace')}
+              </Button>
+            </div>
+          ) : (
+            <p>{t('space.keys.unopened.elsewhere')}</p>
+          )}
+        </Notice>
+      ) : null}
       {!detail.readable &&
+      !detail.unopened?.length &&
       !detail.unsignedPending &&
       !detail.compare &&
       (!detail.trust ||
@@ -946,6 +993,27 @@ export function SpaceDetailView({
                       {member.email || (member.name && !isMe) ? (
                         <div className="hint">{member.email || t('space.members.unknownAddress')}</div>
                       ) : null}
+                      {member.addressWas !== undefined ? (
+                        <>
+                          <div className="hint">
+                            <span className="tag warn">
+                              {t('space.members.addressChanged', {
+                                was: member.addressWas || t('space.members.unknownAddress'),
+                              })}
+                            </span>
+                          </div>
+                          {actions.acceptAddress ? (
+                            <Button
+                              size="small"
+                              aria-label={t('space.members.addressAcceptFor', { name })}
+                              isDisabled={busy}
+                              onPress={() => actions.acceptAddress?.(member)}
+                            >
+                              {t('space.members.addressAccept')}
+                            </Button>
+                          ) : null}
+                        </>
+                      ) : null}
                     </td>
                     <td>
                       {t(`space.role.${member.role}`)}
@@ -1067,6 +1135,7 @@ export function SpaceDetailView({
                 <RoleEditor
                   key={member.user}
                   member={member}
+                  who={choose(member.user)}
                   busy={busy}
                   onCancel={() => setEditing(null)}
                   onSave={async (role, custom) => {
@@ -1111,6 +1180,9 @@ export function SpaceDetailView({
         error={offboarding.tried && error ? t(error.id, error.values) : undefined}
         onConfirm={() => void offboarding.confirm()}
       >
+        {offboard?.member ? (
+          <p>{t('space.members.account', { who: choose(offboard.member.user) })}</p>
+        ) : null}
         <p>{t(OFFBOARD[offboard?.kind ?? 'remove'].body)}</p>
       </ConfirmDialog>
     </>

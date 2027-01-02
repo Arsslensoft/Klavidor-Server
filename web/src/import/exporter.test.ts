@@ -117,6 +117,12 @@ describe('formula injection', () => {
   });
 
   it('leaves a dash or an at sign in the middle of text alone', () => {
+    // A spreadsheet that separates by `;` starts a cell or a row in the middle of the text.
+    expect(neutralise('Bank;=1+1')).toBe("Bank;'=1+1");
+    expect(neutralise('a\t+1\n@x\r\n-2')).toBe("a\t'+1\n'@x\r\n'-2");
+    expect(neutralise('x;"=1')).toBe('x;"\'=1');
+    expect(neutralise('=a;=b')).toBe("'=a;'=b");
+    expect(neutralise('a; b - c = d')).toBe('a; b - c = d');
     expect(neutralise('Wi-Fi')).toBe('Wi-Fi');
     expect(neutralise('sam@example.co')).toBe('sam@example.co');
     expect(neutralise('')).toBe('');

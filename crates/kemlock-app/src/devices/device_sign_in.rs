@@ -166,6 +166,9 @@ where
             .by_id(request.user)
             .await?
             .ok_or(AppError::Unauthorized)?;
+        // Again, on the row the tokens are made from: the account's sessions may have ended
+        // since the check above, and they would carry the new stamp.
+        self.approver_stands(&user, &request).await?;
         // An approved device is never fresher than the session that approved it. Rows written
         // before `approver_auth_time` existed hold `None`, which falls back to epoch 0 (never
         // fresh).

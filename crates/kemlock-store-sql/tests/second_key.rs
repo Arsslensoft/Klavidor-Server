@@ -165,6 +165,7 @@ fn copy_of(id: UserId) -> MemberAccount {
         created_at: MADE_AT.unix_timestamp(),
         updated_at: MADE_AT.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     }
 }

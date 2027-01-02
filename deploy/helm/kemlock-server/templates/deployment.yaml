@@ -22,7 +22,10 @@ spec:
         {{- end }}
       annotations:
         {{- if and (eq .Values.database.type "postgres") .Values.database.url (not .Values.database.existingSecret) }}
-        checksum/database: {{ .Values.database.url | sha256sum }}
+        {{- /* New pods on each upgrade, so that a changed URL in the chart's Secret is read. Not a
+               hash of the URL: whoever may read pods but not Secrets could guess the password
+               from it. */}}
+        klavidor.org/release-revision: {{ .Release.Revision | quote }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -66,12 +69,13 @@ spec:
               value: {{ .Values.logFormat | quote }}
             {{- /* Behind an ingress controller every client would look like the controller, so one
                    rate-limit budget and one connection allowance would be shared by all. With the
-                   ingress on, its header is read, from the controller's own network only: a pod
-                   that reaches the service directly can't name any address as its own. */}}
+                   ingress on, its header is read from trustedProxies only. Every address listed there
+                   is believed, so a range that holds other pods lets each of them name any client
+                   address, unless networkPolicy keeps them from reaching the server. */}}
             {{- $header := .Values.ipHeader | default (ternary "X-Forwarded-For" "" .Values.ingress.enabled) }}
             {{- $proxies := .Values.trustedProxies }}
             {{- if and .Values.ingress.enabled (not $proxies) }}
-            {{- fail "with ingress.enabled, set trustedProxies to the network of your ingress controller's pods, such as --set 'trustedProxies={10.244.0.0/16}' (kubectl get pods -A -o wide shows their addresses)" }}
+            {{- fail "with ingress.enabled, set trustedProxies to the addresses of your ingress controller (kubectl get pods -A -o wide shows them). A range that also holds other pods lets each of them claim any client address: give one only with networkPolicy.enabled and networkPolicy.from naming the controller" }}
             {{- end }}
             {{- if and $header (not $proxies) }}
             {{- fail "ipHeader is set but trustedProxies is empty: the header is believed only from the proxies listed there" }}

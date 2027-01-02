@@ -159,6 +159,22 @@ pub(crate) fn seal_emergency_root(
     )?)
 }
 
+/// The statement a grantor signs over an emergency box: the grantor, the contact, the key
+/// version and the hash of the box.
+fn emergency_statement(
+    grantor: [u8; 16],
+    grantee: [u8; 16],
+    key_version: u32,
+    boxed: &[u8],
+) -> Vec<u8> {
+    let mut out = b"kemlock/v1/emergency-box".to_vec();
+    out.extend_from_slice(&grantor);
+    out.extend_from_slice(&grantee);
+    out.extend_from_slice(&key_version.to_be_bytes());
+    out.extend_from_slice(&kemlock_crypto::hash::sha256(boxed));
+    out
+}
+
 impl Session {
     /// Seals the unlocked account's root key to `recipient_kx1` (1,600 bytes) under `box_context`.
     ///
@@ -227,13 +243,25 @@ impl Session {
         grantee: &[u8],
     ) -> Result<Vec<u8>, Error> {
         let unlocked = self.unlocked()?;
-        seal_emergency_root(
+        let boxed = seal_emergency_root(
             &unlocked.root,
             unlocked.account_id,
             bundle,
             bundle_signature,
             grantee,
-        )
+        )?;
+        let mut contact = [0u8; 16];
+        if grantee.len() != 16 {
+            return Err(Error::Invalid);
+        }
+        contact.copy_from_slice(grantee);
+        let statement =
+            emergency_statement(unlocked.account_id, contact, unlocked.key_version, &boxed);
+        let (_, sig_private) = unlocked.private.as_ref().ok_or(Error::Locked)?;
+        let signature = sig_private.sign("emergency-box", &statement)?;
+        let mut sealed = boxed;
+        sealed.extend_from_slice(&signature);
+        Ok(sealed)
     }
 
     /// The statement the unlocked account would sign: the confirmation of `facts`, with this
@@ -261,14 +289,33 @@ impl Session {
 
     /// Opens a root key sealed to this account for emergency access (`aad` is this account's id)
     /// and keeps it behind a handle: the grantor's key, held here and never returned.
-    pub(crate) fn open_emergency_key(&mut self, sealed: &[u8]) -> Result<u32, Error> {
+    pub(crate) fn open_emergency_key(
+        &mut self,
+        sealed: &[u8],
+        grantor_bundle: &[u8],
+    ) -> Result<u32, Error> {
         let unlocked = self.unlocked()?;
         let (kx_private, _) = unlocked.private.as_ref().ok_or(Error::Locked)?;
+        let bundle = Bundle::from_bytes(grantor_bundle)?;
+        let sig_len = bundle.sig_public.suite().signature_len();
+        if sealed.len() <= sig_len {
+            return Err(Error::Invalid);
+        }
+        let (boxed, signature) = sealed.split_at(sealed.len() - sig_len);
+        let statement = emergency_statement(
+            bundle.account_id,
+            unlocked.account_id,
+            bundle.key_version,
+            boxed,
+        );
+        bundle
+            .sig_public
+            .verify("emergency-box", &statement, signature)?;
         let plain = sealed_box::open(
             kx_private,
             context::EMERGENCY_ACCESS,
             &unlocked.account_id,
-            sealed,
+            boxed,
         )?;
         let mut root = Zeroizing::new([0u8; 64]);
         if plain.len() != root.len() {
@@ -333,7 +380,10 @@ mod tests {
             session.sign_statement(&[0; STATEMENT_LEN], UNCHAINED_CONFIRM_CONTEXT),
             Err(Error::Locked)
         );
-        assert_eq!(session.open_emergency_key(&[0; 1700]), Err(Error::Locked));
+        assert_eq!(
+            session.open_emergency_key(&[0; 1700], &[0; 8]),
+            Err(Error::Locked)
+        );
     }
 
     #[test]

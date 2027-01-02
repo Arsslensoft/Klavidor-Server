@@ -116,6 +116,15 @@ mod m20261226_010002_s3_removed_identity_allowed;
 mod m20261227_000001_agent_access;
 mod m20270101_000001_device_features;
 mod m20270101_000002_device_second_key;
+mod m20270102_020001_used_send_ids;
+mod m20270102_020002_send_removals;
+mod m20270102_060001_auth_request_mail;
+mod m20270102_070001_agent_approver_session;
+mod m20270102_080001_held_rotations_by_old_key;
+mod m20270102_090001_attachment_origins;
+mod m20270102_090002_change_contents;
+mod m20270102_090003_signed_files;
+mod m20270102_100001_change_log_per_vault;
 
 use sea_orm_migration::prelude::*;
 
@@ -237,6 +246,15 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227_000001_agent_access::Migration),
             Box::new(m20270101_000001_device_features::Migration),
             Box::new(m20270101_000002_device_second_key::Migration),
+            Box::new(m20270102_020001_used_send_ids::Migration),
+            Box::new(m20270102_020002_send_removals::Migration),
+            Box::new(m20270102_060001_auth_request_mail::Migration),
+            Box::new(m20270102_070001_agent_approver_session::Migration),
+            Box::new(m20270102_080001_held_rotations_by_old_key::Migration),
+            Box::new(m20270102_090001_attachment_origins::Migration),
+            Box::new(m20270102_090002_change_contents::Migration),
+            Box::new(m20270102_090003_signed_files::Migration),
+            Box::new(m20270102_100001_change_log_per_vault::Migration),
         ]
     }
 }

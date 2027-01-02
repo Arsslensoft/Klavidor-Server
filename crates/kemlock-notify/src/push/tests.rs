@@ -171,6 +171,34 @@ async fn many_tokens_go_in_several_sends() {
 }
 
 #[tokio::test]
+async fn an_answer_longer_than_a_send_could_need_is_not_read() {
+    async fn huge() -> Response {
+        let token = "a".repeat(600 * 1024);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "accepted": 0,
+                "rejected": [token],
+                "installationId": "inst-1",
+                "installationKey": "key-1",
+            })),
+        )
+            .into_response()
+    }
+    let app = Router::new()
+        .route("/v1/installations", post(huge))
+        .route("/v1/push", post(huge));
+    let address = serve(app).await;
+    let client = RelayClient::new(&format!("http://{address}")).expect("client");
+    let too_long = RelayError::Transport("the answer is too long".to_owned());
+    assert_eq!(
+        client.send_sync(&good(), &[target("t")]).await,
+        Err(too_long.clone())
+    );
+    assert_eq!(client.register_installation().await.err(), Some(too_long));
+}
+
+#[tokio::test]
 async fn too_many_sends_say_how_long_to_wait() {
     async fn slow() -> Response {
         (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "7")]).into_response()

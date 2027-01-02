@@ -37,6 +37,24 @@
       ],
       datasourceTemplate: 'docker',
     },
+    // The Dockerfiles' frontend (# syntax=), which Dependabot does not read
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^docker/Dockerfile(\\.fips)?$/'],
+      matchStrings: [
+        '# syntax=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})',
+      ],
+      datasourceTemplate: 'docker',
+    },
+    // The BuildKit image the workflows' builders run
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.github/workflows/[^/]+\\.ya?ml$/'],
+      matchStrings: [
+        'image=(?<depName>moby/buildkit):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})',
+      ],
+      datasourceTemplate: 'docker',
+    },
     // The Node major the workflows set up, which follows the web build's Node image
     {
       customType: 'regex',
@@ -67,7 +85,7 @@
     },
     // Not here, on purpose: zig, cargo-zigbuild, wasm-pack and binaryen in docker/Dockerfile are
     // pinned with the SHA-256 of their download, which Renovate cannot work out. Update those by
-    // hand.
+    // hand. The wasm-bindgen CLI needs no rule: the Docker build takes its version from Cargo.lock.
   ],
   packageRules: [
     {

@@ -178,9 +178,7 @@ async fn every_operation_has_the_common_answers() {
                 answers["500"]["content"]["application/problem+json"]["schema"]["$ref"], problem,
                 "{method} {path}: 500 isn't a problem"
             );
-            if path != "/kem/v1/config" {
-                assert!(answers["429"].is_object(), "{method} {path} has no 429");
-            }
+            assert!(answers["429"].is_object(), "{method} {path} has no 429");
             if secured {
                 signed_in += 1;
                 assert!(answers["401"].is_object(), "{method} {path} has no 401");

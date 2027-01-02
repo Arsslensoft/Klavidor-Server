@@ -15,9 +15,9 @@ use crate::ports::{
     UserRepo,
 };
 use crate::privacy::ensure_not_pending;
-use crate::register::MAX_NAME_LEN;
+use crate::register::clean_name;
 use crate::sealed::{Challenge, PURPOSE_CHALLENGE, SsoOrigin};
-use crate::session::{DeviceInfo, Sessions};
+use crate::session::{DeviceInfo, Sessions, provider_sign_in};
 use crate::sign_in::{SecondStep, SignedIn};
 use crate::sso::claims::{EmailTrust, amr_shows_mfa, email_domain, email_trust};
 use crate::sso::config::{SsoConfig, valid_verifier};
@@ -77,6 +77,9 @@ pub struct SsoSignedIn {
     /// The provider's host, when this sign-in linked it to an account that was already there: the
     /// owner is told.
     pub linked_to: Option<String>,
+    /// The provider showed that the person signed in for this request (or the server is set to
+    /// take its word): the web vault opens a locked vault on no other.
+    pub proven_fresh: bool,
 }
 
 /// The link from a provider's subject to `user`, made now.
@@ -164,6 +167,23 @@ where
                 "the ID token's issuer isn't the configured one".to_owned(),
             ));
         }
+        // Whether the token shows a sign-in made for this request. A client that asked for no
+        // other is refused, or a session left at the provider would open what the person locked.
+        let shown = match (claims.auth_time, code.fresh_after) {
+            (Some(at), Some(after)) => at >= after,
+            _ => false,
+        };
+        // The setting stands only for a provider that says nothing of when. An old time is
+        // refused either way.
+        let proven_fresh =
+            shown || (self.config.allow_unproven_unlock && claims.auth_time.is_none());
+        if code.must_be_fresh && !proven_fresh {
+            return Err(if claims.auth_time.is_none() {
+                SsoError::NoSignInTime
+            } else {
+                SsoError::NotFresh
+            });
+        }
         let email = self.trusted_email(&settings, &claims).await?;
 
         // 3. The account: linked, linkable by email, or new.
@@ -239,6 +259,7 @@ where
                     session_id: claims.session_id.clone(),
                     email: Some(email.as_str().to_owned()),
                     groups: pending_groups,
+                    auth_time: claims.auth_time,
                 }),
                 approval: None,
                 mover: None,
@@ -252,6 +273,7 @@ where
                 new_account,
                 mfa_via_sso: false,
                 linked_to: linked.then(|| provider_of(&claims.issuer)),
+                proven_fresh,
             });
         }
 
@@ -287,11 +309,15 @@ where
             issuer: claims.issuer.clone(),
             subject: claims.subject.clone(),
             session_id: claims.session_id.clone(),
-            started_at: now,
+            started_at: provider_sign_in(claims.auth_time, now),
         };
         // A session no logout could end is not one to hand out: a failed write fails the sign-in.
         // So does a link removed while this sign-in was under way.
-        match self.repos.record_sso_session(&started).await {
+        let recorded = self.repos.record_sso_session(&started).await;
+        if recorded.is_err() {
+            self.sessions.unregister_key(&device).await;
+        }
+        match recorded {
             Ok(()) => {}
             Err(StoreError::SignInRemoved) => {
                 return Err(SsoError::LinkRemoved {
@@ -304,7 +330,12 @@ where
         }
         let tokens = self
             .sessions
-            .issue(&user, &device, &input.jkt, None)
+            .issue_at(
+                &user,
+                &device,
+                &input.jkt,
+                crate::session::provider_sign_in(claims.auth_time, now),
+            )
             .await?;
         self.sessions
             .record("auth.sso_sign_in", user.id, Some(device.id))
@@ -315,6 +346,7 @@ where
             new_account,
             mfa_via_sso: !rows.is_empty() && provider_did_mfa,
             linked_to: linked.then(|| provider_of(&claims.issuer)),
+            proven_fresh,
         })
     }
 
@@ -420,6 +452,10 @@ where
             if self.users.awaits_admin(user.id).await? {
                 return Err(AppError::AwaitsAdmin.into());
             }
+            // A copy's address is the other server's word, which nothing here proved.
+            if self.users.copy_of_another_server(user.id).await? {
+                return Err(SsoError::LinkingNotAllowed);
+            }
             // An account whose address was never confirmed may have been made by someone who
             // doesn't own it.
             if self.sessions.config.signups_verify && self.users.email_unconfirmed(user.id).await? {
@@ -513,7 +549,7 @@ where
         let name = claims
             .name
             .as_deref()
-            .map(|n| n.trim().chars().take(MAX_NAME_LEN).collect::<String>())
+            .map(clean_name)
             .filter(|n| !n.is_empty());
         User {
             id: UserId(random_uuid(env)),

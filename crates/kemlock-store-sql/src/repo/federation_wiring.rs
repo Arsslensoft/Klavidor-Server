@@ -12,6 +12,7 @@ use crate::convert::{corrupt, from_i64};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::owner_lock::lock_account;
 use crate::store::SqlStore;
+use crate::tables::attachment_origins;
 use crate::tables::attachments::{self, READY};
 use crate::tables::devices;
 use crate::tables::events;
@@ -24,18 +25,22 @@ use crate::tables::federation_wiring::{
 use crate::tables::items::{self, owner_from, owner_parts};
 use crate::tables::passkeys;
 use crate::tables::settings;
+use crate::tables::signed_files;
+use crate::tables::space_chain::records as chain_records;
+use crate::tables::space_tables::spaces as space_row;
 use crate::tables::sso::identities;
 use crate::tables::users;
 use crate::tables::{
     account_bundles, auth_requests, device_key_copies, email_changes, emergency_access,
     recovery_kits, refresh_tokens, rotation_previous_keys, rotation_staged_items, space_recovery,
 };
+use kemlock_app::federation_view::sibling_set_fits_an_answer;
 use kemlock_app::manifests::{ManifestRepo, space_manifest_writer};
 use kemlock_app::ports::{DeviceRepo, Event, StoreError, UserRepo};
 use kemlock_app::spaces::SpaceRepo;
 use kemlock_app::sso::{SignInMethods, SsoSettingsRepo};
 use kemlock_domain::manifest::SignedManifest;
-use kemlock_domain::spaces::MemberState;
+use kemlock_domain::spaces::{CollectionId, Member, MemberState, SpaceState};
 use kemlock_domain::unlock::EmergencyState;
 use kemlock_domain::{
     Attachment, AttachmentId, BlobId, Device, DeviceId, Email, Item, ItemId, Owner, Role, ServerId,
@@ -50,11 +55,12 @@ use kemlock_federation::home::{Policy, VaultFederation};
 use kemlock_federation::insight::{MismatchRecord, PeerSecurityRecord, VaultInfo};
 use kemlock_federation::members::{self, MemberAccount, MemberDevice, SignedOutDevice};
 use kemlock_federation::ports::{Peer, ReplicaStore, VaultRepo};
+use kemlock_federation::siblings;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
@@ -65,6 +71,14 @@ const PROMOTION_SETTING: &str = "setting.federation_promotion";
 /// Set once the stored member records of the kinds added since have been applied.
 const RECORDS_REPLAYED_SETTING: &str = "federation_member_records_replayed";
 const PROMOTION_ENV: &str = "KEMLOCK_FEDERATION_PROMOTION";
+
+/// The most ciphertext of versions beside heads read for one answer, well above what an answer
+/// holds (the sync route lists 2 MiB of them); the first item is read whatever its size.
+const SIBLING_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// The most such versions read for one answer.
+const SIBLING_READ_VERSIONS: usize = 4096;
+/// How many items' versions one query asks for.
+const SIBLING_ITEMS_AT_ONCE: usize = 500;
 
 fn now_secs() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
@@ -253,6 +267,100 @@ fn other_keys_at_one_version(held: &User, account: &MemberAccount) -> bool {
         && account.public_bundle != held.public_bundle
 }
 
+impl SqlStore {
+    /// The items among the versions `which` selects whose versions an answer has use for: the
+    /// account's own vault's first, then each space's, by item, until the budget is spent. Only
+    /// lengths are read, so nothing is loaded that won't be answered with.
+    async fn sibling_sets_to_read(
+        &self,
+        which: Condition,
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Uuid>, StoreError> {
+        // PostgreSQL's LENGTH is a 32-bit integer and MySQL casts to SIGNED, not BIGINT.
+        let size = match self.reader().get_database_backend() {
+            DbBackend::MySql => "CAST(COALESCE(LENGTH(ciphertext), 0) AS SIGNED)",
+            _ => "CAST(COALESCE(LENGTH(ciphertext), 0) AS BIGINT)",
+        };
+        let mut query = item_siblings::Entity::find().filter(which);
+        if !exclude_kinds.is_empty() {
+            query = query.filter(item_siblings::Column::Kind.is_not_in(exclude_kinds.to_vec()));
+        }
+        let rows: Vec<(i16, Uuid, i64)> = query
+            .select_only()
+            .column(item_siblings::Column::OwnerType)
+            .column(item_siblings::Column::ItemId)
+            .column_as(Expr::cust(size), "bytes")
+            // A vault of an account sorts before every space, as the answer lists them.
+            .order_by_asc(item_siblings::Column::OwnerType)
+            .order_by_asc(item_siblings::Column::OwnerId)
+            .order_by_asc(item_siblings::Column::ItemId)
+            .into_tuple()
+            .all(self.reader())
+            .await
+            .store()?;
+        let mut sets: Vec<(Uuid, usize, u64)> = Vec::new();
+        for (_, item, bytes) in rows {
+            let bytes = u64::try_from(bytes).unwrap_or(0);
+            match sets.last_mut() {
+                Some((last, count, total)) if *last == item => {
+                    *count += 1;
+                    *total = total.saturating_add(bytes);
+                }
+                _ => sets.push((item, 1, bytes)),
+            }
+        }
+        let (mut read, mut versions, mut total) = (Vec::new(), 0usize, 0u64);
+        for (item, count, bytes) in sets {
+            // The answer lists no set of more versions than that.
+            if count > siblings::MAX_SIBLINGS {
+                continue;
+            }
+            // A set no answer can hold is passed over, and spends none of the budget.
+            if !sibling_set_fits_an_answer(bytes) {
+                continue;
+            }
+            if !read.is_empty()
+                && (versions + count > SIBLING_READ_VERSIONS
+                    || total.saturating_add(bytes) > SIBLING_READ_BYTES)
+            {
+                continue;
+            }
+            versions += count;
+            total = total.saturating_add(bytes);
+            read.push(item);
+        }
+        Ok(read)
+    }
+}
+
+/// Whether `member` could edit in `collection` when they made a change at `made_secs`.
+pub(super) fn may_edit(
+    state: &SpaceState,
+    member: &Member,
+    collection: CollectionId,
+    made_secs: u64,
+) -> bool {
+    let edits = || {
+        state
+            .access(member.user, collection)
+            .is_some_and(|a| a.edit)
+    };
+    match member.state {
+        MemberState::Confirmed => edits(),
+        // Taken out since: what they signed before is theirs, and only where they could edit
+        // (their grants stay with the row) and only up to when they were taken out.
+        MemberState::Revoked => {
+            member.revoked_at.is_some_and(|at| {
+                let until = u64::try_from(at.unix_timestamp())
+                    .unwrap_or(0)
+                    .saturating_add(kemlock_federation::extra::WRITE_SKEW_SECS);
+                made_secs <= until
+            }) && edits()
+        }
+        _ => false,
+    }
+}
+
 /// Puts the keys of `held` back into `next` when `next` carries an older key version, or other
 /// keys at the same one: what an account's key version names changes only with a higher one.
 fn keep_held_keys(next: &mut User, held: &User) {
@@ -273,6 +381,37 @@ fn keep_held_keys(next: &mut User, held: &User) {
 /// Notes for the admin that the home of `user`'s vault holds other keys than this server under
 /// the same version, so the ones held here stay until a higher version arrives. Once for each
 /// version held, however often the home says it.
+/// Records `action` about `target` for the admin, unless it was recorded before.
+pub(super) async fn note_once(
+    db: &impl ConnectionTrait,
+    action: &'static str,
+    target: String,
+) -> Result<(), StoreError> {
+    let noted = events::Entity::find()
+        .filter(events::Column::Action.eq(action))
+        .filter(events::Column::Target.eq(target.as_str()))
+        .count(db)
+        .await
+        .store()?;
+    if noted > 0 {
+        return Ok(());
+    }
+    events::Entity::insert(events::active_with_ip(
+        Event {
+            actor: None,
+            device: None,
+            action,
+            target: Some(target),
+            at: OffsetDateTime::now_utc(),
+        },
+        None,
+    ))
+    .exec(db)
+    .await
+    .store()?;
+    Ok(())
+}
+
 async fn note_other_keys(db: &impl ConnectionTrait, user: &User) -> Result<(), StoreError> {
     const ACTION: &str = "federation.account_keys_differ";
     let target = user.id.0.to_string();
@@ -770,6 +909,24 @@ impl FedAdminRepo for SqlStore {
         if now.as_ref().is_some_and(|now| now.supersedes(vault)) {
             return Ok(OfferWrite::Changed);
         }
+        // Asked again under the lock: a space with this id may have been made here since the offer
+        // arrived, and accepting would pour the other server's space into it.
+        if now.is_none()
+            && let Owner::Space(space) = vault.owner
+            && (space_row::Entity::find_by_id(space.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_some()
+                || chain_records::Entity::find()
+                    .filter(chain_records::Column::SpaceId.eq(space.0))
+                    .one(&txn)
+                    .await
+                    .store()?
+                    .is_some())
+        {
+            return Ok(OfferWrite::HeldHere);
+        }
         // Read under the lock: the account may have been kept since the offer was read. Accepting
         // would hand an account this server speaks for to whoever offered it.
         if let Owner::User(user) = vault.owner
@@ -785,6 +942,24 @@ impl FedAdminRepo for SqlStore {
             if speaks == ReplicaStore::server_id(self) {
                 return Ok(OfferWrite::SpokenForHere);
             }
+        }
+        // A local account that took the id after the offer came in: accepting would put the
+        // offered vault's items where this server serves that account. An account that began
+        // here and moved away still has its federation row, and a copy has its replica row.
+        if let Owner::User(user) = vault.owner
+            && users::Entity::find_by_id(user.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_some()
+            && replicated_accounts::Entity::find_by_id(user.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_none()
+            && now.is_none()
+        {
+            return Ok(OfferWrite::SpokenForHere);
         }
         write_vault(&txn, vault).await?;
         write_offer(&txn, accepted).await?;
@@ -844,6 +1019,14 @@ impl FedAdminRepo for SqlStore {
     }
 
     async fn siblings_of_owners(&self, owners: &[Owner]) -> Result<Vec<Item>, StoreError> {
+        self.siblings_of_owners_except(owners, &[]).await
+    }
+
+    async fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Item>, StoreError> {
         if owners.is_empty() {
             return Ok(Vec::new());
         }
@@ -856,17 +1039,29 @@ impl FedAdminRepo for SqlStore {
                     .add(item_siblings::Column::OwnerId.eq(owner_id)),
             );
         }
-        item_siblings::Entity::find()
-            .filter(any)
-            .order_by_asc(item_siblings::Column::ItemId)
-            .order_by_asc(item_siblings::Column::Origin)
-            .order_by_asc(item_siblings::Column::Seq)
-            .all(self.reader())
-            .await
-            .store()?
-            .into_iter()
-            .map(item_siblings::Model::into_item)
-            .collect()
+        let items = self
+            .sibling_sets_to_read(any.clone(), exclude_kinds)
+            .await?;
+        let mut versions = Vec::new();
+        for chunk in items.chunks(SIBLING_ITEMS_AT_ONCE) {
+            let mut query = item_siblings::Entity::find()
+                .filter(any.clone())
+                .filter(item_siblings::Column::ItemId.is_in(chunk.iter().copied()));
+            if !exclude_kinds.is_empty() {
+                query = query.filter(item_siblings::Column::Kind.is_not_in(exclude_kinds.to_vec()));
+            }
+            let rows = query
+                .order_by_asc(item_siblings::Column::ItemId)
+                .order_by_asc(item_siblings::Column::Origin)
+                .order_by_asc(item_siblings::Column::Seq)
+                .all(self.reader())
+                .await
+                .store()?;
+            for row in rows {
+                versions.push(row.into_item()?);
+            }
+        }
+        Ok(versions)
     }
 
     async fn items_with_siblings(&self, owner: Owner) -> Result<Vec<ItemId>, StoreError> {
@@ -1026,6 +1221,236 @@ async fn report_dropped(
     Ok(())
 }
 
+impl SqlStore {
+    /// Whether every server that now publishes a `member-account` of `user`, as the home of a
+    /// vault held here that has the person in it, lists `device` with thumbprint `jkt`.
+    ///
+    /// One server's lists are joined over its vaults first. Two servers that both claim the
+    /// account and do not list the same device are told to the admin once.
+    pub async fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> Result<bool, StoreError> {
+        use kemlock_federation::home::Policy;
+        use kemlock_federation::members::{self, MemberAccount};
+        use kemlock_federation::ports::{HomeStatus, VaultRepo};
+        use kemlock_federation::spaces::{KIND_MEMBER, SpaceRecord};
+        use std::collections::BTreeMap;
+
+        let vaults = VaultRepo::list_vaults(self).await?;
+        let mut by_home: BTreeMap<ServerId, Vec<members::MemberDevice>> = BTreeMap::new();
+        for settings in vaults {
+            if settings.policy != Policy::Federated {
+                continue;
+            }
+            let records = VaultRepo::home_records(self, settings.owner, 0, u32::MAX).await?;
+            let belongs = match settings.owner {
+                Owner::User(owner) => owner == user,
+                Owner::Space(space) => {
+                    records.iter().rev().find_map(|stored| {
+                        if stored.status != HomeStatus::Applied
+                            || stored.record.signer != settings.home
+                            || stored.record.kind != KIND_MEMBER
+                        {
+                            return None;
+                        }
+                        match SpaceRecord::from_record(
+                            space,
+                            &stored.record.kind,
+                            &stored.record.payload,
+                        ) {
+                            Ok(Some(SpaceRecord::Member(m))) if m.user == user => {
+                                Some(m.state == MemberState::Confirmed)
+                            }
+                            Ok(Some(SpaceRecord::MemberGone(id))) if id == user => Some(false),
+                            _ => None,
+                        }
+                    }) == Some(true)
+                }
+            };
+            if !belongs {
+                continue;
+            }
+            let Some(stored) = records.iter().rev().find(|stored| {
+                stored.status == HomeStatus::Applied
+                    && stored.record.signer == settings.home
+                    && stored.record.kind == members::KIND
+                    && MemberAccount::from_payload(&stored.record.payload)
+                        .ok()
+                        .is_some_and(|account| account.id == user)
+            }) else {
+                continue;
+            };
+            let Ok(account) = MemberAccount::from_payload(&stored.record.payload) else {
+                continue;
+            };
+            by_home
+                .entry(settings.home)
+                .or_default()
+                .extend(account.devices);
+        }
+        if by_home.len() < 2 {
+            return Ok(true);
+        }
+        let lists: Vec<(ServerId, bool)> = by_home
+            .iter()
+            .map(|(home, devices)| {
+                let listed = devices
+                    .iter()
+                    .any(|d| d.id == device && d.dpop_jkt.as_deref() == Some(jkt));
+                (*home, listed)
+            })
+            .collect();
+        if lists.iter().all(|(_, listed)| *listed) {
+            return Ok(true);
+        }
+        let names: Vec<String> = lists.iter().map(|(home, _)| home.0.to_string()).collect();
+        note_once(
+            self.writer(),
+            "federation.account_homes_differ",
+            format!("{}:{}", user.0, names.join(",")),
+        )
+        .await?;
+        Ok(false)
+    }
+}
+
+/// Whether the space's chain holds a bundle for `user`. A personal vault has no chain.
+async fn chain_holds_member_bundle(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+) -> Result<bool, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(false);
+    };
+    Ok(
+        kemlock_app::spaces::SpaceChainRepo::chain_state(store, space)
+            .await?
+            .is_some_and(|(_, state)| {
+                state
+                    .members
+                    .get(user.0.as_bytes())
+                    .is_some_and(|m| m.bundle.is_some())
+            }),
+    )
+}
+
+/// The bundle the chain holds for `user` at `key_version`.
+///
+/// `None` when the space has no chain or the member has no bundle there, so the copy may still
+/// answer. `Some(None)` when the chain holds the member and not that version: the copy is not
+/// asked. `Some(Some(bytes))` is the chain's bundle, current or past.
+async fn chain_bundle_at(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+    key_version: u32,
+) -> Result<Option<Option<Vec<u8>>>, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(None);
+    };
+    let Some((_, state)) = kemlock_app::spaces::SpaceChainRepo::chain_state(store, space).await?
+    else {
+        return Ok(None);
+    };
+    let Some(current) = state
+        .members
+        .get(user.0.as_bytes())
+        .and_then(|m| m.bundle.as_ref())
+    else {
+        return Ok(None);
+    };
+    if current.key_version == key_version {
+        return Ok(Some(Some(current.to_bytes())));
+    }
+    let want = *user.0.as_bytes();
+    let records = kemlock_app::spaces::SpaceChainRepo::chain_records(store, space, 0).await?;
+    let mut found = None;
+    for row in records {
+        let Ok(record) = kemlock_crypto::space_chain::Record::parse(&row.entry) else {
+            continue;
+        };
+        let bytes = match &record.body {
+            kemlock_crypto::space_chain::Body::Create { bundle, member, .. } if *member == want => {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Confirm { bundle, member, .. }
+                if *member == want =>
+            {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Rekey { bundle, .. } if record.by == want => {
+                Some(bundle)
+            }
+            _ => None,
+        };
+        if let Some(bytes) = bytes
+            && kemlock_crypto::bundle::Bundle::from_bytes(bytes)
+                .ok()
+                .is_some_and(|bundle| bundle.key_version == key_version)
+        {
+            found = Some(bytes.clone());
+        }
+    }
+    Ok(Some(found))
+}
+
+/// When the chain replaced `user`'s bundle at `key_version`, Unix seconds. `None` when that
+/// version is the chain's current one, or the chain never held it.
+async fn chain_retired_at(
+    store: &SqlStore,
+    vault: Owner,
+    user: UserId,
+    key_version: u32,
+) -> Result<Option<i64>, StoreError> {
+    let Owner::Space(space) = vault else {
+        return Ok(None);
+    };
+    if !chain_holds_member_bundle(store, vault, user).await? {
+        return Ok(None);
+    }
+    let want = *user.0.as_bytes();
+    let records = kemlock_app::spaces::SpaceChainRepo::chain_records(store, space, 0).await?;
+    let mut held: Option<u32> = None;
+    let mut retired = None;
+    for row in records {
+        let Ok(record) = kemlock_crypto::space_chain::Record::parse(&row.entry) else {
+            continue;
+        };
+        let bytes = match &record.body {
+            kemlock_crypto::space_chain::Body::Create { bundle, member, .. } if *member == want => {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Confirm { bundle, member, .. }
+                if *member == want =>
+            {
+                Some(bundle)
+            }
+            kemlock_crypto::space_chain::Body::Rekey { bundle, .. } if record.by == want => {
+                Some(bundle)
+            }
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let Ok(bundle) = kemlock_crypto::bundle::Bundle::from_bytes(bytes) else {
+            continue;
+        };
+        if held == Some(key_version) && bundle.key_version != key_version {
+            retired = i64::try_from(record.at).ok();
+        }
+        held = Some(bundle.key_version);
+    }
+    if held == Some(key_version) {
+        return Ok(None);
+    }
+    Ok(retired)
+}
+
 impl MemberStore for SqlStore {
     async fn latest_manifest(&self, vault: Owner) -> Result<Option<SignedManifest>, StoreError> {
         ManifestRepo::manifest(self, vault).await
@@ -1053,6 +1478,18 @@ impl MemberStore for SqlStore {
                 Ok(space_manifest_writer(&state, by_chain.as_ref(), user).is_ok())
             }
         }
+    }
+
+    async fn item_held_elsewhere(&self, vault: Owner, item: ItemId) -> Result<bool, StoreError> {
+        let Some(row) = items::Entity::find_by_id(item.0)
+            .one(self.reader())
+            .await
+            .store()?
+        else {
+            return Ok(false);
+        };
+        let held = items::owner_from(row.owner_type, row.owner_id)?;
+        Ok(held != vault)
     }
 
     async fn item_revisions(&self, vault: Owner) -> Result<HashMap<ItemId, u64>, StoreError> {
@@ -1125,20 +1562,7 @@ impl MemberStore for SqlStore {
         let Some(member) = state.members.iter().find(|m| m.user == user) else {
             return Ok(Some(false));
         };
-        Ok(Some(match member.state {
-            MemberState::Confirmed => state.access(user, collection).is_some_and(|a| a.edit),
-            // Taken out since: what they signed before is theirs, and only where they could edit
-            // (their grants stay with the row) and only up to when they were taken out.
-            MemberState::Revoked => {
-                member.revoked_at.is_some_and(|at| {
-                    let until = u64::try_from(at.unix_timestamp())
-                        .unwrap_or(0)
-                        .saturating_add(kemlock_federation::extra::WRITE_SKEW_SECS);
-                    made_secs <= until
-                }) && state.access(user, collection).is_some_and(|a| a.edit)
-            }
-            _ => false,
-        }))
+        Ok(Some(may_edit(&state, member, collection, made_secs)))
     }
 
     async fn space_has_collection(
@@ -1192,6 +1616,18 @@ impl MemberStore for SqlStore {
         UserRepo::bundle_retired_at(self, user, key_version).await
     }
 
+    async fn writer_bundle_retired_at_in(
+        &self,
+        vault: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> Result<Option<i64>, StoreError> {
+        if chain_holds_member_bundle(self, vault, user).await? {
+            return chain_retired_at(self, vault, user, key_version).await;
+        }
+        MemberStore::writer_bundle_retired_at(self, user, key_version).await
+    }
+
     async fn writer_bundle(
         &self,
         user: UserId,
@@ -1200,6 +1636,18 @@ impl MemberStore for SqlStore {
         Ok(UserRepo::bundle_at(self, user, key_version)
             .await?
             .map(|b| b.public_bundle))
+    }
+
+    async fn writer_bundle_in(
+        &self,
+        vault: Owner,
+        user: UserId,
+        key_version: u32,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(bundle) = chain_bundle_at(self, vault, user, key_version).await? {
+            return Ok(bundle);
+        }
+        MemberStore::writer_bundle(self, user, key_version).await
     }
 
     async fn member_account(&self, user: UserId) -> Result<Option<MemberAccount>, StoreError> {
@@ -1377,6 +1825,15 @@ impl MemberStore for SqlStore {
             .map(ServerId))
     }
 
+    async fn device_listed_by_every_home(
+        &self,
+        user: UserId,
+        device: DeviceId,
+        jkt: &str,
+    ) -> Result<bool, StoreError> {
+        SqlStore::device_listed_by_every_home(self, user, device, jkt).await
+    }
+
     async fn is_replica_account(&self, user: UserId) -> Result<bool, StoreError> {
         Ok(replicated_accounts::Entity::find_by_id(user.0)
             .one(self.reader())
@@ -1489,6 +1946,10 @@ impl SqlStore {
         } else {
             MemberApply::Refused
         };
+        // No account has the nil id: registration refuses it, and so does a copy.
+        if account.id.0.is_nil() {
+            return Ok(Some(refused));
+        }
         // An account erased here is not made again, whoever sends it.
         if let Some(mark) = account_erased(self.writer(), account.id).await? {
             report_dropped(self.writer(), &mark).await?;
@@ -1545,6 +2006,11 @@ impl SqlStore {
         // The home of the account's own vault speaks over a copy some other server made of it:
         // what that server said the keys were is not held against the home's.
         let overrules = match (vault, &copy) {
+            // A copy another server made in a server's name, now that the named server speaks for
+            // the account itself: what the other one said it held goes, keys and all.
+            (_, Some(c)) if origin.is_none() && c.home != home.0 && c.origin == Some(home.0) => {
+                true
+            }
             (Owner::User(owner), Some(c)) if owner == account.id => {
                 // `synced_at` is 0 where the marker moved here from a server that made the copy
                 // and was never the vault's home (`write_vault`).
@@ -1566,6 +2032,41 @@ impl SqlStore {
             }
             None => false,
         };
+        // A copy that was planted with other keys takes the bundle the space has on record,
+        // at the held version or a higher one. An older bundle is a roll-back, even when a
+        // stale confirmation still names it. A chained space is matched against the chain.
+        if let (Owner::Space(space), Some(current)) = (vault, &existing)
+            && account.key_version >= current.key_version
+            && user.public_bundle != account.public_bundle
+            && let Ok(bundle) = kemlock_crypto::bundle::Bundle::from_bytes(&account.public_bundle)
+        {
+            let fingerprint = bundle.fingerprint();
+            let on_record = if let Some((_, state)) =
+                kemlock_app::spaces::SpaceChainRepo::chain_state(self, space).await?
+            {
+                state
+                    .members
+                    .get(account.id.0.as_bytes())
+                    .and_then(|member| member.bundle.as_ref())
+                    .is_some_and(|held| held.fingerprint() == fingerprint)
+            } else {
+                crate::tables::space_tables::members::Entity::find_by_id((space.0, account.id.0))
+                    .one(self.writer())
+                    .await
+                    .store()?
+                    .is_some_and(|place| {
+                        place.confirmed_fingerprint.as_deref() == Some(fingerprint.as_slice())
+                    })
+            };
+            if on_record {
+                user.kdf = account.kdf.clone();
+                user.wrapped_root_key = account.wrapped_root_key.clone();
+                user.public_bundle = account.public_bundle.clone();
+                user.bundle_signature = account.bundle_signature.clone();
+                user.sealed_private_keys = account.sealed_private_keys.clone();
+                user.key_version = account.key_version;
+            }
+        }
         // The address. A space's record writes none: the account's own server does.
         if matches!(vault, Owner::Space(_)) || user.email.is_reserved() {
             user.email = Email::parse(&set_aside_address(user.id.0))
@@ -1750,6 +2251,11 @@ impl SqlStore {
                 changed = true;
             }
         }
+        if let Owner::Space(space) = vault
+            && !self.copy_acts_in_space(account.id, space).await?
+        {
+            self.note_place_withheld(account.id).await?;
+        }
         Ok(Some(if changed {
             MemberApply::Applied
         } else {
@@ -1818,6 +2324,11 @@ impl SqlStore {
             updated_at: account.updated_at.unix_timestamp(),
             devices,
             past_bundles,
+            home: Some(
+                MemberStore::account_home(self, user)
+                    .await?
+                    .unwrap_or_else(|| self.server_id()),
+            ),
         }))
     }
 }
@@ -1943,6 +2454,260 @@ impl BlobSync for SqlStore {
             Err(err) => Err(map_db(err)),
         }
     }
+
+    async fn add_listed_attachment(
+        &self,
+        attachment: &Attachment,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        let row = attachments::active(attachment)?;
+        let (owner_type, owner_id) = owner_parts(attachment.owner);
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            match attachments::Entity::insert(row).exec(&txn).await {
+                Ok(_) => {}
+                Err(err) if is_unique_violation(&err) => return Ok(false),
+                Err(err) => return Err(map_db(err)),
+            }
+            attachment_origins::Entity::delete_by_id(attachment.id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                attachment_id: Set(attachment.id.0),
+                owner_type: Set(owner_type),
+                owner_id: Set(owner_id),
+                peer: Set(Some(from.0)),
+                removed_at: Set(None),
+            })
+            .exec(&txn)
+            .await
+            .store()?;
+            Ok(true)
+        }
+        .await;
+        match outcome {
+            Ok(true) => {
+                txn.commit().await.store()?;
+                Ok(true)
+            }
+            // A taken id aborts the transaction on PostgreSQL: nothing to keep either way.
+            other => {
+                txn.rollback().await.store()?;
+                other
+            }
+        }
+    }
+
+    async fn attachment_source(&self, id: AttachmentId) -> Result<Option<ServerId>, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .filter(|origin| origin.removed_at.is_none())
+            .and_then(|origin| origin.peer)
+            .map(ServerId))
+    }
+
+    async fn attachment_origin_known(&self, id: AttachmentId) -> Result<bool, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some_and(|origin| origin.removed_at.is_none()))
+    }
+
+    async fn drop_listed_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
+        let origin = attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?;
+        if let Some(origin) = &origin {
+            // A local upload, or a file deleted here, is not a listed row.
+            if origin.removed_at.is_some() || origin.peer.is_none() {
+                return Ok(());
+            }
+        }
+        // No origin row: copied before origins were kept, and may give way.
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            attachments::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            attachment_origins::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            signed_files::Entity::delete_by_id(id.0)
+                .exec(&txn)
+                .await
+                .store()?;
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => txn.commit().await.store(),
+            Err(err) => {
+                txn.rollback().await.store()?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn attachment_deleted(&self, id: AttachmentId) -> Result<bool, StoreError> {
+        Ok(attachment_origins::Entity::find_by_id(id.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .is_some_and(|origin| origin.removed_at.is_some()))
+    }
+
+    async fn signed_files_after(
+        &self,
+        owner: Owner,
+        after: AttachmentId,
+        limit: u32,
+    ) -> Result<Vec<kemlock_federation::filesign::StoredFileSign>, StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
+        signed_files::Entity::find()
+            .filter(signed_files::Column::OwnerType.eq(owner_type))
+            .filter(signed_files::Column::OwnerId.eq(owner_id))
+            .filter(signed_files::Column::AttachmentId.gt(after.0))
+            .order_by_asc(signed_files::Column::AttachmentId)
+            .limit(u64::from(limit))
+            .all(self.reader())
+            .await
+            .store()?
+            .into_iter()
+            .map(signed_file_from)
+            .collect()
+    }
+
+    async fn put_signed_file(
+        &self,
+        owner: Owner,
+        record: &kemlock_federation::filesign::StoredFileSign,
+    ) -> Result<(), StoreError> {
+        let (owner_type, owner_id) = owner_parts(owner);
+        let conflict = OnConflict::column(signed_files::Column::AttachmentId)
+            .update_columns([
+                signed_files::Column::OwnerType,
+                signed_files::Column::OwnerId,
+                signed_files::Column::Digest,
+                signed_files::Column::Signer,
+                signed_files::Column::Envelope,
+                signed_files::Column::Deleted,
+            ])
+            .to_owned();
+        let inserted = signed_files::Entity::insert(signed_files::ActiveModel {
+            attachment_id: Set(record.attachment.0),
+            owner_type: Set(owner_type),
+            owner_id: Set(owner_id),
+            digest: Set(record.digest.to_vec()),
+            signer: Set(record.signer.0),
+            envelope: Set(record.envelope.clone()),
+            deleted: Set(record.deleted),
+        })
+        .on_conflict(conflict)
+        .exec(self.writer())
+        .await;
+        match inserted {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
+            Err(err) => Err(map_db(err)),
+        }
+    }
+
+    async fn signed_file(
+        &self,
+        attachment: AttachmentId,
+    ) -> Result<Option<kemlock_federation::filesign::StoredFileSign>, StoreError> {
+        signed_files::Entity::find_by_id(attachment.0)
+            .one(self.reader())
+            .await
+            .store()?
+            .map(signed_file_from)
+            .transpose()
+    }
+
+    async fn take_deleted_attachment(&self, id: AttachmentId) -> Result<(), StoreError> {
+        let txn = self.writer().begin().await.store()?;
+        let outcome = async {
+            if let Some(row) = attachments::Entity::find_by_id(id.0)
+                .one(&txn)
+                .await
+                .store()?
+            {
+                attachment_origins::Entity::delete_by_id(row.id)
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                    attachment_id: Set(row.id),
+                    owner_type: Set(row.owner_type),
+                    owner_id: Set(row.owner_id),
+                    peer: Set(None),
+                    removed_at: Set(Some(OffsetDateTime::now_utc().unix_timestamp())),
+                })
+                .exec(&txn)
+                .await
+                .store()?;
+                attachments::Entity::delete_by_id(id.0)
+                    .exec(&txn)
+                    .await
+                    .store()?;
+            } else if attachment_origins::Entity::find_by_id(id.0)
+                .one(&txn)
+                .await
+                .store()?
+                .is_none()
+            {
+                // The row is already gone: keep the id as deleted when we know the vault from
+                // a signed record.
+                if let Some(signed) = signed_files::Entity::find_by_id(id.0)
+                    .one(&txn)
+                    .await
+                    .store()?
+                {
+                    attachment_origins::Entity::insert(attachment_origins::ActiveModel {
+                        attachment_id: Set(id.0),
+                        owner_type: Set(signed.owner_type),
+                        owner_id: Set(signed.owner_id),
+                        peer: Set(None),
+                        removed_at: Set(Some(OffsetDateTime::now_utc().unix_timestamp())),
+                    })
+                    .exec(&txn)
+                    .await
+                    .store()?;
+                }
+            }
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => txn.commit().await.store(),
+            Err(err) => {
+                txn.rollback().await.store()?;
+                Err(err)
+            }
+        }
+    }
+}
+
+fn signed_file_from(
+    row: signed_files::Model,
+) -> Result<kemlock_federation::filesign::StoredFileSign, StoreError> {
+    let digest: [u8; 32] = row
+        .digest
+        .try_into()
+        .map_err(|_| corrupt("signed file digest"))?;
+    Ok(kemlock_federation::filesign::StoredFileSign {
+        attachment: AttachmentId(row.attachment_id),
+        digest,
+        signer: ServerId(row.signer),
+        envelope: row.envelope,
+        deleted: row.deleted,
+    })
 }
 
 impl Leases for SqlStore {

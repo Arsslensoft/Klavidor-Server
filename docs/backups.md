@@ -50,8 +50,9 @@ klavidor-cli server-key rotate --yes
 
 Everything the database and the data folder keep sealed moves to the new key, in one transaction.
 The data folder's files keep their owner and mode, so the command can be run as root or as the
-server's user. Before anything changes it checks that it can write them that way. A second rotation
-on the same data folder is refused while one runs.
+server's user. Before anything changes it checks that it can write them that way. The key files must
+be plain files: one that is a symbolic link stops the command, and no setuid, execute or
+other-user bit is kept. A second rotation on the same data folder is refused while one runs.
 
 A running server says so in the database every half minute, and the rotation refuses while one has
 said so in the last three minutes. After a server was killed or lost power, wait that long, or add
@@ -67,7 +68,9 @@ the message says the database is still under the old key, you may instead give u
 
 Where the key comes from `KEMLOCK_SERVER_KEY` or `KEMLOCK_SERVER_KEY_FILE`, add
 `--new-key-file <path>`: the new key is written there, or read from there if you made it already
-(`openssl rand -hex 32`), and you give it to the server before you start it again. A
+(`openssl rand -hex 32`), and you give it to the server before you start it again. The path may be a
+link, as a mounted secret's files are, on a read-only mount or in a folder outside the data folder
+that only root or whoever runs the command can write in; anywhere else name the file itself. A
 file the rotation makes is readable by the server's user alone, or by its group too where the old
 key file was; if it can't be given to that user it stays with whoever ran the command, and the
 output says so. Don't call it `server.key.new`: the server takes that for a rotation that stopped.
@@ -213,6 +216,12 @@ and takes `KEMLOCK_BACKUP_S3_ENDPOINT`, `KEMLOCK_BACKUP_S3_REGION` (default `us-
 `KEMLOCK_BACKUP_S3_PATH_STYLE` (default `true`). A folder inside the data folder is lost with the
 disk it is on: send backups to another machine or a bucket.
 
+Only the archives this server wrote count when old ones are pruned. The names are kept in the
+database; the first run after an upgrade takes in the archives already at the destination. Any
+other file, including one whose name is dated ahead of the clock, is left where it is, and the log
+says so. Anyone who can write to the destination can still delete what is there, so give it a
+bucket or a share that keeps earlier versions.
+
 A scheduled backup that fails is tried twice more, five minutes apart, and a server that was off
 when one was due makes it a couple of minutes after it starts. On PostgreSQL and MySQL an archive
 is also written before an upgrade migrates the database, when a recipient is set.
@@ -302,6 +311,12 @@ leaves `restore.unfinished` in the data folder and the server doesn't start: the
 files may not belong together. Once the rows are back the database says so too, so another server
 on it with a data folder of its own doesn't start either. Run the same restore again; `restore
 --pre-migration` does not stand in for a restore of an archive.
+
+A restore brings the server back as it was when the archive was made, so whatever was taken away
+since is back: an account disabled or removed, a member taken out of a space, a passkey or a
+two-step method removed, a trusted device whose copy was removed, a password changed. Check these
+after a restore and do them again. Because a device or an agent may have been signed out since, a
+restore ends every session: every device signs in again, and every agent has to be paired again.
 
 Every device reads everything again after a restore, because it may have seen changes the archive
 doesn't have. A device that holds newer signed records than the restored server asks its owner

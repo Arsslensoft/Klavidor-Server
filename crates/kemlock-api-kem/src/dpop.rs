@@ -25,7 +25,8 @@
 //! in how many all its devices together may (`Limits::account_proof`), and one account may hold at
 //! most [`MAX_ACCOUNT_JTIS`] ids whatever its number of devices. Memory is bounded per account,
 //! so one registration (or twenty) can put only so much in, and a flood by some accounts can never
-//! make another account's request fail. The proof is remembered only once the token it carries is
+//! make another account's request fail. A paired agent runner's proofs count as a share of their
+//! own, so a runner takes no room from its owner's devices. The proof is remembered only once the token it carries is
 //! shown to belong to a live session. A full open set refuses only sign-ins, never a call that
 //! already holds a token or a refresh.
 

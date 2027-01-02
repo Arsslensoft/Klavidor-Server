@@ -25,7 +25,6 @@ use crate::two_step::StepFilter;
 use kemlock_crypto::sign_in as session;
 use kemlock_domain::{Device, DeviceKind, Email, User, UserId, UserResilience};
 use subtle::ConstantTimeEq;
-use uuid::Uuid;
 
 #[derive(Debug)]
 /// `sso` is the Require SSO check: an account that a space requires to use single sign-on gets no
@@ -193,7 +192,8 @@ where
             Ok(email) => self.users.by_email(&email).await?,
             Err(_) => None,
         };
-        let id = user.as_ref().map_or(UserId(Uuid::nil()), |user| user.id);
+        // An id no account has, new each time, so there is nothing to find under it.
+        let id = user.as_ref().map_or_else(UserId::random, |user| user.id);
         let resilience = self.users.resilience(id).await?;
         Ok(Found { user, resilience })
     }
@@ -377,6 +377,56 @@ where
             .await?;
         self.after_password(user, resilience, input.device, input.jkt, None)
             .await
+    }
+
+    /// Whether `finalization` proves the password of the exchange sealed in `login_state`, a state
+    /// of either protocol, for the DPoP key `jkt`, and `device_mac`, where the protocol has one,
+    /// fits the session key. It reads no account and changes nothing: the API asks it before a
+    /// finish waits anywhere, so that wrong ones can't keep the owner's right one out.
+    pub fn proves_password(
+        &self,
+        login_state: &[u8],
+        jkt: &str,
+        finalization: &[u8],
+        device_mac: Option<&[u8]>,
+    ) -> bool {
+        let session_key = match self.open_login_state_with(login_state, PURPOSE_LOGIN) {
+            Ok(state) if constant_time_eq(&state.jkt, jkt) => {
+                self.auth.login_finish(&state.opaque, finalization).ok()
+            }
+            Ok(_) => None,
+            Err(_) => match self.open_login_state_with(login_state, PURPOSE_LOGIN_V2) {
+                Ok(state) if constant_time_eq(&state.jkt, jkt) => self
+                    .auth
+                    .opaque2_login_finish(&state.opaque, finalization)
+                    .ok(),
+                _ => None,
+            },
+        };
+        session_key.is_some_and(|key| {
+            device_mac.is_none_or(|mac| session::verify_device_mac(&key, jkt, mac))
+        })
+    }
+
+    /// [`SignIn::proves_password`] for a state of the sign-in with either protocol
+    /// ([`SignIn::start_both`]).
+    pub fn proves_password_both(&self, input: &FinishBothInput) -> bool {
+        let Ok(state) = self.open_both_state(&input.login_state, &input.email) else {
+            return false;
+        };
+        let Some(part) = state.part(input.protocol, input.epoch) else {
+            return false;
+        };
+        if !constant_time_eq(&state.jkt, &input.jkt) {
+            return false;
+        }
+        let session_key = if input.protocol == 2 {
+            self.auth
+                .opaque2_login_finish(&part.state, &input.finalization)
+        } else {
+            self.auth.login_finish(&part.state, &input.finalization)
+        };
+        session_key.is_ok_and(|key| session::verify_device_mac(&key, &input.jkt, &input.device_mac))
     }
 
     /// The epochs a sign-in with either protocol answers for: the loaded ones, newest first, at
@@ -832,6 +882,24 @@ where
                 .sessions
                 .issue_approved(&user, &device, &input.jkt, approval)
                 .await;
+        }
+        if challenge.via_sso {
+            let tokens = self
+                .sessions
+                .issue_at(
+                    &user,
+                    &device,
+                    &input.jkt,
+                    crate::session::provider_sign_in(
+                        challenge.sso.as_ref().and_then(|s| s.auth_time),
+                        self.sessions.env.now(),
+                    ),
+                )
+                .await?;
+            self.sessions
+                .record("auth.sign_in", user.id, Some(device.id))
+                .await;
+            return Ok(tokens);
         }
         self.complete(&user, device, &input.jkt).await
     }

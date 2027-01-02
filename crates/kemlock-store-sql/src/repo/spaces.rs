@@ -36,6 +36,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, TransactionTrait,
 };
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -79,16 +80,25 @@ impl SpaceRepo for SqlStore {
     }
 
     async fn memberships(&self, user: UserId) -> Result<Vec<Member>, StoreError> {
-        members::Entity::find()
+        let rows = members::Entity::find()
             .filter(members::Column::UserId.eq(user.0))
             .order_by_asc(members::Column::InvitedAt)
             .order_by_asc(members::Column::SpaceId)
             .all(self.reader())
             .await
-            .store()?
-            .into_iter()
-            .map(members::Model::into_domain)
-            .collect()
+            .store()?;
+        let mut held = Vec::new();
+        for row in rows {
+            let member = row.into_domain()?;
+            if self.copy_acts_in_space(user, member.space).await? {
+                held.push(member);
+            }
+        }
+        Ok(held)
+    }
+
+    async fn copy_acts_in(&self, space: SpaceId, user: UserId) -> Result<bool, StoreError> {
+        self.copy_acts_in_space(user, space).await
     }
 
     async fn spaces(&self, ids: &[SpaceId]) -> Result<Vec<Space>, StoreError> {
@@ -339,7 +349,23 @@ impl SpaceRepo for SqlStore {
         &self,
         space: SpaceId,
     ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
-        kemlock_app::spaces::chain_confirmed(self, space).await
+        let Some(confirmed) = kemlock_app::spaces::chain_confirmed(self, space).await? else {
+            return Ok(None);
+        };
+        let mut acting = BTreeSet::new();
+        for user in confirmed {
+            if self.copy_acts_in_space(user, space).await? {
+                acting.insert(user);
+            }
+        }
+        Ok(Some(acting))
+    }
+
+    async fn chain_confirmed_managers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
+        kemlock_app::spaces::chain_managers(self, space).await
     }
 
     async fn external_change_mode(&self) -> Result<ExternalChangeMode, StoreError> {
@@ -607,10 +633,89 @@ async fn collections_holding(
         .collect())
 }
 
+/// The part of the space `id` that says what `actor` may write: the space, their own member row and
+/// the groups they are in, each holding only them. Collections and their grants are added as they
+/// are asked for ([`add_collection`]). Every item write checks this inside its transaction, and
+/// reading the whole space there would cost as much as the space is large, while every other write
+/// waits.
+async fn write_view<C: ConnectionTrait>(
+    db: &C,
+    id: SpaceId,
+    actor: UserId,
+) -> Result<Option<SpaceState>, StoreError> {
+    let Some(space) = spaces::Entity::find_by_id(id.0).one(db).await.store()? else {
+        return Ok(None);
+    };
+    let members = members::Entity::find()
+        .filter(members::Column::SpaceId.eq(id.0))
+        .filter(members::Column::UserId.eq(actor.0))
+        .all(db)
+        .await
+        .store()?
+        .into_iter()
+        .map(members::Model::into_domain)
+        .collect::<Result<Vec<Member>, StoreError>>()?;
+    let joined = Query::select()
+        .expr(Expr::col((
+            group_members::Entity,
+            group_members::Column::GroupId,
+        )))
+        .from(group_members::Entity)
+        .and_where(group_members::Column::UserId.eq(actor.0))
+        .take();
+    let groups = groups::Entity::find()
+        .filter(groups::Column::SpaceId.eq(id.0))
+        .filter(groups::Column::Id.in_subquery(joined))
+        .all(db)
+        .await
+        .store()?
+        .into_iter()
+        .map(|g| g.into_domain(BTreeSet::from([actor])))
+        .collect();
+    Ok(Some(SpaceState {
+        space: space.into_domain()?,
+        members,
+        groups,
+        collections: Vec::new(),
+        grants: Vec::new(),
+    }))
+}
+
+/// Adds the collection `id` of the view's space, and its grants, to `view`; nothing when the space
+/// has no such collection.
+async fn add_collection<C: ConnectionTrait>(
+    db: &C,
+    view: &mut SpaceState,
+    id: CollectionId,
+) -> Result<(), StoreError> {
+    if view.collection(id).is_some() {
+        return Ok(());
+    }
+    let found = collections::Entity::find()
+        .filter(collections::Column::Id.eq(id.0))
+        .filter(collections::Column::SpaceId.eq(view.space.id.0))
+        .one(db)
+        .await
+        .store()?;
+    let Some(found) = found else {
+        return Ok(());
+    };
+    view.collections.push(found.into_domain()?);
+    let grants = collection_grants::Entity::find()
+        .filter(collection_grants::Column::CollectionId.eq(id.0))
+        .all(db)
+        .await
+        .store()?;
+    for grant in grants {
+        view.grants.push(grant.into_domain()?);
+    }
+    Ok(())
+}
+
 /// Refuses (`StoreError::Space`) unless `actor` may still write `draft`, a space item, into
 /// `collection`, and out of the one that holds it, as the space stands in this transaction. The
 /// caller holds the `server_meta` lock, so no removal or mark lands before the write. `states`
-/// keeps each space read once.
+/// keeps what was read of each space ([`write_view`]), for one `actor`.
 async fn authorize_space_write(
     txn: &DatabaseTransaction,
     states: &mut BTreeMap<SpaceId, SpaceState>,
@@ -620,20 +725,29 @@ async fn authorize_space_write(
     collection: CollectionId,
     previous: Option<(Uuid, Uuid)>,
 ) -> Result<(), StoreError> {
-    if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(space) {
-        slot.insert(load_in(txn, space).await?.ok_or(StoreError::NotFound)?);
+    let state = match states.entry(space) {
+        Entry::Occupied(held) => held.into_mut(),
+        Entry::Vacant(slot) => slot.insert(
+            write_view(txn, space, actor)
+                .await?
+                .ok_or(StoreError::NotFound)?,
+        ),
+    };
+    // Where the item goes, and where it leaves from.
+    let left = previous
+        .filter(|(held_space, held)| *held_space == space.0 && *held != collection.0)
+        .map(|(_, held)| CollectionId(held));
+    add_collection(txn, state, collection).await?;
+    if let Some(left) = left {
+        add_collection(txn, state, left).await?;
     }
-    let state = &states[&space];
     let key_version = draft.ciphertext.as_ref().map(|_| draft.key_version);
     state
         .authorize_item_write(actor, collection, key_version)
         .map_err(StoreError::Space)?;
-    if let Some((held_space, held_collection)) = previous
-        && held_space == space.0
-        && held_collection != collection.0
-    {
+    if let Some(left) = left {
         state
-            .authorize_item_write(actor, CollectionId(held_collection), None)
+            .authorize_item_write(actor, left, None)
             .map_err(StoreError::Space)?;
     }
     Ok(())
@@ -655,10 +769,11 @@ pub(super) async fn authorize_resolve(
     if held_in != space.0 {
         return Err(StoreError::NotFound);
     }
-    load_in(txn, space)
+    let mut view = write_view(txn, space, actor)
         .await?
-        .ok_or(StoreError::NotFound)?
-        .authorize_item_write(actor, CollectionId(collection), None)
+        .ok_or(StoreError::NotFound)?;
+    add_collection(txn, &mut view, CollectionId(collection)).await?;
+    view.authorize_item_write(actor, CollectionId(collection), None)
         .map(|_| ())
         .map_err(StoreError::Space)
 }
@@ -1018,7 +1133,9 @@ pub(super) async fn apply_in(
             .store()?;
     }
     for group in &changes.groups {
-        delete_group(txn, space, group.id.0).await?;
+        // A replaced group keeps the grants made to it: a rename or a change of members carries
+        // none, and only removing the group (above) takes them.
+        delete_group_rows(txn, space, group.id.0).await?;
         groups::Entity::insert(groups::active(group))
             .exec(txn)
             .await
@@ -1158,14 +1275,23 @@ async fn delete_group(
     space: Uuid,
     group: Uuid,
 ) -> Result<(), StoreError> {
-    group_members::Entity::delete_many()
-        .filter(group_members::Column::GroupId.eq(group))
-        .exec(txn)
-        .await
-        .store()?;
     collection_grants::Entity::delete_many()
         .filter(collection_grants::Column::GranteeType.eq(collection_grants::GRANTEE_GROUP))
         .filter(collection_grants::Column::GranteeId.eq(group))
+        .exec(txn)
+        .await
+        .store()?;
+    delete_group_rows(txn, space, group).await
+}
+
+/// Deletes the row of a group of `space` and its members' rows, not the grants made to it.
+async fn delete_group_rows(
+    txn: &DatabaseTransaction,
+    space: Uuid,
+    group: Uuid,
+) -> Result<(), StoreError> {
+    group_members::Entity::delete_many()
+        .filter(group_members::Column::GroupId.eq(group))
         .exec(txn)
         .await
         .store()?;

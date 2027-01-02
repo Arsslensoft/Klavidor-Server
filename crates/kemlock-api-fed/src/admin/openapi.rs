@@ -151,9 +151,15 @@ doc!(
             description = "`user:<uuid>` or `space:<uuid>`"
         ),
         (
-            "newHome" = Option<String>,
+            "newHome" = String,
             Query,
-            description = "The server whose held promotion is meant, when more than one waits"
+            description = "The new home of the held promotion that was read"
+        ),
+        ("epoch" = u64, Query, description = "Its epoch, as read"),
+        (
+            "issuedAt" = u64,
+            Query,
+            description = "When it was signed, as read, in Unix seconds"
         ),
         (
             "Step-Up-Token" = String,
@@ -169,8 +175,9 @@ doc!(
             body = VaultDto
         ),
         (
-            status = 400,
-            description = "No promotion waits for this vault, or it no longer fits the vault",
+            status = 409,
+            description = "The request doesn't say what was read, what waits is not that, no \
+                           promotion waits, or it no longer fits the vault",
             body = ProblemDoc,
             content_type = "application/problem+json"
         ),

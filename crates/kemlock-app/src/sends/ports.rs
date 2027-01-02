@@ -4,8 +4,8 @@
 
 use crate::ports::StoreError;
 use crate::quota::{QuotaRefusal, check};
-use kemlock_domain::UserId;
 use kemlock_domain::sends::{SendId, SendRecord};
+use kemlock_domain::{BlobId, UserId};
 use std::future::Future;
 use time::OffsetDateTime;
 
@@ -19,7 +19,8 @@ pub fn file_send_bytes(sends: &[SendRecord]) -> u64 {
 
 /// The `sends` table.
 pub trait SendRepo: Send + Sync {
-    /// Stores a new Send; `Duplicate` when the id is taken, `NotFound` when the owner is gone.
+    /// Stores a new Send; `Duplicate` when the id is taken, by a Send stored now or by one that
+    /// is gone (a link must never start opening another Send), `NotFound` when the owner is gone.
     fn add_send(&self, send: &SendRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Stores a new Send, as [`add_send`](SendRepo::add_send), when the bytes the owner's file Sends
@@ -135,15 +136,18 @@ pub trait SendRepo: Send + Sync {
         key_version: Option<u32>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Marks a file Send's bytes as arrived. `false` when the Send is gone or was ready already,
-    /// which is how two uploads of one file are told apart.
+    /// Marks a file Send's bytes, stored as `blob`, as arrived. `false` when the Send is gone,
+    /// was ready already (which is how two uploads of one file are told apart) or has another
+    /// file.
     fn mark_send_file_ready(
         &self,
         id: SendId,
+        blob: BlobId,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Counts one view, in one conditional statement, so two openers racing for the last view
-    /// can't both win. `false` when the view limit was already used up or the Send is gone.
+    /// can't both win. `false` when the view limit was already used up or the Send is gone. Never
+    /// moves the revision time: a view is not a change of the owner's.
     fn count_send_view(
         &self,
         id: SendId,
@@ -152,6 +156,15 @@ pub trait SendRepo: Send + Sync {
 
     /// Deletes the row. A row that is already gone is not an error.
     fn remove_send(&self, id: SendId) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// [`remove_send`](Self::remove_send) for a Send its owner deleted: no other server of the
+    /// vault brings it back.
+    fn remove_send_for_good(
+        &self,
+        id: SendId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.remove_send(id)
+    }
 
     /// Sends whose deletion date is at or before `now`, and file Sends whose bytes never arrived
     /// and that were made before `abandoned_before`. At most `limit`, oldest first.

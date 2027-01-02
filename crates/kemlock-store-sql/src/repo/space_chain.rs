@@ -13,20 +13,24 @@ use super::spaces::{
 };
 use crate::error::StoreResult;
 use crate::store::SqlStore;
+use crate::tables::federation::vault_federation;
+use crate::tables::federation_wiring::vault_offers;
+use crate::tables::items::owner_parts;
 use crate::tables::settings;
 use crate::tables::space_chain::{held, names, pending, records, seals};
 use kemlock_app::ports::StoreError;
 use kemlock_app::spaces::{
     AppendOutcome, ChainAppend, ChainHead, ChainUsage, EarlierPromotion, ExternalChangeMode,
     ExternalSource, HomeGate, PendingChange, PendingExternal, SpaceChainRepo, StoredRecord,
-    StoredSeal, confirmed_of, pending_from_changes, replay_records,
+    StoredSeal, confirmed_of, pending_from_changes, replay_from, replay_records,
 };
 use kemlock_crypto::space_chain::State;
 use kemlock_crypto::space_chain::{self as sc, KeyRef};
 use kemlock_domain::spaces::{CollectionId, CollectionPermission, CustomPermissions, SpaceRole};
-use kemlock_domain::{ItemDraft, ItemId, Owner, SpaceId, UserId};
+use kemlock_domain::{ItemDraft, ItemId, Owner, ServerId, SpaceId, UserId};
 use kemlock_federation::chain::{ChainWire, WireName, WireSeal};
 use kemlock_federation::home::{Policy, peek_promotion};
+use kemlock_federation::message::OfferState;
 use kemlock_federation::ports::{ReplicaStore, VaultRepo};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Alias, Expr, Query, SelectStatement};
@@ -37,6 +41,7 @@ use sea_orm::{
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// The saved setting that says what happens to a change from outside Klavidor clients.
@@ -103,6 +108,27 @@ async fn head_in<C: ConnectionTrait>(
         .transpose()
 }
 
+/// Whether a server other than `me` is the home of a vault federated here under this space id, or
+/// has offered one that the admin has not declined.
+async fn shared_from_elsewhere<C: ConnectionTrait>(
+    db: &C,
+    space: SpaceId,
+    me: ServerId,
+) -> Result<bool, StoreError> {
+    let (owner_type, owner_id) = owner_parts(Owner::Space(space));
+    let homed = vault_federation::Entity::find_by_id((owner_type, owner_id))
+        .one(db)
+        .await
+        .store()?
+        .is_some_and(|row| row.home != me.0);
+    Ok(homed
+        || vault_offers::Entity::find_by_id((owner_type, owner_id))
+            .one(db)
+            .await
+            .store()?
+            .is_some_and(|row| row.state != OfferState::Declined.as_str()))
+}
+
 /// The last `seq` of the chain the row of the outer query belongs to.
 fn last_seq() -> SelectStatement {
     // Only here: with `ExprTrait` in scope, `Column::eq` would be ambiguous.
@@ -149,6 +175,13 @@ pub(super) async fn heads_in<C: ConnectionTrait>(
 /// only means the next read of that space replays its chain again.
 const MAX_CACHED_CHAINS: usize = 1024;
 
+/// How many chains are replayed at once: a replay reads every record of a chain and holds a core.
+static REPLAYING: Semaphore = Semaphore::const_new(2);
+
+/// What [`SqlStore::chain_confirmed_in`] fails with when the head moved past the state it was
+/// handed: the caller reads the chain again, outside the transaction.
+pub(super) const CHAIN_MOVED: &str = "the space's chain moved during the change";
+
 /// The longest chain replayed on the async runtime itself.
 const INLINE_REPLAY_RECORDS: usize = 64;
 
@@ -157,7 +190,11 @@ const INLINE_REPLAY_RECORDS: usize = 64;
 /// that chain: a head that has moved on, or a record a replica took, simply doesn't match and the
 /// chain is replayed.
 #[derive(Default)]
-pub(crate) struct ChainStates(Mutex<CachedChains>);
+pub(crate) struct ChainStates {
+    kept: Mutex<CachedChains>,
+    /// The spaces whose state is being brought up to date, each with the lock the others wait on.
+    turns: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
+}
 
 #[derive(Default)]
 struct CachedChains {
@@ -174,7 +211,7 @@ impl std::fmt::Debug for ChainStates {
 
 impl ChainStates {
     fn get(&self, space: SpaceId, head: &ChainHead) -> Option<Arc<State>> {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.uses += 1;
         let now = kept.uses;
         let (used, held, state) = kept.spaces.get_mut(&space)?;
@@ -185,8 +222,22 @@ impl ChainStates {
         Some(Arc::clone(state))
     }
 
+    /// The kept state of `space`, whether or not it is still at the head.
+    fn latest(&self, space: SpaceId) -> Option<(ChainHead, Arc<State>)> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, head, state) = kept.spaces.get(&space)?;
+        Some((*head, Arc::clone(state)))
+    }
+
+    /// The lock that whoever brings the state of `space` up to date holds.
+    fn turn_of(&self, space: SpaceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(turns.entry(space).or_default())
+    }
+
     fn put(&self, space: SpaceId, head: ChainHead, state: Arc<State>) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if kept.spaces.len() >= MAX_CACHED_CHAINS
             && !kept.spaces.contains_key(&space)
             && let Some(oldest) = kept
@@ -203,6 +254,58 @@ impl ChainStates {
     }
 }
 
+impl SqlStore {
+    /// Brings the kept state of `space` up to its head. One request at a time does it for a space
+    /// and the others take what it made; it applies only the records past the kept state, when
+    /// that state is of this chain.
+    async fn catch_up(self, space: SpaceId) -> Result<Option<(ChainHead, Arc<State>)>, StoreError> {
+        let turn = self.chain_states().turn_of(space);
+        let _turn = turn.lock().await;
+        let Some(head) = head_in(self.reader(), space).await? else {
+            return Ok(None);
+        };
+        if let Some(state) = self.chain_states().get(space, &head) {
+            return Ok(Some((head, state)));
+        }
+        let _slot = REPLAYING
+            .acquire()
+            .await
+            .map_err(|e| StoreError::Backend(format!("replaying a chain: {e}")))?;
+        let mut kept = None;
+        if let Some((at, state)) = self.chain_states().latest(space) {
+            let mut records = self.chain_records(space, at.seq).await?;
+            if records.len() > 1 && records[0].link == at.link {
+                records.remove(0);
+                kept = Some((state, records));
+            }
+        }
+        let (from, records) = match kept {
+            Some((state, records)) => (Some(state), records),
+            None => (None, self.chain_records(space, 0).await?),
+        };
+        // A kept state can be large, and applying even a few records on top of it copies that
+        // state. Only a replay that starts from nothing and stays short runs here.
+        let long = from.is_some() || records.len() > INLINE_REPLAY_RECORDS;
+        let replay = move || match from {
+            Some(state) => replay_from(space, Arc::unwrap_or_clone(state), &records),
+            None => replay_records(space, &records),
+        };
+        // Applying a long chain takes long enough to hold up everything else on this thread.
+        let replayed = if long {
+            tokio::task::spawn_blocking(replay)
+                .await
+                .map_err(|e| StoreError::Backend(format!("replaying a chain: {e}")))??
+        } else {
+            replay()?
+        };
+        let Some((head, state)) = replayed else {
+            return Ok(None);
+        };
+        self.chain_states().put(space, head, Arc::clone(&state));
+        Ok(Some((head, state)))
+    }
+}
+
 impl SpaceChainRepo for SqlStore {
     async fn chain_state(
         &self,
@@ -214,20 +317,11 @@ impl SpaceChainRepo for SqlStore {
         if let Some(state) = self.chain_states().get(space, &head) {
             return Ok(Some((head, state)));
         }
-        let records = self.chain_records(space, 0).await?;
-        // Applying a long chain takes long enough to hold up everything else on this thread.
-        let replayed = if records.len() > INLINE_REPLAY_RECORDS {
-            tokio::task::spawn_blocking(move || replay_records(space, &records))
-                .await
-                .map_err(|e| StoreError::Backend(format!("replaying a chain: {e}")))??
-        } else {
-            replay_records(space, &records)?
-        };
-        let Some((head, state)) = replayed else {
-            return Ok(None);
-        };
-        self.chain_states().put(space, head, Arc::clone(&state));
-        Ok(Some((head, state)))
+        // A task of its own: a replay a caller gave up on still finishes and is kept, so that
+        // asking again and again doesn't start it again and again.
+        tokio::spawn(self.clone().catch_up(space))
+            .await
+            .map_err(|e| StoreError::Backend(format!("replaying a chain: {e}")))?
     }
 
     async fn chain_head(&self, space: SpaceId) -> Result<Option<ChainHead>, StoreError> {
@@ -291,6 +385,10 @@ impl SpaceChainRepo for SqlStore {
             .collect()
     }
 
+    async fn chain_stored_bytes(&self, space: SpaceId) -> Result<u64, StoreError> {
+        super::usage::chain_bytes_of(self.reader(), &[space.0]).await
+    }
+
     async fn chain_append(
         &self,
         space: SpaceId,
@@ -307,6 +405,10 @@ impl SpaceChainRepo for SqlStore {
             let stored = head_in(&txn, space).await?;
             if stored != append.expected {
                 return Ok(AppendOutcome::Stale(stored));
+            }
+            // An id another server shares, or has offered to, is not free for a new space here.
+            if append.creating && shared_from_elsewhere(&txn, space, self.origin()).await? {
+                return Err(StoreError::Duplicate);
             }
             let mut last = stored;
             for record in &append.records {
@@ -441,6 +543,8 @@ impl SpaceChainRepo for SqlStore {
         Ok(ChainUsage {
             by_member_hour: signed_since(db, space, member, since_hour).await?,
             by_member_day: signed_since(db, space, member, since_day).await?,
+            by_member_hour_bytes: signed_bytes_since(db, space, member, since_hour).await?,
+            by_member_day_bytes: signed_bytes_since(db, space, member, since_day).await?,
         })
     }
 
@@ -448,7 +552,10 @@ impl SpaceChainRepo for SqlStore {
         let Some(vault) = VaultRepo::get_vault(self, Owner::Space(space)).await? else {
             return Ok(None);
         };
-        if vault.policy != Policy::Federated {
+        // A space no server was ever promoted for, and that isn't copied, has no gate. One that
+        // was promoted keeps it after copying stops: its chain may still wait for the `fence`.
+        let federated = vault.policy == Policy::Federated;
+        if !federated && vault.promotion.is_none() {
             return Ok(None);
         }
         let me = ReplicaStore::server_id(self);
@@ -463,6 +570,7 @@ impl SpaceChainRepo for SqlStore {
             });
         }
         Ok(Some(HomeGate {
+            federated,
             is_home: vault.home == me,
             epoch: u32::try_from(vault.epoch).unwrap_or(u32::MAX),
             server: *me.as_bytes(),
@@ -529,6 +637,37 @@ async fn signed_since<C: ConnectionTrait>(
         .count(db)
         .await
         .store()
+}
+
+/// The entry bytes of the records [`signed_since`] counts.
+async fn signed_bytes_since<C: ConnectionTrait>(
+    db: &C,
+    space: SpaceId,
+    member: UserId,
+    since: u64,
+) -> Result<u64, StoreError> {
+    // MySQL casts to SIGNED and rejects BIGINT; the others are the other way round.
+    let integer = if db.get_database_backend() == sea_orm::DbBackend::MySql {
+        "SIGNED"
+    } else {
+        "BIGINT"
+    };
+    let sum: Option<i64> = records::Entity::find()
+        .select_only()
+        .column_as(
+            Expr::cust(format!(
+                "CAST(COALESCE(SUM(LENGTH(entry)), 0) AS {integer})"
+            )),
+            "total",
+        )
+        .filter(records::Column::SpaceId.eq(space.0))
+        .filter(records::Column::Signer.eq(member.0))
+        .filter(records::Column::At.gte(i64::try_from(since).unwrap_or(i64::MAX)))
+        .into_tuple()
+        .one(db)
+        .await
+        .store()?;
+    Ok(sum.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
 }
 
 fn grants_text(grants: &[(CollectionId, CollectionPermission)]) -> String {
@@ -835,28 +974,28 @@ impl SqlStore {
     }
 
     /// Who the chain of `space` holds as confirmed, as `txn` reads it (`None` without a chain):
-    /// for a check made inside a write's transaction.
+    /// for a check made inside a write's transaction. The chain is not replayed here, which would
+    /// hold every other write for as long: `known` is the state the caller read before it began,
+    /// and [`CHAIN_MOVED`] says to read it again.
     pub(super) async fn chain_confirmed_in(
         &self,
         txn: &DatabaseTransaction,
         space: SpaceId,
+        known: Option<&(ChainHead, Arc<State>)>,
     ) -> Result<Option<BTreeSet<UserId>>, StoreError> {
         let Some(head) = head_in(txn, space).await? else {
             return Ok(None);
         };
-        if let Some(state) = self.chain_states().get(space, &head) {
-            return Ok(Some(confirmed_of(&state)));
+        if let Some((at, state)) = known
+            && at.seq == head.seq
+            && at.link == head.link
+        {
+            return Ok(Some(confirmed_of(state)));
         }
-        let records = records::Entity::find()
-            .filter(records::Column::SpaceId.eq(space.0))
-            .order_by_asc(records::Column::Seq)
-            .all(txn)
-            .await
-            .store()?
-            .into_iter()
-            .map(record_of)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(replay_records(space, &records)?.map(|(_, state)| confirmed_of(&state)))
+        match self.chain_states().get(space, &head) {
+            Some(state) => Ok(Some(confirmed_of(&state))),
+            None => Err(StoreError::Backend(CHAIN_MOVED.to_owned())),
+        }
     }
 
     pub(crate) async fn write_held(
@@ -1014,18 +1153,30 @@ impl SqlStore {
         Ok(out)
     }
 
-    /// Keeps a chain record a replica took from the home, when it is the next in the chain. The
-    /// replica's other tables come from the space home records, so nothing is derived here.
+    /// Keeps a chain record a replica took from the home, when it is the next in the chain and
+    /// verifies on top of the records held: signatures, cosignature, link, rules and authority,
+    /// as the home's own append checks it. What is stored is replayed as verified from then on,
+    /// so nothing else may get in. The replica's other tables come from the space home records,
+    /// so nothing is derived here.
     pub(crate) async fn keep_chain_wire(
         &self,
         space: SpaceId,
         wire: &ChainWire,
     ) -> Result<(), StoreError> {
+        let (next, state) = match self.chain_state(space).await? {
+            Some((head, state)) => (head.seq.saturating_add(1), state),
+            None => (0, Arc::new(State::empty())),
+        };
+        if wire.seq != next {
+            return Err(StoreError::Backend(
+                "a chain record from the home was refused: it is not the next one".into(),
+            ));
+        }
+        let applied = verify_wire(space, &state, wire)?;
         let txn = self.writer().begin().await.store()?;
         let outcome = async {
-            let next = head_in(&txn, space).await?.map_or(0, |h| h.seq + 1);
-            if wire.seq != next {
-                return Ok::<(), StoreError>(());
+            if head_in(&txn, space).await?.map_or(0, |h| h.seq + 1) != next {
+                return Ok::<bool, StoreError>(false);
             }
             let seq = to_i64(wire.seq, "seq")?;
             records::Entity::insert(records::ActiveModel {
@@ -1069,10 +1220,19 @@ impl SqlStore {
                 .await
                 .store()?;
             }
-            Ok(())
+            Ok(true)
         }
         .await;
         let kept = finish(txn, outcome, "a failed chain record from the home").await;
+        if matches!(kept, Ok(true)) {
+            let head = ChainHead {
+                seq: wire.seq,
+                link: applied.link,
+                epoch: wire.epoch,
+            };
+            self.chain_states()
+                .put(space, head, Arc::new(applied.state));
+        }
         // A record that sets the space's policies sets what this replica enforces too: derived from
         // the chain, never from a policies record of the home's own that no chain record backs.
         let sets_policies = sc::Record::parse(&wire.entry)
@@ -1080,8 +1240,34 @@ impl SqlStore {
         if kept.is_ok() && sets_policies {
             self.project_policies_of(space).await?;
         }
-        kept
+        kept.map(|_| ())
     }
+}
+
+/// Verifies a wire record as the next one after `state`, and that what the wire says about it is
+/// what the signed entry says.
+fn verify_wire(space: SpaceId, state: &State, wire: &ChainWire) -> Result<sc::Applied, StoreError> {
+    let refused = |why: String| {
+        StoreError::Backend(format!("a chain record from the home was refused: {why}"))
+    };
+    let signed = sc::SignedRecord {
+        entry: wire.entry.clone(),
+        signature: wire.signature.clone(),
+        cosignature: wire.cosignature.clone(),
+    };
+    let applied = state
+        .apply(space.as_bytes(), &signed)
+        .map_err(|e| refused(e.to_string()))?;
+    let record = sc::Record::parse(&wire.entry).map_err(|e| refused(e.to_string()))?;
+    if wire.seq != record.seq
+        || wire.epoch != record.epoch
+        || wire.by != record.by
+        || wire.at != record.at
+        || wire.link != applied.link
+    {
+        return Err(refused("it doesn't say what its entry says".into()));
+    }
+    Ok(applied)
 }
 
 #[cfg(test)]

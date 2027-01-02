@@ -507,11 +507,14 @@ fn advertising_identity(
     let mut extras = vec![
         kemlock_federation::sendsync::SENDS_CAPABILITY,
         kemlock_federation::sendsync::SEND_FORMAT_CAPABILITY,
+        kemlock_federation::sendsync::SEND_REMOVALS_CAPABILITY,
         kemlock_federation::writes::SIGNED_WRITES_CAPABILITY,
         kemlock_federation::writes::PAST_BUNDLES_CAPABILITY,
         kemlock_federation::writes::ROTATION_CAPABILITY,
         kemlock_federation::manifests::MANIFESTS_CAPABILITY,
+        kemlock_federation::filesign::SIGNED_FILES_CAPABILITY,
         kemlock_federation::members::DEVICE_PROOF2_CAPABILITY,
+        kemlock_federation::members::MEMBER_HOME_CAPABILITY,
     ];
     if signing.suite() == SigSuite::Sig2 {
         extras.push(kemlock_federation::suite::SIG2_CAPABILITY);

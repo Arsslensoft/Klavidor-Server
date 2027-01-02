@@ -49,7 +49,8 @@ pub struct CreateSendInput {
 
 impl<S: SendRepo, Q: SendPolicies, V: EventLog, E: Platform> CreateSend<S, Q, V, E> {
     /// Makes the Send. A file Send is made without its bytes and stays closed until
-    /// [`UploadSendFile`](super::UploadSendFile) lands them. `Duplicate` when the id is taken.
+    /// [`UploadSendFile`](super::UploadSendFile) lands them. `Duplicate` when the id is taken, or
+    /// was by a Send that is gone.
     pub async fn execute(
         &self,
         actor: &Actor,

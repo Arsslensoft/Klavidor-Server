@@ -12,6 +12,7 @@ use crate::keys::parse_backup_recipient;
 use crate::manifest::{MacKey, Manifest};
 use crate::work::{BACKUP_WORK, work_folder};
 use kemlock_store_sql::{Snapshot, SqlStore};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
@@ -24,6 +25,9 @@ pub const ARCHIVE_SUFFIX: &str = ".tar.zst.age";
 
 /// The `settings` key the last backup's outcome is kept under, for the admin console.
 pub const STATUS_KEY: &str = "backup.status";
+
+/// The `settings` key the names of the archives this server wrote are kept under.
+pub const WRITTEN_KEY: &str = "backup.written";
 
 /// How often backups run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +183,16 @@ pub fn archive_time(name: &str) -> Option<OffsetDateTime> {
     Some(date.with_time(at).assume_utc())
 }
 
+/// How far ahead of this clock an archive's name may be dated and still be believed: the clocks of
+/// replicas differ a little.
+const CLOCK_SKEW: Duration = Duration::minutes(5);
+
+/// Whether `name` is dated after `now`, which no backup this server made is. Anyone who can add a
+/// file to the destination chooses its name, and one dated ahead would sort above every real one.
+pub fn dated_ahead(name: &str, now: OffsetDateTime) -> bool {
+    archive_time(name).is_some_and(|at| at - now > CLOCK_SKEW)
+}
+
 /// Which archives to delete. Of the scheduled backups the newest `keep` stay, and the rest go;
 /// beyond the newest one, any older than `cutoff` go too (the retention period). Archives made
 /// before a migration are not counted: they go only when older than `cutoff`. Names that are not
@@ -207,26 +221,129 @@ pub fn plan_prune(names: &[String], keep: usize, cutoff: OffsetDateTime) -> Vec<
 }
 
 /// Deletes what `plan_prune` says. Returns the names deleted; a deletion that fails is logged and
-/// left for the next run.
+/// left for the next run. A name dated ahead of the clock counts for nothing and stays.
 pub async fn prune(
     destination: &Destination,
     keep: usize,
     cutoff: OffsetDateTime,
 ) -> Result<Vec<String>, BackupError> {
-    let names: Vec<String> = destination
+    prune_at(
+        destination,
+        keep,
+        cutoff,
+        OffsetDateTime::now_utc(),
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`prune`] at `now`, sparing the archive `written` just before. When `known` is given, only
+/// those names count for `keep`; any other archive is left alone.
+async fn prune_at(
+    destination: &Destination,
+    keep: usize,
+    cutoff: OffsetDateTime,
+    now: OffsetDateTime,
+    written: Option<&str>,
+    known: Option<&HashSet<String>>,
+) -> Result<Vec<String>, BackupError> {
+    let (ahead, names): (Vec<String>, Vec<String>) = destination
         .list()
         .await?
         .into_iter()
         .map(|a: ArchiveInfo| a.name)
-        .collect();
+        .partition(|name| dated_ahead(name, now));
+    if !ahead.is_empty() {
+        tracing::warn!(
+            archives = ?ahead,
+            "the backup destination holds files dated ahead of now, which this server did not \
+             make: they are left alone, and someone else may be writing there"
+        );
+    }
+    let names = if let Some(known) = known {
+        let (ours, others): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .partition(|name| known.contains(name) || archive_time(name).is_none());
+        if !others.is_empty() {
+            tracing::warn!(
+                archives = ?others,
+                "the backup destination holds archives this server did not write: they are left \
+                 alone, and someone else may be writing there"
+            );
+        }
+        ours
+    } else {
+        names
+    };
     let mut gone = Vec::new();
-    for name in plan_prune(&names, keep, cutoff) {
+    for name in plan_prune(&names, keep, cutoff)
+        .into_iter()
+        .filter(|name| written != Some(name.as_str()))
+    {
         match destination.delete(&name).await {
             Ok(()) => gone.push(name),
             Err(e) => tracing::warn!(archive = %name, error = %e, "couldn't prune an old backup"),
         }
     }
     Ok(gone)
+}
+
+fn parse_written(value: &str) -> HashSet<String> {
+    serde_json::from_str::<Vec<String>>(value)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn format_written(names: &HashSet<String>) -> String {
+    let mut list: Vec<&String> = names.iter().collect();
+    list.sort();
+    serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned())
+}
+
+async fn load_written(source: Source<'_>) -> Result<Option<HashSet<String>>, BackupError> {
+    let value = match source {
+        Source::Store(store) => store.setting(WRITTEN_KEY).await?,
+        Source::Url(url) => kemlock_store_sql::settings_without_migrating(url, WRITTEN_KEY)
+            .await?
+            .into_iter()
+            .find(|(key, _)| key == WRITTEN_KEY)
+            .map(|(_, value)| value),
+    };
+    Ok(value.map(|value| parse_written(&value)))
+}
+
+async fn save_written(source: Source<'_>, names: &HashSet<String>) -> Result<(), BackupError> {
+    let value = format_written(names);
+    match source {
+        Source::Store(store) => store.put_setting(WRITTEN_KEY, &value).await?,
+        Source::Url(url) => {
+            kemlock_store_sql::put_setting_without_migrating(url, WRITTEN_KEY, &value).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The names this server wrote. The first run after the upgrade takes in the archives already at
+/// the destination, so a later plant does not fill `keep`.
+async fn known_written(
+    source: Source<'_>,
+    destination: &Destination,
+    now: OffsetDateTime,
+) -> Result<HashSet<String>, BackupError> {
+    if let Some(known) = load_written(source).await? {
+        return Ok(known);
+    }
+    let known: HashSet<String> = destination
+        .list()
+        .await?
+        .into_iter()
+        .map(|a| a.name)
+        .filter(|name| archive_time(name).is_some() && !dated_ahead(name, now))
+        .collect();
+    save_written(source, &known).await?;
+    Ok(known)
 }
 
 /// Takes a backup now: a snapshot of the database, the archive, its upload and the pruning.
@@ -281,8 +398,24 @@ pub async fn create_backup(
         .len();
     destination.put_file(&name, &out).await?;
 
+    let mut known = known_written(source, &destination, now).await?;
+    known.insert(name.clone());
+    save_written(source, &known).await?;
+
     let cutoff = now - Duration::days(i64::from(retention_days));
-    let pruned = prune(&destination, settings.keep as usize, cutoff).await?;
+    let pruned = prune_at(
+        &destination,
+        settings.keep as usize,
+        cutoff,
+        now,
+        Some(&name),
+        Some(&known),
+    )
+    .await?;
+    for gone in &pruned {
+        known.remove(gone);
+    }
+    save_written(source, &known).await?;
     Ok(BackupReport {
         name,
         size,
@@ -435,6 +568,32 @@ mod tests {
             .map(|a| a.name)
             .collect();
         assert_eq!(left, vec![all[1].clone(), all[2].clone()]);
+    }
+
+    /// Names dated ahead would sort above every real archive and have them all pruned.
+    #[tokio::test]
+    async fn names_dated_ahead_of_the_clock_displace_nothing() {
+        let destination = Destination::memory();
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("written");
+        let real = names(&[0, 1]);
+        let planted: Vec<String> = (0..3)
+            .map(|m| {
+                archive_name(
+                    Kind::Backup,
+                    datetime!(9999-12-31 23:00 UTC) + Duration::minutes(m),
+                )
+            })
+            .collect();
+        for name in real.iter().chain(&planted) {
+            destination.put_file(name, &file).await.expect("stored");
+        }
+        let cutoff = datetime!(2026-01-01 00:00 UTC);
+        let gone = prune(&destination, 2, cutoff).await.expect("pruned");
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(dated_ahead(&planted[0], datetime!(2027-01-01 00:00 UTC)));
+        assert!(!dated_ahead(&real[0], datetime!(2027-01-01 00:00 UTC)));
     }
 
     #[test]

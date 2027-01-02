@@ -53,11 +53,15 @@ pub(crate) mod unlock;
 
 #[derive(Default)]
 struct StoreInner {
+    /// The account a space counts towards, where a test says.
+    charged: HashMap<Owner, UserId>,
     /// The account lookups made since they were last taken, to compare the work of two requests.
     account_reads: Vec<&'static str>,
     /// The running writes to accounts' keys that are marked.
     key_writes: HashSet<(UserId, String)>,
     restore_mark: Option<ServerId>,
+    /// The accounts that are copies of another server's.
+    copies: HashSet<UserId>,
     sso_sessions: Vec<kemlock_app::sso::SsoSession>,
     device_approvers: HashMap<DeviceId, DeviceId>,
     sign_in_starts: HashMap<String, Starts>,
@@ -70,6 +74,10 @@ struct StoreInner {
     devices: HashMap<DeviceId, Device>,
     /// The second key of a device, with the DPoP thumbprint it was written for.
     second_keys: HashMap<DeviceId, (String, [u8; 32])>,
+    registered_keys: HashMap<DeviceId, String>,
+    /// Provider links the account removed, and one it removes as the recovery code is next spent.
+    removed_links: Vec<(UserId, String, String)>,
+    removed_at_spend: Option<(UserId, String, String)>,
     /// Another server speaks for the accounts here, as at a replica: nothing is enrolled.
     speaks_elsewhere: bool,
     /// What another request does between a renewal's check and its write.
@@ -271,6 +279,10 @@ impl FakeStore {
     }
 
     /// Marks whether the account has a confirmed single sign-on identity.
+    pub(crate) fn set_copy(&self, id: UserId) {
+        self.lock().copies.insert(id);
+    }
+
     pub(crate) fn set_confirmed_sso(&self, id: UserId, confirmed: bool) {
         let mut g = self.lock();
         if confirmed {
@@ -459,6 +471,11 @@ impl FakeStore {
         self.lock().purged.insert(owner, purged);
     }
 
+    /// Says which account `owner`'s storage counts towards.
+    pub(crate) fn set_charged(&self, owner: Owner, account: UserId) {
+        self.lock().charged.insert(owner, account);
+    }
+
     pub(crate) fn server(&self) -> ServerId {
         self.server
     }
@@ -602,6 +619,11 @@ impl UserRepo for FakeStore {
 
     async fn by_id(&self, id: UserId) -> Result<Option<User>, StoreError> {
         Ok(self.lock().users.get(&id).cloned())
+    }
+
+    async fn copy_of_another_server(&self, id: UserId) -> Result<bool, StoreError> {
+        let held = self.lock();
+        Ok(held.copies.contains(&id) || held.homed_elsewhere.contains(&id))
     }
 
     async fn by_email(&self, email: &kemlock_domain::Email) -> Result<Option<User>, StoreError> {
@@ -859,6 +881,9 @@ impl DeviceRepo for FakeStore {
     ) -> Result<(), StoreError> {
         let mut g = self.lock();
         g.devices.insert(device.id, device.clone());
+        if let Some(jkt) = &device.dpop_jkt {
+            g.registered_keys.insert(device.id, jkt.clone());
+        }
         match (second_key, &device.dpop_jkt) {
             (Some(hash), Some(jkt)) => {
                 g.second_keys.insert(device.id, (jkt.clone(), hash));
@@ -868,6 +893,10 @@ impl DeviceRepo for FakeStore {
             }
         }
         Ok(())
+    }
+
+    async fn registered_key(&self, id: DeviceId) -> Result<Option<String>, StoreError> {
+        Ok(self.lock().registered_keys.get(&id).cloned())
     }
 
     async fn second_key(&self, id: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -932,6 +961,13 @@ impl DeviceRepo for FakeStore {
         session: &kemlock_app::sso::SsoSession,
     ) -> Result<(), StoreError> {
         let mut g = self.lock();
+        if g.removed_links.contains(&(
+            session.user,
+            session.issuer.clone(),
+            session.subject.clone(),
+        )) {
+            return Err(StoreError::SignInRemoved);
+        }
         g.sso_sessions.retain(|s| s.device != session.device);
         g.sso_sessions.push(session.clone());
         Ok(())
@@ -1188,6 +1224,20 @@ impl TwoFactorRepo for FakeStore {
     }
 }
 
+impl FakeStore {
+    /// The account removes this provider link now.
+    pub(crate) fn remove_link(&self, user: UserId, issuer: &str, subject: &str) {
+        self.lock()
+            .removed_links
+            .push((user, issuer.to_owned(), subject.to_owned()));
+    }
+
+    /// The account removes this provider link just after its recovery code is next spent.
+    pub(crate) fn remove_link_at_spend(&self, user: UserId, issuer: &str, subject: &str) {
+        self.lock().removed_at_spend = Some((user, issuer.to_owned(), subject.to_owned()));
+    }
+}
+
 impl RecoveryCodeRepo for FakeStore {
     async fn recovery_code(&self, user: UserId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.lock().recovery.get(&user).cloned())
@@ -1240,7 +1290,24 @@ impl RecoveryCodeRepo for FakeStore {
         }
         g.recovery.remove(&user);
         g.two_factor.retain(|t| t.user != user);
+        if let Some(removed) = g.removed_at_spend.take() {
+            g.removed_links.push(removed);
+        }
         Ok(true)
+    }
+
+    async fn spend_recovery_code_from(
+        &self,
+        user: UserId,
+        sealed: &[u8],
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, StoreError> {
+        let removed = (user, issuer.to_owned(), subject.to_owned());
+        if self.lock().removed_links.contains(&removed) {
+            return Err(StoreError::SignInRemoved);
+        }
+        self.spend_recovery_code(user, sealed).await
     }
 }
 
@@ -1250,8 +1317,8 @@ impl ItemStore for FakeStore {
         &self,
         owner: Owner,
     ) -> Result<Option<kemlock_app::quota::StorageUse>, StoreError> {
-        let bytes: usize = self
-            .lock()
+        let held = self.lock();
+        let bytes: usize = held
             .items
             .values()
             .filter(|i| i.owner == owner)
@@ -1259,10 +1326,30 @@ impl ItemStore for FakeStore {
                 i.ciphertext.as_ref().map_or(0, Vec::len) + i.item_key.as_ref().map_or(0, Vec::len)
             })
             .sum();
+        let history: u64 = held
+            .items
+            .values()
+            .filter(|i| i.owner == owner && !i.is_tombstone())
+            .map(|i| i.revision.0.min(kemlock_app::quota::LOG_KEPT))
+            .sum::<u64>()
+            .saturating_mul(kemlock_app::quota::CHANGE_ROW_BYTES);
         Ok(Some(kemlock_app::quota::StorageUse {
             vault_bytes: bytes as u64,
+            own_vault_bytes: if matches!(owner, Owner::User(_)) {
+                bytes as u64
+            } else {
+                0
+            },
+            history_bytes: history,
             ..Default::default()
         }))
+    }
+
+    async fn charged_account(&self, owner: Owner) -> Result<Option<UserId>, StoreError> {
+        Ok(match owner {
+            Owner::User(user) => Some(user),
+            Owner::Space(_) => self.lock().charged.get(&owner).copied(),
+        })
     }
 
     async fn restore_mark(&self) -> Result<Option<ServerId>, StoreError> {
@@ -1793,18 +1880,6 @@ impl PasswordAuth for FakePassword {
     ) -> Result<Vec<u8>, CryptoError> {
         self.server2_at(epoch)?
             .registration_response(credential_id, request)
-            .map_err(|_| CryptoError::Invalid)
-    }
-
-    fn opaque2_registration_response_decoy_at(
-        &self,
-        epoch: u32,
-        credential_id: &[u8],
-        decoy_id: &[u8],
-        request: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.server2_at(epoch)?
-            .registration_response_decoy(credential_id, decoy_id, request)
             .map_err(|_| CryptoError::Invalid)
     }
 
@@ -2611,14 +2686,6 @@ impl kemlock_app::second_step_guard::SecondStepGuard for FakeStore {
             starts.count = (starts.count - 1).max(0);
         }
         Ok(())
-    }
-
-    async fn signed_in_from(&self, user: UserId, address: &str) -> Result<bool, StoreError> {
-        Ok(self.lock().sign_ins.iter().any(|entry| {
-            entry.user == Some(user)
-                && entry.ip.as_deref() == Some(address)
-                && entry.outcome == kemlock_domain::privacy::SignInOutcome::Success
-        }))
     }
 
     async fn take_start_alerts(

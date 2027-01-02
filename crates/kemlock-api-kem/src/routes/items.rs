@@ -8,6 +8,7 @@ use crate::dto::{
 use crate::extract::{
     Authed, BatchBody, Body, dpop_auth_token, dpop_problem, invalid_token, proof_header,
 };
+use crate::limits::gate_owners;
 use crate::problem::{Problem, rate_limited};
 use crate::routes::duplicates::{batch_with_tags, item_with_tags};
 use crate::routes::spaces::{Caller, Env, nonce_header};
@@ -22,11 +23,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kemlock_app::agents::{hash_token, is_runner_access_token};
-use kemlock_app::federation_view::{FederationView, NotKept, Resolution, SharedView, SiblingSet};
+use kemlock_app::federation_view::{
+    FederationView, MAX_SIBLING_ANSWER_BYTES, MAX_SIBLING_BYTES, MAX_SIBLING_VERSIONS, NotKept,
+    Resolution, SharedView, SiblingSet,
+};
 use kemlock_app::ports::{ItemStore, StoreError, TokenSigner, UserRepo};
+use kemlock_app::put_batch::MAX_BATCH;
 use kemlock_app::signed_writes::SetSignedWrites;
 use kemlock_app::spaces::sync_owners::owners_of;
-use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError};
+use kemlock_app::spaces::{SpaceAccess, SpaceRepo, SpacesError, check_write_rights};
 use kemlock_app::{AppError, SyncOutcome, SyncPage, b64url};
 use kemlock_domain::agents::MAX_SOCKETS_PER_RUNNER;
 use kemlock_domain::spaces::CollectionId;
@@ -63,14 +68,6 @@ fn expected_revision(headers: &HeaderMap) -> Result<Option<Revision>, Problem> {
         )),
     }
 }
-
-/// The most ciphertext the sibling sets of one answer carry together, and the most versions of one
-/// set: the apps read no set of more, and refuse the whole page that holds one.
-const MAX_SIBLING_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SIBLING_VERSIONS: usize = 64;
-/// The most bytes the items, the cursor and the sibling sets of one answer take together. The apps
-/// read no answer over 8 MiB; the rest is for what wraps them.
-const MAX_SIBLING_ANSWER_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
 
 /// The longest cursor repeated as an ETag. A cursor grows with the spaces and servers it covers,
 /// and a header of many KiB is refused by proxies; the body has the cursor whatever its length.
@@ -162,8 +159,23 @@ where
     .await?
     .pop()
     .ok_or_else(|| Problem::bad_request("there is no item to write"))?;
-    let _turn = crate::limits::gate(actor.user).await;
-    crate::limits::check_items(&env.api.store, &env.api.live, &[&write]).await?;
+    match (write.owner, collection) {
+        (Owner::User(_), Some(_)) => {
+            return Err(Problem::bad_request(
+                "an item of a vault has no collectionId",
+            ));
+        }
+        (Owner::Space(_), None) => {
+            return Err(Problem::bad_request(
+                "an item of a space needs a collectionId",
+            ));
+        }
+        _ => {}
+    }
+    // Before the limits: only who may write an owner learns whether it has room.
+    check_write_rights(&env.spaces, actor.user, &[(&write, collection)]).await?;
+    let turns = gate_owners(&env.api.store, actor.user, BTreeSet::from([write.owner])).await?;
+    crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &[&write]).await?;
     let item = match (write.owner, collection) {
         (Owner::User(_), None) => env.api.put_item().execute(&actor, write).await?,
         (Owner::User(_), Some(_)) => {
@@ -183,6 +195,8 @@ where
                 .await?
         }
     };
+    // The item is stored: the next write needn't wait for the tags.
+    drop(turns);
     let status = if expected.is_none() {
         StatusCode::CREATED
     } else {
@@ -215,7 +229,7 @@ where
 async fn put_batch<S, P, K, R>(
     State(env): State<Env<S, P, K, R>>,
     caller: Caller,
-    BatchBody(body): BatchBody,
+    body: BatchBody,
 ) -> Result<Response, Problem>
 where
     S: Store,
@@ -224,6 +238,15 @@ where
     R: SpaceRepo + Clone + 'static,
 {
     let (request, tags) = batch_with_tags(&body)?;
+    // Before anything is read for the writes: what the use cases hold too, but only after the
+    // checks here have looked each named item and owner up.
+    if request.writes.len() > MAX_BATCH {
+        return Err(AppError::Invalid("a batch holds at most 500 writes").into());
+    }
+    let mut named: BTreeSet<ItemId> = BTreeSet::new();
+    if !request.writes.iter().all(|w| named.insert(w.item.id)) {
+        return Err(AppError::Invalid("an item appears twice in the batch").into());
+    }
     let mut writes = Vec::with_capacity(request.writes.len());
     for w in request.writes {
         let collection = w.item.collection();
@@ -243,10 +266,17 @@ where
     .into_iter()
     .map(|(collection, write)| (write, collection))
     .collect();
-    let _turn = crate::limits::gate(actor.user).await;
+    // Before the limits: only who may write an owner learns whether it has room, and only such
+    // owners are summed.
+    {
+        let named: Vec<_> = writes.iter().map(|(w, c)| (w, *c)).collect();
+        check_write_rights(&env.spaces, actor.user, &named).await?;
+    }
+    let owners = writes.iter().map(|(write, _)| write.owner).collect();
+    let _turns = gate_owners(&env.api.store, actor.user, owners).await?;
     {
         let incoming: Vec<_> = writes.iter().map(|(write, _)| write).collect();
-        crate::limits::check_items(&env.api.store, &env.api.live, &incoming).await?;
+        crate::limits::check_items(&env.api.store, &env.api.live, actor.user, &incoming).await?;
     }
     // A batch of vault items alone is the plain batch; one that names a space or a collection
     // goes through the spaces' step, which stores vault and space items together.
@@ -256,6 +286,8 @@ where
     {
         let writes = writes.into_iter().map(|(w, _)| w).collect();
         let stored = env.api.put_batch().execute(&actor, writes).await?;
+        // Stored: the next write needn't wait for the tags.
+        drop(_turns);
         if tags.is_empty() {
             return Ok(Json(BatchResponse {
                 items: stored.iter().map(ItemDto::from_item).collect(),
@@ -277,6 +309,7 @@ where
         .put_space_batch(env.spaces.clone())
         .execute(&actor, writes)
         .await?;
+    drop(_turns);
     if !tags.is_empty() {
         let mut answer = env
             .api
@@ -665,17 +698,10 @@ where
     R: SpaceRepo + Clone + 'static,
 {
     let owners = owners_of(&env.spaces, user).await?;
-    let mut sets = view
-        .siblings_of(&owners)
+    let sets = view
+        .siblings_of_except(&owners, exclude_kinds)
         .await
         .map_err(|e| Problem::from(AppError::from(e)))?;
-    if !exclude_kinds.is_empty() {
-        sets.retain(|set| {
-            set.siblings
-                .first()
-                .is_none_or(|i| !exclude_kinds.contains(i.kind.as_str()))
-        });
-    }
     let shared: Vec<ItemId> = sets
         .iter()
         .filter(|set| matches!(set.siblings.first(), Some(i) if matches!(i.owner, Owner::Space(_))))
@@ -921,19 +947,19 @@ where
             }
         }
         let runner_key = format!("runner:{}", runner_id.0);
-        let account_key = format!("account:{user}");
+        let runners_key = format!("runners:{user}");
         env.api
             .limits
             .device_proof
             .flat(&runner_key, now_unix)
             .map_err(rate_limited)?;
-        if let Err(wait) = env.api.limits.account_proof.flat(&account_key, now_unix) {
+        if let Err(wait) = env.api.limits.runner_account.flat(&runners_key, now_unix) {
             env.api.limits.device_proof.refund(&runner_key, now_unix);
             return Err(rate_limited(wait));
         }
         env.api
             .dpop
-            .record_for_account(&pending, format!("user:{user}").as_bytes(), now_unix)
+            .record_for_account(&pending, runner_key.as_bytes(), now_unix)
             .map_err(|e| dpop_problem(&env.api, e))?;
         Ok(LiveCaller::Runner {
             runner_id,

@@ -30,9 +30,9 @@
 //! now).
 
 use crate::cbor::{Fields, Value};
-use crate::consent::about_member;
+use crate::consent::{about_member, is_member_kind};
 use crate::error::{FedError, Result};
-use crate::publish::{GONE_KEY, Publisher, whole_records};
+use crate::publish::{GONE_KEY, Publisher};
 use crate::replicate::{FedStore, Replica};
 use kemlock_app::ports::StoreError;
 use kemlock_domain::policies::{MasterPasswordPolicy, SpacePolicies, TimeoutAction};
@@ -150,6 +150,11 @@ pub trait SpaceMirror: Send + Sync {
         ready(Ok(()))
     }
 
+    /// The `seq` of the chain head, or `None` when the replica holds no chain record.
+    fn chain_head_seq(&self, _space: SpaceId) -> impl Future<Output = R<Option<u64>>> + Send {
+        ready(Ok(None))
+    }
+
     /// Whether any of these collections or groups already exists in a space other than `space`.
     /// A replica asks before it applies a record, because the home of one space may only change
     /// its own entities: an id that is new, or already this space's, is fine.
@@ -168,6 +173,12 @@ pub trait SpaceMirror: Send + Sync {
         _space: SpaceId,
         _record: &SpaceRecord,
     ) -> impl Future<Output = R<()>> + Send {
+        ready(Ok(()))
+    }
+
+    /// Applies again the collection, group and key records of spaces that were left out because
+    /// an id was taken. The default does nothing.
+    fn reapply_taken_space_records(&self) -> impl Future<Output = R<()>> + Send {
         ready(Ok(()))
     }
 }
@@ -869,12 +880,11 @@ impl<S: FedStore> Replica<S> {
     async fn reapply_member_account(&self, vault: Owner, user: UserId) {
         let (Ok(Some(settings)), Ok(records)) = (
             self.store.get_vault(vault).await,
-            self.store.home_records(vault, 0, u32::MAX).await,
+            self.whole_records_of(vault, is_member_kind).await,
         ) else {
             return;
         };
         let key = user.0.as_bytes();
-        let records = whole_records(&records);
         let (account, signed_out) = about_member(
             records.iter().filter(|record| {
                 crate::publish::entity_key(&record.payload).as_deref() == Some(key.as_slice())

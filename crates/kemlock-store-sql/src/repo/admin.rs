@@ -11,7 +11,9 @@ use crate::convert::utc;
 use crate::error::{StoreResult, map_db};
 use crate::store::SqlStore;
 use crate::tables::admin::{event_rows, invites, requests, user_state};
-use crate::tables::federation::{home_records, item_siblings, peers, vault_federation};
+use crate::tables::federation::{
+    change_contents, change_meta, home_records, item_siblings, peers, vault_federation,
+};
 use crate::tables::federation_wiring::{replicated_accounts, signed_out_devices};
 use crate::tables::space_recovery;
 use crate::tables::space_tables::collection_grants::GRANTEE_MEMBER;
@@ -670,6 +672,18 @@ async fn erase_in(txn: &DatabaseTransaction, user: UserId) -> Result<(), StoreEr
     changes::Entity::delete_many()
         .filter(changes::Column::OwnerType.eq(owner_type))
         .filter(changes::Column::OwnerId.eq(user.0))
+        .exec(txn)
+        .await
+        .store()?;
+    change_meta::Entity::delete_many()
+        .filter(change_meta::Column::OwnerType.eq(owner_type))
+        .filter(change_meta::Column::OwnerId.eq(user.0))
+        .exec(txn)
+        .await
+        .store()?;
+    change_contents::Entity::delete_many()
+        .filter(change_contents::Column::OwnerType.eq(owner_type))
+        .filter(change_contents::Column::OwnerId.eq(user.0))
         .exec(txn)
         .await
         .store()?;

@@ -31,12 +31,15 @@ order, each before it costs an outbound call:
 4. `409 email-proof-required` the account's own address, while the server can send mail (the mailer is
    set up at this moment, whatever `KEMLOCK_EMAIL_2FA` says) and the address isn't proven;
 5. `429` with `Retry-After`: the account's 20 a day, or the server's 10 a minute (the lowest Have I Been
-   Pwned tier), and Have I Been Pwned's own 429, passed on with its `Retry-After`.
+   Pwned tier), and Have I Been Pwned's own 429, passed on with its `Retry-After`. The server's 10 a
+   minute is a flat limit: `Retry-After` is the rest of the minute and asking again doesn't lengthen
+   it.
 
 The account's 20 a day are counted in the database (`report_quotas`), so every replica and every
 restart sees them; the server's 10 a minute are counted in the memory of each replica, so a deployment
 of several replicas allows 10 a minute from each. A lookup that Have I Been Pwned couldn't answer
-(`502`) gives the account's try back. Each lookup that is made is in the event log as
+(`502`) gives the account's try back, at most 5 times a day for an account (counted in memory). An
+address it refuses (its `400`) is not given back. Each lookup that is made is in the event log as
 `reports.breach-lookup`, with the account and no address.
 
 An answer that can't be had is `502 breach-lookup-unavailable`. A 404 from the source is `200` with an
@@ -77,6 +80,8 @@ could have addresses sent to Have I Been Pwned through the operator's key.
   15-second timeout, a cap of 8 MiB on the body and a check of its shape (it parses, it has the shape
   its source gives, and, made into core's file, it has at least half as many entries as the bundled copy). It keeps the last good
   fetch for a day.
+- An answer is cut down to the members a list is made of while it is read, and one with more than
+  20,000 entries is refused. Reading and converting run off the request workers.
 - Otherwise, and whenever a fetch fails any of that, it serves the copy bundled in the release.
 
 The body is **always core's processed file** (section 8 of the contract): `{"generated", "source",
@@ -242,6 +247,19 @@ file). Changes are audited **by name only**.
 
 The settings response (`GET /admin/v1/settings`) also carries `smtpConfigured` and
 `breachLookupWarning` (the lookup is on while no mail is set up), for the console's warning.
+
+## The account's settings item
+
+The report settings of an account (the leak check, the list refresh, the age of an old password) are one
+sealed item of the kind `settings`, whose id every client computes from the account's id (section 7 of
+kemlock-core's contract). Others can compute it too, and item ids are unique across owners, so the
+server keeps that id for its account: a new item there from anyone else is refused as taken, and one
+that arrives from another server is left out.
+
+An item stored there before the server did this is removed when the server starts, on this
+server and on each peer that holds it, and a record of it that arrives later is left out. The
+account can then save its settings. Clients read an item of another owner at that id as no
+settings item.
 
 ## The bundled lists
 

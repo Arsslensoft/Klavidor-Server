@@ -8,12 +8,14 @@
 use super::federation::holds_uncovered;
 use super::federation_forget::{keep_copy, own_home, rehome_copy, shared_elsewhere};
 use super::items::lock_meta;
+use super::space_chain::CHAIN_MOVED;
 use super::spaces::finish;
 use crate::column_seal::Columns;
 use crate::convert::{corrupt, utc};
 use crate::error::{StoreResult, is_unique_violation, map_db};
 use crate::store::SqlStore;
 use crate::tables::admin::user_state;
+use crate::tables::attachment_origins;
 use crate::tables::attachments;
 use crate::tables::blob_deletions;
 use crate::tables::change_password_requests;
@@ -22,7 +24,7 @@ use crate::tables::email_confirmations;
 use crate::tables::erased_owners;
 use crate::tables::events;
 use crate::tables::federation::{
-    change_meta, home_records, item_siblings, peer_cursors, vault_federation,
+    change_contents, change_meta, home_records, item_siblings, peer_cursors, vault_federation,
 };
 use crate::tables::federation_keys::learned_keys;
 use crate::tables::federation_logs::peer_events;
@@ -61,9 +63,10 @@ use kemlock_app::privacy::{
     TwoFactorInfo,
 };
 use kemlock_app::spaces::{
-    DeletedSpace, HOME_ELSEWHERE, HOME_UNSETTLED, NOT_AN_OWNER, OWNER_REQUIRED, SpaceRemoval,
-    SpaceRepo,
+    ChainHead, DeletedSpace, HOME_ELSEWHERE, HOME_UNSETTLED, NOT_AN_OWNER, OWNER_REQUIRED,
+    SpaceChainRepo, SpaceRemoval, SpaceRepo,
 };
+use kemlock_crypto::space_chain::State;
 use kemlock_domain::privacy::{Retention, SignInEntry, StoredEvent, stored_ip};
 use kemlock_domain::spaces::{Member, MemberState, SpaceRole};
 use kemlock_domain::{BlobId, Device, Item, Owner, ServerId, SpaceId, User, UserId, VersionVector};
@@ -76,8 +79,9 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 use time::OffsetDateTime;
 
 /// How long past its link's expiry a held signup is kept before the retention job erases it.
@@ -473,33 +477,36 @@ pub(super) async fn delete_owner_data(
         .exec(txn)
         .await
         .store()?;
+    attachment_origins::Entity::delete_many()
+        .filter(attachment_origins::Column::OwnerType.eq(owner_type))
+        .filter(attachment_origins::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
+    crate::tables::signed_files::Entity::delete_many()
+        .filter(crate::tables::signed_files::Column::OwnerType.eq(owner_type))
+        .filter(crate::tables::signed_files::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
 
     signed_manifests::Entity::delete_by_id(owner_from(owner_type, owner_id)?.to_string())
         .exec(txn)
         .await
         .store()?;
 
-    // The lineage rows of the owner's changes are keyed by (origin, seq).
-    let log = changes::Entity::find()
-        .filter(changes::Column::OwnerType.eq(owner_type))
-        .filter(changes::Column::OwnerId.eq(owner_id))
-        .all(txn)
+    change_meta::Entity::delete_many()
+        .filter(change_meta::Column::OwnerType.eq(owner_type))
+        .filter(change_meta::Column::OwnerId.eq(owner_id))
+        .exec(txn)
         .await
         .store()?;
-    let mut by_origin: HashMap<Uuid, Vec<i64>> = HashMap::new();
-    for change in &log {
-        by_origin.entry(change.origin).or_default().push(change.seq);
-    }
-    for (origin, seqs) in by_origin {
-        for chunk in seqs.chunks(CHUNK) {
-            change_meta::Entity::delete_many()
-                .filter(change_meta::Column::Origin.eq(origin))
-                .filter(change_meta::Column::Seq.is_in(chunk.to_vec()))
-                .exec(txn)
-                .await
-                .store()?;
-        }
-    }
+    change_contents::Entity::delete_many()
+        .filter(change_contents::Column::OwnerType.eq(owner_type))
+        .filter(change_contents::Column::OwnerId.eq(owner_id))
+        .exec(txn)
+        .await
+        .store()?;
 
     let removed = items::Entity::delete_many()
         .filter(items::Column::OwnerType.eq(owner_type))
@@ -1096,14 +1103,27 @@ async fn erase_in(
         .exec(txn)
         .await
         .store()?;
-    // Emergency access the account gave, and what others gave it (by id or by its email).
+    // Emergency access the account gave, and what others gave it. An invitation that only names
+    // an email stays its writer's unless the address is known to be this account's: anyone can
+    // register an address somebody else was invited by. So not while the address waits to be
+    // confirmed, and never one written before the account was made.
+    let mut theirs = Condition::any()
+        .add(emergency_access::Column::GrantorId.eq(uid))
+        .add(emergency_access::Column::GranteeId.eq(uid));
+    let held = email_confirmations::Entity::find_by_id(uid)
+        .one(txn)
+        .await
+        .store()?
+        .is_some();
+    if !held {
+        theirs = theirs.add(
+            Condition::all()
+                .add(emergency_access::Column::GranteeEmail.eq(user.email.as_str()))
+                .add(emergency_access::Column::CreatedAt.gte(utc(user.created_at))),
+        );
+    }
     emergency_access::Entity::delete_many()
-        .filter(
-            Condition::any()
-                .add(emergency_access::Column::GrantorId.eq(uid))
-                .add(emergency_access::Column::GranteeId.eq(uid))
-                .add(emergency_access::Column::GranteeEmail.eq(user.email.as_str())),
-        )
+        .filter(theirs)
         .exec(txn)
         .await
         .store()?;
@@ -1758,9 +1778,27 @@ impl SpaceRemoval for SqlStore {
         space: SpaceId,
         as_owner: Option<UserId>,
     ) -> Result<DeletedSpace, StoreError> {
-        let txn = self.writer().begin().await.store()?;
-        let outcome = self.remove_space_in(&txn, space, as_owner).await;
-        finish(txn, outcome, "a failed space deletion").await
+        let mut again = 0;
+        let deleted = loop {
+            // The chain is read before the transaction: replaying it inside one would hold every
+            // other write for as long.
+            let chain = match as_owner {
+                Some(_) => SpaceChainRepo::chain_state(self, space).await?,
+                None => None,
+            };
+            let txn = self.writer().begin().await.store()?;
+            let outcome = self
+                .remove_space_in(&txn, space, as_owner, chain.as_ref())
+                .await;
+            match finish(txn, outcome, "a failed space deletion").await {
+                Err(StoreError::Backend(why)) if why == CHAIN_MOVED && again < 3 => again += 1,
+                done => break done?,
+            }
+        };
+        if let Err(error) = self.reapply_taken_space_records().await {
+            tracing::warn!(%error, "space records left out for a taken id could not be applied again");
+        }
+        Ok(deleted)
     }
 }
 
@@ -1771,6 +1809,7 @@ impl SqlStore {
         txn: &DatabaseTransaction,
         space: SpaceId,
         as_owner: Option<UserId>,
+        chain: Option<&(ChainHead, Arc<State>)>,
     ) -> Result<DeletedSpace, StoreError> {
         // Always first, before any space row: every other write takes the two in this order.
         lock_meta(txn).await?;
@@ -1795,7 +1834,7 @@ impl SqlStore {
                     && m.role == SpaceRole::Owner.as_str()
                     && m.state == MemberState::Confirmed.as_str()
             });
-            let chain_says = self.chain_confirmed_in(txn, space).await?;
+            let chain_says = self.chain_confirmed_in(txn, space, chain).await?;
             if !row_says || chain_says.is_some_and(|confirmed| !confirmed.contains(&user)) {
                 return Err(StoreError::Backend(NOT_AN_OWNER.to_owned()));
             }

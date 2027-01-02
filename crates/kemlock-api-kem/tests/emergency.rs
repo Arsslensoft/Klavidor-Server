@@ -34,7 +34,7 @@ impl Outbox for Mailbox {
 const GRANTOR: &str = "sam@example.org";
 const CONTACT: &str = "kim@example.org";
 /// A `kx1` sealed box of a 64-byte root key.
-const SEALED_LEN: usize = 1 + 1600 + 12 + 64 + 16;
+const SEALED_LEN: usize = 1 + 1600 + 12 + 64 + 16 + 3373;
 
 fn sealed_box() -> String {
     b64(&[0x77_u8; SEALED_LEN])
@@ -52,10 +52,24 @@ async fn scene() -> Scene {
     scene_on(App::new(true)).await
 }
 
+/// The grantor's phone.
+fn phone() -> Value {
+    json!({"name": "Phone", "kind": "kemlock-android"})
+}
+
+/// Registers the grantor and signs in from the phone.
+async fn register_grantor(sam: &Client) -> Session {
+    let (made, _) = register(sam, GRANTOR, None).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let signed = sign_in_reply(sam, GRANTOR, phone()).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json());
+    Session::from_tokens(&signed.json()["tokens"])
+}
+
 async fn scene_on(app: App) -> Scene {
     let sam = app.client();
     let kim = app.client();
-    let sam_session = register_and_sign_in(&sam, GRANTOR).await;
+    let sam_session = register_grantor(&sam).await;
     let kim_session = register_and_sign_in(&kim, CONTACT).await;
     Scene {
         app,
@@ -99,7 +113,7 @@ impl Scene {
 
     /// Signs both accounts in again, after the clock moved past their access tokens.
     async fn relogin(&mut self) {
-        let sam = sign_in_reply(&self.sam, GRANTOR, test_device()).await;
+        let sam = sign_in_reply(&self.sam, GRANTOR, phone()).await;
         self.sam_session = Session::from_tokens(&sam.json()["tokens"]);
         let kim = sign_in_reply(&self.kim, CONTACT, test_device()).await;
         self.kim_session = Session::from_tokens(&kim.json()["tokens"]);
@@ -153,11 +167,12 @@ impl Scene {
             )
             .await;
         assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+        let proof = password_proof(&self.sam, GRANTOR).await;
         let confirmed = self
             .sam(
                 "POST",
                 &format!("/kem/v1/emergency/grants/{id}/confirm"),
-                Some(json!({"sealedKey": sealed_box()})),
+                Some(json!({"sealedKey": sealed_box(), "proof": proof})),
             )
             .await;
         assert_eq!(confirmed.status, StatusCode::OK, "{:?}", confirmed.json());
@@ -189,11 +204,12 @@ async fn a_box_for_another_key_version_is_a_409_and_stores_nothing() {
     let current = stale.json()["currentKeyVersion"].clone();
     assert!(current.is_number(), "{:?}", stale.json());
     // Still waiting for a confirmation, and the right version is kept.
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let kept = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box(), "keyVersion": current})),
+            Some(json!({"sealedKey": sealed_box(), "keyVersion": current, "proof": proof})),
         )
         .await;
     assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.json());
@@ -220,11 +236,12 @@ async fn a_box_without_a_key_version_is_refused_when_the_keys_are_replaced_insid
         store.put_user(user);
     });
 
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let refused = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box()})),
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
         )
         .await;
 
@@ -258,6 +275,8 @@ async fn the_whole_path_from_invitation_to_the_sealed_key() {
     let kim_list = s.kim("GET", "/kem/v1/emergency", None).await.json();
     assert_eq!(kim_list["grantors"][0]["grant"]["id"], id);
     assert_eq!(kim_list["grantors"][0]["grantorEmail"], GRANTOR);
+    // Nothing of the grantor's keys before the invitation is accepted.
+    assert_eq!(kim_list["grantors"][0]["grantorKeys"], Value::Null);
     let accepted = s
         .kim(
             "POST",
@@ -268,18 +287,27 @@ async fn the_whole_path_from_invitation_to_the_sealed_key() {
     assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
     assert_eq!(accepted.json()["state"], "accepted");
 
+    // The contact gets the grantor's keys, to check what will be handed over against them.
+    let kim_list = s.kim("GET", "/kem/v1/emergency", None).await.json();
+    let keys = &kim_list["grantors"][0]["grantorKeys"];
+    assert!(keys["publicBundle"].is_string(), "{kim_list:?}");
+    assert!(keys["bundleSignature"].is_string());
+    assert_eq!(keys["keyVersion"], 1);
+
     // The grantor sees the contact's keys to check and seal to.
     let sam_list = s.sam("GET", "/kem/v1/emergency", None).await.json();
     let view = &sam_list["trustedContacts"][0];
     assert_eq!(view["grant"]["id"], id);
     assert!(view["contactKeys"]["publicBundle"].as_str().is_some());
+    assert_eq!(view["grantorKeys"], Value::Null);
     assert!(view["contactKeys"]["keyVersion"].is_number());
 
+    let proof = password_proof(&s.sam, GRANTOR).await;
     let confirmed = s
         .sam(
             "POST",
             &format!("/kem/v1/emergency/grants/{id}/confirm"),
-            Some(json!({"sealedKey": sealed_box()})),
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
         )
         .await;
     assert_eq!(confirmed.status, StatusCode::OK, "{:?}", confirmed.json());
@@ -380,6 +408,9 @@ async fn the_grantor_can_approve_early() {
 #[tokio::test]
 async fn a_session_alone_cannot_skip_the_wait() {
     let s = scene().await;
+    // Confirming now spends a proof, as approving does, so this test needs more than the
+    // default ten sign-in tries a minute.
+    s.app.api.limits.sign_in.set_limit(30);
     let id = s.confirmed("view", 30).await;
     s.kim(
         "POST",
@@ -748,10 +779,11 @@ async fn a_request_that_is_refused_for_its_state_uses_none_of_the_budget() {
         assert!(early.status.is_client_error());
     }
     s.kim("POST", &path("accept"), None).await;
+    let proof = password_proof(&s.sam, GRANTOR).await;
     s.sam(
         "POST",
         &path("confirm"),
-        Some(json!({"sealedKey": sealed_box()})),
+        Some(json!({"sealedKey": sealed_box(), "proof": proof})),
     )
     .await;
     let asked = s.kim("POST", &path("initiate"), None).await;
@@ -770,7 +802,7 @@ async fn scene_with_files() -> Scene {
     ));
     let sam = Client::new(router.clone(), app.clock.clone(), DpopSigner::es256());
     let kim = Client::new(router, app.clock.clone(), DpopSigner::es256());
-    let sam_session = register_and_sign_in(&sam, GRANTOR).await;
+    let sam_session = register_grantor(&sam).await;
     let kim_session = register_and_sign_in(&kim, CONTACT).await;
     Scene {
         app,
@@ -931,6 +963,88 @@ async fn the_contact_reads_the_grantors_vault_only_while_the_key_is_released() {
     );
 }
 
+/// A new item of the vault of `user` with the write signature their device would make.
+fn signed_item(user: &str) -> (String, Value) {
+    use kemlock_crypto::{item_write, owner::Owner};
+    let writer = user.parse::<kemlock_domain::UserId>().expect("a user id");
+    let id = new_item_id();
+    let mut item = item_json(user, &id, 1);
+    let ciphertext = unb64(item["ciphertext"].as_str().expect("a ciphertext"));
+    let item_key = unb64(item["itemKey"].as_str().expect("an item key"));
+    let statement = item_write::Statement {
+        owner: Owner::user(*writer.as_bytes()),
+        item_id: *id
+            .parse::<kemlock_domain::ItemId>()
+            .expect("an item id")
+            .as_bytes(),
+        kind: "login",
+        revision: 1,
+        deleted: false,
+        envelope: item_write::envelope_hash(1, Some((&ciphertext, &item_key))).expect("the hash"),
+        writer: *writer.as_bytes(),
+        writer_key_version: 1,
+        collection: None,
+    };
+    item["writer"] = json!(user);
+    item["writerKeyVersion"] = json!(1);
+    item["writeSignature"] = json!(b64(&statement.sign(&fakes::bundle_key()).expect("signs")));
+    (id, item)
+}
+
+#[tokio::test]
+async fn the_contact_gets_each_items_write_signature() {
+    let s = scene().await;
+    let user = s.sam_session.user_id.clone();
+    let unsigned = grantors_item(&s).await;
+    let (id, item) = signed_item(&user);
+    let signature = item["writeSignature"].clone();
+    let written = s
+        .sam
+        .send(
+            "PUT",
+            &format!("/kem/v1/items/{id}"),
+            Req {
+                access_token: Some(&s.sam_session.access_token),
+                headers: vec![("if-none-match", "*".to_owned())],
+                body: Some(item),
+                ..Req::default()
+            },
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::CREATED, "{:?}", written.json());
+
+    let grant = s.confirmed("view", 30).await;
+    let initiated = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{grant}/initiate"),
+            None,
+        )
+        .await;
+    assert_eq!(initiated.status, StatusCode::OK, "{:?}", initiated.json());
+    assert_eq!(s.approve(&grant).await.status, StatusCode::OK);
+    let page = s
+        .kim(
+            "GET",
+            &format!("/kem/v1/emergency/grants/{grant}/items"),
+            None,
+        )
+        .await
+        .json();
+    let items = page["items"].as_array().expect("items");
+    let shown = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("the item")
+    };
+    assert_eq!(shown(&id)["writer"], user);
+    assert_eq!(shown(&id)["writerKeyVersion"], 1);
+    assert_eq!(shown(&id)["writeSignature"], signature);
+    assert!(shown(&unsigned).get("writer").is_none());
+    assert!(shown(&unsigned).get("writeSignature").is_none());
+}
+
 #[tokio::test]
 async fn a_request_nudges_the_owner_and_a_server_without_mail_says_so() {
     let s = scene().await;
@@ -1007,4 +1121,120 @@ async fn the_grantor_is_told_when_a_contact_is_confirmed() {
         })
         .collect();
     assert_eq!(told, vec![(GRANTOR.to_owned(), CONTACT.to_owned())]);
+}
+
+#[tokio::test]
+async fn a_web_vault_session_alone_cannot_confirm_a_contact() {
+    let s = scene().await;
+    let id = s.invite("view", 7).await;
+    let accepted = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/accept"),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+    let browser = s.app.client();
+    let signed = sign_in_reply(
+        &browser,
+        GRANTOR,
+        json!({"name": "Browser", "kind": "kemlock-web"}),
+    )
+    .await;
+    let session = Session::from_tokens(&signed.json()["tokens"]);
+    let confirm = format!("/kem/v1/emergency/grants/{id}/confirm");
+
+    let bare = s
+        .call(
+            &browser,
+            &session,
+            "POST",
+            &confirm,
+            Some(json!({"sealedKey": sealed_box()})),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::FORBIDDEN, "{:?}", bare.json());
+    assert_eq!(bare.problem(), "proof-required");
+
+    let proof = password_proof(&browser, GRANTOR).await;
+    let proved = s
+        .call(
+            &browser,
+            &session,
+            "POST",
+            &confirm,
+            Some(json!({"sealedKey": sealed_box(), "proof": proof})),
+        )
+        .await;
+    assert_eq!(proved.status, StatusCode::OK, "{:?}", proved.json());
+    assert_eq!(proved.json()["state"], "confirmed");
+}
+
+#[tokio::test]
+async fn every_client_needs_a_proof_to_confirm_a_contact() {
+    let s = scene().await;
+    let id = s.invite("view", 7).await;
+    let accepted = s
+        .kim(
+            "POST",
+            &format!("/kem/v1/emergency/grants/{id}/accept"),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.json());
+    let confirm = format!("/kem/v1/emergency/grants/{id}/confirm");
+
+    for kind in ["kemlock-android", "kemlock-cli", "amethystora"] {
+        let other = s.app.client();
+        let signed = sign_in_reply(&other, GRANTOR, json!({"name": "Other", "kind": kind})).await;
+        let session = Session::from_tokens(&signed.json()["tokens"]);
+        let bare = s
+            .call(
+                &other,
+                &session,
+                "POST",
+                &confirm,
+                Some(json!({"sealedKey": sealed_box()})),
+            )
+            .await;
+        assert_eq!(
+            bare.status,
+            StatusCode::FORBIDDEN,
+            "{kind}: {:?}",
+            bare.json()
+        );
+        assert_eq!(bare.problem(), "proof-required");
+    }
+
+    // Clients are told that the server takes the proof.
+    let config = s.sam.get("/kem/v1/config").await.json();
+    assert!(
+        config["features"]
+            .as_array()
+            .is_some_and(|f| f.contains(&json!("emergency-proof"))),
+        "{config}"
+    );
+}
+
+#[tokio::test]
+async fn naming_a_contact_says_when_the_address_is_an_account_on_another_server() {
+    let s = scene().await;
+    let kim = s.app.store.user_by_email(CONTACT).expect("the contact").id;
+    s.app.store.home_elsewhere(kim);
+    let invited = s
+        .sam(
+            "POST",
+            "/kem/v1/emergency/grants",
+            Some(json!({"email": CONTACT, "kind": "view", "waitDays": 7})),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{:?}", invited.json());
+    assert_eq!(invited.json()["contactOnAnotherServer"], true);
+    let list = s.sam("GET", "/kem/v1/emergency", None).await.json();
+    assert_eq!(list["trustedContacts"][0]["contactOnAnotherServer"], true);
+    assert_eq!(
+        list["trustedContacts"][0]["grant"]["contactOnAnotherServer"],
+        true
+    );
 }

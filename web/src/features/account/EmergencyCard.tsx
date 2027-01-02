@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useState } from 'react';
+import { type FormEvent, Fragment, type ReactNode, useState } from 'react';
 import type { EmergencyKind, GrantViewDto } from '@/api/emergency';
 import { useT } from '@/i18n';
 import '@/i18n/account';
@@ -22,11 +22,14 @@ export interface EmergencyConfirmState {
 
 export interface EmergencyActions {
   /** Resolves false when the invitation failed, so the form keeps what was typed. */
-  invite: (input: { email: string; kind: EmergencyKind; waitDays: number }) => Promise<boolean> | void;
+  invite: (
+    input: { email: string; kind: EmergencyKind; waitDays: number },
+  ) => Promise<boolean | { contactOnAnotherServer?: boolean }> | void;
   revoke: (id: string) => void;
   startConfirm: (view: GrantViewDto) => void;
   cancelConfirm: () => void;
-  confirm: () => void;
+  /** Resolves false when the confirmation failed. */
+  confirm: (proof?: UiProof) => Promise<boolean> | void;
   /** Releases the key now; true when it is done. */
   approve: (id: string, proof: UiProof) => Promise<boolean>;
   reject: (id: string) => void;
@@ -44,10 +47,14 @@ export interface EmergencyCardProps {
   /** The grantor whose vault is open, and what shows it. */
   released: { grantor: string; kind: EmergencyKind } | null;
   releasedVault?: ReactNode;
+  /** Comparing the fingerprint of a person who named you, under their row. */
+  grantorCheck?: ((view: GrantViewDto) => ReactNode) | undefined;
   /** What approving early asks: a fresh proof, as replacing the Recovery Kit does. */
   keyProof?: KeyProof | undefined;
   /** No second step is on, so the master password is the proof. */
   passwordProof?: boolean | undefined;
+  /** Confirming a contact asks a fresh proof; `keyOnly`: a key's or passkey's answer is the one there is. */
+  confirmProof?: { keyOnly: boolean } | undefined;
   /** Mails the one-time code that proves the owner. */
   askProof: () => void;
   cryptoAvailable: boolean;
@@ -63,8 +70,10 @@ export function EmergencyCard({
   confirming,
   released,
   releasedVault,
+  grantorCheck,
   keyProof,
   passwordProof = false,
+  confirmProof,
   askProof,
   cryptoAvailable,
   busy,
@@ -80,6 +89,7 @@ export function EmergencyCard({
   // The request whose Approve was pressed: nothing is released until the owner proves it is them.
   const [approving, setApproving] = useState<string | null>(null);
   const [proof, setProof] = useState<UiProof>('');
+  const [confirmingProof, setConfirmingProof] = useState<UiProof>('');
   const approvingView = trustedContacts?.find(
     (view) => view.grant.id === approving && view.grant.state === 'recovery-initiated',
   );
@@ -94,6 +104,7 @@ export function EmergencyCard({
     // A contact reads the vault and nothing else: taking an account over is not offered.
     const done = await actions.invite({ email: email.trim(), kind: 'view', waitDays });
     if (done === false) return;
+    setElsewhere(typeof done === 'object' && done.contactOnAnotherServer === true);
     setEmail('');
     setAdding(false);
   }
@@ -101,6 +112,7 @@ export function EmergencyCard({
   const fp = confirming?.fingerprint;
   // "Matches" opens once the hidden groups have been typed as the contact's own app shows them.
   const [matched, setMatched] = useState('');
+  const [elsewhere, setElsewhere] = useState(false);
   const contactName = confirming?.view.grant.granteeEmail ?? '';
 
   return (
@@ -152,15 +164,42 @@ export function EmergencyCard({
               <p>{t('sharing.unavailable')}</p>
             </Notice>
           ) : null}
+          {confirmProof ? (
+            <>
+              {confirmProof.keyOnly ? null : <ProofHint sent="security.kit.proofSent" password={passwordProof} />}
+              <ProofInput
+                value={confirmingProof}
+                onChange={setConfirmingProof}
+                keyProof={keyProof}
+                busy={busy}
+                masterPassword={passwordProof}
+                keyOnly={confirmProof.keyOnly}
+              />
+            </>
+          ) : null}
           <div className="actions">
             <Button onPress={actions.cancelConfirm}>{t('space.confirm.notNow')}</Button>
             <Button
               variant="primary"
-              isDisabled={busy || !fp || !fp.consistent || matched !== fp.text || !cryptoAvailable}
-              onPress={actions.confirm}
+              isDisabled={
+                busy ||
+                !fp ||
+                !fp.consistent ||
+                matched !== fp.text ||
+                !cryptoAvailable ||
+                (confirmProof !== undefined && proofBlank(confirmingProof))
+              }
+              onPress={() => {
+                const given = confirmProof ? proofValue(confirmingProof) : undefined;
+                void Promise.resolve(actions.confirm(given)).then((done) => {
+                  // A security key's answer works once, so it is not kept for another try.
+                  setConfirmingProof(done === false ? keepAfterFailure : '');
+                });
+              }}
             >
               {t('space.confirm.matches')}
             </Button>
+            {confirmProof && !confirmProof.keyOnly ? <ProofAgain busy={busy} onPress={askProof} /> : null}
           </div>
         </div>
       ) : null}
@@ -179,6 +218,7 @@ export function EmergencyCard({
             <div className="row" key={grant.id}>
               <div className="grow">
                 <div>{grant.granteeEmail}</div>
+                {view.contactOnAnotherServer ? <p className="hint">{t('emergency.elsewhere')}</p> : null}
                 <div className="hint">
                   {t('emergency.line', {
                     kind: t(`emergency.kind.${grant.kind}`),
@@ -196,7 +236,11 @@ export function EmergencyCard({
                     size="small"
                     variant="primary"
                     aria-label={t('emergency.confirmFor', { name: grant.granteeEmail })}
-                    onPress={() => actions.startConfirm(view)}
+                    onPress={() => {
+                      setConfirmingProof('');
+                      actions.startConfirm(view);
+                      if (confirmProof) askProof();
+                    }}
                   >
                     {t('emergency.confirm.start')}
                   </Button>
@@ -282,6 +326,8 @@ export function EmergencyCard({
         </form>
       ) : null}
 
+      {elsewhere ? <Notice>{t('emergency.elsewhere')}</Notice> : null}
+
       {adding ? (
         <form className="inline-form" noValidate onSubmit={submit} aria-label={t('emergency.add')}>
           <TextInput label={t('emergency.email')} type="email" value={email} onChange={setEmail} required placeholder={t('ph.email')} />
@@ -301,55 +347,58 @@ export function EmergencyCard({
             const { grant } = view;
             const who = view.grantorEmail ?? grant.grantorId;
             return (
-              <div className="row" key={grant.id}>
-                <div className="grow">
-                  <div>{who}</div>
-                  <div className="hint">
-                    {t('emergency.line', {
-                      kind: t(`emergency.kind.${grant.kind}`),
-                      days: grant.waitDays,
-                    })}
-                    {awaitsWarning(grant, now) ? ` · ${t('emergency.needsWarning')}` : ''}
+              <Fragment key={grant.id}>
+                <div className="row">
+                  <div className="grow">
+                    <div>{who}</div>
+                    <div className="hint">
+                      {t('emergency.line', {
+                        kind: t(`emergency.kind.${grant.kind}`),
+                        days: grant.waitDays,
+                      })}
+                      {awaitsWarning(grant, now) ? ` · ${t('emergency.needsWarning')}` : ''}
+                    </div>
+                  </div>
+                  <div className="row-acts">
+                    <span className={grant.state === 'approved' || grant.state === 'confirmed' ? 'tag ok' : 'tag warn'}>
+                      {t(grant.state === 'accepted' ? 'emergency.state.acceptedByYou' : `emergency.state.${grant.state}`)}
+                    </span>
+                    {grant.state === 'invited' ? (
+                      <Button
+                        size="small"
+                        variant="primary"
+                        isDisabled={busy}
+                        aria-label={t('emergency.acceptFor', { name: who })}
+                        onPress={() => actions.accept(grant.id)}
+                      >
+                        {t('emergency.accept')}
+                      </Button>
+                    ) : null}
+                    {/* A refused request may be made again: the server takes it from either state. */}
+                    {grant.state === 'confirmed' || grant.state === 'rejected' ? (
+                      <Button
+                        size="small"
+                        isDisabled={busy}
+                        aria-label={t('emergency.askFor', { name: who })}
+                        onPress={() => actions.initiate(grant.id)}
+                      >
+                        {t('emergency.ask')}
+                      </Button>
+                    ) : null}
+                    {grant.state === 'approved' ? (
+                      <Button
+                        size="small"
+                        isDisabled={busy}
+                        aria-label={t('emergency.keyFor', { name: who })}
+                        onPress={() => actions.getKey(grant.id)}
+                      >
+                        {t('emergency.key')}
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
-                <div className="row-acts">
-                  <span className={grant.state === 'approved' || grant.state === 'confirmed' ? 'tag ok' : 'tag warn'}>
-                    {t(grant.state === 'accepted' ? 'emergency.state.acceptedByYou' : `emergency.state.${grant.state}`)}
-                  </span>
-                  {grant.state === 'invited' ? (
-                    <Button
-                      size="small"
-                      variant="primary"
-                      isDisabled={busy}
-                      aria-label={t('emergency.acceptFor', { name: who })}
-                      onPress={() => actions.accept(grant.id)}
-                    >
-                      {t('emergency.accept')}
-                    </Button>
-                  ) : null}
-                  {/* A refused request may be made again: the server takes it from either state. */}
-                  {grant.state === 'confirmed' || grant.state === 'rejected' ? (
-                    <Button
-                      size="small"
-                      isDisabled={busy}
-                      aria-label={t('emergency.askFor', { name: who })}
-                      onPress={() => actions.initiate(grant.id)}
-                    >
-                      {t('emergency.ask')}
-                    </Button>
-                  ) : null}
-                  {grant.state === 'approved' ? (
-                    <Button
-                      size="small"
-                      isDisabled={busy}
-                      aria-label={t('emergency.keyFor', { name: who })}
-                      onPress={() => actions.getKey(grant.id)}
-                    >
-                      {t('emergency.key')}
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
+                {grantorCheck?.(view)}
+              </Fragment>
             );
           })}
         </>

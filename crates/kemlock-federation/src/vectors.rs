@@ -1263,6 +1263,7 @@ fn record_from_json(v: &Json) -> Result<ChangeRecord> {
         lineage,
         write,
         collection,
+        replaced: Vec::new(),
     })
 }
 
@@ -1297,6 +1298,7 @@ fn change_doc() -> Result<Json> {
             ],
             write: None,
             collection: None,
+            replaced: Vec::new(),
         };
         let tombstone = ChangeRecord {
             change: ChangeId {

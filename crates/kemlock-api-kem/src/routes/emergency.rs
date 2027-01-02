@@ -8,8 +8,8 @@
 //! store).
 
 use super::guard;
-use super::two_step::{ProofRequest, require_proof_via_api};
-use crate::dto::decode;
+use super::two_step::{ProofRequest, require_fresh_proof, require_proof_via_api};
+use crate::dto::{FreshProof, decode};
 use crate::extract::{Authed, Body};
 use crate::openapi::ProblemDoc;
 use crate::problem::{Problem, rate_limited};
@@ -67,6 +67,8 @@ pub(crate) struct EmergencyConfirmRequest {
     /// account's is refused with `409 key-version-stale`; absent (an old client) is taken as the
     /// version the session was authenticated at.
     pub(crate) key_version: Option<u32>,
+    /// The fresh proof of the grantor, as an early approval takes it.
+    pub(crate) proof: Option<FreshProof>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -93,6 +95,9 @@ pub(crate) struct EmergencyGrantDto {
     pub(crate) owner_told: Option<bool>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
+    /// The address belongs to an account whose home is another server. That account cannot
+    /// accept the invitation here.
+    pub(crate) contact_on_another_server: bool,
 }
 
 impl EmergencyGrantDto {
@@ -111,6 +116,7 @@ impl EmergencyGrantDto {
                 .then_some(warned_at.is_some()),
             created_at: iso(g.created_at),
             updated_at: iso(g.updated_at),
+            contact_on_another_server: false,
         }
     }
 }
@@ -143,14 +149,23 @@ pub(crate) struct GrantViewDto {
     pub(crate) grantor_email: Option<String>,
     /// On the grantor's side, while the contact waits for confirmation.
     pub(crate) contact_keys: Option<ContactKeysDto>,
+    /// On the contact's side once accepted: the grantor's signed bundle, which checks the write
+    /// signatures of the items handed over. Compare its fingerprint with the grantor.
+    pub(crate) grantor_keys: Option<ContactKeysDto>,
+    /// On the grantor's side: the contact's address belongs to an account on another server.
+    pub(crate) contact_on_another_server: bool,
 }
 
 impl GrantViewDto {
     fn from_view(v: &GrantView) -> Self {
+        let mut grant = EmergencyGrantDto::from_grant(&v.grant, v.warned_at);
+        grant.contact_on_another_server = v.contact_on_another_server;
         GrantViewDto {
-            grant: EmergencyGrantDto::from_grant(&v.grant, v.warned_at),
+            grant,
             grantor_email: v.grantor_email.as_ref().map(|e| e.as_str().to_owned()),
             contact_keys: v.contact_keys.as_ref().map(ContactKeysDto::from_keys),
+            grantor_keys: v.grantor_keys.as_ref().map(ContactKeysDto::from_keys),
+            contact_on_another_server: v.contact_on_another_server,
         }
     }
 }
@@ -217,6 +232,15 @@ pub(crate) struct EmergencyItemDto {
     /// The wrapped item key, base64url.
     pub(crate) item_key: String,
     pub(crate) updated_at: String,
+    /// The account that signed this revision (docs/crypto.md, "Signed item writes"), with the two
+    /// members below; all three are absent on an item written without a signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) writer: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_key_version: Option<u32>,
+    /// The writer's signature of the write, base64url.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) write_signature: Option<String>,
 }
 
 impl EmergencyItemDto {
@@ -229,6 +253,12 @@ impl EmergencyItemDto {
             ciphertext: b64url::encode(item.ciphertext.as_deref()?),
             item_key: b64url::encode(item.item_key.as_deref()?),
             updated_at: iso(item.updated_at),
+            writer: item.signature.as_ref().map(|s| s.writer.0),
+            writer_key_version: item.signature.as_ref().map(|s| s.key_version),
+            write_signature: item
+                .signature
+                .as_ref()
+                .map(|s| b64url::encode(&s.signature)),
         })
     }
 }
@@ -330,10 +360,12 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
                 return Err(error.into());
             }
         };
-        Ok((
-            StatusCode::CREATED,
-            Json(EmergencyGrantDto::from_grant(&grant, None)),
-        ))
+        let mut dto = EmergencyGrantDto::from_grant(&grant, None);
+        dto.contact_on_another_server = api
+            .emergency_access()
+            .address_on_another_server(&grant.grantee_email)
+            .await?;
+        Ok((StatusCode::CREATED, Json(dto)))
     }
 
     /// `POST /kem/v1/emergency/grants/{id}/accept`: the contact accepts.
@@ -349,7 +381,8 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
         Ok(Json(EmergencyGrantDto::from_grant(&grant, None)))
     }
 
-    /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key.
+    /// `POST /kem/v1/emergency/grants/{id}/confirm`: the grantor stores the sealed key. The
+    /// contact can come to open the vault from then on, so it takes a fresh proof of the grantor.
     pub(crate) async fn handle_emergency_confirm(
         State(api): State<Self>,
         authed: Authed,
@@ -358,15 +391,18 @@ impl<S: Store + EmergencyRepo, P: Crypto, K: TokenSigner + Clone + 'static> Api<
     ) -> Result<Json<EmergencyGrantDto>, Problem> {
         let id = grant_id(&id)?;
         let request: EmergencyConfirmRequest = body.json()?;
+        let sealed_key = decode("sealedKey", &request.sealed_key)?;
+        guard(&api.limits.sign_in, &ip_key(authed.ip), api.now())?;
+        // What can be known to be wrong is said before the proof is spent.
+        // A client that doesn't say made the box for the keys its session saw.
+        let key_version = request.key_version.or(Some(authed.key_version));
+        api.emergency_access()
+            .check_confirm(&authed.actor, id, &sealed_key, key_version)
+            .await?;
+        require_fresh_proof(&api, &authed, request.proof.as_ref()).await?;
         let grant = api
             .emergency_access()
-            .confirm_at(
-                &authed.actor,
-                id,
-                decode("sealedKey", &request.sealed_key)?,
-                // A client that doesn't say made the box for the keys its session saw.
-                request.key_version.or(Some(authed.key_version)),
-            )
+            .confirm_at(&authed.actor, id, sealed_key, key_version)
             .await?;
         // A confirmed contact can come to open the vault, so the grantor is told by mail.
         match UserRepo::by_id(&api.store, authed.actor.user).await {
@@ -605,6 +641,7 @@ fn doc_accept() {}
     request_body = EmergencyConfirmRequest,
     responses(
         (status = 200, description = "Confirmed; the sealed key is stored", body = EmergencyGrantDto),
+        (status = 403, description = "`proof-required`: no fresh `proof`; `proof-refused`: a wrong one", body = ProblemDoc, content_type = "application/problem+json"),
         (status = 409, description = "`key-version-stale`: the wrap is for another key version than the account's (`currentKeyVersion`)", body = ProblemDoc, content_type = "application/problem+json"),
     )
 )]

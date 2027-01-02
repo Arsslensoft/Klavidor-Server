@@ -47,6 +47,9 @@ pub enum Role {
 pub struct Session {
     pub id: [u8; 16],
     pub peer: ServerId,
+    /// The peer's identity key the handshake was checked against. A session ends once another one
+    /// is pinned.
+    pub peer_key: Vec<u8>,
     pub suite: Suite,
     pub role: Role,
     pub writer: FrameWriter,
@@ -54,10 +57,12 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         role: Role,
         id: [u8; 16],
         peer: ServerId,
+        peer_key: &SigPublicKey,
         suite: Suite,
         prk: &[u8; 32],
         now: u64,
@@ -77,6 +82,7 @@ impl Session {
         Ok(Session {
             id,
             peer,
+            peer_key: peer_key.as_bytes().to_vec(),
             suite,
             role,
             writer: FrameWriter::new(id, aead, prk, out, now, padding),
@@ -384,6 +390,7 @@ impl Initiator {
             Role::Initiator,
             body.session,
             self.responder,
+            &self.responder_key,
             self.suite,
             &prk,
             now,
@@ -592,6 +599,8 @@ pub fn respond_finish(
         Role::Responder,
         session_id,
         h.initiator,
+        // The hello held under the pinned key, and the descriptor is signed by that same key.
+        &descriptor.descriptor.identity_key,
         expected,
         &prk,
         now,

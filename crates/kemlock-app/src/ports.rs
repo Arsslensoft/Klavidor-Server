@@ -4,12 +4,13 @@
 //! `async fn` and use cases stay `Send` for axum. Every method is cancel-safe: a dropped future
 //! leaves the store as it was or as it would have been after the call.
 
-use crate::quota::StorageUse;
+use crate::quota::{ItemSize, StorageUse};
 use kemlock_domain::spaces::CollectionId;
 use kemlock_domain::{
     ChangeId, Device, DeviceId, Email, Item, ItemDraft, ItemId, OpaqueEpoch, OpaqueEpochStatus,
     Owner, Revision, Role, SecretKeyCopy, ServerId, User, UserId, UserResilience, VersionVector,
 };
+use std::collections::HashSet;
 use std::future::Future;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -473,6 +474,16 @@ pub trait UserRepo: Send + Sync {
         async { Ok(false) }
     }
 
+    /// Whether the account is another server's, held here as a copy, or was kept here after
+    /// that server was unpaired and no admin has allowed it yet: its address is that server's
+    /// word, which nothing here proved.
+    fn copy_of_another_server(
+        &self,
+        _id: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(false) }
+    }
+
     /// Whether the account has at least one confirmed single sign-on identity.
     fn has_confirmed_sso(
         &self,
@@ -606,6 +617,16 @@ pub trait DeviceRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         let _ = second_key;
         self.register(device)
+    }
+
+    /// The thumbprint of the DPoP key the device last registered with at this server, kept when
+    /// it is signed out. The default keeps none.
+    fn registered_key(
+        &self,
+        id: DeviceId,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
     }
 
     /// The hash of the second key the device holds for the DPoP key it has now. The default
@@ -991,7 +1012,75 @@ pub trait ItemStore: Send + Sync {
         async { Ok(None) }
     }
 
+    /// The account [`storage_of`](Self::storage_of) counts `owner` towards: the account itself, or
+    /// a space's longest-standing Owner. Writes that add to one account take turns on it. `None`
+    /// for a space where nothing is counted, which the provided method says of every space.
+    fn charged_account(
+        &self,
+        owner: Owner,
+    ) -> impl Future<Output = Result<Option<UserId>, StoreError>> + Send {
+        async move {
+            Ok(match owner {
+                Owner::User(user) => Some(user),
+                Owner::Space(_) => None,
+            })
+        }
+    }
+
+    /// [`get_many`](Self::get_many) without what the items seal: `ciphertext`, `item_key` and
+    /// `signature` are `None`. Each item once, however often its id is named. For the checks that
+    /// compare a write with the stored item, which must not hold the vault in memory to do so.
+    ///
+    /// The default asks one at a time; an adapter overrides it to ask once and read no sealed
+    /// column.
+    fn headers_of(
+        &self,
+        ids: &[ItemId],
+    ) -> impl Future<Output = Result<Vec<Item>, StoreError>> + Send {
+        async move {
+            let mut found = Vec::new();
+            let mut asked = HashSet::new();
+            for id in ids {
+                if !asked.insert(*id) {
+                    continue;
+                }
+                if let Some(mut item) = self.get(*id).await? {
+                    item.ciphertext = None;
+                    item.item_key = None;
+                    item.signature = None;
+                    found.push(item);
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    /// What each of these items stores, in any order; ids that name nothing are left out, and one
+    /// named twice comes once.
+    ///
+    /// The default asks one at a time; an adapter overrides it to ask once for the lengths alone.
+    fn sizes_of(
+        &self,
+        ids: &[ItemId],
+    ) -> impl Future<Output = Result<Vec<ItemSize>, StoreError>> + Send {
+        async move {
+            let mut found = Vec::new();
+            let mut asked = HashSet::new();
+            for id in ids {
+                if !asked.insert(*id) {
+                    continue;
+                }
+                if let Some(item) = self.get(*id).await? {
+                    found.push(ItemSize::of(&item));
+                }
+            }
+            Ok(found)
+        }
+    }
+
     /// The items with these ids that exist, in any order; ids that name nothing are left out.
+    /// Every item is held whole: a caller that doesn't need what they seal asks
+    /// [`headers_of`](Self::headers_of) or [`sizes_of`](Self::sizes_of).
     ///
     /// The default asks one at a time; an adapter overrides it to ask once.
     fn get_many(
@@ -1299,20 +1388,6 @@ pub trait PasswordAuth: Send + Sync {
         Err(CryptoError::Invalid)
     }
 
-    /// [`Self::opaque2_registration_response_at`] for an address another account has: the request
-    /// is opened and the answer sealed for `credential_id` (the address the client asked for), so
-    /// the client can't tell it from a free address by its own checks, but the OPRF is evaluated
-    /// for `decoy_id`, random bytes, and never for the other account's identifier.
-    fn opaque2_registration_response_decoy_at(
-        &self,
-        _epoch: u32,
-        _credential_id: &[u8],
-        _decoy_id: &[u8],
-        _request: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        Err(CryptoError::Invalid)
-    }
-
     /// Validates a 1,854-byte `opaque2_record` uploaded by a client.
     fn opaque2_registration_record(&self, _upload: &[u8]) -> Result<Vec<u8>, CryptoError> {
         Err(CryptoError::Invalid)
@@ -1569,6 +1644,22 @@ pub trait TwoFactorRepo: Send + Sync {
         user: UserId,
         method: TwoFactorMethod,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Removes the account's `method` only while it is still the enrolment made at `enrolled`,
+    /// and says whether it did: a proof asked to take one off must not take off another that was
+    /// set up meanwhile.
+    fn remove_enrolment(
+        &self,
+        user: UserId,
+        method: TwoFactorMethod,
+        enrolled: OffsetDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.update_method(user, method, move |held| {
+            Ok(match held {
+                Some(row) if row.created_at == enrolled => (TwoFactorWrite::Remove, true),
+                _ => (TwoFactorWrite::Keep, false),
+            })
+        })
+    }
 }
 
 /// Checks two-step codes.

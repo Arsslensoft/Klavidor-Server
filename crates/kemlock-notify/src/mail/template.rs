@@ -713,6 +713,29 @@ fn security_change(notice: &SecurityChangeNotice, brand: &Branding) -> Rendered 
             "If this was you, keep the kit somewhere safe. If it wasn't, someone is signed in to \
              your account: replace the kit, change your password and check your devices.",
         ),
+        SecurityChange::RecoveryKitReplaced => (
+            format!(
+                "The Recovery Kit of your {} account was replaced",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, a new Recovery Kit was made for your account. The pieces of the old one \
+                 no longer work."
+            ),
+            "If this was you, keep the new kit somewhere safe. If it wasn't, someone is signed in \
+             to your account: replace the kit, change your password and check your devices.",
+        ),
+        SecurityChange::RecoveryKitRemoved => (
+            format!(
+                "The Recovery Kit of your {} account was removed",
+                brand.app_name
+            ),
+            format!(
+                "On {at}, the Recovery Kit of your account was removed. Its pieces no longer work."
+            ),
+            "If this was you, there is nothing to do. If it wasn't, someone is signed in to your \
+             account: make a new kit, change your password and check your devices.",
+        ),
         SecurityChange::SecretKeyCopied => (
             format!(
                 "A copy of your Secret Key was saved in your {} account",

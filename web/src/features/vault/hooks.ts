@@ -13,6 +13,7 @@ import { createSpaceKeyLoader } from '@/features/spaces/keys';
 import { duplicatesViewStore } from '@/features/duplicates/viewState';
 import { isListed, isPasswordHidden } from '@/features/reports/hidden';
 import { requestsAfterSave, requestsAfterSync } from '@/features/reports/requestsAfterSave';
+import { sealReportStorage } from '@/features/reports/reportStorage';
 import { listVouches, manifestKeeper, spaceHeld, writeChecker } from '@/manifest/instance';
 import { checkSpaceChain } from '@/features/spaces/chain';
 import { onForget } from '@/app/forget';
@@ -219,6 +220,8 @@ const syncCoordinator = createVaultSyncCoordinator({
     // Items an earlier import wrote under names nothing reads are written again, once.
     const account = session.getState().userId;
     if (account) {
+      // What an earlier version kept of the reports in the clear is sealed, and removed.
+      void sealReportStorage(account, spaceDeps.crypto);
       const owner = `user:${account}`;
       // While a restore still has items to send, a rewrite would set the server's copy against them.
       outbox

@@ -31,10 +31,14 @@ import {
   type MergePicks,
   allWebsites,
   defaultPicks,
+  giversOf,
   joins,
   keeping,
+  pickFrom,
   hasUnionMembers,
   keepInVault,
+  passwordShared,
+  placeOf,
   planMerge,
   resultName,
   boundToSpace,
@@ -42,7 +46,7 @@ import {
   vaultsOf,
   websiteKey,
 } from './merge';
-import { FIELD_LABELS, chosenFrom, fieldConflicts, showValue } from './mergeFill';
+import { FIELD_LABELS, chosenFrom, fieldConflicts, lacks, showValue } from './mergeFill';
 import { sameLabel } from './sameLabel';
 import { LeftOutList } from './LeftOutList';
 import { type Merged, useMergeActions } from './useMerge';
@@ -72,6 +76,23 @@ export function ownerName(owner: string, vaults: Vaults, mine: string): string {
   return vaultIdOf(owner) === PERSONAL ? mine : vaults.labelOf(owner);
 }
 
+/**
+ * `ownerName`, with the collection after it when `items` hold copies in two collections of that
+ * space: who reads the item depends on which.
+ */
+export function placeName(
+  item: VaultItem,
+  items: readonly VaultItem[],
+  vaults: Vaults,
+  mine: string,
+  collectionName?: ((item: VaultItem) => string | undefined) | undefined,
+): string {
+  const owner = ownerName(item.owner, vaults, mine);
+  const split = items.some((other) => other.owner === item.owner && other.collectionId !== item.collectionId);
+  const collection = split ? collectionName?.(item) : undefined;
+  return collection ? `${owner} · ${collection}` : owner;
+}
+
 export function groupTitle(group: DuplicateGroup): string {
   const first = group.items[0];
   if (!first) return '';
@@ -87,6 +108,7 @@ function PasswordMask({ password }: { password: string }) {
 function Preview({
   group,
   vaults,
+  facts,
   context,
   onMerge,
   onDismiss,
@@ -94,6 +116,8 @@ function Preview({
 }: {
   group: DuplicateGroup;
   vaults: Vaults;
+  /** The fingerprints of keys, worked out in this browser. */
+  facts?: ReadonlyMap<string, KeyFacts> | undefined;
   /** The whole vault and what the person may write: what a merge rewrites besides the copies. */
   context?: MergeContext | undefined;
   onMerge: (picks: MergePicks) => void;
@@ -153,11 +177,12 @@ function Preview({
   // picks the name on its own and where the kept item lives below it.
   const keepPicksItem = !group.crossOwner || isLogin;
   const groupVaults = vaultsOf(group.items);
+  const where = (item: VaultItem) => placeName(item, group.items, vaults, mine, context?.collectionName);
   const vaultName = (vault: string) => {
-    const item = group.items.find((candidate) => vaultIdOf(candidate.owner) === vault);
-    return item ? ownerName(item.owner, vaults, mine) : vault;
+    const item = group.items.find((candidate) => placeOf(candidate) === vault);
+    return item ? where(item) : vault;
   };
-  const keptVault = plan ? vaultIdOf(plan.kept.owner) : '';
+  const keptVault = plan ? placeOf(plan.kept) : '';
   return (
     <div className="stack">
       <p>{t(isLogin ? 'dup.preview.login' : 'dup.preview.other')}</p>
@@ -178,7 +203,7 @@ function Preview({
             <>
               <span>{itemName(item)}</span>
               <span className="hint">
-                {group.crossOwner && isLogin ? `${ownerName(item.owner, vaults, mine)} · ` : ''}
+                {group.crossOwner && isLogin ? `${where(item)} · ` : ''}
                 {timeAgo(item.data?.['updatedAt'])}
                 {mayWrite(item) ? '' : ` · ${t('dup.pick.readOnly')}`}
               </span>
@@ -196,13 +221,18 @@ function Preview({
               `${gid}-password`,
               item.id,
               picks.passwordFrom === item.id,
-              () => setPicks({ ...picks, passwordFrom: item.id }),
+              () => setPicks(pickFrom(picks, 'passwordFrom', item.id)),
               <>
-                <PasswordMask password={password} />
+                {password === '' ? <span>{t('merge.none')}</span> : <PasswordMask password={password} />}
                 <span className="hint">{t('dup.pick.from', { name: itemName(item) })}</span>
               </>,
             ),
           )}
+          {passwordShared(group.items, picks) ? (
+            <Notice tone="warn">
+              <p>{t('merge.passwordShared')}</p>
+            </Notice>
+          ) : null}
         </fieldset>
       ) : (
         <div className="same">
@@ -214,11 +244,24 @@ function Preview({
       {conflicts.map((conflict) => {
         const label = FIELD_LABELS[conflict.key];
         if (!label) return null;
-        const givers = new Set(group.items.filter((item) => !plan || joins(plan.kept, item)).map((item) => item.id));
+        const givers = plan ? giversOf(conflict.key, plan.kept, group.items) : undefined;
         const from = chosenFrom(conflict, picks.valuesFrom, picks.keepId, givers);
+        // The kept item holds none and takes none unasked: keeping it so is a choice of its own.
+        const mayKeepNone =
+          lacks(plan?.kept.data?.[conflict.key]) &&
+          !conflict.options.some((option) => option.from.some((id) => givers?.has(id)));
         return (
           <fieldset className="pick" key={conflict.key}>
             <legend>{t(label)}</legend>
+            {mayKeepNone
+              ? radio(
+                  `${gid}-${conflict.key}`,
+                  'none',
+                  !conflict.options.some((option) => option.from.includes(from)),
+                  () => setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: picks.keepId } }),
+                  t('merge.none'),
+                )
+              : null}
             {conflict.options.map((option) => {
               const holder = option.from[0] ?? '';
               const names = option.from
@@ -226,14 +269,20 @@ function Preview({
                 .filter((item): item is VaultItem => item !== undefined)
                 .map(itemName)
                 .join(', ');
+              // A key is told apart by its fingerprint, and by where it comes from.
+              const source = group.items.find((item) => item.id === holder);
+              const fingerprint = conflict.key === 'public' ? facts?.get(holder)?.fingerprint : undefined;
               return radio(
                 `${gid}-${conflict.key}`,
                 holder,
                 option.from.includes(from),
                 () => setPicks({ ...picks, valuesFrom: { ...picks.valuesFrom, [conflict.key]: holder } }),
                 <>
-                  <span className="mono">{showValue(conflict.key, option.value)}</span>
-                  <span className="hint">{t('dup.pick.from', { name: names })}</span>
+                  <span className="mono">{fingerprint ?? showValue(conflict.key, option.value)}</span>
+                  <span className="hint">
+                    {t('dup.pick.from', { name: names })}
+                    {group.crossOwner && source ? ` · ${where(source)}` : ''}
+                  </span>
                 </>,
               );
             })}
@@ -274,7 +323,7 @@ function Preview({
               `${gid}-folder`,
               item.id,
               picks.folderFrom === item.id,
-              () => setPicks({ ...picks, folderFrom: item.id }),
+              () => setPicks(pickFrom(picks, 'folderFrom', item.id)),
               folder === '' ? t('dup.pick.noFolder') : folder,
             ),
           )}
@@ -286,7 +335,7 @@ function Preview({
           <legend>{t('dup.pick.keepIn')}</legend>
           {groupVaults.map((vault) => {
             // A vault holding a copy the person may only read can't keep the item: a merge changes it.
-            const readOnly = group.items.some((item) => vaultIdOf(item.owner) === vault && !mayWrite(item));
+            const readOnly = group.items.some((item) => placeOf(item) === vault && !mayWrite(item));
             return radio(
               `${gid}-vault`,
               vault,
@@ -388,7 +437,8 @@ export function DuplicatesView({
     const detail = detailParts(item, facts?.get(item.id))
       .map((part) => ('text' in part ? part.text : t(part.id, part.values)))
       .join(' · ');
-    return [ownerName(item.owner, vaults, mine), detail, timeAgo(item.data?.['updatedAt'])]
+    const together = groups.find((group) => group.items.includes(item))?.items ?? [item];
+    return [placeName(item, together, vaults, mine, context?.collectionName), detail, timeAgo(item.data?.['updatedAt'])]
       .filter((part) => part !== '')
       .join(' · ');
   };
@@ -507,6 +557,7 @@ export function DuplicatesView({
               key={selected.id}
               group={selected}
               vaults={vaults}
+              facts={facts}
               context={context}
               pending={pending}
               onMerge={(picks) => onMerge(selected, picks)}
@@ -537,6 +588,8 @@ export default function Duplicates() {
       canWrite: (item) => canWriteItem(item, writable) && !(hidesSecrets(item) && hasSecrets(item)),
       staysInSpace: exportRule.stays,
       checkingSpaces: exportRule.checking,
+      collectionName: (item) =>
+        writable?.find((entry) => entry.collectionId === item.collectionId)?.collectionName,
     }),
     [active, trashed, writable, hidesSecrets, exportRule.stays, exportRule.checking],
   );

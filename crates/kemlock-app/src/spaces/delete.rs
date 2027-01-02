@@ -5,7 +5,7 @@
 
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
-use super::support::{load_state, record};
+use super::support::{load_state_for, record};
 use crate::authenticate::Actor;
 use crate::notices::BoxFuture;
 use crate::ports::{Clock, EventLog, StoreError};
@@ -58,7 +58,7 @@ where
     /// replacement, or one with a chain, is deleted like any other. Ask this before a proof is
     /// spent; [`execute`](Self::execute) checks again in the transaction that deletes.
     pub async fn may_delete(&self, actor: &Actor, space: SpaceId) -> Result<(), SpacesError> {
-        let state = load_state(&self.spaces, space).await?;
+        let state = load_state_for(&self.spaces, space, actor.user).await?;
         let member = state
             .member(actor.user)
             .filter(|m| m.state != MemberState::Revoked)

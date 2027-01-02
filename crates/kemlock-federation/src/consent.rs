@@ -22,6 +22,7 @@ use kemlock_domain::{Owner, ServerId, UserId};
 use std::collections::HashMap;
 
 const OFFER_CHANGED: &str = "the offer changed since it was read: look again";
+const SPACE_HELD_HERE: &str = "a space made on this server already has that id";
 /// A peer offered the personal vault of an account this server kept when that peer stopped
 /// sharing it.
 pub const ACCOUNT_KEPT_HERE: &str = "this server keeps that account as its own since it was last shared, so it doesn't take its personal vault";
@@ -117,6 +118,14 @@ fn carried_account(record: &HomeRecord) -> Option<MemberAccount> {
             .map(|heir| heir.account),
         _ => None,
     }
+}
+
+/// Whether a record of `kind` says something about a member's account.
+pub(crate) fn is_member_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        members::KIND | members::HEIR_KIND | members::SIGNED_OUT_KIND
+    )
 }
 
 /// Of a space's records about one user, in index order: the newest account record, and the
@@ -461,6 +470,7 @@ impl<S: FedStore> Replica<S> {
             OfferWrite::Written => Ok(federation),
             OfferWrite::Changed => Err(FedError::Refused(OFFER_CHANGED)),
             OfferWrite::SpokenForHere => Err(FedError::AccountKeptHere),
+            OfferWrite::HeldHere => Err(FedError::Refused(SPACE_HELD_HERE)),
         }
     }
 
@@ -521,11 +531,17 @@ impl<S: FedStore> Replica<S> {
 
     /// Applies a home record this server stored as applied. A kind this server doesn't know is
     /// kept (for relaying) and otherwise ignored.
-    pub(crate) async fn apply_home_record(&self, record: &HomeRecord) {
+    pub(crate) async fn apply_home_record(&self, record: &HomeRecord) -> bool {
         let whole;
         let record = if record.kind == crate::parts::KIND {
+            let chain_last = crate::parts::read(&record.payload, |part| {
+                part.index + 1 == part.total && crate::chain::is_chain_kind(&part.kind)
+            })
+            .unwrap_or(false);
             let Some(joined) = self.joined_record(record).await else {
-                return;
+                // An earlier part waits. A last chain part that does not join is refused, so
+                // every part of that set can be dropped.
+                return !chain_last;
             };
             whole = joined;
             &whole
@@ -533,28 +549,31 @@ impl<S: FedStore> Replica<S> {
             record
         };
         if crate::chain::is_chain_kind(&record.kind) {
-            self.apply_chain_home_record(record.vault, &record.payload)
+            return self
+                .apply_chain_home_record(record.vault, &record.payload)
                 .await;
-            return;
         }
         if crate::spaces::is_space_kind(&record.kind) {
             self.apply_space_home_record(record.vault, &record.kind, &record.payload)
                 .await;
-            return;
+            return true;
         }
         if record.kind == crate::signedflag::KIND {
-            self.apply_signed_writes_record(record).await;
-            return;
+            if let Err(e) = self.apply_signed_writes_record(record).await {
+                tracing::warn!(error = %e, "the signed-only flag could not be stored");
+            }
+            return true;
         }
         if record.kind == members::SIGNED_OUT_KIND {
             self.apply_signed_out_record(record).await;
-            return;
+            return true;
         }
         if record.kind != members::KIND && record.kind != members::HEIR_KIND {
             tracing::debug!(kind = %record.kind, "a home record of a kind this server doesn't apply");
-            return;
+            return true;
         }
         self.apply_member_record(record).await;
+        true
     }
 
     /// Whether `user` belongs to `vault` as this server knows it: the owner of a personal vault,
@@ -591,8 +610,8 @@ impl<S: FedStore> Replica<S> {
         }
         // The servers this space has a record of the account by. A space whose home was never
         // that of the member has none, so it can't touch the copy.
-        let records = match self.held_home_records(record.vault).await {
-            Ok(records) => whole_records(&records),
+        let records = match self.whole_records_of(record.vault, is_member_kind).await {
+            Ok(records) => records,
             Err(e) => {
                 tracing::warn!(error = %e, "the records of a space could not be read");
                 return false;
@@ -665,8 +684,8 @@ impl<S: FedStore> Replica<S> {
             if !matches!(settings.owner, Owner::Space(_)) || settings.policy != Policy::Federated {
                 continue;
             }
-            let records = match self.held_home_records(settings.owner).await {
-                Ok(records) => whole_records(&records),
+            let records = match self.whole_records_of(settings.owner, is_member_kind).await {
+                Ok(records) => records,
                 // One space that can't be read doesn't hold back the others.
                 Err(e) => {
                     tracing::warn!(error = %e, "the records of a space could not be read");
@@ -676,11 +695,7 @@ impl<S: FedStore> Replica<S> {
             };
             let mut by_user: HashMap<Vec<u8>, Vec<&HomeRecord>> = HashMap::new();
             for record in &records {
-                if matches!(
-                    record.kind.as_str(),
-                    members::KIND | members::HEIR_KIND | members::SIGNED_OUT_KIND
-                ) && let Some(key) = entity_key(&record.payload)
-                {
+                if let Some(key) = entity_key(&record.payload) {
                     by_user.entry(key).or_default().push(record);
                 }
             }
@@ -746,8 +761,9 @@ impl<S: FedStore> Replica<S> {
                 continue;
             }
             // Not read is not "lists nothing": nothing goes until every vault can be read.
-            let records = match self.held_home_records(settings.owner).await {
-                Ok(records) => whole_records(&records),
+            let listing = |kind: &str| kind == members::KIND || kind == crate::spaces::KIND_MEMBER;
+            let records = match self.whole_records_of(settings.owner, listing).await {
+                Ok(records) => records,
                 Err(e) => {
                     tracing::warn!(error = %e, "the records of a vault could not be read");
                     return false;
@@ -848,6 +864,28 @@ impl<S: FedStore> Replica<S> {
             );
             return true;
         }
+        // The record names the server the account is on. That server may speak for the account,
+        // and so may the vault's home, which carries a member whose account lives elsewhere.
+        // Any other server does not make or change the copy.
+        if let Some(named) = account.home
+            && named != record.signer
+        {
+            let vault_home = match self.store.get_vault(record.vault).await {
+                Ok(Some(vault)) => Some(vault.home),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "a vault's home could not be read");
+                    return false;
+                }
+            };
+            if vault_home != Some(record.signer) {
+                tracing::warn!(
+                    user = %account.id,
+                    "a member account record from a server that is not the one the account is on was refused"
+                );
+                return true;
+            }
+        }
         let applied = match origin {
             Some(origin) => {
                 self.store
@@ -865,7 +903,22 @@ impl<S: FedStore> Replica<S> {
                 user = %account.id,
                 "a member's account was not copied: this server has an account with that id or email"
             ),
-            Ok(MemberApply::Applied | MemberApply::Unchanged) => {}
+            Ok(MemberApply::Applied | MemberApply::Unchanged) => {
+                for device in &account.devices {
+                    if let Some(jkt) = &device.dpop_jkt
+                        && !self
+                            .store
+                            .device_listed_by_every_home(account.id, device.id, jkt)
+                            .await
+                            .unwrap_or(true)
+                    {
+                        tracing::warn!(
+                            user = %account.id,
+                            "two servers that publish this account do not list the same devices"
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "a member account could not be stored");
                 return false;
@@ -946,6 +999,13 @@ impl<S: FedStore> Replica<S> {
                     device.second_key = None;
                 }
             }
+            // The server the account is on goes only when every server of the set reads it.
+            if !self
+                .vault_advertises(vault, members::MEMBER_HOME_CAPABILITY)
+                .await?
+            {
+                account.home = None;
+            }
             match origin {
                 Some(origin) => {
                     let heir = Inherited { origin, account };
@@ -1006,6 +1066,7 @@ mod tests {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             past_bundles: Vec::new(),
+            home: None,
             devices: vec![members::MemberDevice {
                 id: kemlock_domain::DeviceId::random(),
                 name: "Pixel".to_owned(),

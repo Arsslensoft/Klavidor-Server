@@ -16,7 +16,9 @@ use crate::ports::{
     ReplicaStore, StoredHomeRecord, VaultRepo,
 };
 use crate::relay::{LearnedKey, OriginKeys};
-use crate::sendsync::{SendApply, SendSync};
+use crate::sendsync::{
+    REMOVALS_KEPT, SendApply, SendSync, full_revision_until, revised, with_removals,
+};
 use crate::spaces::{SpaceMirror, SpaceRecord, SpaceSnapshot};
 use crate::tagsync::{ItemTags, TagSync};
 use crate::wire::ChangeKey;
@@ -34,6 +36,7 @@ use time::OffsetDateTime;
 
 #[derive(Clone, Debug)]
 struct LogRow {
+    owner: Owner,
     key: ChangeKey,
     item: ItemId,
     hlc: Hlc,
@@ -43,6 +46,7 @@ struct LogRow {
 struct Meta {
     lineage: Vec<ChangeKey>,
     signature: Option<Vec<u8>>,
+    content: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -53,7 +57,8 @@ struct State {
     heads: HashMap<ItemId, Item>,
     siblings: HashMap<ItemId, Vec<Item>>,
     log: Vec<LogRow>,
-    meta: HashMap<ChangeKey, Meta>,
+    /// By vault, as the log is: each has its own (origin, seq) numbers.
+    meta: HashMap<(Owner, ChangeKey), Meta>,
     peers: BTreeMap<ServerId, Peer>,
     switches: HashMap<ServerId, LogSwitches>,
     cursors: HashMap<(ServerId, Owner), VersionVector>,
@@ -109,7 +114,7 @@ impl State {
     /// Fixes the lineage of a change this server accepted, once, before anything that could
     /// change the answer joins the log.
     fn ensure_meta(&mut self, item: &Item) {
-        let key = ChangeKey::of(&item.change);
+        let key = (item.owner, ChangeKey::of(&item.change));
         if item.change.origin == self.server && !self.meta.contains_key(&key) {
             let lineage = self.derive_lineage(item.id, &item.change);
             self.meta.insert(
@@ -117,6 +122,10 @@ impl State {
                 Meta {
                     lineage,
                     signature: None,
+                    content: Some(crate::conflict::content_of(
+                        item,
+                        self.collections.get(&item.id).copied(),
+                    )),
                 },
             );
         }
@@ -124,14 +133,14 @@ impl State {
 
     fn lineage_of(&self, item: &Item) -> Vec<ChangeKey> {
         self.meta
-            .get(&ChangeKey::of(&item.change))
+            .get(&(item.owner, ChangeKey::of(&item.change)))
             .map(|m| m.lineage.clone())
             .unwrap_or_default()
     }
 
     fn exported(&mut self, item: Item) -> Exported {
         self.ensure_meta(&item);
-        let meta = self.meta.get(&ChangeKey::of(&item.change));
+        let meta = self.meta.get(&(item.owner, ChangeKey::of(&item.change)));
         Exported {
             collection: self.collections.get(&item.id).copied(),
             lineage: meta.map(|m| m.lineage.clone()).unwrap_or_default(),
@@ -153,12 +162,37 @@ pub struct MemoryStore {
     extras: Arc<Mutex<Extras>>,
 }
 
+/// What stays of a Send's id: see the SQL store's `used_send_ids`.
+#[derive(Clone, Copy, Debug)]
+struct UsedId {
+    owner: UserId,
+    removed_at: Option<OffsetDateTime>,
+    deleted: bool,
+}
+
+impl UsedId {
+    fn of(owner: UserId) -> Self {
+        Self {
+            owner,
+            removed_at: None,
+            deleted: false,
+        }
+    }
+
+    /// Whether no row may be added for `send` under this id.
+    fn refuses(&self, send: &SendRecord) -> bool {
+        self.deleted || self.owner != send.owner
+    }
+}
+
 /// What the in-memory store keeps beside the items and the peers.
 #[derive(Debug, Default)]
 struct Extras {
     shared_files: HashMap<String, Vec<u8>>,
     snapshots: HashMap<SpaceId, SpaceSnapshot>,
     space_applied: Vec<SpaceRecord>,
+    /// Chain records a replica kept, by space, in `seq` order.
+    chain_wires: HashMap<SpaceId, Vec<crate::chain::ChainWire>>,
     vault_events: HashMap<Owner, Vec<LogEntry>>,
     peer_events: Vec<PeerEvent>,
     key_records: Vec<StoredKeyRecord>,
@@ -167,8 +201,12 @@ struct Extras {
     tags: HashMap<(Owner, ItemId), ItemTags>,
     peer_security: HashMap<ServerId, PeerSecurityRecord>,
     mismatches: HashMap<ServerId, MismatchRecord>,
+    /// Admin notices kept for tests.
+    admin_notes: Vec<(String, String)>,
     sends: BTreeMap<SendId, SendRecord>,
     send_marks: HashMap<SendId, ServerId>,
+    /// Every Send id stored here: it outlives the row.
+    used_send_ids: HashMap<SendId, UsedId>,
     withheld: HashMap<(ServerId, Owner), Withheld>,
     /// The members `member_ids` answers with, by vault.
     members: HashMap<Owner, Vec<UserId>>,
@@ -212,12 +250,22 @@ struct Extras {
     signer_bundles: HashMap<UserId, Vec<u8>>,
     /// The attachment rows, for `BlobSync`.
     attachments: Vec<kemlock_domain::Attachment>,
+    /// The peer whose listing a row was made from.
+    attachment_sources: HashMap<kemlock_domain::AttachmentId, ServerId>,
+    /// Rows uploaded here, whose origin is known and is not a peer.
+    local_attachments: HashSet<kemlock_domain::AttachmentId>,
+    /// The attachments deleted here.
+    deleted_attachments: HashSet<kemlock_domain::AttachmentId>,
+    /// Signed file records, by attachment, with the vault they belong to.
+    signed_files: HashMap<kemlock_domain::AttachmentId, (Owner, crate::filesign::StoredFileSign)>,
     /// Where each peer's list of a vault's attachments stopped.
     blob_cursors: HashMap<(ServerId, Owner), [u8; 16]>,
     /// The offers received from homes, by vault.
     offers: BTreeMap<Owner, crate::extra::StoredOffer>,
     /// The owners that accept signed `kem1` writes only.
     signed_only: HashSet<Owner>,
+    /// Whether storing that flag fails.
+    flag_unwritable: bool,
     /// The owners pinned to ranking by revision.
     rank_pins: HashSet<Owner>,
 }
@@ -287,10 +335,12 @@ impl MemoryStore {
         let item = draft.into_item(change);
         st.heads.insert(item.id, item.clone());
         st.log.push(LogRow {
+            owner: item.owner,
             key: ChangeKey::of(&change),
             item: item.id,
             hlc,
         });
+        st.ensure_meta(&item);
         drop(st);
         Ok(item)
     }
@@ -313,6 +363,13 @@ impl MemoryStore {
         self.lock().heads.get(&id).cloned()
     }
 
+    /// Drops an item's head, as an erasure of its owner would.
+    pub fn drop_item(&self, id: ItemId) {
+        let mut st = self.lock();
+        st.heads.remove(&id);
+        st.siblings.remove(&id);
+    }
+
     /// How many items have a head.
     pub fn len(&self) -> usize {
         self.lock().heads.len()
@@ -329,6 +386,11 @@ impl MemoryStore {
 
     fn extras(&self) -> MutexGuard<'_, Extras> {
         self.extras.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes storing an owner's signed-only flag fail, or work again.
+    pub fn set_flag_unwritable(&self, unwritable: bool) {
+        self.extras().flag_unwritable = unwritable;
     }
 
     /// Makes reading `vault`'s home records fail.
@@ -365,7 +427,23 @@ impl MemoryStore {
 
     /// Adds an attachment row, as an upload would have left it.
     pub fn put_attachment(&self, attachment: kemlock_domain::Attachment) {
+        let mut extras = self.extras();
+        extras.local_attachments.insert(attachment.id);
+        extras.attachments.push(attachment);
+    }
+
+    /// Adds a row with no origin, as a copy made before origins were kept.
+    pub fn put_attachment_without_origin(&self, attachment: kemlock_domain::Attachment) {
         self.extras().attachments.push(attachment);
+    }
+
+    /// Deletes an attachment as a person does: the row goes, and the deletion is kept.
+    pub fn delete_attachment(&self, id: kemlock_domain::AttachmentId) {
+        let mut extras = self.extras();
+        extras.attachments.retain(|a| a.id != id);
+        extras.attachment_sources.remove(&id);
+        extras.local_attachments.remove(&id);
+        extras.deleted_attachments.insert(id);
     }
 
     /// The attachment rows held.
@@ -491,6 +569,11 @@ impl MemoryStore {
     /// Sets the events the home's log holds for the members of `vault`, oldest first.
     pub fn set_vault_events(&self, vault: Owner, events: Vec<LogEntry>) {
         self.extras().vault_events.insert(vault, events);
+    }
+
+    /// Admin notices recorded on this store.
+    pub fn admin_notes(&self) -> Vec<(String, String)> {
+        self.extras().admin_notes.clone()
     }
 }
 
@@ -808,14 +891,16 @@ impl ReplicaStore for MemoryStore {
 
     async fn store_signature(
         &self,
+        owner: Owner,
         key: ChangeKey,
         lineage: &[ChangeKey],
         signature: &[u8],
     ) -> Result<(), StoreError> {
         let mut st = self.lock();
-        let meta = st.meta.entry(key).or_insert_with(|| Meta {
+        let meta = st.meta.entry((owner, key)).or_insert_with(|| Meta {
             lineage: lineage.to_vec(),
             signature: None,
+            content: None,
         });
         if meta.signature.is_none() {
             meta.signature = Some(signature.to_vec());
@@ -841,10 +926,27 @@ impl ReplicaStore for MemoryStore {
                 .map_or(0, |account| account.key_version),
             Owner::Space(_) => 0,
         };
+        // The collections of the space the writer may not edit, as `writer_may_edit` says.
+        let barred: Vec<kemlock_domain::spaces::CollectionId> = match &record.write {
+            Some(write) => self
+                .extras()
+                .edits
+                .iter()
+                .filter(|((vault, user, _), may)| {
+                    *vault == record.owner && *user == write.writer && **may == Some(false)
+                })
+                .map(|((_, _, collection), _)| *collection)
+                .collect(),
+            None => Vec::new(),
+        };
         let mut st = self.lock();
         let key = record.key();
         // Every change is applied once: one that is in the log, held or since replaced, is done.
-        if st.log.iter().any(|e| e.key == key) {
+        if st
+            .log
+            .iter()
+            .any(|e| e.owner == record.owner && e.key == key)
+        {
             return Ok(ApplyOutcome::Duplicate);
         }
         if st
@@ -874,13 +976,40 @@ impl ReplicaStore for MemoryStore {
                 revision: item.revision,
                 lineage: st.lineage_of(item),
                 stale: item.ciphertext.is_some() && item.key_version < current,
+                content: crate::conflict::content_of(item, st.collections.get(&item.id).copied()),
+                replayed: false,
+                signed: item.signature.is_some(),
+                replaced: None,
             })
             .collect();
         let held_head = st.heads.get(&record.item).map(|h| ChangeKey::of(&h.change));
         let mut incoming = Version::of(record);
+        let known: Vec<[u8; 32]> = st
+            .meta
+            .values()
+            .filter_map(|m| m.content)
+            .chain(held.iter().map(|v| v.content))
+            .collect();
+        if known.contains(&incoming.content) {
+            incoming.replayed = true;
+        }
         incoming.stale = record.ciphertext.is_some() && record.key_version < current;
         let m = merge_ranked(&held, held_head, &incoming, rank);
         if m.regressed {
+            return Ok(ApplyOutcome::Refused);
+        }
+        // As the SQL store: a change from a server that isn't the vault's home moves no item out of
+        // a collection its writer may not edit.
+        if m.head == key
+            && st
+                .collections
+                .get(&record.item)
+                .is_some_and(|held| record.collection != Some(*held) && barred.contains(held))
+            && st
+                .vaults
+                .get(&record.owner)
+                .is_none_or(|vault| vault.home != record.change.origin)
+        {
             return Ok(ApplyOutcome::Refused);
         }
         let unkept = m.unkept.contains(&key);
@@ -896,7 +1025,11 @@ impl ReplicaStore for MemoryStore {
         let head = by_key.remove(&m.head).ok_or_else(|| {
             StoreError::Backend("a merge named a version it was not given".to_owned())
         })?;
-        let siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        let mut siblings: Vec<Item> = m.siblings.iter().filter_map(|k| by_key.remove(k)).collect();
+        crate::siblings::bound(&mut siblings);
+        let beside = siblings
+            .iter()
+            .any(|sibling| ChangeKey::of(&sibling.change) == key);
         st.heads.insert(record.item, head);
         if siblings.is_empty() {
             st.siblings.remove(&record.item);
@@ -904,15 +1037,17 @@ impl ReplicaStore for MemoryStore {
             st.siblings.insert(record.item, siblings);
         }
         st.log.push(LogRow {
+            owner: record.owner,
             key,
             item: record.item,
             hlc: record.change.hlc,
         });
         st.meta.insert(
-            key,
+            (record.owner, key),
             Meta {
                 lineage: record.lineage.clone(),
                 signature: Some(signature.to_vec()),
+                content: Some(incoming.content),
             },
         );
         st.last_hlc = st.last_hlc.max(record.change.hlc);
@@ -923,7 +1058,7 @@ impl ReplicaStore for MemoryStore {
         }
         let outcome = if m.head == key {
             ApplyOutcome::Applied
-        } else if unkept {
+        } else if unkept || !beside {
             // In the log, so it is not taken again, and not held.
             ApplyOutcome::Duplicate
         } else {
@@ -933,21 +1068,32 @@ impl ReplicaStore for MemoryStore {
         Ok(outcome)
     }
 
-    async fn holds_change(&self, key: ChangeKey) -> Result<bool, StoreError> {
-        Ok(self.lock().log.iter().any(|e| e.key == key))
-    }
-
-    async fn newest_change_of(&self, origin: ServerId) -> Result<Option<(u64, Hlc)>, StoreError> {
+    async fn holds_change(&self, owner: Owner, key: ChangeKey) -> Result<bool, StoreError> {
         Ok(self
             .lock()
             .log
             .iter()
-            .filter(|e| e.key.origin == origin)
+            .any(|e| e.owner == owner && e.key == key))
+    }
+
+    async fn newest_change_of(
+        &self,
+        owner: Owner,
+        origin: ServerId,
+    ) -> Result<Option<(u64, Hlc)>, StoreError> {
+        Ok(self
+            .lock()
+            .log
+            .iter()
+            .filter(|e| e.owner == owner && e.key.origin == origin)
             .max_by_key(|e| e.key.seq)
             .map(|e| (e.key.seq, e.hlc)))
     }
 
     async fn set_owner_signed_only(&self, owner: Owner, required: bool) -> Result<(), StoreError> {
+        if self.extras().flag_unwritable {
+            return Err(StoreError::Backend("the flag can't be stored".to_owned()));
+        }
         self.set_signed_only(owner, required);
         Ok(())
     }
@@ -1045,7 +1191,7 @@ impl ReplicaStore for MemoryStore {
         let head_key = ChangeKey::of(&head.change);
         let signed = st
             .meta
-            .get(&head_key)
+            .get(&(owner, head_key))
             .is_some_and(|m| m.signature.is_some());
         if signed {
             return Err(StoreError::Backend(
@@ -1053,7 +1199,7 @@ impl ReplicaStore for MemoryStore {
                     .to_owned(),
             ));
         }
-        if let Some(meta) = st.meta.get_mut(&head_key) {
+        if let Some(meta) = st.meta.get_mut(&(owner, head_key)) {
             for sibling in &siblings {
                 let key = ChangeKey::of(&sibling.change);
                 if !meta.lineage.contains(&key) {
@@ -1096,12 +1242,22 @@ impl MemoryStore {
 
 impl crate::extra::FedAdminRepo for MemoryStore {
     async fn siblings_of_owners(&self, owners: &[Owner]) -> Result<Vec<Item>, StoreError> {
+        self.siblings_of_owners_except(owners, &[]).await
+    }
+
+    async fn siblings_of_owners_except(
+        &self,
+        owners: &[Owner],
+        exclude_kinds: &[String],
+    ) -> Result<Vec<Item>, StoreError> {
         let mut found: Vec<Item> = self
             .lock()
             .siblings
             .values()
             .flatten()
-            .filter(|i| owners.contains(&i.owner))
+            .filter(|i| {
+                owners.contains(&i.owner) && !exclude_kinds.iter().any(|k| k == i.kind.as_str())
+            })
             .cloned()
             .collect();
         found.sort_by_key(|i| (i.id, i.change.origin, i.change.seq));
@@ -1265,6 +1421,14 @@ impl crate::extra::MemberStore for MemoryStore {
             revisions.insert(head.id, newest.unwrap_or(head.revision.0));
         }
         Ok(revisions)
+    }
+
+    async fn item_held_elsewhere(&self, vault: Owner, item: ItemId) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()
+            .heads
+            .get(&item)
+            .is_some_and(|held| held.owner != vault))
     }
 
     async fn latest_manifest(
@@ -1535,6 +1699,107 @@ impl crate::extra::BlobSync for MemoryStore {
         extras.attachments.push(attachment.clone());
         Ok(true)
     }
+
+    async fn add_listed_attachment(
+        &self,
+        attachment: &kemlock_domain::Attachment,
+        from: ServerId,
+    ) -> Result<bool, StoreError> {
+        let added = self.add_replicated_attachment(attachment).await?;
+        if added {
+            let mut extras = self.extras();
+            extras.local_attachments.remove(&attachment.id);
+            extras.attachment_sources.insert(attachment.id, from);
+        }
+        Ok(added)
+    }
+
+    async fn attachment_source(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<Option<ServerId>, StoreError> {
+        Ok(self.extras().attachment_sources.get(&id).copied())
+    }
+
+    async fn attachment_origin_known(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        let extras = self.extras();
+        Ok(extras.attachment_sources.contains_key(&id) || extras.local_attachments.contains(&id))
+    }
+
+    async fn drop_listed_attachment(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        let listed = extras.attachment_sources.remove(&id).is_some();
+        let unknown = !listed
+            && !extras.local_attachments.contains(&id)
+            && extras.attachments.iter().any(|a| a.id == id);
+        if listed || unknown {
+            extras.local_attachments.remove(&id);
+            extras.attachments.retain(|a| a.id != id);
+            extras.signed_files.remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn attachment_deleted(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<bool, StoreError> {
+        Ok(self.extras().deleted_attachments.contains(&id))
+    }
+
+    async fn signed_files_after(
+        &self,
+        owner: Owner,
+        after: kemlock_domain::AttachmentId,
+        limit: u32,
+    ) -> Result<Vec<crate::filesign::StoredFileSign>, StoreError> {
+        let mut found: Vec<_> = self
+            .extras()
+            .signed_files
+            .values()
+            .filter(|(vault, record)| *vault == owner && record.attachment > after)
+            .map(|(_, record)| record.clone())
+            .collect();
+        found.sort_by_key(|record| record.attachment);
+        found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(found)
+    }
+
+    async fn put_signed_file(
+        &self,
+        owner: Owner,
+        record: &crate::filesign::StoredFileSign,
+    ) -> Result<(), StoreError> {
+        self.extras()
+            .signed_files
+            .insert(record.attachment, (owner, record.clone()));
+        Ok(())
+    }
+
+    async fn signed_file(
+        &self,
+        attachment: kemlock_domain::AttachmentId,
+    ) -> Result<Option<crate::filesign::StoredFileSign>, StoreError> {
+        Ok(self
+            .extras()
+            .signed_files
+            .get(&attachment)
+            .map(|(_, record)| record.clone()))
+    }
+
+    async fn take_deleted_attachment(
+        &self,
+        id: kemlock_domain::AttachmentId,
+    ) -> Result<(), StoreError> {
+        self.delete_attachment(id);
+        Ok(())
+    }
 }
 
 impl ErasureOutbox for MemoryStore {
@@ -1606,7 +1871,7 @@ impl VaultErasure for MemoryStore {
             .collect();
         st.log.retain(|e| !ids.contains(&e.item));
         for key in &gone {
-            st.meta.remove(key);
+            st.meta.remove(&(vault, *key));
         }
         st.cursors.retain(|(_, owner), _| *owner != vault);
         st.vaults.remove(&vault);
@@ -1697,6 +1962,47 @@ impl SpaceMirror for MemoryStore {
         Ok(self.extras().snapshots.get(&space).cloned())
     }
 
+    async fn chain_records_after(
+        &self,
+        space: SpaceId,
+        after: Option<u64>,
+    ) -> Result<Vec<crate::chain::ChainWire>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .into_iter()
+            .flatten()
+            .filter(|wire| after.is_none_or(|seq| wire.seq > seq))
+            .cloned()
+            .collect())
+    }
+
+    async fn apply_chain_record(
+        &self,
+        space: SpaceId,
+        record: &crate::chain::ChainWire,
+    ) -> Result<(), StoreError> {
+        let mut extras = self.extras();
+        let held = extras.chain_wires.entry(space).or_default();
+        let next = held.last().map_or(0, |wire| wire.seq.saturating_add(1));
+        if record.seq != next {
+            return Err(StoreError::Backend(
+                "a chain record from the home was refused: it is not the next one".to_owned(),
+            ));
+        }
+        held.push(record.clone());
+        Ok(())
+    }
+
+    async fn chain_head_seq(&self, space: SpaceId) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .extras()
+            .chain_wires
+            .get(&space)
+            .and_then(|wires| wires.last().map(|wire| wire.seq)))
+    }
+
     async fn apply_space_record(
         &self,
         _space: SpaceId,
@@ -1744,18 +2050,26 @@ impl KeyStore for MemoryStore {
     async fn put_key_record(&self, record: &StoredKeyRecord) -> Result<bool, StoreError> {
         let mut extras = self.extras();
         let same = |r: &StoredKeyRecord| r.server == record.server && r.kind == record.kind;
-        if extras
-            .key_records
-            .iter()
-            .any(|r| same(r) && r.issued_at >= record.issued_at)
-        {
+        let key = keyrecs::record_key(&record.envelope);
+        if extras.key_records.iter().any(|r| {
+            same(r) && r.issued_at >= record.issued_at && keyrecs::record_key(&r.envelope) == key
+        }) {
             return Ok(false);
         }
-        extras
-            .key_records
-            .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, record.issued_at));
         extras.key_records.push(record.clone());
+        if record.kind == "rotation" {
+            let newest = extras
+                .key_records
+                .iter()
+                .filter(|r| same(r))
+                .map(|r| r.issued_at)
+                .fold(record.issued_at, u64::max);
+            extras
+                .key_records
+                .retain(|r| !same(r) || keyrecs::still_kept(r.issued_at, newest));
+        }
         // Oldest first, so the ones over the count are the oldest.
+        extras.key_records.sort_by_key(|r| r.issued_at);
         let mut over = extras
             .key_records
             .iter()
@@ -1815,19 +2129,20 @@ impl KeyStore for MemoryStore {
         held: &crate::keyrecs::HeldRotation,
     ) -> Result<bool, StoreError> {
         let mut extras = self.extras();
-        if extras
-            .held_rotations
-            .iter()
-            .any(|h| h.server == held.server && h.fingerprint == held.fingerprint)
-        {
-            return Ok(true);
-        }
-        let waiting = extras
+        let replaced = crate::keyrecs::rotation_old_key(&held.envelope);
+        let of_the_same_key: Vec<&crate::keyrecs::HeldRotation> = extras
             .held_rotations
             .iter()
             .filter(|h| h.server == held.server)
-            .count();
-        if waiting >= crate::keyrecs::MAX_HELD_ROTATIONS {
+            .filter(|h| crate::keyrecs::rotation_old_key(&h.envelope) == replaced)
+            .collect();
+        if of_the_same_key
+            .iter()
+            .any(|h| h.fingerprint == held.fingerprint)
+        {
+            return Ok(true);
+        }
+        if of_the_same_key.len() >= crate::keyrecs::MAX_HELD_ROTATIONS {
             return Ok(false);
         }
         extras.held_rotations.push(held.clone());
@@ -1840,6 +2155,20 @@ impl KeyStore for MemoryStore {
 
     async fn drop_held_rotations(&self, server: ServerId) -> Result<(), StoreError> {
         self.extras().held_rotations.retain(|h| h.server != server);
+        Ok(())
+    }
+
+    async fn drop_held_rotation(
+        &self,
+        server: ServerId,
+        fingerprint: &str,
+        old_key: &[u8],
+    ) -> Result<(), StoreError> {
+        self.extras().held_rotations.retain(|h| {
+            h.server != server
+                || h.fingerprint != fingerprint
+                || crate::keyrecs::rotation_old_key(&h.envelope).as_deref() != Some(old_key)
+        });
         Ok(())
     }
 
@@ -1895,6 +2224,25 @@ impl OriginKeys for MemoryStore {
         self.extras()
             .learned
             .retain(|l| l.server != server || l.key != key);
+        Ok(())
+    }
+
+    async fn note_pinned_key_differs(
+        &self,
+        server: ServerId,
+        via: ServerId,
+    ) -> Result<(), StoreError> {
+        let target = format!("{server} via {via}");
+        let mut extras = self.extras();
+        if !extras
+            .admin_notes
+            .iter()
+            .any(|(action, held)| action == "federation.pinned_key_differs" && held == &target)
+        {
+            extras
+                .admin_notes
+                .push(("federation.pinned_key_differs".to_owned(), target));
+        }
         Ok(())
     }
 }
@@ -2040,7 +2388,12 @@ impl EventSync for MemoryStore {
 impl MemoryStore {
     /// Adds a Send as the owner made it here.
     pub fn put_send(&self, send: SendRecord) {
-        self.extras().sends.insert(send.id, send);
+        let mut extras = self.extras();
+        extras
+            .used_send_ids
+            .entry(send.id)
+            .or_insert_with(|| UsedId::of(send.owner));
+        extras.sends.insert(send.id, send);
     }
 
     /// A Send held here, copied or made here.
@@ -2076,6 +2429,39 @@ impl SendSync for MemoryStore {
             .collect())
     }
 
+    async fn sends_after_as_home(
+        &self,
+        owner: Owner,
+        after: SendId,
+        limit: u32,
+        deleted_only: bool,
+    ) -> Result<Vec<SendRecord>, StoreError> {
+        let Owner::User(user) = owner else {
+            return Ok(Vec::new());
+        };
+        let most = usize::try_from(limit).unwrap_or(usize::MAX);
+        let since = OffsetDateTime::now_utc() - REMOVALS_KEPT;
+        let extras = self.extras();
+        let rows = extras
+            .sends
+            .values()
+            .filter(|s| s.owner == user && s.id > after && s.file.is_none_or(|f| f.ready))
+            .take(most)
+            .cloned()
+            .collect();
+        let mut gone: Vec<(SendId, OffsetDateTime)> = extras
+            .used_send_ids
+            .iter()
+            .filter(|(id, used)| {
+                used.owner == user && **id > after && (!deleted_only || used.deleted)
+            })
+            .filter_map(|(id, used)| Some((*id, used.removed_at.filter(|at| *at >= since)?)))
+            .collect();
+        gone.sort_by_key(|(id, _)| *id);
+        gone.truncate(most);
+        Ok(with_removals(rows, user, gone, limit))
+    }
+
     async fn send_of_blob(&self, blob: BlobId) -> Result<Option<SendRecord>, StoreError> {
         Ok(self
             .extras()
@@ -2089,6 +2475,14 @@ impl SendSync for MemoryStore {
         Ok(self.send(id))
     }
 
+    async fn refuses_new_send(&self, send: &SendRecord) -> Result<bool, StoreError> {
+        Ok(self
+            .extras()
+            .used_send_ids
+            .get(&send.id)
+            .is_some_and(|used| used.refuses(send)))
+    }
+
     async fn apply_replicated_send(
         &self,
         from: ServerId,
@@ -2100,23 +2494,40 @@ impl SendSync for MemoryStore {
             .unix_timestamp()
             .max(0)
             .unsigned_abs();
-        let (from_home, was_home) = self
+        let vault = self
             .lock()
             .vaults
             .get(&Owner::User(send.owner))
             .filter(|v| v.policy == Policy::Federated)
-            .map_or((false, false), |v| {
-                (
-                    v.home == from,
-                    crate::home::former_home_still_counts(v, from, now),
-                )
-            });
+            .cloned();
+        let (from_home, was_home) = vault.as_ref().map_or((false, false), |v| {
+            (
+                v.home == from,
+                crate::home::former_home_still_counts(v, from, now),
+            )
+        });
+        let full_until = match vault.as_ref() {
+            Some(vault) => {
+                let earlier = self
+                    .earlier_promotions(vault.owner)
+                    .await
+                    .unwrap_or_default();
+                full_revision_until(vault, &earlier, from)
+            }
+            None => None,
+        };
         let mut extras = self.extras();
         let copied_from = extras.send_marks.get(&send.id).copied();
         let Some(held) = extras.sends.get_mut(&send.id) else {
-            if !from_home {
+            let taken = extras.used_send_ids.get(&send.id);
+            if !from_home || taken.is_some_and(|used| used.refuses(send)) {
                 return Ok(SendApply::Unchanged);
             }
+            extras
+                .used_send_ids
+                .entry(send.id)
+                .and_modify(|used| used.removed_at = None)
+                .or_insert_with(|| UsedId::of(send.owner));
             extras.sends.insert(send.id, send.clone());
             extras.send_marks.insert(send.id, from);
             return Ok(SendApply::Added);
@@ -2125,22 +2536,32 @@ impl SendSync for MemoryStore {
             return Ok(SendApply::Unchanged);
         }
         let may_revise = copied_from == Some(from) || from_home;
-        let newer = may_revise && send.revised_at > held.revised_at;
+        let revision = revised(
+            held,
+            send,
+            from,
+            from_home,
+            copied_from,
+            was_home,
+            full_until,
+            OffsetDateTime::now_utc(),
+        );
         // A limited Send is opened at its home only: see the SQL store.
         let more_views = send.access_count > held.access_count
             && (may_revise || was_home || held.max_access.is_none());
-        if newer {
-            let (file, count) = (held.file, held.access_count);
-            *held = SendRecord {
-                file,
-                access_count: count,
-                ..send.clone()
-            };
+        let seen = held.revised_at;
+        let mut wrote = false;
+        if let Some(next) = revision
+            && held.revised_at == seen
+        {
+            *held = next;
+            wrote = true;
         }
-        if more_views {
+        if more_views && send.access_count > held.access_count {
             held.access_count = send.access_count;
+            wrote = true;
         }
-        Ok(if newer || more_views {
+        Ok(if wrote {
             SendApply::Updated
         } else {
             SendApply::Unchanged
@@ -2170,23 +2591,68 @@ impl SendSync for MemoryStore {
         Ok(self.extras().send_marks.contains_key(&id))
     }
 
+    async fn forget_send(
+        &self,
+        owner: UserId,
+        id: SendId,
+    ) -> Result<Option<SendRecord>, StoreError> {
+        let mut extras = self.extras();
+        if extras.sends.get(&id).is_none_or(|s| s.owner != owner) {
+            return Ok(None);
+        }
+        let used = UsedId {
+            owner,
+            removed_at: Some(OffsetDateTime::now_utc()),
+            deleted: true,
+        };
+        extras.used_send_ids.insert(id, used);
+        Ok(extras.sends.remove(&id))
+    }
+
     async fn drop_replicated_send(&self, id: SendId) -> Result<Option<BlobId>, StoreError> {
         let mut extras = self.extras();
         if extras.send_marks.remove(&id).is_none() {
             return Ok(None);
         }
-        Ok(extras
-            .sends
-            .remove(&id)
-            .and_then(|s| s.file)
-            .map(|f| f.blob))
+        let gone = extras.sends.remove(&id);
+        if let Some(send) = &gone {
+            extras
+                .used_send_ids
+                .entry(id)
+                .and_modify(|used| {
+                    used.removed_at = Some(OffsetDateTime::now_utc());
+                })
+                .or_insert(UsedId {
+                    owner: send.owner,
+                    removed_at: Some(OffsetDateTime::now_utc()),
+                    deleted: false,
+                });
+        }
+        Ok(gone.and_then(|s| s.file).map(|f| f.blob))
     }
 }
 
 impl MemoryStore {
     /// Deletes a Send, as its owner did here.
     pub fn remove_send(&self, id: SendId) {
-        self.extras().sends.remove(&id);
+        self.take_send(id, true);
+    }
+
+    /// Takes a Send out because its date came. The id may be used again if the home still lists it.
+    pub fn purge_send(&self, id: SendId) {
+        self.take_send(id, false);
+    }
+
+    fn take_send(&self, id: SendId, deleted: bool) {
+        let mut extras = self.extras();
+        if let Some(send) = extras.sends.remove(&id) {
+            let used = UsedId {
+                owner: send.owner,
+                removed_at: Some(OffsetDateTime::now_utc()),
+                deleted,
+            };
+            extras.used_send_ids.insert(id, used);
+        }
     }
 }
 
@@ -2298,8 +2764,12 @@ mod tests {
             .put(draft(ItemId::random(), owner, None, 1, 1_000))
             .expect("put");
         let key = ChangeKey::of(&item.change);
-        s.store_signature(key, &[], b"first").await.expect("store");
-        s.store_signature(key, &[], b"second").await.expect("store");
+        s.store_signature(owner, key, &[], b"first")
+            .await
+            .expect("store");
+        s.store_signature(owner, key, &[], b"second")
+            .await
+            .expect("store");
         let page = s
             .export_since(owner, &VersionVector::new(), 10)
             .await

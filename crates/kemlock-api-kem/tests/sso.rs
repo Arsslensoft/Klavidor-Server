@@ -61,6 +61,8 @@ fn sso() -> Sso {
 }
 
 fn sso_on(app: App) -> Sso {
+    // Each sign-in now also posts Continue on the callback page.
+    app.api.limits.sign_in.set_limit(30);
     let repos = FakeSsoRepos::default();
     let mut settings = SsoSettings::new(ISSUER, "kemlock", app.crypto.now());
     settings.require_verified_domain = false;
@@ -96,7 +98,7 @@ impl Sso {
     }
 
     fn start_body(&self) -> Value {
-        json!({"challenge": self.challenge(), "state": APP_STATE})
+        json!({"challenge": self.challenge(), "state": APP_STATE, "deviceName": "Pixel"})
     }
 
     async fn start(&self, client: &Client) -> Reply {
@@ -105,15 +107,22 @@ impl Sso {
             .await
     }
 
-    /// The browser's part: the provider's login, then the server's callback. Returns the reply
-    /// to the callback.
+    /// The browser's part: the provider's login, the callback page, then Continue. Returns the
+    /// reply that redirects to the app.
     async fn browser(&self, client: &Client, provider_code: &str) -> Reply {
         let state = self
             .provider
             .last_request()
             .expect("start reached the provider")
             .state;
-        callback(client, &format!("code={provider_code}&state={state}")).await
+        let page = callback(client, &format!("code={provider_code}&state={state}")).await;
+        assert_eq!(
+            page.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&page.body)
+        );
+        continue_from(client, &page).await
     }
 
     /// `start`, the browser, and `finish`: the reply to the last.
@@ -153,6 +162,34 @@ async fn callback(client: &Client, query: &str) -> Reply {
             &format!("/kem/v1/auth/sso/callback?{query}"),
             Req {
                 no_proof: true,
+                ..Req::default()
+            },
+        )
+        .await
+}
+
+fn hold_of(page: &Reply) -> String {
+    let html = String::from_utf8_lossy(&page.body);
+    html.split("name=\"hold\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the page carries a hold")
+        .to_owned()
+}
+
+async fn continue_from(client: &Client, page: &Reply) -> Reply {
+    let hold = hold_of(page);
+    client
+        .send(
+            "POST",
+            "/kem/v1/auth/sso/callback",
+            Req {
+                no_proof: true,
+                raw_body: Some(format!("hold={hold}").into_bytes()),
+                headers: vec![(
+                    "content-type",
+                    "application/x-www-form-urlencoded".to_owned(),
+                )],
                 ..Req::default()
             },
         )
@@ -250,11 +287,26 @@ async fn start_refuses_bad_input_and_an_unconfigured_server() {
 // callback
 
 #[tokio::test]
-async fn the_callback_redirects_to_the_app_with_a_code_and_keeps_it_out_of_caches() {
+async fn the_callback_names_the_device_and_releases_the_code_only_when_continued() {
     let sso = sso();
     let client = sso.device();
     sso.start(&client).await;
-    let reply = sso.browser(&client, "provider-code-1").await;
+    let state = sso.provider.last_request().expect("asked").state;
+    let page = callback(&client, &format!("code=provider-code-1&state={state}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.content_type().starts_with("text/html"),
+        "{}",
+        page.content_type()
+    );
+    let html = String::from_utf8_lossy(&page.body);
+    assert!(html.contains("Pixel"), "{html}");
+    assert!(html.contains("Continue"), "{html}");
+    assert!(!html.contains("kemlock://sso?code="), "{html}");
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
+
+    let reply = continue_from(&client, &page).await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     let location = reply.header("location").expect("a Location header");
     assert!(location.starts_with("kemlock://sso?code="), "{location}");
@@ -310,6 +362,7 @@ async fn a_full_sign_in_makes_an_account_and_issues_tokens_the_api_accepts() {
     let json = reply.json();
     assert_eq!(json["newAccount"], true);
     assert_eq!(json["mfaViaSso"], false);
+    assert_eq!(json["provenFresh"], true);
     assert_eq!(json["tokens"]["tokenType"], "DPoP");
     let session = session_of(&reply);
 
@@ -629,6 +682,7 @@ fn the_sso_openapi_document_names_every_route() {
         ("/kem/v1/auth/sso/start", "post"),
         ("/kem/v1/auth/sso/open", "get"),
         ("/kem/v1/auth/sso/callback", "get"),
+        ("/kem/v1/auth/sso/callback", "post"),
         ("/kem/v1/auth/sso/finish", "post"),
         ("/kem/v1/auth/sso/backchannel-logout", "post"),
         ("/kem/v1/account/sign-in-links", "get"),
@@ -814,6 +868,49 @@ async fn an_old_session_with_nothing_to_prove_with_changes_no_sign_in_link() {
             refused.json()
         );
         assert_eq!(refused.problem(), "sign-in-again", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_provider_time_that_is_old_or_missing_is_not_a_fresh_proof() {
+    for auth_time in [Some(-3600), None] {
+        let sso = sso();
+        let client = sso.device();
+        let mut said = claims("sub-1", "ada@example.org");
+        said.auth_time = auth_time.map(|ago| sso.app.crypto.now().unix_timestamp() + ago);
+        sso.provider.say(said);
+        let session = session_of(&sso.sign_in(&client, "provider-code-1").await);
+        let user = UserId(uuid::Uuid::parse_str(&session.user_id).expect("a UUID"));
+        let now = sso.app.crypto.now();
+        SsoIdentityRepo::insert_identity(
+            &sso.repos,
+            &SsoIdentity {
+                issuer: ISSUER.to_owned(),
+                subject: "sub-other".to_owned(),
+                user,
+                email: "ada@example.org".to_owned(),
+                linked_at: now,
+                last_login_at: now,
+                confirmed: true,
+            },
+        )
+        .await
+        .expect("links");
+        let other = link_id(ISSUER, "sub-other");
+        let refused = delete_as(
+            &client,
+            &session,
+            &format!("/kem/v1/account/sign-in-links/{other}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{auth_time:?}: {:?}",
+            refused.json()
+        );
+        assert_eq!(refused.problem(), "sign-in-again", "{auth_time:?}");
     }
 }
 

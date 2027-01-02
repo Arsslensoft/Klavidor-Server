@@ -93,8 +93,7 @@ impl SqlStore {
         migrate::run(&writer).await?;
         let server_id = migrate::load_or_create_server_id(&writer).await?;
         migrate::repair_future_clock(&writer, time::OffsetDateTime::now_utc()).await?;
-        tracing::info!(%server_id, "database ready");
-        Ok(SqlStore {
+        let store = SqlStore {
             inner: Arc::new(Inner {
                 writer,
                 reader,
@@ -107,7 +106,10 @@ impl SqlStore {
                 owner_gate: tokio::sync::Mutex::new(()),
                 key_writes: KeyWrites::default(),
             }),
-        })
+        };
+        store.clear_taken_settings_ids().await?;
+        tracing::info!(%server_id, "database ready");
+        Ok(store)
     }
 
     /// Takes the named lease for `ttl`, so a background job runs on one replica at a time:

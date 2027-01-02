@@ -434,6 +434,14 @@ async fn a_space_that_allows_one_space_per_member_bars_its_members_from_others()
         p.guard().check(bob, second, SpaceRole::Member).await,
         Ok(())
     );
+    // The role asked of Ana in the second space doesn't lift what the first says of her.
+    for role in [SpaceRole::Admin, SpaceRole::Owner] {
+        assert_eq!(
+            p.guard().check(ana, second, role).await,
+            Err(PoliciesError::OtherSpaceSingle),
+            "{role:?}"
+        );
+    }
 }
 
 #[tokio::test]

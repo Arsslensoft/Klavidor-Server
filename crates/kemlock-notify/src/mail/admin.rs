@@ -56,6 +56,15 @@ impl port::Mailer for AdminMail {
         self.sender().is_some()
     }
 
+    fn as_now(&self) -> AdminMail {
+        AdminMail {
+            mailer: self
+                .mailer
+                .as_ref()
+                .map(|m| m.pinned().unwrap_or_else(|| Arc::clone(m))),
+        }
+    }
+
     async fn send(&self, notice: port::Notice) -> Result<(), port::MailError> {
         let Some(mailer) = self.sender() else {
             return Err(port::MailError::NotConfigured);
@@ -75,6 +84,7 @@ impl port::Mailer for AdminMail {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MailError;
     use super::super::fake::Recorder;
     use super::*;
     use kemlock_app::admin::Mailer as _;
@@ -103,6 +113,45 @@ mod tests {
         assert_eq!(sent[0].text, "Line one\nline two\n\nSecond <paragraph>");
         assert!(sent[0].html.contains("Line one<br>line two"));
         assert!(sent[0].html.contains("Second &lt;paragraph&gt;"));
+    }
+
+    /// A sender that switches, as the server's does when SMTP settings are saved.
+    #[derive(Clone)]
+    struct Switching(Arc<std::sync::Mutex<Arc<dyn Mailer>>>);
+
+    impl Mailer for Switching {
+        fn send(&self, mail: Mail) -> kemlock_app::notices::BoxFuture<'_, Result<(), MailError>> {
+            let current = self.pinned();
+            Box::pin(async move {
+                match current {
+                    Some(mailer) => mailer.send(mail).await,
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn pinned(&self) -> Option<Arc<dyn Mailer>> {
+            Some(Arc::clone(&self.0.lock().expect("lock")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_console_mailer_outlives_a_change_of_mail_server() {
+        let old = Recorder::default();
+        let new = Recorder::default();
+        let first: Arc<dyn Mailer> = Arc::new(old.clone());
+        let switch = Switching(Arc::new(std::sync::Mutex::new(first)));
+        let mail = AdminMail::new(Some(Arc::new(switch.clone())));
+        let before = mail.as_now();
+
+        *switch.0.lock().expect("lock") = Arc::new(new.clone());
+
+        before
+            .send(notice("about the change"))
+            .await
+            .expect("sends");
+        assert_eq!(old.sent.lock().expect("lock").len(), 1);
+        assert!(new.sent.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]

@@ -336,7 +336,7 @@ async fn discovery(State(shared): State<Arc<Shared>>) -> Json<Value> {
         "grant_types_supported": ["authorization_code"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
-        "claims_supported": ["sub", "iss", "email", "email_verified", "name", "amr", "groups", "sid"],
+        "claims_supported": ["sub", "iss", "auth_time", "email", "email_verified", "name", "amr", "groups", "sid"],
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,
     }))
@@ -497,6 +497,7 @@ fn id_token(shared: &Shared, issued: &Issued) -> String {
         "aud": [audience],
         "exp": now + inner.id_token_lifetime,
         "iat": now,
+        "auth_time": now,
     });
     if let Some(nonce) = &issued.nonce {
         claims["nonce"] = json!(nonce);

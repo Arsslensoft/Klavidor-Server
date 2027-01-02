@@ -47,7 +47,10 @@ pub(crate) async fn may_use_device_key(
 ) -> Result<bool, Problem> {
     let store = |e: StoreError| Problem::from(AppError::from(e));
     if view.is_replica_account(user).await.map_err(store)? {
-        return Ok(true);
+        return view
+            .device_listed_by_every_home(user, device, jkt)
+            .await
+            .map_err(store);
     }
     Ok(view.became_home(user).await.map_err(store)?
         && view
@@ -139,6 +142,11 @@ impl<S: Store, P: Crypto, K: TokenSigner + Clone + 'static> Api<S, P, K> {
         api.log_attempt(api.attempt("device-key", None, &verified, proof.ip, token_ids))
             .await;
         let tokens = verified?;
+        if let Some(view) = view
+            && !may_use_device_key(&view, tokens.user, tokens.device, &proof.jkt).await?
+        {
+            return Err(AppError::Unauthorized.into());
+        }
         Ok(Json(token_response(&tokens, now)))
     }
 }

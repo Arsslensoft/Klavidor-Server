@@ -5,20 +5,21 @@ mod fakes;
 mod sso_fakes;
 
 use fakes::*;
+use kemlock_app::notices::{BoxFuture, Notice, Notices, Outbox};
 use kemlock_app::ports::{
     Clock, SecretSeal, StoreError, TwoFactor, TwoFactorMethod, TwoFactorRepo, UserRepo,
 };
 use kemlock_app::sso::{
-    CallbackInput, FinishInput, GroupRule, LogoutOutcome, SpaceRole, SsoCallback, SsoConfig,
-    SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
+    CallbackInput, CallbackOutcome, FinishInput, GroupRule, LogoutOutcome, SpaceRole, SsoCallback,
+    SsoConfig, SsoError, SsoFinish, SsoIdentity, SsoIdentityRepo, SsoLogout, SsoOpen, SsoSettings,
     SsoSignedIn, SsoStart, StartInput,
 };
-use kemlock_app::two_step::{StepFilter, TwoStepSettings};
+use kemlock_app::two_step::{RecoveryCodes, RecoverySignIn, StepFilter, TwoStepSettings};
 use kemlock_app::{AppError, DeviceInfo, SecondStepInput, SignedIn, b64url};
 use kemlock_domain::{DeviceKind, Email, Role, SpaceId, User, UserId};
 use sso_fakes::*;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use time::Duration;
 use uuid::Uuid;
 
@@ -151,6 +152,8 @@ impl Sso {
             redirect: "kemlock://sso".to_owned(),
             jkt: JKT.to_owned(),
             device_kind: DeviceKind::Other,
+            fresh_login: false,
+            device_name: None,
         }
     }
 
@@ -175,7 +178,7 @@ impl Sso {
             .last_request()
             .expect("the provider was asked")
             .state;
-        let redirect = self
+        let held = self
             .callback()
             .execute(CallbackInput {
                 state,
@@ -183,12 +186,23 @@ impl Sso {
                 error: None,
             })
             .expect("the callback works");
-        code_of(&redirect)
+        code_of(&self.release(held))
     }
 
     async fn sign_in(&self, provider_code: &str) -> Result<SsoSignedIn, SsoError> {
         let code = self.one_time_code(provider_code).await;
         self.finish().execute(self.finish_input(code)).await
+    }
+
+    /// The app's redirect after a successful callback: the hold is continued, as the page does.
+    fn release(&self, outcome: CallbackOutcome) -> String {
+        match outcome {
+            CallbackOutcome::Redirect(url) => url,
+            CallbackOutcome::Hold { hold, .. } => self
+                .callback()
+                .continue_hold(&hold)
+                .expect("the hold is continued"),
+        }
     }
 }
 
@@ -332,14 +346,143 @@ async fn start_refuses_a_bad_challenge_state_or_redirect() {
     );
 }
 
+/// A sign-in that asks for a new login, where the provider says the person signed in at
+/// `auth_time`.
+async fn fresh_sign_in(sso: &Sso, auth_time: Option<i64>) -> Result<SsoSignedIn, SsoError> {
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = auth_time;
+    sso.provider.say(said);
+    sso.start()
+        .execute(StartInput {
+            fresh_login: true,
+            ..sso.start_input()
+        })
+        .await
+        .expect("start works");
+    let asked = sso.provider.last_request().expect("the provider was asked");
+    let held = sso
+        .callback()
+        .execute(CallbackInput {
+            state: asked.state,
+            code: Some("provider-code-fresh".to_owned()),
+            error: None,
+        })
+        .expect("the callback works");
+    let redirect = sso.release(held);
+    sso.finish()
+        .execute(sso.finish_input(code_of(&redirect)))
+        .await
+}
+
 #[tokio::test]
-async fn the_callback_redirects_to_the_app_with_a_code_and_the_apps_state() {
+async fn a_sign_in_to_be_made_anew_needs_a_login_of_now() {
+    let sso = Sso::new();
+    let now = sso.world.env.now().unix_timestamp();
+    // A session the provider kept from an hour ago, and a provider that says nothing: each is
+    // told apart, as the second is for the admin to set right.
+    for (said, refusal) in [
+        (Some(now - 3600), SsoError::NotFresh),
+        (None, SsoError::NoSignInTime),
+    ] {
+        let refused = fresh_sign_in(&Sso::new(), said).await;
+        assert_eq!(refused.map(|_| ()), Err(refusal), "{said:?}");
+    }
+    assert!(
+        fresh_sign_in(&sso, Some(now))
+            .await
+            .expect("it is of now")
+            .proven_fresh
+    );
+
+    // The admin may take a provider that says nothing, never one that was asked for a new login
+    // and says an old one.
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert!(
+        fresh_sign_in(&allowing, None)
+            .await
+            .expect("the setting takes it")
+            .proven_fresh
+    );
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    assert_eq!(
+        fresh_sign_in(&allowing, Some(now - 3600)).await.map(|_| ()),
+        Err(SsoError::NotFresh)
+    );
+}
+
+/// Google is asked with the account chooser, not a new login. An old time is still no proof of
+/// this request; a missing one is taken only when the admin allows it.
+#[tokio::test]
+async fn google_is_held_to_the_same_proof_as_any_other_provider() {
+    const GOOGLE: &str = "https://accounts.google.com";
+
+    let sso = Sso::new();
+    sso.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = Some(allowing.world.env.now().unix_timestamp() - 3600);
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(
+        !signed_in.proven_fresh,
+        "an old time is refused even with the setting"
+    );
+
+    let mut allowing = Sso::new();
+    allowing.config = allowing.config.with_unproven_unlock(true);
+    allowing.configure(|s| s.issuer = GOOGLE.to_owned());
+    let mut said = claims("sub-1", "ada@example.org");
+    said.issuer = GOOGLE.to_owned();
+    said.auth_time = None;
+    allowing.provider.say(said);
+    let signed_in = allowing.sign_in("provider-code-1").await.expect("signs in");
+    assert!(signed_in.proven_fresh);
+}
+
+#[tokio::test]
+async fn an_ordinary_sign_in_takes_a_session_the_provider_kept() {
+    let sso = Sso::new();
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(sso.world.env.now().unix_timestamp() - 3600);
+    sso.provider.say(said);
+    // It signs in, and says it is no proof for opening a locked vault.
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(!signed_in.proven_fresh);
+
+    let sso = Sso::new();
+    let signed_in = sso.sign_in("provider-code-1").await.expect("signs in");
+    assert!(
+        signed_in.proven_fresh,
+        "a login of now needs no second trip"
+    );
+}
+
+#[tokio::test]
+async fn the_callback_holds_the_code_until_the_person_continues() {
     let sso = Sso::new();
     let code = sso.one_time_code("provider-code-1").await;
     assert!(!code.is_empty());
-    sso.start().execute(sso.start_input()).await.expect("start");
+    sso.start()
+        .execute(StartInput {
+            device_name: Some("Pixel".to_owned()),
+            ..sso.start_input()
+        })
+        .await
+        .expect("start");
     let state = sso.provider.last_request().expect("asked").state;
-    let redirect = sso
+    let held = sso
         .callback()
         .execute(CallbackInput {
             state,
@@ -347,6 +490,12 @@ async fn the_callback_redirects_to_the_app_with_a_code_and_the_apps_state() {
             error: None,
         })
         .expect("callback");
+    let CallbackOutcome::Hold { device, hold } = held else {
+        panic!("a success waits for the person: {held:?}");
+    };
+    assert_eq!(device, "Pixel");
+    assert!(!hold.contains("provider-code-2"));
+    let redirect = sso.callback().continue_hold(&hold).expect("continued");
     assert!(redirect.starts_with("kemlock://sso?code="), "{redirect}");
     assert!(
         redirect.ends_with(&format!("&state={APP_STATE}")),
@@ -373,7 +522,9 @@ async fn the_callback_passes_a_provider_error_on_without_a_code() {
         .expect("callback");
     assert_eq!(
         denied,
-        format!("kemlock://sso?error=access_denied&state={APP_STATE}")
+        CallbackOutcome::Redirect(format!(
+            "kemlock://sso?error=access_denied&state={APP_STATE}"
+        ))
     );
 
     // An error code the server doesn't know is not echoed.
@@ -387,7 +538,9 @@ async fn the_callback_passes_a_provider_error_on_without_a_code() {
         .expect("callback");
     assert_eq!(
         odd,
-        format!("kemlock://sso?error=server_error&state={APP_STATE}")
+        CallbackOutcome::Redirect(format!(
+            "kemlock://sso?error=server_error&state={APP_STATE}"
+        ))
     );
 }
 
@@ -486,11 +639,12 @@ impl Sso {
 
     /// The server's redirect for a sign-in that began with `start`.
     fn redirect_after(&self, state: String) -> Result<String, SsoError> {
-        self.callback().execute(CallbackInput {
+        let held = self.callback().execute(CallbackInput {
             state,
             code: Some("provider-code-1".to_owned()),
             error: None,
-        })
+        })?;
+        Ok(self.release(held))
     }
 }
 
@@ -1055,6 +1209,54 @@ async fn linking_by_email_can_be_turned_off() {
         Err(SsoError::LinkingNotAllowed)
     );
     assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_of_another_server_is_not_linked_by_email() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.world.store.home_elsewhere(existing);
+    assert_eq!(
+        sso.sign_in("provider-code-1").await,
+        Err(SsoError::LinkingNotAllowed)
+    );
+    assert!(sso.repos.identities().is_empty());
+}
+
+#[tokio::test]
+async fn an_sso_session_is_as_old_as_the_sign_in_at_the_provider() {
+    let sso = Sso::new();
+    make_user(&sso.world, "ada@example.org").await;
+    let hours_ago = sso.world.env.now() - time::Duration::hours(3);
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = Some(hours_ago.unix_timestamp());
+    sso.provider.say(said);
+    sso.sign_in("provider-code-1").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started.unix_timestamp(), hours_ago.unix_timestamp());
+
+    // A provider that doesn't say when: the sign-in works, and is never a fresh one.
+    let mut said = claims("sub-1", "ada@example.org");
+    said.auth_time = None;
+    sso.provider.say(said);
+    sso.sign_in("provider-code-2").await.expect("signs in");
+    let started = sso.repos.sessions().pop().expect("a session").started_at;
+    assert_eq!(started, time::OffsetDateTime::UNIX_EPOCH);
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_for_a_link_removed_meanwhile_leaves_no_device_key() {
+    let sso = Sso::new();
+    let existing = make_user(&sso.world, "ada@example.org").await;
+    sso.repos.remove_links_meanwhile();
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let refused = sso.sign_in("provider-code-1").await;
+    assert!(
+        matches!(refused, Err(SsoError::LinkRemoved { user, .. }) if user == existing),
+        "{refused:?}"
+    );
+    let devices = sso.world.store.devices_of(existing);
+    assert!(devices.iter().all(|d| d.dpop_jkt.is_none()), "{devices:?}");
 }
 
 #[tokio::test]
@@ -1958,4 +2160,104 @@ async fn admin_account_without_2fa_is_never_auto_linked_by_email() {
         .await
         .expect_err("admin must not be auto-linked by email");
     assert_eq!(err, SsoError::LinkingNotAllowed);
+}
+
+#[derive(Clone, Default)]
+struct Mailbox(Arc<Mutex<Vec<Notice>>>);
+
+impl Outbox for Mailbox {
+    fn deliver(&self, notice: Notice) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.lock().expect("the mailbox lock").push(notice);
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_code_after_a_removed_link_is_not_spent_in_silence() {
+    let sso = Sso::new();
+    let world = &sso.world;
+    let existing = make_user(world, "ada@example.org").await;
+    enable_totp(world, existing).await;
+    let codes = || RecoveryCodes {
+        recovery: world.store.clone(),
+        two_factor: world.store.clone(),
+        seal: world.seal.clone(),
+        env: world.env.clone(),
+    };
+    codes().ensure(existing).await.expect("made");
+    let code = codes().show(existing).await.expect("read").expect("a code");
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let signed_in = sso.sign_in("provider-code-1").await.expect("links");
+    let SignedIn::SecondStep(step) = &signed_in.outcome else {
+        panic!("the second step is owed");
+    };
+    let mailbox = Mailbox::default();
+    let recovery = RecoverySignIn {
+        users: world.store.clone(),
+        recovery: codes(),
+        sessions: world.sessions(),
+        notices: Notices::with_outbox(Arc::new(mailbox.clone())),
+    };
+    let told = || {
+        world
+            .store
+            .events()
+            .iter()
+            .any(|e| e.action == "auth.two_step_recovered")
+    };
+
+    // Removed before the code is looked at: nothing is spent.
+    world.store.remove_link(existing, ISSUER, "sub-1");
+    assert!(recovery.recover(&step.challenge, &code, JKT).await.is_err());
+    assert_eq!(world.store.two_factor_of(existing).len(), 1);
+    assert!(codes().show(existing).await.expect("read").is_some());
+    assert!(!told());
+}
+
+#[tokio::test]
+async fn a_link_removed_as_the_code_is_spent_still_tells_the_owner() {
+    let sso = Sso::new();
+    let world = &sso.world;
+    let existing = make_user(world, "ada@example.org").await;
+    enable_totp(world, existing).await;
+    let codes = || RecoveryCodes {
+        recovery: world.store.clone(),
+        two_factor: world.store.clone(),
+        seal: world.seal.clone(),
+        env: world.env.clone(),
+    };
+    codes().ensure(existing).await.expect("made");
+    let code = codes().show(existing).await.expect("read").expect("a code");
+    sso.provider.say(claims("sub-1", "ada@example.org"));
+    let signed_in = sso.sign_in("provider-code-1").await.expect("links");
+    let SignedIn::SecondStep(step) = &signed_in.outcome else {
+        panic!("the second step is owed");
+    };
+    let mailbox = Mailbox::default();
+    let recovery = RecoverySignIn {
+        users: world.store.clone(),
+        recovery: codes(),
+        sessions: world.sessions(),
+        notices: Notices::with_outbox(Arc::new(mailbox.clone())),
+    };
+
+    world.store.remove_link_at_spend(existing, ISSUER, "sub-1");
+    assert!(
+        recovery.recover(&step.challenge, &code, JKT).await.is_err(),
+        "the removed link signs nobody in"
+    );
+    assert!(world.store.two_factor_of(existing).is_empty());
+    assert!(
+        world
+            .store
+            .events()
+            .iter()
+            .any(|e| e.action == "auth.two_step_recovered" && e.actor == Some(existing))
+    );
+    let sent = mailbox.0.lock().expect("the mailbox lock").clone();
+    assert!(
+        matches!(&sent[..], [Notice::TwoStepRecovered(_)]),
+        "{sent:?}"
+    );
 }

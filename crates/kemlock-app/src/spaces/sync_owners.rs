@@ -15,6 +15,7 @@
 //! `SyncDelta::execute` asks [`owners_of`] for that list and passes it to `latest_each`,
 //! `changes_since_each` and `purged_each`.
 
+use super::chain::is_unreplayable;
 use super::error::SpacesError;
 use super::ports::SpaceRepo;
 use kemlock_domain::spaces::MemberState;
@@ -43,9 +44,22 @@ pub async fn owners_of<R: SpaceRepo>(spaces: &R, user: UserId) -> Result<Vec<Own
         // On a chained space only the chain says who is confirmed: a row that an outside change
         // left confirmed, with no `confirm` record behind it, would hand a key-less account every
         // envelope of the space.
-        if let Some(by_chain) = spaces.chain_confirmed_members(membership.space).await?
-            && !by_chain.contains(&user)
-        {
+        match spaces.chain_confirmed_members(membership.space).await {
+            Ok(Some(by_chain)) if !by_chain.contains(&user) => continue,
+            Ok(_) => {}
+            // A chain that can't be replayed names nobody as confirmed. Only its space is left
+            // out: the account's other items still sync.
+            Err(e) if is_unreplayable(&e) => {
+                tracing::error!(
+                    space = %membership.space.0,
+                    error = %e,
+                    "a space's chain can't be replayed, so the space is left out of sync"
+                );
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if !spaces.copy_acts_in(membership.space, user).await? {
             continue;
         }
         confirmed.insert(membership.space);

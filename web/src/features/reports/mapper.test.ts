@@ -198,6 +198,10 @@ describe('a login whose password a space rule hides', () => {
 });
 
 describe('passkeysOf', () => {
+  it('leaves out a relying party id too long to be a host name', () => {
+    expect(passkeysOf([vaultItem('passkey', { name: 'x', rpId: `${'a.'.repeat(200_000)}com` })])).toEqual([]);
+  });
+
   it('leaves out a passkey with no rpId', () => {
     expect(passkeysOf([vaultItem('passkey', { name: 'x' })])).toEqual([]);
   });

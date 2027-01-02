@@ -41,6 +41,22 @@ async fn config_describes_the_server_and_setup() {
 }
 
 #[tokio::test]
+async fn config_is_held_to_a_rate_per_address() {
+    let app = App::new(false);
+    app.api.limits.config.set_limit(2);
+    let client = app.client();
+    for n in 1..=3 {
+        let reply = client.get("/kem/v1/config").await;
+        if n <= 2 {
+            assert_eq!(reply.status, StatusCode::OK, "{n}: {:?}", reply.json());
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{n}");
+            assert_eq!(reply.problem(), "rate-limited");
+        }
+    }
+}
+
+#[tokio::test]
 async fn config_offers_the_licence_and_the_source_without_signing_in() {
     // AGPL-3.0 section 13: every user of the server is offered the source of the version running.
     let app = App::new(false);
@@ -736,9 +752,20 @@ async fn wrong_passwords_from_many_addresses_only_slow_the_account_and_the_right
         "held back about a second: {:?}",
         started.elapsed()
     );
-    // And a right password clears the slowdown.
+    // A right password leaves the slowdown as it was: a stranger watching it end would learn that
+    // the address has an account and that its password was just typed.
     let started = std::time::Instant::now();
-    let again = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(51)).await;
+    let wrong_again = sign_in_from(&client, "sam@example.org", &wrong, peer(51)).await;
+    assert_eq!(wrong_again.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "still held back: {:?}",
+        started.elapsed()
+    );
+    // It runs out by time.
+    app.clock.advance(Duration::seconds(5));
+    let started = std::time::Instant::now();
+    let again = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(52)).await;
     assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
 }
@@ -807,6 +834,108 @@ async fn one_password_finish_at_a_time_per_account_a_second_apart_and_none_refus
         both.elapsed() >= gap,
         "a gap between the two: {:?}",
         both.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_right_password_does_not_queue_behind_wrong_ones() {
+    let app = App::new(true);
+    let client = app.client();
+    register(&client, "sam@example.org", None).await;
+    // A gap no request could sit out unnoticed, once a wrong password has taken a turn.
+    app.api
+        .limits
+        .finish_gate
+        .set_interval(std::time::Duration::from_secs(30));
+    let wrong = sign_in_from(&client, "sam@example.org", &[9u8; 32], peer(1)).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.json());
+    // Strangers' wrong passwords are in that account's line; the right one isn't held there.
+    let started = std::time::Instant::now();
+    let ok = sign_in_from(&client, "sam@example.org", &PASSWORD, peer(2)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.json());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "its own line: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn one_account_fills_only_its_share_of_the_spent_login_states() {
+    let app = App::new(true);
+    let (one, other) = (
+        kemlock_domain::UserId::random(),
+        kemlock_domain::UserId::random(),
+    );
+    let mut held = 0u32;
+    while app
+        .api
+        .spend_state(one, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    assert_eq!(
+        app.api.spend_state(other, b"another's", app.now()),
+        Ok(true),
+        "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
+async fn one_account_fills_only_its_share_of_the_spent_challenges() {
+    let app = App::new(true);
+    let (one, other) = (
+        kemlock_domain::UserId::random(),
+        kemlock_domain::UserId::random(),
+    );
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(one, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    assert!(
+        held > 120,
+        "the share is above what the challenge limiter allows in an hour"
+    );
+    assert_eq!(
+        app.api.consume_challenge(other, b"another's", app.now()),
+        Ok(true),
+        "the others are not held up by it"
+    );
+}
+
+#[tokio::test]
+async fn a_full_challenge_share_refuses_before_the_code_is_checked() {
+    let app = App::new(true);
+    let client = app.client();
+    let secret = two_step_account(&app, &client, "sam@example.org").await;
+    let user = app
+        .store
+        .user_by_email("sam@example.org")
+        .expect("the account")
+        .id;
+    let mut held = 0u32;
+    while app
+        .api
+        .consume_challenge(user, &held.to_be_bytes(), app.now())
+        .is_ok()
+    {
+        held += 1;
+        assert!(held < 1_000, "an account has a share of the set");
+    }
+    let challenge = challenge_from(&client, "sam@example.org", peer(1)).await;
+    let refused = second_step_from(&client, &challenge, &totp_now(&app, &secret), peer(1)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        refused.json()
     );
 }
 
@@ -3512,22 +3641,30 @@ async fn unfinished_sign_ins_are_counted_over_all_addresses_and_told_once() {
         .limits
         .finish_gate
         .set_interval(std::time::Duration::from_secs(1));
-    let start_from = |from: std::net::SocketAddr| {
-        client.send(
-            "POST",
-            "/kem/v1/auth/opaque/start",
-            Req {
-                body: Some(json!({"email": "sam@example.org", "request": b64(&request)})),
-                peer: Some(from),
-                ..Req::default()
-            },
-        )
-    };
-    // Each from a network of its own, where the owner never signed in.
+    // The crowd's requests are signed by a key no device of the account has.
+    let stranger = app.client();
+    async fn start_from(client: &Client, request: &[u8], from: std::net::SocketAddr) -> Reply {
+        client
+            .send(
+                "POST",
+                "/kem/v1/auth/opaque/start",
+                Req {
+                    body: Some(json!({"email": "sam@example.org", "request": b64(request)})),
+                    peer: Some(from),
+                    ..Req::default()
+                },
+            )
+            .await
+    }
+    // Each from a network of its own.
     let started = std::time::Instant::now();
-    let crowd = futures_util::future::join_all(
-        (100..124u8).map(|n| start_from(std::net::SocketAddr::from(([10, n, 0, 1], 40_000)))),
-    )
+    let crowd = futures_util::future::join_all((100..124u8).map(|n| {
+        start_from(
+            &stranger,
+            &request,
+            std::net::SocketAddr::from(([10, n, 0, 1], 40_000)),
+        )
+    }))
     .await;
     for reply in &crowd {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
@@ -3537,9 +3674,21 @@ async fn unfinished_sign_ins_are_counted_over_all_addresses_and_told_once() {
         "held back: {:?}",
         started.elapsed()
     );
-    // The network the owner just signed in from is answered at once, whatever others start.
+    // The network the owner just signed in from says nothing: a stranger on it waits like any
+    // other, or the quick answer would say that the address has an account.
     let started = std::time::Instant::now();
-    let known = start_from(peer(91)).await;
+    let neighbour = start_from(&stranger, &request, peer(91)).await;
+    assert_eq!(neighbour.status, StatusCode::OK, "{:?}", neighbour.json());
+    assert!(
+        started.elapsed() >= wait,
+        "held back: {:?}",
+        started.elapsed()
+    );
+    // The device the owner signed in with is answered at once, from wherever, whatever others
+    // start.
+    let started = std::time::Instant::now();
+    let elsewhere = std::net::SocketAddr::from(([10, 200, 0, 1], 40_000));
+    let known = start_from(&client, &request, elsewhere).await;
     assert_eq!(known.status, StatusCode::OK, "{:?}", known.json());
     assert!(
         started.elapsed() < wait,

@@ -314,6 +314,25 @@ pub trait SpaceRepo: Send + Sync {
         async { Ok(None) }
     }
 
+    /// The confirmed Owners and Admins of `space` as its chain says, `None` for a space with no
+    /// chain: as [`chain_confirmed_members`](SpaceRepo::chain_confirmed_members), for what only
+    /// they may do.
+    fn chain_confirmed_managers(
+        &self,
+        _space: SpaceId,
+    ) -> impl Future<Output = Result<Option<BTreeSet<UserId>>, StoreError>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Whether a signed-in account may act in `space`. A store that keeps no copies says yes.
+    fn copy_acts_in(
+        &self,
+        _space: SpaceId,
+        _user: UserId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async { Ok(true) }
+    }
+
     /// What happens to a change from outside Klavidor clients on a chained space: the setting
     /// `space_chain_external_changes`, `refuse` unless it says otherwise.
     fn external_change_mode(

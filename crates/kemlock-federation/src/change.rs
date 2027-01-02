@@ -55,6 +55,9 @@ pub struct ChangeRecord {
     /// that the writer may edit the one it names. Only a record of a space has one; a signed `kem1`
     /// record of a space must.
     pub collection: Option<CollectionId>,
+    /// The content hashes of the versions this write replaces, which a second writer statement
+    /// covers. Empty when the writer signed the first statement.
+    pub replaced: Vec<[u8; 32]>,
 }
 
 /// Milliseconds since the epoch; times before 1970 count as 0.
@@ -97,6 +100,7 @@ impl ChangeRecord {
             lineage,
             write: item.signature.clone(),
             collection: None,
+            replaced: Vec::new(),
         }
     }
 
@@ -155,6 +159,13 @@ impl ChangeRecord {
         if let Some(collection) = &self.collection {
             entries.push((16, Value::bytes(collection.0.as_bytes())));
         }
+        if !self.replaced.is_empty() {
+            let mut packed = Vec::with_capacity(self.replaced.len() * 32);
+            for hash in &self.replaced {
+                packed.extend_from_slice(hash);
+            }
+            entries.push((17, Value::Bytes(packed)));
+        }
         Value::map(entries).encode()
     }
 
@@ -164,7 +175,7 @@ impl ChangeRecord {
     pub fn from_body(body: &[u8]) -> Result<ChangeRecord> {
         let value = Value::decode(body)?;
         let f = value.as_fields()?;
-        f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?;
+        f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])?;
         if f.uint(0)? != VERSION {
             return Err(FedError::Malformed("unknown record version"));
         }
@@ -225,6 +236,18 @@ impl ChangeRecord {
             lineage: unpack_keys(f.bytes(14)?)?,
             write,
             collection,
+            replaced: {
+                match f.get(17) {
+                    None => Vec::new(),
+                    Some(_) => {
+                        let bytes = f.bytes(17)?;
+                        if bytes.is_empty() || bytes.len() % 32 != 0 || bytes.len() > 64 * 32 {
+                            return Err(FedError::Malformed("the replaced versions are not valid"));
+                        }
+                        bytes.as_chunks::<32>().0.to_vec()
+                    }
+                }
+            },
         };
         if record.change.seq == 0 || record.revision.0 == 0 {
             return Err(FedError::Malformed("sequence and revision start at 1"));
@@ -344,6 +367,7 @@ mod tests {
             }],
             write: None,
             collection: None,
+            replaced: Vec::new(),
         }
     }
 

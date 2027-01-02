@@ -7,7 +7,6 @@ import {
   useNavigate,
   useRouter,
   useRouterState,
-  useSearch,
 } from '@tanstack/react-router';
 import { useState } from 'react';
 import { useKindCounts } from '@/features/vault/hooks';
@@ -24,10 +23,11 @@ import { FirstKeysNotice, KeysInQuestion, useKeysStanding } from './KeysStanding
 import { NewItemMenu } from './NewItemMenu';
 import { lockVault, signOut } from './actions';
 import { session } from './services';
-import { initials, isKindActive, withQuery } from './shellNav';
+import { forNewSearch, initials, isKindActive } from './shellNav';
 import { useSessionState } from './session';
 import { PendingScreen } from './states';
 import { useAccountName } from './useAccountName';
+import { queryState, useVaultQuery } from './vaultQuery';
 
 /** The icon, label and optional count inside a nav link. */
 function Item({ icon, count, children }: { icon: IconName; count?: number | undefined; children: string }) {
@@ -114,7 +114,7 @@ function OpenVaultShell() {
   const router = useRouter();
   const state = useSessionState(session);
   useAccountName(state);
-  const search = useSearch({ strict: false }) as { q?: string };
+  const { q: typed } = useVaultQuery();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { total, byKind, trashed, isKnown } = useKindCounts();
   // No number until the vault was read: a 0 would say that it is empty.
@@ -141,15 +141,15 @@ function OpenVaultShell() {
             id="vault-search"
             type="search"
             placeholder={t('shell.searchPlaceholder')}
-            value={search.q ?? ''}
+            value={typed}
             onChange={(event) => {
-              const q = event.target.value;
+              const state = queryState(event.target.value);
               // On the list, typing refines it in place: the filters stay and one history entry is
               // reused. From any other page the first letter leaves it, as a step Back can undo.
               if (pathname === '/vault') {
-                void navigate({ to: '/vault', search: (previous) => withQuery(previous, q), replace: true });
+                void navigate({ to: '/vault', search: (previous) => forNewSearch(previous), state, replace: true });
               } else {
-                void navigate({ to: '/vault', search: q === '' ? {} : { q } });
+                void navigate({ to: '/vault', search: {}, state });
               }
             }}
           />

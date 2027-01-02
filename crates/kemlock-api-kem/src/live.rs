@@ -100,8 +100,9 @@ pub(crate) async fn page_credentials(mut request: Request, next: Next) -> Respon
     next.run(request).await
 }
 
-/// The owner a nudge names when every socket should sync (a replica lost its link to the others
-/// and can't know what it missed). It is the nil account, which no one has.
+/// What the broadcast of [`LiveHub::subscribe`] says when every socket should sync (a replica lost
+/// its link to the others and can't know what it missed). Only that broadcast reads it: a nudge
+/// for this owner reaches this owner's sockets and no others.
 const EVERYONE: Owner = Owner::User(UserId(Uuid::nil()));
 
 /// The most sockets one account may hold open at once on a replica.
@@ -459,10 +460,6 @@ impl LiveHub {
 
     /// Nudges every socket of `owner` on this replica in O(1) time.
     pub fn nudge(&self, owner: Owner) {
-        if owner == EVERYONE {
-            self.nudge_all();
-            return;
-        }
         if self.shards.legacy.receiver_count() > 0 {
             let _ = self.shards.legacy.send(owner);
         }
@@ -1075,6 +1072,18 @@ mod tests {
         let mut rx = hub.subscribe();
         hub.nudge_all();
         assert_eq!(rx.recv().await.expect("a nudge"), EVERYONE);
+    }
+
+    #[tokio::test]
+    async fn a_nudge_for_one_owner_is_never_one_for_everyone() {
+        let hub = LiveHub::new();
+        let mut other = hub.subscribe_owners(vec![Owner::User(UserId::random())]);
+        hub.nudge(Owner::User(UserId(Uuid::nil())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), other.recv())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

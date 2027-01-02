@@ -1100,8 +1100,8 @@ async fn a_registration_for_a_taken_address_is_answered_like_one_for_a_free_addr
     // neither says which is which.
     assert_eq!(free.response.len(), taken.response.len());
     assert_eq!(free.ticket.len(), taken.ticket.len());
-    // The server's half for a free address is the one for that address. For a taken one it is
-    // not the one for the account that has it: that identifier is never evaluated.
+    // The server's half is the one for the address asked for, whether or not an account has it,
+    // and the same address gives the same answer each time.
     let evaluated = |email: &str| {
         s.world
             .password
@@ -1109,10 +1109,9 @@ async fn a_registration_for_a_taken_address_is_answered_like_one_for_a_free_addr
             .expect("evaluates")
     };
     assert_eq!(free.response, evaluated(NEW_EMAIL));
-    assert_ne!(taken.response, evaluated(TAKEN_EMAIL));
-    // Nor is it the same twice: random bytes each time.
+    assert_eq!(taken.response, evaluated(TAKEN_EMAIL));
     let again = start(TAKEN_EMAIL).await.expect("answered");
-    assert_ne!(taken.response, again.response);
+    assert_eq!(taken.response, again.response);
 
     // Only the account's own address, a malformed one and an identity provider's account are said.
     assert!(invalid(start(EMAIL).await));

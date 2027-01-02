@@ -558,7 +558,7 @@ export function ImportExportScreen({ deps }: { deps: ImportFlowDeps }) {
         format,
         ...(options.password === '' ? {} : { password: options.password }),
       });
-      const made = batchToItems(batch, undefined, undefined, await readSshKeys(batch));
+      const made = batchToItems(batch, undefined, undefined, await readSshKeys(batch), file.detected.encrypted);
       setConversion({ ...made, source });
       const preview = { count: made.items.length, warnings: made.warnings, left: made.left };
       setState((s) => ({ ...s, busy: undefined, preview }));

@@ -138,16 +138,6 @@ impl PasswordAuth for TestCrypto {
         self.password
             .opaque2_registration_response_at(epoch, id, request)
     }
-    fn opaque2_registration_response_decoy_at(
-        &self,
-        epoch: u32,
-        id: &[u8],
-        decoy: &[u8],
-        request: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.password
-            .opaque2_registration_response_decoy_at(epoch, id, decoy, request)
-    }
     fn opaque2_registration_record(&self, upload: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.password.opaque2_registration_record(upload)
     }
@@ -245,6 +235,7 @@ impl App {
                 .collect(),
             ip_header: None,
             browser_extension_ids,
+            sso_allow_unproven_unlock: false,
         };
         let secrets = ApiSecrets {
             prelogin: [9u8; 32],

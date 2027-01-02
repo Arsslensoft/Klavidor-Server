@@ -356,6 +356,8 @@ export interface ChainKey {
   soleHolder?: boolean;
   /** The key was made before the chain took this account's current keys, and this account may use it. */
   beforeRekey?: boolean;
+  /** The account that signed the record which sealed this key here. */
+  sealedBy?: string;
 }
 
 /** A space's rules as its chain's `policies` record spells them (docs/crypto.md, "`policies`"). */
@@ -548,6 +550,8 @@ export interface ChainReplacement {
   names: Array<{ target: string; sealed: string }>;
   /** Replace, besides the marked keys, every key with `beforeRekey` that this account may. */
   copied?: boolean;
+  /** Replace these keys even when the chain has not marked them, because a box does not open. */
+  also?: string[];
 }
 
 /** Records ready to append, or the verifier's reason for refusing the change. */
@@ -1010,7 +1014,7 @@ export interface CryptoApi {
   /** Whether the signature is the confirmer's over exactly the statement these facts give. */
   verifyConfirmation(check: ConfirmationCheck): Promise<boolean>;
   /** Opens a root key sealed to this account for emergency access, behind a handle. */
-  openEmergencyKey(sealed: string): Promise<EmergencyKeyHandle>;
+  openEmergencyKey(sealed: string, grantorBundle: string): Promise<EmergencyKeyHandle>;
   /** Opens one of the grantor's own items with an emergency key; resolves with its JSON. */
   openEmergencyItem(handle: EmergencyKeyHandle, input: OpenItemInput): Promise<string>;
 
@@ -1489,7 +1493,7 @@ export interface Ops {
   confirmationStatement: { args: [facts: ConfirmationFacts]; result: string };
   signStatement: { args: [statement: string, context: string]; result: string };
   verifyConfirmation: { args: [check: ConfirmationCheck]; result: boolean };
-  openEmergencyKey: { args: [sealed: string]; result: EmergencyKeyHandle };
+  openEmergencyKey: { args: [sealed: string, grantorBundle: string]; result: EmergencyKeyHandle };
   openEmergencyItem: {
     args: [handle: EmergencyKeyHandle, input: OpenItemInput];
     result: string;

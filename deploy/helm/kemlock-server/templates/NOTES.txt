@@ -15,6 +15,12 @@ from the backups: a restore needs it to unseal the server's secrets.
 No volume: /data goes with the pod. Set KEMLOCK_BACKUP_DEST to an s3:// address before turning
 backups on (the default folder is in /data), and keep a copy of the server key.
 {{- end }}
+{{- if and .Values.ingress.enabled (not (.Values.networkPolicy | default dict).enabled) }}
+
+X-Forwarded-For is believed from {{ join ", " .Values.trustedProxies }}. Any pod at one of those
+addresses can name any client address. List only your ingress controller, or set
+networkPolicy.enabled so that nothing else reaches the server.
+{{- end }}
 {{- if not .Values.ingress.enabled }}
 
 No ingress was made. Reach it from your machine with:

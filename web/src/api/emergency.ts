@@ -27,6 +27,8 @@ export interface EmergencyGrantDto {
   ownerTold?: boolean | null;
   createdAt: string;
   updatedAt: string;
+  /** The address belongs to an account whose home is another server. Absent on a server that doesn't say. */
+  contactOnAnotherServer?: boolean;
 }
 
 export interface ContactKeysDto {
@@ -41,6 +43,10 @@ export interface GrantViewDto {
   grantorEmail: string | null;
   /** On the grantor's side, while the contact waits for confirmation. */
   contactKeys: ContactKeysDto | null;
+  /** On the contact's side once accepted. Absent on a server that doesn't send it. */
+  grantorKeys?: ContactKeysDto | null;
+  /** On the grantor's side: the contact's address belongs to an account on another server. */
+  contactOnAnotherServer?: boolean;
 }
 
 export interface EmergencyOverviewDto {
@@ -68,6 +74,10 @@ export interface EmergencyItemDto {
   ciphertext: string;
   itemKey: string;
   updatedAt: string;
+  /** The write signature: all three, or none on an item written without one. */
+  writer?: string | null;
+  writerKeyVersion?: number | null;
+  writeSignature?: string | null;
 }
 
 export interface EmergencyItemsDto {
@@ -89,12 +99,19 @@ export function createEmergencyApi(http: Http) {
       http.request<EmergencyGrantDto>({ method: 'POST', path: grants, body }),
     revoke: (id: string) => http.send({ method: 'DELETE', path: `${grants}/${id}` }),
     accept: (id: string) => post(id, 'accept'),
-    /** `keyVersion`: the key version of the root key in the box; a box for another is a `409 key-version-stale`. Absent is accepted. */
-    confirm: (id: string, sealedKey: string, keyVersion?: number) =>
+    /**
+     * `keyVersion`: the key version of the root key in the box; a box for another is a `409 key-version-stale`. Absent is accepted.
+     * `proof`: a fresh proof of the owner, which the web vault's session must send.
+     */
+    confirm: (id: string, sealedKey: string, keyVersion?: number, proof?: Proof) =>
       http.request<EmergencyGrantDto>({
         method: 'POST',
         path: `${grants}/${id}/confirm`,
-        body: keyVersion === undefined ? { sealedKey } : { sealedKey, keyVersion },
+        body: {
+          sealedKey,
+          ...(keyVersion === undefined ? {} : { keyVersion }),
+          ...(proof === undefined ? {} : { proof }),
+        },
         timeoutMs: KEYED_CALL_MS,
       }),
     initiate: (id: string) => post(id, 'initiate'),
