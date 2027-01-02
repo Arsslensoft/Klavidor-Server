@@ -13,7 +13,12 @@ import { comparedFingerprint, rememberFingerprint } from './grantorKey';
 
 const GRANTOR = '70000000-0000-4000-8000-000000000001';
 const HANDLE = 7 as EmergencyKeyHandle;
-const GRANT = { grantId: 'g1', grantorId: GRANTOR, sealedKey: 'c2VhbGVk' };
+const GRANT = {
+  grantId: 'g1',
+  grantorId: GRANTOR,
+  sealedKey: 'c2VhbGVk',
+  grantorKeys: { publicBundle: 'YnVu', bundleSignature: 'c2ln', keyVersion: 2 },
+};
 
 function dto(id: string, kind: string, body: string): EmergencyItemDto {
   return { id, kind, revision: 3, keyVersion: 1, ciphertext: body, itemKey: 'aw', updatedAt: '2026-11-01T00:00:00Z' };

@@ -139,7 +139,12 @@ export function EmergencyVault({ grant, api, crypto, accountId = null, onClose }
     grantorKey(grantorKeys, grantorId, crypto)
       .then((key) => {
         if (!closed) setSigner(key);
-        return readGrantorVault({ api, crypto }, { grantId, grantorId, sealedKey }, () => closed, key);
+        return readGrantorVault(
+          { api, crypto },
+          { grantId, grantorId, sealedKey, grantorKeys },
+          () => closed,
+          key,
+        );
       })
       .then(
         (read) => {

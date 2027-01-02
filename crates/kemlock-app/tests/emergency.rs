@@ -40,7 +40,7 @@ async fn scene() -> Scene {
 }
 
 fn sealed() -> Vec<u8> {
-    vec![0x77; SEALED_BOX_OVERHEAD + 64]
+    vec![0x77; SEALED_BOX_OVERHEAD + 64 + 3373]
 }
 
 impl Scene {

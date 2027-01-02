@@ -805,7 +805,7 @@ async fn a_copy_never_goes_back_to_replaced_keys(store: &SqlStore) {
     .expect("a grant");
     grant.accept(id, MADE_AT).expect("accepted");
     grant
-        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64], MADE_AT)
+        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64 + 3373], MADE_AT)
         .expect("confirmed");
     EmergencyRepo::insert_grant(store, &grant)
         .await

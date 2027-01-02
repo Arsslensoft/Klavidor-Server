@@ -757,7 +757,7 @@ async fn a_grant_that_names_the_account_as_contact_goes_back_to_waiting(store: &
     .expect("a grant");
     grant.accept(sam.id, T0).expect("accepted");
     grant
-        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64], T0)
+        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64 + 3373], T0)
         .expect("confirmed");
     EmergencyRepo::insert_grant(store, &grant)
         .await
@@ -1118,7 +1118,7 @@ async fn a_wrap_for_the_old_key_version_is_refused_after_the_install(store: &Sql
         .expect("grant");
     let mut confirmed = grant.clone();
     confirmed
-        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64], T0)
+        .confirm(vec![3; SEALED_BOX_OVERHEAD + 64 + 3373], T0)
         .expect("confirmed");
     assert_eq!(
         EmergencyRepo::save_grant_at(store, &confirmed, EmergencyState::Accepted, None, Some(1))

@@ -79,7 +79,8 @@ export async function readGrantorVault(
   const signatures = new Map<string, Signature>();
   let handle: EmergencyKeyHandle | undefined;
   try {
-    handle = await deps.crypto.openEmergencyKey(grant.sealedKey);
+    if (!grant.grantorKeys?.publicBundle) return null;
+    handle = await deps.crypto.openEmergencyKey(grant.sealedKey, grant.grantorKeys.publicBundle);
     const cursors = new Set<string>();
     let cursor: string | undefined;
     do {

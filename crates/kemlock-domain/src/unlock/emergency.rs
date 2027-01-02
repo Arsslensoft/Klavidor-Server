@@ -1,7 +1,13 @@
 //! Emergency access: a grantor names a contact who may ask for their vault and get it after a
 //! wait, unless the grantor refuses first (design, "Unlocking without the master password").
 
-use super::approval::sealed_key_len_ok;
+use super::approval::SEALED_BOX_OVERHEAD;
+
+/// A root-key box, with the grantor's signature after it (`sig1` or `sig2`).
+fn emergency_sealed_key_len_ok(len: usize) -> bool {
+    let boxed = SEALED_BOX_OVERHEAD + 64;
+    len == boxed + 3373 || len == boxed + 4711
+}
 use crate::ids::UserId;
 use crate::user::Email;
 use serde::{Deserialize, Serialize};
@@ -180,7 +186,7 @@ impl EmergencyGrant {
         if self.state != EmergencyState::Accepted {
             return Err(EmergencyError::WrongState(self.state));
         }
-        if !sealed_key_len_ok(sealed_key.len()) {
+        if !emergency_sealed_key_len_ok(sealed_key.len()) {
             return Err(EmergencyError::BadSealedKey);
         }
         self.sealed_key = Some(sealed_key);
@@ -311,7 +317,7 @@ mod tests {
     }
 
     fn sealed() -> Vec<u8> {
-        vec![3; SEALED_BOX_OVERHEAD + 64]
+        vec![3; SEALED_BOX_OVERHEAD + 64 + 3373]
     }
 
     fn confirmed() -> EmergencyGrant {

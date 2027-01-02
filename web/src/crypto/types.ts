@@ -1014,7 +1014,7 @@ export interface CryptoApi {
   /** Whether the signature is the confirmer's over exactly the statement these facts give. */
   verifyConfirmation(check: ConfirmationCheck): Promise<boolean>;
   /** Opens a root key sealed to this account for emergency access, behind a handle. */
-  openEmergencyKey(sealed: string): Promise<EmergencyKeyHandle>;
+  openEmergencyKey(sealed: string, grantorBundle: string): Promise<EmergencyKeyHandle>;
   /** Opens one of the grantor's own items with an emergency key; resolves with its JSON. */
   openEmergencyItem(handle: EmergencyKeyHandle, input: OpenItemInput): Promise<string>;
 
@@ -1493,7 +1493,7 @@ export interface Ops {
   confirmationStatement: { args: [facts: ConfirmationFacts]; result: string };
   signStatement: { args: [statement: string, context: string]; result: string };
   verifyConfirmation: { args: [check: ConfirmationCheck]; result: boolean };
-  openEmergencyKey: { args: [sealed: string]; result: EmergencyKeyHandle };
+  openEmergencyKey: { args: [sealed: string, grantorBundle: string]; result: EmergencyKeyHandle };
   openEmergencyItem: {
     args: [handle: EmergencyKeyHandle, input: OpenItemInput];
     result: string;

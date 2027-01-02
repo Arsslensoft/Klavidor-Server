@@ -498,7 +498,7 @@ describe('the dispatcher', () => {
   it('keeps a released emergency key behind a handle and opens items with it', async () => {
     const vault = mockVault();
     const { dispatch } = setup([vault]);
-    const handle = await dispatch('openEmergencyKey', ['c2VhbGVk']);
+    const handle = await dispatch('openEmergencyKey', ['c2VhbGVk', 'YnVu']);
     expect(handle).toBe(21);
     const json = await dispatch('openEmergencyItem', [
       handle,

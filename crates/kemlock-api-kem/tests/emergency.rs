@@ -34,7 +34,7 @@ impl Outbox for Mailbox {
 const GRANTOR: &str = "sam@example.org";
 const CONTACT: &str = "kim@example.org";
 /// A `kx1` sealed box of a 64-byte root key.
-const SEALED_LEN: usize = 1 + 1600 + 12 + 64 + 16;
+const SEALED_LEN: usize = 1 + 1600 + 12 + 64 + 16 + 3373;
 
 fn sealed_box() -> String {
     b64(&[0x77_u8; SEALED_LEN])

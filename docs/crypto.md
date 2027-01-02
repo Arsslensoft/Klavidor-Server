@@ -1052,7 +1052,7 @@ the box. A box opened under another context label fails. Contexts in use:
 | `"device-approval"` | The root key to a new device's one-time key pair; `aad` = account id (16) ‖ approval request id (16), 32 bytes, so an answer can't be replayed onto another request, and the account id must be the sealing account's own |
 | `"space-key"` | A space key to a member; `aad` = space id (16) ‖ u32be(space key version) ‖ recipient account id (16), 36 bytes, so a server can't serve one space's or one version's box as another's |
 | `"collection-key"` | A collection key to a member; `aad` = space id (16) ‖ collection id (16) ‖ u32be(collection key version) ‖ recipient account id (16), 52 bytes. A collection's key versions are its own, not its space's |
-| `"emergency-access"` | A root key to an emergency contact; `aad` = the contact's account id (16) |
+| `"emergency-access"` | A root key to an emergency contact; `aad` = the contact's account id (16). The grantor signs the box: `kemlock/v1/emergency-box` ‖ grantor (16) ‖ contact (16) ‖ u32be(key version) ‖ SHA-256(box), context `"emergency-box"`, and the signature follows the box |
 | `"account-recovery"` | A member's root key (64 bytes) to a space's recovery key; `aad` = space id (16) ‖ account id (16) ‖ u64be(`seq` of the chain record that set the recovery key), 40 bytes, so a box can't be served for another space, another member or another recovery key |
 
 ### Emergency access: when the box is handed out

@@ -932,7 +932,7 @@ fn keys_opened_from_an_unsigned_box_are_read_only() {
 
 #[wasm_bindgen_test]
 fn a_released_emergency_key_opens_the_grantors_items_and_nothing_else() {
-    let (grantor, _) = open_account([0x51; 16]);
+    let (grantor, grantor_bundle) = open_account([0x51; 16]);
     let (mut grantee, grantee_bundle, grantee_signature) = open_account_signed([0x52; 16]);
     let item_id = [0x53u8; 16];
     let owner = Owner::user([0x51; 16]);
@@ -956,7 +956,9 @@ fn a_released_emergency_key_opens_the_grantors_items_and_nothing_else() {
             &grantee_bundle.account_id,
         )
         .expect("seal");
-    let handle = grantee.open_emergency_key(&released).expect("open");
+    let handle = grantee
+        .open_emergency_key(&released, &grantor_bundle.to_bytes())
+        .expect("open");
     assert_eq!(
         grantee
             .open_item_with_emergency_key(handle, &item)
@@ -999,11 +1001,17 @@ fn a_released_emergency_key_opens_the_grantors_items_and_nothing_else() {
     let not_mine = grantor
         .seal_emergency_key(&other.to_bytes(), &other_signature, &other.account_id)
         .expect("seal");
-    assert!(grantee.open_emergency_key(&not_mine).is_err());
+    assert!(
+        grantee
+            .open_emergency_key(&not_mine, &grantor_bundle.to_bytes())
+            .is_err()
+    );
 
     grantee.release(handle);
     assert!(grantee.open_item_with_emergency_key(handle, &item).is_err());
-    let handle = grantee.open_emergency_key(&released).expect("open again");
+    let handle = grantee
+        .open_emergency_key(&released, &grantor_bundle.to_bytes())
+        .expect("open again");
     grantee.lock();
     assert!(grantee.open_item_with_emergency_key(handle, &item).is_err());
 }
