@@ -978,6 +978,8 @@ impl ReplicaStore for MemoryStore {
                 stale: item.ciphertext.is_some() && item.key_version < current,
                 content: crate::conflict::content_of(item, st.collections.get(&item.id).copied()),
                 replayed: false,
+                signed: item.signature.is_some(),
+                replaced: None,
             })
             .collect();
         let held_head = st.heads.get(&record.item).map(|h| ChangeKey::of(&h.change));

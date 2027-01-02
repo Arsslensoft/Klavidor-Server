@@ -32,6 +32,12 @@ pub struct Version {
     /// The signed content is already known here under another change id. Such a record
     /// replaces nothing by its lineage.
     pub replayed: bool,
+    /// The writer signed this version. A first statement does not name the versions it replaces,
+    /// so such a version replaces the head and not a sibling.
+    pub signed: bool,
+    /// The content hashes a second statement named. `None` when the writer signed the first
+    /// statement, or signed nothing.
+    pub replaced: Option<Vec<[u8; 32]>>,
 }
 
 /// The digest of what a writer signs of a version.
@@ -102,6 +108,8 @@ impl Version {
                 record.item_key.as_deref(),
             ),
             replayed: false,
+            signed: record.write.is_some(),
+            replaced: (!record.replaced.is_empty()).then(|| record.replaced.clone()),
         }
     }
 
@@ -128,8 +136,17 @@ impl Version {
     /// result at the revision of one of them. An old version re-signed as a new change can't drop
     /// one that is as far along as it. Across a key replacement the keys decide instead: one the
     /// current keys open replaces what they don't open, and never the other way round.
-    fn replaces(&self, other: &Version, by: Rank) -> bool {
+    fn replaces(&self, other: &Version, by: Rank, head: Option<ChangeKey>) -> bool {
         if self.replayed || self.key == other.key || !self.lineage.contains(&other.key) {
+            return false;
+        }
+        // A second statement names the versions it replaces. A first statement names none, so a
+        // signed version drops a sibling only when the writer signed that version's content.
+        if let Some(replaced) = &self.replaced {
+            if !replaced.contains(&other.content) {
+                return false;
+            }
+        } else if self.signed && head != Some(other.key) {
             return false;
         }
         match (self.stale, other.stale) {
@@ -213,7 +230,7 @@ pub fn merge_ranked(
     let known = regressed
         || held
             .iter()
-            .any(|v| v.key == incoming.key || v.replaces(incoming, rank));
+            .any(|v| v.key == incoming.key || v.replaces(incoming, rank, held_head));
 
     let mut all: Vec<&Version> = held.iter().collect();
     if !known {
@@ -223,7 +240,7 @@ pub fn merge_ranked(
     let mut maximal: Vec<&Version> = all
         .iter()
         .copied()
-        .filter(|v| !all.iter().any(|w| w.replaces(v, rank)))
+        .filter(|v| !all.iter().any(|w| w.replaces(v, rank, held_head)))
         .collect();
     maximal.sort_by_key(|v| std::cmp::Reverse(v.rank(rank)));
 
@@ -280,6 +297,8 @@ mod tests {
             stale: false,
             content,
             replayed: false,
+            signed: false,
+            replaced: None,
         }
     }
 
@@ -551,6 +570,27 @@ mod tests {
         assert!(m.kept);
         assert!(!m.regressed);
         assert_eq!(m.head, merged.key);
+    }
+
+    #[test]
+    fn a_signed_version_drops_a_sibling_only_when_the_writer_named_it() {
+        let head = v(1, 9, 20, 5, &[]);
+        let sibling = v(2, 5, 15, 4, &[]);
+        let held = [head.clone(), sibling.clone()];
+        // A first statement does not name the sibling: a higher signed revision that names it
+        // leaves it.
+        let mut first = v(3, 1, 40, 6, &[head.key, sibling.key]);
+        first.signed = true;
+        let m = merge_ranked(&held, Some(head.key), &first, Rank::Revision);
+        assert!(m.kept);
+        assert!(!m.dropped.contains(&sibling.key));
+        assert!(m.siblings.contains(&sibling.key));
+        // A second statement that names the sibling's content drops it.
+        let mut second = first.clone();
+        second.replaced = Some(vec![head.content, sibling.content]);
+        let m = merge_ranked(&held, Some(head.key), &second, Rank::Revision);
+        assert_eq!(m.head, second.key);
+        assert_eq!(m.dropped.len(), 2);
     }
 
     #[test]

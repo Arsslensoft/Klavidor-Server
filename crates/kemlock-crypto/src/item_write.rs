@@ -26,6 +26,10 @@ use crate::{
 };
 
 const LABEL: &[u8] = b"kemlock/v1/item-write";
+/// The second statement: the first, then the content hashes of the versions the write replaces.
+const LABEL_V2: &[u8] = b"kemlock/v2/item-write";
+/// The most replaced versions one statement names, as a lineage may.
+pub const MAX_REPLACED: usize = 64;
 /// The longest item kind, as the server accepts it.
 pub const MAX_KIND_LEN: usize = 64;
 /// Stored length of a `sig1` item write signature (`16 + 4 + 3373 = 3393`).
@@ -118,6 +122,64 @@ impl Statement<'_> {
     }
 }
 
+impl Statement<'_> {
+    /// The second statement: this one, then the content hashes of the versions it replaces.
+    pub fn to_bytes_v2(&self, replaced: &[[u8; 32]]) -> Result<Vec<u8>, Error> {
+        if replaced.len() > MAX_REPLACED {
+            return Err(Error::invalid());
+        }
+        let mut hashes = replaced.to_vec();
+        hashes.sort_unstable();
+        hashes.dedup();
+        if hashes.len() != replaced.len() {
+            return Err(Error::invalid());
+        }
+        let mut out = self.to_bytes()?;
+        out.splice(..LABEL.len(), LABEL_V2.iter().copied());
+        out.push(u8::try_from(hashes.len()).map_err(|_| Error::invalid())?);
+        for hash in hashes {
+            out.extend_from_slice(&hash);
+        }
+        Ok(out)
+    }
+
+    /// Signs the second statement.
+    pub fn sign_v2(&self, key: &impl SignerKey, replaced: &[[u8; 32]]) -> Result<Vec<u8>, Error> {
+        key.sign_sig(ITEM_WRITE, &self.to_bytes_v2(replaced)?)
+    }
+
+    /// Passes only when `signature` is the second statement, including `replaced`.
+    pub fn verify_v2(
+        &self,
+        writer_public: &impl VerifierKey,
+        signature: &[u8],
+        replaced: &[[u8; 32]],
+    ) -> Result<(), Error> {
+        writer_public.verify_sig(ITEM_WRITE, &self.to_bytes_v2(replaced)?, signature)
+    }
+}
+
+/// Checks a stored signature as the first statement, or as the second when `replaced` is given.
+pub fn verify_stored_as(
+    statement: &Statement<'_>,
+    bundle: &[u8],
+    stored: &[u8],
+    replaced: Option<&[[u8; 32]]>,
+) -> Result<(), Error> {
+    let (writer, version, signature) = from_stored(stored)?;
+    if writer != statement.writer || version != statement.writer_key_version {
+        return Err(Error::invalid());
+    }
+    let bundle = Bundle::from_bytes(bundle)?;
+    if bundle.account_id != statement.writer || bundle.key_version != statement.writer_key_version {
+        return Err(Error::invalid());
+    }
+    match replaced {
+        Some(replaced) => statement.verify_v2(&bundle.sig_public, signature, replaced),
+        None => statement.verify(&bundle.sig_public, signature),
+    }
+}
+
 /// Checks `signature` against the writer's `bundle`: the bundle must be the writer's own, at the
 /// key version the statement names, and its `sig1`/`sig2` key must have made the signature.
 pub fn verify_with_bundle(
@@ -196,6 +258,21 @@ mod tests {
             envelope_hash(3, Some((b"cipher".as_slice(), b"wrapped".as_slice()))).expect("hash"),
             false,
         )
+    }
+
+    #[test]
+    fn a_second_statement_covers_the_versions_it_replaces() {
+        let statement = live();
+        let replaced = [[3u8; 32], [1u8; 32]];
+        let bytes = statement.to_bytes_v2(&replaced).expect("encode");
+        assert!(bytes.starts_with(b"kemlock/v2/item-write"));
+        assert_ne!(bytes, statement.to_bytes().expect("v1"));
+        // The same hashes in another order are the same statement.
+        assert_eq!(
+            bytes,
+            statement.to_bytes_v2(&[[1u8; 32], [3u8; 32]]).expect("order")
+        );
+        assert!(statement.to_bytes_v2(&[[1u8; 32], [1u8; 32]]).is_err());
     }
 
     #[test]

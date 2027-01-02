@@ -931,6 +931,8 @@ async fn apply_in(
             stale: stale(&item.ciphertext, item.key_version),
             content: conflict::content_of(item, collection),
             replayed: false,
+            signed: item.signature.is_some(),
+            replaced: None,
         });
     }
     let held_head = head.as_ref().map(|h| ChangeKey::of(&h.change));

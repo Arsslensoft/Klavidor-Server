@@ -231,8 +231,10 @@ pub async fn judge<S: ReplicaStore + MemberStore>(
             "a change whose writer statement can't be made",
         ));
     };
+    let stored = write.to_stored();
+    let replaced = (!record.replaced.is_empty()).then_some(record.replaced.as_slice());
     Ok(
-        match item_write::verify_with_bundle(&statement, &bundle, &write.signature) {
+        match item_write::verify_stored_as(&statement, &bundle, &stored, replaced) {
             Ok(()) => Verdict::Accept,
             Err(_) => Verdict::Refuse("a change whose writer signature does not verify"),
         },
@@ -360,6 +362,7 @@ mod tests {
             lineage: Vec::new(),
             write: None,
             collection: None,
+            replaced: Vec::new(),
         };
         // An item of a space is written into a collection, which the signature covers.
         if matches!(owner, Owner::Space(_)) {

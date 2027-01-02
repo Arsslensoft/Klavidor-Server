@@ -1965,8 +1965,16 @@ an item of a space; the signature
 is 3373 bytes. `kemlock-crypto`'s `item_write` module builds it, and `test-vectors/item-write.json`
 pins the bytes, the envelope hashes, the signatures and the statements a signature must not cover.
 
-What the signature does not cover: the server's change id, HLC time and lineage (the origin server's
-signature covers those).
+What the first signature does not cover: the server's change id, HLC time and lineage (the origin
+server's signature covers those). A second statement, `kemlock/v2/item-write`, is the first followed
+by `u8(count)` and that many 32-byte content hashes, sorted, of the versions the write replaces. A
+signed version drops a sibling only when that second statement names the sibling's content. A first
+statement still replaces the head.
+
+```
+statement v2 = "kemlock/v2/item-write" ‖ the rest of the first statement
+               ‖ u8(count) ‖ count × content hash (32), sorted
+```
 
 ### Who may write
 

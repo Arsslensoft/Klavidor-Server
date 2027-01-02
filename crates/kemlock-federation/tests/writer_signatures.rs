@@ -344,6 +344,7 @@ async fn a_record_that_names_the_head_at_a_lower_revision_is_not_applied() {
         lineage: vec![ChangeKey::of(&head.change)],
         write: None,
         collection: None,
+        replaced: Vec::new(),
     };
     assert_eq!(
         store.apply(&replay, &[7; 8]).await,
@@ -452,6 +453,7 @@ async fn a_replay_with_a_late_clock_that_leaves_the_head_out_of_its_lineage_neve
         lineage: Vec::new(),
         write: None,
         collection: None,
+        replaced: Vec::new(),
     };
     assert_eq!(
         store.apply_ranked(&replay, &[7; 8], Rank::Revision).await,

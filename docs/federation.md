@@ -340,10 +340,14 @@ chain" below): a vault's servers need only form a chain of pairings.
 | 14 | lineage | up to 64 change keys, packed, nearest ancestor first |
 | 15 | writer signature | 3393 bytes; absent on a record written unsigned |
 | 16 | collection | 16 bytes, the collection of an item of a space, which the writer's signature covers; absent for an item of a vault, and on a record of a space written before collections were signed (a signed record of a space must have it) |
+| 17 | replaced | packed 32-byte content hashes of the versions the writer signed as replaced, at most 64; absent when the writer signed the first statement |
 
 A change key is `origin (16) ‖ u64be(seq)` (24 bytes). A record is refused when it has a zero
 sequence or revision, a tombstone with ciphertext, a live item without it, or a lineage that names
 the record itself. The ciphertext and item key are exactly as stored and servers can't read them.
+When field 17 is present, the writer signature is the second statement and a sibling is dropped
+only when its content hash is one of those named. A signed record without field 17 replaces the
+head and leaves siblings.
 
 **HLC times are bounded.** A receiver leaves out a record whose HLC time (the milliseconds in its
 high 48 bits) is more than 300 seconds ahead of its own clock, the skew every check here allows;
