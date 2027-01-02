@@ -29,7 +29,7 @@ pub(super) struct Ticket {
     /// The new address the registration was asked for, lower-cased; none for the account's own.
     pub(super) address: Option<String>,
     /// The SHA-256 of the credential identifier the OPRF was evaluated for: the address in force
-    /// or the new one, or random bytes when the new address belongs to another account.
+    /// or the new one, whether or not another account has it.
     pub(super) credential: [u8; 32],
     /// The thumbprint of the DPoP key that asked.
     pub(super) jkt: String,

@@ -198,8 +198,8 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
     /// OPAQUE registration, first message. It is bound to the account's own address, or to `email`
     /// when the registration is for a new address, which may not be an identity provider's
     /// account's. An address another account has is answered as a free one is, so the answer says
-    /// nothing of who has an account: the server's half is evaluated for random bytes instead of
-    /// that address, and never for another account's identifier. The ticket says which it was.
+    /// nothing of who has an account: the address asked for is evaluated either way. The ticket
+    /// says which it was.
     pub async fn start(
         &self,
         user: UserId,

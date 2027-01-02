@@ -140,8 +140,8 @@ impl<U: UserRepo, R: ProfileRepo, P: PasswordAuth, S: SecretSeal, E: Platform>
         let email = new_address(&account, email)?;
         let ticket = self.open_ticket(&account, &email, ticket, jkt)?;
         let taken = is_taken(&self.users, &account, &email).await?;
-        // A registration was made for the address asked for, free or taken alike (only the OPRF
-        // evaluation of a taken one is for random bytes), so the ticket says the same either way.
+        // A registration was made for the address asked for, free or taken alike, so the ticket
+        // says the same either way.
         if ticket.credential != self.env.sha256(email.as_str().as_bytes()) {
             return Err(AppError::Invalid("the registration ticket is not valid").into());
         }

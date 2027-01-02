@@ -703,7 +703,11 @@ async fn an_emailed_code_is_set_up_with_the_code_and_turned_off_only_with_a_proo
             Some(json!({"proof": proof})),
         )
         .await;
-    assert_eq!(again.status, StatusCode::FORBIDDEN, "a proof is good once");
+    assert_eq!(
+        again.status,
+        StatusCode::NOT_FOUND,
+        "the method is already off"
+    );
 }
 
 #[tokio::test]
