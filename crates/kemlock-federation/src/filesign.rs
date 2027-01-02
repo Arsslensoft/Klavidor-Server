@@ -96,6 +96,16 @@ impl FileRecord {
     }
 }
 
+/// A stored signature of a file, as federation keeps it beside the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredFileSign {
+    pub attachment: AttachmentId,
+    pub digest: [u8; 32],
+    pub signer: ServerId,
+    pub envelope: Vec<u8>,
+    pub deleted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,14 +144,4 @@ mod tests {
             .verify(&signed, &id.public)
             .expect("verify deletion");
     }
-}
-
-/// A stored signature of a file, as federation keeps it beside the row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredFileSign {
-    pub attachment: AttachmentId,
-    pub digest: [u8; 32],
-    pub signer: ServerId,
-    pub envelope: Vec<u8>,
-    pub deleted: bool,
 }
