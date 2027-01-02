@@ -2016,6 +2016,17 @@
               "null"
             ]
           },
+          "proof": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FreshProof",
+                "description": "The fresh proof of the grantor, as an early approval takes it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sealedKey": {
             "description": "The root key sealed to the contact's `kx1` key, base64url.",
             "type": "string"
@@ -2028,6 +2039,10 @@
       },
       "EmergencyGrantDto": {
         "properties": {
+          "contactOnAnotherServer": {
+            "description": "The address belongs to an account whose home is another server. That account cannot\naccept the invitation here.",
+            "type": "boolean"
+          },
           "createdAt": {
             "type": "string"
           },
@@ -2094,7 +2109,8 @@
           "waitDays",
           "state",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "contactOnAnotherServer"
         ],
         "type": "object"
       },
@@ -2153,6 +2169,29 @@
           },
           "updatedAt": {
             "type": "string"
+          },
+          "writeSignature": {
+            "description": "The writer's signature of the write, base64url.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writer": {
+            "description": "The account that signed this revision (docs/crypto.md, \"Signed item writes\"), with the two\nmembers below; all three are absent on an item written without a signature.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writerKeyVersion": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2554,6 +2593,10 @@
             "description": "This sign-in made the account. Its device makes its keys now.",
             "type": "boolean"
           },
+          "provenFresh": {
+            "description": "The provider showed that the person signed in for this request. A client that had locked\nits vault opens it again on this sign-in only when true.",
+            "type": "boolean"
+          },
           "status": {
             "description": "`\"signed_in\"` or `\"two_factor_required\"`.",
             "type": "string"
@@ -2572,7 +2615,8 @@
         "required": [
           "status",
           "newAccount",
-          "mfaViaSso"
+          "mfaViaSso",
+          "provenFresh"
         ],
         "type": "object"
       },
@@ -2841,6 +2885,10 @@
               }
             ]
           },
+          "contactOnAnotherServer": {
+            "description": "On the grantor's side: the contact's address belongs to an account on another server.",
+            "type": "boolean"
+          },
           "grant": {
             "$ref": "#/components/schemas/EmergencyGrantDto"
           },
@@ -2850,10 +2898,22 @@
               "string",
               "null"
             ]
+          },
+          "grantorKeys": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ContactKeysDto",
+                "description": "On the contact's side once accepted: the grantor's signed bundle, which checks the write\nsignatures of the items handed over. Compare its fingerprint with the grantor."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "grant"
+          "grant",
+          "contactOnAnotherServer"
         ],
         "type": "object"
       },
@@ -6236,6 +6296,20 @@
         ],
         "type": "object"
       },
+      "RebindApproverRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /kem/v1/agents/approvers/rebind`.",
+        "properties": {
+          "approverDevicePop": {
+            "description": "`approver_sig` proof-of-possession binding `approver_id` to `device_id` and the `dpop_jkt`\nof this session, base64url.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approverDevicePop"
+        ],
+        "type": "object"
+      },
       "RecoveryBoxDto": {
         "description": "An enrolled box.",
         "properties": {
@@ -8719,6 +8793,20 @@
           "challenge": {
             "description": "The unpadded base64url SHA-256 of a PKCE verifier the device keeps.",
             "type": "string"
+          },
+          "deviceName": {
+            "description": "What the device calls itself. The callback page names it before the code is released.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "freshLogin": {
+            "description": "Every sign-in asks the provider to have the person sign in again. With this, `finish`\nalso refuses the sign-in unless the provider shows that they did: `sso-sign-in-not-fresh`\nwhen it names an earlier time, `sso-sign-in-time-missing` when it names none. The web\nvault asks this to open a vault that was locked.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "kind": {
             "description": "What the device is, as in the sign-in's `device.kind`. Only `\"kemlock-browser\"` changes\nanything: that device may also give its extension's redirect address,\n`https://<id>.chromiumapp.org/` (Chrome, Edge, Opera) or Firefox's\n`https://<hash>.extensions.allizom.org/` with the path `/` or `/sso`, when the server's\n`KEMLOCK_BROWSER_EXTENSION_IDS` names that extension. `finish` then needs that kind of\ndevice.",
@@ -12865,6 +12953,16 @@
               }
             }
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The email method is not on"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -14666,7 +14764,7 @@
                 }
               }
             },
-            "description": "Device already enrolled, slot exists, or replica server (home_server_required)"
+            "description": "Device already enrolled, slot exists, too many open slots, or replica server (home_server_required)"
           },
           "429": {
             "content": {
@@ -14695,6 +14793,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -14775,6 +14883,116 @@
               }
             },
             "description": "Enrollment slot missing or expired"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Replica server (home_server_required)"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Too many tries: wait `retryAfter` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "The seconds to wait",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Something went wrong on the server"
+          }
+        },
+        "security": [
+          {
+            "dpop": []
+          }
+        ],
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/kem/v1/agents/approvers/rebind": {
+      "post": {
+        "operationId": "doc_rebind_approver",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebindApproverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The approver's role now belongs to this session's key"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Invalid proof-of-possession signature"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The access token or the DPoP proof is wrong or expired, or the session ended. A `use-dpop-nonce` problem (`error` is `use_dpop_nonce`) carries the server's nonce in `DPoP-Nonce`: sign the proof again with it",
+            "headers": {
+              "DPoP-Nonce": {
+                "description": "The nonce to put in the next proof, on a `use-dpop-nonce` problem",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "`DPoP error=\"invalid_dpop_proof\"` or `DPoP error=\"use_dpop_nonce\"`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Agent Access disabled, not an enrolled approver, or runner token rejected"
           },
           "409": {
             "content": {
@@ -15328,7 +15546,7 @@
                 }
               }
             },
-            "description": "Stale ApproverSetSigned, slot exists, or replica server (home_server_required)"
+            "description": "Stale ApproverSetSigned, slot exists, too many open slots, or replica server (home_server_required)"
           },
           "429": {
             "content": {
@@ -15357,6 +15575,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -15428,7 +15656,7 @@
                 }
               }
             },
-            "description": "C_phone already locked/committed or replica server (home_server_required)"
+            "description": "C_phone already locked/committed, too many open slots, or replica server (home_server_required)"
           },
           "429": {
             "content": {
@@ -15457,6 +15685,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -16164,6 +16402,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -18642,7 +18890,7 @@
                 }
               }
             },
-            "description": "Ten requests an hour per account"
+            "description": "Ten requests an hour per address for an email, or thirty per address"
           },
           "500": {
             "content": {
@@ -19469,8 +19717,18 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A page that names the device and asks the person to continue; the one-time code is not released yet"
+          },
           "303": {
-            "description": "Redirects to the app's redirect with `code` and `state`, or `error` and `state`"
+            "description": "Redirects to the app's redirect with `error` and `state` when the provider reported a failure"
           },
           "400": {
             "content": {
@@ -19481,6 +19739,66 @@
               }
             },
             "description": "The state has expired or isn't valid"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Too many tries: wait `retryAfter` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "The seconds to wait",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Something went wrong on the server"
+          }
+        },
+        "tags": [
+          "sso"
+        ]
+      },
+      "post": {
+        "operationId": "doc_sso_callback_continue",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "`hold`, the sealed value from the callback page",
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "Redirects to the app's redirect with `code` and `state`"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The hold has expired or isn't valid"
           },
           "429": {
             "content": {
@@ -20409,7 +20727,7 @@
         "operationId": "doc_config",
         "parameters": [
           {
-            "description": "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). Only a signed-in caller gets `vaults`; a vault that isn't federated here is left out",
+            "description": "A vault to list the servers of, `user:<uuid>` or `space:<uuid>`; repeat it for more, up to 32 (`?vault=a&vault=b`). No sign-in is needed: the apps read it before they sign in on a replica, so whoever knows a vault's id gets its servers. A vault that isn't federated here is left out",
             "explode": true,
             "in": "query",
             "name": "vault",
@@ -20433,6 +20751,24 @@
               }
             },
             "description": "What a client reads before signing in"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Too many tries: wait `retryAfter` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "The seconds to wait",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -21455,7 +21791,7 @@
                 }
               }
             },
-            "description": "The saved answer"
+            "description": "The saved answer, or the same one saved before"
           },
           "401": {
             "content": {
@@ -21481,6 +21817,26 @@
               }
             }
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "Server matching is off, or too many answers are saved"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The account's storage is full"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -21489,15 +21845,7 @@
                 }
               }
             },
-            "description": "Too many tries: wait `retryAfter` seconds",
-            "headers": {
-              "Retry-After": {
-                "description": "The seconds to wait",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "Too many answers in a minute"
           },
           "500": {
             "content": {
@@ -21508,6 +21856,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -22382,6 +22740,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "`proof-required`: no fresh `proof`; `proof-refused`: a wrong one"
           },
           "409": {
             "content": {
@@ -23625,7 +23993,7 @@
                 }
               }
             },
-            "description": "Uploaded already"
+            "description": "Uploaded already, or another upload of the file is running"
           },
           "411": {
             "content": {
@@ -23665,15 +24033,7 @@
                 }
               }
             },
-            "description": "Too many tries: wait `retryAfter` seconds",
-            "headers": {
-              "Retry-After": {
-                "description": "The seconds to wait",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "Too many uploads of this account are running"
           },
           "500": {
             "content": {
@@ -23684,6 +24044,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "The server is almost out of space"
           }
         },
         "security": [
@@ -24183,15 +24553,7 @@
                 }
               }
             },
-            "description": "Too many tries: wait `retryAfter` seconds",
-            "headers": {
-              "Retry-After": {
-                "description": "The seconds to wait",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "Too many batch bodies are held at once: wait Retry-After seconds"
           },
           "500": {
             "content": {
@@ -26581,7 +26943,7 @@
                 }
               }
             },
-            "description": "Uploaded already"
+            "description": "`already-uploaded`, or `upload-in-progress`: another request is sending this file"
           },
           "411": {
             "content": {
@@ -26611,15 +26973,7 @@
                 }
               }
             },
-            "description": "Too many tries: wait `retryAfter` seconds",
-            "headers": {
-              "Retry-After": {
-                "description": "The seconds to wait",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "The account has as many uploads under way as the server takes"
           },
           "500": {
             "content": {
@@ -26630,6 +26984,16 @@
               }
             },
             "description": "Something went wrong on the server"
+          },
+          "507": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDoc"
+                }
+              }
+            },
+            "description": "`server-storage-low`, also when the disk filled while the body arrived"
           }
         },
         "security": [
@@ -29593,6 +29957,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "The space key takes an owner or admin; a collection key takes edit on the collection, as its manager, an owner or an admin"
           },
           "429": {
             "content": {
