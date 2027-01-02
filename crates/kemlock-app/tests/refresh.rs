@@ -633,6 +633,10 @@ impl TokenRepo for UsesTheSuccessor {
         TokenRepo::revoke_family(&self.store, family).await
     }
 
+    async fn family_revoked(&self, family: uuid::Uuid) -> Result<bool, StoreError> {
+        TokenRepo::family_revoked(&self.store, family).await
+    }
+
     async fn revoke_device(&self, device: DeviceId) -> Result<(), StoreError> {
         TokenRepo::revoke_device(&self.store, device).await
     }
@@ -899,6 +903,10 @@ impl TokenRepo for RetiresTheSuccessor {
 
     async fn revoke_family(&self, family: uuid::Uuid) -> Result<(), StoreError> {
         TokenRepo::revoke_family(&self.store, family).await
+    }
+
+    async fn family_revoked(&self, family: uuid::Uuid) -> Result<bool, StoreError> {
+        TokenRepo::family_revoked(&self.store, family).await
     }
 
     async fn revoke_device(&self, device: DeviceId) -> Result<(), StoreError> {
