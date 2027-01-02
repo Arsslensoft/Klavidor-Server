@@ -931,7 +931,7 @@ jobs:
         if: matrix.zig
         run: |
           pip install --require-hashes --no-deps -r .github/requirements/ziglang.txt
-          cargo install --locked --version 0.24.1 cargo-zigbuild
+          cargo install --locked --version 0.25.1 cargo-zigbuild
       # The web vault goes into the binary when there is one, as in the Dockerfile's build stage:
       # rust-embed needs web/dist, and the `web` feature is off by default.
       - name: Build
