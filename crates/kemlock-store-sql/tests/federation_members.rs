@@ -45,6 +45,7 @@ fn copy_of(id: UserId, email: &str) -> MemberAccount {
         created_at: MADE_AT.unix_timestamp(),
         updated_at: MADE_AT.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     }
 }
@@ -1210,8 +1211,8 @@ async fn run_all(store: &SqlStore) {
     a_kept_copy_is_still_another_servers_account(store).await;
 }
 
-/// An account kept after its server was unpaired still has the address that server chose, until
-/// an admin allows it. It is another server's account for a claim made by address alone.
+/// A copy whose personal vault was the unpaired server's goes with that server. What it held
+/// came from that server, so nothing of it stays for an admin to allow.
 async fn a_kept_copy_is_still_another_servers_account(store: &SqlStore) {
     let peer = ServerId::random();
     let me = ServerInfo::server_id(store);
@@ -1228,8 +1229,8 @@ async fn a_kept_copy_is_still_another_servers_account(store: &SqlStore) {
     assert_eq!(UserRepo::copy_of_another_server(store, id).await, Ok(true));
     put(store, draft(ItemId::random(), vault, None, 1)).await;
     store.forget_peer(peer).await.expect("forgotten");
-    assert_eq!(UserRepo::awaits_admin(store, id).await, Ok(true));
-    assert_eq!(UserRepo::copy_of_another_server(store, id).await, Ok(true));
+    assert_eq!(UserRepo::by_id(store, id).await, Ok(None));
+    assert_eq!(UserRepo::awaits_admin(store, id).await, Ok(false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

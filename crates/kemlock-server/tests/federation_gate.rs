@@ -2251,6 +2251,7 @@ async fn a_former_home_cannot_have_another_spaces_member_published() {
             updated_at: 0,
             devices: Vec::new(),
             past_bundles: Vec::new(),
+            home: None,
         },
     };
     b.built

@@ -1625,6 +1625,7 @@ async fn a_chained_space_checks_a_writer_against_the_chain_not_the_copy() {
         created_at: NOW.unix_timestamp(),
         updated_at: NOW.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     store
@@ -1696,6 +1697,7 @@ async fn a_chained_copy_keeps_the_chain_keys_when_an_older_bundle_arrives() {
         created_at: NOW.unix_timestamp(),
         updated_at: NOW.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     store

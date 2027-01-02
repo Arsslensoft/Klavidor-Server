@@ -2324,6 +2324,11 @@ impl SqlStore {
             updated_at: account.updated_at.unix_timestamp(),
             devices,
             past_bundles,
+            home: Some(
+                MemberStore::account_home(self, user)
+                    .await?
+                    .unwrap_or_else(|| self.server_id()),
+            ),
         }))
     }
 }

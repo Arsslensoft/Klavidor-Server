@@ -28,9 +28,11 @@
 //! | 12 | updated at, Unix seconds |
 //! | 13 | devices: array of maps `{0: id (16), 1: name, 2: kind, 3: DPoP thumbprint (absent when none), 4: created at, 5: SHA3-256 of the second public key (32 bytes, absent when none or when a server of the set doesn't read it)}` |
 //! | 14 | past bundles, absent when there are none: array of `[key version, public bundle, bundle signature, superseded at (Unix seconds)]` in ascending key version, the bundles the account had before its current key version, so a replica can check a write signed under one (docs/crypto.md, "Signed item writes") |
+//! | 15 | the server the account is on, 16 bytes, absent when a server of the set does not read it |
 
 use crate::cbor::Value;
 use crate::error::{FedError, Result};
+use crate::wire::server_id;
 use kemlock_domain::{DeviceId, DeviceKind, KdfParams, ServerId, UserId};
 use uuid::Uuid;
 
@@ -43,6 +45,10 @@ pub const HEIR_KIND: &str = "member-heir";
 /// a device (`docs/federation.md`, "A device's second key"). A server that doesn't refuses the
 /// whole record over the field, so it goes only when every server of a vault's set lists this.
 pub const DEVICE_PROOF2_CAPABILITY: &str = "x-kemlock-device-proof2";
+/// What a server's descriptor lists when it reads the server a member account is on (field 15).
+/// A server that doesn't refuses the whole record over the field, so it goes only when every
+/// server of a vault's set lists this.
+pub const MEMBER_HOME_CAPABILITY: &str = "x-kemlock-member-home1";
 /// The kind that says which devices a member signed out ([`SignedOut`]).
 pub const SIGNED_OUT_KIND: &str = "member-signed-out";
 /// The most signed-out devices one record names; past it those signed out longest ago are left out.
@@ -101,6 +107,8 @@ pub struct MemberAccount {
     pub devices: Vec<MemberDevice>,
     /// The bundles before the current key version, in ascending key version.
     pub past_bundles: Vec<PastBundle>,
+    /// The server the account is on. `None` when the record does not say.
+    pub home: Option<ServerId>,
 }
 
 fn kind_name(kind: DeviceKind) -> &'static str {
@@ -195,6 +203,9 @@ impl MemberAccount {
                 ),
             ),
         ]);
+        if let Some(home) = self.home {
+            entries.push((15, Value::bytes(home.as_bytes())));
+        }
         if !past.is_empty() {
             entries.push((
                 14,
@@ -219,7 +230,7 @@ impl MemberAccount {
     pub fn from_payload(payload: &[u8]) -> Result<MemberAccount> {
         let value = Value::decode(payload)?;
         let f = value.as_fields()?;
-        f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])?;
+        f.only(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?;
         if f.uint(0)? != VERSION {
             return Err(FedError::Malformed("an unknown member account version"));
         }
@@ -300,6 +311,10 @@ impl MemberAccount {
             updated_at: from_secs(f.uint(12)?)?,
             devices,
             past_bundles,
+            home: f
+                .get(15)
+                .map(|_| f.fixed::<16>(15).map(server_id))
+                .transpose()?,
         };
         if account.to_payload() != payload {
             return Err(FedError::Invalid("the member account is not canonical"));
@@ -443,6 +458,7 @@ mod tests {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             past_bundles: Vec::new(),
+            home: None,
             devices: vec![
                 MemberDevice {
                     id: DeviceId::random(),
@@ -462,6 +478,16 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_member_record_names_the_server_the_account_is_on() {
+        let mut account = account();
+        account.home = Some(ServerId::random());
+        let payload = account.to_payload();
+        assert_eq!(MemberAccount::from_payload(&payload).expect("read"), account);
+        account.home = None;
+        assert!(MemberAccount::from_payload(&account.to_payload()).is_ok());
     }
 
     #[test]

@@ -1004,6 +1004,7 @@ async fn a_copy_made_by_another_server_takes_no_place_under_keys_the_space_did_n
         created_at: AT.unix_timestamp(),
         updated_at: AT.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     let confirmed = |keys: u8| {
@@ -1261,6 +1262,7 @@ async fn a_withheld_copy_neither_reads_nor_writes_the_space() {
         created_at: AT.unix_timestamp(),
         updated_at: AT.unix_timestamp(),
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     store
@@ -1367,6 +1369,7 @@ async fn a_device_must_be_listed_by_every_server_that_publishes_the_account() {
             created_at: AT.unix_timestamp(),
             updated_at: AT.unix_timestamp(),
             past_bundles: Vec::new(),
+            home: None,
             devices,
         }
     };

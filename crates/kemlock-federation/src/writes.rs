@@ -338,6 +338,7 @@ mod tests {
             updated_at: 1,
             devices: Vec::new(),
             past_bundles: Vec::new(),
+            home: None,
         }
     }
 

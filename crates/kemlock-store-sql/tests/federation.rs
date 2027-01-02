@@ -528,6 +528,7 @@ async fn a_replica_keeps_the_old_version_aside_until_the_home_has_it() {
         created_at: 0,
         updated_at: 0,
         past_bundles: Vec::new(),
+        home: None,
         devices: Vec::new(),
     };
     replica

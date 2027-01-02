@@ -865,6 +865,17 @@ impl<S: FedStore> Replica<S> {
             );
             return true;
         }
+        // The space home names the server the account is on. A record from any other server
+        // does not make or change the copy.
+        if let Some(named) = account.home
+            && named != record.signer
+        {
+            tracing::warn!(
+                user = %account.id,
+                "a member account record from a server that is not the one the account is on was refused"
+            );
+            return true;
+        }
         let applied = match origin {
             Some(origin) => {
                 self.store
@@ -978,6 +989,13 @@ impl<S: FedStore> Replica<S> {
                     device.second_key = None;
                 }
             }
+            // The server the account is on goes only when every server of the set reads it.
+            if !self
+                .vault_advertises(vault, members::MEMBER_HOME_CAPABILITY)
+                .await?
+            {
+                account.home = None;
+            }
             match origin {
                 Some(origin) => {
                     let heir = Inherited { origin, account };
@@ -1038,6 +1056,7 @@ mod tests {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             past_bundles: Vec::new(),
+            home: None,
             devices: vec![members::MemberDevice {
                 id: kemlock_domain::DeviceId::random(),
                 name: "Pixel".to_owned(),

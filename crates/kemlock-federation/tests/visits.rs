@@ -230,6 +230,7 @@ fn account(id: UserId, devices: &[DeviceId]) -> MemberAccount {
         created_at: 1_700_000_000,
         updated_at: 1_700_000_100,
         past_bundles: Vec::new(),
+        home: None,
         devices: devices
             .iter()
             .map(|id| MemberDevice {

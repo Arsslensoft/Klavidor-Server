@@ -1006,7 +1006,9 @@ times, the device registrations (id, name, kind, the thumbprint of the DPoP key,
 and the bundles the account had before its current key version, each with the time it replaced
 it, so a write it signed under one is checked against it, and refused when it was made after that
 time (`docs/crypto.md`, "Signed item writes", "Key versions"); each is held to what
-the current bundle is held to.
+the current bundle is held to. When every server of the vault lists `x-kemlock-member-home1`,
+the record also names the server the account is on, and a record from any other server does not
+make or change the copy.
 There is no OPAQUE record, security stamp, role, two-step method or token in it, so no password
 secret is shared, and a copy signs in only with a registered device key
 (`POST /kem/v1/auth/device-key/challenge` and `/verify`). A replica applies a record only when it is
