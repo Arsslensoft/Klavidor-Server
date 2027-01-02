@@ -770,7 +770,7 @@ fn the_root_key_is_sealed_to_an_emergency_contact_only_from_their_signed_bundle(
     let boxed = grantor
         .seal_emergency_key(&bundle, &signature, &contact.account_id)
         .expect("seal");
-    assert_eq!(boxed.len(), sealed_box::OVERHEAD + 64);
+    assert_eq!(boxed.len(), sealed_box::OVERHEAD + 64 + sig1::SIGNATURE_LEN);
 
     // The generic op no longer seals under this context, whatever key it is given.
     assert_eq!(
