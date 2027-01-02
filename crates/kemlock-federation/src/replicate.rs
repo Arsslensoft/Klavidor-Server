@@ -117,13 +117,12 @@ const MAX_HOME_RECORDS_PER_SIGNER: u64 = 100_000;
 /// The most payload bytes of applied home records of one vault that one signer may have made,
 /// chain records left out. Derived from the space limits: the member, collection and group
 /// records a space may hold.
-const MAX_HOME_BYTES_PER_SIGNER: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
-    * 16
-    * 1024
-    + (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64
-        + kemlock_crypto::space_chain::Limits::GROUPS as u64)
-        * 8
-        * 1024;
+const MAX_HOME_BYTES_PER_SIGNER: u64 =
+    (kemlock_crypto::space_chain::Limits::MEMBERS as u64) * 16 * 1024
+        + (kemlock_crypto::space_chain::Limits::COLLECTIONS as u64
+            + kemlock_crypto::space_chain::Limits::GROUPS as u64)
+            * 8
+            * 1024;
 /// Boxes of one full key change of the largest space: each member, the space key and each
 /// collection.
 const FULL_KEY_CHANGE_BYTES: u64 = (kemlock_crypto::space_chain::Limits::MEMBERS as u64)
@@ -1335,7 +1334,12 @@ impl<S: FedStore> Replica<S> {
                 }
                 let signed = record.sign(&self.identity().signing)?;
                 self.store
-                    .store_signature(record.owner, record.key(), &record.lineage, &signed.signature)
+                    .store_signature(
+                        record.owner,
+                        record.key(),
+                        &record.lineage,
+                        &signed.signature,
+                    )
                     .await?;
                 signed.signature
             }
@@ -1349,23 +1353,10 @@ impl<S: FedStore> Replica<S> {
 
     // ---- catching up ----
 
-    /// How this server ranks the versions of `vault`: by revision from the first time every server
-    /// of its set advertises it, and by revision from then on. An owner that takes signed writes
-    /// only is ranked by revision whatever a server of its set advertises: what a peer says of
-    /// itself can't turn that owner's rollback protection off.
-    pub(crate) async fn rank_of(&self, vault: Owner) -> Result<Rank> {
-        if self.store.revision_ranked(vault).await? {
-            return Ok(Rank::Revision);
-        }
-        if self.store.owner_signed_only(vault).await?
-            || self
-                .vault_advertises(vault, writes::SIGNED_WRITES_CAPABILITY)
-                .await?
-        {
-            self.store.pin_revision_ranking(vault).await?;
-            return Ok(Rank::Revision);
-        }
-        Ok(Rank::Clock)
+    /// How this server ranks the versions of `vault`: by revision, whatever a peer says of
+    /// itself. A replay of an old revision with a late clock stays a sibling.
+    pub(crate) async fn rank_of(&self, _vault: Owner) -> Result<Rank> {
+        Ok(Rank::Revision)
     }
 
     /// Opens a record: the origin's signature checked with the key we hold for it, or with one it
@@ -1473,11 +1464,8 @@ impl<S: FedStore> Replica<S> {
             .ok_or(FedError::UnknownVault)?;
         let me = self.server_id();
         let now_ms = crate::session::unix_now().saturating_mul(1000);
-        // The head is chosen by revision first once every server of the vault says it ranks so
-        // (`x-kemlock-signed-writes1`): servers must agree on the head, and one that ranks by clock
-        // alone would pick another. Once on it stays on for the vault: a server of the set that
-        // later leaves the capability out of its own descriptor must not turn rollback protection
-        // off for the rest.
+        // The head is chosen by revision first, so a replay of an old revision with a late clock
+        // stays a sibling. Servers of a set must agree on the head.
         let rank = self.rank_of(vault).await?;
         for envelope in envelopes {
             let record = match self.open_envelope(envelope, &keys).await? {
@@ -2389,12 +2377,11 @@ mod tests {
                     .expect("update");
             }
         };
-        // A server of the set that doesn't say it ranks by revision keeps the vault on the clock.
+        // Ranking by revision does not wait for a peer to say so.
         set(Vec::new()).await;
-        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Clock);
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
         set(capable).await;
         assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
-        // It can't turn rollback protection off again by leaving the capability out.
         set(Vec::new()).await;
         assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
     }
@@ -2627,7 +2614,7 @@ mod tests {
             .update_peer_descriptor(a, "A", &address, &[])
             .await
             .expect("update");
-        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Clock);
+        assert_eq!(t.b.rank_of(t.vault).await.expect("rank"), Rank::Revision);
         t.b.store
             .set_owner_signed_only(t.vault, true)
             .await

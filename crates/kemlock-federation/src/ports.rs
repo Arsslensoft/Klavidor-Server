@@ -388,13 +388,13 @@ pub trait ReplicaStore: Send + Sync {
         rank: Rank,
     ) -> impl Future<Output = std::result::Result<ApplyOutcome, StoreError>> + Send;
 
-    /// [`apply_ranked`](Self::apply_ranked), choosing the head by clock alone.
+    /// [`apply_ranked`](Self::apply_ranked), choosing the head by revision first.
     fn apply(
         &self,
         record: &ChangeRecord,
         signature: &[u8],
     ) -> impl Future<Output = std::result::Result<ApplyOutcome, StoreError>> + Send {
-        self.apply_ranked(record, signature, Rank::Clock)
+        self.apply_ranked(record, signature, Rank::Revision)
     }
 
     /// A digest per item of `owner`, over the versions held.

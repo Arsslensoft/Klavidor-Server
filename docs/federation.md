@@ -486,15 +486,9 @@ vault sealed under a key version older than the account's replaces none that isn
 beside one ("Replacing the vault key"). Of those kept, the **head** is the one with the highest
 revision, then the latest HLC time, then the higher origin id, then the higher sequence number. (The revision comes first so that a replay of an old revision with a late
 clock that leaves the head out of its lineage stays a sibling and never takes the head; two
-concurrent edits of one revision are still ordered by clock. A server that doesn't say
-`x-kemlock-signed-writes1` ranks by clock alone and may pick another head when revisions differ, so
-the ranking is part of what every server of a set must be upgraded for. A server ranks
-a vault by revision from the first time every server of its set says it does, and keeps doing so:
-a server that later leaves the capability out of its own descriptor does not turn rollback
-protection off for the others. An owner that takes signed writes only is ranked by revision
-from the start, whatever a server of its set says of itself. For any other owner, a server of the
-set that never said it ranks by revision keeps the vault on the clock, and that includes a
-hostile one.) It
+concurrent edits of one revision are still ordered by clock. Every server ranks by revision, so a
+replay of an old revision with a late clock stays a sibling. The ranking is part of what every
+server of a set must be upgraded for.) It
 is what devices sync. The others are **siblings**, kept until a write
 supersedes them; the next Klavidor app to sync merges them with its field-level merge and writes a
 version whose lineage names every one. A space's item is no different: its members are served the
