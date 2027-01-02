@@ -24,7 +24,7 @@ command, then pull again. Your data and `KEMLOCK_*` settings stay as they are. I
 | `1.4.2-fips`, `1-fips`, ... | as above | the FIPS image (amd64 and arm64), once published |
 
 Before 1.0 a minor release may change things (0.3.0 dropped the Bitwarden API), and there is no `1`
-tag. The deploy files here use the minor series (`0.7`), which takes patches only; moving to the
+tag. The deploy files here use the minor series (`0.8`), which takes patches only; moving to the
 next minor is a change you make when you have read its release notes. The `0` tag follows every
 0.x release.
 
@@ -584,7 +584,7 @@ journalctl --user -u kemlock                                      # the setup co
 One replica on SQLite with a PersistentVolumeClaim, or several on PostgreSQL and S3.
 
 ```bash
-helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 0.7.1 \
+helm install kemlock oci://ghcr.io/arsslensoft/charts/klavidor-server --version 0.8.0 \
   --set domain=https://vault.example.com \
   --set ingress.enabled=true --set ingress.className=nginx \
   --set 'ingress.hosts[0].host=vault.example.com' --set 'ingress.hosts[0].paths[0].path=/' \
@@ -668,7 +668,7 @@ the appdata folder.
 
 `deploy/truenas/kemlock-server/` is the app in the apps catalog's layout. Until it is in the
 catalog, add it to a catalog of your own or use Custom App with the image,
-`ghcr.io/arsslensoft/klavidor-server:0.7`, port 8080, a dataset mounted at `/data` that user 568
+`ghcr.io/arsslensoft/klavidor-server:0.8`, port 8080, a dataset mounted at `/data` that user 568
 can write, and `KEMLOCK_DOMAIN` set.
 
 ## Proxmox VE

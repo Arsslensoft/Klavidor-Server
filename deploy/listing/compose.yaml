@@ -3,7 +3,7 @@
 # tells the server which reverse proxy to trust.
 services:
   klavidor-server:
-    image: ghcr.io/arsslensoft/klavidor-server:0.7
+    image: ghcr.io/arsslensoft/klavidor-server:0.8
     restart: unless-stopped
     # The server finishes requests and mail for up to 65 seconds before it stops.
     stop_grace_period: 70s
