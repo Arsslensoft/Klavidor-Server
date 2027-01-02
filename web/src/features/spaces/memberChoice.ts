@@ -1,6 +1,7 @@
 // What a member is called where something is given to them or taken from them. Names are chosen by
 // their own accounts, and one may choose another's: the address goes with it.
 import type { useT } from '@/i18n';
+import '@/i18n/account';
 import type { MemberViewDto } from '@/api/spaces';
 
 /**
