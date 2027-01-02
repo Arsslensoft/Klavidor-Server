@@ -403,8 +403,9 @@ where
                 _ => None,
             },
         };
-        session_key
-            .is_some_and(|key| device_mac.is_none_or(|mac| session::verify_device_mac(&key, jkt, mac)))
+        session_key.is_some_and(|key| {
+            device_mac.is_none_or(|mac| session::verify_device_mac(&key, jkt, mac))
+        })
     }
 
     /// [`SignIn::proves_password`] for a state of the sign-in with either protocol
@@ -425,8 +426,7 @@ where
         } else {
             self.auth.login_finish(&part.state, &input.finalization)
         };
-        session_key
-            .is_ok_and(|key| session::verify_device_mac(&key, &input.jkt, &input.device_mac))
+        session_key.is_ok_and(|key| session::verify_device_mac(&key, &input.jkt, &input.device_mac))
     }
 
     /// The epochs a sign-in with either protocol answers for: the loaded ones, newest first, at
@@ -882,6 +882,24 @@ where
                 .sessions
                 .issue_approved(&user, &device, &input.jkt, approval)
                 .await;
+        }
+        if challenge.via_sso {
+            let tokens = self
+                .sessions
+                .issue_at(
+                    &user,
+                    &device,
+                    &input.jkt,
+                    crate::session::provider_sign_in(
+                        challenge.sso.as_ref().and_then(|s| s.auth_time),
+                        self.sessions.env.now(),
+                    ),
+                )
+                .await?;
+            self.sessions
+                .record("auth.sign_in", user.id, Some(device.id))
+                .await;
+            return Ok(tokens);
         }
         self.complete(&user, device, &input.jkt).await
     }

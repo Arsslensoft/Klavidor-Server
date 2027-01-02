@@ -175,8 +175,8 @@ where
         };
         // The setting stands only for a provider that says nothing of when. An old time is
         // refused either way.
-        let proven_fresh = shown
-            || (self.config.allow_unproven_unlock && claims.auth_time.is_none());
+        let proven_fresh =
+            shown || (self.config.allow_unproven_unlock && claims.auth_time.is_none());
         if code.must_be_fresh && !proven_fresh {
             return Err(if claims.auth_time.is_none() {
                 SsoError::NoSignInTime
@@ -330,7 +330,12 @@ where
         }
         let tokens = self
             .sessions
-            .issue(&user, &device, &input.jkt, None)
+            .issue_at(
+                &user,
+                &device,
+                &input.jkt,
+                crate::session::provider_sign_in(claims.auth_time, now),
+            )
             .await?;
         self.sessions
             .record("auth.sso_sign_in", user.id, Some(device.id))

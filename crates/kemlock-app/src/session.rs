@@ -293,8 +293,8 @@ impl<D: DeviceRepo, T: TokenRepo, K: TokenSigner, E: Platform, V: EventLog, F: T
 
     /// Issues an access token and a new refresh token for `device`. `continuing` carries a
     /// rotation on, keeping the time of its sign-in; `None` starts a new family for an interactive
-    /// sign-in (password, passkey, SSO) at `now`. Non-interactive ways in (device approval,
-    /// device-key sign-in) must use [`Sessions::issue_at`] so they never mint a fresh `auth_time`.
+    /// sign-in (password, passkey) at `now`. SSO, device approval and device-key sign-in must use
+    /// [`Sessions::issue_at`] so they never mint a fresher `auth_time` than the sign-in they rest on.
     pub async fn issue(
         &self,
         user: &User,
